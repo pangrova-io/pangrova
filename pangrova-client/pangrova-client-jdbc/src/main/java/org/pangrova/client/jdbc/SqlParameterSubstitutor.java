@@ -8,12 +8,16 @@ import java.sql.Date;
 import java.sql.SQLException;
 import java.sql.Time;
 import java.sql.Timestamp;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
 import java.time.temporal.ChronoField;
+import java.util.HexFormat;
 import java.util.Locale;
 import java.util.Map;
+import java.util.UUID;
 
 /**
  * Inlines bound parameter values into SQL text with SQL-safe escaping.
@@ -90,6 +94,15 @@ final class SqlParameterSubstitutor {
     }
 
     private static String toTypedLiteral(Object value) throws SQLException {
+        if (value instanceof JdbcArrayParameter array) {
+            return array.render(SqlParameterSubstitutor::toLiteral);
+        }
+        if (value instanceof byte[] bytes) {
+            return "X'" + HexFormat.of().formatHex(bytes) + "'";
+        }
+        if (value instanceof UUID uuid) {
+            return "UUID '" + uuid + "'";
+        }
         if (value instanceof Boolean b) {
             return b ? "TRUE" : "FALSE";
         }
@@ -137,6 +150,12 @@ final class SqlParameterSubstitutor {
 
     private static String toTemporalLiteral(Object value) throws SQLException {
         try {
+            if (value instanceof LocalDate date) {
+                return "DATE '" + date + "'";
+            }
+            if (value instanceof LocalDateTime timestamp) {
+                return localTimestampLiteral(timestamp);
+            }
             if (value instanceof Date d) {
                 return "DATE '" + Date.valueOf(d.toLocalDate()) + "'";
             }
@@ -153,6 +172,13 @@ final class SqlParameterSubstitutor {
             throw new SQLException("Invalid temporal parameter", "07006", failure);
         }
         return null;
+    }
+
+    private static String localTimestampLiteral(LocalDateTime timestamp) throws SQLException {
+        if (timestamp.getNano() % NANOS_PER_MICROSECOND != 0) {
+            throw new SQLException("TIMESTAMP exceeds microsecond parameter precision", "22003");
+        }
+        return "TIMESTAMP '" + Timestamp.valueOf(timestamp) + "'";
     }
 
     private static String localTimeLiteral(LocalTime time) throws SQLException {

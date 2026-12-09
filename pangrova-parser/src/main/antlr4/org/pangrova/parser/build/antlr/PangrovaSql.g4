@@ -1192,7 +1192,20 @@ dropTable
 
 insertInto
     : INSERT INTO qualifiedName (LPAREN columnNameList RPAREN)?
-      VALUES valuesList
+      VALUES insertValuesList
+    ;
+
+insertValuesList
+    : insertValueTuple (COMMA insertValueTuple)*
+    ;
+
+insertValueTuple
+    : LPAREN insertValue (COMMA insertValue)* RPAREN
+    ;
+
+insertValue
+    : DEFAULT
+    | expression
     ;
 
 // --- INSERT OVERWRITE ---

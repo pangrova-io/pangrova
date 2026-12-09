@@ -37,6 +37,54 @@ class CanonicalExpressionSqlProtocolTest {
     }
 
     @Test
+    void jdbcTypedVarcharArrayPreservesExactValuesAndAnEmptyElementType() throws Exception {
+        var labels = expression("SELECT ARRAY[CAST('lake' AS VARCHAR),CAST(NULL AS VARCHAR),"
+                + "CAST('river ' AS VARCHAR)]").getLiteral().getList().getValuesList();
+        assertThat(labels).hasSize(3);
+        assertThat(labels.get(0).getString()).isEqualTo("lake");
+        assertThat(labels.get(1).getNull().hasString()).isTrue();
+        assertThat(labels.get(2).getString()).isEqualTo("river ");
+        var empty = expression("SELECT CAST(ARRAY[] AS ARRAY(VARCHAR))").getLiteral().getEmptyList();
+        assertThat(empty.getType().hasString()).isTrue();
+        assertThat(empty.getType().getString().getNullability())
+                .isEqualTo(Type.Nullability.NULLABILITY_NULLABLE);
+    }
+
+    @Test
+    void jdbcBinaryParametersRetainRawBytesAndTypedArrayNullEmpty() throws Exception {
+        var compiler = new SqlCompiler();
+        var compiled = compiler.compileForPolicyApplication("SELECT X'0001ff'");
+        var plan = Plan.parseFrom(compiler.convertValidateAndSerialize(compiled.plan(),
+                compiled.preOptimizationColumnNames()));
+        var scalar = plan.getRelations(0).getRoot().getInput().getRead();
+        assertThat(scalar.getBaseSchema().getStruct().getTypes(0).hasBinary()).isTrue();
+        assertThat(scalar.getVirtualTable().getExpressions(0).getFields(0).getLiteral().getBinary().toByteArray())
+                .containsExactly(0, 1, (byte) 0xff);
+        var array = expression("SELECT ARRAY[CAST(X'0001ff' AS VARBINARY),CAST(NULL AS VARBINARY),"
+                + "CAST(X'' AS VARBINARY),CAST(X'0f' AS VARBINARY)]").getLiteral().getList().getValuesList();
+        assertThat(array).hasSize(4);
+        assertThat(array.get(0).getBinary().toByteArray()).containsExactly(0, 1, (byte) 0xff);
+        assertThat(array.get(1).getNull().hasBinary()).isTrue();
+        assertThat(array.get(2).getBinary().isEmpty()).isTrue();
+        assertThat(array.get(3).getBinary().toByteArray()).containsExactly(15);
+    }
+
+    @Test
+    void jdbcTypedNestedArrayPreservesBigintNullAndEmptySemantics() throws Exception {
+        var nested = expression("SELECT ARRAY[ARRAY[CAST(10 AS BIGINT),CAST(NULL AS BIGINT),"
+                + "CAST(20 AS BIGINT)],CAST(NULL AS ARRAY(BIGINT)),CAST(ARRAY[] AS ARRAY(BIGINT))]")
+                .getNested().getList().getValuesList();
+        assertThat(nested).hasSize(3);
+        var values = nested.get(0).getLiteral().getList().getValuesList();
+        assertThat(values).hasSize(3);
+        assertThat(values.get(0).getI64()).isEqualTo(10L);
+        assertThat(values.get(1).getNull().hasI64()).isTrue();
+        assertThat(values.get(2).getI64()).isEqualTo(20L);
+        assertThat(nested.get(1).getLiteral().getNull().getList().getType().hasI64()).isTrue();
+        assertThat(nested.get(2).getCast().getInput().getLiteral().getEmptyList().getType().hasI64()).isTrue();
+    }
+
+    @Test
     void ordinaryDecimalArrayPreservesCommonPrecisionScaleAndTypedNulls() throws Exception {
         var expression = expression("SELECT ARRAY[1.23, CAST(NULL AS DECIMAL(10,2)), 2]");
         assertThat(expression.hasLiteral()).isTrue();

@@ -3,6 +3,7 @@ package org.pangrova.planner.sqlnode;
 import org.pangrova.parser.api.enums.BinaryExpressionOperator;
 import org.pangrova.parser.api.enums.WindowFrameType;
 import org.pangrova.parser.api.ast.Expression;
+import org.pangrova.parser.api.ast.expression.DefaultValueExpression;
 import org.pangrova.parser.api.ast.Identifier;
 import org.pangrova.parser.api.ast.Literal;
 import org.pangrova.parser.api.ast.LiteralValue;
@@ -78,6 +79,7 @@ final class ExpressionToSqlNodeConverter {
     private Map<Class<? extends Expression>, Function<Expression, SqlNode>> buildExprDispatch() {
         return Map.ofEntries(
                 entry(Literal.class, e -> convertLiteral((Literal) e)),
+                entry(DefaultValueExpression.class, e -> SqlStdOperatorTable.DEFAULT.createCall(POS)),
                 entry(Identifier.class, e -> id((Identifier) e)),
                 entry(BinaryExpression.class, e -> convertBinary((BinaryExpression) e)),
                 entry(FunctionCall.class, e -> convertFunctionCall((FunctionCall) e)),

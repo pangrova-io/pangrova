@@ -75,6 +75,7 @@ public final class PangrovaResultSetMetaData implements ResultSetMetaData {
         }
         var vectorClass = descriptor.vectorArrayClass();
         if (vectorClass.isPresent()) return vectorClass.orElseThrow().getName();
+        if (descriptor.arrayElement().isPresent()) return List.class.getName();
         return switch (getColumnType(column)) {
             case Types.BOOLEAN -> Boolean.class.getName();
             case Types.TINYINT -> Byte.class.getName();

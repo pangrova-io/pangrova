@@ -81,6 +81,19 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
+      - name: Qualify ordinary sequence and managed media with official Lance 15
+        shell: bash
+        run: |
+          set -euo pipefail
+          fixture=pangrova-worker-native/lance-ffi/sdk-tests/modern-catalog
+          work="$RUNNER_TEMP/lance-ordinary-dataset"
+          mkdir -p -- "$work"
+          python3 -m venv "$work/pinned-python"
+          pinned="$work/pinned-python/bin/python"
+          "$pinned" -m pip install --only-binary=:all: pylance==15.0.0 pyarrow==20.0.0 numpy==2.3.5 lance-namespace==0.13.0
+          "$pinned" -m pip check
+          "$pinned" "$fixture/ordinary_sequence_sdk.py" "$work/official-sequence" | tee "$work/official-sequence.log"
+          "$pinned" "$fixture/ordinary_managed_blob_sdk.py" "$work/official-media" | tee "$work/official-media.log"
       - name: Verify repository-pinned Rust toolchain
         working-directory: pangrova-worker-native/lance-ffi
         run: |
@@ -238,6 +251,8 @@ jobs:
           name: lance-production-archive-receipt
           path: |
             pangrova-worker-native/lance-ffi/target/*/release/liblance_c_ffi.a.provenance.json
+            ${{ runner.temp }}/lance-ordinary-dataset/official-sequence.log
+            ${{ runner.temp }}/lance-ordinary-dataset/official-media.log
             ${{ runner.temp }}/lance-ordinary-dataset/ordinary-dataset-test.log
             ${{ runner.temp }}/lance-ordinary-dataset/shared-filesystem-range.log
             ${{ runner.temp }}/lance-ordinary-dataset/shared-filesystem-abi.log

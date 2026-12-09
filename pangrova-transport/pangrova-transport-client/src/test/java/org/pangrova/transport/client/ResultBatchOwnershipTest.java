@@ -11,13 +11,14 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class ResultBatchOwnershipTest {
     private static final ColumnDescriptor COLUMN = new ColumnDescriptor("value", Types.OTHER, "OTHER", 0, 0, true,
-            java.util.Optional.empty());
+            Optional.empty(), Optional.empty());
 
     @Test
     void nullableCoordinatesRemainTypedAndDetachedAcrossSnapshots() {

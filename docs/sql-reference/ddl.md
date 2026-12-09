@@ -302,9 +302,15 @@ DESCRIBE TABLE prod.analytics.events EXTENDED;
 
 The original `DESCRIBE` returns the same two columns, `column_name` and
 `data_type`. Add trailing `EXTENDED` to request those columns plus nullable
-VARCHAR `file_storage`. It is `MANAGED` or `EXTERNAL` only for an explicitly
-declared FILE column; ordinary columns, including an identical but unmarked
+VARCHAR fields `file_storage` and `write_default`. FILE storage is `MANAGED` or
+`EXTERNAL` only for an explicitly declared FILE column; ordinary columns, including an identical but unmarked
 STRUCT, return SQL NULL. A missing legacy FILE storage option means EXTERNAL.
+The `write_default` field shows the format-declared scalar used for an omitted
+write column. It is display text (not an expression to execute): decimal values
+retain their scale, temporal values use ISO text, binary values use hexadecimal
+with a `0x` prefix, and an empty string remains empty. SQL NULL means no non-null
+write default is declared. This is not the historical read default for absent
+fields in older files.
 If the selected connector cannot prove its exact FILE declaration, the extended
 statement fails instead of guessing or silently substituting current metadata.
 The statement uses the same authorized table selection as DESCRIBE and does not

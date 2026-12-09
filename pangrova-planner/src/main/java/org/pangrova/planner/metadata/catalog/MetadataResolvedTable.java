@@ -9,6 +9,7 @@ import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeFactory;
 import org.apache.calcite.schema.impl.AbstractTable;
+import org.apache.calcite.sql2rel.InitializerExpressionFactory;
 
 import java.util.Objects;
 import java.util.function.Supplier;
@@ -28,6 +29,7 @@ public final class MetadataResolvedTable extends AbstractTable {
     private final Supplier<ConnectorReadSelection> selectedBinding;
     private final Supplier<ConnectorReadSelection> verifiedBinding;
     private final Supplier<TableStatistics> costingStatistics;
+    private final InitializerExpressionFactory columnInitializer = new MetadataColumnInitializer(this::declaration);
 
     /** Exposes a supplied declaration without a query-bound statistics source. */
     public MetadataResolvedTable(ConnectorTableMetadata metadata) {
@@ -124,6 +126,9 @@ public final class MetadataResolvedTable extends AbstractTable {
 
     @Override
     public <T> T unwrap(Class<T> type) {
+        if (type == InitializerExpressionFactory.class) {
+            return type.cast(columnInitializer);
+        }
         if (!type.isAssignableFrom(ConnectorTableMetadata.class)
                 && !type.isAssignableFrom(ConnectorReadSelection.class)) {
             return super.unwrap(type);

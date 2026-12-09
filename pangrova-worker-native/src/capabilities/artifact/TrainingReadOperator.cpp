@@ -13,6 +13,7 @@
 #include "engine/resource/VerifiedTabularRangeReader.h"
 #include "capabilities/capability/FunctionContractEncoding.h"
 #include "capabilities/capability/NativeCapabilityCatalog.h"
+#include "engine/columnar/ColumnarImportLayout.h"
 #include "engine/memory/ColumnarMemoryPool.h"
 #include "engine/resource/ExactObjectRoute.h"
 #include "engine/resource/TaskObjectReadBudget.h"
@@ -144,7 +145,13 @@ class TrainingReadOperator final : public facebook::velox::exec::Operator {
         release();
         return nullptr;
       }
-      auto batch = memory::retainColumnarBatch(*result, pool_);
+      // The verified reader may return a slice of an immutable IPC batch.
+      // Velox's Arrow importer requires zero-based layouts, including nested
+      // children. Reuse the task-owned layout bridge before transferring it.
+      columnar::ColumnarImportUsage usage;
+      auto normalized = columnar::normalizeImportLayout(**result, pool_, usage);
+      if (!normalized.ok()) throw std::runtime_error("Invalid training range Arrow layout");
+      auto batch = memory::retainColumnarBatch(*normalized, pool_);
       auto vector = velox::importArrowRecordBatch(*batch, operatorCtx_->pool());
       auto bound = std::dynamic_pointer_cast<facebook::velox::RowVector>(
           velox::bindCanonicalVectorNames(vector, node_->outputType()));

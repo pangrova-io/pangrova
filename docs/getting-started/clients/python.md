@@ -75,7 +75,8 @@ line comments and block comments. Markers inside quoted tokens/comments are
 not bind parameters.
 
 Supported value types are `None`, `bool`, `int`, finite `float` and `Decimal`,
-`str`, `bytes`, `date`, timezone-naive `datetime`, and `UUID`. Python integers
+`str`, `bytes`, `date`, timezone-naive `time` and `datetime`, `UUID`, and
+explicitly typed `SqlArray`. Python integers
 within signed BIGINT use the server's integer grammar; wider exact integers
 that fit `DECIMAL(38,0)` use a decimal literal instead. Finite `Decimal`
 values are checked for the server's maximum precision (38) and nonnegative
@@ -87,8 +88,26 @@ use `CAST(? AS DECIMAL(p,s))` if the declared DECIMAL type is required.
 Neither client-side formatting nor this bound promises that arbitrary
 arithmetic or approximate float coercions are supported by the server.
 
-Time-only and timezone-aware datetime parameters are not supported by the
-current typed SQL parameter contract. Unsupported types, out-of-range exact
+Use `SqlArray` when a bound value is an ordinary SQL ARRAY. Its element type
+is explicit even for empty or entirely null arrays; nested `ARRAY(type)` uses
+the same canonical SQL type syntax. Values are detached at construction.
+For example:
+
+```python
+from pangrova import SqlArray
+
+client.execute_update("INSERT INTO training VALUES (?, ?)", [
+    SqlArray("VARCHAR", ["lake", None, "river "]),
+    SqlArray("ARRAY(BIGINT)", [[10, 20], None, []]),
+])
+```
+
+`SqlArray` supports ordinary integral, floating, decimal, boolean, text,
+binary, temporal and UUID element types, and recursively typed nested arrays.
+Plain lists are not value parameters because their element type is ambiguous.
+Large media must continue through the governed FILE/Blob streaming path,
+not inline SQL parameters. Timezone-aware temporal parameters are not
+supported by the current typed SQL parameter contract. Unsupported types, out-of-range exact
 numbers, missing or excess values, and unterminated quotes/comments fail
 locally. Do not use a value parameter for an identifier, SQL operator, or
 fragment. Session properties are explicit text-to-text mappings.
@@ -384,9 +403,12 @@ Optional `pattern`, `schema_pattern` and `table_pattern` use JDBC-style
 case-sensitive `%`, `_` and backslash escape, applied to actual returned
 names. `list_columns(namespace, table, pattern=...)` filters DESCRIBE columns;
 it does not invent JDBC nullability or field identifiers not returned by SQL.
-`describe_table_extended` explicitly requests the three-column extended schema. It returns
+`describe_table_extended` explicitly requests the four-column extended schema. It returns
 `file_storage` as `MANAGED`, `EXTERNAL` or `None` for ordinary columns; incomplete
 FILE declaration evidence is a query error, not a fabricated ownership mode.
+The `write_default` field is textual metadata for the selected scalar write default,
+or `None` when no non-null default is declared. Empty default text remains `""`.
+This value is not the historical read default or an expression to execute.
 
 Additional governed metadata methods: `describe_catalog`, `list_views`,
 `list_stages`, `describe_stage`, `list_volumes`, `describe_volume`,

@@ -29,6 +29,7 @@ import java.nio.charset.StandardCharsets;
 import java.sql.Types;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -119,15 +120,15 @@ class ArrowBatchDecoderVectorTest {
     void descriptorsRejectDetachedOrInconsistentLogicalDeclarations() {
         var logical = VectorLogicalType.create(3, VectorLogicalType.FLOAT64, false, true);
         assertThatThrownBy(() -> new ColumnDescriptor("v", Types.ARRAY, "VECTOR(3,DOUBLE)", 3, 0, false,
-                java.util.Optional.empty())).isInstanceOf(IllegalArgumentException.class);
+                Optional.empty(), Optional.empty())).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new ColumnDescriptor("v", Types.ARRAY, "VECTOR(3)", 3, 0, false,
-                java.util.Optional.of(logical))).isInstanceOf(IllegalArgumentException.class);
+                Optional.of(logical), Optional.empty())).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new ColumnDescriptor("v", Types.ARRAY, "VECTOR(3,DOUBLE)", 2, 0, false,
-                java.util.Optional.of(logical))).isInstanceOf(IllegalArgumentException.class);
+                Optional.of(logical), Optional.empty())).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new ColumnDescriptor("v", Types.DOUBLE, "VECTOR(3,DOUBLE)", 3, 0, false,
-                java.util.Optional.of(logical))).isInstanceOf(IllegalArgumentException.class);
+                Optional.of(logical), Optional.empty())).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new ColumnDescriptor("v", Types.ARRAY, "VECTOR(3,DOUBLE)", 3, 0, true,
-                java.util.Optional.of(logical))).isInstanceOf(IllegalArgumentException.class);
+                Optional.of(logical), Optional.empty())).isInstanceOf(IllegalArgumentException.class);
     }
 
     @ParameterizedTest

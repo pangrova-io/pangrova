@@ -22,6 +22,8 @@
 #include "engine/resource/ImmutableArtifactCache.h"
 #include "capabilities/artifact/ImmutableArtifactWriter.h"
 #include "capabilities/artifact/RowLocatorSidecar.h"
+#include "capabilities/artifact/TabularExportWriter.h"
+#include "capabilities/artifact/TrainingReadOperator.h"
 #include "capabilities/capability/NativeCapabilityCatalog.h"
 #include "capabilities/capability/FunctionContractEncoding.h"
 #include "engine/resource/TaskObjectReadBudget.h"
@@ -37,6 +39,7 @@
 #include "velox/core/QueryCtx.h"
 #include "velox/exec/Task.h"
 #include "engine/velox/plan/ArtifactBuildOperator.h"
+#include "velox/vector/FlatVector.h"
 #include "velox/vector/tests/utils/VectorMaker.h"
 
 namespace pangrova::velox::test {
@@ -493,6 +496,105 @@ TEST_F(ArtifactBuildExecutionTest, StreamsImmutableTabularExportAndReport) {
     rows += (*batch)->num_rows();
   }
   EXPECT_EQ(rows, 3);
+}
+
+TEST_F(ArtifactBuildExecutionTest, ReadsNonzeroProjectedImmutableTabularRange) {
+  pangrova::test::TestTempDirectory directory;
+  ArtifactCacheGuard cache(directory.path() / "cache");
+  namespace fv = facebook::velox;
+  facebook::velox::test::VectorMaker maker(pool_.get());
+  auto input = maker.rowVector({"customer_id", "country"},
+      {maker.flatVector<int64_t>({10, 20, 30, 40, 50, 60}),
+       maker.flatVectorNullable<std::string>({"CN", "SG", std::nullopt, "DE", "FR", "US"})});
+  auto source_type = std::dynamic_pointer_cast<const fv::RowType>(input->type());
+  auto output_type = fv::ROW({"country", "customer_id"}, {fv::VARCHAR(), fv::BIGINT()});
+  const auto path = (directory.path() / "range.arrow").string();
+  constexpr uint64_t budget = 8 * 1024 * 1024;
+  {
+    artifact::TabularExportWriter writer(path, pool_.get(), source_type, budget);
+    writer.write(input);
+    writer.finish();
+  }
+  const auto stored = artifact::ImmutableArtifactWriter::putFile(
+      path, (directory.path() / "objects").string(), "TABULAR_DATA");
+
+  protocol::v2::TrainingReadDetail detail;
+  detail.set_plan_node_id("training-range");
+  detail.set_read_id("read-immutable-range");
+  detail.set_generation("11");
+  detail.set_manifest_sha256(stored.sha256());
+  auto* source_schema = detail.mutable_source_schema();
+  source_schema->add_names("customer_id");
+  source_schema->add_names("country");
+  auto* fields = source_schema->mutable_struct_();
+  fields->set_nullability(substrait::Type::NULLABILITY_REQUIRED);
+  fields->add_types()->mutable_i64()->set_nullability(substrait::Type::NULLABILITY_NULLABLE);
+  fields->add_types()->mutable_string()->set_nullability(substrait::Type::NULLABILITY_NULLABLE);
+  auto* output_schema = detail.mutable_output_schema();
+  output_schema->add_names("country");
+  output_schema->add_names("customer_id");
+  output_schema->mutable_struct_()->set_nullability(substrait::Type::NULLABILITY_REQUIRED);
+  *output_schema->mutable_struct_()->add_types() = fields->types(1);
+  *output_schema->mutable_struct_()->add_types() = fields->types(0);
+  detail.set_schema_sha256(capability::functionContractDigest(detail.source_schema()));
+  *detail.mutable_format() = capability::tabularExportFormat();
+  detail.add_projection("country");
+  detail.add_projection("customer_id");
+  detail.set_split_row_count(input->size());
+  detail.set_range_start(1);
+  detail.set_range_stop(5);
+  auto* range = detail.add_object_ranges();
+  range->set_start_row(1);
+  range->set_stop_row(5);
+  auto* object = range->mutable_object();
+  object->set_object_id("immutable-range-object");
+  object->set_source_object_id("page-11");
+  object->set_object_role("TABULAR_DATA");
+  object->set_scope(protocol::v2::ARTIFACT_OBJECT_SCOPE_WORK_UNIT);
+  object->set_opaque_uri(stored.uri());
+  object->set_size_bytes(stored.sizeBytes());
+  object->set_row_count(input->size());
+  object->mutable_checksum()->set_algorithm(protocol::v2::Checksum::ALGORITHM_SHA256);
+  object->mutable_checksum()->set_digest(stored.sha256());
+
+  const auto deadline_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+      (std::chrono::system_clock::now() + std::chrono::minutes(1)).time_since_epoch()).count();
+  auto context = std::make_shared<TrainingReadTaskContext>(TrainingReadTaskContext{
+      detail.read_id(), deadline_ms, budget, budget,
+      std::make_shared<resource::TaskObjectReadBudget>(budget)});
+  auto node = std::make_shared<artifact::TrainingReadNode>(
+      std::move(detail), source_type, output_type, context);
+  auto query = fv::core::QueryCtx::create(pangrova::jni::globalExecutor().get(),
+      fv::core::QueryConfig({{"require_function_registry_snapshot", "true"},
+                            {"preferred_output_batch_rows", "2"}},
+          fv::exec::FunctionRegistrySnapshot::capture()));
+  std::vector<int64_t> ids;
+  std::vector<std::optional<std::string>> countries;
+  auto task = fv::exec::Task::create("training-range-execution-test",
+      fv::core::PlanFragment{node}, 0, std::move(query),
+      fv::exec::Task::ExecutionMode::kParallel,
+      [&](fv::RowVectorPtr batch, bool, fv::ContinueFuture*) {
+        if (batch) {
+          auto* text = batch->childAt(0)->asFlatVector<fv::StringView>();
+          auto* values = batch->childAt(1)->asFlatVector<int64_t>();
+          for (fv::vector_size_t row = 0; row < batch->size(); ++row) {
+            countries.push_back(text->isNullAt(row) ? std::nullopt :
+                std::optional<std::string>(text->valueAt(row).str()));
+            ids.push_back(values->valueAt(row));
+          }
+        }
+        return fv::exec::BlockingReason::kNotBlocked;
+      });
+  task->start(1);
+  task->taskCompletionFuture().wait();
+  ASSERT_FALSE(task->error()) << task->errorMessage();
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (task->numRunningDrivers() != 0 && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::yield();
+  }
+  ASSERT_EQ(task->numRunningDrivers(), 0);
+  EXPECT_EQ(countries, (std::vector<std::optional<std::string>>{"SG", std::nullopt, "DE", "FR"}));
+  EXPECT_EQ(ids, (std::vector<int64_t>{20, 30, 40, 50}));
 }
 
 TEST_F(ArtifactBuildExecutionTest, PublishesSchemaBearingZeroRowTabularExport) {

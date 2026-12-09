@@ -373,8 +373,8 @@ class AstDdlDmlBuilder extends PangrovaSqlBaseVisitor<Object> {
         String name = extractIdentifierText(cd.identifier());
         DataTypeSpec type = buildDataTypeSpec(cd.columnType());
         boolean nullable = cd.NULL() == null; // NOT NULL present means nullable=false
-        Optional<String> defaultValue = cd.defaultVal != null
-                ? Optional.of(cd.defaultVal.getText())
+        Optional<Literal> defaultValue = cd.defaultVal != null
+                ? Optional.of((Literal) parent.visit(cd.defaultVal))
                 : Optional.empty();
         Optional<AutoEmbeddingColumnSpec> embeddingSpec = buildAutoEmbeddingSpec(
                 cd.autoEmbeddingClause());

@@ -74,6 +74,16 @@ public sealed interface ColumnValue {
         public byte[] value() {
             return value.clone();
         }
+
+        @Override
+        public boolean equals(Object other) {
+            return other instanceof BytesValue bytes && java.util.Arrays.equals(value, bytes.value);
+        }
+
+        @Override
+        public int hashCode() {
+            return java.util.Arrays.hashCode(value);
+        }
     }
 
     record ArrayValue(List<?> elements) implements ColumnValue {

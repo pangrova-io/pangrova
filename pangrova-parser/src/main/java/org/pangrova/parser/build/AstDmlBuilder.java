@@ -4,6 +4,7 @@ import org.pangrova.parser.build.antlr.PangrovaSqlBaseVisitor;
 import org.pangrova.parser.build.antlr.PangrovaSqlParser;
 
 import org.pangrova.parser.api.ast.Expression;
+import org.pangrova.parser.api.ast.expression.DefaultValueExpression;
 import org.pangrova.parser.api.ast.Identifier;
 import org.pangrova.parser.api.ast.InsertStatement;
 import org.pangrova.parser.api.ast.Literal;
@@ -46,9 +47,11 @@ class AstDmlBuilder extends PangrovaSqlBaseVisitor<Object> {
                 ? Optional.of(ctx.columnNameList().identifier().stream()
                         .map(AstDdlDmlBuilder::extractIdentifierText).toList())
                 : Optional.empty();
-        List<List<Expression>> values = ctx.valuesList().valueTuple().stream()
-                .map(vt -> vt.expression().stream()
-                        .map(e -> (Expression) parent.visit(e)).toList())
+        List<List<Expression>> values = ctx.insertValuesList().insertValueTuple().stream()
+                .map(tuple -> tuple.insertValue().stream()
+                        .map(value -> value.DEFAULT() != null
+                                ? new DefaultValueExpression() : (Expression) parent.visit(value.expression()))
+                        .toList())
                 .toList();
         return new InsertStatement(tableName, columns, values);
     }

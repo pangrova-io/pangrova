@@ -67,10 +67,30 @@ class PangrovaResultSetDictionaryTest {
                 var metadata = result.getMetaData();
                 assertThat(metadata.getColumnType(1)).isEqualTo(Types.VARCHAR);
                 assertThat(metadata.getColumnClassName(1)).isEqualTo(String.class.getName());
+                assertThat(metadata.getColumnType(2)).isEqualTo(Types.ARRAY);
+                assertThat(metadata.getColumnTypeName(2)).isEqualTo("ARRAY(VARCHAR)");
+                assertThat(metadata.getColumnClassName(2)).isEqualTo(List.class.getName());
                 assertThat(result.next()).isTrue();
                 assertThat(result.getString("label")).isEqualTo("湖");
                 assertThat(result.wasNull()).isFalse();
                 assertThat(result.getObject(2)).isEqualTo(Arrays.asList("river", null, "湖"));
+                var array = result.getArray("items");
+                assertThat(array.getBaseType()).isEqualTo(Types.VARCHAR);
+                assertThat(array.getBaseTypeName()).isEqualTo("VARCHAR");
+                assertThat((Object[]) array.getArray()).containsExactly("river", null, "湖");
+                ((Object[]) array.getArray())[0] = "changed";
+                assertThat((Object[]) array.getArray(2, 2)).containsExactly(null, "湖");
+                try (var cells = array.getResultSet(2, 2)) {
+                    assertThat(cells.next()).isTrue();
+                    assertThat(cells.getLong("INDEX")).isEqualTo(2);
+                    assertThat(cells.getString("VALUE")).isNull();
+                    assertThat(cells.wasNull()).isTrue();
+                    assertThat(cells.next()).isTrue();
+                    assertThat(cells.getLong(1)).isEqualTo(3);
+                    assertThat(cells.getString(2)).isEqualTo("湖");
+                    assertThat(cells.next()).isFalse();
+                }
+                array.free();
                 assertThat(result.next()).isTrue();
                 assertThat(result.getString(1)).isNull();
                 assertThat(result.wasNull()).isTrue();

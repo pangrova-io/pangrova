@@ -234,7 +234,7 @@ public final class PangrovaPreparedStatement implements PreparedStatement {
 
     @Override
     public void setBytes(int parameterIndex, byte[] x) throws SQLException {
-        throw new SQLFeatureNotSupportedException("setBytes not supported");
+        bind(parameterIndex, x);
     }
 
     @Override
@@ -275,7 +275,7 @@ public final class PangrovaPreparedStatement implements PreparedStatement {
 
     @Override
     public void setArray(int parameterIndex, Array x) throws SQLException {
-        throw new SQLFeatureNotSupportedException("setArray not supported");
+        bind(parameterIndex, x);
     }
 
     @Override
@@ -478,7 +478,8 @@ public final class PangrovaPreparedStatement implements PreparedStatement {
             throw new SQLException("Parameter index out of range: " + parameterIndex
                     + " (parameter count: " + parameterCount + ")", "07009");
         }
-        parameters.put(parameterIndex, value);
+        Object bound = value instanceof Array array ? JdbcArrayParameter.capture(array) : value;
+        parameters.put(parameterIndex, bound instanceof byte[] bytes ? bytes.clone() : bound);
     }
 
     private static SQLFeatureNotSupportedException unsupported() {

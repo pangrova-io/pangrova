@@ -1,7 +1,6 @@
 package org.pangrova.connector.iceberg.write;
 
 import org.apache.iceberg.DataFile;
-import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.Table;
@@ -9,6 +8,7 @@ import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.util.StructLikeWrapper;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.connector.api.compaction.CompactionPlan;
+import org.pangrova.connector.iceberg.read.IcebergDataFileReader;
 
 import java.io.IOException;
 import java.util.HashSet;
@@ -197,13 +197,14 @@ public final class IcebergCompactionDataStage implements AutoCloseable {
 
     private static void requirePlainFile(FileScanTask task, int specId) {
         if (!isPlainFile(task, specId)) {
-            throw new IllegalArgumentException("Iceberg data stage requires whole disjoint plain Parquet files");
+            throw new IllegalArgumentException("Iceberg data stage requires whole disjoint supported plain data files");
         }
     }
 
     static boolean isPlainFile(FileScanTask task, int specId) {
         var file = task.file();
-        return task.spec().specId() == specId && file.specId() == specId && file.format() == FileFormat.PARQUET
+        return task.spec().specId() == specId && file.specId() == specId
+                && IcebergDataFileReader.supports(file.format())
                 && task.deletes().isEmpty() && task.residual().op() == Expression.Operation.TRUE && task.start() == 0
                 && task.length() == file.fileSizeInBytes() && file.fileSizeInBytes() > 0 && file.recordCount() >= 0;
     }

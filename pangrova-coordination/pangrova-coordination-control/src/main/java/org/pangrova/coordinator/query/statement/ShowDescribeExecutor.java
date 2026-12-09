@@ -237,7 +237,8 @@ public final class ShowDescribeExecutor {
             var mode = storage.get(column.name());
             return TypedRow.builder().putString("column_name", column.name())
                     .putString("data_type", column.type().name())
-                    .putString("file_storage", mode == null ? null : mode.name()).build();
+                    .putString("file_storage", mode == null ? null : mode.name())
+                    .putString("write_default", ColumnDefaultDisplay.value(column)).build();
         }).toList();
     }
 

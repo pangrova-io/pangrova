@@ -2,7 +2,6 @@ package org.pangrova.parser.syntax;
 
 import org.pangrova.parser.api.enums.BinaryExpressionOperator;
 
-
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Set;
@@ -87,6 +86,7 @@ class AstTypeCompletenessTest {
                 new UnaryMinusExpression(DUMMY_LIT),
                 new WindowedFunctionCall(DUMMY_ID, List.of(), false, new WindowSpec(List.of(), List.of(), null)),
                 new org.pangrova.parser.api.ast.expression.ParameterMarker(),
+                new org.pangrova.parser.api.ast.expression.DefaultValueExpression(),
                 new org.pangrova.parser.api.ast.expression.SubscriptExpression(DUMMY_ID, DUMMY_LIT)
         );
 
@@ -138,6 +138,7 @@ class AstTypeCompletenessTest {
             case UNARY_MINUS -> "neg";
             case WINDOWED_FUNCTION_CALL -> "win";
             case PARAMETER_MARKER -> "param";
+            case DEFAULT_VALUE -> "default";
             case SUBSCRIPT -> "subscript";
         };
         assertEquals("lit", result);

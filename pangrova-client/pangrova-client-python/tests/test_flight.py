@@ -429,17 +429,22 @@ class FlightTest(unittest.TestCase):
         fixture = CoordinatorFixture()
         with result_server() as server:
             legacy = pa.record_batch({"column_name": ["id", "media"], "data_type": ["BIGINT", "STRUCT"]})
-            extended = pa.record_batch({"column_name": ["id", "media", "reference", "plain"],
-                "data_type": ["BIGINT", "STRUCT", "STRUCT", "STRUCT"],
-                "file_storage": pa.array([None, "MANAGED", "EXTERNAL", None], type=pa.string())})
+            extended = pa.record_batch({"column_name": ["id", "media", "reference", "plain", "label"],
+                "data_type": ["BIGINT", "STRUCT", "STRUCT", "STRUCT", "VARCHAR"],
+                "file_storage": pa.array([None, "MANAGED", "EXTERNAL", None, None], type=pa.string()),
+                "write_default": pa.array(["42", None, None, None, ""], type=pa.string())})
             all_null = pa.record_batch({"column_name": ["id"], "data_type": ["BIGINT"],
-                "file_storage": pa.array([None], type=pa.string())})
+                "file_storage": pa.array([None], type=pa.string()),
+                "write_default": pa.array([None], type=pa.string())})
             invalid_mode = pa.record_batch({"column_name": ["id"], "data_type": ["BIGINT"],
-                "file_storage": pa.array(["UNKNOWN"], type=pa.string())})
+                "file_storage": pa.array(["UNKNOWN"], type=pa.string()),
+                "write_default": pa.array([None], type=pa.string())})
             invalid_shape = pa.record_batch({"column_name": ["id"], "data_type": ["BIGINT"],
-                "file_storage": pa.array(["MANAGED"], type=pa.string())})
+                "file_storage": pa.array(["MANAGED"], type=pa.string()),
+                "write_default": pa.array([None], type=pa.string())})
             invalid_type = pa.record_batch({"column_name": ["id"], "data_type": ["BIGINT"],
-                "file_storage": pa.array([None], type=pa.int64())})
+                "file_storage": pa.array([None], type=pa.int64()),
+                "write_default": pa.array([None], type=pa.string())})
             empty_wrong_schema = pa.record_batch({"column_name": pa.array([], type=pa.string()),
                 "data_type": pa.array([], type=pa.string())})
             replies = iter([legacy, extended, all_null, invalid_mode, invalid_shape, invalid_type, empty_wrong_schema])

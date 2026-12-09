@@ -447,8 +447,9 @@ public final class PangrovaConnection implements Connection {
     }
 
     @Override
-    public Array createArrayOf(String typeName, Object[] elements) throws SQLException {
-        throw new SQLFeatureNotSupportedException("createArrayOf not supported");
+    public synchronized Array createArrayOf(String typeName, Object[] elements) throws SQLException {
+        checkOpen();
+        return JdbcArrayParameter.createArray(typeName, elements);
     }
 
     @Override

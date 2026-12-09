@@ -7,7 +7,9 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.IntSupplier;
 
+import org.pangrova.connector.iceberg.IcebergDefaultLiterals;
 import org.pangrova.connector.iceberg.type.IcebergTypeMapper;
+import org.pangrova.types.value.ColumnValue;
 import org.pangrova.types.enums.PangrovaType;
 import org.pangrova.types.ArrayType;
 import org.pangrova.types.MapType;
@@ -122,9 +124,18 @@ public final class IcebergSchemaBuilder {
             ConnectorTableMetadata.Column col = columns.get(i);
             int fieldId = col.fieldId().orElse(i + 1);
             Type icebergType = resolveColumnType(col, properties, nextNestedId);
-            fields.add(Types.NestedField.optional(fieldId, col.name(), icebergType));
+            fields.add(declaredField(col, fieldId, icebergType));
         }
         return new Schema(fields);
+    }
+
+    private static Types.NestedField declaredField(ConnectorTableMetadata.Column column, int fieldId, Type type) {
+        var field = Types.NestedField.optional(column.name()).withId(fieldId).ofType(type);
+        column.writeDefault().ifPresent(value -> {
+            var literal = IcebergDefaultLiterals.convert(ColumnValue.toRaw(value), type);
+            field.withInitialDefault(literal).withWriteDefault(literal);
+        });
+        return field.build();
     }
 
     /**

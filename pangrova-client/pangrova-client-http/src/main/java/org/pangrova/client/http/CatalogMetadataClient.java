@@ -35,7 +35,8 @@ public final class CatalogMetadataClient {
     private static final List<CatalogMetadataPlan.Field> COLUMN =
             List.of(textField("column_name"), textField("data_type"));
     private static final List<CatalogMetadataPlan.Field> EXTENDED_COLUMN =
-            List.of(textField("column_name"), textField("data_type"), textField("file_storage"));
+            List.of(textField("column_name"), textField("data_type"), textField("file_storage"),
+                    textField("write_default"));
     private static final List<CatalogMetadataPlan.Field> CATALOG_DESCRIPTION =
             List.of(textField("catalog_name"), textField("catalog_type"), textField("provider"),
                     textField("catalog_state"), new CatalogMetadataPlan.Field("revision", Types.BIGINT));
@@ -376,7 +377,9 @@ public final class CatalogMetadataClient {
 
     public record ColumnDescription(String columnName, String dataType) {}
 
-    public record ExtendedColumnDescription(String columnName, String dataType, CatalogFileStorage fileStorage) {}
+    /** Selected column metadata. writeDefault is display text or null when no value is declared. */
+    public record ExtendedColumnDescription(String columnName, String dataType, CatalogFileStorage fileStorage,
+            String writeDefault) {}
 
     public record CatalogDescription(String catalogName, String catalogType, String provider,
             String catalogState, long revision) {}
@@ -384,12 +387,13 @@ public final class CatalogMetadataClient {
     private static ExtendedColumnDescription extendedColumn(ResultCursor row) {
         String name = text(row, 0);
         String type = text(row, 1);
+        String writeDefault = row.value(3) == null ? null : string(row, 3);
         Object value = row.value(2);
-        if (value == null) return new ExtendedColumnDescription(name, type, null);
+        if (value == null) return new ExtendedColumnDescription(name, type, null, writeDefault);
         if (!(value instanceof String storage) || !"STRUCT".equals(type)) throw CatalogMetadataPlan.invalid();
         return switch (storage) {
-            case "MANAGED" -> new ExtendedColumnDescription(name, type, CatalogFileStorage.MANAGED);
-            case "EXTERNAL" -> new ExtendedColumnDescription(name, type, CatalogFileStorage.EXTERNAL);
+            case "MANAGED" -> new ExtendedColumnDescription(name, type, CatalogFileStorage.MANAGED, writeDefault);
+            case "EXTERNAL" -> new ExtendedColumnDescription(name, type, CatalogFileStorage.EXTERNAL, writeDefault);
             default -> throw CatalogMetadataPlan.invalid();
         };
     }

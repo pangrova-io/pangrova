@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
-from pangrova import Client, ConnectionError, PangrovaError, ProtocolError, RequestError
+from pangrova import Client, ConnectionError, PangrovaError, ProtocolError, RequestError, SqlArray
 
 
 class CoordinatorFixture:
@@ -109,6 +109,28 @@ def coordinator(fixture, tls: tuple[str, str] | None = None):
 
 
 class ClientTest(unittest.TestCase):
+    def test_typed_training_array_parameters_reach_the_ordinary_http_submit(self):
+        fixture = CoordinatorFixture()
+        fixture.state = "FINISHED"
+        fixture.drained = True
+        original_status = fixture.status
+        fixture.status = lambda: original_status() | {"stats": {"rows_returned": 1}}
+        with coordinator(fixture) as url, Client(url, allow_insecure=True) as client:
+            count = client.execute_update("INSERT INTO training VALUES (?, ?, ?)", [
+                SqlArray("VARCHAR", ["lake", None, "river "]),
+                SqlArray("ARRAY(BIGINT)", [[10, 20], None, []]),
+                SqlArray("VARBINARY", [b"\x00\xff", b"", None]),
+            ])
+        self.assertEqual(count, 1)
+        submissions = [request[3]["query"] for request in fixture.requests
+                       if urlsplit(request[1]).path == "/v1/query/submit"]
+        self.assertEqual(submissions, [
+            "INSERT INTO training VALUES ( ARRAY[CAST('lake' AS VARCHAR),CAST(NULL AS VARCHAR),"
+            "CAST('river ' AS VARCHAR)] ,  ARRAY[ARRAY[CAST(10 AS BIGINT),CAST(20 AS BIGINT)],"
+            "CAST(NULL AS ARRAY(BIGINT)),CAST(ARRAY[] AS ARRAY(BIGINT))] , "
+            " ARRAY[CAST(X'00ff' AS VARBINARY),CAST(X'' AS VARBINARY),CAST(NULL AS VARBINARY)] )",
+        ])
+
     def test_slow_response_body_cannot_exceed_the_absolute_deadline(self):
         payload = json.dumps({"ready": True}).encode("utf-8")
 

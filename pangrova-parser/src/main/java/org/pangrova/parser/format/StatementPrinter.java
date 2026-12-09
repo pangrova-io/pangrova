@@ -416,12 +416,19 @@ final class StatementPrinter {
         sb.append(printer.printId(s.tableName()));
         sb.append(" (");
         sb.append(s.columns().stream()
-                .map(col -> printer.quote(col.name()) + " " + col.type().toCanonicalString())
+                .map(this::printCreateColumn)
                 .collect(Collectors.joining(", ")));
         appendPrimaryKey(sb, s.primaryKeyColumns());
         sb.append(")");
         appendTableClauses(sb, s);
         return sb.toString();
+    }
+
+    private String printCreateColumn(CreateTableStatement.ColumnDefinition column) {
+        var text = new StringBuilder(printer.quote(column.name())).append(' ')
+                .append(column.type().toCanonicalString());
+        column.defaultValue().ifPresent(value -> text.append(" DEFAULT ").append(printer.printLiteral(value)));
+        return text.toString();
     }
 
     private void appendPrimaryKey(StringBuilder sb, List<String> pkColumns) {

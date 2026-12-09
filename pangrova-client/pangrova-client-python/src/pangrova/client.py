@@ -587,11 +587,15 @@ class Client:
             storage = row["file_storage"]
             if storage is not None and data_type != "STRUCT":
                 raise ProtocolError("FILE storage declaration requires a STRUCT column")
+            write_default = row["write_default"]
+            if write_default is not None and not isinstance(write_default, str):
+                raise ProtocolError("Expected write default text")
             return ExtendedColumnDescription(column_name=text(row["column_name"], "column name"),
-                data_type=data_type, file_storage=storage)
+                data_type=data_type, file_storage=storage, write_default=write_default)
 
         return self._metadata_cursor("DESCRIBE TABLE " + _qualified_name((*namespace, table)) + " EXTENDED",
-            expected_columns=("column_name", "data_type", "file_storage"), decode=column, timeout=timeout)
+            expected_columns=("column_name", "data_type", "file_storage", "write_default"),
+            decode=column, timeout=timeout)
 
     def describe_table_extended(self, namespace: Sequence[str], table: str, *,
                                 limits: CatalogCollectionLimits = DEFAULT_COLLECTION_LIMITS,
