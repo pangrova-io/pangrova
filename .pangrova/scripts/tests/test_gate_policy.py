@@ -521,7 +521,9 @@ class StructuralPolicyTest(unittest.TestCase):
         self.assertLess(native.index('name: CMake build'), native.index('name: Capture actual Native function catalogue'))
         self.assertLess(native.index('name: Retain current-source Native function catalogue'),
                         native.index('name: Run native tests (GTest via CTest)'))
-        self.assertIn('"$exporter" --catalogue > "$capture/actual-native-catalogue.bin"', native)
+        self.assertNotIn('"$exporter" --catalogue > "$capture/actual-native-catalogue.bin"', native)
+        self.assertIn('--inventory "$capture/actual-native-catalogue.bin"', native)
+        self.assertIn('--exporter "$exporter" --output "$capture/capture.json"', native)
         workflow = (WORKFLOWS / 'ci.yml').read_text()
         production = workflow.split('  production-regression:\n', 1)[1].split('\n  tpch-performance:', 1)[0]
         self.assertLess(production.index('name: Configure real FILE SQL acceptance'),

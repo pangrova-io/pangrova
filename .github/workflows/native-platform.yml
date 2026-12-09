@@ -483,7 +483,6 @@ jobs:
           capture="$RUNNER_TEMP/native-catalogue"
           mkdir "$capture"
           exporter="$NATIVE_LIB_DIR/pangrova_function_export"
-          "$exporter" --catalogue > "$capture/actual-native-catalogue.bin"
           python3 .pangrova/scripts/record-native-capability-capture.py \
             --kind function-catalogue --platform "$PLATFORM" \
             --inventory "$capture/actual-native-catalogue.bin" \

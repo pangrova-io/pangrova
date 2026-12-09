@@ -13,7 +13,7 @@ use arrow_ipc::{
 use arrow_schema::{DataType, Field, Schema};
 use futures::TryStreamExt;
 use lance_core::{utils::deletion::DeletionVector, Error, Result};
-use lance_table::format::{DeletionFileType, Fragment, Manifest};
+use lance_table::format::{DeletionFile, DeletionFileType, Fragment, Manifest};
 use roaring::RoaringBitmap;
 use std::{collections::HashSet, io::Cursor};
 
@@ -60,29 +60,15 @@ pub(crate) async fn read_exact_deletion_with_receipt(
     let Some(deletion) = fragment.deletion_file.as_ref() else {
         return Ok((DeletionVector::NoDeletions, None));
     };
-    if physical_rows == 0 || physical_rows > u64::from(u32::MAX) || deletion.read_version > manifest.version {
-        return Err(invalid(
-            "Deletion file has invalid accepted row count or read version",
-        ));
-    }
-    let expected = deletion
-        .num_deleted_rows
-        .filter(|count| *count > 0 && *count <= MAX_DECODED_OFFSETS && *count as u64 <= physical_rows)
-        .ok_or_else(|| invalid("Missing or invalid accepted deletion count"))?;
     objects.require_manifest(manifest)?;
-    deletion.validate_location()?;
-    if let Some(bytes) = &deletion.inline {
+    if deletion.inline.is_some() {
         // The verified manifest itself owns these bytes. A separate object
         // does not exist, even when a shallow clone carries a source base.
-        if deletion.file_type != DeletionFileType::Bitmap
-            || bytes.is_empty() || bytes.len() as u64 > MAX_ENCODED_DELETION_BYTES
-        {
-            return Err(invalid("Inline deletion requires a bounded SDK bitmap"));
-        }
-        metadata.charge(bytes.len() as u64)?;
-        let vector = decode_bitmap(bytes, expected, physical_rows)?;
+        let vector = read_manifest_inline_deletion(deletion, physical_rows, manifest.version, metadata)?;
         return Ok((vector, None));
     }
+    let expected = expected_deletion_count(deletion, physical_rows, manifest.version)?;
+    deletion.validate_location()?;
     let path = objects.deletion_path(manifest, fragment.id, deletion)?;
     let exact = objects.require(deletion.base_id, &path)?;
     let size = exact.size();
@@ -118,6 +104,42 @@ pub(crate) async fn read_exact_deletion_with_receipt(
         ));
     }
     Ok((vector, Some(exact.clone())))
+}
+
+fn expected_deletion_count(
+    deletion: &DeletionFile,
+    physical_rows: u64,
+    manifest_version: u64,
+) -> Result<usize> {
+    if physical_rows == 0 || physical_rows > u64::from(u32::MAX) || deletion.read_version > manifest_version {
+        return Err(invalid("Deletion file has invalid accepted row count or read version"));
+    }
+    deletion.num_deleted_rows
+        .filter(|count| *count > 0 && *count <= MAX_DECODED_OFFSETS && *count as u64 <= physical_rows)
+        .ok_or_else(|| invalid("Missing or invalid accepted deletion count"))
+}
+
+/// Decode only bytes already authenticated by the caller's verified exact
+/// manifest. This does not admit a storage object or an external deletion
+/// carrier. The publication owner and the selected read path share this
+/// decoder and the same aggregate metadata budget.
+pub(crate) fn read_manifest_inline_deletion(
+    deletion: &DeletionFile,
+    physical_rows: u64,
+    manifest_version: u64,
+    metadata: &MetadataReadBudget,
+) -> Result<DeletionVector> {
+    let expected = expected_deletion_count(deletion, physical_rows, manifest_version)?;
+    deletion.validate_location()?;
+    let bytes = deletion.inline.as_ref()
+        .ok_or_else(|| invalid("Inline deletion cannot access an external carrier"))?;
+    if deletion.file_type != DeletionFileType::Bitmap
+        || bytes.is_empty() || bytes.len() as u64 > MAX_ENCODED_DELETION_BYTES
+    {
+        return Err(invalid("Inline deletion requires a bounded SDK bitmap"));
+    }
+    metadata.charge(bytes.len() as u64)?;
+    decode_bitmap(bytes, expected, physical_rows)
 }
 
 /// The upstream writer emits one non-null UInt32 Arrow IPC batch, optionally

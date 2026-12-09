@@ -250,41 +250,81 @@ fn file_data_objects(fragments: &[Fragment]) -> Result<HashSet<String>, String> 
     Ok(objects)
 }
 
-fn managed_data_objects(manifest: &Manifest) -> Result<HashSet<String>, String> {
+struct ManagedManifestFacts {
+    data_objects: HashSet<String>,
+    visible_rows: u64,
+}
+
+/// Actual immutable SDK metadata drives both the data membership and the
+/// publication row count. Only inline deletion has no additional physical
+/// object and can be inherited by the ordinary APPEND publication.
+fn managed_manifest_facts(manifest: &Manifest) -> Result<ManagedManifestFacts, String> {
+    use crate::exact_object::MetadataReadBudget;
+    use crate::row_visibility::read_manifest_inline_deletion;
+    use lance_table::feature_flags::{FLAG_DELETION_FILES, FLAG_INLINE_DELETIONS};
+
     if manifest.index_section.is_some() || manifest.has_managed_blobs() {
         return Err("Managed SQL source contains unsupported SDK index/blob objects".into());
     }
     let schema: arrow_schema::Schema = (&manifest.schema).into();
     blob_contract::require_managed_dataset_schema(&schema)?;
-    if !manifest.uses_stable_row_ids() {
-        // The SDK preserves the setting of an existing unqualified base.
-        // A new ordinary source will be stable; no implicit migration of an
-        // older base is attempted here.
-        return winner_data_objects(&manifest.fragments);
-    }
-    require_stable_manifest_shape(manifest)?;
-    file_data_objects(&manifest.fragments)
-}
-
-fn require_stable_manifest_shape(manifest: &Manifest) -> Result<(), String> {
-    if manifest.index_section.is_some() || manifest.has_managed_blobs()
-        || !manifest.base_paths.is_empty() || manifest.branch.is_some()
-    {
+    let stable = manifest.uses_stable_row_ids();
+    if stable && (!manifest.base_paths.is_empty() || manifest.branch.is_some()) {
         return Err("Ordinary stable publication requires its single original source root".into());
     }
+    let data_objects = if stable {
+        file_data_objects(&manifest.fragments)?
+    } else {
+        // Preserve the setting of an existing unqualified base. Only a new
+        // ordinary source allocates stable IDs.
+        winner_data_objects(&manifest.fragments)?
+    };
+    // The admitted manifest is already bounded; additionally cap the total
+    // inline visibility metadata decoded across all its fragments.
+    let budget = MetadataReadBudget::new(crate::physical_file::METADATA_BUDGET);
+    let mut visible_rows = 0u64;
+    let mut visibility = 0;
     for fragment in manifest.fragments.iter() {
-        let rows = fragment.physical_rows.ok_or("Stable fragment lacks physical row count")?;
-        if fragment.deletion_file.is_some()
-            || !fragment.overlays.is_empty()
+        let rows = fragment.physical_rows.ok_or("Candidate fragment has no physical row count")?;
+        if stable && (!fragment.overlays.is_empty()
             || fragment.files.iter().any(|file| file.base_id.is_some())
             || !matches!(fragment.row_id_meta.as_ref(), Some(RowIdMeta::Inline(_)))
             || !inline_version_lineage(fragment.created_at_version_meta.as_ref(), rows)
-            || !inline_version_lineage(fragment.last_updated_at_version_meta.as_ref(), rows)
+            || !inline_version_lineage(fragment.last_updated_at_version_meta.as_ref(), rows))
         {
             return Err("Ordinary stable publication requires the qualified inline lineage cohort".into());
         }
+        let physical = u64::try_from(rows).map_err(|_| "Candidate row count exceeds u64")?;
+        let deleted = match fragment.deletion_file.as_ref() {
+            None => 0,
+            Some(deletion) => {
+                if !stable || !deletion.is_inline() || deletion.base_id.is_some() {
+                    return Err("Ordinary publication does not admit external deletion carriers".into());
+                }
+                let vector = read_manifest_inline_deletion(deletion, physical, manifest.version, &budget)
+                    .map_err(|error| error.to_string())?;
+                let count = u64::try_from(vector.len()).map_err(|_| "Deletion count exceeds u64")?;
+                if count == physical {
+                    return Err("Ordinary inline deletion must remove a fully deleted fragment".into());
+                }
+                visibility |= FLAG_DELETION_FILES | FLAG_INLINE_DELETIONS;
+                count
+            }
+        };
+        visible_rows = visible_rows.checked_add(physical.checked_sub(deleted)
+            .ok_or("Candidate deleted rows exceed its physical rows")?)
+            .ok_or("Candidate visible row count overflow")?;
     }
-    Ok(())
+    let mask = FLAG_DELETION_FILES | FLAG_INLINE_DELETIONS;
+    if manifest.reader_feature_flags & mask != visibility
+        || manifest.writer_feature_flags & mask != visibility
+    {
+        return Err("Candidate visibility flags differ from its retained inline deletion state".into());
+    }
+    Ok(ManagedManifestFacts {
+        data_objects,
+        visible_rows,
+    })
 }
 
 fn inline_version_lineage(value: Option<&RowDatasetVersionMeta>, rows: usize) -> bool {
@@ -721,16 +761,16 @@ pub(crate) async fn prepare(
             } else {
                 managed::open(storage, accepted).await?
             };
-            if dataset.manifest().uses_stable_row_ids() {
-                // This slice is deliberately before the first row mutation;
-                // inline visibility and other mutation carriers need their
-                // separate positive data/lifecycle proof before use.
-                require_stable_manifest_shape(dataset.manifest())?;
-            }
             Some(Arc::new(dataset))
         }
         None => None,
     };
+    // Check the accepted original before executing the aggregate SDK
+    // transaction. Inherited inline visibility is proven independently and
+    // does not create any new allocation or storage-object ownership.
+    let accepted = base_dataset.as_ref()
+        .map(|dataset| managed_manifest_facts(dataset.manifest()))
+        .transpose()?;
     if reference.is_none() {
         let result = if let Some(dataset) = base_dataset.as_ref() {
             CommitBuilder::new(dataset.clone())
@@ -772,21 +812,24 @@ pub(crate) async fn prepare(
     if actual_pb != expected_pb {
         return Err("Reserved candidate contains a different canonical winning transaction".into());
     }
-    let actual_data = managed_data_objects(candidate.manifest())?;
+    let actual = managed_manifest_facts(candidate.manifest())?;
     let winners = operation_fragments(&transaction.operation)?;
     let mut expected_data = winner_data_objects(winners)?;
+    let mut expected_rows = transaction_row_count(&transaction)?;
     let base_manifest = base_dataset.as_ref().map(|dataset| dataset.manifest());
     require_stable_publication(inputs.operation, base_manifest, winners, candidate.manifest())?;
     if inputs.operation == LanceWriteOperation::Append {
-        let actual_base = managed_data_objects(base_manifest.ok_or("APPEND has no accepted base")?)?;
-        for path in actual_base {
+        let accepted = accepted.ok_or("APPEND has no accepted base")?;
+        expected_rows = expected_rows.checked_add(accepted.visible_rows)
+            .ok_or("APPEND visible row count overflow")?;
+        for path in accepted.data_objects {
             if !expected_data.insert(path) {
                 return Err("APPEND winner aliases an accepted data object".into());
             }
         }
     }
-    if actual_data != expected_data {
-        return Err("SDK candidate membership differs from accepted base and exact winners".into());
+    if actual.data_objects != expected_data || actual.visible_rows != expected_rows {
+        return Err("SDK candidate membership or visible rows differ from accepted base and exact winners".into());
     }
     owned.insert(inputs.reservation.manifest_relative_path.clone());
     let transaction_file = candidate
@@ -849,27 +892,12 @@ pub(crate) async fn prepare(
     if page_bytes > MAX_PAGE_BYTES {
         return Err("Source object page exceeds its byte bound".into());
     }
-    let rows = candidate
-        .manifest()
-        .fragments
-        .iter()
-        .try_fold(0u64, |sum, fragment| {
-            sum.checked_add(
-                u64::try_from(
-                    fragment
-                        .physical_rows
-                        .ok_or("Candidate fragment has no physical row count")?,
-                )
-                .map_err(|_| "Candidate row count exceeds u64")?,
-            )
-            .ok_or("Candidate row count overflow")
-        })?;
     Ok(wire::PrepareDistributedWriteResult {
         outcome: wire::WritePreparationOutcome::Prepared as i32,
         commit_fingerprint: request.commit_fingerprint,
         publication: Some(wire::PreparedSourcePublication {
             candidate: Some(reference),
-            row_count: rows,
+            row_count: actual.visible_rows,
             objects_count: objects.len() as u64,
             objects_sha256: Some(checksum(total_digest.finalize().to_vec())),
             inherited_membership: if inputs.operation == LanceWriteOperation::Append {
@@ -1351,7 +1379,7 @@ mod tests {
             };
             // Resolve the parent's manifest-selected files, never a directory listing.
             let mut objects = HashMap::new();
-            for relative in managed_data_objects(&original).unwrap() {
+            for relative in managed_manifest_facts(&original).unwrap().data_objects {
                 let file = exact(relative).await;
                 objects.insert((None, file.location().clone()), file);
             }
@@ -1400,6 +1428,39 @@ mod tests {
         let survivors = BTreeMap::from([(10, before[&10]), (20, before[&20])]);
         assert_eq!(fixture.rows_at(&child), survivors);
         assert_eq!(fixture.rows_at(parent), before, "the old reference must still read all original rows");
+
+        let appended = fixture.prepare("append-after-delete", LanceWriteOperation::Append,
+            Some(&child), &[&[60, 70]]);
+        assert_eq!(appended.row_count, 4, "logical rows exclude the inherited tombstone");
+        assert_eq!(appended.inherited_membership, child.membership_id);
+        assert_eq!(appended.objects_count, 4, "one new file, own sidecar, transaction, manifest");
+        let extended = fixture.snapshot(&appended);
+        assert_eq!(extended.next_row_id, 7);
+        assert_eq!(managed_manifest_facts(&extended).unwrap().visible_rows, 4);
+        let physical_rows: usize = extended.fragments.iter()
+            .map(|fragment| fragment.physical_rows.unwrap()).sum();
+        assert_eq!(physical_rows, 5);
+        let appended_rows = fixture.rows(&appended);
+        let mut expected_ids = [survivors[&10].0, survivors[&20].0, 5, 6];
+        expected_ids.sort_unstable();
+        assert_visible_rows(&appended_rows,
+            &[(10, Some(10.0)), (20, None), (60, Some(60.0)), (70, None)], &expected_ids);
+        assert_eq!(appended_rows[&10], survivors[&10]);
+        assert_eq!(appended_rows[&20], survivors[&20]);
+
+        // A full replacement of this now visibility-qualified exact version
+        // owns no old data and still preserves the previous unused-ID mark.
+        let replaced = fixture.prepare("replace-after-delete", LanceWriteOperation::Overwrite,
+            appended.candidate.as_ref(), &[&[80]]);
+        assert_eq!(replaced.row_count, 1);
+        assert!(replaced.inherited_membership.is_empty());
+        assert_eq!(replaced.objects_count, 4);
+        assert_sdk_row_ids(&fixture.snapshot(&replaced), &[7], 8);
+        assert_visible_rows(&fixture.rows(&replaced), &[(80, Some(80.0))], &[7]);
+
+        assert_eq!(fixture.rows(&appended), appended_rows);
+        assert_eq!(fixture.rows_at(&child), survivors);
+        assert_eq!(fixture.rows_at(parent), before);
     }
 
     #[test]

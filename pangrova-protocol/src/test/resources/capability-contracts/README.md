@@ -8,7 +8,19 @@ the generated-values materializer, whose availability depends on the actual
 immutable-cache readiness gate. It is distinct from the cache-disabled function
 exporter catalogue used by function-contract tests.
 
-## Current function catalogue capture (CI 729)
+## Capture provenance
+
+The historical captures below qualify only the indicated source, producer and
+byte digests. Matching the canonical descriptor digest or recomputing a catalog
+manifest identity is not evidence of another Native capture. An updated fixture
+must come from the original, unmodified producer output, with the producing
+source revision and capture receipt verified against the successful job.
+The Native CI recorder executes the exporter itself, rejects pre-existing
+output, and verifies the tracked checkout and build products at capture time.
+The Worker receipt instead requires the packaged image and the successful real
+handshake test. Neither receipt substitutes for the ordinary regression gates.
+
+## Function catalogue capture (CI 729)
 
 On 2026-12-01, [CI 729, run 46734999200](https://github.com/pangrova-io/pangrova/actions/runs/46734999200)
 attempt 1 built and captured the function-exporter catalogue independently on
@@ -366,16 +378,20 @@ and a FILE capability key so the deployed model and FILE descriptors are retaine
 
 ```bash
 export PANGROVA_E2E_FILE_CAPABILITY_KEY="$(openssl rand -base64 32)"
+capture="$(mktemp -d)"
 mvn -q -pl pangrova-testing/pangrova-testing-integration-tests -Pfull-regression \
   -Dtest=NativeCapabilityHandshakeE2ETest \
   -Dpangrova.e2e.ai.image-id="${PANGROVA_E2E_AI_IMAGE_ID:?set the verified local model image digest}" \
-  -Dpangrova.e2e.native-inventory-output="$PWD/pangrova-protocol/src/test/resources/capability-contracts/actual-native-capability-inventory.bin" \
+  -Dpangrova.e2e.native-inventory-output="$capture/actual-native-capability-inventory.bin" \
   test
 ```
 
 The separate cache-disabled fixture is still produced by the matching
-`pangrova_function_export --catalogue`. Record the two actual hashes and counts,
-then run the affected protocol contracts; an export is not a test result.
+`pangrova_function_export --catalogue`. Both outputs must initially be stored
+outside the checked-in fixture paths. Verify the actual capture receipts and
+record both artifact identities, byte hashes and counts before replacing any
+fixture with its original bytes. Run the affected protocol contracts against the
+proposed update; an export is not a test result.
 
 
 ## Iceberg publication-scoped split capture
