@@ -72,6 +72,7 @@ public final class IcebergCompactionExecutor {
     private static final long MAX_RECLUSTER_BYTES = 64L * 1024 * 1024;
     private static final long MAX_RECLUSTER_ROWS = 100_000L;
     private static final int MAX_RECLUSTER_FILES = 1_024;
+    private static final int RECLUSTER_CHECK_ROWS = 4_096;
     /**
      * Largest source-file scope one official single-snapshot RewriteFiles commit was measured to
      * accept on a 2 GiB heap; the official SDK offers no bounded or streaming commit contract.
@@ -94,26 +95,55 @@ public final class IcebergCompactionExecutor {
             Consumer<List<Record>> arrange, Runnable requireActive, Expression scope) {
         Snapshot base = table.currentSnapshot();
         if (base == null) return List.of();
+        long target = configuredTarget(table);
+        if (target <= 0) throw new IllegalArgumentException("RECLUSTER target file size must be positive");
         var groups = planClustering(table, base, scope);
         List<String> fragments = new ArrayList<>();
         for (List<FileScanTask> group : groups.values()) {
-            List<Record> rows = new ArrayList<>();
-            for (FileScanTask task : group) {
-                requireActive.run();
-                rows.addAll(readSurvivingRows(table, table.schema(), task, NO_DELETES));
-            }
+            var rows = new ArrayList<Record>();
+            long expectedRows = readReclusterGroup(table, group, rows, requireActive);
             if (!rows.isEmpty()) {
                 requireActive.run();
                 arrange.accept(rows);
-                FileScanTask sample = group.get(0);
-                var output = new RewriteOutput(DEFAULT_TARGET_FILE_SIZE_BYTES, FileFormat.PARQUET,
-                        table.location() + "/data/recluster-" + attemptId + "-", false);
-                writeDataFiles(table, table.schema(), sample.spec(), sample.file().partition(), rows, order, output)
-                        .forEach(file -> fragments.add(ContentFileParser.toJson(file, table.spec())));
+                var files = writeReclusterGroup(table, order, attemptId, target, group.get(0), rows,
+                        MAX_RECLUSTER_FILES - fragments.size(), requireActive);
+                IcebergCompactionRows.requireFinalizedRows(files, expectedRows);
+                files.forEach(file -> fragments.add(ContentFileParser.toJson(file, table.spec())));
             }
         }
         requireActive.run();
         return List.copyOf(fragments);
+    }
+
+    private static long readReclusterGroup(Table table, List<FileScanTask> group,
+            List<Record> rows, Runnable requireActive) {
+        long expected = 0;
+        for (var task : group) {
+            requireActive.run();
+            long observed = IcebergCompactionRows.scan(table, table.schema(), task, NO_DELETES,
+                    (row, position) -> rows.add(row), true, requireActive);
+            if (observed != task.file().recordCount()) {
+                throw new IllegalStateException("RECLUSTER source scan differs from original row count");
+            }
+            expected = Math.addExact(expected, observed);
+        }
+        return expected;
+    }
+
+    private static List<DataFile> writeReclusterGroup(Table table, SortOrder order, UUID attemptId,
+            long target, FileScanTask sample, List<Record> rows, int remainingFiles, Runnable requireActive) {
+        var budget = IcebergRollingDataFiles.OutputBudget.limited(remainingFiles, Long.MAX_VALUE, requireActive);
+        var prefix = table.location() + "/data/recluster-" + attemptId + "-";
+        try (var output = new IcebergRollingDataFiles(table, table.schema(), sample.spec(),
+                sample.file().partition(), target, order, prefix, FileFormat.PARQUET, budget)) {
+            for (int i = 0; i < rows.size(); i++) {
+                if ((i & (RECLUSTER_CHECK_ROWS - 1)) == 0) requireActive.run();
+                output.write(rows.get(i));
+            }
+            return output.finish();
+        } catch (IOException failure) {
+            throw new UncheckedIOException("Failed to write RECLUSTER data files", failure);
+        }
     }
 
     /** Publishes only the replacement files produced for the winning attempt and exact base. */
@@ -206,9 +236,11 @@ public final class IcebergCompactionExecutor {
                 }
                 if (task.spec().specId() != table.spec().specId()
                         || task.file().format() != FileFormat.PARQUET
-                        || !task.deletes().isEmpty()) {
+                        || !task.deletes().isEmpty() || task.start() != 0
+                        || task.length() != task.file().fileSizeInBytes()) {
                     throw new UnsupportedOperationException(
-                            "RECLUSTER requires Parquet files with the current partition spec and no row deletes");
+                            "RECLUSTER requires Parquet files with the current partition spec and no row deletes;"
+                                    + " whole input files required");
                 }
                 bytes = Math.addExact(bytes, task.file().fileSizeInBytes());
                 rows = Math.addExact(rows, task.file().recordCount());
@@ -528,14 +560,6 @@ public final class IcebergCompactionExecutor {
             throw new UncheckedIOException(
                     "Failed to read position delete file: " + deleteFile.path(), e);
         }
-    }
-
-    private static List<Record> readSurvivingRows(
-            Table table, Schema schema, FileScanTask task,
-            LongPredicate deletedPositions) {
-        List<Record> surviving = new ArrayList<>();
-        forEachSurvivingRow(table, schema, task, deletedPositions, (row, position) -> surviving.add(row));
-        return surviving;
     }
 
     static void forEachSurvivingRow(Table table, Schema schema, FileScanTask task,
