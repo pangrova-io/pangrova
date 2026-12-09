@@ -92,7 +92,8 @@ class JdbcCompactionWorkerAuthorityTest extends ContainerTestBase {
         var group = new CompactionPlan.Group(0,
                 new CompactionPlan.Scope("b".repeat(64), "c".repeat(64), OptionalInt.of(0)),
                 "d".repeat(64), "input-inventory", 1, 10, 4096);
-        var page = new CompactionPlanPage(CompactionPlanPage.Cursor.start(plan), List.of(group), Optional.empty());
+        var next = new CompactionPlanPage.Cursor(plan, 1, Optional.of("next-input-inventory"));
+        var page = new CompactionPlanPage(CompactionPlanPage.Cursor.start(plan), List.of(group), Optional.of(next));
         var pages = new JdbcCompactionPageAuthority(dataSource);
         var issued = pages.issue(page).issued();
         assertTrue(unstartedEvidence(dataSource, run.runId()));
@@ -192,6 +193,75 @@ class JdbcCompactionWorkerAuthorityTest extends ContainerTestBase {
             assertEquals(retained, authority.stageEvidence(run.runId(), 0, 0, work.attempt().attemptId())
                     .orElseThrow());
         }
+        verifyContinuation(dataSource, run, page, work, worker, workerId, anchor.fencingToken(), stageReceipt);
+    }
+
+    private static void verifyContinuation(DataSource dataSource, ConnectorMaintenanceRun run,
+            CompactionPlanPage firstPage, CompactionStageCodec.Work firstWork, WorkerExecutionIdentity worker,
+            String workerId, long token, CompactionStage.Receipt firstReceipt) throws Exception {
+        // Simulate a normal Coordinator restart between fully drained pages.
+        // The exact successor cursor comes only from the reopened durable page.
+        var pages = new JdbcCompactionPageAuthority(dataSource);
+        var first = pages.load(firstPage.cursor()).orElseThrow();
+        assertEquals(Optional.of(List.of(firstReceipt)), first.settled());
+        var cursor = first.issued().page().next().orElseThrow();
+        var group = new CompactionPlan.Group(cursor.ordinal(), firstWork.attempt().group().scope(),
+                Sha256Digests.sha256Hex("second-inventory"), "second-inventory", 1, 12, 4096);
+        var page = new CompactionPlanPage(cursor, List.of(group), Optional.empty());
+        var issued = pages.issue(page).issued();
+        assertEquals(issued, new JdbcCompactionPageAuthority(dataSource).issue(page).issued());
+        var attempt = issued.attempts().get(0);
+        assertFalse(firstWork.attempt().attemptId().equals(attempt.attemptId()));
+        var work = new CompactionStageCodec.Work(firstWork.catalog(), firstWork.schemaName(),
+                firstWork.tableName(), cursor.ordinal(), attempt);
+        var request = request(work, worker, token);
+        var seal = CanonicalTaskAdmissionSeals.create(request);
+        String digest = Sha256Digests.sha256Hex(seal.getAttempt().toByteArray());
+        var event = new TaskStateEvent(new JournalEventContext(attempt.attemptId(), System.currentTimeMillis(), "leader"),
+                run.runId().toString(), request.getAttempt().getTaskId(), workerId, "SCHEDULED", 0, 0,
+                new TaskIssuance("worker", 8081, "coordinator-incarnation", token, seal.toByteArray(),
+                        null, null, new TaskIssuance.DrainIdentity(digest, false)));
+        var authority = new JdbcCompactionWorkerAuthority(dataSource);
+        assertTrue(authority.enroll(event, request.toByteArray()));
+        assertPageObservation(dataSource, run, new WorkerCompactionStatus.Page(1, 1, 1, 0, 0, false));
+        var receipt = new CompactionStage.Receipt(attempt.identity(), Sha256Digests.sha256Hex("second-output"),
+                "second-receipt", 1, 12);
+        try (var journal = new JdbcQueryStateJournal(dataSource,
+                new StateJournalConfig("JDBC", null, 50, 20, 24, 50_000))) {
+            var stageReport = CompactionStageCodec.stageReport(request, receipt);
+            var output = new TaskStateEvent.CompactionOutput(event.context().eventId(),
+                    receipt.outputInventorySha256(), receipt.receiptReference(),
+                    receipt.outputFiles(), receipt.outputBytes(), stageReport.toByteArray());
+            var terminal = new TaskStateEvent(
+                    new JournalEventContext(UUID.randomUUID(), System.currentTimeMillis(), "leader"),
+                    run.runId().toString(), request.getAttempt().getTaskId(), workerId, "FINISHED", 0, 1,
+                    null, new TaskStateEvent.ReportAuthority("coordinator-incarnation", token, output));
+            journal.appendTaskEventSync(terminal);
+            var reopened = new JdbcCompactionWorkerAuthority(dataSource);
+            var retained = reopened.stageEvidence(run.runId(), cursor.ordinal(), group.ordinal(),
+                    attempt.attemptId()).orElseThrow();
+            assertEquals(output, retained.output());
+            assertEquals(receipt, CompactionStageCodec.requireStageReport(request,
+                    TaskReport.parseFrom(retained.output().canonicalReport())));
+            var report = TaskReport.newBuilder().setAttempt(seal.getAttempt())
+                    .setState(TaskState.TASK_STATE_FINISHED)
+                    .setReportOrigin(TaskReportOrigin.TASK_REPORT_ORIGIN_WORKER_EXECUTED)
+                    .setExecutionDrainState(ExecutionDrainState.EXECUTION_DRAIN_STATE_WORKER_TASK_COMPLETED).build();
+            var compact = CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(report).toByteArray();
+            CanonicalExecutionDrainReports.decode(compact, seal.getAttempt());
+            journal.retainJoinedTaskDrain(run.runId().toString(), request.getAttempt().getTaskId(),
+                    "coordinator-incarnation", token, digest, compact);
+            assertTrue(reopened.original(run.runId(), cursor.ordinal(), group.ordinal(),
+                    attempt.attemptId()).orElseThrow().drained());
+        }
+        var recovered = new JdbcCompactionPageAuthority(dataSource);
+        var second = recovered.settleAfterDrains(issued, List.of(receipt));
+        assertEquals(Optional.of(List.of(receipt)), second.settled());
+        assertTrue(second.issued().page().next().isEmpty());
+        assertEquals(first, recovered.load(firstPage.cursor()).orElseThrow());
+        assertEquals(second, recovered.load(cursor).orElseThrow());
+        assertEquals(second, recovered.issue(page));
+        assertPageObservation(dataSource, run, new WorkerCompactionStatus.Page(1, 1, 1, 1, 1, true));
     }
 
     private static boolean unstartedEvidence(DataSource dataSource, UUID runId) throws Exception {

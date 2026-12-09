@@ -51,6 +51,13 @@ public final class JdbcCompactionPageAuthority implements CompactionPageAuthorit
             ORDER BY row_kind, group_ordinal
             """;
 
+    // The run row is locked before issuing or settling, so this bounded
+    // index-backed tail observation cannot race a different page admission.
+    private static final String LOAD_TAIL = """
+            SELECT page_content::text AS page_content, settled_at IS NOT NULL AS settled
+            FROM compaction_pages WHERE run_id=? ORDER BY page_ordinal DESC LIMIT 1
+            """;
+
     private static final String INSERT_PAGE = """
             INSERT INTO compaction_pages (run_id, page_ordinal, plan_fingerprint, cursor_token,
                     page_content, group_count) VALUES (?,?,?,?,?,?)
@@ -130,6 +137,7 @@ public final class JdbcCompactionPageAuthority implements CompactionPageAuthorit
                     conn.commit();
                     return state;
                 }
+                requireSettledPredecessor(conn, runId, page.cursor());
                 insertPage(conn, page);
                 List<CompactionStage.Attempt> attempts = new ArrayList<>(page.groups().size());
                 for (var group : page.groups()) {
@@ -203,6 +211,27 @@ public final class JdbcCompactionPageAuthority implements CompactionPageAuthorit
                 if (!MaintenanceRunState.RUNNING.name().equals(rs.getString("state"))) {
                     throw TableControlException.staleWrite(
                             "Compaction page requires a running maintenance lease: " + runId);
+                }
+            }
+        }
+    }
+
+    private static void requireSettledPredecessor(Connection conn, UUID runId,
+            CompactionPlanPage.Cursor requested) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(LOAD_TAIL)) {
+            ps.setObject(1, runId);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) {
+                    if (requested.ordinal() != 0) {
+                        throw TableControlException.staleWrite("Compaction issuance must start at its original cursor");
+                    }
+                    return;
+                }
+                var predecessor = CompactionPlanPageCodec.fromJson(rs.getString("page_content"));
+                if (!rs.getBoolean("settled")
+                        || predecessor.next().filter(requested::equals).isEmpty()) {
+                    throw TableControlException.staleWrite(
+                            "Compaction issuance requires the exact settled predecessor cursor");
                 }
             }
         }
