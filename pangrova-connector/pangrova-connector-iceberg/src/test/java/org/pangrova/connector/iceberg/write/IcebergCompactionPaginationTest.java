@@ -143,8 +143,7 @@ class IcebergCompactionPaginationTest {
         assertThat(settlements).hasSize(3);
         table.refresh();
         assertThat(table.currentSnapshot().snapshotId()).isEqualTo(before.snapshotId());
-        assertThat(maintenance.publish(plan, settlements::forEach, () -> {}))
-                .isEqualTo(new CompactionMaintenance.Publication(6, 3, false));
+        publishWithoutPartialVisibility(id, before.snapshotId(), maintenance, plan, settlements);
         table.refresh();
         assertThat(table.currentSnapshot().parentId()).isEqualTo(before.snapshotId());
         try (var rows = IcebergGenerics.read(table).build()) {
@@ -157,6 +156,27 @@ class IcebergCompactionPaginationTest {
             assertThat(newFiles).hasSize(3);
         }
         verifyOriginalReplay(id, table, before.snapshotId(), plan, limits, window, settlements);
+    }
+
+    private void publishWithoutPartialVisibility(TableIdentifier id, long before,
+            IcebergCompactionMaintenance maintenance, CompactionPlan plan,
+            List<CompactionMaintenance.Settlement> settlements) throws IOException {
+        // Preparing each settlement must not expose a partial SDK snapshot.
+        try (var observer = new HadoopCatalog(new Configuration(), warehouse.toString())) {
+            assertThat(maintenance.publish(plan, visitor -> {
+                for (var settlement : settlements) {
+                    visitor.accept(settlement);
+                    var visible = observer.loadTable(id);
+                    visible.refresh();
+                    assertThat(visible.currentSnapshot().snapshotId()).isEqualTo(before);
+                    try (var files = visible.newScan().planFiles()) {
+                        assertThat(files).hasSize(6);
+                    } catch (IOException failure) {
+                        throw new java.io.UncheckedIOException(failure);
+                    }
+                }
+            }, () -> {})).isEqualTo(new CompactionMaintenance.Publication(6, 3, false));
+        }
     }
 
     private void verifyOriginalReplay(TableIdentifier id, Table table, long before, CompactionPlan plan,

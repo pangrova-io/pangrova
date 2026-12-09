@@ -1,7 +1,6 @@
 package org.pangrova.connector.iceberg.write;
 
 import org.apache.iceberg.ContentFileParser;
-import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataOperations;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.FileFormat;
@@ -27,11 +26,9 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Base64;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalInt;
@@ -535,10 +532,14 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
         long snapshot = requireSnapshot(plan, table);
         var outputFormat = IcebergCompactionOutputPolicy.configuredFormat(table);
 
-        // Decode all input files from all groups across all pages
-        // Use file path as key to deduplicate DataFile objects across multiple settlements
-        Map<String, DataFile> oldDataFilesByPath = new HashMap<>();
-        Set<DataFile> newDataFiles = new HashSet<>();
+        // The official SDK rewrite owns its inventory. Feed each verified group into
+        // that one uncommitted update, retaining only the original canonical path
+        // identities for Pangrova's exact settlement count, not a duplicate file map.
+        var rewrite = table.newRewrite();
+        rewrite.validateFromSnapshot(currentSnapshot.snapshotId())
+                .dataSequenceNumber(currentSnapshot.sequenceNumber());
+        Set<String> oldPaths = new HashSet<>();
+        Set<String> newPaths = new HashSet<>();
         settlements.visit(settlement -> {
             requireAuthority.run();
             evidence.accept(settlement);
@@ -558,9 +559,12 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
                     var outputs = IcebergCompactionSettlementAccounting.verify(
                             table.spec(), tasks, group, receipt, outputFormat, requireAuthority);
                     for (var task : tasks) {
-                        oldDataFilesByPath.putIfAbsent(task.file().location(), task.file());
+                        var file = task.file();
+                        if (oldPaths.add(file.location())) rewrite.deleteFile(file);
                     }
-                    newDataFiles.addAll(outputs);
+                    for (var file : outputs) {
+                        if (newPaths.add(file.location())) rewrite.addFile(file);
+                    }
                 } catch (IOException failure) {
                     throw new UncheckedIOException("Iceberg input decode for publication failed", failure);
                 }
@@ -568,24 +572,20 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
         });
         requireAuthority.run();
 
-        Set<DataFile> oldDataFiles = new HashSet<>(oldDataFilesByPath.values());
         var proof = evidence.finish();
-        proof.requireInventory(oldDataFiles.size(), newDataFiles.size());
+        proof.requireInventory(oldPaths.size(), newPaths.size());
 
-        if (oldDataFiles.isEmpty() && newDataFiles.isEmpty()) {
+        if (oldPaths.isEmpty() && newPaths.isEmpty()) {
             return new Publication(0, 0, false);
         }
 
-        // Atomic commit
-        var rewrite = table.newRewrite();
+        // The first visibility change remains the original single SDK commit,
+        // after all pages and their exact inventory have been verified.
         rewrite.set(IcebergCompactionExecutor.COMPACTION_RUN, plan.run().runId().toString());
         rewrite.set(IcebergCompactionPublicationEvidence.PROPERTY, proof.sha256());
-        rewrite.validateFromSnapshot(currentSnapshot.snapshotId())
-                .dataSequenceNumber(currentSnapshot.sequenceNumber());
-        rewrite.rewriteFiles(oldDataFiles, Set.of(), newDataFiles, Set.of());
         rewrite.commit();
 
-        return new Publication(oldDataFiles.size(), newDataFiles.size(), false);
+        return new Publication(oldPaths.size(), newPaths.size(), false);
     }
 
     /**
