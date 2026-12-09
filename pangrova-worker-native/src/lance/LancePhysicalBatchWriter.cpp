@@ -17,6 +17,8 @@
 #include "engine/memory/ArrowBufferOwnership.h"
 #include "engine/memory/ColumnarMemoryPool.h"
 #include "velox/vector/DecodedVector.h"
+#include "velox/vector/FlatVector.h"
+#include "velox/vector/SelectivityVector.h"
 #include "velox/type/Timestamp.h"
 #include "engine/columnar/StorageLogicalTypeContract.h"
 #include "google/protobuf/io/coded_stream.h"
@@ -90,6 +92,141 @@ std::shared_ptr<arrow::RecordBatch> importWriteRows(
   return *imported;
 }
 
+// Only the original validated logical field tree can select an internal
+// timestamp transport representation. Ordinary BIGINT fields remain BIGINT.
+bool containsTimestamp(const substrait::Type& type) {
+  if (type.has_precision_timestamp() || type.has_precision_timestamp_tz()) return true;
+  if (type.has_list()) return containsTimestamp(type.list().type());
+  if (type.has_struct_()) {
+    for (const auto& child : type.struct_().types()) {
+      if (containsTimestamp(child)) return true;
+    }
+  }
+  return false;
+}
+
+// The current official physical V2.0 writer does not encode MAP. Keep an
+// entire MAP-containing column on its original path, rather than implying
+// that a successful Arrow metadata conversion qualifies its file format.
+bool containsMap(const substrait::Type& type) {
+  if (type.has_map()) return true;
+  if (type.has_list()) return containsMap(type.list().type());
+  if (type.has_struct_()) {
+    for (const auto& child : type.struct_().types()) {
+      if (containsMap(child)) return true;
+    }
+  }
+  return false;
+}
+
+using namespace facebook::velox;
+
+SelectivityVector visibleRows(const VectorPtr& vector, const SelectivityVector& active) {
+  SelectivityVector visible(vector->size(), false);
+  active.applyToSelected([&](vector_size_t row) {
+    if (!vector->isNullAt(row)) visible.setValid(row, true);
+  });
+  visible.updateBounds();
+  return visible;
+}
+
+template <typename Collection>
+SelectivityVector visibleElements(const Collection& collection,
+    const SelectivityVector& active, vector_size_t childSize) {
+  SelectivityVector visible(childSize, false);
+  active.applyToSelected([&](vector_size_t row) {
+    const auto offset = collection.offsetAt(row);
+    const auto count = collection.sizeAt(row);
+    if (offset < 0 || count < 0 || offset > childSize || count > childSize - offset) {
+      throw std::invalid_argument("Physical timestamp collection exceeds its original child values");
+    }
+    visible.setValidRange(offset, offset + count, true);
+  });
+  visible.updateBounds();
+  return visible;
+}
+
+// Encode only visible timestamp leaves in the already validated field tree.
+// All other leaves retain their original vectors and canonical C Data path.
+// Rebuilding a changed ROW/ARRAY preserves its null mask, offsets, sizes
+// and children; hidden leaf slots carry zero, never a visible invented value.
+// The internal BIGINT buffers have exactly the target Arrow timestamp unit.
+VectorPtr encodeNestedTimestamps(const VectorPtr& vector, const arrow::Field& target,
+    const substrait::Type& declared, const SelectivityVector& active,
+    facebook::velox::memory::MemoryPool* pool) {
+  if (!vector || active.size() > vector->size()) {
+    throw std::invalid_argument("Physical timestamp child shape differs from original vector");
+  }
+  if (!containsTimestamp(declared)) return vector;
+  if (declared.has_precision_timestamp() || declared.has_precision_timestamp_tz()) {
+    if (vector->typeKind() != TypeKind::TIMESTAMP) {
+      throw std::invalid_argument("Physical timestamp runtime type differs from allocated declaration");
+    }
+    const auto precision = declared.has_precision_timestamp()
+        ? declared.precision_timestamp().precision()
+        : declared.precision_timestamp_tz().precision();
+    const write::PhysicalTimestampEncoder encoder(target.type(), precision);
+    auto output = BaseVector::create<FlatVector<int64_t>>(BIGINT(), vector->size(), pool);
+    // Hidden values in a NULL ancestor or an unreferenced list slot have no
+    // logical timestamp. Initialize them without interpreting the source.
+    for (vector_size_t row = 0; row < vector->size(); ++row) output->set(row, 0);
+    if (active.hasSelections()) {
+      vector->loadedVector();
+      DecodedVector decoded(*vector, active);
+      active.applyToSelected([&](vector_size_t row) {
+        if (decoded.isNullAt(row)) {
+          output->setNull(row, true);
+        } else {
+          const auto value = decoded.valueAt<Timestamp>(row);
+          output->set(row, encoder.encode({value.getSeconds(), value.getNanos()}));
+        }
+      });
+    }
+    return output;
+  }
+
+  auto container = vector;
+  if (container->isLazy()) container = BaseVector::loadedVectorShared(container);
+  // Complex dictionary/constant encodings have no ordinary child offsets
+  // at their wrapper level. Materialize that same logical container once,
+  // as the existing canonical DML export does, before selecting its leaves.
+  if ((declared.has_struct_() && container->encoding() != VectorEncoding::Simple::ROW) ||
+      (declared.has_list() && container->encoding() != VectorEncoding::Simple::ARRAY)) {
+    container = BaseVector::copy(*container, pool);
+  }
+  const auto visible = visibleRows(container, active);
+  if (declared.has_struct_()) {
+    const auto* row = container->as<RowVector>();
+    if (!row || row->childrenSize() != static_cast<size_t>(declared.struct_().types_size()) ||
+        target.type()->num_fields() != declared.struct_().types_size()) {
+      throw std::invalid_argument("Physical timestamp ROW arity differs from allocation");
+    }
+    std::vector<VectorPtr> children;
+    std::vector<TypePtr> types;
+    for (int ordinal = 0; ordinal < target.type()->num_fields(); ++ordinal) {
+      auto child = encodeNestedTimestamps(row->childAt(ordinal), *target.type()->field(ordinal),
+          declared.struct_().types(ordinal), visible, pool);
+      types.push_back(child->type());
+      children.push_back(std::move(child));
+    }
+    return std::make_shared<RowVector>(pool, ROW(row->rowType()->names(), std::move(types)),
+        row->nulls(), row->size(), std::move(children));
+  }
+  if (declared.has_list()) {
+    const auto* array = container->as<ArrayVector>();
+    if (!array || target.type()->num_fields() != 1) {
+      throw std::invalid_argument("Physical timestamp ARRAY differs from allocation");
+    }
+    const auto elements = visibleElements(*array, visible, array->elements()->size());
+    auto child = encodeNestedTimestamps(array->elements(), *target.type()->field(0),
+        declared.list().type(), elements, pool);
+    auto type = ARRAY(child->type());
+    return std::make_shared<ArrayVector>(pool, std::move(type),
+        array->nulls(), array->size(), array->offsets(), array->sizes(), std::move(child));
+  }
+  throw std::invalid_argument("Physical timestamp field tree differs from allocation");
+}
+
 // Default canonical Velox C Data uses nanoseconds and has no timezone. The
 // SDK allocation can declare a different exact top-level unit; exporting
 // that value through an intermediate nanosecond buffer could overflow before
@@ -105,10 +242,15 @@ std::shared_ptr<arrow::RecordBatch> exportPhysicalRows(
     const std::shared_ptr<facebook::velox::memory::MemoryPool>& pool) {
   using namespace facebook::velox;
   std::vector<int> direct;
+  std::vector<int> nested;
   for (int column = 0; column < schema.num_fields(); ++column) {
     if (requiresDirectTimestamp(*schema.field(column))) direct.push_back(column);
+    else if (!containsMap(binding.columns(column).logical_type().substrait_type()) &&
+        containsTimestamp(binding.columns(column).logical_type().substrait_type())) {
+      nested.push_back(column);
+    }
   }
-  if (direct.empty()) {
+  if (direct.empty() && nested.empty()) {
     return write::bindPhysicalWriteMetadata(*importWriteRows(batch, pool.get()), schema);
   }
 
@@ -123,6 +265,7 @@ std::shared_ptr<arrow::RecordBatch> exportPhysicalRows(
   std::vector<TypePtr> types;
   std::vector<VectorPtr> children;
   size_t directIndex = 0;
+  size_t nestedIndex = 0;
   for (int column = 0; column < schema.num_fields(); ++column) {
     const auto& child = batch->childAt(column);
     if (directIndex < direct.size() && direct[directIndex] == column) {
@@ -152,8 +295,17 @@ std::shared_ptr<arrow::RecordBatch> exportPhysicalRows(
     }
     ordinaryIndices.push_back(column);
     names.push_back(batch->rowType()->nameOf(column));
-    types.push_back(child->type());
-    children.push_back(child);
+    if (nestedIndex < nested.size() && nested[nestedIndex] == column) {
+      ++nestedIndex;
+      auto encoded = encodeNestedTimestamps(child, *schema.field(column),
+          binding.columns(column).logical_type().substrait_type(),
+          SelectivityVector(batch->size()), pool.get());
+      types.push_back(encoded->type());
+      children.push_back(std::move(encoded));
+    } else {
+      types.push_back(child->type());
+      children.push_back(child);
+    }
   }
   if (!ordinaryIndices.empty()) {
     auto ordinary = std::make_shared<RowVector>(pool.get(),
@@ -166,7 +318,7 @@ std::shared_ptr<arrow::RecordBatch> exportPhysicalRows(
   }
   auto combined = arrow::RecordBatch::Make(arrow::schema(std::move(fields)),
       batch->size(), std::move(arrays));
-  auto rebound = write::bindPhysicalWriteMetadata(*combined, schema);
+  auto rebound = write::bindPhysicalWriteMetadata(*combined, schema, nested);
   // C Data buffers retain this task allocator until the SDK consumes their
   // actual ownership. The original scalar/metadata checks remain unchanged.
   return pangrova::memory::retainArrowBatch(rebound, arrowPool);

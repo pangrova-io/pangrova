@@ -42,8 +42,10 @@ class PaimonIndependentCompactionWireTest {
         S3SdkWireFixture.exercise(directory, "session-test", fixture -> {
             var storage = new S3FormatSdkWireIntegrationTest.OfficialS3(fixture);
             var coordinator = Files.createDirectory(directory.resolve("coordinator"));
+            Path workerTrust = directory.resolve("s3-wire-trust.jks");
+            fixture.wire().writeTrustStore(workerTrust, "test-fixture".toCharArray());
             PaimonSdkSessionTests.exerciseCompactionAdmission(db, coordinator, storage, fixture.wire().endpoint(),
-                    "us-west-1", directory.resolve("s3-wire-trust.jks"), () -> {});
+                    "us-west-1", workerTrust, () -> {});
         });
     }
 

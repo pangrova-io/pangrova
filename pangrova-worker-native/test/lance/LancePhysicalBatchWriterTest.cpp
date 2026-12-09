@@ -212,6 +212,124 @@ TEST_F(LancePhysicalWriteFixture, AllocatedTemporalColumnsUseTheirOwnExactPhysic
   EXPECT_EQ(us.Value(2), -1);
 }
 
+TEST_F(LancePhysicalWriteFixture, AllocatedNestedTemporalRowsAndArraysPreserveVisibleValues) {
+  auto allocation = config();
+  const auto uri = allocation.binding.files(0).opaque_location();
+  auto source = batch();
+  auto schemaInput = arrow::io::BufferReader::FromString(allocation.binding.physical_schema());
+  auto existing = arrow::ipc::RecordBatchStreamReader::Open(schemaInput).ValueOrDie();
+  auto fields = existing->schema()->fields();
+  const auto wallType = arrow::timestamp(arrow::TimeUnit::MILLI);
+  const auto instantType = arrow::timestamp(arrow::TimeUnit::MICRO, "UTC");
+  const auto seriesType = arrow::list(arrow::field("element", instantType, true));
+  const auto eventType = arrow::struct_({arrow::field("wall", wallType, true),
+      arrow::field("series", seriesType, true), arrow::field("count", arrow::int64(), true)});
+  fields.push_back(arrow::field("event", eventType, true,
+      arrow::key_value_metadata({"PARQUET:field_id"}, {"2"})));
+  auto* column = allocation.binding.add_columns();
+  column->set_field_id(2);
+  column->set_name("event");
+  column->set_nullable(true);
+  auto* logical = column->mutable_logical_type();
+  logical->set_canonical_sql("ROW(\"wall\" TIMESTAMP(3),\"series\" ARRAY(TIMESTAMP_TZ(6)),\"count\" BIGINT)");
+  auto* declared = logical->mutable_substrait_type()->mutable_struct_();
+  declared->set_nullability(substrait::Type::NULLABILITY_NULLABLE);
+  auto* wall = declared->add_types()->mutable_precision_timestamp();
+  wall->set_precision(3);
+  wall->set_nullability(substrait::Type::NULLABILITY_NULLABLE);
+  auto* list = declared->add_types()->mutable_list();
+  list->set_nullability(substrait::Type::NULLABILITY_NULLABLE);
+  auto* instant = list->mutable_type()->mutable_precision_timestamp_tz();
+  instant->set_precision(6);
+  instant->set_nullability(substrait::Type::NULLABILITY_NULLABLE);
+  declared->add_types()->mutable_i64()->set_nullability(substrait::Type::NULLABILITY_NULLABLE);
+  for (int ordinal = 0; ordinal < 3; ++ordinal) {
+    auto* name = logical->add_constraints();
+    name->set_name("field_name@" + std::to_string(ordinal));
+    name->set_string_value(eventType->field(ordinal)->name());
+  }
+  auto sink = arrow::io::BufferOutputStream::Create().ValueOrDie();
+  auto encoder = arrow::ipc::MakeStreamWriter(sink, arrow::schema(fields)).ValueOrDie();
+  ASSERT_TRUE(encoder->Close().ok());
+  allocation.binding.set_physical_schema(sink->Finish().ValueOrDie()->ToString());
+  *allocation.binding.mutable_physical_schema_checksum() = checksum(allocation.binding.physical_schema());
+
+  // Real C Data imports the exact SDK timestamp units into the existing
+  // Velox representation. Their far dates cannot pass through an int64
+  // nanosecond intermediate. A legitimate dictionary reorders the nested
+  // rows, including NULL leaf/list values. V2.0 does not encode NULL ROW
+  // parents, so the actual SDK fixture keeps those three parents present.
+  arrow::TimestampBuilder millis(wallType, arrow::default_memory_pool());
+  ASSERT_TRUE(millis.Append(10'000'000'000'123).ok());
+  ASSERT_TRUE(millis.AppendNull().ok());
+  ASSERT_TRUE(millis.Append(-1).ok());
+  arrow::TimestampBuilder micros(instantType, arrow::default_memory_pool());
+  ASSERT_TRUE(micros.Append(10'000'000'000'123'456).ok());
+  ASSERT_TRUE(micros.AppendNull().ok());
+  ASSERT_TRUE(micros.Append(-1).ok());
+  arrow::Int32Builder offsets;
+  ASSERT_TRUE(offsets.AppendValues({0, 2, 2, 3}).ok());
+  arrow::BooleanBuilder validity;
+  ASSERT_TRUE(validity.AppendValues(std::vector<bool>{true, false, true}).ok());
+  auto series = arrow::ListArray::FromArrays(seriesType, *offsets.Finish().ValueOrDie(),
+      *micros.Finish().ValueOrDie(), arrow::default_memory_pool(),
+      validity.Finish().ValueOrDie()->data()->buffers[1], 1).ValueOrDie();
+  arrow::Int64Builder counts;
+  ASSERT_TRUE(counts.AppendValues({7, 8, 9}).ok());
+  auto event = arrow::StructArray::Make(
+      {millis.Finish().ValueOrDie(), series, counts.Finish().ValueOrDie()}, eventType->fields()).ValueOrDie();
+  auto record = arrow::RecordBatch::Make(arrow::schema({fields.back()}), 3, {event});
+  ArrowArray incoming{};
+  ArrowSchema incomingSchema{};
+  ASSERT_TRUE(arrow::ExportRecordBatch(*record, &incoming, &incomingSchema).ok());
+  auto nested = std::dynamic_pointer_cast<RowVector>(
+      importFromArrowAsOwner(incomingSchema, incoming, pool_.get()));
+  ASSERT_NE(nested, nullptr);
+  auto indices = AlignedBuffer::allocate<vector_size_t>(3, pool_.get());
+  auto* rows = indices->asMutable<vector_size_t>();
+  rows[0] = 2;
+  rows[1] = 1;
+  rows[2] = 0;
+  auto reordered = BaseVector::wrapInDictionary(nullptr, indices, 3, nested->childAt(0));
+  auto names = output_type_->names();
+  auto types = output_type_->children();
+  names.push_back("c2");
+  types.push_back(reordered->type());
+  output_type_ = ROW(std::move(names), std::move(types));
+  auto children = source->children();
+  children.push_back(std::move(reordered));
+  auto input = std::make_shared<RowVector>(pool_.get(), output_type_, nullptr, 3, std::move(children));
+  LancePhysicalBatchWriter writer(pool_, output_type_, allocation);
+  writer.writeBatch(input);
+  const auto bytes = writer.finish();
+  proto::PhysicalFileWriteFragment fragment;
+  ASSERT_TRUE(fragment.ParseFromArray(bytes.data(), static_cast<int>(bytes.size())));
+  ASSERT_EQ(fragment.files_size(), 1);
+  EXPECT_EQ(fragment.input_rows(), 3);
+  EXPECT_EQ(fragment.files(0).physical_rows(), 3);
+  proto::FileSplitDetail detail;
+  detail.set_file_format(proto::FILE_FORMAT_LANCE);
+  detail.mutable_physical_file_scan()->set_physical_rows(3);
+  detail.mutable_physical_file_scan()->set_row_end(3);
+  const auto scan = detail.SerializeAsString();
+  LanceStorageContext storage(allocation.storageBinding);
+  std::unique_ptr<LanceCReader, decltype(&lance_ffi_reader_close)> reader(
+      lance_ffi_reader_open(storage.get(), uri.c_str(), 1,
+          reinterpret_cast<const uint8_t*>(scan.data()), scan.size(), fragment.files(0).size_bytes()),
+      lance_ffi_reader_close);
+  ASSERT_NE(reader, nullptr) << lance_ffi_last_error();
+  ArrowArray array{};
+  ArrowSchema schema{};
+  ASSERT_EQ(lance_ffi_reader_next(reader.get(), &array, &schema, 3), 1);
+  auto actual = arrow::ImportRecordBatch(&array, &schema).ValueOrDie();
+  ASSERT_EQ(actual->num_rows(), 3);
+  ASSERT_EQ(actual->num_columns(), 3);
+  const auto& output = actual->column(2);
+  for (int64_t row = 0; row < 3; ++row) {
+    EXPECT_TRUE(output->GetScalar(row).ValueOrDie()->Equals(*event->GetScalar(2 - row).ValueOrDie()));
+  }
+}
+
 // The physical decoder may rebase fixed-list primitive buffers, so use an
 // actual BOOLEAN page whose C ABI slices retain bitmap bit offsets.
 class LancePhysicalCopyMetricsTest : public LancePhysicalWriteFixture {
