@@ -29,6 +29,30 @@ class QueryLifecycleStateTest {
         assertThat(QueryLifecycleState.FINISHING.terminal()).isFalse();
     }
 
+    /** A waiter branches on three flags, so a state that contradicts them would hang or drop results. */
+    @Test
+    void stateFlagsStayCoherentAcrossTheCatalog() {
+        for (QueryLifecycleState state : QueryLifecycleState.values()) {
+            assertThat(state.unsuccessful())
+                    .as("unsuccessful outcome of %s", state)
+                    .isEqualTo(state.terminal() && state != QueryLifecycleState.FINISHED);
+            if (state.terminal()) {
+                assertThat(QueryLifecycleState.terminalStates())
+                        .as("terminal catalog membership of %s", state)
+                        .contains(state);
+            } else {
+                assertThat(QueryLifecycleState.terminalStates())
+                        .as("terminal catalog membership of %s", state)
+                        .doesNotContain(state);
+            }
+        }
+        assertThat(QueryLifecycleState.QUEUED.streamReadable()).isFalse();
+        assertThat(QueryLifecycleState.PLANNING.streamReadable()).isFalse();
+        assertThat(QueryLifecycleState.SCHEDULING.streamReadable()).isFalse();
+        assertThat(QueryLifecycleState.RUNNING.streamReadable()).isTrue();
+        assertThat(QueryLifecycleState.FINISHING.streamReadable()).isTrue();
+    }
+
     /** The wire contract is exact; a lowercase spelling is a peer defect, not a state to accept. */
     @Test
     void aStateOutsideTheContractResolvesToNothing() {

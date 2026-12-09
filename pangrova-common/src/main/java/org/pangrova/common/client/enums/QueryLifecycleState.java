@@ -14,31 +14,46 @@ import java.util.stream.Collectors;
  * not depend on; this catalog is the client-visible projection of that contract. A constant's name is
  * its wire value, so a waiter cannot compare against a spelling the server never sends, and a state the
  * Coordinator adds becomes a resolved value rather than an unclassified string.</p>
+ *
+ * <p>State properties are constructor arguments rather than switches over {@code this}: javac compiles
+ * an enum switch into a synthetic nested holder whose initialization reads this enum's constants, so a
+ * switch reachable from the static catalog below would make class initialization fail whenever the
+ * holder is initialized first.</p>
  */
 public enum QueryLifecycleState {
 
     /** Accepted and waiting for scheduling. */
-    QUEUED,
+    QUEUED(false, false, false),
     /** Being planned. */
-    PLANNING,
+    PLANNING(false, false, false),
     /** Assigning stages and tasks to workers. */
-    SCHEDULING,
+    SCHEDULING(false, false, false),
     /** Executing. */
-    RUNNING,
+    RUNNING(false, true, false),
     /** Executing has ended and results are being finalized. */
-    FINISHING,
+    FINISHING(false, true, false),
     /** Completed successfully. */
-    FINISHED,
+    FINISHED(true, true, false),
     /** Ended with an error. */
-    FAILED,
+    FAILED(true, false, true),
     /** Ended by cancellation. */
-    CANCELLED;
+    CANCELLED(true, false, true);
 
     private static final Map<String, QueryLifecycleState> BY_NAME = Arrays.stream(values())
             .collect(Collectors.toUnmodifiableMap(Enum::name, Function.identity()));
     private static final Set<QueryLifecycleState> TERMINAL = Arrays.stream(values())
             .filter(QueryLifecycleState::terminal)
             .collect(Collectors.toUnmodifiableSet());
+
+    private final boolean terminal;
+    private final boolean streamReadable;
+    private final boolean unsuccessful;
+
+    QueryLifecycleState(boolean terminal, boolean streamReadable, boolean unsuccessful) {
+        this.terminal = terminal;
+        this.streamReadable = streamReadable;
+        this.unsuccessful = unsuccessful;
+    }
 
     /** The states after which no further transition is possible. */
     public static Set<QueryLifecycleState> terminalStates() {
@@ -52,7 +67,7 @@ public enum QueryLifecycleState {
 
     /** Whether the query ended without producing a successful result. */
     public boolean unsuccessful() {
-        return this == FAILED || this == CANCELLED;
+        return unsuccessful;
     }
 
     /**
@@ -62,15 +77,12 @@ public enum QueryLifecycleState {
      * client that waited for {@code FINISHED} would serialize result consumption after finalization.</p>
      */
     public boolean streamReadable() {
-        return this == RUNNING || this == FINISHING || this == FINISHED;
+        return streamReadable;
     }
 
     /** Whether no further transition is possible, so a wait loop must stop observing. */
     public boolean terminal() {
-        return switch (this) {
-            case FINISHED, FAILED, CANCELLED -> true;
-            case QUEUED, PLANNING, SCHEDULING, RUNNING, FINISHING -> false;
-        };
+        return terminal;
     }
 
     /**
