@@ -18,6 +18,7 @@ import org.apache.iceberg.types.Types;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalInt;
+import java.util.function.IntSupplier;
 
 /**
  * Bidirectional type mapper between Apache Iceberg types and Pangrova's
@@ -32,6 +33,14 @@ public final class IcebergTypeMapper {
      * Presence of this property marks a {@code list(float/double)} column as a vector column.
      */
     public static final String VECTOR_DIMENSION_KEY_PREFIX = "pangrova.vector.dimension.";
+
+    /** Planner's canonical declaration for ARRAY element types. */
+    public static final String ARRAY_ELEMENT_KEY_PREFIX = "pangrova.array.element.";
+
+    /** Column-owned logical declaration options maintained with the SDK schema. */
+    public static List<String> columnPropertyPrefixes() {
+        return List.of(ARRAY_ELEMENT_KEY_PREFIX, VECTOR_DIMENSION_KEY_PREFIX);
+    }
 
     /** Default precision when mapping a precision-less Pangrova DECIMAL to Iceberg. */
     private static final int DEFAULT_DECIMAL_PRECISION = 38;
@@ -372,38 +381,40 @@ public final class IcebergTypeMapper {
     }
 
     /**
-     * Converts a parameterized RowType (STRUCT) to an Iceberg StructType for the DDL/write path.
-     * Recursively handles nested complex types (STRUCT, ARRAY, MAP).
-     */
-    public static Types.StructType toIcebergTypeFromParameterized(
-            RowType rowType, int startFieldId) {
-        List<Types.NestedField> fields = new java.util.ArrayList<>();
-        for (int i = 0; i < rowType.fields().size(); i++) {
-            RowField rf = rowType.fields().get(i);
-            int fieldId = startFieldId + i;
-            Type icebergFieldType = toIcebergTypeFromParameterizedType(rf.type(), fieldId * 100);
-            fields.add(Types.NestedField.optional(fieldId, rf.name(), icebergFieldType));
-        }
-        return Types.StructType.of(fields);
-    }
-
-    /**
-     * Converts a parameterized type to Iceberg Type, recursively handling STRUCT/ARRAY/MAP.
+     * Converts one complete declared type with unique temporary field IDs.
+     * CREATE and ALTER delegate final immutable ID allocation to the Iceberg SDK.
+     *
+     * @param paramType the complete Pangrova declaration
+     * @param nextFieldId the caller's temporary nested field allocator
+     * @return the exact SDK type
      */
     public static Type toIcebergTypeFromParameterizedType(
-            org.pangrova.types.Type paramType, int baseFieldId) {
+            org.pangrova.types.Type paramType, IntSupplier nextFieldId) {
         if (paramType instanceof RowType rowType) {
-            return toIcebergTypeFromParameterized(rowType, baseFieldId);
-        } else if (paramType instanceof ArrayType arrayType) {
-            Type elementIceberg = toIcebergTypeFromParameterizedType(arrayType.elementType(), baseFieldId + 1);
-            return Types.ListType.ofOptional(baseFieldId, elementIceberg);
-        } else if (paramType instanceof MapType mapType) {
-            Type keyIceberg = toIcebergTypeFromParameterizedType(mapType.keyType(), baseFieldId + 1);
-            Type valIceberg = toIcebergTypeFromParameterizedType(mapType.valueType(), baseFieldId + 2);
-            return Types.MapType.ofOptional(baseFieldId, baseFieldId + 1000, keyIceberg, valIceberg);
+            List<Types.NestedField> fields = new java.util.ArrayList<>();
+            for (RowField field : rowType.fields()) {
+                int id = nextFieldId.getAsInt();
+                fields.add(Types.NestedField.optional(id, field.name(),
+                        toIcebergTypeFromParameterizedType(field.type(), nextFieldId)));
+            }
+            return Types.StructType.of(fields);
         }
-        PangrovaType at = PangrovaTypeConverter.toPangrovaType(paramType);
-        return toIcebergType(at);
+        if (paramType instanceof ArrayType arrayType) {
+            int elementId = nextFieldId.getAsInt();
+            return Types.ListType.ofOptional(elementId,
+                    toIcebergTypeFromParameterizedType(arrayType.elementType(), nextFieldId));
+        }
+        if (paramType instanceof MapType mapType) {
+            int keyId = nextFieldId.getAsInt();
+            int valueId = nextFieldId.getAsInt();
+            Type key = toIcebergTypeFromParameterizedType(mapType.keyType(), nextFieldId);
+            Type value = toIcebergTypeFromParameterizedType(mapType.valueType(), nextFieldId);
+            return Types.MapType.ofOptional(keyId, valueId, key, value);
+        }
+        if (paramType instanceof DecimalType decimal) {
+            return Types.DecimalType.of(decimal.precision(), decimal.scale());
+        }
+        return toIcebergType(PangrovaTypeConverter.toPangrovaType(paramType));
     }
 
     private static IllegalArgumentException unsupported(String domain, String typeName) {

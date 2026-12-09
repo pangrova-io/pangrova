@@ -14,6 +14,7 @@ import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.BigIntVector;
 import org.apache.arrow.vector.VarBinaryVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.arrow.vector.ipc.ArrowStreamReader;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -21,6 +22,8 @@ import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.client.exception.PangrovaClientException;
 import org.pangrova.common.client.exception.PangrovaProtocolException;
 import org.pangrova.common.client.exception.PangrovaServerException;
+import org.pangrova.common.client.metadata.DatasetPage;
+import org.pangrova.common.client.metadata.DatasetRangeCheckpoint;
 import org.pangrova.common.client.metadata.DatasetRangeRequest;
 import org.pangrova.common.client.metadata.DatasetVersionId;
 import org.pangrova.common.client.metadata.DatasetVersionStatus;
@@ -38,9 +41,13 @@ import org.pangrova.testing.testkit.security.TestTlsAuthority;
 import org.pangrova.transport.client.ColumnDescriptor;
 import org.pangrova.transport.client.security.ResultTransportSecurity;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.nio.channels.Channels;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
@@ -124,6 +131,157 @@ class DatasetReadClientFlightTest {
             assertThat(fixture.flightCalls).hasValue(1);
             assertThat(fixture.alternateMetadata).hasValue(1);
             assertThat(fixture.alternateDatasetOrStatus).hasValue(0);
+            assertThat(fixture.active.get()).isNull();
+        }
+    }
+
+    @Test
+    void exactRangeExportsNativeArrowIpcAndRetiresOriginalReadBeforeReturn() throws Exception {
+        try (var fixture = new Fixture(3); var rest = fixture.client(false)) {
+            var request = range();
+            var bytes = new ByteArrayOutputStream();
+            try (var output = Channels.newChannel(bytes)) {
+                assertThat(rest.trainingDatasets().exportRangeArrowIpc(request, output, TIMEOUT)).isEqualTo(3);
+                assertThat(output.isOpen()).isTrue();
+                assertThat(fixture.active.get()).isNull();
+                assertThat(fixture.statusCalls).hasValue(1);
+                assertThat(fixture.closeCalls).hasValue(1);
+            }
+            assertIpcPayload(bytes.toByteArray());
+            assertThat(fixture.openRequests).containsExactly(expectedRange(request));
+            assertThat(fixture.flightCalls).hasValue(1);
+        }
+    }
+
+    @Test
+    void retainedSnapshotExportsNativeArrowIpcWithOnlyObservedRows() throws Exception {
+        try (var fixture = new Fixture(3); var rest = fixture.client(false)) {
+            var published = status(DatasetReadStrategy.SNAPSHOT, Instant.now().plusSeconds(60));
+            var bytes = new ByteArrayOutputStream();
+            try (var output = Channels.newChannel(bytes)) {
+                assertThat(rest.trainingDatasets().exportSnapshotArrowIpc(published, output, TIMEOUT)).isEqualTo(3);
+                assertThat(output.isOpen()).isTrue();
+                assertThat(fixture.active.get()).isNull();
+                assertThat(fixture.statusCalls).hasValue(1);
+                assertThat(fixture.closeCalls).hasValue(1);
+            }
+            assertThat(published.rowCount()).isNull();
+            assertIpcPayload(bytes.toByteArray());
+            assertThat(fixture.openPaths).containsExactly(
+                    "/v1/training-datasets/lake/training/samples/versions/7/open-snapshot");
+            assertThat(fixture.flightCalls).hasValue(1);
+        }
+    }
+
+    private static void assertIpcPayload(byte[] bytes) throws IOException {
+        try (var allocator = new RootAllocator(16L * 1024 * 1024);
+                var reader = new ArrowStreamReader(new ByteArrayInputStream(bytes), allocator)) {
+            var values = new ArrayList<Long>();
+            var payloads = new ArrayList<byte[]>();
+            while (reader.loadNextBatch()) {
+                var root = reader.getVectorSchemaRoot();
+                var ids = (BigIntVector) root.getVector(0);
+                var binary = (VarBinaryVector) root.getVector(1);
+                for (int row = 0; row < root.getRowCount(); row++) {
+                    values.add(ids.get(row));
+                    payloads.add(binary.get(row));
+                }
+            }
+            assertThat(reader.getVectorSchemaRoot().getSchema().getFields())
+                    .extracting(org.apache.arrow.vector.types.pojo.Field::getName).containsExactlyElementsOf(COLUMNS);
+            assertThat(values).containsExactly(41L, 42L, 43L);
+            assertThat(payloads.get(0)).containsExactly(1);
+            assertThat(payloads.get(1)).isNull();
+            assertThat(payloads.get(2)).containsExactly(3);
+        }
+    }
+
+    @Test
+    void logicalRangeStreamsTwoActualFlightPagesInImmutableOrdinalOrder() throws Exception {
+        try (var fixture = new Fixture(3); var rest = fixture.client(false)) {
+            var request = logicalRange();
+            try (var cursor = rest.trainingDatasets().openLogicalRange(request, TIMEOUT)) {
+                assertThat(cursor.range()).isEqualTo(request);
+                assertThat(cursor.columns()).extracting(ColumnDescriptor::name).containsExactlyElementsOf(COLUMNS);
+                assertThat(fixture.plannedRequests).hasSize(1);
+                var ordinals = new ArrayList<Long>();
+                var values = new ArrayList<Long>();
+                while (cursor.next()) {
+                    ordinals.add(cursor.ordinal());
+                    values.add((Long) cursor.value(0));
+                }
+                assertThat(ordinals).containsExactly(100L, 101L, 102L, 103L, 104L, 105L);
+                assertThat(values).containsExactly(41L, 42L, 43L, 41L, 42L, 43L);
+                assertThat(cursor.complete()).isTrue();
+                assertThat(cursor.next()).isFalse();
+            }
+            var remainder = new DatasetRangeRequest(request.versionStatus(), STOP, request.stop(), COLUMNS);
+            assertThat(fixture.plannedRequests).containsExactly(expectedRange(request), expectedRange(remainder));
+            assertThat(fixture.openRequests).containsExactly(expectedRange(
+                    new DatasetRangeRequest(request.versionStatus(), START, STOP, COLUMNS)), expectedRange(remainder));
+            assertThat(fixture.flightCalls).hasValue(2);
+            assertThat(fixture.statusCalls).hasValue(2);
+            assertThat(fixture.closeCalls).hasValue(2);
+            assertThat(fixture.overlapCalls).hasValue(0);
+            assertThat(fixture.active.get()).isNull();
+        }
+    }
+
+    @Test
+    void confirmedApplicationCheckpointReopensOnlyRemainingActualFlightRows() throws Exception {
+        try (var fixture = new Fixture(3); var rest = fixture.client(false)) {
+            var request = logicalRange();
+            var checkpoint = DatasetRangeCheckpoint.begin(request);
+            try (var cursor = rest.trainingDatasets().openLogicalRange(request, TIMEOUT)) {
+                for (long ordinal = START; ordinal < STOP; ordinal++) {
+                    assertThat(cursor.next()).isTrue();
+                    assertThat(cursor.ordinal()).isEqualTo(ordinal);
+                    assertThat(cursor.value(0)).isEqualTo(41L + ordinal - START);
+                    checkpoint = checkpoint.advance(ordinal, ordinal + 1);
+                }
+            }
+            assertThat(fixture.plannedRequests).hasSize(1);
+            assertThat(fixture.closeCalls).hasValue(1);
+            Path persisted = Files.createTempFile(certificates, "dataset-checkpoint", ".json");
+            Files.writeString(persisted, DatasetRangeCheckpointCodec.encode(checkpoint));
+
+            var restored = DatasetRangeCheckpointCodec.decode(Files.readString(persisted), request);
+            var remainder = restored.remainingRequest(request).orElseThrow();
+            var ordinals = new ArrayList<Long>();
+            var values = new ArrayList<Long>();
+            try (var cursor = rest.trainingDatasets().openLogicalRange(remainder, TIMEOUT)) {
+                while (cursor.next()) {
+                    ordinals.add(cursor.ordinal());
+                    values.add((Long) cursor.value(0));
+                    restored = restored.advance(cursor.ordinal(), cursor.ordinal() + 1);
+                }
+            }
+            assertThat(restored.complete()).isTrue();
+            assertThat(ordinals).containsExactly(103L, 104L, 105L);
+            assertThat(values).containsExactly(41L, 42L, 43L);
+            assertThat(fixture.plannedRequests).containsExactly(expectedRange(request), expectedRange(remainder));
+            assertThat(fixture.openRequests).hasSize(2);
+            assertThat(fixture.closeCalls).hasValue(2);
+            assertThat(fixture.flightCalls).hasValue(2);
+            assertThat(fixture.overlapCalls).hasValue(0);
+            assertThat(fixture.active.get()).isNull();
+        }
+    }
+
+    @Test
+    void logicalRangeEarlyConsumerCloseDoesNotPlanLaterPages() throws Exception {
+        try (var fixture = new Fixture(3); var rest = fixture.client(false)) {
+            var request = logicalRange();
+            try (var cursor = rest.trainingDatasets().openLogicalRange(request, TIMEOUT)) {
+                assertThat(cursor.next()).isTrue();
+                assertThat(cursor.ordinal()).isEqualTo(START);
+                assertThat(cursor.value(0)).isEqualTo(41L);
+                assertThat(cursor.complete()).isFalse();
+            }
+            assertThat(fixture.plannedRequests).containsExactly(expectedRange(request));
+            assertThat(fixture.openRequests).hasSize(1);
+            assertThat(fixture.closeCalls).hasValue(1);
+            assertThat(fixture.flightCalls).hasValue(1);
             assertThat(fixture.active.get()).isNull();
         }
     }
@@ -341,11 +499,20 @@ class DatasetReadClientFlightTest {
                 START, STOP, COLUMNS);
     }
 
+    private static DatasetRangeRequest logicalRange() {
+        return new DatasetRangeRequest(status(DatasetReadStrategy.MATERIALIZED, Instant.now().plusSeconds(60),
+                STOP + 3), START, STOP + 3, COLUMNS);
+    }
+
     private static DatasetVersionStatus status(DatasetReadStrategy strategy, Instant expires) {
+        return status(strategy, expires, STOP);
+    }
+
+    private static DatasetVersionStatus status(DatasetReadStrategy strategy, Instant expires, long count) {
         boolean materialized = strategy == DatasetReadStrategy.MATERIALIZED;
         return new DatasetVersionStatus(ID, DatasetVersionState.PUBLISHED, strategy,
                 materialized ? DatasetReadCapability.MATERIALIZED_RANGE : DatasetReadCapability.SNAPSHOT_SQL,
-                DIGEST, DIGEST, COLUMNS, materialized ? STOP : null,
+                DIGEST, DIGEST, COLUMNS, materialized ? count : null,
                 materialized ? DatasetVersionStatus.MATERIALIZED_ORDER_VERSION : null,
                 materialized ? 0 : null, expires.toEpochMilli(), materialized ? "generation" : null,
                 materialized ? "job" : null, List.of(new SourceVersion("lake.raw.samples", "ICEBERG", "1")));
@@ -368,6 +535,7 @@ class DatasetReadClientFlightTest {
         private final AtomicInteger alternateMetadata = new AtomicInteger();
         private final AtomicInteger alternateDatasetOrStatus = new AtomicInteger();
         private final CountDownLatch cancelled = new CountDownLatch(1);
+        private final List<JsonNode> plannedRequests = new CopyOnWriteArrayList<>();
         private final List<JsonNode> openRequests = new CopyOnWriteArrayList<>();
         private final List<String> openPaths = new CopyOnWriteArrayList<>();
         private final FlightServer flight;
@@ -429,6 +597,15 @@ class DatasetReadClientFlightTest {
             assertThat(exchange.getRequestMethod()).isEqualTo("POST");
             String path = exchange.getRequestURI().getPath();
             JsonNode body = JsonMapperFactory.reader().readTree(exchange.getRequestBody());
+            if (path.endsWith("/next-page")) {
+                // The actual consumer must release its joined prior page before the next plan.
+                assertThat(active.get()).isNull();
+                plannedRequests.add(body);
+                long end = Math.min(body.get("start").longValue() + rows, body.get("stop").longValue());
+                send(exchange, 200, Map.of("range", body, "pageStop", end,
+                        "fullObjectBytes", DatasetPage.MAX_FULL_OBJECT_BYTES, "objectCount", 1));
+                return;
+            }
             openRequests.add(body);
             openPaths.add(path);
             var read = new Read(UUID.randomUUID().toString());

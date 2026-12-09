@@ -19,15 +19,18 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
 /**
  * Iceberg implementation of {@link SnapshotAwareMetadata}.
  *
  * <p>Computes file-level diffs between two Iceberg snapshots by scanning
- * data manifests at each snapshot and computing set differences. When the
+ * data manifests at each snapshot, reusing common immutable manifest reads, and
+ * computing set differences. When the
  * starting snapshot has been expired, throws {@link SnapshotExpiredException}.</p>
  */
 public final class IcebergSnapshotAwareMetadata implements SnapshotAwareMetadata {
@@ -134,16 +137,16 @@ public final class IcebergSnapshotAwareMetadata implements SnapshotAwareMetadata
         Table table = loadTable();
         SnapshotRelation lineage = relation(table, fromSnapshotId, toSnapshotId);
         if (lineage != SnapshotRelation.LEFT_ANCESTOR) return SnapshotAdvance.noAdvance(lineage);
-        var from = collectDataFiles(table, fromSnapshotId);
-        var target = collectDataFiles(table, toSnapshotId);
-        return new SnapshotAdvance(lineage, sortedFiles(target), SnapshotFileDelta.between(from, target));
+        var inventory = inventoryPair(table, fromSnapshotId, toSnapshotId);
+        return new SnapshotAdvance(lineage, sortedFiles(inventory.target()),
+                SnapshotFileDelta.between(inventory.base(), inventory.target()));
     }
 
     @Override
     public SnapshotFileDelta diffFiles(String fromSnapshotId, String toSnapshotId) {
         Table table = loadTable();
-        return SnapshotFileDelta.between(
-                collectDataFiles(table, fromSnapshotId), collectDataFiles(table, toSnapshotId));
+        var inventory = inventoryPair(table, fromSnapshotId, toSnapshotId);
+        return SnapshotFileDelta.between(inventory.base(), inventory.target());
     }
 
     private static Map<String, SnapshotDataFile> collectDataFiles(Table table, String snapshotId) {
@@ -161,27 +164,93 @@ public final class IcebergSnapshotAwareMetadata implements SnapshotAwareMetadata
         Map<String, SnapshotDataFile> files = new LinkedHashMap<>();
         var specs = table.specs();
         for (ManifestFile manifest : snapshot.dataManifests(table.io())) {
-            IcebergManifestCompatibility.requireManifest(specs, manifest);
-            try (CloseableIterable<DataFile> reader =
-                         ManifestFiles.read(manifest, table.io(), specs)) {
-                for (DataFile dataFile : reader) {
-                    String path = dataFile.path().toString();
-                    if (requestedPaths != null && !requestedPaths.contains(path)) continue;
-                    SnapshotDataFile previous = files.put(path, new SnapshotDataFile(
-                            path, dataFile.recordCount(), dataFile.fileSizeInBytes(),
-                            dataFile.format().name().toLowerCase(java.util.Locale.ROOT)));
-                    if (previous != null) {
-                        throw new IllegalStateException(
-                                "Duplicate data file in snapshot " + snapshotId + ": " + path);
-                    }
-                }
-            } catch (Exception e) {
-                throw new IllegalStateException(
-                        "Failed to read complete snapshot " + snapshotId
-                                + " manifest " + manifest.path(), e);
-            }
+            readManifest(table, specs, manifest, snapshotId, requestedPaths,
+                    file -> addFile(files, file, snapshotId));
         }
         return Map.copyOf(files);
+    }
+
+    private record InventoryPair(Map<String, SnapshotDataFile> base, Map<String, SnapshotDataFile> target) {}
+
+    /**
+     * Keep both complete inventories (required by the diff contract) while decoding an
+     * unchanged official manifest only once. Non-equivalent declarations stay independent.
+     */
+    private static InventoryPair inventoryPair(Table table, String baseId, String targetId) {
+        if (baseId == null || targetId == null) {
+            return new InventoryPair(collectDataFiles(table, baseId), collectDataFiles(table, targetId));
+        }
+        validateSnapshotExists(table, baseId);
+        validateSnapshotExists(table, targetId);
+        var baseManifests = table.snapshot(Long.parseLong(baseId)).dataManifests(table.io());
+        var targetManifests = table.snapshot(Long.parseLong(targetId)).dataManifests(table.io());
+        var remaining = new LinkedHashMap<String, ManifestFile>();
+        for (var manifest : targetManifests) {
+            if (remaining.putIfAbsent(manifest.path(), manifest) != null) {
+                // Preserve the existing complete-inventory validation instead of collapsing
+                // repeated declarations into one path.
+                return new InventoryPair(collectDataFiles(table, baseId), collectDataFiles(table, targetId));
+            }
+        }
+        var specs = table.specs();
+        var base = new LinkedHashMap<String, SnapshotDataFile>();
+        var target = new LinkedHashMap<String, SnapshotDataFile>();
+        for (var manifest : baseManifests) {
+            var other = remaining.get(manifest.path());
+            if (other != null && sameReadMetadata(manifest, other)) {
+                IcebergManifestCompatibility.requireManifest(specs, other);
+                readManifest(table, specs, manifest, baseId, null, file -> {
+                    addFile(base, file, baseId);
+                    addFile(target, file, targetId);
+                });
+                remaining.remove(manifest.path());
+            } else {
+                readManifest(table, specs, manifest, baseId, null, file -> addFile(base, file, baseId));
+            }
+        }
+        for (var manifest : remaining.values()) {
+            readManifest(table, specs, manifest, targetId, null, file -> addFile(target, file, targetId));
+        }
+        return new InventoryPair(Map.copyOf(base), Map.copyOf(target));
+    }
+
+    /** Only reuse an immutable SDK declaration with the same manifest-reader metadata. */
+    private static boolean sameReadMetadata(ManifestFile left, ManifestFile right) {
+        return left.path().equals(right.path())
+                && left.length() == right.length()
+                && left.partitionSpecId() == right.partitionSpecId()
+                && left.content() == right.content()
+                && left.sequenceNumber() == right.sequenceNumber()
+                && left.minSequenceNumber() == right.minSequenceNumber()
+                && Objects.equals(left.snapshotId(), right.snapshotId())
+                && Objects.equals(left.firstRowId(), right.firstRowId())
+                && Objects.equals(left.keyMetadata(), right.keyMetadata())
+                && left.formatVersion() == right.formatVersion()
+                // New per-manifest deletion overlays can change which entries are visible.
+                && left.manifestDeletionVector() == null && right.manifestDeletionVector() == null;
+    }
+
+    private static void readManifest(Table table, Map<Integer, org.apache.iceberg.PartitionSpec> specs,
+            ManifestFile manifest, String snapshotId, Set<String> requestedPaths, Consumer<SnapshotDataFile> consumer) {
+        IcebergManifestCompatibility.requireManifest(specs, manifest);
+        try (CloseableIterable<DataFile> reader = ManifestFiles.read(manifest, table.io(), specs)) {
+            for (DataFile dataFile : reader) {
+                String path = dataFile.path().toString();
+                if (requestedPaths != null && !requestedPaths.contains(path)) continue;
+                consumer.accept(new SnapshotDataFile(path, dataFile.recordCount(), dataFile.fileSizeInBytes(),
+                        dataFile.format().name().toLowerCase(java.util.Locale.ROOT)));
+            }
+        } catch (Exception e) {
+            throw new IllegalStateException(
+                    "Failed to read complete snapshot " + snapshotId + " manifest " + manifest.path(), e);
+        }
+    }
+
+    private static void addFile(Map<String, SnapshotDataFile> files, SnapshotDataFile file, String snapshotId) {
+        if (files.put(file.path(), file) != null) {
+            throw new IllegalStateException(
+                    "Duplicate data file in snapshot " + snapshotId + ": " + file.path());
+        }
     }
 
     private static void validateSnapshotExists(Table table, String snapshotId) {

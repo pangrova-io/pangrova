@@ -40,11 +40,19 @@ final class DatasetTransport {
         return exchange(DatasetHttpOperation.PAGE, current(), "/v1/training-datasets/next-page", body, timeout);
     }
 
+    byte[] page(Object body, QueryObservation observation) {
+        return exchange(DatasetHttpOperation.PAGE, current(), "/v1/training-datasets/next-page", body,
+                bounded(observation));
+    }
+
     byte[] open(EndpointSelector.Selection selected, String path, Object body, QueryObservation observation) {
+        return exchange(DatasetHttpOperation.OPEN, selected, path, body, bounded(observation));
+    }
+
+    private Duration bounded(QueryObservation observation) {
         long remaining = Math.max(1, observation.deadlineEpochMillis() - System.currentTimeMillis());
         Duration budget = Duration.ofMillis(remaining);
-        return exchange(DatasetHttpOperation.OPEN, selected, path, body, timeout.compareTo(budget) < 0 ? timeout
-                : budget);
+        return timeout.compareTo(budget) < 0 ? timeout : budget;
     }
 
     void close(EndpointSelector.Selection selected, String readId) {

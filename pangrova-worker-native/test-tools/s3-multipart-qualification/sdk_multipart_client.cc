@@ -6,11 +6,81 @@
 #include <stdexcept>
 #include <vector>
 
+#ifdef PANGROVA_S3_QUALIFY_NATIVE_READBACK
+#include "pangrova_fs_ffi.h"
+#include "pangrova/protocol/v2/task.pb.h"
+#include <algorithm>
+#include <memory>
+#endif
+
 using pangrova::resource::NativeMultipartTarget;
 using pangrova::resource::NativeMultipartTransfer;
 using pangrova::resource::S3SdkMultipartClient;
 
 namespace {
+#ifdef PANGROVA_S3_QUALIFY_NATIVE_READBACK
+class FilesystemRuntime final {
+ public:
+  FilesystemRuntime() {
+    if (pangrova_fs_abi_version() != PANGROVA_FS_ABI_VERSION ||
+        pangrova_fs_runtime_init() != PANGROVA_FS_OK) {
+      throw std::runtime_error("Expected pinned Native filesystem runtime");
+    }
+  }
+  ~FilesystemRuntime() { pangrova_fs_runtime_shutdown(); }
+  FilesystemRuntime(const FilesystemRuntime&) = delete;
+  FilesystemRuntime& operator=(const FilesystemRuntime&) = delete;
+};
+
+void qualifyOriginal(const std::string& endpoint, const NativeMultipartTarget& target,
+    const std::string& originalVersion, const std::string& originalEtag, char first, char tail) {
+  // Independently decode the exact canonical Worker-local S3 storage binding
+  // through the real packaged filesystem ABI, not a test-only provider constructor.
+  pangrova::protocol::v2::ObjectStoreExecutionBinding storage;
+  storage.set_tenant_id("ordinary-tenant");
+  storage.set_warehouse_uri("s3://fixture-bucket/generation");
+  auto* catalog = storage.mutable_catalog();
+  catalog->set_catalog_name("ordinary");
+  catalog->set_catalog_incarnation_id("ordinary-generation");
+  catalog->set_catalog_revision(1);
+  catalog->set_connector_provider("iceberg");
+  auto* s3 = storage.mutable_s3();
+  s3->set_endpoint(endpoint);
+  s3->set_region("us-east-1");
+  s3->set_access_key("fixture-access");
+  s3->set_secret_key("fixture-secret");
+  s3->set_path_style_access(true);
+  s3->set_tls_enabled(true);
+  const auto bytes = storage.SerializeAsString();
+  using StorageHandle = std::unique_ptr<PangrovaFsS3Storage, decltype(&pangrova_fs_s3_close)>;
+  StorageHandle owner(pangrova_fs_s3_open(reinterpret_cast<const uint8_t*>(bytes.data()),
+      bytes.size()), pangrova_fs_s3_close);
+  if (!owner) throw std::runtime_error("Expected canonical original S3 session");
+  using ReaderHandle = std::unique_ptr<PangrovaFsVersionReader, decltype(&pangrova_fs_version_reader_close)>;
+  ReaderHandle reader(pangrova_fs_artifact_version_reader_open(owner.get(), target.uri.c_str(),
+      originalVersion.c_str(), target.size), pangrova_fs_version_reader_close);
+  if (!reader) throw std::runtime_error("Expected original multipart receipt to reopen");
+  PangrovaFsObjectStat observed{};
+  if (pangrova_fs_version_reader_stat(reader.get(), 10000, &observed) != PANGROVA_FS_OK ||
+      observed.size != target.size || observed.version_len != originalVersion.size() ||
+      !std::equal(originalVersion.begin(), originalVersion.end(), observed.version) ||
+      observed.etag_len != originalEtag.size() ||
+      !std::equal(originalEtag.begin(), originalEtag.end(), observed.etag)) {
+    throw std::runtime_error("Expected original independently observed object identity");
+  }
+  std::vector<uint8_t> window(NativeMultipartTransfer::kPartBytes);
+  for (uint64_t offset = 0; offset < target.size;) {
+    const auto count = static_cast<size_t>(std::min<uint64_t>(window.size(), target.size - offset));
+    if (pangrova_fs_version_reader_read(reader.get(), offset, window.data(), count, 10000) != PANGROVA_FS_OK ||
+        !std::all_of(window.begin(), window.begin() + count,
+            [value = static_cast<uint8_t>(offset == 0 ? first : tail)](uint8_t byte) { return byte == value; })) {
+      throw std::runtime_error("Expected independent exact original multipart bytes");
+    }
+    offset += count;
+  }
+}
+#endif
+
 int qualify(const std::string& endpoint, const std::string& ca) {
   const S3SdkMultipartClient::Settings settings{
       endpoint, "us-east-1", "fixture-access", "fixture-secret", {}, ca, true,
@@ -51,6 +121,11 @@ int qualify(const std::string& endpoint, const std::string& ca) {
   S3SdkMultipartClient canceledClient(settings, bucket, canceledKey, canceled.uri);
   auto canceledUpload = canceledClient.begin(canceled, "AES256");
   canceledClient.abort(canceledUpload);
+#ifdef PANGROVA_S3_QUALIFY_NATIVE_READBACK
+  qualifyOriginal(endpoint, target, completion.versionId, completion.etag, 'a', 'b');
+  qualifyOriginal(endpoint, encrypted, kmsCompletion.versionId, kmsCompletion.etag, 'k', 'k');
+  std::cout << "PASS packaged Native filesystem opened original S3 versions and bytes\n";
+#endif
   std::cout << "PASS actual official S3 SDK original multipart + independent abort observation "
             << completion.versionId << "\n";
   return 0;
@@ -65,6 +140,9 @@ int main(int argc, char** argv) {
   Aws::InitAPI(options);
   int result = 0;
   try {
+#ifdef PANGROVA_S3_QUALIFY_NATIVE_READBACK
+    FilesystemRuntime runtime;
+#endif
     result = qualify(argv[1], argv[2]);
   } catch (const std::exception& failure) {
     std::cerr << failure.what() << "\n";

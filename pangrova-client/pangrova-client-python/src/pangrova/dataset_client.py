@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 from re import fullmatch
 from datetime import datetime, timezone
 from time import monotonic
+from typing import BinaryIO
 from urllib.parse import quote
 
 from .client import Client, QueryBatchStream
@@ -395,6 +396,62 @@ def open_dataset_range(client: Client, request: DatasetRangeRequest) -> Iterator
             if primary is None or isinstance(primary, GeneratorExit):
                 raise
             raise primary from cleanup
+
+
+def _require_ipc_output(output: BinaryIO) -> None:
+    if output.closed or not output.writable():
+        raise ValueError("Arrow IPC output must be an open writable binary stream")
+
+
+def _write_ipc_batches(ipc, output: BinaryIO, batches: Iterator[RecordBatch], schema=None) -> int:
+    # An admitted materialized page is nonempty. Its exact first batch
+    # supplies the schema; logical snapshots may be empty and supply it
+    # directly from the Flight stream instead.
+    first = next(batches) if schema is None else None
+    if first is not None:
+        schema = first.schema
+    rows = 0
+    with ipc.new_stream(output, schema) as writer:
+        if first is not None:
+            writer.write_batch(first)
+            rows += first.num_rows
+            del first
+        for batch in batches:
+            writer.write_batch(batch)
+            rows += batch.num_rows
+            del batch
+    return rows
+
+
+def export_dataset_range_arrow_ipc(client: Client, request: DatasetRangeRequest, output: BinaryIO) -> int:
+    """Stream one already planned exact materialized page into a caller-owned Arrow IPC draft.
+
+    Successful return follows exact cardinality, terminal FINISHED and accepted
+    read close. The caller publishes or discards the draft; this function does
+    not close the output, retry a read or advance a consumer checkpoint.
+    """
+    from pyarrow import ipc
+
+    _require_ipc_output(output)
+    with open_dataset_range(client, request) as session:
+        rows = _write_ipc_batches(ipc, output, session.batches)
+    return rows
+
+
+def export_snapshot_dataset_arrow_ipc(client: Client, manifest: SnapshotDatasetManifest,
+                                      output: BinaryIO) -> int:
+    """Stream the full published snapshot projection into a caller-owned Arrow IPC draft.
+
+    Returns only the row count observed after terminal FINISHED and accepted
+    read close, never a stable snapshot ordinal or cardinality guarantee.
+    Even an empty snapshot retains the exact Flight schema.
+    """
+    from pyarrow import ipc
+
+    _require_ipc_output(output)
+    with open_snapshot_dataset(client, manifest) as stream:
+        rows = _write_ipc_batches(ipc, output, stream, stream.schema)
+    return rows
 
 
 @dataclass(frozen=True, slots=True)

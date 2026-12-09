@@ -21,11 +21,11 @@ class RuntimeClasspathTest(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.home = Path(self.directory.name)
 
-    def resolve(self, role):
+    def resolve(self, role, home=None):
         return subprocess.run(
             ['bash', '-c', 'source "$1"; pangrova_runtime_classpath "$2"',
              'classpath-test', str(HELPER), role],
-            env={**os.environ, 'PANGROVA_HOME': str(self.home)},
+            env={**os.environ, 'PANGROVA_HOME': str(home or self.home)},
             text=True, capture_output=True)
 
     def package(self, module, artifact, dependencies):
@@ -206,8 +206,11 @@ class RuntimeClasspathTest(unittest.TestCase):
             "<project><properties><paimon.version>2.1.1</paimon.version>"
             "<iceberg.version>1.12.0</iceberg.version><iceberg-oss-sdk.version>3.18.5</iceberg-oss-sdk.version>"
             "</properties></project>")
-        paimon_sdk = self.home / "paimon-core-2.1.1.jar"
-        paimon_sdk.write_bytes(b"resolved Paimon SDK dependency")
+        paimon_sdks = []
+        for module in stage.PAIMON_RUNTIME_MODULES:
+            sdk = self.home / f"paimon-{module}-2.1.1.jar"
+            sdk.write_bytes(f"resolved Paimon {module} dependency".encode())
+            paimon_sdks.append(sdk)
         iceberg_sdks = []
         lock_entries = []
         for module in stage.ICEBERG_RUNTIME_MODULES:
@@ -224,17 +227,23 @@ class RuntimeClasspathTest(unittest.TestCase):
         iceberg_sdks.append(oss)
         candidates = {}
         for provider, module, version, dependencies in (
-                ("paimon", stage.PAIMON_MODULE, "2.1.1", [paimon_sdk]),
+                ("paimon", stage.PAIMON_MODULE, "2.1.1", paimon_sdks),
                 ("iceberg", stage.ICEBERG_MODULE, "1.12.0", iceberg_sdks)):
             application = self.package(module, f"pangrova-connector-{provider}", dependencies)
             application.write_bytes(f"actual staged {provider} bytes".encode())
             candidates[provider] = (application, version, dependencies)
-        for selected, verify in (
-                (("paimon",), stage.verify_isolated_paimon),
-                (("iceberg",), stage.verify_isolated_iceberg),
-                (("paimon", "iceberg"), stage.verify_co_resident_catalogs)):
-            with self.subTest(selected=selected):
-                library = self.home / "lib" / "-".join(selected)
+        for selected, verify, installed in (
+                (("paimon",), stage.verify_isolated_paimon, False),
+                (("iceberg",), stage.verify_isolated_iceberg, False),
+                (("paimon", "iceberg"), stage.verify_co_resident_catalogs, False),
+                (("iceberg",), stage.install_isolated_iceberg, True),
+                (("paimon",), stage.install_isolated_paimon, True),
+                (("paimon", "iceberg"), stage.install_co_resident_catalogs, True)):
+            with self.subTest(selected=selected, installed=installed):
+                if installed:
+                    library = self.home / ("installed-" + "-".join(selected)) / "lib"
+                else:
+                    library = self.home / "lib" / "-".join(selected)
                 manifests = {}
                 for role in stage.CONNECTOR_ROLES:
                     directory = library / role
@@ -244,6 +253,8 @@ class RuntimeClasspathTest(unittest.TestCase):
                     for provider in selected:
                         application, _, _ = candidates[provider]
                         (directory / application.name).write_bytes(application.read_bytes())
+                        if installed:
+                            (library / application.name).write_bytes(application.read_bytes())
                         names.append(application.name)
                     manifests[role] = "\n".join(names) + "\n"
                     (directory / "classpath.list").write_text(manifests[role])
@@ -252,6 +263,9 @@ class RuntimeClasspathTest(unittest.TestCase):
 
                 def probe(role_dir, names, root, class_name, source, arguments):
                     self.assertEqual(names, [f"{role_dir.name}.jar"])
+                    if installed:
+                        self.assertEqual(root, role_dir / "plugins")
+                        self.assertEqual((role_dir / "classpath.list").read_text(), f"{role_dir.name}.jar\n")
                     self.assertEqual(class_name, "ReleaseIsolatedCatalogProbe")
                     self.assertIn("metadata.createTable(session, DEFINITION)", source)
                     self.assertIn("metadata.getTableMetadata(session, handle)", source)
@@ -280,10 +294,22 @@ class RuntimeClasspathTest(unittest.TestCase):
                 self.assertEqual(len({args[0] for _, args in evidence}), 1)
                 self.assertFalse(Path(evidence[0][1][0]).exists())
                 for role, manifest in manifests.items():
-                    self.assertEqual((library / role / "classpath.list").read_text(), manifest)
+                    role_dir = library / role
+                    self.assertEqual((role_dir / "classpath.list").read_text(),
+                                     f"{role}.jar\n" if installed else manifest)
                     for provider in selected:
                         application, _, _ = candidates[provider]
-                        self.assertEqual((library / role / application.name).read_bytes(), application.read_bytes())
+                        if installed:
+                            self.assertFalse((role_dir / application.name).exists())
+                            self.assertEqual((role_dir / "plugins" / provider / application.name).read_bytes(),
+                                             application.read_bytes())
+                            self.assertEqual((library / application.name).read_bytes(), application.read_bytes())
+                        else:
+                            self.assertEqual((role_dir / application.name).read_bytes(), application.read_bytes())
+                    if installed:
+                        result = self.resolve(role, library.parent)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(result.stdout.strip(), str(role_dir / f"{role}.jar"))
 
     def test_installed_lance_roles_are_consumed_by_the_ordered_launcher(self):
         spec = importlib.util.spec_from_file_location("stage", ROOT / "deploy/docker/stage-role-classpaths.py")

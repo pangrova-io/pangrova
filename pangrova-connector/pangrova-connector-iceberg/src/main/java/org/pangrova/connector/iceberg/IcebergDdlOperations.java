@@ -9,6 +9,8 @@ import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.metadata.SchemaPropertyMutation;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.connector.iceberg.type.IcebergTypeMapper;
+import org.pangrova.connector.iceberg.schema.IcebergSchemaBuilder;
+import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.types.enums.PangrovaType;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.UpdateSchema;
@@ -30,6 +32,8 @@ import org.slf4j.LoggerFactory;
 import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
+import java.util.LinkedHashMap;
+import java.util.function.Consumer;
 import java.util.Locale;
 import java.util.List;
 import java.util.Map;
@@ -113,6 +117,33 @@ final class IcebergDdlOperations {
                 handle.schemaName(), handle.tableName());
     }
 
+    static void addDeclaredColumn(Catalog catalog, IcebergTableHandle handle,
+            ConnectorTableMetadata.Column column, Map<String, String> structuralProperties, Object defaultValue) {
+        // Keep the current default and FILE declaration contracts separate. Only ordinary
+        // typed scalar/nested declarations now share the existing exact CREATE mapping.
+        String arrayKey = IcebergTypeMapper.ARRAY_ELEMENT_KEY_PREFIX + column.name();
+        boolean plain = structuralProperties.isEmpty()
+                || (column.type() == PangrovaType.ARRAY && structuralProperties.size() == 1
+                        && structuralProperties.containsKey(arrayKey));
+        if (defaultValue != null || !plain || !hasOrdinaryDeclaredType(column.type())) {
+            addColumn(catalog, handle, column.name(), column.type(), defaultValue);
+            return;
+        }
+        Table table = loadTable(catalog, handle);
+        Type type = IcebergSchemaBuilder.declaredColumnType(column, structuralProperties);
+        commitColumnChange(table, update -> update.addColumn(column.name(), type),
+                structuralProperties, List.of());
+        LOG.info("Added declared column '{}' ({}) to {}.{}", column.name(), type,
+                handle.schemaName(), handle.tableName());
+    }
+
+    private static boolean hasOrdinaryDeclaredType(PangrovaType type) {
+        return switch (type) {
+            case DECIMAL, VARCHAR, ARRAY, MAP, STRUCT -> true;
+            default -> false;
+        };
+    }
+
     /**
      * Converts a raw Java default value (from the coordinator expression evaluator)
      * to an Iceberg {@link Literal} for use with {@link UpdateSchema#addColumn}.
@@ -173,9 +204,9 @@ final class IcebergDdlOperations {
 
     static void dropColumn(Catalog catalog, IcebergTableHandle handle, String columnName) {
         Table icebergTable = loadTable(catalog, handle);
-        icebergTable.updateSchema()
-                .deleteColumn(columnName)
-                .commit();
+        List<String> removals = IcebergTypeMapper.columnPropertyPrefixes().stream()
+                .map(prefix -> prefix + columnName).filter(icebergTable.properties()::containsKey).toList();
+        commitColumnChange(icebergTable, update -> update.deleteColumn(columnName), Map.of(), removals);
         LOG.info("Dropped column '{}' from {}.{}", columnName,
                 handle.schemaName(), handle.tableName());
     }
@@ -183,11 +214,44 @@ final class IcebergDdlOperations {
     static void renameColumn(Catalog catalog, IcebergTableHandle handle,
                              String oldName, String newName) {
         Table icebergTable = loadTable(catalog, handle);
-        icebergTable.updateSchema()
-                .renameColumn(oldName, newName)
-                .commit();
+        Map<String, String> updates = new LinkedHashMap<>();
+        List<String> removals = new ArrayList<>();
+        if (!oldName.equals(newName)) {
+            for (String prefix : IcebergTypeMapper.columnPropertyPrefixes()) {
+                String previous = prefix + oldName;
+                String target = prefix + newName;
+                String value = icebergTable.properties().get(previous);
+                if (value != null) {
+                    removals.add(previous);
+                    updates.put(target, value);
+                } else if (icebergTable.properties().containsKey(target)) {
+                    removals.add(target);
+                }
+            }
+        }
+        commitColumnChange(icebergTable, update -> update.renameColumn(oldName, newName), updates, removals);
         LOG.info("Renamed column '{}' to '{}' in {}.{}", oldName, newName,
                 handle.schemaName(), handle.tableName());
+    }
+
+    /** Publishes column-owned structural properties in the same SDK metadata transaction. */
+    private static void commitColumnChange(Table table, Consumer<UpdateSchema> change,
+            Map<String, String> updates, List<String> removals) {
+        if (updates.isEmpty() && removals.isEmpty()) {
+            var schema = table.updateSchema();
+            change.accept(schema);
+            schema.commit();
+            return;
+        }
+        var transaction = table.newTransaction();
+        var schema = transaction.updateSchema();
+        change.accept(schema);
+        schema.commit();
+        var properties = transaction.updateProperties();
+        removals.forEach(properties::remove);
+        updates.forEach(properties::set);
+        properties.commit();
+        transaction.commitTransaction();
     }
 
     static void changeColumnType(Catalog catalog, IcebergTableHandle handle,

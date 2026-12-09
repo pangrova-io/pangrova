@@ -823,6 +823,27 @@ if(PANGROVA_BUILD_TESTS)
         "${CMAKE_CURRENT_SOURCE_DIR}/test-tools/s3-multipart-qualification/sdk_multipart_fixture.py"
         "$<TARGET_FILE:pangrova_s3_multipart_sdk_test>")
     set_tests_properties(S3MultipartSdkQualification PROPERTIES TIMEOUT 60)
+    # Repeat the same real provider exchange with the packaged canonical
+    # Worker binding and shared filesystem ABI, not a fixture-only session.
+    add_executable(pangrova_s3_multipart_archive_test
+      "${CMAKE_CURRENT_SOURCE_DIR}/test-tools/s3-multipart-qualification/sdk_multipart_client.cc"
+      "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/resource/s3/S3SdkMultipartClient.cpp")
+    target_include_directories(pangrova_s3_multipart_archive_test PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_compile_definitions(pangrova_s3_multipart_archive_test PRIVATE PANGROVA_S3_QUALIFY_NATIVE_READBACK)
+    target_link_libraries(pangrova_s3_multipart_archive_test PRIVATE
+      velox_imported OpenSSL::SSL OpenSSL::Crypto pangrova_proto lance_c_ffi)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+      target_compile_options(pangrova_s3_multipart_archive_test PRIVATE -Wall -Wextra -fstack-protector-strong)
+      if(PANGROVA_WERROR)
+        target_compile_options(pangrova_s3_multipart_archive_test PRIVATE -Werror)
+      endif()
+    endif()
+    add_test(NAME S3MultipartArchiveQualification
+      COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/test-tools/s3-multipart-qualification/sdk_multipart_fixture.py"
+        "$<TARGET_FILE:pangrova_s3_multipart_archive_test>" --readback)
+    set_tests_properties(S3MultipartArchiveQualification PROPERTIES TIMEOUT 60)
     include(PangrovaOssQualification)
     if(PANGROVA_LINK_OSS_READER)
       include(PangrovaOssDwioQualification)

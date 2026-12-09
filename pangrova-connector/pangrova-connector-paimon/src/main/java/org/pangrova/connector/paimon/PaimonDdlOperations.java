@@ -3,6 +3,8 @@ package org.pangrova.connector.paimon;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.connector.paimon.handle.PaimonTableHandle;
 import org.pangrova.connector.paimon.type.PaimonTypeMapper;
+import org.pangrova.connector.paimon.schema.PaimonSchemaBuilder;
+import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.exception.ConnectorException;
 import org.pangrova.connector.api.exception.SchemaAlreadyExistsException;
 import org.pangrova.connector.api.exception.SchemaNotEmptyException;
@@ -194,10 +196,55 @@ final class PaimonDdlOperations {
         }
     }
 
+    static void addDeclaredColumn(Catalog catalog, PaimonTableHandle handle,
+            ConnectorTableMetadata.Column column, Map<String, String> structuralProperties, Object defaultValue) {
+        // A default has the neutral SPI's existing-row semantics. Keep that separate from
+        // a declared type and preserve its existing path until a full historical solution.
+        if (defaultValue != null || !hasOrdinaryDeclaredType(column.type())) {
+            addColumn(catalog, handle, column.name(), column.type(), defaultValue);
+            return;
+        }
+        // ARRAY has a planner-owned structural property. Other typed declarations here
+        // require no properties: FILE and VECTOR carry different capability contracts.
+        String elementKey = PaimonTypeMapper.ARRAY_ELEMENT_KEY_PREFIX + column.name();
+        if (!structuralProperties.isEmpty() && (column.type() != PangrovaType.ARRAY
+                || structuralProperties.size() != 1 || !structuralProperties.containsKey(elementKey))) {
+            throw new ConnectorException(PangrovaErrorCode.CONNECTOR_UNSUPPORTED_OPERATION,
+                    "Paimon typed ADD does not support this column's structural properties");
+        }
+        Identifier id = toIdentifier(catalog, handle);
+        try {
+            var type = PaimonSchemaBuilder.toPaimonTypeWithParameterized(column, catalog.getTable(id).options());
+            List<SchemaChange> changes = new ArrayList<>();
+            changes.add(SchemaChange.addColumn(column.name(), type));
+            structuralProperties.forEach((key, value) -> changes.add(SchemaChange.setOption(key, value)));
+            catalog.alterTable(id, changes, false);
+            LOG.info("event=paimon_declared_column_added column={} type={} schema={} table={}",
+                    column.name(), type, handle.schemaName(), handle.tableName());
+        } catch (Exception e) {
+            throw new ConnectorException(PangrovaErrorCode.CONNECTOR_DDL_FAILED,
+                    "Failed to add declared column '" + column.name() + "' to " + id, e);
+        }
+    }
+
+    private static boolean hasOrdinaryDeclaredType(PangrovaType type) {
+        return switch (type) {
+            case DECIMAL, VARCHAR, ARRAY, MAP, STRUCT -> true;
+            default -> false;
+        };
+    }
+
     static void dropColumn(Catalog catalog, PaimonTableHandle handle, String columnName) {
         Identifier id = toIdentifier(catalog, handle);
         try {
-            catalog.alterTable(id, List.of(SchemaChange.dropColumn(columnName)), false);
+            Map<String, String> options = catalog.getTable(id).options();
+            List<SchemaChange> changes = new ArrayList<>();
+            changes.add(SchemaChange.dropColumn(columnName));
+            for (String prefix : PaimonTypeMapper.columnPropertyPrefixes()) {
+                String key = prefix + columnName;
+                if (options.containsKey(key)) changes.add(SchemaChange.removeOption(key));
+            }
+            catalog.alterTable(id, changes, false);
             LOG.info("event=paimon_column_dropped column={} schema={} table={}",
                     columnName, handle.schemaName(), handle.tableName());
         } catch (Exception e) {
@@ -210,7 +257,22 @@ final class PaimonDdlOperations {
                              String oldName, String newName) {
         Identifier id = toIdentifier(catalog, handle);
         try {
-            catalog.alterTable(id, List.of(SchemaChange.renameColumn(oldName, newName)), false);
+            Map<String, String> options = catalog.getTable(id).options();
+            List<SchemaChange> changes = new ArrayList<>();
+            changes.add(SchemaChange.renameColumn(oldName, newName));
+            if (!oldName.equals(newName)) {
+                for (String prefix : PaimonTypeMapper.columnPropertyPrefixes()) {
+                    String oldKey = prefix + oldName;
+                    String newKey = prefix + newName;
+                    if (options.containsKey(oldKey)) {
+                        changes.add(SchemaChange.removeOption(oldKey));
+                        changes.add(SchemaChange.setOption(newKey, options.get(oldKey)));
+                    } else if (options.containsKey(newKey)) {
+                        changes.add(SchemaChange.removeOption(newKey));
+                    }
+                }
+            }
+            catalog.alterTable(id, changes, false);
             LOG.info("event=paimon_column_renamed oldName={} newName={} schema={} table={}",
                     oldName, newName, handle.schemaName(), handle.tableName());
         } catch (Exception e) {

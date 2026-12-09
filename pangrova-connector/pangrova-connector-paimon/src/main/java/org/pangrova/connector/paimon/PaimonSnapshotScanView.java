@@ -9,6 +9,7 @@ import org.apache.paimon.table.FileStoreTable;
 import org.pangrova.connector.api.metadata.table.SnapshotRange;
 import org.pangrova.connector.paimon.handle.PaimonTableHandle;
 import org.pangrova.connector.paimon.scan.PaimonReadSchema;
+import org.pangrova.connector.paimon.type.PaimonTypeMapper;
 
 import java.util.List;
 
@@ -60,6 +61,14 @@ final class PaimonSnapshotScanView {
         // re-selecting the already validated snapshot or reopening its FileIO.
         // Keep current operational options; only schema-bound declarations (and
         // their official aliases) come from the immutable historical schema.
+        // Pangrova's ARRAY/VECTOR/VARIANT declarations are column-owned too.
+        // A later rename/drop cannot change the logical types of a frozen historical schema.
+        for (String key : List.copyOf(options.toMap().keySet())) {
+            if (PaimonTypeMapper.isColumnProperty(key)) options.remove(key);
+        }
+        selected.options().forEach((key, value) -> {
+            if (PaimonTypeMapper.isColumnProperty(key)) options.setString(key, value);
+        });
         for (var fieldOption : List.of(CoreOptions.VECTOR_FIELD, CoreOptions.BLOB_FIELD,
                 CoreOptions.BLOB_DESCRIPTOR_FIELD, CoreOptions.BLOB_VIEW_FIELD)) {
             restoreFieldOption(options, selected, fieldOption.key());

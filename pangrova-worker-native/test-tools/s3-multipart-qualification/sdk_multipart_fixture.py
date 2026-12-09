@@ -54,7 +54,31 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         key = parsed.path.removeprefix("/" + BUCKET).lstrip("/")
         return key, query
 
+    def exact_original(self):
+        parsed = urlsplit(self.path)
+        check(parsed.path.startswith("/" + BUCKET + "/generation/"), "ordinary original key")
+        key = parsed.path.removeprefix("/" + BUCKET + "/")
+        version = parse_qs(parsed.query)["versionId"][0]
+        return key, version, self.server.versions[(key, version)]
+
+    def do_HEAD(self):
+        key, version, data = self.exact_original()
+        self.server.operations.append(f"head:{key}:{version}")
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("x-amz-version-id", version)
+        self.send_header("ETag", '"complete-original"')
+        self.send_header("Last-Modified", "Wed, 09 Dec 2026 10:00:00 GMT")
+        self.end_headers()
+
     def do_GET(self):
+        if "versionId" in parse_qs(urlsplit(self.path).query):
+            key, version, data = self.exact_original()
+            start, end = map(int, self.headers["Range"].removeprefix("bytes=").split("-"))
+            self.server.operations.append(f"get:{key}:{version}:{start}-{end}")
+            self.reply(206, data[start:end+1], [("Content-Range", f"bytes {start}-{end}/{len(data)}"),
+                                               ("x-amz-version-id", version), ("ETag", '"complete-original"')])
+            return
         try:
             key, query = self.original_request()
             if "versioning" in query:
@@ -110,6 +134,7 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             xml = (f"<CompleteMultipartUploadResult{NS}><Location>fixture</Location><Bucket>{BUCKET}</Bucket>"
                    f"<Key>{key}</Key><ETag>&quot;complete-original&quot;</ETag></CompleteMultipartUploadResult>")
             version = "kms-provider-version" if key == KMS else "original-provider-version"
+            self.server.versions[(key, version)] = b"".join(self.server.part_bodies[key][part] for part in self.server.parts[key])
             self.reply(200, xml.encode(), policy + [("x-amz-version-id", version)])
         except AssertionError as failure:
             self.server.errors.append(str(failure))
@@ -127,6 +152,7 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             checksum = crc32(body)
             check(self.headers.get("x-amz-checksum-crc32") == checksum, "actual CRC32 request")
             self.server.parts.setdefault(key, []).append(number)
+            self.server.part_bodies.setdefault(key, {})[number] = body
             self.server.operations.append(f"part:{key}:{number}")
             self.reply(200, headers=(("ETag", f'"part-{number}"'),
                                      ("x-amz-checksum-crc32", checksum)))
@@ -146,18 +172,35 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             self.reply(500)
 
 
-def main(binary):
+def main(binary, readback):
     with tempfile.TemporaryDirectory(prefix="pangrova-s3-multipart-") as directory:
         cert = Path(directory) / "certificate.pem"
+        ca = Path(directory) / "ca.pem"
+        ca_key = Path(directory) / "ca.key"
+        csr = Path(directory) / "server.csr"
+        ext = Path(directory) / "server.ext"
         key = Path(directory) / "key.pem"
-        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-                        "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
-                        "-keyout", str(key), "-out", str(cert)], check=True,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # A private trust root and a normal signed endpoint certificate are
+        # trusted by both actual SDKs only for this fixture process.
+        ext.write_text("subjectAltName=DNS:localhost,IP:127.0.0.1\n"
+                       "basicConstraints=critical,CA:FALSE\n"
+                       "keyUsage=critical,digitalSignature,keyEncipherment\n"
+                       "extendedKeyUsage=serverAuth\n")
+        for command in [
+            ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+             "-subj", "/CN=Pangrova local fixture CA", "-addext", "basicConstraints=critical,CA:TRUE",
+             "-keyout", str(ca_key), "-out", str(ca)],
+            ["openssl", "req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost",
+             "-keyout", str(key), "-out", str(csr)],
+            ["openssl", "x509", "-req", "-in", str(csr), "-CA", str(ca), "-CAkey", str(ca_key),
+             "-CAcreateserial", "-days", "1", "-extfile", str(ext), "-out", str(cert)]]:
+            subprocess.run(command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
         server.operations = []
         server.errors = []
         server.parts = {}
+        server.part_bodies = {}
+        server.versions = {}
         server.canceled = False
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(cert, key)
@@ -165,14 +208,19 @@ def main(binary):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            env = dict(os.environ, AWS_EC2_METADATA_DISABLED="true")
-            result = subprocess.run([binary, f"https://127.0.0.1:{server.server_port}", str(cert)],
+            env = dict(os.environ, AWS_EC2_METADATA_DISABLED="true", SSL_CERT_FILE=str(ca))
+            result = subprocess.run([binary, f"https://127.0.0.1:{server.server_port}", str(ca)],
                                     env=env, timeout=45)
             check(not server.errors, server.errors)
             check(result.returncode == 0, f"actual SDK returned {result.returncode}")
             expected = ["versioning", f"init:{FIRST}", f"part:{FIRST}:1", f"part:{FIRST}:2", f"complete:{FIRST}",
                         "versioning", f"init:{KMS}", f"part:{KMS}:1", f"complete:{KMS}",
                         "versioning", f"init:{CANCELED}", "abort", "observe-aborted"]
+            if readback:
+                expected += [f"head:{FIRST}:original-provider-version",
+                             f"get:{FIRST}:original-provider-version:0-{8 * 1024 * 1024 - 1}",
+                             f"get:{FIRST}:original-provider-version:{8 * 1024 * 1024}-{8 * 1024 * 1024 + 136}",
+                             f"head:{KMS}:kms-provider-version", f"get:{KMS}:kms-provider-version:0-136"]
             check(server.operations == expected, f"actual ordered SDK operations: {server.operations}")
             print("PASS actual S3 wire operations: versioning3 init3 parts3 complete2 abort1 observe1 (AES256 and KMS)")
         finally:
@@ -182,4 +230,4 @@ def main(binary):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    main(sys.argv[1], "--readback" in sys.argv[2:])

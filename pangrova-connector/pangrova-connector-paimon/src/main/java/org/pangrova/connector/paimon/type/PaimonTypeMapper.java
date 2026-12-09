@@ -50,6 +50,19 @@ public final class PaimonTypeMapper {
      */
     public static final String VARIANT_COLUMN_KEY_PREFIX = "pangrova.variant.column.";
 
+    /** Planner's canonical declaration for ARRAY element types. */
+    public static final String ARRAY_ELEMENT_KEY_PREFIX = "pangrova.array.element.";
+
+    /** The column-owned logical declaration options maintained with the SDK schema. */
+    public static List<String> columnPropertyPrefixes() {
+        return List.of(ARRAY_ELEMENT_KEY_PREFIX, VECTOR_DIMENSION_KEY_PREFIX, VARIANT_COLUMN_KEY_PREFIX);
+    }
+
+    /** Whether an option belongs to an individual logical column declaration. */
+    public static boolean isColumnProperty(String key) {
+        return columnPropertyPrefixes().stream().anyMatch(key::startsWith);
+    }
+
     /** Default precision used when mapping DECIMAL to Paimon. */
     private static final int DEFAULT_DECIMAL_PRECISION = 38;
 

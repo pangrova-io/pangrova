@@ -170,6 +170,33 @@ ordinary query ID. The current open-snapshot response does not carry a signed
 HA route receipt: owner unavailability fails the read rather than guessing a
 replacement route or reopening the ticket.
 
+## Stream Arrow IPC files
+
+The Python SDK can stream a complete retained snapshot or one already planned
+materialized page directly into an application-owned Arrow IPC draft using the
+installed Arrow extra. Each call preserves the exact projection and writes
+batches incrementally without building a complete Arrow Table.
+
+```python
+from pangrova.dataset_client import export_snapshot_dataset_arrow_ipc
+
+# Using a snapshot returned by get_snapshot_dataset_manifest:
+with open("snapshot.arrow.draft", "xb") as draft:
+    observed_rows = export_snapshot_dataset_arrow_ipc(client, snapshot, draft)
+# Publish the application-owned draft only after successful return and file close.
+```
+
+For an ordered materialized range, first obtain its bounded immutable prefix
+with `next_dataset_page(client, request)`, then pass `page.request` to
+`export_dataset_range_arrow_ipc(client, page.request, draft)`. A successful
+return confirms that page's exact cardinality, terminal query success and
+accepted read-close intent. Checkpoint advancement and publication remain the
+external application's responsibility. The snapshot variant returns only the
+observed row count, never a stable ordinal or cardinality guarantee, and even
+an empty snapshot exports its exact schema. Neither function closes the
+caller-owned output. If the read, output or final close fails, discard the
+unpublished draft rather than using its potentially incomplete content.
+
 ## Ordered materialized range
 
 ```python

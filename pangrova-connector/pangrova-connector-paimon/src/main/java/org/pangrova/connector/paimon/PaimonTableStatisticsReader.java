@@ -2,9 +2,11 @@ package org.pangrova.connector.paimon;
 
 import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.apache.paimon.Snapshot;
+import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.stats.ColStats;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.types.DataType;
+import org.pangrova.connector.paimon.read.PaimonRowExtractor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -33,7 +35,8 @@ final class PaimonTableStatisticsReader {
                 var statistic = original.value();
                 columnStats.put(field.name(), new TableStatistics.ColumnStatistics(
                         statistic.nullCount().orElse(-1L), statistic.distinctCount().orElse(-1L),
-                        statistic.min().orElse(null), statistic.max().orElse(null),
+                        neutralBound(field.type(), statistic.min().orElse(null)),
+                        neutralBound(field.type(), statistic.max().orElse(null)),
                         statistic.avgLen().isPresent() ? statistic.avgLen().getAsLong() : -1.0));
             }
         }
@@ -41,6 +44,23 @@ final class PaimonTableStatisticsReader {
         // estimate (including merge records) is not an exact COUNT result.
         Long rowCount = snapshot.totalRecordCount();
         return new TableStatistics(rowCount == null ? -1 : rowCount, -1, -1, columnStats);
+    }
+
+    /**
+     * Official ANALYZE deserializes SDK internal values (BinaryString, Decimal,
+     * Timestamp). Do not expose connector-owned classes to the planner's SPI.
+     * Use the same exact scalar conversion as the SDK column reader.
+     */
+    private static Comparable<?> neutralBound(DataType type, Comparable<?> sdkValue) {
+        if (sdkValue == null) return null;
+        try {
+            Object value = PaimonRowExtractor.getValue(GenericRow.of(sdkValue), 0, type);
+            return value instanceof Comparable<?> comparable ? comparable : null;
+        } catch (RuntimeException unavailable) {
+            // Bounds are optional; an unqualified type must not discard valid counts.
+            LOG.debug("event=paimon_statistics_bound_unavailable type={}", type, unavailable);
+            return null;
+        }
     }
 
     private record TypedStatistics(DataType type, ColStats<?> value) {}

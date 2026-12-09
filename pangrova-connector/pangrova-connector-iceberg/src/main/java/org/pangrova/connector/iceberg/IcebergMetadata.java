@@ -410,6 +410,14 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
     }
 
     @Override
+    public void addColumn(ConnectorSession session, ConnectorTableHandle table,
+            ConnectorTableMetadata.Column column, Map<String, String> structuralProperties, Object defaultValue) {
+        requireOrdinaryMutation(session, table);
+        IcebergDdlOperations.addDeclaredColumn(
+                catalog, (IcebergTableHandle) table, column, structuralProperties, defaultValue);
+    }
+
+    @Override
     public void dropColumn(ConnectorSession session, ConnectorTableHandle table,
                            String columnName) {
         requireOrdinaryMutation(session, table);

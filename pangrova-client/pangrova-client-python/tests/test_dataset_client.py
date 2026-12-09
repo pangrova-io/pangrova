@@ -6,6 +6,7 @@ from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from threading import Thread
+from tempfile import TemporaryFile
 from time import sleep
 import unittest
 from unittest.mock import patch
@@ -20,7 +21,8 @@ from pangrova.dataset import (DatasetRangeCheckpoint, DatasetRangeExpired, Datas
                               DatasetSourceVersion, MaterializedDatasetManifest, SnapshotDatasetManifest)
 from pangrova.dataset_client import (get_materialized_dataset_manifest, open_dataset_range, iter_dataset_range,
                                      get_snapshot_dataset_manifest, open_snapshot_dataset, get_dataset_version_status,
-                                     get_dataset_manifest, iter_dataset_batches)
+                                     get_dataset_manifest, iter_dataset_batches, next_dataset_page,
+                                     export_dataset_range_arrow_ipc, export_snapshot_dataset_arrow_ipc)
 
 
 class FixtureFlight(flight.FlightServerBase):
@@ -47,7 +49,7 @@ class FixtureFlight(flight.FlightServerBase):
                         bytes([value % 251]) * self.label_bytes for value in ids], pa.binary())], schema=schema)
             return flight.GeneratorStream(schema, batches())
         batches = [pa.record_batch({"id": values[index:index + 2]}) for index in range(0, len(values), 2)]
-        return flight.RecordBatchStream(pa.Table.from_batches(batches))
+        return flight.RecordBatchStream(pa.Table.from_batches(batches, schema=pa.schema([("id", pa.int64())])))
 
 
 class FixtureRest:
@@ -229,6 +231,43 @@ class DatasetClientTest(unittest.TestCase):
                                "manifestSha256": "a" * 64, "split": "all", "epoch": 0,
                                "orderVersion": "artifact-manifest-order-v1", "start": 0, "stop": 3,
                                "columns": ["id"]})
+
+    def test_materialized_page_arrow_ipc_export_preserves_rows_and_caller_owned_file(self):
+        request = self._request()
+        with self.rest.client() as client:
+            for start in (0, 1):
+                with self.subTest(start=start), TemporaryFile("w+b") as output:
+                    page = next_dataset_page(client, replace(request, start=start))
+                    self.assertEqual(export_dataset_range_arrow_ipc(client, page.request, output), 3 - start)
+                    self.assertFalse(output.closed)
+                    output.seek(0)
+                    with pa.ipc.open_stream(output) as reader:
+                        self.assertEqual(reader.schema, pa.schema([("id", pa.int64())]))
+                        self.assertEqual(reader.read_all().to_pydict(), {"id": list(range(start, 3))})
+        self.assertEqual(self.flight_server.calls, 2)
+        self.assertEqual([event[0] for event in self.rest.events],
+                         ["GET", "POST", "POST", "GET", "DELETE", "POST", "POST", "GET", "DELETE"])
+        self.assertEqual(self.rest.range_observations,
+                         [("fixture-read-1", "FINISHED"), ("fixture-read-2", "FINISHED")])
+
+    def test_snapshot_arrow_ipc_export_preserves_schema_even_when_empty(self):
+        with self.rest.client() as client:
+            manifest = self._snapshot(client)
+            for expected in ([0, 1, 2], []):
+                with self.subTest(rows=expected), TemporaryFile("w+b") as output:
+                    self.flight_server.rows = expected
+                    self.assertEqual(export_snapshot_dataset_arrow_ipc(client, manifest, output), len(expected))
+                    self.assertFalse(output.closed)
+                    output.seek(0)
+                    with pa.ipc.open_stream(output) as reader:
+                        self.assertEqual(reader.schema, pa.schema([("id", pa.int64())]))
+                        self.assertEqual(reader.read_all().to_pydict(), {"id": expected})
+                    self.assertFalse(hasattr(manifest, "row_count"))
+                    self.assertEqual(self.rest.events[-1],
+                                     ("DELETE", "/v1/training-datasets/reads/fixture-snapshot"))
+        self.assertEqual(self.flight_server.calls, 2)
+        self.assertEqual(sum(event[1].startswith("/v1/query/fixture-snapshot/state")
+                             for event in self.rest.events), 2)
 
     def test_materialized_late_failed_or_cancelled_never_exposes_final_checkpoint(self):
         request = self._request()

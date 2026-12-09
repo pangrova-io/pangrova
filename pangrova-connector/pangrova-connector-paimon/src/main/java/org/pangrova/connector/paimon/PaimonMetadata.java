@@ -529,6 +529,13 @@ public class PaimonMetadata implements CompactionMaintenanceProvider, ConnectorM
     }
 
     @Override
+    public void addColumn(ConnectorSession session, ConnectorTableHandle table,
+            ConnectorTableMetadata.Column column, Map<String, String> structuralProperties, Object defaultValue) {
+        PaimonDdlOperations.addDeclaredColumn(
+                catalog, (PaimonTableHandle) table, column, structuralProperties, defaultValue);
+    }
+
+    @Override
     public void dropColumn(ConnectorSession session, ConnectorTableHandle table,
                            String columnName) {
         PaimonDdlOperations.dropColumn(catalog, (PaimonTableHandle) table, columnName);

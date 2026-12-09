@@ -4,10 +4,11 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.IntSupplier;
 
 import org.pangrova.connector.iceberg.type.IcebergTypeMapper;
 import org.pangrova.types.enums.PangrovaType;
-import org.pangrova.types.mapping.PangrovaTypeConverter;
 import org.pangrova.types.ArrayType;
 import org.pangrova.types.MapType;
 import org.pangrova.types.RowType;
@@ -30,12 +31,6 @@ import org.apache.iceberg.types.Types;
  * Stateless helper — all methods are static.
  */
 public final class IcebergSchemaBuilder {
-
-    /**
-     * Offset applied to a column's nested field-ID base to allocate the map
-     * value field ID (the key field uses the base itself).
-     */
-    private static final int MAP_VALUE_FIELD_ID_OFFSET = 500;
 
     private IcebergSchemaBuilder() {}
 
@@ -117,40 +112,49 @@ public final class IcebergSchemaBuilder {
             List<ConnectorTableMetadata.Column> columns, Map<String, String> properties) {
         FileColumnDeclaration.resolveColumns(columns, properties);
         List<Types.NestedField> fields = new ArrayList<>();
+        int highestTopLevelId = 0;
+        for (int i = 0; i < columns.size(); i++) {
+            highestTopLevelId = Math.max(highestTopLevelId, columns.get(i).fieldId().orElse(i + 1));
+        }
+        var nested = new AtomicInteger(highestTopLevelId);
+        IntSupplier nextNestedId = () -> nested.updateAndGet(Math::incrementExact);
         for (int i = 0; i < columns.size(); i++) {
             ConnectorTableMetadata.Column col = columns.get(i);
             int fieldId = col.fieldId().orElse(i + 1);
-            // Use fieldId * 1000 as the base for nested sub-field IDs to avoid
-            // collisions when multiple complex-type columns exist (e.g. multiple FILE columns).
-            // Each column gets a 1000-ID namespace: column fieldId=2 → base 2000, fieldId=3 → 3000, etc.
-            int nestedBaseFieldId = fieldId * 1000;
-            Type icebergType = resolveColumnType(col, properties, nestedBaseFieldId);
+            Type icebergType = resolveColumnType(col, properties, nextNestedId);
             fields.add(Types.NestedField.optional(fieldId, col.name(), icebergType));
         }
         return new Schema(fields);
     }
 
-    private static Type resolveColumnType(ConnectorTableMetadata.Column col,
-                                          Map<String, String> properties,
-                                          int nestedBaseFieldId) {
-        if (col.type() == PangrovaType.VECTOR) {
-            return buildVectorType(col, properties, nestedBaseFieldId);
-        }
-        Type parameterized = resolveParameterizedType(col, nestedBaseFieldId);
-        if (parameterized != null) {
-            return parameterized;
-        }
-        if (col.type() == PangrovaType.ARRAY) {
-            return buildArrayType(col, properties, nestedBaseFieldId);
-        }
-        return IcebergTypeMapper.toIcebergType(col.type());
+    /**
+     * The same exact declared-type conversion for an ordinary ADD COLUMN.
+     * The Iceberg UpdateSchema operation allocates the actual immutable field IDs.
+     *
+     * @param column the new column declaration
+     * @param properties the column's structural declaration
+     * @return the SDK type
+     */
+    public static Type declaredColumnType(ConnectorTableMetadata.Column column, Map<String, String> properties) {
+        var nested = new AtomicInteger();
+        return resolveColumnType(column, properties, () -> nested.updateAndGet(Math::incrementExact));
     }
 
-    private static Type buildVectorType(ConnectorTableMetadata.Column col,
-                                        Map<String, String> properties,
-                                        int nestedBaseFieldId) {
-        VectorType vector = requireDeclaredVector(col, properties);
-        return IcebergTypeMapper.toIcebergVectorType(vector, nestedBaseFieldId);
+    private static Type resolveColumnType(ConnectorTableMetadata.Column col,
+            Map<String, String> properties, IntSupplier nextNestedId) {
+        if (col.type() == PangrovaType.VECTOR) {
+            return IcebergTypeMapper.toIcebergVectorType(requireDeclaredVector(col, properties),
+                    nextNestedId.getAsInt());
+        }
+        Type parameterized = resolveParameterizedType(col, nextNestedId);
+        if (parameterized != null) return parameterized;
+        if (col.type() == PangrovaType.ARRAY) {
+            String elementName = properties.getOrDefault(
+                    IcebergTypeMapper.ARRAY_ELEMENT_KEY_PREFIX + col.name(), "VARCHAR");
+            Type elementType = IcebergTypeMapper.toIcebergType(PangrovaType.fromSqlTypeName(elementName));
+            return Types.ListType.ofOptional(nextNestedId.getAsInt(), elementType);
+        }
+        return IcebergTypeMapper.toIcebergType(col.type());
     }
 
     /** Preserves the declared vector dimension alongside the exact SDK coordinate type. */
@@ -178,47 +182,15 @@ public final class IcebergSchemaBuilder {
         return vector;
     }
 
-    private static Type resolveParameterizedType(ConnectorTableMetadata.Column col,
-                                                 int nestedBaseFieldId) {
-        if (col.type() == PangrovaType.STRUCT && col.parameterizedType() instanceof RowType rowType) {
-            return IcebergTypeMapper.toIcebergTypeFromParameterized(rowType, nestedBaseFieldId);
-        } else if (col.type() == PangrovaType.MAP && col.parameterizedType() instanceof MapType mapType) {
-            return buildMapType(mapType, nestedBaseFieldId);
-        } else if (col.type() == PangrovaType.DECIMAL
-                && col.parameterizedType() instanceof DecimalType decType) {
-            // Preserve the declared precision/scale (e.g. DECIMAL(10,2)).
-            // The enum-only path below erases them to the DECIMAL(38,18)
-            // default, which breaks both writes (wrong-scale rejection) and
-            // native reads (Velox rescale of values written at another scale).
-            return Types.DecimalType.of(decType.precision(), decType.scale());
+    private static Type resolveParameterizedType(ConnectorTableMetadata.Column col, IntSupplier nextNestedId) {
+        var type = col.parameterizedType();
+        if ((col.type() == PangrovaType.STRUCT && type instanceof RowType)
+                || (col.type() == PangrovaType.MAP && type instanceof MapType)
+                || (col.type() == PangrovaType.ARRAY && type instanceof ArrayType)
+                || (col.type() == PangrovaType.DECIMAL && type instanceof DecimalType)) {
+            return IcebergTypeMapper.toIcebergTypeFromParameterizedType(type, nextNestedId);
         }
         return null;
-    }
-
-    private static Type buildMapType(MapType mapType, int nestedBaseFieldId) {
-        int keyFieldId = nestedBaseFieldId;
-        int valFieldId = nestedBaseFieldId + MAP_VALUE_FIELD_ID_OFFSET;
-        Type keyIceberg = IcebergTypeMapper.toIcebergType(
-                PangrovaTypeConverter.toPangrovaType(mapType.keyType()));
-        Type valIceberg = IcebergTypeMapper.toIcebergType(
-                PangrovaTypeConverter.toPangrovaType(mapType.valueType()));
-        return Types.MapType.ofOptional(keyFieldId, valFieldId, keyIceberg, valIceberg);
-    }
-
-    private static Type buildArrayType(ConnectorTableMetadata.Column col,
-                                       Map<String, String> properties,
-                                       int nestedBaseFieldId) {
-        String elemKey = "pangrova.array.element." + col.name();
-        String elemTypeStr = properties.getOrDefault(elemKey, "VARCHAR");
-        Type elementIcebergType;
-        if (col.parameterizedType() instanceof ArrayType arrType) {
-            elementIcebergType = IcebergTypeMapper.toIcebergType(
-                    PangrovaTypeConverter.toPangrovaType(arrType.elementType()));
-        } else {
-            elementIcebergType = IcebergTypeMapper.toIcebergType(
-                    PangrovaType.fromSqlTypeName(elemTypeStr));
-        }
-        return Types.ListType.ofOptional(nestedBaseFieldId, elementIcebergType);
     }
 
     /**

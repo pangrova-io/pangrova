@@ -45,6 +45,7 @@ import java.nio.channels.WritableByteChannel;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Objects;
+import java.util.OptionalLong;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -180,10 +181,35 @@ public final class FlightResultFetcher implements AutoCloseable {
      */
     public long exportArrowIpc(ResultEndpoint endpoint, long deadlineEpochMs, WritableByteChannel output)
             throws IOException {
+        return exportArrowIpc(endpoint, deadlineEpochMs, output, null);
+    }
+
+    /**
+     * Streams the exact declared projection without Java row decoding. The expected row count,
+     * if supplied, is exact; otherwise the return value is only the observed count.
+     * The caller owns the draft output; only a successful return confirms complete transport.
+     */
+    public long exportArrowIpc(ResultEndpoint endpoint, long deadlineEpochMs, WritableByteChannel output,
+            List<String> expectedColumns, OptionalLong expectedRows) throws IOException {
+        return exportArrowIpc(endpoint, deadlineEpochMs, output, new IpcExpectation(expectedColumns, expectedRows));
+    }
+
+    private record IpcExpectation(List<String> columns, OptionalLong rows) {
+        private IpcExpectation {
+            columns = List.copyOf(columns);
+            Objects.requireNonNull(rows, "Arrow IPC expected row count");
+            if (columns.isEmpty() || (rows.isPresent() && rows.getAsLong() < 0)) {
+                throw new IllegalArgumentException("Arrow IPC expected projection or row count is invalid");
+            }
+        }
+    }
+
+    private long exportArrowIpc(ResultEndpoint endpoint, long deadlineEpochMs, WritableByteChannel output,
+            IpcExpectation expectation) throws IOException {
         Objects.requireNonNull(output, "Arrow IPC output");
         if (!output.isOpen()) throw new IOException("Arrow IPC output is closed");
         try (var cursor = openCursor(endpoint, deadlineEpochMs, false, null)) {
-            return cursor.exportArrowIpc(output);
+            return cursor.exportArrowIpc(output, expectation);
         }
     }
 
@@ -299,16 +325,24 @@ public final class FlightResultFetcher implements AutoCloseable {
         }
 
         /** The Flight root and dictionaries remain owned by this live stream. */
-        long exportArrowIpc(WritableByteChannel output) throws IOException {
+        long exportArrowIpc(WritableByteChannel output, IpcExpectation expected) throws IOException {
             requireDeadline();
+            if (expected != null && !root.getSchema().getFields().stream()
+                    .map(org.apache.arrow.vector.types.pojo.Field::getName).toList().equals(expected.columns())) {
+                throw serverError("TRANSPORT_RESULT_SCHEMA_MISMATCH",
+                        "Arrow IPC result differs from the declared projection", -1, null);
+            }
             long rows = 0;
             try (var writer = new ArrowStreamWriter(root, stream.getDictionaryProvider(),
                     new BorrowedChannel(output))) {
                 writer.start();
                 while (!exhausted) {
                     requireDeadline();
-                    writer.writeBatch();
                     rows = Math.addExact(rows, root.getRowCount());
+                    if (expected != null && expected.rows().isPresent() && rows > expected.rows().getAsLong()) {
+                        throw cardinality();
+                    }
+                    writer.writeBatch();
                     try {
                         loadBatch();
                     } catch (RuntimeException failure) {
@@ -317,10 +351,18 @@ public final class FlightResultFetcher implements AutoCloseable {
                     }
                 }
                 requireDeadline();
+                if (expected != null && expected.rows().isPresent() && rows != expected.rows().getAsLong()) {
+                    throw cardinality();
+                }
                 writer.end();
             }
             requireDeadline();
             return rows;
+        }
+
+        private static TransportServerException cardinality() {
+            return serverError("TRANSPORT_RESULT_CARDINALITY_MISMATCH",
+                    "Arrow IPC result differs from the declared row count", -1, null);
         }
 
         private void requireDeadline() {

@@ -158,7 +158,8 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
     public DatasetClient trainingDatasets() {
         return new DatasetClient(new DatasetTransport(routing, executor, responseHandler, config.requestTimeout(),
                 this::addRequestHeaders, this::serializeBody),
-                new DatasetClient.ReadAccess(this::openResult, liveStatus::datasetReader));
+                new DatasetClient.ReadAccess(this::openResult, liveStatus::datasetReader,
+                        resultFetcher::exportArrowIpc));
     }
     /** Reads detached diagnostic history through this existing REST owner. */
     public QueryDiagnosticsClient queryDiagnostics() {

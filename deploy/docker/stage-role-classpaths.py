@@ -440,6 +440,8 @@ public class ReleaseIsolatedLanceProbe {
 
 
 PAIMON_MODULE = Path("pangrova-connector/pangrova-connector-paimon")
+# Published core/common and codegen-loader POMs resolve these thin SDK modules.
+PAIMON_RUNTIME_MODULES = ("core", "common", "api", "format", "arrow", "codegen-loader", "codegen")
 ICEBERG_MODULE = Path("pangrova-connector/pangrova-connector-iceberg")
 ISOLATED_CATALOG_PROBE = """import java.nio.file.Path;
 import java.util.ArrayList;
@@ -761,8 +763,8 @@ def verify_isolated_lance(project, role_dir):
         probe_isolated_lance("standalone", role_dir, names, root, artifact)
 
 
-def verify_isolated_catalogs(project, library, modules):
-    """Qualify selected co-resident private SDK catalogs using only the actual role inventories."""
+def qualify_catalog_roles(project, library, modules, install=False):
+    """Qualify private SDK catalogs on actual role inventories, optionally staging their installed layout."""
     properties = ET.parse(project / "pom.xml").getroot().find("{*}properties")
     candidates = []
     for module, provider in modules:
@@ -771,6 +773,12 @@ def verify_isolated_catalogs(project, library, modules):
         names = {artifact.name for artifact in closure}
         if not version or f"{provider}-core-{version}.jar" not in names:
             raise ValueError(f"Missing pinned {provider} core in independently resolved plugin runtime")
+        if provider == "paimon":
+            required = {f"paimon-{module}-{version}.jar" for module in PAIMON_RUNTIME_MODULES}
+            sdk_modules = {name for name in names if name.startswith("paimon-") and not name.startswith("paimon-shade-")}
+            if not required <= sdk_modules or any(name.startswith("paimon-bundle-")
+                    or not name.endswith(f"-{version}.jar") for name in sdk_modules):
+                raise ValueError("Isolated Paimon requires the pinned thin SDK runtime without bundled fallback")
         release = IcebergRelease(project) if provider == "iceberg" else None
         if release is not None:
             # The private Iceberg closure must itself satisfy the official release
@@ -785,7 +793,7 @@ def verify_isolated_catalogs(project, library, modules):
         for role in ("coordinator", "worker", "standalone"):
             role_dir = (library / role).resolve()
             host = connector_role_host(role, role_dir, applications)
-            root = Path(work) / role
+            root = role_dir / "plugins" if install else Path(work) / role
             arguments = [str(warehouse), str(role == "coordinator").lower(), str(len(candidates))]
             for provider, version, closure, release in candidates:
                 artifact = stage_connector_plugin(root, closure, provider)
@@ -793,8 +801,27 @@ def verify_isolated_catalogs(project, library, modules):
                     for dependency in closure:
                         release.verify(f"isolated Iceberg {role}", artifact.parent / dependency.name)
                 arguments.extend([provider, str(artifact), version])
+            if install:
+                host = install_connector_role_inventory(role_dir, host, applications)
             probe_isolated_connector(role_dir, host, root, "ReleaseIsolatedCatalogProbe", ISOLATED_CATALOG_PROBE,
                                      (*arguments, *CONNECTOR_ROLES[role]))
+
+
+def verify_isolated_catalogs(project, library, modules):
+    qualify_catalog_roles(project, library, modules)
+
+
+def install_isolated_iceberg(project, library):
+    """Explicit installed qualification layout; the default role manifest remains unchanged."""
+    qualify_catalog_roles(project, library, [(ICEBERG_MODULE, "iceberg")], install=True)
+
+
+def install_isolated_paimon(project, library):
+    qualify_catalog_roles(project, library, [(PAIMON_MODULE, "paimon")], install=True)
+
+
+def install_co_resident_catalogs(project, library):
+    qualify_catalog_roles(project, library, [(PAIMON_MODULE, "paimon"), (ICEBERG_MODULE, "iceberg")], install=True)
 
 
 def verify_isolated_paimon(project, library):
@@ -807,6 +834,17 @@ def verify_isolated_iceberg(project, library):
 
 def verify_co_resident_catalogs(project, library):
     verify_isolated_catalogs(project, library, [(PAIMON_MODULE, "paimon"), (ICEBERG_MODULE, "iceberg")])
+
+
+def install_connector_role_inventory(role_dir, names, applications):
+    """Stage the exact launcher manifest while keeping the flat regression inventory untouched."""
+    manifest = role_dir / "classpath.list"
+    replacement = role_dir / "classpath.list.next"
+    replacement.write_text("\n".join(names) + "\n")
+    replacement.replace(manifest)
+    for application, _ in applications:
+        (role_dir / application.name).unlink()
+    return manifest.read_text().splitlines()
 
 
 def install_isolated_lance_role(role, role_dir, closure):
@@ -823,20 +861,15 @@ def install_isolated_lance_role(role, role_dir, closure):
     artifact = stage_connector_plugin(root, closure, "lance")
     # Remove the bundled provider from both the host inventory and role directory.
     # The independently resolved plugin closure now owns the provider artifact.
-    manifest = role_dir / "classpath.list"
-    replacement = role_dir / "classpath.list.next"
-    replacement.write_text("\n".join(names) + "\n")
-    replacement.replace(manifest)
-    (role_dir / application.name).unlink()
     # Verify the installed location and exact launcher inventory, not a synthesized
     # classpath with exclusions. Failure aborts staging; no bundled fallback.
-    installed = (role_dir / "classpath.list").read_text().splitlines()
+    installed = install_connector_role_inventory(role_dir, names, [(application, "Lance")])
     probe_isolated_lance(role, role_dir, installed, root, artifact)
     return root
 
 
 def stage(project, library, qualify_lance=False, install_lance=False, qualify_paimon=False,
-          qualify_iceberg=False, qualify_catalogs=False):
+          qualify_iceberg=False, qualify_catalogs=False, install_iceberg=False, install_paimon=False):
     iceberg = IcebergRelease(project)
     library.mkdir(parents=True, exist_ok=True)
     for role, module in ROLES.items():
@@ -893,6 +926,12 @@ def stage(project, library, qualify_lance=False, install_lance=False, qualify_pa
             verify_isolated_paimon(project, library)
         if qualify_iceberg:
             verify_isolated_iceberg(project, library)
+    if install_iceberg and install_paimon:
+        install_co_resident_catalogs(project, library)
+    elif install_iceberg:
+        install_isolated_iceberg(project, library)
+    elif install_paimon:
+        install_isolated_paimon(project, library)
     if install_lance:
         closure = lance_runtime_closure(project)
         for role in ROLES:
@@ -909,14 +948,23 @@ if __name__ == "__main__":
     lance.add_argument("--install-isolated-lance", action="store_true",
                        help="Stage an isolated Lance qualification layout in each role; "
                             "configure connector.plugin-directory to that role's plugins directory")
-    parser.add_argument("--qualify-isolated-paimon", action="store_true",
+    paimon = parser.add_mutually_exclusive_group()
+    paimon.add_argument("--qualify-isolated-paimon", action="store_true",
                         help="Verify independently packaged Paimon with the actual Coordinator/Worker/standalone "
                              "role inventories; leave the default release layout unchanged")
-    parser.add_argument("--qualify-isolated-iceberg", action="store_true",
-                        help="Verify independently packaged official Iceberg against the publisher lock and actual "
-                             "role inventories; leave the default release layout unchanged")
+    paimon.add_argument("--install-isolated-paimon", action="store_true",
+                        help="Stage an isolated official Paimon qualification layout in each role; "
+                             "combine with --install-isolated-iceberg for co-resident installed qualification")
+    iceberg = parser.add_mutually_exclusive_group()
+    iceberg.add_argument("--qualify-isolated-iceberg", action="store_true",
+                         help="Verify independently packaged official Iceberg against the publisher lock and actual "
+                              "role inventories; leave the default release layout unchanged")
+    iceberg.add_argument("--install-isolated-iceberg", action="store_true",
+                         help="Stage an isolated official Iceberg qualification layout in each role; "
+                              "configure connector.plugin-directory to that role's plugins directory")
     parser.add_argument("--qualify-isolated-catalogs", action="store_true",
                         help="Qualify both Iceberg and Paimon simultaneously in the actual role inventory")
     args = parser.parse_args()
     stage(args.project, args.library, args.qualify_isolated_lance, args.install_isolated_lance,
-          args.qualify_isolated_paimon, args.qualify_isolated_iceberg, args.qualify_isolated_catalogs)
+          args.qualify_isolated_paimon, args.qualify_isolated_iceberg, args.qualify_isolated_catalogs,
+          args.install_isolated_iceberg, args.install_isolated_paimon)

@@ -3,6 +3,7 @@ package org.pangrova.common.client.metadata;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 
 import static org.pangrova.common.enums.DatasetReadCapability.MATERIALIZED_RANGE;
 import static org.pangrova.common.enums.DatasetReadStrategy.MATERIALIZED;
@@ -20,6 +21,22 @@ public record DatasetRangeRequest(DatasetVersionStatus versionStatus, long start
         }
         columns = List.copyOf(columns);
         requireProjection(versionStatus, columns);
+    }
+
+    /**
+     * Deterministic contiguous quotient/remainder partition for external consumers.
+     * Empty partitions are absent; this grants neither read authority nor equal storage bytes.
+     */
+    public Optional<DatasetRangeRequest> partition(int index, int count) {
+        if (count <= 0 || index < 0 || index >= count) {
+            throw new IllegalArgumentException("Invalid Dataset partition index or count");
+        }
+        long width = (stop - start) / count;
+        long extra = (stop - start) % count;
+        long first = start + index * width + Math.min(index, extra);
+        long last = first + width + (index < extra ? 1 : 0);
+        return first < last ? Optional.of(new DatasetRangeRequest(versionStatus, first, last, columns))
+                : Optional.empty();
     }
 
     private static void requireRange(DatasetVersionStatus versionStatus, long start, long stop) {
