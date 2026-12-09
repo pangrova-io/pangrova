@@ -1,11 +1,13 @@
 package org.pangrova.client.http;
 
+import org.pangrova.common.client.metadata.DatasetPage;
 import org.pangrova.common.client.metadata.DatasetRangeRequest;
 import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.transport.client.ColumnDescriptor;
 import org.pangrova.transport.client.ResultCursor;
 import org.pangrova.transport.client.ResultSchemaIdentity;
 
+import java.util.Iterator;
 import java.util.List;
 import java.util.Objects;
 
@@ -20,6 +22,7 @@ public final class DatasetLogicalRangeCursor implements ResultCursor {
     private final DatasetClient client;
     private final DatasetRangeRequest request;
     private final QueryObservation observation;
+    private final Iterator<DatasetPage> pages;
     private final List<ColumnDescriptor> columns;
     private final ResultSchemaIdentity schemaIdentity;
     private DatasetReadCursor page;
@@ -32,6 +35,7 @@ public final class DatasetLogicalRangeCursor implements ResultCursor {
         this.client = Objects.requireNonNull(client);
         this.request = Objects.requireNonNull(request);
         this.observation = Objects.requireNonNull(observation);
+        pages = client.iteratePages(request, observation);
         position = request.start();
         page = openNextPage();
         columns = List.copyOf(page.columns());
@@ -101,9 +105,10 @@ public final class DatasetLogicalRangeCursor implements ResultCursor {
     }
 
     private DatasetReadCursor openNextPage() {
-        observation.checkActive();
-        var remaining = new DatasetRangeRequest(request.versionStatus(), position, request.stop(), request.columns());
-        var planned = client.nextPage(remaining, observation);
+        var planned = pages.next();
+        if (planned.request().start() != position) {
+            throw DatasetReadWire.invalid("Dataset logical range page differs from its completed ordinal");
+        }
         return client.openRange(planned.request(), observation);
     }
 
