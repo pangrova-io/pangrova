@@ -89,16 +89,12 @@ final class DatasetNativePartitionPlan {
 
     private static DatasetStoredManifest.Decoded<Partition> decode(DatasetPhysicalManifest.MemberVerifier verifier,
             DatasetPhysicalManifest.Member member) {
-        var locator = verifier.require(member);
-        if (!(locator instanceof DatasetPhysicalLocator.ManifestPartition partition)) {
+        var verified = verifier.verify(member);
+        if (!(verified.locator() instanceof DatasetPhysicalLocator.ManifestPartition partition)) {
             throw new IllegalStateException("Stored member is not an accepted manifest partition");
         }
-        try {
-            return new DatasetStoredManifest.Decoded<>(new Partition(partition,
-                    DataSplit.parseFrom(member.split().canonicalSplitBytes())), locator.retainedBytes(member.split()));
-        } catch (InvalidProtocolBufferException failure) {
-            throw new IllegalArgumentException("Invalid stored partition descriptor", failure);
-        }
+        return new DatasetStoredManifest.Decoded<>(new Partition(partition, verified.descriptor()),
+                partition.retainedBytes(member.split()));
     }
 
     private static void validateOwner(TrainingDatasetStatementService.SnapshotRead read) {

@@ -186,6 +186,19 @@ public final class DatasetPhysicalManifest {
 
         /** Verifies the member descriptor and commitment, returning its typed physical identity. */
         public DatasetPhysicalLocator require(Member member) {
+            return verify(member).locator();
+        }
+
+        /** One verified immutable descriptor and its typed locator; consumers need not parse it again. */
+        public record VerifiedMember(DatasetPhysicalLocator locator, DataSplit descriptor) {
+            public VerifiedMember {
+                Objects.requireNonNull(locator);
+                Objects.requireNonNull(descriptor);
+            }
+        }
+
+        /** Performs the same complete verification and retains the decoded descriptor for the current bounded page. */
+        public VerifiedMember verify(Member member) {
             byte[] descriptor = member.split().canonicalSplitBytes();
             try {
                 var split = DataSplit.parseFrom(descriptor);
@@ -199,7 +212,7 @@ public final class DatasetPhysicalManifest {
                         locator.memberId(version.snapshot().orElseThrow().manifestSha256(), member.split()))) {
                     throw new IllegalStateException("Physical manifest member commitment differs");
                 }
-                return locator;
+                return new VerifiedMember(locator, split);
             } catch (com.google.protobuf.InvalidProtocolBufferException failure) {
                 throw new IllegalArgumentException("Invalid retained physical descriptor", failure);
             }

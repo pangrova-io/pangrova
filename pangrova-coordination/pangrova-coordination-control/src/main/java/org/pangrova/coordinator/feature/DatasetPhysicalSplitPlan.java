@@ -69,24 +69,25 @@ public final class DatasetPhysicalSplitPlan {
             if (encoded.canonicalSplitBase64().length() > DatasetPhysicalManifest.MAX_ENCODED_DESCRIPTOR_CHARS) {
                 throw new IllegalArgumentException("Oversized encoded physical split");
             }
-            DataSplit descriptor = parse(encoded);
+            byte[] canonicalBytes = encoded.canonicalSplitBytes();
+            DataSplit descriptor = parse(canonicalBytes);
             // Restored execution bytes must already contain the exact receipt;
             // never silently upgrade a path-only descriptor after its commitment.
             if (!revision.equals(ExactSourceReadContract.require(descriptor))) {
                 throw new IllegalArgumentException("Physical split receipt differs from its retained revision");
             }
             if (!encoded.dataObjectId().equals(descriptor.getDataObjectId())
-                    || !Arrays.equals(encoded.canonicalSplitBytes(), DatasetPhysicalManifest.canonical(descriptor))) {
+                    || !Arrays.equals(canonicalBytes, DatasetPhysicalManifest.canonical(descriptor))) {
                 throw new IllegalArgumentException("Physical split bytes are not canonical");
             }
         }
 
         /** Decode independent immutable execution bytes; the plan owns no live plugin or builder. */
-        public DataSplit descriptor() { return parse(encoded); }
+        public DataSplit descriptor() { return parse(encoded.canonicalSplitBytes()); }
 
-        private static DataSplit parse(GenerationSplit encoded) {
+        private static DataSplit parse(byte[] bytes) {
             try {
-                return DataSplit.parseFrom(encoded.canonicalSplitBytes());
+                return DataSplit.parseFrom(bytes);
             } catch (InvalidProtocolBufferException failure) {
                 throw new IllegalArgumentException("Invalid physical split descriptor", failure);
             }
@@ -510,7 +511,12 @@ public final class DatasetPhysicalSplitPlan {
 
     static void requireQualified(Context context, ObjectLocation route,
             ExactSourceReadContract.PhysicalLocatorPublication publication, QualifiedFile file) {
-        var split = file.descriptor();
+        requireQualified(context, route, publication, file.descriptor());
+    }
+
+    /** Reuse the immutable descriptor already parsed by the caller, preserving all route checks. */
+    static void requireQualified(Context context, ObjectLocation route,
+            ExactSourceReadContract.PhysicalLocatorPublication publication, DataSplit split) {
         var revision = publication.requireReceipt(split);
         if (!context.qualifiedSource().equals(split.getSourceId())
                 || !context.snapshot().equals(split.getSourceSnapshot())

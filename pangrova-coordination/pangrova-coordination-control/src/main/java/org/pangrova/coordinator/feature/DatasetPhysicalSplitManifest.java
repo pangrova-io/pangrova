@@ -158,7 +158,7 @@ final class DatasetPhysicalSplitManifest {
             var split = org.pangrova.protocol.v2.DataSplit.parseFrom(member.split().canonicalSplitBytes());
             var file = new DatasetPhysicalSplitPlan.QualifiedFile(member.split(),
                     ExactSourceReadContract.require(split));
-            DatasetPhysicalSplitPlan.requireQualified(context, route, publication, file);
+            DatasetPhysicalSplitPlan.requireQualified(context, route, publication, split);
             if (!member.memberId().equals(DatasetPhysicalSplitPlan.memberId(context, file))) {
                 throw new IllegalStateException("Physical Dataset member differs from its committed descriptor");
             }

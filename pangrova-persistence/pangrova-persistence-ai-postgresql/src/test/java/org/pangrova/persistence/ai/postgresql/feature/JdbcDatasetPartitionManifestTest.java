@@ -139,7 +139,11 @@ class JdbcDatasetPartitionManifestTest extends ContainerTestBase {
             verification.accept(located.page());
             pages++;
             for (var member : located.page().members()) {
-                var locator = (DatasetPhysicalLocator.ManifestPartition) verifier.require(member);
+                var verified = verifier.verify(member);
+                var locator = (DatasetPhysicalLocator.ManifestPartition) verified.locator();
+                assertThat(verified.descriptor()).isEqualTo(partition(catalog, accepted, source, locator.partitionId()));
+                assertThat(DatasetPhysicalManifest.canonical(verified.descriptor()))
+                        .isEqualTo(member.split().canonicalSplitBytes());
                 assertThat(locator.identity().domain()).isEqualTo(DatasetPhysicalLocatorDomain.MANIFEST_PARTITION);
                 assertThat(locator.publication().membershipId()).isEqualTo(MEMBERSHIP);
                 assertThat(locator.physicalRows()).isEqualTo(locator.partitionId() + 1);
