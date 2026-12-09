@@ -496,3 +496,77 @@ a real synthetic PNG and multi-MiB UTF-8 document, standard-library TAR
 readback and a SQLite application receipt/checkpoint transaction. A fresh
 reader following a committed shard opens only the remaining Dataset range.
 This is not a deployed Native Worker or a distributed training benchmark.
+
+## External typed Parquet interchange
+
+Applications using Arrow Dataset, Hugging Face Datasets, Ray Data, Spark, or
+another Parquet-capable framework can consume an explicit immutable
+materialized range through the repository's
+[parquet_dataset_export.py](https://github.com/pangrova-io/pangrova/blob/main/examples/python/parquet_dataset_export.py)
+example. This is an external interchange file, **not** a new Pangrova
+connector or a server-side export/publication capability. No new SDK
+dependency is required beyond its existing Arrow extra.
+
+```bash
+python examples/python/parquet_dataset_export.py \
+  --dataset lake.training.samples --version 7 \
+  --column id --column embedding --column capture \
+  --start 0 --stop 1000000 --max-rows 65536 --row-group-rows 4096 \
+  --max-bytes 536870912 --output-dir /application/approved-files
+```
+
+One invocation prepares one bounded file (at most 65,536 rows with these
+options). It reads the chosen columns via authenticated, version-specific
+Flight ranges, writes typed Arrow batches directly to Parquet 2.6 with ZSTD,
+and verifies the completed footer, row count and Arrow schema before making
+the output available. Schema metadata, fixed-size vectors, decimal values,
+nested fields and nanosecond timestamps remain typed; the example does not
+convert them to Python dictionaries or pandas. Use a schema supported by
+the Arrow Parquet writer and the intended consumer. Neither this example nor
+Parquet compression guarantees a fixed encoder memory footprint.
+
+The file's `pangrova.dataset-publication` footer holds the immutable Dataset
+manifest, exact mixed-format source version vector, projection and original
+global ordinal interval for that file. It is metadata, not an authorization
+grant or a server-issued publication receipt. The example never enumerates
+source storage directories. It streams one bounded input batch, admits at
+most 4,096 row groups and at most 512 MiB encoded output, including footer
+bytes. If the caller's selected rows exceed a limit, reduce the assigned
+file rows and reopen the unchanged application checkpoint.
+
+The CLI emits a content-addressed file receipt and a candidate checkpoint.
+The application must durably choose the receipt and commit its position
+together before the next invocation (pass only that committed
+`checkpoint` JSON object via `--checkpoint`). The library-style
+`export_parquet` function accepts the same application-owned commit callback
+as the other ordered consumers. A completed checkpoint opens no further
+read. Independent encoders or Flight batch boundaries can change Parquet
+bytes on replay; do not infer byte-identical encoding or trainer exactly-once
+from the stable logical range. An unpublished candidate is not part of the
+committed data set.
+
+The downstream framework receives the **explicit committed file list**, not
+a mutable directory scan. For example, with official PyArrow:
+
+```python
+import pyarrow.dataset as ds
+
+# Load these paths from the application's verified output receipt manifest.
+scanner = ds.dataset(committed_parquet_paths, format="parquet").scanner(
+    columns=["id", "embedding"], batch_size=4096,
+    batch_readahead=0, fragment_readahead=0
+)
+for batch in scanner.to_batches():
+    print(batch.num_rows)
+```
+
+Validate every receipt's exact size/digest and file interval before including
+it in the list. The application assigns workers and controls training
+shuffle, RNG, optimizer state, and coordinated checkpoints. The Arrow-only
+contract fixture independently reads the real generated files with Arrow
+Dataset Scanner after a SQLite application receipt/cursor commit, and checks
+the exact nested typed values, including nanosecond time and BIGINT IDs.
+The three-format vector in that fixture exercises the public metadata
+contract, not the physical connectors. Deployed mixed-format Native/Flight
+execution, alternate framework installation and throughput are separately
+qualified.
