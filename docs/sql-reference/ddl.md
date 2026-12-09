@@ -455,6 +455,44 @@ SHOW STORAGE PROFILES;
 
 ---
 
+## Governed AI model privileges
+
+Governed AI models form an account-scoped grant namespace, like storage profiles.
+A `MODEL` target takes exactly one name; the `catalog.schema.model` form is rejected,
+and that name is stored in the catalog coordinate of the grant with the schema, table
+and column coordinates left unset. Privilege names are single identifiers in this
+grammar, so the two model privileges are spelled `USAGE_MODEL` and `MANAGE_MODEL`;
+only those two and `ALL` are accepted on a `MODEL` scope.
+
+```sql
+GRANT USAGE_MODEL ON MODEL bge_m3 TO ROLE analyst;
+GRANT MANAGE_MODEL ON MODEL "catalog.embed" TO ROLE ml_admin WITH GRANT OPTION;
+REVOKE USAGE_MODEL ON MODEL bge_m3 FROM analyst CASCADE;
+```
+
+| Authority | Granted on |
+|---|---|
+| Invoke a model from SQL — generation, embedding, Cross-Encoder rerank | `USAGE_MODEL` on the exact model name |
+| Change a model definition | `MANAGE_MODEL` on the exact model name |
+
+`ALL [PRIVILEGES]` on a model implies both. `USAGE_MODEL` never authorizes changing
+the definition and `MANAGE_MODEL` never authorizes invoking the model. A `MODEL`
+grant never satisfies a table, column, volume, stage or storage-profile check, and
+none of those grants satisfy a model check.
+
+Invocation is authorized in the Coordinator before a Worker deployment is resolved,
+so a principal without `USAGE_MODEL` receives no model binding, and a Coordinator
+without a configured access-control authority denies model invocation rather than
+allowing it. Revocation takes effect on the next query, because the grant is read
+from the principal's current roles at that point; it does not cancel a query already
+admitted. `MANAGE_MODEL` is the grant that names definition authority, while the
+embedding model statements check the admin and usage roles recorded on the catalog
+entry, so both gates apply to those models. The model DDL statements are documented in
+[AI Functions](functions/ai-functions.md); grant mutation semantics are in
+[SQL privilege administration](../architecture/security.md#sql-privilege-administration).
+
+---
+
 ## Volume and Stage DDL
 
 Volumes and stages name non-table file namespaces. Both surfaces persist in the

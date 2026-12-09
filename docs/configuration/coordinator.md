@@ -292,6 +292,14 @@ object-read permission.
 `MANAGE_STORAGE_PROFILE` is a namespace permission and may be pre-granted for
 profile creation; it remains after a drop.
 An explicit `*` grant remains account-wide and applies to future names.
+For governed AI models, provision `USAGE_MODEL` or `MANAGE_MODEL` in `security_grants`
+with `object_type = 'MODEL'`, `catalog_name` equal to the exact model name (or `*` for
+a deliberate account-wide grant), and the schema/table/column scope columns set to
+`NULL`; the same rows may instead be issued with
+`GRANT USAGE_MODEL ON MODEL model_name TO ROLE role_name`. Model grants authorize only
+model placement: `MANAGE_MODEL` does not confer `USAGE_MODEL`, and neither is satisfied
+by a catalog, schema, table, volume, stage or storage-profile grant. See
+[Governed AI model authority](../architecture/security.md#governed-ai-model-authority).
 
 Query admission resolves the tenant from the authenticated user's membership when
 `tenant.enabled=true`; it requires `security.enabled=true` with an authenticator

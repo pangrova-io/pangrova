@@ -12,6 +12,17 @@ Pangrova is an AI-native distributed SQL query engine. AI capabilities are expos
 > does not install a model service. Batching depends on the function and provider.
 > Generation settings do not guarantee deterministic, valid, or policy-compliant output.
 
+> **Access:** every call that names a governed model — text generation, multimodal
+> generation, `AI_EMBED`, and the Cross-Encoder reranker in
+> [RERANK BY](vector-search.md#rerank-by-clause) — requires the authenticated principal
+> to hold `USAGE_MODEL` on that exact model name, or a provisioned account-wide `*`
+> model grant. The Coordinator checks the privilege before it resolves a Worker
+> deployment, so an unauthorized query receives no model binding; without a configured
+> access-control provider the invocation is denied rather than allowed. Grant and revoke
+> syntax is in [DDL](../ddl.md#governed-ai-model-privileges). Embedding models are
+> additionally gated by the admin and usage roles recorded on the catalog entry, so both
+> gates apply to them.
+
 ---
 
 ## Inference Functions
@@ -367,6 +378,7 @@ SELECT AI_EMBED('configured_binary_embedding',
 - The built-in OpenAI-compatible `/v1/embeddings` dialect is text-only; it never base64-encodes media as ordinary text
 - FILE input requires a separately installed provider implementation that advertises the exact binary modality
 - The model must be registered via `CREATE EMBEDDING MODEL`
+- Executing the function requires `USAGE_MODEL` on that model name as well as the registered model's admin or usage role
 
 **See Also:** [Vector Search](vector-search.md), [CREATE EMBEDDING MODEL](#create-embedding-model)
 

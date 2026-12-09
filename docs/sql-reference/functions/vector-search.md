@@ -363,6 +363,11 @@ RERANK BY cross_encoder('model_name', top_n)
 
 Re-scores top candidates using a cross-encoder model that jointly evaluates query-document pairs.
 
+Binding the reranker names a governed model, so the invoking principal must hold
+`USAGE_MODEL` on `model_name`; the Coordinator checks the privilege before it resolves
+a Worker deployment, and a model the principal may not use fails query dispatch
+instead of falling back to another strategy. See [DDL](../ddl.md#governed-ai-model-privileges).
+
 ```sql
 SELECT id FROM documents
 ORDER BY l2_distance(embedding, ARRAY[0.1, 0.2, 0.3, 0.4]) ASC
