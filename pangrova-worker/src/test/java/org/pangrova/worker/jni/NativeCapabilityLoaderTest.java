@@ -21,7 +21,7 @@ class NativeCapabilityLoaderTest {
 
     @Test
     void capturesMembershipFromActualNativeCatalogue() throws Exception {
-        var inventory = CapabilityInventory.parseFrom(ActualNativeCatalogue.bytes());
+        var inventory = ActualNativeCatalogue.inventory();
         var relTypes = new java.util.HashSet<>(inventory.getSupportedSubstraitRelTypesList());
         var exprTypes = new java.util.HashSet<>(inventory.getSupportedSubstraitExpressionTypesList());
         var functions = new java.util.ArrayList<>(inventory.getFunctionsList());
@@ -129,13 +129,9 @@ class NativeCapabilityLoaderTest {
     }
 
     private static CapabilityInventory.Builder baseInventory() {
-        try {
-            return CapabilityInventory.parseFrom(ActualNativeCatalogue.bytes()).toBuilder()
-                    .clearCapabilities().clearModels().clearSupportedRelationTypeUrls()
-                    .clearSupportedSubstraitRelTypes().clearSupportedSubstraitExpressionTypes();
-        } catch (com.google.protobuf.InvalidProtocolBufferException failure) {
-            throw new IllegalStateException("Actual Native catalogue exporter artifact is malformed", failure);
-        }
+        return ActualNativeCatalogue.inventory().toBuilder()
+                .clearCapabilities().clearModels().clearSupportedRelationTypeUrls()
+                .clearSupportedSubstraitRelTypes().clearSupportedSubstraitExpressionTypes();
     }
 
     private static ProtocolVersion.Builder baseProtocol() {

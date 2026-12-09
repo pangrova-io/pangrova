@@ -195,10 +195,7 @@ class PhysicalLocatorPagePlanTest {
 
     @Test
     void actualNativeInventoryAdmitsTheAddedKeysetShape() throws Exception {
-        var path = org.pangrova.testing.testkit.TestProjectPaths.findProjectRoot().resolve(
-                "pangrova-protocol/src/test/resources/function-contracts/actual-native-catalogue.bin");
-        var inventory = org.pangrova.protocol.v2.CapabilityInventory.parseFrom(
-                java.nio.file.Files.readAllBytes(path));
+        var inventory = org.pangrova.testing.testkit.function.ActualNativeCatalogue.inventory();
         assertThat(PhysicalLocatorPagePlan.supportsPage(inventory)).isTrue();
         assertThat(PhysicalLocatorPagePlan.supportsPage(org.pangrova.protocol.v2.CapabilityInventory
                 .getDefaultInstance())).isFalse();

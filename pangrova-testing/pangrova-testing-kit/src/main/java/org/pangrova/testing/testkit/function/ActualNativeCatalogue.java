@@ -1,5 +1,7 @@
 package org.pangrova.testing.testkit.function;
 
+import org.pangrova.protocol.capability.inventory.CapturedInventoryBinding;
+import org.pangrova.protocol.v2.CapabilityInventory;
 import org.pangrova.testing.testkit.TestProjectPaths;
 
 import java.io.IOException;
@@ -25,6 +27,21 @@ public final class ActualNativeCatalogue {
             return bytes;
         } catch (IOException failure) {
             throw new UncheckedIOException("Actual Native catalogue exporter artifact could not be read", failure);
+        }
+    }
+
+    /**
+     * Returns the recorded Native capabilities bound to this checkout's protocol identities.
+     *
+     * <p>Registry, scheduling and transport tests need a complete valid inventory, not a claim about
+     * which protocol revision exported it. The packaged startup handshake remains the only place that
+     * asserts Native and JVM agree.</p>
+     */
+    public static CapabilityInventory inventory() {
+        try {
+            return CapturedInventoryBinding.bind(CapabilityInventory.parseFrom(bytes()));
+        } catch (IOException failure) {
+            throw new UncheckedIOException("Actual Native catalogue artifact is malformed", failure);
         }
     }
 }

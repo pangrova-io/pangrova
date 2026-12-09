@@ -448,3 +448,46 @@ production-readiness claim. Recover the exact run's artifacts, verify their
 hashes and source, review the new complete catalogue and inventory, and explicitly
 update the checked-in binary fixtures and receipt. All ordinary comparison and
 full-regression gates remain in force against the checked-in files.
+
+## Checkout-side identity rebinding (2026-12-09)
+
+A capture carries the identity bytes of the protocol sources it was produced
+against, so any `.proto` or generated-code change made every test consuming the
+checked-in bytes fail with a currency error unrelated to its own claim. Several
+earlier commits answered that by rewriting the identity fields inside the
+tracked binaries (`3ebcd587d`, `14ca63bc0`, `7a699e352`), which broke every
+byte hash recorded above and destroyed the evidentiary value of the fixture.
+
+`org.pangrova.protocol.capability.inventory.CapturedInventoryBinding` is now the
+single rule for that rewriting, applied at read time instead of in the stored
+bytes. It refreshes only the identities Native itself derives from the shared
+protocol sources: `protocol.descriptor_set_sha256`,
+`function_catalog.canonical_descriptor_sha256`,
+`binding_declaration_sha256`, `execution_selection_sha256` and the covering
+`manifest_sha256`. Capabilities, artifact formats, functions, models and the
+Native engine version are never rewritten.
+
+Consumers therefore choose deliberately:
+
+| Accessor | Returns |
+| --- | --- |
+| `CanonicalCapabilityInventoryTestFixture.captured()` / `ActualNativeCatalogue.bytes()` | the tracked bytes, unmodified |
+| `CanonicalCapabilityInventoryTestFixture.inventory()` / `ActualNativeCatalogue.inventory()` / `CanonicalWorkerInventory.actual()` | the capture bound to this checkout's descriptor set |
+
+Raw-byte comparison and the recorded ledger below stay authoritative for what
+Native exported. Agreement between the Native artifact and the JVM remains
+asserted only by the packaged startup handshake, which is the sole place that
+claim belongs; rebinding must never be applied to an inventory received from a
+live Worker registration, whose identity must match the artifact that produced
+it.
+
+The tracked files are currently, after the identity rewrite of `7a699e352`:
+
+| Fixture | Bytes | SHA-256 | Content |
+| --- | ---: | --- | --- |
+| `function-contracts/actual-native-catalogue.bin` | 784269 | `ad2c1e34b81358dba42b41e9fd8c668084e558b08283abbdd351a3de897021fa` | 9 capabilities, 978 registrations |
+| `capability-contracts/actual-native-capability-inventory.bin` | 796114 | `a8ac7fed7581175bf75ebb0692c306d04bc757feb843e71b472f50981f92ca6a` | 19 capabilities, 992 registrations |
+
+The next genuine capture replaces these bytes **unmodified**; its identity fields
+are expected to differ from the current descriptor set and that is no longer a
+reason to edit the file.

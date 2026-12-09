@@ -66,7 +66,6 @@ import org.pangrova.protocol.catalog.PaimonIssuedWrite;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.catalog.PaimonWorkerWriteReceipt;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
-import org.pangrova.protocol.v2.CapabilityInventory;
 import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
 import org.pangrova.protocol.v2.FileFormat;
 import org.pangrova.protocol.v2.SecurityContext;
@@ -761,7 +760,7 @@ public class PaimonIssuedWorkerIntegrationTest {
             var worker = new WorkerInfo(WORKER, "localhost", 8081, 8080, 0,
                     org.pangrova.scheduler.api.enums.HealthState.ACTIVE, org.pangrova.common.enums.MemoryPressure.NONE,
                     0, 0, 1024L * 1024 * 1024, Instant.now(), 1, null, 2, null, List.of(), null,
-                    CapabilityInventory.parseFrom(ActualNativeCatalogue.bytes()), IDENTITY);
+                    ActualNativeCatalogue.inventory(), IDENTITY);
             var originals = new java.util.HashMap<String, OriginalSdkWriteAdmission.PaimonAppend>();
             var persisted = new java.util.HashMap<String, TaskStateEvent>();
             var tracker = new CoordinatorTaskTracker();
