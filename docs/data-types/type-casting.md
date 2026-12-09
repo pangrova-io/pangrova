@@ -52,3 +52,20 @@ SELECT CAST(ARRAY[1, 2, 3] AS ARRAY(BIGINT)) FROM t;
 - "Parse" = string must be a valid representation of the target type
 - Invalid casts produce a runtime error
 - CAST targets include the documented numeric, BOOLEAN, DATE, TIMESTAMP, STRING/VARCHAR, DECIMAL/NUMERIC, UUID, VARBINARY and eligible ARRAY forms. TIMESTAMP_NS is not a current SQL CAST target. Parsed MAP/STRUCT type shapes do not establish supported CAST lowering. Vector and spatial types are not general cast targets.
+
+## Writes into a Declared Column
+
+`CAST` is an explicit request to convert a value. Writing a row into a table is not: the target column
+declares the domain, so a value that cannot be represented inside it is refused rather than narrowed.
+
+| Case | Result |
+|---|---|
+| Integer magnitude above the column domain (e.g. an unsigned MySQL `int` of `4294967295` into `INTEGER`) | Rejected |
+| Fraction into an integral column (e.g. `1.5` into `INTEGER`) | Rejected |
+| Finite magnitude that would become infinite in `REAL` (e.g. `1e300`) | Rejected |
+| `NaN` or `Infinity` into `REAL`/`DOUBLE` | Stored, since the column domain includes them |
+| Precision loss within the declared precision of `REAL` (e.g. `0.1` as a double) | Stored |
+
+The rejection is a connector write failure carrying the code `CONNECTOR-0002`, and its message names the
+column and the domain, so a change-data pipeline can identify the offending column instead of storing a
+row whose value differs from its source.

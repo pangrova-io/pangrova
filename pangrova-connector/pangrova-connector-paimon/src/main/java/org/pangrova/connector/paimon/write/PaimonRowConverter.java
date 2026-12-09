@@ -1,6 +1,7 @@
 package org.pangrova.connector.paimon.write;
 
 import org.pangrova.batch.api.reader.ReadableBatch;
+import org.pangrova.connector.api.write.ExactValueCoercion;
 import org.pangrova.types.value.ColumnValue;
 import org.pangrova.types.value.TypedRow;
 import org.apache.paimon.data.BinaryString;
@@ -47,7 +48,7 @@ public final class PaimonRowConverter {
         Object[] values = new Object[fields.size()];
         for (int i = 0; i < fields.size(); i++) {
             ColumnValue cv = row.get(fields.get(i).name());
-            values[i] = convertValue(ColumnValue.toRaw(cv), fields.get(i).type());
+            values[i] = convertValue(ColumnValue.toRaw(cv), fields.get(i).type(), fields.get(i).name());
         }
         GenericRow genericRow = GenericRow.of(values);
         genericRow.setRowKind(rowKind);
@@ -68,67 +69,68 @@ public final class PaimonRowConverter {
         GenericRow result = new GenericRow(rowKind, fields.size());
         for (int column = 0; column < fields.size(); column++) {
             Object value = ordinals[column] < 0 ? null : batch.value(row, ordinals[column]);
-            result.setField(column, convertValue(value, fields.get(column).type()));
+            result.setField(column, convertValue(value, fields.get(column).type(), fields.get(column).name()));
         }
         return result;
     }
 
-    private Object convertValue(Object value, DataType type) {
+    private Object convertValue(Object value, DataType type, String column) {
         if (value == null) {
             return null;
         }
         return switch (type.getTypeRoot()) {
             case VARCHAR, CHAR -> toBinaryString(value);
-            case BIGINT -> toLong(value);
-            case INTEGER -> toInt(value);
-            case TINYINT -> toByte(value);
-            case SMALLINT -> toShort(value);
-            case DOUBLE -> toDouble(value);
-            case FLOAT -> toFloat(value);
+            case BIGINT -> ExactValueCoercion.toLong(value, column);
+            case INTEGER -> ExactValueCoercion.toInt(value, column);
+            case TINYINT -> ExactValueCoercion.toByte(value, column);
+            case SMALLINT -> ExactValueCoercion.toShort(value, column);
+            case DOUBLE -> ExactValueCoercion.toDouble(value, column);
+            case FLOAT -> ExactValueCoercion.toFloat(value, column);
             case DATE -> toEpochDay(value);
             case TIME_WITHOUT_TIME_ZONE -> toTimeMillis(value);
             case DECIMAL -> toDecimal(value, (DecimalType) type);
             case VARBINARY, BINARY -> toBytes(value);
             case TIMESTAMP_WITHOUT_TIME_ZONE, TIMESTAMP_WITH_LOCAL_TIME_ZONE ->
                 toPaimonTimestamp(value);
-            case ARRAY -> toArray(value, (ArrayType) type);
-            case MAP -> toMap(value, (MapType) type);
-            case ROW -> toRow(value, (RowType) type);
+            case ARRAY -> toArray(value, (ArrayType) type, column);
+            case MAP -> toMap(value, (MapType) type, column);
+            case ROW -> toRow(value, (RowType) type, column);
             default -> value;
         };
     }
 
-    private GenericArray toArray(Object value, ArrayType type) {
+    private GenericArray toArray(Object value, ArrayType type, String column) {
         List<?> elements = (List<?>) value;
         Object[] converted = new Object[elements.size()];
         for (int i = 0; i < elements.size(); i++) {
-            converted[i] = convertValue(elements.get(i), type.getElementType());
+            converted[i] = convertValue(elements.get(i), type.getElementType(), column + "[]");
         }
         return new GenericArray(converted);
     }
 
-    private GenericMap toMap(Object value, MapType type) {
+    private GenericMap toMap(Object value, MapType type, String column) {
         Map<?, ?> entries = (Map<?, ?>) value;
         Map<Object, Object> converted = new LinkedHashMap<>(entries.size());
         for (Map.Entry<?, ?> entry : entries.entrySet()) {
-            converted.put(convertValue(entry.getKey(), type.getKeyType()),
-                    convertValue(entry.getValue(), type.getValueType()));
+            converted.put(convertValue(entry.getKey(), type.getKeyType(), column + "[key]"),
+                    convertValue(entry.getValue(), type.getValueType(), column + "[value]"));
         }
         return new GenericMap(converted);
     }
 
-    private GenericRow toRow(Object value, RowType type) {
+    private GenericRow toRow(Object value, RowType type, String column) {
         List<DataField> nestedFields = type.getFields();
         GenericRow converted = new GenericRow(nestedFields.size());
         if (value instanceof Map<?, ?> entries) {
             for (int i = 0; i < nestedFields.size(); i++) {
                 DataField field = nestedFields.get(i);
-                converted.setField(i, convertValue(entries.get(field.name()), field.type()));
+                converted.setField(i, convertValue(entries.get(field.name()), field.type(), column + "." + field.name()));
             }
         } else {
             List<?> values = (List<?>) value;
             for (int i = 0; i < Math.min(values.size(), nestedFields.size()); i++) {
-                converted.setField(i, convertValue(values.get(i), nestedFields.get(i).type()));
+                converted.setField(i, convertValue(values.get(i), nestedFields.get(i).type(),
+                        column + "." + nestedFields.get(i).name()));
             }
         }
         return converted;
@@ -138,29 +140,11 @@ public final class PaimonRowConverter {
         return BinaryString.fromString(value.toString());
     }
 
-    private static long toLong(Object value) {
-        return ((Number) value).longValue();
-    }
 
-    private static int toInt(Object value) {
-        return ((Number) value).intValue();
-    }
 
-    private static double toDouble(Object value) {
-        return ((Number) value).doubleValue();
-    }
 
-    private static float toFloat(Object value) {
-        return ((Number) value).floatValue();
-    }
 
-    private static byte toByte(Object value) {
-        return ((Number) value).byteValue();
-    }
 
-    private static short toShort(Object value) {
-        return ((Number) value).shortValue();
-    }
 
     private static int toTimeMillis(Object value) {
         if (value instanceof Number n) {

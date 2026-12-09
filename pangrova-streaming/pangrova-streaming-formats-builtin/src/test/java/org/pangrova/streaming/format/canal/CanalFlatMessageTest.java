@@ -2,6 +2,7 @@ package org.pangrova.streaming.format.canal;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.streaming.api.cdc.CdcEnvelope;
+import org.pangrova.streaming.api.exception.CdcRecordConversionException;
 import org.pangrova.streaming.api.source.SourceRecord;
 
 import java.math.BigDecimal;
@@ -9,6 +10,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class CanalFlatMessageTest {
 
@@ -61,6 +63,31 @@ class CanalFlatMessageTest {
         assertThat(event.before().get("id")).isEqualTo(7);
         assertThat(event.before().get("amount").equals(new BigDecimal("12.3400"))).isTrue();
         assertThat(event.before().get("code")).isEqualTo("000123");
+    }
+
+    /** An unsigned MySQL int exceeds INTEGER, so the decoder must keep the magnitude it was given. */
+    @Test
+    void anUnsignedIntWiderThanIntegerSurvivesDecoding() {
+        var event = decode("""
+                {"type":"INSERT","database":"raw","table":"events","es":1700000000000,
+                 "sqlType":{"qty":4},"mysqlType":{"qty":"int unsigned"},
+                 "data":[{"qty":"4294967295"}]}
+                """).get(0);
+        assertThat(event.after().get("qty")).isEqualTo(4294967295L);
+    }
+
+    // The record parsed and its shape was valid; only one column broke its declared type, and an
+    // operator can only act on a failure that names it.
+    @Test
+    void aColumnContradictingItsDeclaredNumericTypeNamesTheColumn() {
+        assertThatThrownBy(() -> decode("""
+                {"type":"INSERT","database":"raw","table":"events","es":1700000000000,
+                 "sqlType":{"qty":4},"mysqlType":{"qty":"int"},
+                 "data":[{"qty":"N/A"}]}
+                """))
+                .isInstanceOf(CdcRecordConversionException.class)
+                .hasMessageContaining("qty")
+                .hasMessageContaining("N/A");
     }
 
     private static List<CdcEnvelope> decode(String message) {

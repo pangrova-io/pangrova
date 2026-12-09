@@ -166,7 +166,7 @@ final class RowToRecordMapper {
         for (Types.NestedField field : targetFields) {
             Object coerced;
             if (row.containsColumn(field.name())) {
-                coerced = IcebergValueCoercion.coerceValue(ColumnValue.toRaw(row.get(field.name())), field.type());
+                coerced = IcebergValueCoercion.coerceValue(ColumnValue.toRaw(row.get(field.name())), field.type(), field.name());
             } else if (field.isRequired() && field.writeDefault() == null) {
                 throw new IllegalArgumentException(
                         "Iceberg write rejected for table %s.%s: row missing required column '%s' (field id %d)"

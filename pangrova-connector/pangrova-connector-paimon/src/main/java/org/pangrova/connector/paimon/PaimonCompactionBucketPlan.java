@@ -20,8 +20,9 @@ import java.util.Arrays;
 
 /**
  * Invocation-local SDK external ordering of exact physical bucket groups.
- * Only metadata from the original immutable SDK manifest selection is sorted.
- * This does not bound the total metadata required by the later atomic SDK commit.
+ * Only metadata from the original immutable SDK manifest selection is sorted. The accumulated
+ * metadata is bounded here because the SDK sort accepts every row it is given; this does not bound
+ * the total metadata required by the later atomic SDK commit.
  */
 final class PaimonCompactionBucketPlan implements AutoCloseable {
     record Group(BinaryRow partition, int bucket) {}
@@ -29,6 +30,8 @@ final class PaimonCompactionBucketPlan implements AutoCloseable {
     private final int arity;
     private final IOManagerImpl io;
     private final BinaryExternalSortBuffer sort;
+    private final long budgetBytes;
+    private long bufferedBytes;
     private MutableObjectIterator<BinaryRow> rows;
     private final BinaryRow reuse = new BinaryRow(2);
     private byte[] previousPartition;
@@ -41,6 +44,7 @@ final class PaimonCompactionBucketPlan implements AutoCloseable {
             var schema = DataTypes.ROW(DataTypes.FIELD(0, "partition_bytes", DataTypes.BYTES()),
                     DataTypes.FIELD(1, "bucket", DataTypes.INT()));
             long diskBytes = Math.min(options.writeBufferSpillDiskSize().getBytes(), PaimonWriteStage.MAX_SPOOL_BYTES);
+            this.budgetBytes = diskBytes;
             this.sort = BinaryExternalSortBuffer.create(io, schema, new int[] {0, 1},
                     options.sortSpillBufferSize(), options.pageSize(), options.localSortMaxNumFileHandles(),
                     options.spillCompressOptions(), new MemorySize(diskBytes));
@@ -85,9 +89,14 @@ final class PaimonCompactionBucketPlan implements AutoCloseable {
         // non-string partition types. Never use path formatting as identity.
         byte[] encoded = MemorySegmentUtils.copyToBytes(partition.getSegments(), partition.getOffset(),
                 partition.getSizeInBytes());
-        if (!sort.write(GenericRow.of(encoded, bucket))) {
-            throw new IOException("Paimon ordinary compaction bucket metadata exceeded its SDK sort budget");
+        // The SDK buffer spills on its own and only reports an oversized single row, so its return
+        // value cannot report this budget; the accumulated metadata size is the honest bound.
+        bufferedBytes += (long) encoded.length + Integer.BYTES;
+        if (bufferedBytes > budgetBytes) {
+            throw new IOException("Paimon ordinary compaction bucket metadata exceeded its "
+                    + budgetBytes + " byte sort budget");
         }
+        sort.write(GenericRow.of(encoded, bucket));
     }
 
     void finish() throws IOException {
