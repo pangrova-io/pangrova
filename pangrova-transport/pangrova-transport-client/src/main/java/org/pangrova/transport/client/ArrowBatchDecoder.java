@@ -36,6 +36,7 @@ import org.apache.arrow.vector.extension.UuidType;
 import org.apache.arrow.vector.ipc.ArrowStreamReader;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
+import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.types.pojo.ExtensionTypeRegistry;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.apache.arrow.vector.util.DictionaryUtility;
@@ -158,9 +159,9 @@ public final class ArrowBatchDecoder {
             }
             // Dereference only this requested value. No decoded dictionary batch
             // or Java row collection is allocated by a live cursor.
-            return extractPhysicalValue(dictionary.getVector(), (int) selected, column);
+            return extractPhysicalValue(dictionary.getVector(), (int) selected, column, dictionaries);
         }
-        return extractPhysicalValue(vector, row, column);
+        return extractPhysicalValue(vector, row, column, dictionaries);
     }
 
     private static Object nullableValue(ColumnDescriptor column) {
@@ -170,7 +171,8 @@ public final class ArrowBatchDecoder {
         return null;
     }
 
-    private static Object extractPhysicalValue(FieldVector vector, int row, ColumnDescriptor column) {
+    private static Object extractPhysicalValue(FieldVector vector, int row, ColumnDescriptor column,
+            DictionaryProvider dictionaries) {
         if (column.logicalType().isPresent()) {
             return decodeVectorField(vector, row, column.precision(), column.allowsNull());
         }
@@ -183,7 +185,7 @@ public final class ArrowBatchDecoder {
         if (vector instanceof Float8Vector dv) return dv.get(row);
         if (vector instanceof VarCharVector sv) return new String(sv.get(row), StandardCharsets.UTF_8);
         if ("UUID".equals(column.typeName())) return normalizeUuidValue(vector.getObject(row));
-        return extractComplexValue(vector, row);
+        return extractComplexValue(vector, row, dictionaries);
     }
 
     /**
@@ -221,10 +223,10 @@ public final class ArrowBatchDecoder {
         return extractVectorValue(vector, row, dimension);
     }
 
-    private static Object extractComplexValue(FieldVector vector, int row) {
+    private static Object extractComplexValue(FieldVector vector, int row, DictionaryProvider dictionaries) {
         if (vector instanceof BitVector bv) return bv.get(row) != 0;
         try {
-            return normalizeComplexValue(vector.getObject(row), vector.getField());
+            return normalizeComplexValue(vector.getObject(row), vector.getField(), dictionaries);
         } catch (DateTimeException | ArithmeticException malformed) {
             throw new TransportException("DECODE_FAILED", "Invalid Arrow result value", malformed);
         }
@@ -232,6 +234,13 @@ public final class ArrowBatchDecoder {
 
     /** Converts Arrow nested values using the declared field type, including MAP entries. */
     public static Object normalizeComplexValue(Object value, Field field) {
+        return normalizeComplexValue(value, field, null);
+    }
+
+    private static Object normalizeComplexValue(Object value, Field field, DictionaryProvider dictionaries) {
+        if (field.getDictionary() != null && dictionaries != null) {
+            return value == null ? null : normalizeDictionaryValue(value, field, dictionaries);
+        }
         if (uuidDeclaration(field)) return normalizeUuidValue(value);
         if (value == null) return null;
         if (ArrowTemporalValues.supports(field.getType())) {
@@ -241,19 +250,39 @@ public final class ArrowBatchDecoder {
             return value.toString();
         }
         if (field.getType() instanceof ArrowType.Map) {
-            return normalizeMapValue(value, field);
+            return normalizeMapValue(value, field, dictionaries);
         }
         if (value instanceof Map<?, ?> struct) {
             Map<String, Object> result = new java.util.LinkedHashMap<>();
             for (Field child : field.getChildren()) {
-                result.put(child.getName(), normalizeComplexValue(struct.get(child.getName()), child));
+                result.put(child.getName(), normalizeComplexValue(struct.get(child.getName()), child, dictionaries));
             }
             return result;
         }
         if (value instanceof List<?> list) {
-            return normalizeListValue(list, field);
+            return normalizeListValue(list, field, dictionaries);
         }
         return value;
+    }
+
+    private static Object normalizeDictionaryValue(Object value, Field field, DictionaryProvider dictionaries) {
+        var dictionary = dictionaries.lookup(field.getDictionary().getId());
+        if (dictionary == null || !(value instanceof Number index)) {
+            throw new TransportException("DECODE_FAILED", "Arrow dictionary is missing its integer index data", null);
+        }
+        long selected = index.longValue();
+        var values = dictionary.getVector();
+        if (selected < 0 || selected >= values.getValueCount()) {
+            throw new TransportException("DECODE_FAILED",
+                    "Arrow dictionary index differs from its value domain", null);
+        }
+        Field storage = values.getField();
+        Field logical = new Field(field.getName(),
+                new FieldType(field.isNullable(), storage.getType(), null, field.getMetadata()), storage.getChildren());
+        // The nested cell is an index in memory format, not the logical value.
+        // Keep its field metadata and recurse through the dictionary value's
+        // own children, which may themselves be dictionary encoded.
+        return normalizeComplexValue(values.getObject((int) selected), logical, dictionaries);
     }
 
     private static Object normalizeUuidValue(Object value) {
@@ -266,15 +295,15 @@ public final class ArrowBatchDecoder {
                 new IllegalArgumentException("Unexpected UUID storage value: " + value.getClass().getName()));
     }
 
-    private static Object normalizeListValue(List<?> list, Field field) {
+    private static Object normalizeListValue(List<?> list, Field field, DictionaryProvider dictionaries) {
         if (field.getChildren().size() != 1) {
             throw new TransportException("DECODE_FAILED", "Arrow list has no unique element field", null);
         }
         Field element = field.getChildren().get(0);
-        return list.stream().map(item -> normalizeComplexValue(item, element)).toList();
+        return list.stream().map(item -> normalizeComplexValue(item, element, dictionaries)).toList();
     }
 
-    private static Map<Object, Object> normalizeMapValue(Object value, Field field) {
+    private static Map<Object, Object> normalizeMapValue(Object value, Field field, DictionaryProvider dictionaries) {
         if (!(value instanceof List<?> entries) || field.getChildren().size() != 1
                 || field.getChildren().get(0).getChildren().size() != 2) {
             throw new TransportException("DECODE_FAILED", "Arrow MAP has invalid entries", null);
@@ -287,8 +316,8 @@ public final class ArrowBatchDecoder {
             if (!(entry instanceof Map<?, ?> item)) {
                 throw new TransportException("DECODE_FAILED", "Arrow MAP entry is not a key-value struct", null);
             }
-            Object key = normalizeComplexValue(item.get(keyField.getName()), keyField);
-            Object element = normalizeComplexValue(item.get(valueField.getName()), valueField);
+            Object key = normalizeComplexValue(item.get(keyField.getName()), keyField, dictionaries);
+            Object element = normalizeComplexValue(item.get(valueField.getName()), valueField, dictionaries);
             if (key == null || result.containsKey(key)) {
                 throw new TransportException("DECODE_FAILED", "Arrow MAP contains null or duplicate key", null);
             }
