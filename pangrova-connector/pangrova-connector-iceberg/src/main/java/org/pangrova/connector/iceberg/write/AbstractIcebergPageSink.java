@@ -2,6 +2,7 @@ package org.pangrova.connector.iceberg.write;
 
 import org.pangrova.common.concurrency.NotThreadSafe;
 import org.pangrova.batch.api.reader.ReadableBatch;
+import org.pangrova.batch.api.reader.ColumnOrdinalIndex;
 import org.pangrova.connector.api.data.ColumnarPageSink;
 import org.pangrova.types.value.ColumnValue;
 import org.pangrova.types.value.TypedRow;
@@ -134,9 +135,10 @@ abstract sealed class AbstractIcebergPageSink implements ColumnarPageSink
     public void appendColumnarBatch(ReadableBatch batch) {
         List<Types.NestedField> fields = writeSchema.columns();
         List<String> columns = batch.columns();
+        var sourceOrdinals = ColumnOrdinalIndex.firstOccurrences(columns);
         int[] ordinals = new int[fields.size()];
         for (int column = 0; column < fields.size(); column++) {
-            ordinals[column] = columns.indexOf(fields.get(column).name());
+            ordinals[column] = sourceOrdinals.ordinal(fields.get(column).name());
         }
         int rowCount = batch.rowCount();
         for (int row = 0; row < rowCount; row++) {

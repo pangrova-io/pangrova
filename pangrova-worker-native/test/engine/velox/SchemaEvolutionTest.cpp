@@ -448,6 +448,33 @@ TEST_F(VeloxSchemaEvolutionTest, PhysicalFileIdentityPreventsReusedNameFromReadi
   EXPECT_TRUE(result->childAt(2)->isNullAt(0));
 }
 
+TEST_F(VeloxSchemaEvolutionTest, ExactPhysicalLanceTimeMillisWidenToCanonicalMicrosAfterRename) {
+  auto target = ROW({"observed_time", "id"}, {TIME_MICRO_UTC(), BIGINT()});
+  PhysicalFileSchema schema(target, {{8, 8, "capture_time", "observed_time"}, {0, 0, "id", "id"}},
+      {{8, "TIME(3)", "TIME(6)", "observed_time"}});
+  EXPECT_TRUE(schema.physicalType()->equivalent(*ROW({"capture_time", "id"}, {TIME(), BIGINT()})));
+  auto values = BaseVector::create(TIME(), 5, pool());
+  auto millis = values->asFlatVector<int64_t>();
+  millis->set(0, 0);
+  millis->set(1, 45'296'789);
+  millis->setNull(2, true);
+  millis->set(3, 86'399'999);
+  millis->set(4, 1);
+  auto indices = allocateIndices(5, pool());
+  for (vector_size_t row = 0; row < 5; ++row) indices->asMutable<vector_size_t>()[row] = row;
+  auto dictionary = BaseVector::wrapInDictionary(nullptr, indices, 5, values);
+  auto ids = makeFlatVector<int64_t>(pool(), {1, 2, 3, 4, 5});
+  auto result = schema.apply(makeRowVector(pool(), {"capture_time", "id"}, {dictionary, ids}), pool());
+  ASSERT_TRUE(result->type()->equivalent(*target));
+  EXPECT_EQ(result->childAt(1), ids);
+  auto micros = result->childAt(0)->asFlatVector<int64_t>();
+  EXPECT_EQ(micros->valueAt(0), 0);
+  EXPECT_EQ(micros->valueAt(1), 45'296'789'000);
+  EXPECT_TRUE(micros->isNullAt(2));
+  EXPECT_EQ(micros->valueAt(3), 86'399'999'000);
+  EXPECT_EQ(micros->valueAt(4), 1'000);
+}
+
 TEST_F(VeloxSchemaEvolutionTest, ExactDecimalEvolutionCrossesShortAndLongStorageWithoutRounding) {
   auto input_type = DECIMAL(10, 2);
   auto values = BaseVector::create(input_type, 2, pool());

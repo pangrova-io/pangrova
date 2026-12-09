@@ -130,11 +130,11 @@ class PaimonTypedAddColumnIntegrationTest {
             assertThat(files).hasSize(2);
             var originalFile = files.stream().filter(file -> file.schemaId() == sourceSchema).findFirst().orElseThrow();
             var evolution = new PaimonPartitionExtractor.SchemaEvolution(selected);
-            assertThat(evolution.forSource(originalFile.schemaId()).columnMappings())
+            assertThat(evolution.forSource(originalFile.schemaId(), originalFile.fileFormat()).columnMappings())
                     .filteredOn(mapping -> !mapping.targetName().equals("id"))
                     .hasSize(5).allSatisfy(mapping -> assertThat(mapping.sourceFieldId()).isEqualTo(-1));
             var currentFile = files.stream().filter(file -> file.schemaId() != sourceSchema).findFirst().orElseThrow();
-            assertThat(evolution.forSource(currentFile.schemaId()).columnMappings())
+            assertThat(evolution.forSource(currentFile.schemaId(), currentFile.fileFormat()).columnMappings())
                     .hasSize(6).allSatisfy(mapping -> assertThat(mapping.sourceFieldId())
                             .isEqualTo(mapping.targetFieldId()));
 

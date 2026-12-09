@@ -3,6 +3,7 @@
 #include "LancePhysicalWriteFixture.h"
 
 #include <memory>
+#include <optional>
 #include <thread>
 
 #include <arrow/c/bridge.h>
@@ -184,6 +185,99 @@ TEST_F(LancePhysicalWriteFixture, OrdinarySnapshotReadPreservesVisibleRowsAcross
     }
     EXPECT_EQ(visible, (std::vector<int64_t>{11}));
     EXPECT_EQ(source.getCompletedRows(), 3);
+  }
+}
+
+TEST_F(LancePhysicalWriteFixture, OrdinaryPhysicalTimeMillisReachCanonicalQueryAfterRename) {
+  auto allocation = config();
+  const auto uri = allocation.binding.files(0).opaque_location();
+  auto original = batch();
+  auto schemaInput = arrow::io::BufferReader::FromString(allocation.binding.physical_schema());
+  auto existing = arrow::ipc::RecordBatchStreamReader::Open(schemaInput).ValueOrDie();
+  auto fields = existing->schema()->fields();
+  const auto fieldId = static_cast<int32_t>(fields.size());
+  fields.push_back(arrow::field("capture_time", arrow::time32(arrow::TimeUnit::MILLI), true,
+      arrow::key_value_metadata({"PARQUET:field_id"}, {std::to_string(fieldId)})));
+  auto* column = allocation.binding.add_columns();
+  column->set_field_id(fieldId);
+  column->set_name("capture_time");
+  column->set_nullable(true);
+  auto* logical = column->mutable_logical_type();
+  logical->set_canonical_sql("TIME(3)");
+  auto* time = logical->mutable_substrait_type()->mutable_precision_time();
+  time->set_precision(3);
+  time->set_nullability(substrait::Type::NULLABILITY_NULLABLE);
+  auto sink = arrow::io::BufferOutputStream::Create().ValueOrDie();
+  auto encoder = arrow::ipc::MakeStreamWriter(sink, arrow::schema(fields)).ValueOrDie();
+  ASSERT_TRUE(encoder->Close().ok());
+  allocation.binding.set_physical_schema(sink->Finish().ValueOrDie()->ToString());
+  *allocation.binding.mutable_physical_schema_checksum() = checksum(allocation.binding.physical_schema());
+  auto names = output_type_->names();
+  names.push_back("c" + std::to_string(fieldId));
+  auto types = output_type_->children();
+  types.push_back(TIME());
+  output_type_ = ROW(std::move(names), std::move(types));
+  auto children = original->children();
+  auto clock = BaseVector::create(TIME(), 3, pool_.get());
+  clock->asFlatVector<int64_t>()->set(0, 45'296'789);
+  clock->setNull(1, true);
+  clock->asFlatVector<int64_t>()->set(2, 86'399'999);
+  children.push_back(clock);
+  auto input = std::make_shared<RowVector>(pool_.get(), output_type_, nullptr, 3, std::move(children));
+  LancePhysicalBatchWriter writer(pool_, output_type_, allocation);
+  writer.writeBatch(input);
+  const auto bytes = writer.finish();
+  proto::PhysicalFileWriteFragment fragment;
+  ASSERT_TRUE(fragment.ParseFromArray(bytes.data(), static_cast<int>(bytes.size())));
+  ASSERT_EQ(fragment.files_size(), 1);
+  ASSERT_EQ(fragment.files(0).physical_rows(), 3);
+  EXPECT_EQ(fragment.files(0).encoding_major(), 0);
+  EXPECT_EQ(fragment.files(0).encoding_minor(), 3);
+  proto::FileSplitDetail detail;
+  detail.set_file_format(proto::FILE_FORMAT_LANCE);
+  detail.mutable_physical_file_scan()->set_physical_rows(3);
+  detail.mutable_physical_file_scan()->set_row_end(3);
+  // The ordinary Paimon SDK split binds the exact old field ID and physical
+  // millisecond representation. No schema check or predicate is bypassed.
+  const auto target = ROW({"id", "observed_time"}, {BIGINT(), TIME_MICRO_UTC()});
+  for (uint64_t rowsPerBatch : {1, 3}) {
+    pangrova::split::SplitConfig split;
+    split.split_id = "ordinary-clock-file";
+    split.connector_id = pangrova::velox::PangrovaVeloxConnector::kConnectorId;
+    split.table_name = "physical_table";
+    split.file_path = uri;
+    split.file_format = pangrova::split::FileFormatType::LANCE;
+    split.physical_lance_file = true;
+    split.length = fragment.files(0).size_bytes();
+    split.source_snapshot = "1";
+    split.data_object_id = "ordinary-clock-file";
+    split.storage_binding = allocation.storageBinding;
+    split.lance_read_unit = detail.SerializeAsString();
+    split.column_mappings = {{0, 0, "id", "id"},
+        {fieldId, fieldId, "capture_time", "observed_time"}};
+    split.type_promotions = {{fieldId, "TIME(3)", "TIME(6)", "observed_time"}};
+    pangrova::velox::PangrovaVeloxDataSource source(pool_.get(), target, target);
+    source.addSplit(std::make_shared<pangrova::velox::PangrovaConnectorSplit>(
+        pangrova::velox::PangrovaVeloxConnector::kConnectorId, split));
+    ContinueFuture future = folly::makeSemiFuture();
+    std::vector<std::optional<int64_t>> actual;
+    std::vector<int64_t> ids;
+    for (size_t calls = 0; calls <= 3; ++calls) {
+      auto result = source.next(rowsPerBatch, future);
+      ASSERT_TRUE(result.has_value());
+      if (!*result) break;
+      ASSERT_TRUE((*result)->type()->equivalent(*target));
+      DecodedVector values(*(*result)->childAt(1));
+      DecodedVector rowIds(*(*result)->childAt(0));
+      for (vector_size_t row = 0; row < (*result)->size(); ++row) {
+        ids.push_back(rowIds.valueAt<int64_t>(row));
+        actual.push_back(values.isNullAt(row) ? std::nullopt :
+            std::optional<int64_t>(values.valueAt<int64_t>(row)));
+      }
+    }
+    EXPECT_EQ(ids, (std::vector<int64_t>{7, 9, 11}));
+    EXPECT_EQ(actual, (std::vector<std::optional<int64_t>>{
+        45'296'789'000, std::nullopt, 86'399'999'000}));
   }
 }
 

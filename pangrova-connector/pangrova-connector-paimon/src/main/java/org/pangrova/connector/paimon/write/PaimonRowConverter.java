@@ -1,6 +1,7 @@
 package org.pangrova.connector.paimon.write;
 
 import org.pangrova.batch.api.reader.ReadableBatch;
+import org.pangrova.batch.api.reader.ColumnOrdinalIndex;
 import org.pangrova.connector.api.write.ExactValueCoercion;
 import org.pangrova.types.value.ColumnValue;
 import org.pangrova.types.value.TypedRow;
@@ -62,9 +63,10 @@ public final class PaimonRowConverter {
 
     /** Maps original target columns to a caller-owned columnar input. */
     public int[] columnOrdinals(List<String> columns) {
+        var sourceOrdinals = ColumnOrdinalIndex.firstOccurrences(columns);
         int[] ordinals = new int[fields.size()];
         for (int column = 0; column < fields.size(); column++) {
-            ordinals[column] = columns.indexOf(fields.get(column).name());
+            ordinals[column] = sourceOrdinals.ordinal(fields.get(column).name());
         }
         return ordinals;
     }

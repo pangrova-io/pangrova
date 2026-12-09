@@ -425,7 +425,7 @@ public class PaimonSplitManager implements ConnectorSplitManager {
                             dataSplit.filterDataFile(file::equals).orElseThrow());
             String filePath = PaimonDataFileExtractor.buildFilePath(dataSplit, file);
             PaimonPhysicalFile physical = physicalFile(filePath, file);
-            var schemaEvolution = evolution.forSource(file.schemaId());
+            var schemaEvolution = evolution.forSource(file.schemaId(), file.fileFormat());
             PaimonLsmLevel singleLevel = new PaimonLsmLevel(
                     file.level(), List.of(new PaimonLsmFile(physical,
                             file.minSequenceNumber(), file.maxSequenceNumber(),
@@ -458,7 +458,7 @@ public class PaimonSplitManager implements ConnectorSplitManager {
         }
 
         DataFileMeta primary = dataSplit.dataFiles().get(0);
-        var schemaEvolution = evolution.forSource(primary.schemaId());
+        var schemaEvolution = evolution.forSource(primary.schemaId(), primary.fileFormat());
         String primaryFilePath = PaimonDataFileExtractor.buildFilePath(dataSplit, primary);
         List<PaimonLsmLevel> lsmLevels =
                 PaimonDataFileExtractor.extractLsmLevels(evolution, dataSplit);

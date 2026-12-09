@@ -20,14 +20,25 @@ import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.types.DataTypes;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.connector.api.metadata.Constraint;
+import org.pangrova.connector.api.metadata.DynamicFilter;
+import org.pangrova.connector.api.metadata.SplitPlanningBudget;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.connector.api.query.ConnectorQueryAuthority;
+import org.pangrova.connector.api.query.ConnectorQueryOperation;
+import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.connector.paimon.handle.PaimonSplit;
+import org.pangrova.protocol.source.DataSplitProtoCodec;
 
 import java.math.BigDecimal;
 import java.nio.file.Path;
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.LinkedHashMap;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
+import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -61,8 +72,8 @@ class PaimonPhysicalSchemaIntegrationTest {
             assertThat(physical.schemaId()).isZero();
             assertThat(current.schema().id()).isPositive();
             var mappings = new PaimonPartitionExtractor.SchemaEvolution(current);
-            var evolution = mappings.forSource(physical.schemaId());
-            assertThat(mappings.forSource(physical.schemaId())).isSameAs(evolution);
+            var evolution = mappings.forSource(physical.schemaId(), physical.fileFormat());
+            assertThat(mappings.forSource(physical.schemaId(), physical.fileFormat())).isSameAs(evolution);
             assertThat(evolution.columnMappings()).filteredOn(mapping -> mapping.targetName().equals("renamed"))
                     .singleElement().satisfies(mapping -> {
                         assertThat(mapping.sourceName()).isEqualTo("label");
@@ -75,7 +86,7 @@ class PaimonPhysicalSchemaIntegrationTest {
                 assertThat(promotion.sourceType()).isEqualTo("INTEGER");
                 assertThat(promotion.targetType()).isEqualTo("BIGINT");
             });
-            var currentMapping = mappings.forSource(current.schema().id());
+            var currentMapping = mappings.forSource(current.schema().id(), physical.fileFormat());
             assertThat(currentMapping.typePromotions()).isEmpty();
             assertThat(currentMapping.columnMappings()).allSatisfy(mapping -> {
                 assertThat(mapping.sourceName()).isEqualTo(mapping.targetName());
@@ -192,6 +203,121 @@ class PaimonPhysicalSchemaIntegrationTest {
     }
 
     @Test
+    void lanceTimeColumnsRetainExactPhysicalMillisAcrossHistoricalFieldRename() throws Exception {
+        Options options = new Options();
+        options.setString("warehouse", directory.resolve("warehouse").toUri().toString());
+        try (var catalog = CatalogFactory.createCatalog(CatalogContext.create(options))) {
+            catalog.createDatabase("db", false);
+            var id = Identifier.create("db", "lance_clock");
+            catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.BIGINT())
+                    .column("capture_time", DataTypes.TIME(3)).option("bucket", "1").option("bucket-key", "id")
+                    .option("file.format", "lance").build(), false);
+            var initial = (FileStoreTable) catalog.getTable(id);
+            var before = new LinkedHashMap<Long, Integer>();
+            before.put(1L, 0);
+            before.put(2L, 45_296_789);
+            before.put(3L, null);
+            writeTimeRows(initial, before);
+            catalog.alterTable(id, List.of(SchemaChange.renameColumn("capture_time", "observed_time")), false);
+            var current = (FileStoreTable) catalog.getTable(id);
+            var after = Map.of(4L, 86_399_999, 5L, 1);
+            writeTimeRows(current, after);
+            var reopened = (FileStoreTable) catalog.getTable(id);
+            var builder = reopened.newReadBuilder();
+            var plan = builder.newScan().plan();
+            var mappings = new PaimonPartitionExtractor.SchemaEvolution(reopened);
+            var seenSchemas = new HashSet<Long>();
+            for (var split : plan.splits()) {
+                var data = (DataSplit) split;
+                for (var file : data.dataFiles()) {
+                    seenSchemas.add(file.schemaId());
+                    assertThat(file.fileFormat()).isEqualTo("lance");
+                    var source = mappings.forSource(file.schemaId(), file.fileFormat());
+                    assertThat(source.typePromotions()).singleElement().satisfies(promotion -> {
+                        assertThat(promotion.columnName()).isEqualTo("observed_time");
+                        assertThat(promotion.sourceType()).isEqualTo("TIME(3)");
+                        assertThat(promotion.targetType()).isEqualTo("TIME(6)");
+                        assertThat(promotion.fieldId()).isEqualTo(reopened.rowType().getFields().get(1).id());
+                    });
+                    assertThat(source.columnMappings()).filteredOn(m -> m.targetName().equals("observed_time"))
+                            .singleElement().satisfies(mapping -> {
+                                assertThat(mapping.sourceName()).isEqualTo(file.schemaId() == initial.schema().id()
+                                        ? "capture_time" : "observed_time");
+                                assertThat(mapping.targetFieldId()).isEqualTo(mapping.sourceFieldId());
+                            });
+                    assertThat(mappings.forSource(file.schemaId(), file.fileFormat())).isSameAs(source);
+                    // A distinct physical format must not inherit the Lance
+                    // reader conversion (even at the same source schema ID).
+                    assertThat(mappings.forSource(file.schemaId(), "parquet").typePromotions()).isEmpty();
+                }
+                assertThat(PaimonDataFileExtractor.extractLsmLevels(mappings, data)
+                        .stream().flatMap(level -> level.files().stream()))
+                        .allSatisfy(file -> assertThat(file.typePromotions()).hasSize(1));
+            }
+            assertThat(seenSchemas).containsExactlyInAnyOrder(initial.schema().id(), reopened.schema().id());
+            // Execute ordinary public split planning as well as the SDK
+            // metadata helper; the same declaration must reach the wire.
+            try (var registry = new PaimonSplitRegistry()) {
+                var metadata = new PaimonMetadata(catalog, "metadata", registry);
+                var session = new ReadSession();
+                metadata.beginQuery(session);
+                var handle = metadata.getTableHandle(session, new SchemaTableName("db", "lance_clock"));
+                var binding = metadata.bindRead(session, handle);
+                var splits = new PaimonSplitManager(catalog, registry)
+                        .getBoundSplits(null, session, metadata, binding, DynamicFilter.ALL,
+                                Constraint.EMPTY, SplitPlanningBudget.standard())
+                        .getNextBatch(16).stream().map(PaimonSplit.class::cast).toList();
+                assertThat(splits).hasSize(2).allSatisfy(split -> {
+                    assertThat(split.typePromotions()).hasSize(1);
+                    var wire = DataSplitProtoCodec.fileDetail(split.toDataSplit());
+                    assertThat(wire.getSchemaEvolution().getTypePromotionsList())
+                            .singleElement().satisfies(promotion -> {
+                                assertThat(promotion.getColumnName()).isEqualTo("observed_time");
+                                assertThat(promotion.getSourceType()).isEqualTo("TIME(3)");
+                                assertThat(promotion.getTargetType()).isEqualTo("TIME(6)");
+                            });
+                    assertThat(wire.getPhysicalFileScan().getSchemaEvolution()).isEqualTo(wire.getSchemaEvolution());
+                });
+                metadata.validateReadBinding(session, binding);
+            }
+            var expected = new HashMap<>(before);
+            expected.putAll(after);
+            try (var rows = builder.newRead().createReader(plan).toCloseableIterator()) {
+                var values = new HashMap<Long, Integer>();
+                while (rows.hasNext()) {
+                    var row = rows.next();
+                    values.put(row.getLong(0), row.isNullAt(1) ? null : row.getInt(1));
+                }
+                assertThat(values).containsExactlyInAnyOrderEntriesOf(expected);
+            }
+        }
+    }
+
+    private static final class ReadSession implements ConnectorSession, ConnectorQueryAuthority {
+        @Override public String queryId() { return "lance-time-read"; }
+        @Override public boolean isClosed() { return false; }
+        @Override public void requireDrained() { throw new AssertionError("Read planning cannot claim cleanup"); }
+        @Override public ConnectorQueryOperation enterOperation() { return () -> { }; }
+        @Override public String getUser() { return "reader"; }
+        @Override public Optional<String> getCatalog() { return Optional.of("metadata"); }
+        @Override public Optional<String> getSchema() { return Optional.of("db"); }
+        @Override public Map<String, String> getProperties() { return Map.of(); }
+        @Override public Optional<ConnectorQueryAuthority> getQueryAuthority() { return Optional.of(this); }
+    }
+
+    private void writeTimeRows(FileStoreTable table, Map<Long, Integer> rows) throws Exception {
+        var write = table.newBatchWriteBuilder();
+        try (var io = new IOManagerImpl(directory.resolve("spill").toString());
+                var writer = write.newWrite(); var commit = write.newCommit()) {
+            writer.withIOManager(io);
+            for (var row : rows.entrySet()) {
+                writer.write(GenericRow.of(row.getKey(), row.getValue()));
+            }
+            commit.commit(writer.prepareCommit());
+        }
+    }
+
+    @Test
     void timestampPartitionsAndLosslessPrecisionEvolutionUseActualSdkSchema() throws Exception {
         Options options = new Options();
         options.setString("warehouse", directory.resolve("warehouse").toUri().toString());
@@ -232,7 +358,7 @@ class PaimonPhysicalSchemaIntegrationTest {
             var extracted = PaimonPartitionExtractor.extractPartitionValues(data, reopened);
             assertThat(extracted).containsExactlyEntriesOf(Map.of("event_time", Long.toString(partition.toMicros())));
             actual.put(extracted.get("event_time"), physicalSchema);
-            var evolution = mappings.forSource(physicalSchema);
+            var evolution = mappings.forSource(physicalSchema, data.dataFiles().get(0).fileFormat());
             assertThat(evolution.typePromotions()).isEmpty();
             assertThat(evolution.columnMappings()).allSatisfy(mapping ->
                     assertThat(mapping.sourceFieldId()).isEqualTo(mapping.targetFieldId()));

@@ -12,6 +12,7 @@ import org.apache.paimon.table.source.Split;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.types.TimestampType;
+import org.apache.paimon.types.TimeType;
 import org.apache.paimon.types.RowType;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.connector.api.exception.ConnectorException;
@@ -21,6 +22,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Extracts partition values and schema evolution metadata from Paimon splits.
@@ -121,19 +123,29 @@ public final class PaimonPartitionExtractor {
         private final SchemaManager schemas;
         private final RowType targetType;
         private final Map<String, String> targetOptions;
-        private final Map<Long, SchemaEvolutionResult> bySourceId = new HashMap<>();
+        private final Set<String> partitionKeys;
+        private final Map<SourceFileSchema, SchemaEvolutionResult> bySource = new HashMap<>();
 
+        private record SourceFileSchema(long schemaId, boolean lanceTimeMillis) { }
+
+        /** Binds the selected SDK schema and partition declaration for this scan. */
         public SchemaEvolution(FileStoreTable target) {
             this.schemas = target.schemaManager();
             this.targetType = target.rowType();
             this.targetOptions = target.options();
+            this.partitionKeys = Set.copyOf(target.partitionKeys());
         }
 
-        public SchemaEvolutionResult forSource(long schemaId) {
-            return bySourceId.computeIfAbsent(schemaId, this::load);
+        // The exact selected physical file format, not the table's latest
+        // write option, decides its transport representation. Historical
+        // Lance files are written by the SDK ArrowFormatWriter as TIME32(ms).
+        public SchemaEvolutionResult forSource(long schemaId, String fileFormat) {
+            return bySource.computeIfAbsent(new SourceFileSchema(schemaId,
+                    "lance".equalsIgnoreCase(fileFormat)), this::load);
         }
 
-        private SchemaEvolutionResult load(long schemaId) {
+        private SchemaEvolutionResult load(SourceFileSchema sourceFile) {
+            long schemaId = sourceFile.schemaId();
             if (!schemas.schemaExists(schemaId)) {
                 throw new ConnectorException(PangrovaErrorCode.CONNECTOR_READ_ERROR,
                         "Paimon physical file has no exact schema-id=" + schemaId);
@@ -148,7 +160,8 @@ public final class PaimonPartitionExtractor {
                 requireRepresentedMissingColumn(physical, field, targetOptions);
                 mappings.add(new ColumnMapping(physical == null ? -1 : physical.id(), field.id(),
                         physical == null ? field.name() : physical.name(), field.name()));
-                addTypePromotion(physical, field, promotions);
+                addTypePromotion(physical, field, promotions, sourceFile.lanceTimeMillis()
+                        && !partitionKeys.contains(field.name()));
             }
             return new SchemaEvolutionResult(mappings, promotions);
         }
@@ -163,8 +176,19 @@ public final class PaimonPartitionExtractor {
         }
     }
 
-    private static void addTypePromotion(DataField physical, DataField target, List<TypePromotion> promotions) {
-        if (physical == null || physical.type().copy(true).equals(target.type().copy(true))) {
+    private static void addTypePromotion(DataField physical, DataField target, List<TypePromotion> promotions,
+            boolean lanceTimeMillis) {
+        if (physical == null) {
+            return;
+        }
+        if (physical.type().copy(true).equals(target.type().copy(true))) {
+            // SQL's existing TIME declaration uses the canonical microsecond
+            // representation. For ordinary non-partition Lance fields the
+            // SDK stores the original time value as milliseconds. Request the
+            // exact physical type and widen only after a successful read.
+            if (lanceTimeMillis && physical.type() instanceof TimeType) {
+                promotions.add(new TypePromotion(target.id(), "TIME(3)", "TIME(6)", target.name()));
+            }
             return;
         }
         // Paimon precision is declared by the schema, while the existing Native
