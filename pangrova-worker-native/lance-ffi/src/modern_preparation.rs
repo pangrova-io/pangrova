@@ -1246,6 +1246,7 @@ mod tests {
 
             let mut after = None;
             let mut counts = Vec::new();
+            let mut actual_rows = BTreeMap::new();
             let mut total = None;
             loop {
                 let deadline = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
@@ -1292,6 +1293,12 @@ mod tests {
                 let visible = partition.visible_rows.expect("manifest-only visibility evidence");
                 assert!(visible <= partition.physical_rows);
                 counts.push((partition.partition_id, partition.physical_rows, visible));
+                let read = self.read_partition_c_data(reference, partition);
+                assert_eq!(read.len() as u64, visible);
+                for (key, value, offset) in read {
+                    assert!(offset < partition.physical_rows);
+                    assert!(actual_rows.insert(key, (partition.partition_id, offset, value)).is_none());
+                }
                 if !page.has_more {
                     assert_eq!(page.next_partition_id, 0);
                     break;
@@ -1301,7 +1308,115 @@ mod tests {
                 after = Some(page.next_partition_id);
             }
             assert_eq!(counts.len() as u64, total.unwrap());
+            assert_eq!(actual_rows, self.official_physical_rows_at(reference),
+                "Native reader must preserve the actual user values, NULLs and SDK physical addresses");
             counts
+        }
+
+        /// Consume the original bounded page's physical split with the same
+        /// canonical FileSplitDetail and Arrow C Data reader as ordinary SQL.
+        #[cfg(feature = "official-candidate")]
+        fn read_partition_c_data(&self, reference: &wire::AcceptedSourceSnapshotRef,
+                partition: &wire::ScanPartitionDetail) -> Vec<(i64, Option<f64>, u64)> {
+            use crate::modern_ordinary_read_ffi::{
+                LanceCReader, lance_ffi_reader_open, lance_ffi_reader_set_projection,
+                lance_ffi_reader_next, lance_ffi_reader_close,
+            };
+            use arrow_array::{Array, Float64Array, Int64Array, RecordBatch, StructArray, ffi};
+            use arrow_schema::ffi::FFI_ArrowSchema;
+            use std::ffi::CString;
+
+            struct Reader(*mut LanceCReader);
+            impl Drop for Reader {
+                fn drop(&mut self) { unsafe { lance_ffi_reader_close(self.0); } }
+            }
+            let mut detail = partition.clone();
+            // Logical visibility is enumeration evidence, not a read-range
+            // authorization, just as when the Java connector emits its split.
+            detail.visible_rows = None;
+            let split = wire::FileSplitDetail {
+                file_format: wire::FileFormat::Lance as i32,
+                read_unit: Some(wire::file_split_detail::ReadUnit::ScanPartition(detail)),
+                ..Default::default()
+            }.encode_to_vec();
+            let uri = CString::new(self.uri.as_str()).unwrap();
+            let reader = Reader(unsafe {
+                lance_ffi_reader_open(self.native, uri.as_ptr(), reference.version,
+                    split.as_ptr(), split.len(), 0)
+            });
+            assert!(!reader.0.is_null());
+
+            // Exercise a user-column order different from the source
+            // schema and preserve the partition-local row position in between.
+            let projection = ["value", crate::scan_identity::POSITION, "id"];
+            let names: Vec<_> = projection.iter().map(|name| CString::new(*name).unwrap()).collect();
+            let pointers: Vec<_> = names.iter().map(|name| name.as_ptr()).collect();
+            assert_eq!(unsafe {
+                lance_ffi_reader_set_projection(reader.0, pointers.as_ptr(), pointers.len())
+            }, 0);
+            let mut rows = Vec::new();
+            loop {
+                let mut array = ffi::FFI_ArrowArray::empty();
+                let mut schema = FFI_ArrowSchema::empty();
+                match unsafe { lance_ffi_reader_next(reader.0, &mut array, &mut schema, 1) } {
+                    0 => break,
+                    1 => {
+                        let data = unsafe { ffi::from_ffi(array, &schema) }.unwrap();
+                        let batch = RecordBatch::from(StructArray::from(data));
+                        assert_eq!(batch.num_rows(), 1);
+                        let declared = batch.schema();
+                        assert_eq!(declared.fields().iter().map(|field| field.name().as_str())
+                            .collect::<Vec<_>>(), projection);
+                        let values = batch.column(0).as_any().downcast_ref::<Float64Array>().unwrap();
+                        let offsets = batch.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
+                        let keys = batch.column(2).as_any().downcast_ref::<Int64Array>().unwrap();
+                        assert!(!keys.is_null(0) && !offsets.is_null(0));
+                        let offset = u64::try_from(offsets.value(0)).unwrap();
+                        let value = (!values.is_null(0)).then(|| values.value(0));
+                        if let Some((_, _, previous)) = rows.last() {
+                            assert!(offset > *previous, "offsets retain their physical order across Arrow batches");
+                        }
+                        rows.push((keys.value(0), value, offset));
+                    }
+                    other => panic!("Ordinary partition C Data read failed: {other}"),
+                }
+            }
+            rows
+        }
+
+        /// Read the SDK's original row addresses and actual user data
+        /// independently of the native partition reader and its page count.
+        #[cfg(feature = "official-candidate")]
+        fn official_physical_rows_at(&self, reference: &wire::AcceptedSourceSnapshotRef)
+                -> BTreeMap<i64, (u64, u64, Option<f64>)> {
+            use arrow_array::{Array, Float64Array, Int64Array, UInt64Array};
+            use futures::TryStreamExt;
+            use lance_core::utils::address::RowAddress;
+
+            let runtime = crate::modern_read_ffi::runtime().unwrap();
+            runtime.block_on(async {
+                let dataset = managed::open(&self.storage, reference).await.unwrap();
+                let mut scanner = dataset.scan();
+                scanner.with_row_address().batch_size(2).batch_readahead(1).fragment_readahead(1);
+                let mut stream = scanner.try_into_stream().await.unwrap();
+                let mut rows = BTreeMap::new();
+                while let Some(batch) = stream.try_next().await.unwrap() {
+                    let keys = batch.column_by_name("id").unwrap().as_any()
+                        .downcast_ref::<Int64Array>().unwrap();
+                    let values = batch.column_by_name("value").unwrap().as_any()
+                        .downcast_ref::<Float64Array>().unwrap();
+                    let addresses = batch.column_by_name(lance_core::ROW_ADDR).unwrap().as_any()
+                        .downcast_ref::<UInt64Array>().unwrap();
+                    for index in 0..batch.num_rows() {
+                        assert!(!keys.is_null(index) && !addresses.is_null(index));
+                        let address = RowAddress::new_from_u64(addresses.value(index));
+                        let value = (!values.is_null(index)).then(|| values.value(index));
+                        assert!(rows.insert(keys.value(index), (u64::from(address.fragment_id()),
+                            u64::from(address.row_offset()), value)).is_none());
+                    }
+                }
+                rows
+            })
         }
 
         fn snapshot(&self, publication: &wire::PreparedSourcePublication) -> Manifest {
@@ -1502,6 +1617,11 @@ mod tests {
         let deleted_partitions = fixture.scan_partition_counts(&child);
         assert_eq!(deleted_partitions.len(), 1);
         assert_eq!((deleted_partitions[0].1, deleted_partitions[0].2), (3, 2));
+        let parent_positions = fixture.official_physical_rows_at(parent);
+        let deleted_positions = fixture.official_physical_rows_at(&child);
+        for key in [10, 20] {
+            assert_eq!(deleted_positions[&key], parent_positions[&key]);
+        }
 
         let appended = fixture.prepare("append-after-delete", LanceWriteOperation::Append,
             Some(&child), &[&[60, 70]]);
@@ -1526,6 +1646,10 @@ mod tests {
         assert_eq!(appended_partitions.len(), 2);
         assert_eq!(appended_partitions[0], deleted_partitions[0]);
         assert_eq!((appended_partitions[1].1, appended_partitions[1].2), (2, 2));
+        let appended_positions = fixture.official_physical_rows_at(appended_ref);
+        for key in [10, 20] {
+            assert_eq!(appended_positions[&key], deleted_positions[&key]);
+        }
 
         // A full replacement of this now visibility-qualified exact version
         // owns no old data and still preserves the previous unused-ID mark.
