@@ -1,14 +1,42 @@
 #include "engine/write/PhysicalWriteArrowExport.h"
 
 #include <arrow/array.h>
+#include <arrow/array/builder_primitive.h>
+#include <arrow/memory_pool.h>
 #include <arrow/record_batch.h>
 #include <arrow/type.h>
 
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
 namespace pangrova::write {
 namespace {
+
+uint64_t nanosPerUnit(arrow::TimeUnit::type unit) {
+  switch (unit) {
+    case arrow::TimeUnit::SECOND: return 1'000'000'000;
+    case arrow::TimeUnit::MILLI: return 1'000'000;
+    case arrow::TimeUnit::MICRO: return 1'000;
+    case arrow::TimeUnit::NANO: return 1;
+  }
+  throw std::invalid_argument("Unknown allocated physical timestamp unit");
+}
+
+int64_t encodePhysicalTimestamp(const PhysicalTimestampValue& value,
+    uint64_t unit, uint64_t precision) {
+  if (value.nanos >= 1'000'000'000 || value.nanos % precision != 0 ||
+      value.nanos % unit != 0) {
+    throw std::invalid_argument("Physical timestamp cannot retain its declared precision");
+  }
+  const auto encoded = static_cast<__int128_t>(value.seconds) *
+      (1'000'000'000 / unit) + value.nanos / unit;
+  if (encoded < std::numeric_limits<int64_t>::min() ||
+      encoded > std::numeric_limits<int64_t>::max()) {
+    throw std::overflow_error("Physical timestamp exceeds its allocated Arrow unit");
+  }
+  return static_cast<int64_t>(encoded);
+}
 
 std::shared_ptr<arrow::ArrayData> bindData(
     const std::shared_ptr<arrow::ArrayData>& source,
@@ -89,6 +117,40 @@ std::shared_ptr<arrow::ArrayData> bindData(
 }
 
 }  // namespace
+
+std::shared_ptr<arrow::Array> buildPhysicalTimestampColumn(
+    const std::shared_ptr<arrow::DataType>& target, int32_t declared_precision,
+    int64_t rows, arrow::MemoryPool* pool,
+    const std::function<std::optional<PhysicalTimestampValue>(int64_t)>& read) {
+  if (!target || target->id() != arrow::Type::TIMESTAMP || declared_precision < 0 ||
+      declared_precision > 9 || rows < 0 || !pool || !read) {
+    throw std::invalid_argument("Physical timestamp requires its complete unit, precision and task allocator");
+  }
+  const auto& timestamp = static_cast<const arrow::TimestampType&>(*target);
+  // The existing Paimon physical writer uses a timezone-free wall timestamp
+  // or the SDK's explicit UTC instant. Other layouts retain the old rejection.
+  if (!timestamp.timezone().empty() && timestamp.timezone() != "UTC") {
+    throw std::invalid_argument("Physical timestamp timezone differs from the declared SDK representation");
+  }
+  const auto unit = nanosPerUnit(timestamp.unit());
+  uint64_t precision = 1;
+  for (int32_t digits = declared_precision; digits < 9; ++digits) precision *= 10;
+  arrow::TimestampBuilder builder(target, pool);
+  const auto check = [](const arrow::Status& status) {
+    if (!status.ok()) throw std::runtime_error("Physical timestamp export failed: " + status.ToString());
+  };
+  check(builder.Reserve(rows));
+  for (int64_t row = 0; row < rows; ++row) {
+    if (const auto value = read(row)) {
+      check(builder.Append(encodePhysicalTimestamp(*value, unit, precision)));
+    } else {
+      check(builder.AppendNull());
+    }
+  }
+  auto result = builder.Finish();
+  check(result.status());
+  return *result;
+}
 
 std::shared_ptr<arrow::RecordBatch> bindPhysicalWriteMetadata(
     const arrow::RecordBatch& source, const arrow::Schema& target) {

@@ -3,6 +3,8 @@
 #include <arrow/array.h>
 #include <arrow/builder.h>
 #include <arrow/record_batch.h>
+#include <arrow/c/bridge.h>
+#include <arrow/memory_pool.h>
 #include <gtest/gtest.h>
 #include <stdexcept>
 
@@ -77,6 +79,43 @@ TEST(PhysicalWriteArrowExportTest, VariableVectorOffsetsStayForSoleDimensionAdap
   auto values = std::static_pointer_cast<arrow::DoubleArray>(list->values());
   EXPECT_DOUBLE_EQ(values->Value(2), 1.0000000001);
   EXPECT_TRUE(values->IsNull(3));
+}
+
+TEST(PhysicalWriteArrowExportTest, ExactAllocatedTimestampUnitsRetainFarDatesAndNulls) {
+  arrow::ProxyMemoryPool pool(arrow::default_memory_pool());
+  {
+    auto millis = buildPhysicalTimestampColumn(arrow::timestamp(arrow::TimeUnit::MILLI), 3, 3, &pool,
+        [](int64_t row) -> std::optional<PhysicalTimestampValue> {
+          if (row == 1) return std::nullopt;
+          return row == 0 ? PhysicalTimestampValue{10'000'000'000, 123'000'000}
+                          : PhysicalTimestampValue{-1, 999'000'000};
+        });
+    auto micros = buildPhysicalTimestampColumn(arrow::timestamp(arrow::TimeUnit::MICRO, "UTC"), 6, 3, &pool,
+        [](int64_t row) -> std::optional<PhysicalTimestampValue> {
+          if (row == 1) return std::nullopt;
+          return row == 0 ? PhysicalTimestampValue{10'000'000'000, 123'456'000}
+                          : PhysicalTimestampValue{-1, 999'999'000};
+        });
+    auto schema = arrow::schema({arrow::field("millis", millis->type(), true),
+        arrow::field("micros", micros->type(), true)});
+    auto original = arrow::RecordBatch::Make(schema, 3, {millis, micros});
+    auto bound = bindPhysicalWriteMetadata(*original, *schema);
+    ArrowArray array{};
+    ArrowSchema exported{};
+    ASSERT_TRUE(arrow::ExportRecordBatch(*bound, &array, &exported).ok());
+    auto imported = arrow::ImportRecordBatch(&array, &exported).ValueOrDie();
+    EXPECT_TRUE(imported->schema()->Equals(*schema));
+    const auto& ms = static_cast<const arrow::TimestampArray&>(*imported->column(0));
+    const auto& us = static_cast<const arrow::TimestampArray&>(*imported->column(1));
+    EXPECT_EQ(ms.Value(0), 10'000'000'000'123);
+    EXPECT_EQ(us.Value(0), 10'000'000'000'123'456);
+    EXPECT_TRUE(ms.IsNull(1));
+    EXPECT_TRUE(us.IsNull(1));
+    EXPECT_EQ(ms.Value(2), -1);
+    EXPECT_EQ(us.Value(2), -1);
+    EXPECT_GT(pool.bytes_allocated(), 0);
+  }
+  EXPECT_EQ(pool.bytes_allocated(), 0);
 }
 
 TEST(PhysicalWriteArrowExportTest, ScalarPrecisionAndMissingColumnsNeverCoerce) {

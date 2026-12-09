@@ -6,6 +6,7 @@
 #include <arrow/io/memory.h>
 #include <arrow/ipc/reader.h>
 #include <arrow/record_batch.h>
+#include <arrow/type.h>
 
 #include <limits>
 #include <exception>
@@ -13,6 +14,10 @@
 #include <utility>
 
 #include "engine/velox/type/CanonicalPhysicalTypes.h"
+#include "engine/memory/ArrowBufferOwnership.h"
+#include "engine/memory/ColumnarMemoryPool.h"
+#include "velox/vector/DecodedVector.h"
+#include "velox/type/Timestamp.h"
 #include "engine/columnar/StorageLogicalTypeContract.h"
 #include "google/protobuf/io/coded_stream.h"
 #include "google/protobuf/io/zero_copy_stream_impl_lite.h"
@@ -71,6 +76,100 @@ std::string canonicalBinding(const protocol::v2::PhysicalFileWriteBinding& bindi
     throw std::runtime_error("Physical writer binding serialization failed");
   }
   return bytes;
+}
+
+std::shared_ptr<arrow::RecordBatch> importWriteRows(
+    const facebook::velox::RowVectorPtr& batch,
+    facebook::velox::memory::MemoryPool* pool) {
+  columnar::ArrowCData source;
+  write::exportWriteArrowCData(batch, pool, source);
+  auto imported = arrow::ImportRecordBatch(&source.array, &source.schema);
+  if (!imported.ok()) {
+    throw std::runtime_error("Physical write C Data import failed: " + imported.status().ToString());
+  }
+  return *imported;
+}
+
+// Default canonical Velox C Data uses nanoseconds and has no timezone. The
+// SDK allocation can declare a different exact top-level unit; exporting
+// that value through an intermediate nanosecond buffer could overflow before
+// the SDK ever sees its legitimate seconds/millis/micros value.
+bool requiresDirectTimestamp(const arrow::Field& field) {
+  return field.type()->id() == arrow::Type::TIMESTAMP;
+}
+
+std::shared_ptr<arrow::RecordBatch> exportPhysicalRows(
+    const facebook::velox::RowVectorPtr& batch,
+    const arrow::Schema& schema,
+    const protocol::v2::PhysicalFileWriteBinding& binding,
+    const std::shared_ptr<facebook::velox::memory::MemoryPool>& pool) {
+  using namespace facebook::velox;
+  std::vector<int> direct;
+  for (int column = 0; column < schema.num_fields(); ++column) {
+    if (requiresDirectTimestamp(*schema.field(column))) direct.push_back(column);
+  }
+  if (direct.empty()) {
+    return write::bindPhysicalWriteMetadata(*importWriteRows(batch, pool.get()), schema);
+  }
+
+  // The caller already requires a fully non-null RowVector root. Preserve
+  // original field order/ownership by exporting all unrelated columns via
+  // the existing recursively normalized C Data path, in one ordinary batch.
+  auto arrowPool = std::make_shared<pangrova::memory::ColumnarMemoryPool>(pool);
+  std::vector<std::shared_ptr<arrow::Array>> arrays(schema.num_fields());
+  std::vector<std::shared_ptr<arrow::Field>> fields(schema.num_fields());
+  std::vector<int> ordinaryIndices;
+  std::vector<std::string> names;
+  std::vector<TypePtr> types;
+  std::vector<VectorPtr> children;
+  size_t directIndex = 0;
+  for (int column = 0; column < schema.num_fields(); ++column) {
+    const auto& child = batch->childAt(column);
+    if (directIndex < direct.size() && direct[directIndex] == column) {
+      ++directIndex;
+      if (child->typeKind() != TypeKind::TIMESTAMP) {
+        throw std::invalid_argument("Physical timestamp runtime type differs from allocated declaration");
+      }
+      const auto& declared = binding.columns(column).logical_type().substrait_type();
+      if (!declared.has_precision_timestamp() && !declared.has_precision_timestamp_tz()) {
+        throw std::invalid_argument("Physical timestamp has no exact logical precision");
+      }
+      const auto precision = declared.has_precision_timestamp()
+          ? declared.precision_timestamp().precision()
+          : declared.precision_timestamp_tz().precision();
+      child->loadedVector();
+      DecodedVector decoded(*child);
+      arrays[column] = write::buildPhysicalTimestampColumn(schema.field(column)->type(),
+          precision, batch->size(), arrowPool.get(),
+          [&](int64_t row) -> std::optional<write::PhysicalTimestampValue> {
+            const auto ordinal = static_cast<vector_size_t>(row);
+            if (decoded.isNullAt(ordinal)) return std::nullopt;
+            const auto value = decoded.valueAt<Timestamp>(ordinal);
+            return write::PhysicalTimestampValue{value.getSeconds(), value.getNanos()};
+          });
+      fields[column] = schema.field(column);
+      continue;
+    }
+    ordinaryIndices.push_back(column);
+    names.push_back(batch->rowType()->nameOf(column));
+    types.push_back(child->type());
+    children.push_back(child);
+  }
+  if (!ordinaryIndices.empty()) {
+    auto ordinary = std::make_shared<RowVector>(pool.get(),
+        ROW(std::move(names), std::move(types)), nullptr, batch->size(), std::move(children));
+    const auto imported = importWriteRows(ordinary, pool.get());
+    for (size_t ordinal = 0; ordinal < ordinaryIndices.size(); ++ordinal) {
+      arrays[ordinaryIndices[ordinal]] = imported->column(ordinal);
+      fields[ordinaryIndices[ordinal]] = imported->schema()->field(ordinal);
+    }
+  }
+  auto combined = arrow::RecordBatch::Make(arrow::schema(std::move(fields)),
+      batch->size(), std::move(arrays));
+  auto rebound = write::bindPhysicalWriteMetadata(*combined, schema);
+  // C Data buffers retain this task allocator until the SDK consumes their
+  // actual ownership. The original scalar/metadata checks remain unchanged.
+  return pangrova::memory::retainArrowBatch(rebound, arrowPool);
 }
 
 }  // namespace
@@ -159,13 +258,7 @@ void LancePhysicalBatchWriter::writeBatch(const facebook::velox::RowVectorPtr& b
       facebook::velox::BaseVector::countNulls(batch->nulls(), batch->size()) != 0) {
     throw std::invalid_argument("Physical write batch differs from its complete output schema");
   }
-  columnar::ArrowCData source;
-  write::exportWriteArrowCData(batch, pool_.get(), source);
-  auto imported = arrow::ImportRecordBatch(&source.array, &source.schema);
-  if (!imported.ok()) {
-    throw std::runtime_error("Physical write C Data import failed: " + imported.status().ToString());
-  }
-  auto rebound = write::bindPhysicalWriteMetadata(**imported, *physical_schema_);
+  auto rebound = exportPhysicalRows(batch, *physical_schema_, config_.binding, pool_);
   columnar::ArrowCData output;
   auto exported = arrow::ExportRecordBatch(*rebound, &output.array, &output.schema);
   if (!exported.ok()) {

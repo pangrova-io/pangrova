@@ -119,6 +119,99 @@ TEST_F(LancePhysicalWriteFixture, RealPhysicalFileRoundTripPreservesDoubleAndBot
   EXPECT_EQ(reader.next(16), nullptr);
 }
 
+TEST_F(LancePhysicalWriteFixture, AllocatedTemporalColumnsUseTheirOwnExactPhysicalUnits) {
+  auto allocation = config();
+  const auto uri = allocation.binding.files(0).opaque_location();
+  auto source = batch();
+  auto schemaInput = arrow::io::BufferReader::FromString(allocation.binding.physical_schema());
+  auto existing = arrow::ipc::RecordBatchStreamReader::Open(schemaInput).ValueOrDie();
+  auto fields = existing->schema()->fields();
+  auto types = output_type_->children();
+  auto names = output_type_->names();
+  for (const auto precision : {3, 6}) {
+    const std::string name = precision == 3 ? "wall_millis" : "instant_micros";
+    const auto fieldId = static_cast<int32_t>(fields.size());
+    const auto physical = precision == 3 ? arrow::timestamp(arrow::TimeUnit::MILLI)
+        : arrow::timestamp(arrow::TimeUnit::MICRO, "UTC");
+    fields.push_back(arrow::field(name, physical, true,
+        arrow::key_value_metadata({"PARQUET:field_id"}, {std::to_string(fieldId)})));
+    auto* column = allocation.binding.add_columns();
+    column->set_field_id(fieldId);
+    column->set_name(name);
+    column->set_nullable(true);
+    auto* logical = column->mutable_logical_type();
+    if (precision == 3) {
+      logical->set_canonical_sql("TIMESTAMP(3)");
+      auto* declared = logical->mutable_substrait_type()->mutable_precision_timestamp();
+      declared->set_precision(precision);
+      declared->set_nullability(substrait::Type::NULLABILITY_NULLABLE);
+    } else {
+      logical->set_canonical_sql("TIMESTAMP_TZ(6)");
+      auto* declared = logical->mutable_substrait_type()->mutable_precision_timestamp_tz();
+      declared->set_precision(precision);
+      declared->set_nullability(substrait::Type::NULLABILITY_NULLABLE);
+    }
+    names.push_back("c" + std::to_string(fieldId));
+    types.push_back(TIMESTAMP());
+  }
+  auto sink = arrow::io::BufferOutputStream::Create().ValueOrDie();
+  auto encoder = arrow::ipc::MakeStreamWriter(sink, arrow::schema(fields)).ValueOrDie();
+  ASSERT_TRUE(encoder->Close().ok());
+  allocation.binding.set_physical_schema(sink->Finish().ValueOrDie()->ToString());
+  *allocation.binding.mutable_physical_schema_checksum() = checksum(allocation.binding.physical_schema());
+  output_type_ = ROW(std::move(names), std::move(types));
+  auto children = source->children();
+  auto millis = BaseVector::create(TIMESTAMP(), 3, pool_.get());
+  millis->asFlatVector<Timestamp>()->set(0, Timestamp(10'000'000'000, 123'000'000));
+  millis->setNull(1, true);
+  millis->asFlatVector<Timestamp>()->set(2, Timestamp(-1, 999'000'000));
+  auto micros = BaseVector::create(TIMESTAMP(), 3, pool_.get());
+  micros->asFlatVector<Timestamp>()->set(0, Timestamp(10'000'000'000, 123'456'000));
+  micros->setNull(1, true);
+  micros->asFlatVector<Timestamp>()->set(2, Timestamp(-1, 999'999'000));
+  children.push_back(millis);
+  children.push_back(micros);
+  auto input = std::make_shared<RowVector>(pool_.get(), output_type_, nullptr, 3, std::move(children));
+  const auto before = pool_->usedBytes();
+  LancePhysicalBatchWriter writer(pool_, output_type_, allocation);
+  writer.writeBatch(input);
+  const auto bytes = writer.finish();
+  EXPECT_EQ(pool_->usedBytes(), before);
+  proto::PhysicalFileWriteFragment fragment;
+  ASSERT_TRUE(fragment.ParseFromArray(bytes.data(), static_cast<int>(bytes.size())));
+  ASSERT_EQ(fragment.files_size(), 1);
+  EXPECT_EQ(fragment.input_rows(), 3);
+  EXPECT_EQ(fragment.files(0).physical_rows(), 3);
+  const auto expectedSchema = arrow::schema(fields);
+  proto::FileSplitDetail detail;
+  detail.set_file_format(proto::FILE_FORMAT_LANCE);
+  detail.mutable_physical_file_scan()->set_physical_rows(3);
+  detail.mutable_physical_file_scan()->set_row_end(3);
+  const auto scan = detail.SerializeAsString();
+  LanceStorageContext storage(allocation.storageBinding);
+  std::unique_ptr<LanceCReader, decltype(&lance_ffi_reader_close)> reader(
+      lance_ffi_reader_open(storage.get(), uri.c_str(), 1,
+          reinterpret_cast<const uint8_t*>(scan.data()), scan.size(), fragment.files(0).size_bytes()),
+      lance_ffi_reader_close);
+  ASSERT_NE(reader, nullptr) << lance_ffi_last_error();
+  ArrowArray array{};
+  ArrowSchema schema{};
+  ASSERT_EQ(lance_ffi_reader_next(reader.get(), &array, &schema, 3), 1);
+  auto actual = arrow::ImportRecordBatch(&array, &schema).ValueOrDie();
+  ASSERT_EQ(actual->num_rows(), 3);
+  ASSERT_EQ(actual->num_columns(), 4);
+  EXPECT_TRUE(actual->column(2)->type()->Equals(expectedSchema->field(2)->type()));
+  EXPECT_TRUE(actual->column(3)->type()->Equals(expectedSchema->field(3)->type()));
+  const auto& ms = static_cast<const arrow::TimestampArray&>(*actual->column(2));
+  const auto& us = static_cast<const arrow::TimestampArray&>(*actual->column(3));
+  EXPECT_EQ(ms.Value(0), 10'000'000'000'123);
+  EXPECT_EQ(us.Value(0), 10'000'000'000'123'456);
+  EXPECT_TRUE(ms.IsNull(1));
+  EXPECT_TRUE(us.IsNull(1));
+  EXPECT_EQ(ms.Value(2), -1);
+  EXPECT_EQ(us.Value(2), -1);
+}
+
 // The physical decoder may rebase fixed-list primitive buffers, so use an
 // actual BOOLEAN page whose C ABI slices retain bitmap bit offsets.
 class LancePhysicalCopyMetricsTest : public LancePhysicalWriteFixture {
