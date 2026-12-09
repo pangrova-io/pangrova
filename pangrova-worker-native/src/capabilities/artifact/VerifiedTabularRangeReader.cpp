@@ -19,6 +19,9 @@
 namespace pangrova::artifact {
 namespace {
 constexpr uint64_t kMaximumObjects = 4096;
+// Retain the fast path for small cohorts without one open handle per
+// artifact in a large preflight. One extra file is opened transiently.
+constexpr size_t kRetainedPreflightFiles = 32;
 constexpr int64_t kHashChunkBytes = 1024 * 1024;
 
 arrow::ipc::IpcReadOptions readOptions(arrow::MemoryPool* pool) {
@@ -110,13 +113,20 @@ arrow::Result<std::unique_ptr<VerifiedTabularRangeReader>> VerifiedTabularRangeR
   for (auto& descriptor : objects) {
     ARROW_RETURN_NOT_OK(result->live());
     ARROW_ASSIGN_OR_RAISE(auto file, arrow::io::ReadableFile::Open(descriptor.local_path, pool));
-    result->files_.push_back(OpenedFile{std::move(descriptor), std::move(file)});
-    ARROW_RETURN_NOT_OK(result->verify(result->files_.back()));
+    OpenedFile opened{std::move(descriptor), std::move(file)};
+    ARROW_RETURN_NOT_OK(result->verify(opened));
+    if (result->files_.size() >= kRetainedPreflightFiles) {
+      // The caller continues to pin every original cache object. The
+      // descriptor and its independently verified receipt remain immutable.
+      opened.file.reset();
+    }
+    result->files_.push_back(std::move(opened));
   }
   return result;
 }
 
-arrow::Status VerifiedTabularRangeReader::verify(OpenedFile& object) {
+arrow::Status VerifiedTabularRangeReader::verifyIdentity(const OpenedFile& object) {
+  ARROW_RETURN_NOT_OK(live());
   ARROW_ASSIGN_OR_RAISE(auto size, object.file->GetSize());
   if (size <= 0 || static_cast<uint64_t>(size) != object.descriptor.size_bytes) {
     return arrow::Status::Invalid("Training object differs from its immutable size");
@@ -141,8 +151,12 @@ arrow::Status VerifiedTabularRangeReader::verify(OpenedFile& object) {
       object.descriptor.sha256 != std::string(reinterpret_cast<const char*>(digest.data()), digest_size)) {
     return arrow::Status::Invalid("Training object SHA-256 mismatch");
   }
-  buffer.reset();
+  return live();
+}
 
+arrow::Status VerifiedTabularRangeReader::verify(const OpenedFile& object) {
+  ARROW_RETURN_NOT_OK(verifyIdentity(object));
+  const auto size = static_cast<int64_t>(object.descriptor.size_bytes);
   // Verify the complete physical IPC schema, then decode only the authorized
   // top-level projection while checking every object's declared row count.
   ARROW_ASSIGN_OR_RAISE(auto full_stream,
@@ -224,14 +238,24 @@ arrow::Result<std::shared_ptr<arrow::RecordBatch>> VerifiedTabularRangeReader::n
       ARROW_RETURN_NOT_OK(live());
       return result;
     }
-    const auto& object = files_[current_file_];
+    auto& object = files_[current_file_];
     if (object_position_ >= object.descriptor.stop_row) {
       current_reader_.reset();
+      object.file.reset();
       ++current_file_;
       object_position_ = 0;
       continue;
     }
     if (!current_reader_) {
+      if (!object.file) {
+        ARROW_ASSIGN_OR_RAISE(auto file, arrow::io::ReadableFile::Open(object.descriptor.local_path, pool_));
+        OpenedFile reopened{object.descriptor, std::move(file)};
+        // Full schema/row/extent validation already preceded the first
+        // output. Retaining this successfully reverified exact byte identity
+        // on the new descriptor preserves that validation while reading.
+        ARROW_RETURN_NOT_OK(verifyIdentity(reopened));
+        object.file = std::move(reopened.file);
+      }
       ARROW_ASSIGN_OR_RAISE(current_reader_, projectedReader(object));
     }
     ARROW_ASSIGN_OR_RAISE(auto batch, current_reader_->Next());

@@ -29,8 +29,9 @@ struct TabularRangeFile {
 };
 
 // Preflight verifies every referenced object before any row is exposed. Reads
-// are then incremental over the same opened files; selected top-level columns
-// are decoded in the requested order without materializing the dataset in RAM.
+// keep a bounded number of verified file handles. For subsequent files we
+// re-open and reverify the exact immutable receipt before decoding selected
+// columns in the requested order without materializing the dataset in RAM.
 // The cache supplies disk capacity/pinning, while the caller's Arrow pool owns
 // all reader allocations and its task grant bounds Native memory.
 class VerifiedTabularRangeReader final {
@@ -66,7 +67,8 @@ class VerifiedTabularRangeReader final {
       std::function<bool()> cancelled, std::vector<int> required_source_fields);
 
   arrow::Status live() const;
-  arrow::Status verify(OpenedFile& object);
+  arrow::Status verifyIdentity(const OpenedFile& object);
+  arrow::Status verify(const OpenedFile& object);
   arrow::Status validateBatch(const arrow::RecordBatch& batch,
       const std::vector<int>& included) const;
   arrow::Result<std::shared_ptr<arrow::ipc::RecordBatchStreamReader>> projectedReader(

@@ -88,6 +88,47 @@ TEST(VerifiedTabularRangeReaderTest, ReadsExactRangeAcrossObjectsWithProjectionA
   EXPECT_TRUE(null_seen);
 }
 
+TEST(VerifiedTabularRangeReaderTest, LargeExactCohortUsesBoundedFileHandlesAndReopensReceipts) {
+  pangrova::test::TestTempDirectory directory;
+  constexpr int object_count = 512;
+  std::vector<TabularRangeFile> objects;
+  uint64_t bytes = 0;
+  for (int object = 0; object < object_count; ++object) {
+    auto path = directory.path() / (std::to_string(object) + ".arrow");
+    objects.push_back(writeObject(path, 2 * object, 2 * object + 2, 0, 2));
+    bytes += objects.back().size_bytes;
+  }
+  // Count only this test's local artifact handles. The reader itself never
+  // enumerates filesystem entries; all artifact paths came from exact receipts.
+  const auto canonical_directory = std::filesystem::canonical(directory.path());
+  const auto open_handles = [&] {
+    size_t count = 0;
+    for (const auto& entry : std::filesystem::directory_iterator("/proc/self/fd")) {
+      std::error_code error;
+      auto target = std::filesystem::read_symlink(entry.path(), error);
+      if (!error && target.parent_path() == canonical_directory) ++count;
+    }
+    return count;
+  };
+  auto result = VerifiedTabularRangeReader::open(objects, sourceSchema(), {"label", "id"},
+      object_count * 2, bytes, kBound, arrow::default_memory_pool(), {}, {0, 2});
+  ASSERT_TRUE(result.ok()) << result.status();
+  auto reader = std::move(*result);
+  if (std::filesystem::exists("/proc/self/fd")) EXPECT_EQ(open_handles(), 32);
+  int expected = 0;
+  while (auto next = reader->next(1).ValueOrDie()) {
+    auto ids = std::static_pointer_cast<arrow::Int64Array>(next->column(1));
+    auto labels = std::static_pointer_cast<arrow::StringArray>(next->column(0));
+    ASSERT_EQ(next->num_rows(), 1);
+    EXPECT_EQ(ids->Value(0), expected);
+    if (expected == 3) EXPECT_TRUE(labels->IsNull(0));
+    else EXPECT_EQ(labels->GetString(0), "row-" + std::to_string(expected));
+    ++expected;
+  }
+  EXPECT_EQ(expected, object_count * 2);
+  if (std::filesystem::exists("/proc/self/fd")) EXPECT_EQ(open_handles(), 0);
+}
+
 TEST(VerifiedTabularRangeReaderTest, VerifiesEveryObjectBeforeExposingFirstBatch) {
   pangrova::test::TestTempDirectory directory;
   auto first = writeObject(directory.path() / "a.arrow", 0, 2, 0, 2);
