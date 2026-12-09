@@ -75,6 +75,14 @@ SDK-authored initial schema, shared API identity, private SDK class origin,
 restored thread context and physical classloader shutdown. This qualification
 leaves the original role manifests and bundled production admission unchanged;
 it does not qualify authoritative production publication or Native execution.
+The Iceberg module uses the same independent role qualification with
+`--qualify-isolated-iceberg`, verifying every required staged Iceberg SDK
+artifact against the publisher checksum lock rather than the host inventory.
+The isolated Coordinator creates the local schema and table with official
+Iceberg Hadoop catalog support, and the independent Worker and Standalone
+inventories reopen the same persisted declaration and close their own loaders.
+Both options qualify the actual declared Java module closure, not remote
+object-store data or the full Native production path.
 
 `ConnectorQueryAuthority` owns operation admission and drain evidence without
 depending on metadata. `.api.metadata.ConnectorMetadataScope` adds retained metadata

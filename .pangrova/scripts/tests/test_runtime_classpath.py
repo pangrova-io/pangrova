@@ -198,49 +198,72 @@ class RuntimeClasspathTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "differs from the staged standalone"):
                 stage.verify_isolated_lance(self.home, role)
 
-    def test_isolated_paimon_qualification_reopens_one_warehouse_across_actual_role_inventories(self):
+    def test_isolated_catalog_qualification_reopens_one_warehouse_across_actual_role_inventories(self):
         spec = importlib.util.spec_from_file_location("stage", ROOT / "deploy/docker/stage-role-classpaths.py")
         stage = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(stage)
-        (self.home / "pom.xml").write_text("<project><properties><paimon.version>2.1.1</paimon.version>"
-                                            "</properties></project>")
-        sdk = self.home / "paimon-core-2.1.1.jar"
-        sdk.write_bytes(b"resolved SDK dependency")
-        application = self.package(stage.PAIMON_MODULE, "pangrova-connector-paimon", [sdk])
-        application.write_bytes(b"actual staged provider bytes")
-        library = self.home / "lib"
-        manifests = {}
-        for role in stage.CONNECTOR_ROLES:
-            directory = library / role
-            directory.mkdir(parents=True)
-            (directory / f"{role}.jar").write_bytes(role.encode())
-            (directory / application.name).write_bytes(application.read_bytes())
-            manifests[role] = f"{role}.jar\n{application.name}\n"
-            (directory / "classpath.list").write_text(manifests[role])
+        (self.home / "pom.xml").write_text(
+            "<project><properties><paimon.version>2.1.1</paimon.version>"
+            "<iceberg.version>1.12.0</iceberg.version><iceberg-oss-sdk.version>3.18.5</iceberg-oss-sdk.version>"
+            "</properties></project>")
+        paimon_sdk = self.home / "paimon-core-2.1.1.jar"
+        paimon_sdk.write_bytes(b"resolved Paimon SDK dependency")
+        iceberg_sdks = []
+        lock_entries = []
+        for module in stage.ICEBERG_RUNTIME_MODULES:
+            sdk = self.home / f"iceberg-{module}-1.12.0.jar"
+            sdk.write_bytes(module.encode())
+            iceberg_sdks.append(sdk)
+            lock_entries.append(f"{hashlib.sha512(sdk.read_bytes()).hexdigest()}  "
+                                f"org/apache/iceberg/iceberg-{module}/1.12.0/{sdk.name}")
+        lock = self.home / ".pangrova/scripts/iceberg-release.sha512"
+        lock.parent.mkdir(parents=True)
+        lock.write_text("\n".join(lock_entries) + "\n")
+        oss = self.home / "aliyun-sdk-oss-3.18.5.jar"
+        oss.write_bytes(b"resolved OSS SDK dependency")
+        iceberg_sdks.append(oss)
+        for provider, module, version, dependencies, verify in (
+                ("paimon", stage.PAIMON_MODULE, "2.1.1", [paimon_sdk], stage.verify_isolated_paimon),
+                ("iceberg", stage.ICEBERG_MODULE, "1.12.0", iceberg_sdks, stage.verify_isolated_iceberg)):
+            with self.subTest(provider=provider):
+                application = self.package(module, f"pangrova-connector-{provider}", dependencies)
+                application.write_bytes(b"actual staged provider bytes")
+                library = self.home / "lib" / provider
+                manifests = {}
+                for role in stage.CONNECTOR_ROLES:
+                    directory = library / role
+                    directory.mkdir(parents=True)
+                    (directory / f"{role}.jar").write_bytes(role.encode())
+                    (directory / application.name).write_bytes(application.read_bytes())
+                    manifests[role] = f"{role}.jar\n{application.name}\n"
+                    (directory / "classpath.list").write_text(manifests[role])
 
-        evidence = []
-        def probe(role_dir, names, root, artifact, class_name, source, arguments):
-            self.assertEqual(names, [f"{role_dir.name}.jar"])
-            self.assertEqual(artifact.read_bytes(), application.read_bytes())
-            self.assertEqual((root / "paimon" / sdk.name).read_bytes(), sdk.read_bytes())
-            self.assertEqual(class_name, "ReleaseIsolatedPaimonProbe")
-            self.assertIn("metadata.createTable(session, DEFINITION)", source)
-            self.assertIn("metadata.getTableMetadata(session, handle)", source)
-            self.assertIn("inventory.acquireService", source)
-            self.assertTrue(Path(arguments[0]).is_dir())
-            evidence.append((role_dir.name, arguments))
+                evidence = []
 
-        with patch.object(stage, "probe_isolated_connector", side_effect=probe):
-            stage.verify_isolated_paimon(self.home, library)
-        self.assertEqual([role for role, _ in evidence], ["coordinator", "worker", "standalone"])
-        self.assertEqual([args[1:] for _, args in evidence],
-                         [("true", "2.1.1", "COORDINATOR"), ("false", "2.1.1", "WORKER"),
-                          ("false", "2.1.1", "COORDINATOR", "WORKER")])
-        self.assertEqual(len({args[0] for _, args in evidence}), 1)
-        self.assertFalse(Path(evidence[0][1][0]).exists())
-        for role, manifest in manifests.items():
-            self.assertEqual((library / role / "classpath.list").read_text(), manifest)
-            self.assertEqual((library / role / application.name).read_bytes(), application.read_bytes())
+                def probe(role_dir, names, root, artifact, class_name, source, arguments):
+                    self.assertEqual(names, [f"{role_dir.name}.jar"])
+                    self.assertEqual(artifact.read_bytes(), application.read_bytes())
+                    for dependency in dependencies:
+                        self.assertEqual((root / provider / dependency.name).read_bytes(), dependency.read_bytes())
+                    self.assertEqual(class_name, "ReleaseIsolatedCatalogProbe")
+                    self.assertIn("metadata.createTable(session, DEFINITION)", source)
+                    self.assertIn("metadata.getTableMetadata(session, handle)", source)
+                    self.assertIn("inventory.acquireService", source)
+                    self.assertEqual(arguments[0], provider)
+                    self.assertTrue(Path(arguments[1]).is_dir())
+                    evidence.append((role_dir.name, arguments))
+
+                with patch.object(stage, "probe_isolated_connector", side_effect=probe):
+                    verify(self.home, library)
+                self.assertEqual([role for role, _ in evidence], ["coordinator", "worker", "standalone"])
+                self.assertEqual([args[2:] for _, args in evidence],
+                                 [("true", version, "COORDINATOR"), ("false", version, "WORKER"),
+                                  ("false", version, "COORDINATOR", "WORKER")])
+                self.assertEqual(len({args[1] for _, args in evidence}), 1)
+                self.assertFalse(Path(evidence[0][1][1]).exists())
+                for role, manifest in manifests.items():
+                    self.assertEqual((library / role / "classpath.list").read_text(), manifest)
+                    self.assertEqual((library / role / application.name).read_bytes(), application.read_bytes())
 
     def test_installed_lance_roles_are_consumed_by_the_ordered_launcher(self):
         spec = importlib.util.spec_from_file_location("stage", ROOT / "deploy/docker/stage-role-classpaths.py")
