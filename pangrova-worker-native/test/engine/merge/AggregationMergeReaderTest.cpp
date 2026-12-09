@@ -3,7 +3,9 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -1166,6 +1168,78 @@ TEST_F(AggregationMergeReaderTest, NestedUpdateFirstArrayFiltersNullRowsLikeSdk)
   EXPECT_FALSE(rows->isNullAt(array->offsetAt(0) + 1));
   EXPECT_EQ(data->valueAt(array->offsetAt(0)), 10);
   EXPECT_EQ(data->valueAt(array->offsetAt(0) + 1), 20);
+}
+
+TEST_F(AggregationMergeReaderTest, CollectAndMergeMapPreserveSignedZeroLikeTheSdk) {
+  const auto exercise = [&]<typename T>() {
+    auto scalar = CppToType<T>::create();
+    auto type = ROW({"key", "seq", "a", "m", "_VALUE_KIND"},
+        {BIGINT(), BIGINT(), ARRAY(scalar), MAP(scalar, BIGINT()), TINYINT()});
+    const auto offsets = [&](const std::vector<vector_size_t>& values) {
+      auto buffer = AlignedBuffer::allocate<vector_size_t>(values.size(), pool_.get());
+      std::copy(values.begin(), values.end(), buffer->asMutable<vector_size_t>());
+      return buffer;
+    };
+    const auto encoded = [&](const std::vector<T>& data) {
+      auto flat = makeFlatVector<T>(data);
+      auto indices = AlignedBuffer::allocate<vector_size_t>(data.size(), pool_.get());
+      for (vector_size_t row = 0; row < flat->size(); ++row) {
+        indices->asMutable<vector_size_t>()[row] = row;
+      }
+      return BaseVector::wrapInDictionary(nullptr, indices, flat->size(), flat);
+    };
+    const T minusZero = static_cast<T>(-0.0);
+    const auto version = [&](int64_t sequence, int8_t kind, const std::vector<T>& a,
+        const std::vector<T>& keys, const std::vector<int64_t>& values) {
+      auto array = std::make_shared<ArrayVector>(pool_.get(), type->childAt(2), nullptr, 1,
+          offsets({0}), offsets({static_cast<vector_size_t>(a.size())}), encoded(a));
+      auto map = std::make_shared<MapVector>(pool_.get(), type->childAt(3), nullptr, 1,
+          offsets({0}), offsets({static_cast<vector_size_t>(keys.size())}), encoded(keys),
+          makeFlatVector<int64_t>(values));
+      return std::make_shared<RowVector>(pool_.get(), type, nullptr, 1, std::vector<VectorPtr>{
+          makeFlatVector<int64_t>({1}), makeFlatVector<int64_t>({sequence}), array, map,
+          makeFlatVector<int8_t>({kind})});
+    };
+    std::vector<std::unique_ptr<RowReaderWrapper>> readers;
+    readers.push_back(std::make_unique<TestRowReaderWrapper>(std::vector<RowVectorPtr>{
+        version(0, 0, {minusZero, T{0}, T{1}, T{0}}, {minusZero, T{0}, T{1}}, {10, 20, 30})}));
+    readers.push_back(std::make_unique<TestRowReaderWrapper>(std::vector<RowVectorPtr>{
+        version(1, 1, {T{0}}, {T{0}}, {20})}));
+    readers.push_back(std::make_unique<TestRowReaderWrapper>(std::vector<RowVectorPtr>{
+        version(2, 0, {T{2}}, {T{0}, T{2}}, {21, 40})}));
+    AggregationMergeReader merger({0}, 1, type, {{2, AggFunction::COLLECT}, {3, AggFunction::MERGE_MAP}},
+        MergeDeletePolicy{false, true});
+    merger.initialize(std::move(readers));
+    auto result = drainAll(merger);
+    ASSERT_NE(result, nullptr);
+    ASSERT_EQ(result->size(), 1);
+    auto* outArray = result->childAt(2)->as<ArrayVector>();
+    ASSERT_EQ(outArray->sizeAt(0), 4);
+    const auto start = outArray->offsetAt(0);
+    auto* elements = outArray->elements()->asFlatVector<T>();
+    EXPECT_EQ(elements->valueAt(start), T{0});
+    EXPECT_TRUE(std::signbit(elements->valueAt(start)));
+    EXPECT_EQ(elements->valueAt(start + 1), T{1});
+    EXPECT_EQ(elements->valueAt(start + 2), T{0});
+    EXPECT_FALSE(std::signbit(elements->valueAt(start + 2)));
+    EXPECT_EQ(elements->valueAt(start + 3), T{2});
+
+    auto* outMap = result->childAt(3)->as<MapVector>();
+    ASSERT_EQ(outMap->sizeAt(0), 4);
+    auto* keys = outMap->mapKeys()->asFlatVector<T>();
+    auto* values = outMap->mapValues()->asFlatVector<int64_t>();
+    std::vector<int64_t> observed(4, -1);
+    for (auto index = outMap->offsetAt(0); index < outMap->offsetAt(0) + 4; ++index) {
+      auto key = keys->valueAt(index);
+      ASSERT_TRUE(key == T{0} || key == T{1} || key == T{2});
+      const size_t position = key == T{0} ? (std::signbit(key) ? 0 : 1) : (key == T{1} ? 2 : 3);
+      ASSERT_EQ(observed[position], -1);
+      observed[position] = values->valueAt(index);
+    }
+    EXPECT_EQ(observed, (std::vector<int64_t>{10, 21, 30, 40}));
+  };
+  exercise.template operator()<float>();
+  exercise.template operator()<double>();
 }
 
 TEST_F(AggregationMergeReaderTest, CollectRetractsOneMatchingElementNotEveryDuplicate) {

@@ -1,6 +1,6 @@
 package org.pangrova.indexing.strategies.hash.serializer;
 
-import org.pangrova.indexing.api.data.HashIndexData;
+import org.pangrova.indexing.api.data.hash.HashIndexData;
 import org.pangrova.indexing.codec.data.SerdeCodec;
 import org.pangrova.indexing.api.codec.PreparedIndexPayload;
 import org.pangrova.indexing.api.codec.TypeSerializer;

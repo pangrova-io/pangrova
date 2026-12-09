@@ -679,8 +679,14 @@ void validateDecimalAggregate(const facebook::velox::VectorPtr& value) {
 }
 
 bool sameElement(const AggregateElementReference& first, const AggregateElementReference& second) {
-  const auto comparison = first.values->compare(second.values.get(), first.row, second.row,
-      facebook::velox::CompareFlags{});
+  // Scalar COLLECT removal and MERGE_MAP key identity use the same
+  // boxed FLOAT/DOUBLE representation as the SDK's persisted keys.
+  // The existing ROW/NESTED_UPDATE and other type comparisons are unchanged.
+  auto comparison = comparePersistedFloatingValues(first.values, first.row, second.values, second.row);
+  if (!comparison) {
+    comparison = first.values->compare(second.values.get(), first.row, second.row,
+        facebook::velox::CompareFlags{});
+  }
   if (!comparison) throw std::invalid_argument("Paimon complex aggregate requires exact element equality");
   return *comparison == 0;
 }

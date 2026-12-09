@@ -3,7 +3,7 @@ package org.pangrova.indexing.strategies.test.crosslang;
 import org.junit.jupiter.api.Test;
 import org.pangrova.indexing.api.codec.TypeSerializer;
 import org.pangrova.indexing.api.data.BloomFilterIndexData;
-import org.pangrova.indexing.api.data.HashIndexData;
+import org.pangrova.indexing.api.data.hash.HashIndexData;
 import org.pangrova.indexing.api.data.IndexData;
 import org.pangrova.indexing.api.data.text.NGramBloomIndexData;
 import org.pangrova.indexing.codec.data.IndexSerializer;

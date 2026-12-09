@@ -6,7 +6,7 @@ import org.pangrova.common.bloom.SplitBlockBloomFilter;
 import org.pangrova.connector.api.enums.IndexEvalResult;
 import org.pangrova.indexing.api.enums.IndexType;
 import org.pangrova.indexing.api.data.BloomFilterIndexData;
-import org.pangrova.indexing.api.data.HashIndexData;
+import org.pangrova.indexing.api.data.hash.HashIndexData;
 import org.pangrova.connector.api.index.predicate.EqualTo;
 import org.pangrova.connector.api.index.predicate.InList;
 

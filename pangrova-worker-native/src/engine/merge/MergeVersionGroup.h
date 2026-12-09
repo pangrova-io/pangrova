@@ -19,21 +19,36 @@ inline void validatePrimaryKey(const HeapEntry& entry,
   }
 }
 
-// Persisted Paimon primary keys use the SDK's Java FLOAT/DOUBLE order,
-// unlike SQL value equality which treats -0 and +0 as equal. Apply the same
-// comparison both when ordering the heap and determining a version group.
-// Leave other scalar types and the existing null comparison/validation alone.
+// Persisted Paimon scalar FLOAT/DOUBLE keys and collection elements use
+// the SDK's Java value identity, unlike SQL equality for signed zero. Other
+// types and NULL continue through the existing Velox comparison.
 template <typename T>
-std::optional<int32_t> compareFloatingKey(const HeapEntry& a, const HeapEntry& b,
-    facebook::velox::column_index_t column) {
+std::optional<int32_t> compareFloatingValues(const facebook::velox::VectorPtr& leftVector,
+    facebook::velox::vector_size_t leftRow, const facebook::velox::VectorPtr& rightVector,
+    facebook::velox::vector_size_t rightRow) {
   using facebook::velox::SimpleVector;
-  const auto* left = a.batch->childAt(column)->loadedVector();
-  const auto* right = b.batch->childAt(column)->loadedVector();
-  if (left->isNullAt(a.row) || right->isNullAt(b.row)) return std::nullopt;
+  const auto* left = leftVector->loadedVector();
+  const auto* right = rightVector->loadedVector();
+  if (left->isNullAt(leftRow) || right->isNullAt(rightRow)) return std::nullopt;
   const auto* leftValues = left->as<SimpleVector<T>>();
   const auto* rightValues = right->as<SimpleVector<T>>();
   if (!leftValues || !rightValues) return std::nullopt;
-  return columnar::compareJavaFloating(leftValues->valueAt(a.row), rightValues->valueAt(b.row));
+  return columnar::compareJavaFloating(leftValues->valueAt(leftRow), rightValues->valueAt(rightRow));
+}
+
+inline std::optional<int32_t> comparePersistedFloatingValues(const facebook::velox::VectorPtr& left,
+    facebook::velox::vector_size_t leftRow, const facebook::velox::VectorPtr& right,
+    facebook::velox::vector_size_t rightRow) {
+  using namespace facebook::velox;
+  if (left->typeKind() == TypeKind::REAL && right->typeKind() == TypeKind::REAL &&
+      left->type()->equivalent(*REAL()) && right->type()->equivalent(*REAL())) {
+    return compareFloatingValues<float>(left, leftRow, right, rightRow);
+  }
+  if (left->typeKind() == TypeKind::DOUBLE && right->typeKind() == TypeKind::DOUBLE &&
+      left->type()->equivalent(*DOUBLE()) && right->type()->equivalent(*DOUBLE())) {
+    return compareFloatingValues<double>(left, leftRow, right, rightRow);
+  }
+  return std::nullopt;
 }
 
 inline int32_t comparePersistedPrimaryKeys(const HeapEntry& a, const HeapEntry& b,
@@ -45,14 +60,7 @@ inline int32_t comparePersistedPrimaryKeys(const HeapEntry& a, const HeapEntry& 
   for (const auto column : columns) {
     const auto& left = a.batch->childAt(column);
     const auto& right = b.batch->childAt(column);
-    std::optional<int32_t> comparison;
-    if (left->typeKind() == TypeKind::REAL && right->typeKind() == TypeKind::REAL &&
-        left->type()->equivalent(*REAL()) && right->type()->equivalent(*REAL())) {
-      comparison = compareFloatingKey<float>(a, b, column);
-    } else if (left->typeKind() == TypeKind::DOUBLE && right->typeKind() == TypeKind::DOUBLE &&
-        left->type()->equivalent(*DOUBLE()) && right->type()->equivalent(*DOUBLE())) {
-      comparison = compareFloatingKey<double>(a, b, column);
-    }
+    auto comparison = comparePersistedFloatingValues(left, a.row, right, b.row);
     if (!comparison) comparison = left->compare(right.get(), a.row, b.row, flags);
     if (comparison && *comparison != 0) return *comparison;
   }

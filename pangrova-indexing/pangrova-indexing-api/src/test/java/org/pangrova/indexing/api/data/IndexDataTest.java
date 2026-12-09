@@ -10,6 +10,7 @@ import org.pangrova.indexing.api.enums.IndexType;
 import org.pangrova.indexing.api.data.bitmap.BitmapIndexData;
 import org.pangrova.indexing.api.data.btree.BTreeIndexData;
 import org.pangrova.indexing.api.data.btree.BTreePage;
+import org.pangrova.indexing.api.data.hash.HashIndexData;
 import org.pangrova.indexing.api.data.spatial.BoundingBox;
 import org.pangrova.indexing.api.data.spatial.RTreeIndexData;
 import org.pangrova.indexing.api.data.spatial.RTreeNode;
