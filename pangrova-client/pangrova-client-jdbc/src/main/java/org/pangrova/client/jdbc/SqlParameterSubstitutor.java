@@ -14,6 +14,7 @@ import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
 import java.time.temporal.ChronoField;
+import java.util.HexFormat;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
@@ -95,6 +96,9 @@ final class SqlParameterSubstitutor {
     private static String toTypedLiteral(Object value) throws SQLException {
         if (value instanceof JdbcArrayParameter array) {
             return array.render(SqlParameterSubstitutor::toLiteral);
+        }
+        if (value instanceof byte[] bytes) {
+            return "X'" + HexFormat.of().formatHex(bytes) + "'";
         }
         if (value instanceof UUID uuid) {
             return "UUID '" + uuid + "'";

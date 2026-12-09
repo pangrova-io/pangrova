@@ -129,6 +129,7 @@ final class JdbcArrayParameter {
             case "DOUBLE", "DOUBLE PRECISION" -> scalar(Types.DOUBLE, "DOUBLE", 0, 0);
             case "DECIMAL", "NUMERIC" -> scalar(Types.DECIMAL, "DECIMAL", MAX_DECIMAL_PRECISION, 0);
             case "VARCHAR", "STRING" -> scalar(Types.VARCHAR, "VARCHAR", 0, 0);
+            case "VARBINARY" -> scalar(Types.VARBINARY, name, 0, 0);
             case "DATE" -> scalar(Types.DATE, name, 0, 0);
             case "TIME" -> scalar(Types.TIME, name, 0, 0);
             case "TIMESTAMP" -> scalar(Types.TIMESTAMP, name, 0, 0);
@@ -174,6 +175,7 @@ final class JdbcArrayParameter {
                 case Types.DOUBLE -> finiteDouble(value);
                 case Types.DECIMAL -> exactDecimal(value, element);
                 case Types.VARCHAR -> requireType(value, String.class);
+                case Types.VARBINARY -> requireType(value, byte[].class).clone();
                 case Types.DATE -> value instanceof Date date ? date.toLocalDate()
                         : requireType(value, LocalDate.class);
                 case Types.TIME -> exactTime(value instanceof Time time ? time.toLocalTime()

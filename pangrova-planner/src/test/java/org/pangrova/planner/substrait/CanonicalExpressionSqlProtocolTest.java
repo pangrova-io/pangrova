@@ -51,6 +51,25 @@ class CanonicalExpressionSqlProtocolTest {
     }
 
     @Test
+    void jdbcBinaryParametersRetainRawBytesAndTypedArrayNullEmpty() throws Exception {
+        var compiler = new SqlCompiler();
+        var compiled = compiler.compileForPolicyApplication("SELECT X'0001ff'");
+        var plan = Plan.parseFrom(compiler.convertValidateAndSerialize(compiled.plan(),
+                compiled.preOptimizationColumnNames()));
+        var scalar = plan.getRelations(0).getRoot().getInput().getRead();
+        assertThat(scalar.getBaseSchema().getStruct().getTypes(0).hasBinary()).isTrue();
+        assertThat(scalar.getVirtualTable().getExpressions(0).getFields(0).getLiteral().getBinary().toByteArray())
+                .containsExactly(0, 1, (byte) 0xff);
+        var array = expression("SELECT ARRAY[CAST(X'0001ff' AS VARBINARY),CAST(NULL AS VARBINARY),"
+                + "CAST(X'' AS VARBINARY),CAST(X'0f' AS VARBINARY)]").getLiteral().getList().getValuesList();
+        assertThat(array).hasSize(4);
+        assertThat(array.get(0).getBinary().toByteArray()).containsExactly(0, 1, (byte) 0xff);
+        assertThat(array.get(1).getNull().hasBinary()).isTrue();
+        assertThat(array.get(2).getBinary().isEmpty()).isTrue();
+        assertThat(array.get(3).getBinary().toByteArray()).containsExactly(15);
+    }
+
+    @Test
     void jdbcTypedNestedArrayPreservesBigintNullAndEmptySemantics() throws Exception {
         var nested = expression("SELECT ARRAY[ARRAY[CAST(10 AS BIGINT),CAST(NULL AS BIGINT),"
                 + "CAST(20 AS BIGINT)],CAST(NULL AS ARRAY(BIGINT)),CAST(ARRAY[] AS ARRAY(BIGINT))]")

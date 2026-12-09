@@ -118,6 +118,51 @@ class JdbcArrayParameterTest {
         }
     }
 
+    @Test
+    void binaryTrainingCellsAndArraysRetainExactBytesThroughPreparedWrite() throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        var submitted = new AtomicReference<String>();
+        server.createContext("/v1/query/submit", exchange -> {
+            submitted.set(new ObjectMapper().readTree(exchange.getRequestBody()).path("query").asText());
+            respond(exchange, """
+                    {"query_id":"ordinary-binary-write","state":"FINISHED","result_disposition":"NONE",
+                     "column_names":[]}
+                    """);
+        });
+        server.createContext("/v1/query/ordinary-binary-write/state", exchange -> respond(exchange, """
+                {"query_id":"ordinary-binary-write","state":"FINISHED","result_disposition":"NONE",
+                 "version":2,"drained":true,"stats":{"rows_returned":1}}
+                """));
+        server.start();
+        try (var connection = connection(server);
+                var statement = (PangrovaPreparedStatement) connection.prepareStatement(
+                        "INSERT INTO frames VALUES (?, ?, ?, ?)")) {
+            byte[] payload = {0, 1, (byte) 0xff};
+            statement.setBytes(1, payload);
+            payload[0] = 99;
+            statement.setObject(2, new byte[0], Types.VARBINARY);
+            byte[] rgb = {0, 1, (byte) 0xff};
+            var frames = connection.createArrayOf("VARBINARY", new Object[] {rgb, null, new byte[0], new byte[] {15}});
+            assertThat(frames.getBaseType()).isEqualTo(Types.VARBINARY);
+            assertThat(frames.getBaseTypeName()).isEqualTo("VARBINARY");
+            rgb[0] = 12;
+            var detached = (byte[]) ((Object[]) frames.getArray())[0];
+            assertThat(detached).containsExactly(0, 1, (byte) 0xff);
+            detached[0] = 99;
+            statement.setArray(3, frames);
+            frames.free();
+            statement.setBytes(4, null);
+            String expected = "INSERT INTO frames VALUES (X'0001ff', X'', "
+                    + "ARRAY[CAST(X'0001ff' AS VARBINARY),CAST(NULL AS VARBINARY),"
+                    + "CAST(X'' AS VARBINARY),CAST(X'0f' AS VARBINARY)], NULL)";
+            assertThat(statement.substituteParameters()).isEqualTo(expected);
+            assertThat(statement.executeUpdate()).isEqualTo(1);
+            assertThat(submitted.get()).isEqualTo(expected);
+        } finally {
+            server.stop(0);
+        }
+    }
+
     private static PangrovaConnection connection(HttpServer server) {
         return new PangrovaConnection(PangrovaRestClient.builder().coordinatorHost("127.0.0.1")
                 .coordinatorPort(server.getAddress().getPort()).connectTimeout(Duration.ofSeconds(2))
