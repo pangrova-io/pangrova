@@ -20,7 +20,6 @@
 #include "engine/columnar/ColumnarImportLayout.h"
 #include "engine/memory/ColumnarMemoryPool.h"
 #include "engine/observability/ColumnarReadMetrics.h"
-#include "velox/common/base/RuntimeMetrics.h"
 
 namespace pangrova::lance {
 
@@ -301,18 +300,7 @@ facebook::velox::RowVectorPtr LanceBatchReader::importBatch(
   columnar_offset_bytes_ += usage.allocatedOffsetBytes;
   // Driver's operator scope owns these deltas even if conversion throws or a
   // split/MOR reader is discarded. Offset construction is not a payload copy.
-  if (usage.copiedBytes > 0) {
-    facebook::velox::addThreadLocalRuntimeStat(
-        observability::kColumnarReadCopiedBytes,
-        facebook::velox::RuntimeCounter(static_cast<int64_t>(usage.copiedBytes),
-            facebook::velox::RuntimeCounter::Unit::kBytes));
-  }
-  if (usage.allocatedOffsetBytes > 0) {
-    facebook::velox::addThreadLocalRuntimeStat(
-        observability::kColumnarReadOffsetBytes,
-        facebook::velox::RuntimeCounter(static_cast<int64_t>(usage.allocatedOffsetBytes),
-            facebook::velox::RuntimeCounter::Unit::kBytes));
-  }
+  observability::recordColumnarReadUsage(usage.copiedBytes, usage.allocatedOffsetBytes);
   if (!converted.ok()) throw std::runtime_error(converted.status().ToString());
   auto exported = arrow::ExportRecordBatch(**converted, &arrowArray, &arrowSchema);
   if (!exported.ok()) throw std::runtime_error(exported.ToString());

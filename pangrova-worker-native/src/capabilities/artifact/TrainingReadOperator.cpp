@@ -15,6 +15,7 @@
 #include "capabilities/capability/NativeCapabilityCatalog.h"
 #include "engine/columnar/ColumnarImportLayout.h"
 #include "engine/memory/ColumnarMemoryPool.h"
+#include "engine/observability/ColumnarReadMetrics.h"
 #include "engine/resource/ExactObjectRoute.h"
 #include "engine/resource/TaskObjectReadBudget.h"
 #include "engine/velox/plan/CanonicalPlanSchema.h"
@@ -150,6 +151,7 @@ class TrainingReadOperator final : public facebook::velox::exec::Operator {
       // children. Reuse the task-owned layout bridge before transferring it.
       columnar::ColumnarImportUsage usage;
       auto normalized = columnar::normalizeImportLayout(**result, pool_, usage);
+      observability::recordColumnarReadUsage(usage.copiedBytes, usage.allocatedOffsetBytes);
       if (!normalized.ok()) throw std::runtime_error("Invalid training range Arrow layout");
       auto batch = memory::retainColumnarBatch(*normalized, pool_);
       auto vector = velox::importArrowRecordBatch(*batch, operatorCtx_->pool());
