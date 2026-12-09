@@ -143,6 +143,60 @@ class CdcWorkerTaskBackendTest {
     }
 
     @Test
+    void workerPreservesOneOrderedSinkAcrossSeparateSourcePolls() throws Exception {
+        List<String> visits = new ArrayList<>();
+        List<List<String>> chunks = new ArrayList<>();
+        CdcRangeBatchWriter staged = new CdcRangeBatchWriter() {
+            @Override
+            public List<byte[]> writeBatch(List<CdcEnvelope> envelopes) {
+                throw new AssertionError("Ordered writer must not enter single-batch staging");
+            }
+
+            @Override
+            public boolean requiresSingleRange() {
+                return true;
+            }
+
+            @Override
+            public Optional<OrderedRange> openOrderedRange() {
+                visits.add("open");
+                return Optional.of(new OrderedRange() {
+                    @Override
+                    public void append(List<CdcEnvelope> envelopes) {
+                        visits.add("append");
+                        chunks.add(envelopes.stream().map(e -> e.after().getString("payload")).toList());
+                    }
+
+                    @Override
+                    public List<byte[]> finish() {
+                        visits.add("finish");
+                        return List.of(new byte[]{1});
+                    }
+
+                    @Override
+                    public void close() {
+                        visits.add("close");
+                    }
+                });
+            }
+        };
+        try (var backend = new CdcWorkerTaskBackend(request -> new Resources(reader(), staged,
+                () -> visits.add("resources-closed")),
+                new CdcWorkerTaskOptions(1, Duration.ofMillis(1), Duration.ofSeconds(1)))) {
+            long handle = backend.create(request());
+            backend.start(handle);
+            awaitFinished(backend, handle);
+            assertThat(backend.getCommitFragments(handle)).containsExactly(new byte[]{1});
+            var report = TaskReport.parseFrom(backend.release(handle).orElseThrow());
+            assertThat(report.getState()).isEqualTo(TaskState.TASK_STATE_FINISHED);
+            assertThat(report.getExecutionDrainState()).isEqualTo(
+                    ExecutionDrainState.EXECUTION_DRAIN_STATE_WORKER_TASK_COMPLETED);
+            assertThat(chunks).containsExactly(List.of("10"), List.of("11"));
+            assertThat(visits).containsExactly("open", "append", "append", "finish", "close", "resources-closed");
+        }
+    }
+
+    @Test
     void rejectsSourceOperationOutsideAdmittedWriteScopeBeforeStaging() throws Exception {
         try (var backend = new CdcWorkerTaskBackend(request -> new Resources(reader(), envelopes -> {
             throw new AssertionError("Unauthorized source operation reached the connector sink");
@@ -273,17 +327,17 @@ class CdcWorkerTaskBackendTest {
                         List.of(new CdcSourceInventory.PartitionExtent("orders", 0, 0, 12))));
             }
 
-            private boolean delivered;
+            private long nextOffset = 10L;
 
             @Override
             public List<SourceRecord> pollBatch(int maxRecords, Duration timeout) {
-                if (delivered) {
-                    return List.of();
+                List<SourceRecord> records = new ArrayList<>();
+                while (records.size() < maxRecords && nextOffset < 12L) {
+                    records.add(new SourceRecord("orders", 0, nextOffset, null,
+                            Long.toString(nextOffset).getBytes(StandardCharsets.UTF_8), 0));
+                    nextOffset++;
                 }
-                delivered = true;
-                return List.of(
-                        new SourceRecord("orders", 0, 10, null, "10".getBytes(StandardCharsets.UTF_8), 0),
-                        new SourceRecord("orders", 0, 11, null, "11".getBytes(StandardCharsets.UTF_8), 0));
+                return List.copyOf(records);
             }
 
             @Override
