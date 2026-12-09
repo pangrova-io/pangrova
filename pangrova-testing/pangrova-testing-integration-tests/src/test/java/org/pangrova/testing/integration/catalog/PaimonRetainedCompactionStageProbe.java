@@ -118,6 +118,7 @@ final class PaimonRetainedCompactionStageProbe {
             }
             var completed = authority.completedStages(recorded);
             long expectedInput = 0;
+            long expectedInputBytes = 0;
             long expectedOutput = 0;
             for (var stage : staged) {
                 var settlement = stage.settlement();
@@ -129,8 +130,13 @@ final class PaimonRetainedCompactionStageProbe {
                 assertThat(outputs.stream().mapToLong(row -> row.receipt().revision().sizeBytes()).sum())
                         .isEqualTo(receipt.outputBytes());
                 expectedInput += settlement.page().groups().get(0).inputFiles();
+                expectedInputBytes += settlement.page().groups().get(0).inputBytes();
                 expectedOutput += receipt.outputFiles();
             }
+            // This complete SDK fixture compacts every original data file. The
+            // durable original membership includes aligned physical index files,
+            // not just the SDK's primary data descriptors.
+            assertThat(expectedInputBytes).isEqualTo(originalDataBytes(authority, recorded));
             var settlements = (CompactionMaintenance.SettlementSource) visitor ->
                     staged.forEach(stage -> visitor.accept(stage.settlement()));
             assertThatThrownBy(() -> planner.publish(plan, ignored -> {}, () -> {}))
@@ -172,6 +178,25 @@ final class PaimonRetainedCompactionStageProbe {
 
     private record SettledStage(CompactionMaintenance.Settlement settlement,
             CompactionStage.Attempt attempt, CatalogExecutionBinding catalog) {}
+
+    private static long originalDataBytes(PaimonCompactionAuthority authority,
+            PaimonCompactionAuthority.Recorded recorded) {
+        long bytes = 0;
+        long position = 0;
+        while (position < recorded.admission().publication().memberCount()) {
+            var members = authority.originalMembers(recorded, position,
+                    PaimonCompactionAuthority.MAX_ORIGINAL_MEMBERS_PER_PAGE);
+            assertThat(members).isNotEmpty();
+            for (var member : members) {
+                if (member.uri().endsWith(".parquet")
+                        || member.uri().endsWith(org.apache.paimon.io.DataFilePathFactory.INDEX_PATH_SUFFIX)) {
+                    bytes = Math.addExact(bytes, member.bytes());
+                }
+            }
+            position += members.size();
+        }
+        return bytes;
+    }
 
     private static SettledStage stagePage(DataSource db, PaimonCompactionAuthority authority,
             PaimonCompactionAuthority.Recorded recorded, CompactionMaintenance planner,

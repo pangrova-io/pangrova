@@ -583,6 +583,11 @@ class PaimonCompactionManifestClosureTest {
                     var message = restored.get(0);
                     assertThat(message.removed()).hasSize(2);
                     assertThat(message.produced()).hasSize(1);
+                    var input = observeLocalObjects(message.removed());
+                    assertThat(input.physicalObjects()).isEqualTo(4);
+                    assertThat(input.bytes()).isGreaterThan(message.removed().stream()
+                            .mapToLong(PaimonManifestClosure.DataFile::bytes).sum());
+                    assertThat(pages.get(i).groups().get(0).inputBytes()).isEqualTo(input.bytes());
                     regions.add(message.produced().get(0).partition().getString(0).toString());
                     assertThat(observeLocalObjects(message.produced()).bytes())
                             .isEqualTo(receipts.get(i).outputBytes());

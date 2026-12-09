@@ -116,7 +116,7 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
         var tasks = planSdkGroups(table, snapshot, requireAuthority);
         requireAuthority.run();
         var collected = new ArrayList<CompactionPlan.Group>();
-        var hasMore = planGroups(table, snapshot, tasks, cursor, collected);
+        var hasMore = planGroups(table, snapshot, tasks, cursor, collected, requireAuthority);
         Optional<CompactionPlanPage.Cursor> next = Optional.empty();
         if (hasMore) {
             long nextOrdinal = cursor.ordinal() + collected.size();
@@ -175,6 +175,9 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
                 receipts.add(receipt);
             }
         }
+        if (bytes != selected.inputBytes()) {
+            throw new IOException("Paimon retained physical input differs from its original planned bytes");
+        }
         requireAuthority.run();
         requireSnapshotMatching(plan, table);
         return List.copyOf(receipts);
@@ -198,7 +201,11 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
         var plan = page.cursor().plan();
         requireIdentity(plan, table);
         var parent = requireSnapshotMatching(plan, table);
-        if (!page.equals(planPage(page.cursor(), table, parent, requireAuthority))) {
+        // The staged view contains newly admitted outputs. Reconstruct the original
+        // plan against the same immutable retained membership used at admission.
+        var original = retained == null ? table : readTable();
+        var originalParent = requireSnapshotMatching(plan, original);
+        if (!page.equals(planPage(page.cursor(), original, originalParent, requireAuthority))) {
             throw new IOException("Paimon settled page differs from its original SDK plan");
         }
         var ordered = page.verifyStaged(issued, receipts);
@@ -213,7 +220,7 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
             var expected = inputs.files().stream()
                     .map(file -> buildDataFile(table, inputs.partition(), inputs.bucket(), inputs.totalBuckets(), file))
                 .toList();
-            var message = verifyStageReceipt(table, parent, expected, receipt, requireAuthority);
+            var message = verifyStageReceipt(table, parent, expected, group, receipt, requireAuthority);
             requireDisjointObjects(message.removed(), objects);
             requireDisjointObjects(message.produced(), objects);
             verified.add(message);
@@ -224,8 +231,8 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
     }
 
     private PaimonCompactionStageMessage.Encoded verifyStageReceipt(FileStoreTable table, Snapshot parent,
-            List<PaimonManifestClosure.DataFile> expected, CompactionStage.Receipt receipt,
-            Runnable requireAuthority) throws IOException {
+            List<PaimonManifestClosure.DataFile> expected, CompactionPlan.Group group,
+            CompactionStage.Receipt receipt, Runnable requireAuthority) throws IOException {
         String reference = receipt.receiptReference();
         if (!Sha256Digests.equalSha256(receipt.outputInventorySha256(), receiptDigest(reference))) {
             throw new IOException("Paimon compact receipt differs from its original wire digest");
@@ -235,7 +242,10 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
             throw new IOException("Paimon compact receipt is not canonical Base64");
         }
         var message = PaimonCompactionStageMessage.decode(table, parent, expected, wire);
-        budget.measureInput(table.fileIO(), message.removed(), requireAuthority);
+        var input = budget.measureInput(table.fileIO(), message.removed(), requireAuthority);
+        if (input.bytes() != group.inputBytes()) {
+            throw new IOException("Paimon compact input differs from the original planned physical bytes");
+        }
         var output = budget.measureOutput(table.fileIO(), message.produced(), requireAuthority);
         if (receipt.outputFiles() != message.produced().size() || receipt.outputBytes() != output.bytes()) {
             throw new IOException("Paimon compact receipt differs from its actual output inventory");
@@ -422,7 +432,7 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
     }
 
     private boolean planGroups(FileStoreTable table, Snapshot snapshot, List<PaimonCompactionInputGroup> tasks,
-            CompactionPlanPage.Cursor cursor, List<CompactionPlan.Group> collected) {
+            CompactionPlanPage.Cursor cursor, List<CompactionPlan.Group> collected, Runnable checkpoint) {
         var plan = cursor.plan();
         var spiBudget = plan.budget();
         if (cursor.ordinal() >= tasks.size()) return false;
@@ -433,7 +443,7 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
         long used = cursor.token().map(String::length).orElse(0);
         for (int i = Math.toIntExact(cursor.ordinal()); i < tasks.size(); i++) {
             if (collected.size() >= spiBudget.maxGroupsPerPage()) return true;
-            var group = toSpiGroup(i, table, snapshot, tasks.get(i), layout);
+            var group = toSpiGroup(i, table, snapshot, tasks.get(i), layout, checkpoint);
             int referenceBytes = group.inputReference().length();
             int nextTokenBytes = i + 1 < tasks.size() ? continuationToken(plan.fingerprint(), i + 1L).length() : 0;
             if (used + referenceBytes + nextTokenBytes > spiBudget.maxReferenceBytesPerPage()) {
@@ -450,7 +460,7 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
     }
 
     private CompactionPlan.Group toSpiGroup(long ordinal, FileStoreTable table, Snapshot snapshot,
-            PaimonCompactionInputGroup task, String layoutFingerprint) {
+            PaimonCompactionInputGroup task, String layoutFingerprint, Runnable checkpoint) {
         var partition = task.partition();
         var files = task.files();
         var expected = files.stream()
@@ -461,9 +471,9 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
                     task.bucket(), task.totalBuckets(), files);
             String reference = Base64.getEncoder().encodeToString(encoded.bytes());
             var scope = scope(layoutFingerprint, partition, task.bucket(), task.totalBuckets());
-            long inputBytes = expected.stream()
-                    .mapToLong(PaimonManifestClosure.DataFile::bytes)
-                    .reduce(0L, Math::addExact);
+            // Keep the primary file count for publication metrics, but charge
+            // the complete physical input bytes, including aligned file indexes.
+            long inputBytes = plannedInput(table, expected, checkpoint).bytes();
             long workingSet = Math.max(inputBytes,
                     Math.multiplyExact((long) expected.size(), table.coreOptions().targetFileSize(false)));
             return new CompactionPlan.Group(ordinal, scope, encoded.sha256(),
@@ -471,6 +481,17 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
         } catch (IOException failure) {
             throw new UncheckedIOException("Paimon compaction group encoding failed", failure);
         }
+    }
+
+    private PaimonCompactionGroupBudget.Inventory plannedInput(FileStoreTable table,
+            List<PaimonManifestClosure.DataFile> files, Runnable checkpoint) throws IOException {
+        if (retained == null) {
+            return budget.planInput(table.fileIO(), files, checkpoint);
+        }
+        if (!(table.fileIO() instanceof PaimonSharedObjectFileIO exact)) {
+            throw new IllegalStateException("Paimon retained planning requires original immutable FileIO");
+        }
+        return budget.planInput(exact.retainedInventory(), files, checkpoint);
     }
 
     private static CompactionPlan.Scope scope(String layout, BinaryRow partition, int bucket, int totalBuckets) {
@@ -581,6 +602,9 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
 
     static CompactionStage.Receipt receiptFor(CompactionStage.Attempt attempt,
             PaimonAppendCompactionStage.Result result) {
+        if (result.input().bytes() != attempt.group().inputBytes()) {
+            throw new IllegalStateException("Paimon actual stage input differs from the original planned bytes");
+        }
         var message = result.message();
         String receiptReference = Base64.getEncoder().encodeToString(message.wire());
         String outputInventorySha256 = receiptDigest(receiptReference);

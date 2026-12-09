@@ -220,6 +220,8 @@ class PaimonStagedFileIOTest {
                     assertThat(page.next()).isEmpty();
                     var exactInputs = planning.retainedInputs(page, page.groups().get(0), () -> {});
                     assertThat(exactInputs).hasSize(4);
+                    assertThat(page.groups().get(0).inputBytes())
+                            .isEqualTo(exactInputs.stream().mapToLong(receipt -> receipt.revision().sizeBytes()).sum());
                     assertThat(exactInputs.stream().filter(receipt -> receipt.uri().endsWith(
                             DataFilePathFactory.INDEX_PATH_SUFFIX))).hasSize(2);
                     assertThat(exactInputs.stream().map(receipt -> receipt.toMembershipReceipt(scope)).toList())
