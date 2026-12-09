@@ -1,5 +1,8 @@
 #include "engine/columnar/ColumnarImportLayout.h"
 
+#include "engine/columnar/ArrowDictionaryIndices.h"
+#include "engine/columnar/ArrowListOffsetWindow.h"
+
 #include <arrow/array.h>
 #include <arrow/buffer.h>
 #include <arrow/type.h>
@@ -19,6 +22,7 @@ arrow::Result<std::shared_ptr<arrow::DataType>> normalizeType(
   }
   switch (type->id()) {
     case arrow::Type::FIXED_SIZE_LIST:
+    case arrow::Type::LARGE_LIST:
     case arrow::Type::LIST:
       return arrow::list(fields.at(0));
     case arrow::Type::STRUCT:
@@ -29,7 +33,7 @@ arrow::Result<std::shared_ptr<arrow::DataType>> normalizeType(
     case arrow::Type::DICTIONARY: {
       const auto& dictionary = static_cast<const arrow::DictionaryType&>(*type);
       ARROW_ASSIGN_OR_RAISE(auto values, normalizeType(dictionary.value_type()));
-      return arrow::dictionary(dictionary.index_type(), std::move(values), dictionary.ordered());
+      return arrow::dictionary(arrow::int32(), std::move(values), dictionary.ordered());
     }
     default:
       return type;
@@ -74,6 +78,20 @@ arrow::Status normalizeFixedList(
   return arrow::Status::OK();
 }
 
+arrow::Status normalizeLargeList(
+    const std::shared_ptr<arrow::ArrayData>& source, arrow::ArrayData& output,
+    const std::shared_ptr<memory::ColumnarMemoryPool>& pool,
+    ColumnarImportUsage& usage) {
+  auto list = std::static_pointer_cast<arrow::LargeListArray>(arrow::MakeArray(source));
+  ARROW_ASSIGN_OR_RAISE(auto window, largeListOffsetWindow32(*list, pool.get()));
+  usage.allocatedOffsetBytes += window.offsets->capacity();
+  output.buffers = {output.buffers.at(0),
+      memory::retainColumnarBuffer(std::move(window.offsets), pool)};
+  auto child = source->child_data.at(0)->Slice(window.childStart, window.childLength);
+  ARROW_ASSIGN_OR_RAISE(output.child_data.at(0), normalizeData(child, pool, usage));
+  return arrow::Status::OK();
+}
+
 arrow::Status normalizeOffsetBuffers(
     const arrow::ArrayData& source, arrow::ArrayData& output,
     const std::shared_ptr<memory::ColumnarMemoryPool>& pool,
@@ -101,6 +119,7 @@ arrow::Status normalizeOffsetBuffers(
       break;
     case arrow::Type::STRUCT:
     case arrow::Type::FIXED_SIZE_LIST:
+    case arrow::Type::LARGE_LIST:
       return arrow::Status::OK();
     default: {
       auto physical = source.type;
@@ -128,13 +147,31 @@ arrow::Result<std::shared_ptr<arrow::ArrayData>> normalizeData(
     ColumnarImportUsage& usage) {
   auto output = source->Copy();
   ARROW_ASSIGN_OR_RAISE(output->type, normalizeType(source->type));
-  if (!output->buffers.empty()) {
-    ARROW_ASSIGN_OR_RAISE(output->buffers.at(0),
-        alignedBitmap(source->buffers.at(0), source->offset, source->length, pool, usage));
+  const bool recodeDictionary = source->type->id() == arrow::Type::DICTIONARY &&
+      static_cast<const arrow::DictionaryType&>(*source->type).index_type()->id() != arrow::Type::INT32;
+  if (recodeDictionary) {
+    auto dictionary = std::static_pointer_cast<arrow::DictionaryArray>(arrow::MakeArray(source));
+    ARROW_ASSIGN_OR_RAISE(auto indices, dictionaryIndices32(*dictionary->indices(), pool.get()));
+    // The Arrow builder owns exactly the visible indices and validity. Retain
+    // the task pool for these new buffers; dictionary values are still shared.
+    output->buffers = indices->data()->buffers;
+    output->SetNullCount(indices->null_count());
+    for (auto& buffer : output->buffers) {
+      if (!buffer) continue;
+      usage.copiedBytes += buffer->size();
+      buffer = memory::retainColumnarBuffer(std::move(buffer), pool);
+    }
+  } else {
+    if (!output->buffers.empty()) {
+      ARROW_ASSIGN_OR_RAISE(output->buffers.at(0),
+          alignedBitmap(source->buffers.at(0), source->offset, source->length, pool, usage));
+    }
+    ARROW_RETURN_NOT_OK(normalizeOffsetBuffers(*source, *output, pool, usage));
   }
-  ARROW_RETURN_NOT_OK(normalizeOffsetBuffers(*source, *output, pool, usage));
   if (source->type->id() == arrow::Type::FIXED_SIZE_LIST) {
     ARROW_RETURN_NOT_OK(normalizeFixedList(source, *output, pool, usage));
+  } else if (source->type->id() == arrow::Type::LARGE_LIST) {
+    ARROW_RETURN_NOT_OK(normalizeLargeList(source, *output, pool, usage));
   } else {
     for (size_t index = 0; index < source->child_data.size(); ++index) {
       auto child = source->child_data[index];
