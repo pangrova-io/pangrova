@@ -216,6 +216,10 @@ public sealed interface ColumnValue {
         if (raw == null) {
             return new NullValue();
         }
+        if (raw instanceof Byte || raw instanceof Short) {
+            // Canonical integer storage preserves both entire narrow signed domains without loss.
+            return new IntValue(((Number) raw).intValue());
+        }
         if (raw instanceof Integer value) {
             return new IntValue(value);
         }

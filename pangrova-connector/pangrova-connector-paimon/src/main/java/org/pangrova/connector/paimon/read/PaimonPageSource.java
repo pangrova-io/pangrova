@@ -38,6 +38,7 @@ public final class PaimonPageSource implements ConnectorPageSource {
     private final int[] projectedOrdinals;
     private final DataType[] projectedTypes;
     private final List<String> columnNames;
+    private final PageOutputFormat preferredFormat;
     private final int batchSize;
     private RecordReader.RecordIterator<InternalRow> currentBatch;
     private boolean finished;
@@ -71,6 +72,10 @@ public final class PaimonPageSource implements ConnectorPageSource {
             projectedOrdinals[i] = ordinal;
             projectedTypes[i] = fields.get(ordinal).type();
         }
+        // Select the existing lossless JVM page representation before consuming any rows.
+        this.preferredFormat = !columnNames.isEmpty() && java.util.Arrays.stream(projectedTypes)
+                .map(PaimonRowExtractor::canonicalValueClass).allMatch(ConnectorBinaryPageCodec::supportsRawClass)
+                ? PageOutputFormat.NATIVE : PageOutputFormat.ROW;
     }
 
     @Override
@@ -88,13 +93,12 @@ public final class PaimonPageSource implements ConnectorPageSource {
 
     @Override
     public PageOutputFormat preferredFormat() {
-        // CUSTOM_BINARY intentionally has no representation for a nonempty zero-column page.
-        return columnNames.isEmpty() ? PageOutputFormat.ROW : PageOutputFormat.NATIVE;
+        return preferredFormat;
     }
 
     @Override
     public NativePage getNextNativePage() {
-        if (finished || columnNames.isEmpty()) {
+        if (finished || preferredFormat != PageOutputFormat.NATIVE) {
             return null;
         }
         List<TypedRow> rows = readBatch();
