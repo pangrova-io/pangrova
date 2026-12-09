@@ -192,6 +192,19 @@ class ConstantQueryE2ETest extends SqlE2ETestBase {
         assertThat(((Number) value).doubleValue()).isEqualTo(3.14);
     }
 
+    @Test
+    @DisplayName("DOUBLE PRECISION casts preserve scalar and nested array values via transport")
+    void doublePrecisionAliasUsesExistingNativeCastPath() {
+        List<TypedRow> rows = sqlRunner.execute("SELECT CAST(3.25 AS DOUBLE PRECISION) AS scalar_value,"
+                + " (CAST(ARRAY[1,2] AS ARRAY(DOUBLE PRECISION)))[2] AS array_value,"
+                + " (CAST(ARRAY[ARRAY[1,2]] AS ARRAY(ARRAY(DOUBLE PRECISION))))[1][2] AS nested_value");
+        assertThat(rows).singleElement().satisfies(row -> {
+            assertThat(row.getDouble("scalar_value")).isEqualTo(3.25);
+            assertThat(row.getDouble("array_value")).isEqualTo(2.0);
+            assertThat(row.getDouble("nested_value")).isEqualTo(2.0);
+        });
+    }
+
     // ── String constants ──
 
     @Test

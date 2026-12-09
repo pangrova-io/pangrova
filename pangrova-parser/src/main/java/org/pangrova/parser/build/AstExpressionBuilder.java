@@ -285,8 +285,18 @@ class AstExpressionBuilder extends PangrovaSqlBaseVisitor<Object> {
     @Override
     public Expression visitCastExpr(PangrovaSqlParser.CastExprContext ctx) {
         Expression operand = (Expression) visit(ctx.expression());
-        String targetType = ctx.castType().getText().toUpperCase(Locale.ROOT);
-        return new CastExpression(operand, targetType);
+        return new CastExpression(operand, canonicalCastType(ctx.castType()));
+    }
+
+    private static String canonicalCastType(PangrovaSqlParser.CastTypeContext ctx) {
+        // DOUBLE PRECISION is the same SQL type as DOUBLE; the token text would lose the space.
+        if (ctx.DOUBLE() != null) {
+            return "DOUBLE";
+        }
+        if (ctx.ARRAY() != null) {
+            return "ARRAY(" + canonicalCastType(ctx.castType(0)) + ")";
+        }
+        return ctx.getText().toUpperCase(Locale.ROOT);
     }
 
     @Override
