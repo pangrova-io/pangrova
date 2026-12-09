@@ -201,7 +201,7 @@ public final class PhysicalRowLocatorProjection {
             // These envelopes have the same incoming row context. Scope-changing expressions
             // (lambda, subquery, contextual variables etc.) deliberately remain unoptimized.
             case SCALAR_FUNCTION, CAST, IF_THEN, NESTED, SWITCH_EXPRESSION, SINGULAR_OR_LIST, MULTI_OR_LIST ->
-                    (Expression) remapChildren(expression, ordinals);
+                (Expression) remapChildren(expression, ordinals);
             default -> throw new UnsupportedProjection();
         };
     }

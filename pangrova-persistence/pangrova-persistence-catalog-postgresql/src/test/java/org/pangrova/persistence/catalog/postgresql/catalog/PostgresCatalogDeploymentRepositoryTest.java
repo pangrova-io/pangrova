@@ -1,6 +1,8 @@
 package org.pangrova.persistence.catalog.postgresql.catalog;
 
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
+import org.pangrova.connector.api.enums.RoutePolicy;
+import org.pangrova.connector.api.enums.WarehouseRoute;
 import org.pangrova.connector.api.metadata.ConnectorStorageContract;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogType;
