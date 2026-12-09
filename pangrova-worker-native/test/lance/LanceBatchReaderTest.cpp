@@ -14,6 +14,7 @@
 
 #include <array>
 #include <barrier>
+#include <bit>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -479,6 +480,47 @@ TEST_F(LanceBatchReaderTest, ExactSdkTemporalProjectionKeepsNestedMicroseconds) 
       EXPECT_TRUE(expected->equalValueAt(batch.get(), seen, row)) << "row " << seen;
       ++seen;
     }
+  }
+  EXPECT_EQ(seen, expected->size());
+}
+
+TEST_F(LanceBatchReaderTest, ExactSdkProjectionKeepsNestedUuidAndDecimalIdentity) {
+  using facebook::velox::test::VectorMaker;
+  const auto path = (tmpDir_ / "precise-media-identities.lance").string();
+  VectorMaker maker(pool_.get());
+  const auto asUuid = [](uint64_t high, uint64_t low) {
+    return std::bit_cast<int128_t>((static_cast<__uint128_t>(high) << 64) | low);
+  };
+  const auto first = asUuid(0x0123456789abcdefULL, 0x0123456789abcdefULL);
+  const auto last = asUuid(0xfedcba9876543210ULL, 0xfedcba9876543210ULL);
+  auto rowIds = maker.flatVector<int64_t>({1, 2, 3});
+  auto frameIds = maker.flatVectorNullable<int128_t>({first, std::nullopt, last}, UUID());
+  const auto unscaled = static_cast<int128_t>(1234567890123456789LL) * 1'000'000'000 + 123456789;
+  auto scales = maker.flatVectorNullable<int128_t>(
+      {unscaled, std::nullopt, -1}, DECIMAL(38, 9));
+  const std::vector<vector_size_t> offsets{0, 1, 2};
+  auto identity = maker.rowVector({"frame_id", "scale", "targets"},
+      {frameIds, scales, maker.arrayVector(offsets, frameIds)});
+  auto input = maker.rowVector({"id", "identity"}, {rowIds, identity});
+  const auto storedType = std::dynamic_pointer_cast<const RowType>(input->type());
+  const auto config = createConfig(path, "precise-media-identities", storedType);
+  LanceBatchWriter writer(pool_, storedType, config);
+  writer.writeBatch(input);
+  const auto fragment = writer.finish();
+  ASSERT_EQ(commitFragment(config, fragment), 1);
+
+  // Retain both the canonical identity type and the exact decimal scale,
+  // including a UUID with its high bit set, normal NULL and a nested UUID list.
+  auto expected = maker.rowVector({"identity", "id"}, {identity, rowIds});
+  const auto projection = std::dynamic_pointer_cast<const RowType>(expected->type());
+  PartitionedTestDatasetReader reader(pool_.get(), projection, path, 1, {"identity", "id"});
+  vector_size_t seen = 0;
+  while (auto batch = reader.next(1)) {
+    ASSERT_EQ(batch->size(), 1);
+    ASSERT_EQ(*batch->type(), *projection);
+    ASSERT_LT(seen, expected->size());
+    EXPECT_TRUE(expected->equalValueAt(batch.get(), seen, 0)) << "row " << seen;
+    ++seen;
   }
   EXPECT_EQ(seen, expected->size());
 }
