@@ -42,6 +42,7 @@ public final class PaimonRowExtractor {
     private static ColumnValue typed(DataGetters values, int ordinal, DataType type) {
         if (values.isNullAt(ordinal)) return new ColumnValue.NullValue();
         return switch (type.getTypeRoot()) {
+            case DATE -> new ColumnValue.DateValue(java.time.LocalDate.ofEpochDay(values.getInt(ordinal)));
             case ARRAY -> array(values.getArray(ordinal), (ArrayType) type);
             case MAP -> map(values.getMap(ordinal), (MapType) type);
             case ROW -> {
@@ -87,7 +88,8 @@ public final class PaimonRowExtractor {
     static Class<?> canonicalValueClass(DataType type) {
         return switch (type.getTypeRoot()) {
             case BOOLEAN -> Boolean.class;
-            case TINYINT, SMALLINT, INTEGER, DATE, TIME_WITHOUT_TIME_ZONE -> Integer.class;
+            case TINYINT, SMALLINT, INTEGER, TIME_WITHOUT_TIME_ZONE -> Integer.class;
+            case DATE -> java.time.LocalDate.class;
             case BIGINT -> Long.class;
             case FLOAT -> Float.class;
             case DOUBLE -> Double.class;

@@ -561,6 +561,52 @@ class PaimonReadPathIntegrationTest {
         assertThat(rows.get(1).getRaw("media")).isNull();
     }
 
+    @Test
+    void sdkDateProjectionUsesCanonicalLocalDateAcrossEpochAndNulls() throws Exception {
+        var id = Identifier.create(DATABASE, "date_projection");
+        catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.BIGINT())
+                .column("day", DataTypes.DATE()).primaryKey("id").option("bucket", "1").build(), false);
+        var table = catalog.getTable(id);
+        var converter = new org.pangrova.connector.paimon.write.PaimonRowConverter(table.rowType());
+        var beforeEpoch = java.time.LocalDate.of(1969, 12, 31);
+        var afterEpoch = java.time.LocalDate.of(2026, 12, 9);
+        var initial = table.newBatchWriteBuilder();
+        try (var writer = initial.newWrite(); var commit = initial.newCommit()) {
+            writer.write(converter.convert(TypedRow.builder().putLong("id", 1L).putRaw("day", beforeEpoch).build()));
+            writer.write(converter.convert(TypedRow.builder().putLong("id", 2L).putRaw("day", afterEpoch).build()));
+            writer.write(converter.convert(TypedRow.builder().putLong("id", 3L).build()));
+            commit.commit(writer.prepareCommit());
+        }
+        var bound = metadata.bindRead(SESSION, metadata.getTableHandle(SESSION,
+                new SchemaTableName(DATABASE, id.getObjectName())));
+        var columns = metadata.getColumnHandles(SESSION, bound.handle());
+        var splits = splitManager.getSplits(TX, SESSION, bound.handle(), NO_FILTER, NO_CONSTRAINT);
+        var rows = new ArrayList<TypedRow>();
+        try {
+            while (!splits.isFinished()) {
+                for (var split : splits.getNextBatch(8)) {
+                    var source = pageSourceProvider.createPageSource(TX, SESSION, split, bound.handle(),
+                            List.of(columns.get("day"), columns.get("id")), NO_FILTER);
+                    try {
+                        assertThat(source.preferredFormat())
+                                .isEqualTo(org.pangrova.connector.api.enums.PageOutputFormat.ROW);
+                        assertThat(source.getNextNativePage()).isNull();
+                        rows.addAll(drainSource(source).stream().flatMap(page -> page.rows().stream()).toList());
+                    } finally {
+                        source.close();
+                    }
+                }
+            }
+        } finally {
+            splits.close();
+        }
+        rows.sort(java.util.Comparator.comparingLong(row -> row.getLong("id")));
+        assertThat(rows).hasSize(3);
+        assertThat(rows.get(0).getDate("day")).isEqualTo(beforeEpoch);
+        assertThat(rows.get(1).getDate("day")).isEqualTo(afterEpoch);
+        assertThat(rows.get(2).getRaw("day")).isNull();
+    }
+
     private static org.pangrova.connector.api.metadata.table.ConnectorReadSelection scalarProjection(String name)
             throws Exception {
         var id = Identifier.create(DATABASE, name);
