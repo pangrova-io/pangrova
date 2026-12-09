@@ -442,13 +442,17 @@ public class ReleaseIsolatedLanceProbe {
 PAIMON_MODULE = Path("pangrova-connector/pangrova-connector-paimon")
 ICEBERG_MODULE = Path("pangrova-connector/pangrova-connector-iceberg")
 ISOLATED_CATALOG_PROBE = """import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.connector.api.enums.ConnectorRole;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.connector.api.plugin.Connector;
 import org.pangrova.connector.api.plugin.ConnectorFactory;
 import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 import org.pangrova.connector.api.session.ConnectorSession;
@@ -531,71 +535,152 @@ public class ReleaseIsolatedCatalogProbe {
         }
     }
 
+    private record Candidate(Format format, Path artifact, String sdkVersion) {
+        String catalogName() { return "release_isolated_" + format.provider; }
+    }
+
+    private static final class CatalogOwner implements AutoCloseable {
+        private final Candidate candidate;
+        private final Connector connector;
+        private final ConnectorSession session;
+        private boolean closed;
+
+        CatalogOwner(Candidate candidate, Connector connector) {
+            this.candidate = candidate;
+            this.connector = connector;
+            session = new ConnectorSession() {
+                public String getUser() { return "release-probe"; }
+                public Optional<String> getCatalog() { return Optional.of(candidate.catalogName()); }
+                public Optional<String> getSchema() { return Optional.empty(); }
+                public Map<String, String> getProperties() { return Map.of("tenant_id", "release-probe"); }
+                public Optional<ConnectorQueryAuthority> getQueryAuthority() { return Optional.empty(); }
+            };
+        }
+
+        void seed() {
+            var metadata = connector.getMetadata(session);
+            metadata.createSchema(session, TABLE.schema(), Map.of());
+            metadata.createTable(session, DEFINITION);
+        }
+
+        ClassLoader reopen() {
+            var metadata = connector.getMetadata(session);
+            require(metadata.listSchemaNames(session).contains(TABLE.schema()),
+                    "Actual " + candidate.format() + " filesystem catalog could not reopen the schema");
+            var handle = metadata.getTableHandle(session, TABLE);
+            require(handle != null, candidate.format() + " did not reopen its published table");
+            var declaration = metadata.getTableMetadata(session, handle);
+            require(declaration.columns().equals(DEFINITION.columns())
+                            && declaration.typedColumns().stream().map(ConnectorTableMetadata.Column::type).toList()
+                                .equals(DEFINITION.typedColumns().stream().map(ConnectorTableMetadata.Column::type).toList()),
+                    candidate.format() + " did not reopen the actual shared typed declaration");
+            // Format-owned handles identify the genuine serving loader without private reflection.
+            return handle.getClass().getClassLoader();
+        }
+
+        @Override public void close() {
+            if (!closed) {
+                connector.shutdown();
+                closed = true;
+            }
+        }
+    }
+
+    private static void requireIndependentDependencies(List<ClassLoader> owners) throws ClassNotFoundException {
+        var privateHadoop = new java.util.HashSet<Class<?>>();
+        for (ClassLoader owner : owners) {
+            Class<?> dependency = owner.loadClass("org.apache.hadoop.conf.Configuration");
+            require(dependency.getClassLoader() == owner && privateHadoop.add(dependency),
+                    "Co-resident connectors shared a private Hadoop class or dependency owner");
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         Path pluginRoot = Path.of(args[0]).toRealPath();
-        Path pluginArtifact = Path.of(args[1]).toRealPath();
-        Format format = Format.valueOf(args[2].toUpperCase(Locale.ROOT));
-        Path warehouse = Path.of(args[3]).toRealPath();
-        boolean seed = Boolean.parseBoolean(args[4]);
-        String sdkVersion = args[5];
-        String catalogName = "release_isolated_" + format.provider;
+        Path warehouse = Path.of(args[1]).toRealPath();
+        boolean seed = Boolean.parseBoolean(args[2]);
+        int count = Integer.parseInt(args[3]);
         ClassLoader host = ConnectorPluginInventory.class.getClassLoader();
         ClassLoader caller = Thread.currentThread().getContextClassLoader();
-        try {
-            host.loadClass(format.factory);
-            throw new IllegalStateException(format + " is still bundled in the candidate host");
-        } catch (ClassNotFoundException expected) {
-            // Only the actual installed artifact supplies this factory.
-        }
-        ConnectorSession session = new ConnectorSession() {
-            public String getUser() { return "release-probe"; }
-            public Optional<String> getCatalog() { return Optional.of(catalogName); }
-            public Optional<String> getSchema() { return Optional.empty(); }
-            public Map<String, String> getProperties() { return Map.of("tenant_id", "release-probe"); }
-            public Optional<ConnectorQueryAuthority> getQueryAuthority() { return Optional.empty(); }
-        };
-        ClassLoader previousRole = null;
-        for (int i = 6; i < args.length; i++) {
-            ConnectorRole role = ConnectorRole.valueOf(args[i]);
-            ClassLoader owner;
-            try (var inventory = ConnectorPluginInventory.open(host, role, Optional.of(pluginRoot))) {
-                var factory = inventory.registry().require(format.provider);
-                var properties = format.localProperties(warehouse);
-                factory.validateConfiguration(properties);
-                require(factory.storageContract().provider().equals(format.provider), "Unexpected storage contract");
-                var connector = factory.create(catalogName, properties, Optional::empty);
-                try {
-                    var metadata = connector.getMetadata(session);
-                    if (seed) {
-                        require(role == ConnectorRole.COORDINATOR, "Only the Coordinator qualification seeds metadata");
-                        metadata.createSchema(session, TABLE.schema(), Map.of());
-                        metadata.createTable(session, DEFINITION);
-                        seed = false;
-                    }
-                    require(metadata.listSchemaNames(session).contains(TABLE.schema()),
-                            "Actual " + format + " filesystem catalog could not reopen the schema");
-                    var handle = metadata.getTableHandle(session, TABLE);
-                    require(handle != null && metadata.getTableMetadata(session, handle).columns()
-                            .equals(DEFINITION.columns()), format + " did not reopen the actual table declaration");
-                    // Format-owned handles are returned through the existing shared SPI.
-                    // They identify the genuine serving loader without private reflection.
-                    owner = handle.getClass().getClassLoader();
-                    requirePluginLoader(host, owner, pluginArtifact, format, sdkVersion);
-                    require(owner != previousRole && owner != host, "Roles reused a connector loader");
-                    previousRole = owner;
-                    if (format == Format.PAIMON) verifyPrivatePaimonService(inventory, owner);
-                    require(connector.getOutputHandleCodec().codecVersion() > 0
-                                    && connector.getSplitManager() != null,
-                            format + " did not initialize its runtime SPI");
-                } finally {
-                    connector.shutdown();
-                }
-                require(Thread.currentThread().getContextClassLoader() == caller,
-                        format + " metadata did not restore host context");
+        var candidates = new ArrayList<Candidate>(count);
+        int position = 4;
+        for (int i = 0; i < count; i++) {
+            var format = Format.valueOf(args[position++].toUpperCase(Locale.ROOT));
+            var candidate = new Candidate(format, Path.of(args[position++]).toRealPath(), args[position++]);
+            try {
+                host.loadClass(format.factory);
+                throw new IllegalStateException(format + " is still bundled in the candidate host");
+            } catch (ClassNotFoundException expected) {
+                // Only each actual installed artifact supplies its own factory.
             }
-            require(owner.getResource("META-INF/services/" + ConnectorFactory.class.getName()) == null,
-                    format + " role did not physically close its installed loader");
-            System.out.println("Isolated " + format + " official SDK and local catalog verified: " + role);
+            candidates.add(candidate);
+        }
+        var previousRole = new HashMap<Format, ClassLoader>();
+        for (; position < args.length; position++) {
+            ConnectorRole role = ConnectorRole.valueOf(args[position]);
+            var owners = new ArrayList<ClassLoader>(count);
+            try (var inventory = ConnectorPluginInventory.open(host, role, Optional.of(pluginRoot))) {
+                var active = new ArrayList<CatalogOwner>(count);
+                Throwable primary = null;
+                try {
+                    for (Candidate candidate : candidates) {
+                        var format = candidate.format();
+                        var factory = inventory.registry().require(format.provider);
+                        var properties = format.localProperties(warehouse.resolve(format.provider));
+                        factory.validateConfiguration(properties);
+                        require(factory.storageContract().provider().equals(format.provider), "Unexpected storage contract");
+                        var connector = factory.create(candidate.catalogName(), properties, Optional::empty);
+                        var catalog = new CatalogOwner(candidate, connector);
+                        active.add(catalog);
+                        if (seed) {
+                            require(role == ConnectorRole.COORDINATOR, "Only the Coordinator qualification seeds metadata");
+                            catalog.seed();
+                        }
+                        ClassLoader owner = catalog.reopen();
+                        requirePluginLoader(host, owner, candidate.artifact(), format, candidate.sdkVersion());
+                        require(owner != previousRole.put(format, owner) && !owners.contains(owner),
+                                "Roles or co-resident formats reused a connector loader");
+                        owners.add(owner);
+                        if (format == Format.PAIMON) verifyPrivatePaimonService(inventory, owner);
+                        require(connector.getOutputHandleCodec().codecVersion() > 0
+                                        && connector.getSplitManager() != null,
+                                format + " did not initialize its runtime SPI");
+                        require(Thread.currentThread().getContextClassLoader() == caller,
+                                format + " metadata did not restore host context");
+                    }
+                    seed = false;
+                    if (owners.size() > 1) requireIndependentDependencies(owners);
+                    // Both formats remain live while one catalog drains. The
+                    // next catalog must still independently reopen its metadata.
+                    // The Worker reverses the order to qualify both directions.
+                    var closeOrder = new ArrayList<Integer>(active.size());
+                    for (int i = 0; i < active.size(); i++) closeOrder.add(i);
+                    if (role == ConnectorRole.WORKER) java.util.Collections.reverse(closeOrder);
+                    for (int i = 0; i < closeOrder.size(); i++) {
+                        active.get(closeOrder.get(i)).close();
+                        for (int next = i + 1; next < closeOrder.size(); next++) {
+                            int remaining = closeOrder.get(next);
+                            require(active.get(remaining).reopen() == owners.get(remaining),
+                                    "Closing one catalog changed its neighboring catalog owner");
+                        }
+                    }
+                } catch (Exception | Error failure) {
+                    primary = failure;
+                    throw failure;
+                } finally {
+                    var releases = new Runnable[active.size()];
+                    for (int i = 0; i < active.size(); i++) releases[i] = active.get(active.size() - 1 - i)::close;
+                    ResourceCloser.closeAll(primary, releases);
+                }
+            }
+            for (int i = 0; i < candidates.size(); i++) {
+                require(owners.get(i).getResource("META-INF/services/" + ConnectorFactory.class.getName()) == null,
+                        candidates.get(i).format() + " role did not physically close its installed loader");
+                System.out.println("Isolated " + candidates.get(i).format()
+                        + " official SDK and local catalog verified: " + role);
+            }
+            require(Thread.currentThread().getContextClassLoader() == caller, "Role close did not restore host context");
+            if (owners.size() > 1) System.out.println("Co-resident private catalogs and independent close verified: " + role);
         }
     }
 }
@@ -621,11 +706,14 @@ def connector_runtime_closure(project, module, provider):
     return closure
 
 
-def connector_role_host(role, role_dir, application, provider):
+def connector_role_host(role, role_dir, applications):
     names = (role_dir / "classpath.list").read_text().splitlines()
-    if application.name not in names or not filecmp.cmp(application, role_dir / application.name, shallow=False):
-        raise ValueError(f"{provider} plugin module differs from the staged {role} artifact")
-    return [name for name in names if name != application.name]
+    excluded = set()
+    for application, provider in applications:
+        if application.name not in names or not filecmp.cmp(application, role_dir / application.name, shallow=False):
+            raise ValueError(f"{provider} plugin module differs from the staged {role} artifact")
+        excluded.add(application.name)
+    return [name for name in names if name not in excluded]
 
 
 def stage_connector_plugin(root, closure, provider):
@@ -640,7 +728,7 @@ def stage_connector_plugin(root, closure, provider):
     return plugin / closure[0].name
 
 
-def probe_isolated_connector(role_dir, names, root, plugin_artifact, class_name, source_text, arguments):
+def probe_isolated_connector(role_dir, names, root, class_name, source_text, arguments):
     host = os.pathsep.join(str(role_dir / name) for name in names)
     env = dict(os.environ)
     for key in ("CLASSPATH", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS"):
@@ -649,7 +737,7 @@ def probe_isolated_connector(role_dir, names, root, plugin_artifact, class_name,
     with tempfile.TemporaryDirectory(prefix="pangrova-isolated-plugin-probe-") as work:
         source = Path(work) / f"{class_name}.java"
         source.write_text(source_text)
-        subprocess.run([java, "-cp", host, str(source), str(root), str(plugin_artifact), *arguments],
+        subprocess.run([java, "-cp", host, str(source), str(root), *arguments],
                        env=env, cwd=work, check=True, timeout=120)
 
 
@@ -658,57 +746,67 @@ def lance_runtime_closure(project):
 
 
 def probe_isolated_lance(role, role_dir, names, root, plugin_artifact):
-    probe_isolated_connector(role_dir, names, root, plugin_artifact,
-                             "ReleaseIsolatedLanceProbe", ISOLATED_LANCE_PROBE, CONNECTOR_ROLES[role])
+    probe_isolated_connector(role_dir, names, root, "ReleaseIsolatedLanceProbe", ISOLATED_LANCE_PROBE,
+                             (str(plugin_artifact), *CONNECTOR_ROLES[role]))
 
 
 def verify_isolated_lance(project, role_dir):
     """Qualify a temporary private candidate using the actual standalone role and module closure."""
     role_dir = role_dir.resolve()
     closure = lance_runtime_closure(project)
-    names = connector_role_host("standalone", role_dir, closure[0], "Lance")
+    names = connector_role_host("standalone", role_dir, [(closure[0], "Lance")])
     with tempfile.TemporaryDirectory(prefix="pangrova-lance-plugin-candidate-") as work:
         root = Path(work) / "plugins"
         artifact = stage_connector_plugin(root, closure, "lance")
         probe_isolated_lance("standalone", role_dir, names, root, artifact)
 
 
-def verify_isolated_catalog(project, library, module, provider):
-    """Separate actual role inventories, sharing only the SDK-authored local catalog."""
-    closure = connector_runtime_closure(project, module, provider.capitalize())
+def verify_isolated_catalogs(project, library, modules):
+    """Qualify selected co-resident private SDK catalogs using only the actual role inventories."""
     properties = ET.parse(project / "pom.xml").getroot().find("{*}properties")
-    version = properties.findtext(f"{{*}}{provider}.version") if properties is not None else None
-    names = {artifact.name for artifact in closure}
-    if not version or f"{provider}-core-{version}.jar" not in names:
-        raise ValueError(f"Missing pinned {provider} core in independently resolved plugin runtime")
-    release = IcebergRelease(project) if provider == "iceberg" else None
-    if release is not None:
-        # The private Iceberg closure must itself satisfy the official release
-        # lock, not merely inherit verification of the bundled host closure.
-        release.require_runtime("isolated Iceberg", names)
-    with tempfile.TemporaryDirectory(prefix=f"pangrova-{provider}-plugin-candidate-") as work:
+    candidates = []
+    for module, provider in modules:
+        closure = connector_runtime_closure(project, module, provider.capitalize())
+        version = properties.findtext(f"{{*}}{provider}.version") if properties is not None else None
+        names = {artifact.name for artifact in closure}
+        if not version or f"{provider}-core-{version}.jar" not in names:
+            raise ValueError(f"Missing pinned {provider} core in independently resolved plugin runtime")
+        release = IcebergRelease(project) if provider == "iceberg" else None
+        if release is not None:
+            # The private Iceberg closure must itself satisfy the official release
+            # lock, not merely inherit verification of the bundled host closure.
+            release.require_runtime("isolated Iceberg", names)
+        candidates.append((provider, version, closure, release))
+    applications = [(closure[0], provider.capitalize()) for provider, _, closure, _ in candidates]
+    with tempfile.TemporaryDirectory(prefix="pangrova-catalog-plugin-candidate-") as work:
         warehouse = Path(work) / "warehouse"
-        warehouse.mkdir()
+        for provider, _, _, _ in candidates:
+            (warehouse / provider).mkdir(parents=True)
         for role in ("coordinator", "worker", "standalone"):
             role_dir = (library / role).resolve()
-            host = connector_role_host(role, role_dir, closure[0], provider.capitalize())
+            host = connector_role_host(role, role_dir, applications)
             root = Path(work) / role
-            artifact = stage_connector_plugin(root, closure, provider)
-            if release is not None:
-                for dependency in closure:
-                    release.verify(f"isolated Iceberg {role}", artifact.parent / dependency.name)
-            probe_isolated_connector(role_dir, host, root, artifact,
-                                     "ReleaseIsolatedCatalogProbe", ISOLATED_CATALOG_PROBE,
-                                     (provider, str(warehouse), str(role == "coordinator").lower(),
-                                      version, *CONNECTOR_ROLES[role]))
+            arguments = [str(warehouse), str(role == "coordinator").lower(), str(len(candidates))]
+            for provider, version, closure, release in candidates:
+                artifact = stage_connector_plugin(root, closure, provider)
+                if release is not None:
+                    for dependency in closure:
+                        release.verify(f"isolated Iceberg {role}", artifact.parent / dependency.name)
+                arguments.extend([provider, str(artifact), version])
+            probe_isolated_connector(role_dir, host, root, "ReleaseIsolatedCatalogProbe", ISOLATED_CATALOG_PROBE,
+                                     (*arguments, *CONNECTOR_ROLES[role]))
 
 
 def verify_isolated_paimon(project, library):
-    verify_isolated_catalog(project, library, PAIMON_MODULE, "paimon")
+    verify_isolated_catalogs(project, library, [(PAIMON_MODULE, "paimon")])
 
 
 def verify_isolated_iceberg(project, library):
-    verify_isolated_catalog(project, library, ICEBERG_MODULE, "iceberg")
+    verify_isolated_catalogs(project, library, [(ICEBERG_MODULE, "iceberg")])
+
+
+def verify_co_resident_catalogs(project, library):
+    verify_isolated_catalogs(project, library, [(PAIMON_MODULE, "paimon"), (ICEBERG_MODULE, "iceberg")])
 
 
 def install_isolated_lance_role(role, role_dir, closure):
@@ -720,7 +818,7 @@ def install_isolated_lance_role(role, role_dir, closure):
     """
     role_dir = role_dir.resolve()
     application = closure[0]
-    names = connector_role_host(role, role_dir, application, "Lance")
+    names = connector_role_host(role, role_dir, [(application, "Lance")])
     root = role_dir / "plugins"
     artifact = stage_connector_plugin(root, closure, "lance")
     # Remove the bundled provider from both the host inventory and role directory.
@@ -737,7 +835,8 @@ def install_isolated_lance_role(role, role_dir, closure):
     return root
 
 
-def stage(project, library, qualify_lance=False, install_lance=False, qualify_paimon=False, qualify_iceberg=False):
+def stage(project, library, qualify_lance=False, install_lance=False, qualify_paimon=False,
+          qualify_iceberg=False, qualify_catalogs=False):
     iceberg = IcebergRelease(project)
     library.mkdir(parents=True, exist_ok=True)
     for role, module in ROLES.items():
@@ -787,10 +886,13 @@ def stage(project, library, qualify_lance=False, install_lance=False, qualify_pa
         verify_filesystem_roles(role, role_dir, names)
     if qualify_lance:
         verify_isolated_lance(project, library / "standalone")
-    if qualify_paimon:
-        verify_isolated_paimon(project, library)
-    if qualify_iceberg:
-        verify_isolated_iceberg(project, library)
+    if qualify_catalogs:
+        verify_co_resident_catalogs(project, library)
+    else:
+        if qualify_paimon:
+            verify_isolated_paimon(project, library)
+        if qualify_iceberg:
+            verify_isolated_iceberg(project, library)
     if install_lance:
         closure = lance_runtime_closure(project)
         for role in ROLES:
@@ -813,6 +915,8 @@ if __name__ == "__main__":
     parser.add_argument("--qualify-isolated-iceberg", action="store_true",
                         help="Verify independently packaged official Iceberg against the publisher lock and actual "
                              "role inventories; leave the default release layout unchanged")
+    parser.add_argument("--qualify-isolated-catalogs", action="store_true",
+                        help="Qualify both Iceberg and Paimon simultaneously in the actual role inventory")
     args = parser.parse_args()
     stage(args.project, args.library, args.qualify_isolated_lance, args.install_isolated_lance,
-          args.qualify_isolated_paimon, args.qualify_isolated_iceberg)
+          args.qualify_isolated_paimon, args.qualify_isolated_iceberg, args.qualify_isolated_catalogs)

@@ -222,48 +222,68 @@ class RuntimeClasspathTest(unittest.TestCase):
         oss = self.home / "aliyun-sdk-oss-3.18.5.jar"
         oss.write_bytes(b"resolved OSS SDK dependency")
         iceberg_sdks.append(oss)
-        for provider, module, version, dependencies, verify in (
-                ("paimon", stage.PAIMON_MODULE, "2.1.1", [paimon_sdk], stage.verify_isolated_paimon),
-                ("iceberg", stage.ICEBERG_MODULE, "1.12.0", iceberg_sdks, stage.verify_isolated_iceberg)):
-            with self.subTest(provider=provider):
-                application = self.package(module, f"pangrova-connector-{provider}", dependencies)
-                application.write_bytes(b"actual staged provider bytes")
-                library = self.home / "lib" / provider
+        candidates = {}
+        for provider, module, version, dependencies in (
+                ("paimon", stage.PAIMON_MODULE, "2.1.1", [paimon_sdk]),
+                ("iceberg", stage.ICEBERG_MODULE, "1.12.0", iceberg_sdks)):
+            application = self.package(module, f"pangrova-connector-{provider}", dependencies)
+            application.write_bytes(f"actual staged {provider} bytes".encode())
+            candidates[provider] = (application, version, dependencies)
+        for selected, verify in (
+                (("paimon",), stage.verify_isolated_paimon),
+                (("iceberg",), stage.verify_isolated_iceberg),
+                (("paimon", "iceberg"), stage.verify_co_resident_catalogs)):
+            with self.subTest(selected=selected):
+                library = self.home / "lib" / "-".join(selected)
                 manifests = {}
                 for role in stage.CONNECTOR_ROLES:
                     directory = library / role
                     directory.mkdir(parents=True)
                     (directory / f"{role}.jar").write_bytes(role.encode())
-                    (directory / application.name).write_bytes(application.read_bytes())
-                    manifests[role] = f"{role}.jar\n{application.name}\n"
+                    names = [f"{role}.jar"]
+                    for provider in selected:
+                        application, _, _ = candidates[provider]
+                        (directory / application.name).write_bytes(application.read_bytes())
+                        names.append(application.name)
+                    manifests[role] = "\n".join(names) + "\n"
                     (directory / "classpath.list").write_text(manifests[role])
 
                 evidence = []
 
-                def probe(role_dir, names, root, artifact, class_name, source, arguments):
+                def probe(role_dir, names, root, class_name, source, arguments):
                     self.assertEqual(names, [f"{role_dir.name}.jar"])
-                    self.assertEqual(artifact.read_bytes(), application.read_bytes())
-                    for dependency in dependencies:
-                        self.assertEqual((root / provider / dependency.name).read_bytes(), dependency.read_bytes())
                     self.assertEqual(class_name, "ReleaseIsolatedCatalogProbe")
                     self.assertIn("metadata.createTable(session, DEFINITION)", source)
                     self.assertIn("metadata.getTableMetadata(session, handle)", source)
                     self.assertIn("inventory.acquireService", source)
-                    self.assertEqual(arguments[0], provider)
-                    self.assertTrue(Path(arguments[1]).is_dir())
+                    self.assertIn("requireIndependentDependencies", source)
+                    self.assertIn("active.get(remaining).reopen()", source)
+                    self.assertTrue(Path(arguments[0]).is_dir())
+                    self.assertEqual(int(arguments[2]), len(selected))
+                    for index, provider in enumerate(selected):
+                        application, version, dependencies = candidates[provider]
+                        actual_provider, artifact, actual_version = arguments[3 + 3 * index:6 + 3 * index]
+                        self.assertEqual((actual_provider, actual_version), (provider, version))
+                        self.assertEqual(Path(artifact).read_bytes(), application.read_bytes())
+                        for dependency in dependencies:
+                            self.assertEqual((root / provider / dependency.name).read_bytes(),
+                                             dependency.read_bytes())
+                        self.assertTrue((Path(arguments[0]) / provider).is_dir())
                     evidence.append((role_dir.name, arguments))
 
                 with patch.object(stage, "probe_isolated_connector", side_effect=probe):
                     verify(self.home, library)
                 self.assertEqual([role for role, _ in evidence], ["coordinator", "worker", "standalone"])
-                self.assertEqual([args[2:] for _, args in evidence],
-                                 [("true", version, "COORDINATOR"), ("false", version, "WORKER"),
-                                  ("false", version, "COORDINATOR", "WORKER")])
-                self.assertEqual(len({args[1] for _, args in evidence}), 1)
-                self.assertFalse(Path(evidence[0][1][1]).exists())
+                self.assertEqual([args[1] for _, args in evidence], ["true", "false", "false"])
+                self.assertEqual([args[3 + 3 * len(selected):] for _, args in evidence],
+                                 [("COORDINATOR",), ("WORKER",), ("COORDINATOR", "WORKER")])
+                self.assertEqual(len({args[0] for _, args in evidence}), 1)
+                self.assertFalse(Path(evidence[0][1][0]).exists())
                 for role, manifest in manifests.items():
                     self.assertEqual((library / role / "classpath.list").read_text(), manifest)
-                    self.assertEqual((library / role / application.name).read_bytes(), application.read_bytes())
+                    for provider in selected:
+                        application, _, _ = candidates[provider]
+                        self.assertEqual((library / role / application.name).read_bytes(), application.read_bytes())
 
     def test_installed_lance_roles_are_consumed_by_the_ordered_launcher(self):
         spec = importlib.util.spec_from_file_location("stage", ROOT / "deploy/docker/stage-role-classpaths.py")

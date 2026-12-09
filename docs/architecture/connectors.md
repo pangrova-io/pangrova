@@ -81,7 +81,12 @@ artifact against the publisher checksum lock rather than the host inventory.
 The isolated Coordinator creates the local schema and table with official
 Iceberg Hadoop catalog support, and the independent Worker and Standalone
 inventories reopen the same persisted declaration and close their own loaders.
-Both options qualify the actual declared Java module closure, not remote
+The combined `--qualify-isolated-catalogs` option stages both independent
+closures within the same role inventory. Both catalogs are active together;
+the probe checks the shared typed declaration and distinct private Hadoop
+class identity, closes one catalog and verifies that the other still reopens
+its persisted metadata, then closes both installed classloaders. All three
+options qualify the actual declared Java module closure, not remote
 object-store data or the full Native production path.
 
 `ConnectorQueryAuthority` owns operation admission and drain evidence without
