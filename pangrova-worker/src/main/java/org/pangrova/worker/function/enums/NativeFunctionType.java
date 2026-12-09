@@ -1,4 +1,4 @@
-package org.pangrova.worker.enums;
+package org.pangrova.worker.function.enums;
 
 /** Kind of JVM function registered with the native engine. */
 public enum NativeFunctionType {

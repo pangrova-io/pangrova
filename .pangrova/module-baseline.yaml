@@ -5613,6 +5613,7 @@ artifacts:
       - org.pangrova.worker.execution
       - org.pangrova.worker.file
       - org.pangrova.worker.function
+      - org.pangrova.worker.function.enums
       - org.pangrova.worker.heartbeat
       - org.pangrova.worker.http
       - org.pangrova.worker.http.endpoint

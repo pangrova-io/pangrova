@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "engine/merge/DeduplicateMergeReader.h"
+#include "engine/merge/FirstValueAccumulator.h"
 #include "engine/merge/MergeReader.h"
 #include "velox/vector/ComplexVector.h"
 
@@ -68,17 +69,19 @@ class AggregationMergeReader final : public MergeReader {
   int64_t extractSequenceNumber(const HeapEntry& entry) const;
   facebook::velox::RowVectorPtr copyRow(
       const HeapEntry& entry,
-      facebook::velox::memory::MemoryPool* pool, bool initializeAggregates = false) const;
+      facebook::velox::memory::MemoryPool* pool,
+      std::vector<FirstValueAccumulator>* firstValues = nullptr) const;
   void aggregateRow(
       const facebook::velox::RowVectorPtr& target,
-      const HeapEntry& source, bool retract) const;
+      const HeapEntry& source, bool retract,
+      std::vector<FirstValueAccumulator>& firstValues) const;
   void applyRetractFunction(AggFunction func, const facebook::velox::VectorPtr& target,
       const facebook::velox::VectorPtr& source, facebook::velox::vector_size_t row) const;
   void applyAggFunction(
       AggFunction func,
       const facebook::velox::VectorPtr& target,
       const facebook::velox::VectorPtr& source,
-      facebook::velox::vector_size_t source_row) const;
+      facebook::velox::vector_size_t source_row, FirstValueAccumulator& firstValue) const;
   facebook::velox::RowVectorPtr assembleOutput(
       std::vector<facebook::velox::RowVectorPtr>& rows,
       facebook::velox::memory::MemoryPool* pool) const;

@@ -810,6 +810,42 @@ TEST_F(AggregationMergeReaderTest, PersistedSumRetractionAndDeleteResetAreChrono
   EXPECT_EQ(result->childAt(2)->asFlatVector<int64_t>()->valueAt(1), 7);
 }
 
+TEST_F(AggregationMergeReaderTest, FirstValueStatesSurviveRawDeleteResetAndResetPerKey) {
+  auto type = ROW({"key", "seq", "a", "b", "_VALUE_KIND"},
+      {BIGINT(), BIGINT(), BIGINT(), BIGINT(), TINYINT()});
+  auto batch = std::make_shared<RowVector>(pool_.get(), type, nullptr, 13, std::vector<VectorPtr>{
+      makeFlatVector<int64_t>({1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5}),
+      makeFlatVector<int64_t>({1, 2, 1, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2}),
+      makeFlatVectorNullable<int64_t>({91, 30, 91, 0, 31, 10, 91, 30, 91, 92, 30, 0, 31},
+          {false, false, false, true, false, false, false, false, false, false, false, true, false}),
+      makeFlatVectorNullable<int64_t>({191, 130, 191, 130, 131, 110, 0, 130, 191, 192, 130, 0, 131},
+          {false, false, false, false, false, false, true, false, false, false, false, true, false}),
+      makeFlatVector<int8_t>({3, 0, 3, 0, 0, 0, 3, 0, 3, 3, 0, 0, 0})});
+  std::vector<std::unique_ptr<RowReaderWrapper>> readers;
+  readers.push_back(std::make_unique<TestRowReaderWrapper>(std::vector<RowVectorPtr>{batch}));
+  AggregationMergeReader merger({0}, 1, type,
+      {{2, AggFunction::FIRST_VALUE}, {3, AggFunction::FIRST_NON_NULL_VALUE}},
+      MergeDeletePolicy{false, true});
+  merger.initialize(std::move(readers));
+  auto result = drainAll(merger);
+  ASSERT_NE(result, nullptr);
+  ASSERT_EQ(result->size(), 5);
+  auto* first = result->childAt(2)->asFlatVector<int64_t>();
+  auto* nonNull = result->childAt(3)->asFlatVector<int64_t>();
+  EXPECT_EQ(first->valueAt(0), 30);
+  EXPECT_TRUE(first->isNullAt(1));
+  EXPECT_EQ(first->valueAt(2), 91);
+  EXPECT_EQ(first->valueAt(3), 30);
+  EXPECT_TRUE(first->isNullAt(4));
+  EXPECT_EQ(nonNull->valueAt(0), 130);
+  EXPECT_EQ(nonNull->valueAt(1), 130);
+  EXPECT_TRUE(nonNull->isNullAt(2));
+  EXPECT_EQ(nonNull->valueAt(3), 130);
+  EXPECT_EQ(nonNull->valueAt(4), 131);
+  EXPECT_EQ(merger.getStats().input_rows, 13);
+  EXPECT_EQ(merger.getStats().merged_rows, 8);
+}
+
 TEST_F(AggregationMergeReaderTest, DefaultLastNonNullAndDictionarySumUseEveryVersion) {
   auto type = makeSumCountSchema();
   auto batch = makeBatch(type, {1, 1, 1}, {1, 2, 3}, {5, 6, 7}, {10, 20, 30});

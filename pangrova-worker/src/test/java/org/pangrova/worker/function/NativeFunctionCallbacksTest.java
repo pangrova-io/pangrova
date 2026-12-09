@@ -1,6 +1,6 @@
 package org.pangrova.worker.function;
 
-import org.pangrova.worker.enums.NativeFunctionType;
+import org.pangrova.worker.function.enums.NativeFunctionType;
 import org.pangrova.worker.exception.NativeRuntimeException;
 import org.pangrova.types.value.ColumnValue;
 import org.pangrova.function.api.aggregate.AggregateFunction;
