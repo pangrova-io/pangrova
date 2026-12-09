@@ -1,0 +1,329 @@
+package org.pangrova.testing.integration.catalog;
+
+import org.apache.hadoop.conf.Configuration;
+import org.apache.iceberg.HasTableOperations;
+import org.apache.iceberg.PartitionKey;
+import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.Schema;
+import org.apache.iceberg.Table;
+import org.apache.iceberg.catalog.Namespace;
+import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.data.GenericRecord;
+import org.apache.iceberg.data.IcebergGenerics;
+import org.apache.iceberg.data.parquet.GenericParquetWriter;
+import org.apache.iceberg.hadoop.HadoopCatalog;
+import org.apache.iceberg.parquet.Parquet;
+import org.apache.iceberg.types.Types;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.api.compaction.CompactionMaintenance;
+import org.pangrova.connector.api.compaction.CompactionPlan;
+import org.pangrova.connector.api.compaction.CompactionPlanPage;
+import org.pangrova.connector.api.compaction.CompactionPublicationMetrics;
+import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
+import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.iceberg.handle.IcebergTableIdentity;
+import org.pangrova.connector.iceberg.write.IcebergCompactionGroupPlanner;
+import org.pangrova.connector.iceberg.write.IcebergCompactionMaintenance;
+import org.pangrova.coordinator.query.statement.CompactionPlanPreparation;
+import org.pangrova.coordinator.query.statement.WorkerCompactionRunAdmission;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.metadata.api.catalog.CatalogDescriptor;
+import org.pangrova.metadata.api.enums.CatalogState;
+import org.pangrova.metadata.api.enums.CatalogType;
+import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
+import org.pangrova.persistence.coordination.postgresql.lease.JdbcDistributedLease;
+import org.pangrova.persistence.query.api.state.StateJournalConfig;
+import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
+import org.pangrova.persistence.query.postgresql.state.JdbcQueryStateJournal;
+import org.pangrova.persistence.table.postgresql.maintenance.JdbcCompactionPageAuthority;
+import org.pangrova.persistence.table.postgresql.maintenance.JdbcTableControlMaintenanceStore;
+import org.pangrova.persistence.workflow.api.maintenance.CompactionWorkerTaskAuthority;
+import org.pangrova.persistence.workflow.postgresql.maintenance.JdbcCompactionWorkerAuthority;
+import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
+import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
+import org.pangrova.protocol.maintenance.CompactionStageCodec;
+import org.pangrova.protocol.task.CanonicalExecutionDrainReports;
+import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.v2.CatalogExecutionBinding;
+import org.pangrova.protocol.v2.ExecutionDrainState;
+import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
+import org.pangrova.protocol.v2.SecurityContext;
+import org.pangrova.protocol.v2.StageResourceGrant;
+import org.pangrova.protocol.v2.TaskAttemptId;
+import org.pangrova.protocol.v2.TaskKind;
+import org.pangrova.protocol.v2.TaskRequest;
+import org.pangrova.query.api.journal.JournalEventContext;
+import org.pangrova.query.api.journal.TaskIssuance;
+import org.pangrova.query.api.journal.TaskStateEvent;
+import org.pangrova.table.api.enums.MaintenanceOperation;
+import org.pangrova.table.api.enums.MaintenanceRunState;
+import org.pangrova.table.api.maintenance.CompactionPageAuthority;
+import org.pangrova.table.api.maintenance.TableMaintenanceRun;
+import org.pangrova.table.maintenance.TableControlMaintenanceService;
+import org.pangrova.testing.testkit.postgres.MigratedPostgres;
+
+import javax.sql.DataSource;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/** Actual local SDK/HTTP Worker/PG qualification, not production storage or Native Worker installation. */
+class IcebergIndependentCompactionWireTest {
+    private static final long MIB = IcebergIndependentCompactionWorker.MIB;
+    private static final Schema SCHEMA = new Schema(
+            Types.NestedField.optional(1, "id", Types.LongType.get()),
+            Types.NestedField.optional(2, "name", Types.StringType.get()));
+    private static final TableIdentifier ID = TableIdentifier.of("compact_db", "independent_items");
+    private static final SecurityContext ACTOR = SecurityContext.newBuilder()
+            .setTenantId("tenant").setPrincipal("alice").build();
+    private static final CompactionPlan.Budget BUDGET =
+            new CompactionPlan.Budget(1, 65_536, 2, 4 * MIB, 4 * MIB, 1, 4 * MIB);
+
+    @TempDir Path directory;
+
+    @Test
+    @Timeout(180)
+    void independentOfficialIcebergWorkerSettlesOriginalPagesBeforeAtomicPublication() throws Exception {
+        exercise(MigratedPostgres.create(), directory);
+    }
+
+    static void exercise(DataSource db, Path directory) throws Exception {
+        var warehouse = Files.createDirectory(directory.resolve("warehouse"));
+        var catalog = declareCatalog(db, warehouse);
+        try (var sdk = new HadoopCatalog(new Configuration(), warehouse.toString())) {
+            sdk.createNamespace(Namespace.of("compact_db"));
+            var table = sdk.createTable(ID, SCHEMA, PartitionSpec.builderFor(SCHEMA).identity("name").build(),
+                    Map.of("format-version", "2"));
+            writeFile(table, "blue", 1);
+            writeFile(table, "blue", 2);
+            writeFile(table, "red", 3);
+            writeFile(table, "red", 4);
+            var metadata = ((HasTableOperations) table).operations().current();
+            long originalSnapshot = metadata.currentSnapshot().snapshotId();
+            var identity = IcebergTableIdentity.of(metadata);
+            var version = IcebergTableIdentity.currentVersion(metadata).token();
+            var runId = UUID.randomUUID();
+            var tableId = UUID.randomUUID();
+            var anchors = new JdbcExecutionAnchorStore(db);
+            var leases = new JdbcDistributedLease(db);
+            var deadline = Instant.now().plus(Duration.ofMinutes(5));
+            var lease = leases.tryAcquire("table-maintenance:" + tableId, "leader", Duration.ofMinutes(5))
+                    .orElseThrow();
+            var anchor = anchors.tryAcquireQuery(runId.toString(), "leader", "coordinator-incarnation",
+                    Duration.ofMinutes(5), ACTOR.getTenantId()).orElseThrow().anchor();
+            var run = new ConnectorMaintenanceRun(tableId, runId, lease.holderId(), lease.epoch(), version);
+            var admission = WorkerCompactionRunAdmission.capture(BUDGET, deadline, catalog, identity,
+                    ID.namespace().toString(), ID.name(), anchor, ACTOR);
+            var original = new TableMaintenanceRun(runId, tableId, MaintenanceOperation.COMPACT, "MANUAL",
+                    MaintenanceRunState.RUNNING, version, "", admission.details(ACTOR.getTenantId(), lease),
+                    ACTOR.getPrincipal(), Instant.now(), null);
+            var store = new JdbcTableControlMaintenanceStore(db);
+            store.createRun(original);
+
+            var plan = maintenance(table).plan(run, identity, BUDGET, () -> {});
+            prepare(db, table, plan);
+            var completed = new ArrayList<CompactionPageAuthority.State>();
+            try (var worker = IcebergIndependentCompactionWorker.start(directory.resolve("worker"),
+                    warehouse, table.location(), catalog)) {
+                register(db, worker.endpoint());
+                var cursor = CompactionPlanPage.Cursor.start(plan);
+                while (true) {
+                    var page = new JdbcCompactionPageAuthority(db).planPreparation(plan).orElseThrow().page(cursor);
+                    var settled = executePage(db, worker, anchor, catalog, page, deadline);
+                    completed.add(settled);
+                    table.refresh();
+                    assertThat(table.currentSnapshot().snapshotId()).isEqualTo(originalSnapshot);
+                    if (page.next().isEmpty()) break;
+                    cursor = page.next().orElseThrow();
+                }
+            }
+            assertThat(completed).hasSize(2);
+            // A separate SDK catalog and fresh persistence objects consume only the
+            // original settled Worker receipts. The actual Worker JVM has exited.
+            try (var successor = new HadoopCatalog(new Configuration(), warehouse.toString())) {
+                var reopened = successor.loadTable(ID);
+                var pages = new JdbcCompactionPageAuthority(db);
+                var replay = new org.pangrova.coordinator.query.statement.CompactionSettlementReplay(plan);
+                for (var settled : completed) {
+                    var persisted = pages.load(settled.issued().page().cursor()).orElseThrow();
+                    assertThat(persisted).isEqualTo(settled);
+                    replay.append(persisted);
+                }
+                var source = replay.seal(pages).open(() -> {});
+                var publication = maintenance(reopened).publish(plan, source, () -> {});
+                assertThat(publication).isEqualTo(new CompactionMaintenance.Publication(4, 2, false));
+                assertThat(maintenance(reopened).publish(plan, source, () -> {}).alreadyPublished()).isTrue();
+                reopened.refresh();
+                assertThat(reopened.currentSnapshot().parentId()).isEqualTo(originalSnapshot);
+                try (var rows = IcebergGenerics.read(reopened).build()) {
+                    assertThat(rows).extracting(row -> row.getField("id"))
+                            .containsExactlyInAnyOrder(1L, 2L, 3L, 4L);
+                }
+                try (var old = reopened.newScan().useSnapshot(originalSnapshot).planFiles();
+                     var current = reopened.newScan().planFiles()) {
+                    assertThat(old).hasSize(4);
+                    assertThat(current).hasSize(2);
+                }
+                var after = IcebergTableIdentity.currentVersion(((HasTableOperations) reopened)
+                        .operations().current()).token();
+                var history = new TableControlMaintenanceService(store);
+                var terminal = history.finishRun(original, MaintenanceRunState.SUCCEEDED, after,
+                        CompactionPublicationMetrics.acknowledged(publication).details());
+                assertThat(history.confirmedTerminal(original)).contains(terminal);
+            }
+            assertThat(anchors.releaseLocallyDrainedQuery(anchor)).isTrue();
+            assertThat(anchors.isQueryRetired(runId.toString())).isTrue();
+            assertThat(leases.release(lease.leaseKey(), lease.holderId(), lease.epoch())).isTrue();
+        }
+    }
+
+    private static void prepare(DataSource db, Table table, CompactionPlan plan) {
+        var authority = new JdbcCompactionPageAuthority(db);
+        var start = CompactionPlanPage.Cursor.start(plan);
+        try (var preparation = new CompactionPlanPreparation(plan, maintenance(table), authority)) {
+            int visits = 0;
+            while (preparation.prepareVisit(start, 1, Duration.ofSeconds(30), () -> {})) {
+                visits++;
+                assertThat(authority.load(start)).isEmpty();
+            }
+            assertThat(visits).isEqualTo(2);
+        }
+        assertThat(authority.planPreparation(plan).orElseThrow().sealed()).isTrue();
+    }
+
+    private static CompactionPageAuthority.State executePage(DataSource db,
+            IcebergIndependentCompactionWorker worker, ExecutionAnchor anchor, CatalogExecutionBinding catalog,
+            CompactionPlanPage page, Instant deadline) throws Exception {
+        var physical = new JdbcCompactionPageAuthority(db);
+        var issued = physical.issue(page).issued();
+        var attempt = issued.attempts().get(0);
+        var work = new CompactionStageCodec.Work(catalog, ID.namespace().toString(), ID.name(),
+                page.cursor().ordinal(), attempt);
+        var request = taskRequest(work, worker.endpoint(), anchor, deadline);
+        worker.preflight(request);
+        var seal = CanonicalTaskAdmissionSeals.create(request);
+        var event = new TaskStateEvent(new JournalEventContext(attempt.attemptId(), System.currentTimeMillis(),
+                anchor.ownerId()), anchor.executionId(), request.getAttempt().getTaskId(),
+                IcebergIndependentCompactionWorker.WORKER, "SCHEDULED", 0, 0,
+                new TaskIssuance("127.0.0.1", worker.endpoint().port(), anchor.ownerIncarnation(),
+                        anchor.fencingToken(), seal.toByteArray(), null, null,
+                        new TaskIssuance.DrainIdentity(
+                                Sha256Digests.sha256Hex(seal.getAttempt().toByteArray()), false)));
+        var authority = new JdbcCompactionWorkerAuthority(db);
+        assertThat(authority.enroll(event, request.toByteArray())).isTrue();
+        var report = worker.stage(request);
+        var receipt = CompactionStageCodec.requireStageReport(request, report);
+        assertThat(receipt.outputFiles()).isOne();
+        assertThat(receipt.outputBytes()).isPositive();
+        assertThat(report.getExecutionDrainState())
+                .isEqualTo(ExecutionDrainState.EXECUTION_DRAIN_STATE_UNSPECIFIED);
+        assertThat(physical.load(page.cursor()).orElseThrow().settled()).isEmpty();
+
+        byte[] drained = worker.drain(request);
+        var drain = CanonicalExecutionDrainReports.decode(drained, request.getAttempt());
+        assertThat(drain.getExecutionDrainState())
+                .isEqualTo(ExecutionDrainState.EXECUTION_DRAIN_STATE_WORKER_TASK_COMPLETED);
+        var output = new TaskStateEvent.CompactionOutput(attempt.attemptId(), receipt.outputInventorySha256(),
+                receipt.receiptReference(), receipt.outputFiles(), receipt.outputBytes(), report.toByteArray());
+        var terminal = new TaskStateEvent(new JournalEventContext(UUID.randomUUID(), System.currentTimeMillis(),
+                anchor.ownerId()), event.queryId(), event.taskId(), event.workerId(), "FINISHED", 0, 1,
+                null, new TaskStateEvent.ReportAuthority(anchor.ownerIncarnation(), anchor.fencingToken(), output));
+        try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 50, 20, 24, 50_000))) {
+            journal.appendTaskEventSync(terminal);
+            journal.retainJoinedTaskDrain(event.queryId(), event.taskId(), anchor.ownerIncarnation(),
+                    anchor.fencingToken(), Sha256Digests.sha256Hex(request.getAttempt().toByteArray()), drained);
+        }
+        var state = new JdbcCompactionPageAuthority(db).settleAfterDrains(issued, List.of(receipt));
+        assertThat(state.settled()).contains(List.of(receipt));
+        assertThat(authority.original(attempt.plan().run().runId(), page.cursor().ordinal(), attempt.group().ordinal(),
+                attempt.attemptId()).orElseThrow().drained()).isTrue();
+        return state;
+    }
+
+    private static TaskRequest taskRequest(CompactionStageCodec.Work work, IcebergIndependentCompactionWorker.Endpoint worker,
+            ExecutionAnchor anchor, Instant deadline) {
+        var attempt = TaskAttemptId.newBuilder().setQueryOrJobId(anchor.executionId())
+                .setTaskId(CompactionWorkerTaskAuthority.taskId(work.attempt().attemptId()))
+                .setPlanEpoch(1).setFencingToken(anchor.fencingToken()).setControlEpoch(1)
+                .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId(anchor.ownerId())
+                        .setOwnerIncarnation(anchor.ownerIncarnation()).setFencingToken(anchor.fencingToken()))
+                .setWorkerExecutionIdentity(worker.identity());
+        return TaskRequest.newBuilder().setProtocol(CanonicalProtocolIdentity.current()).setAttempt(attempt)
+                .setTaskKind(TaskKind.TASK_KIND_COMPACT_STAGE).setSecurity(ACTOR)
+                .setResourceGrant(StageResourceGrant.newBuilder().setGrantId("iceberg-local-qualification")
+                        .setCpuSlots(1).setJvmHeapBytes(BUDGET.maxWorkingSetBytesPerGroup()).setSpillBytes(4 * MIB)
+                        .setObjectStoreReadBytes(BUDGET.maxInputBytesPerGroup())
+                        .setObjectStoreWriteBytes(BUDGET.maxOutputBytesPerGroup()))
+                .setDeadlineEpochMs(deadline.toEpochMilli()).setCompactionStage(CompactionStageCodec.encode(work)).build();
+    }
+
+    private static CatalogExecutionBinding declareCatalog(DataSource db, Path warehouse) throws Exception {
+        // Real fixture tenant and durable deployment; not production Worker inventory.
+        try (var conn = db.getConnection(); var sql = conn.createStatement()) {
+            sql.executeUpdate("INSERT INTO tenants(tenant_id,name,status,created_at,updated_at)"
+                    + " VALUES('tenant','tenant','ACTIVE',now(),now())");
+            sql.executeUpdate("INSERT INTO tenant_user_memberships(user_principal,tenant_id) VALUES('alice','tenant')");
+        }
+        var properties = Map.of("warehouse", warehouse.toUri().toString(), "catalog-type", "hadoop");
+        var descriptor = new CatalogDescriptor("iceberg_local", CatalogType.CONNECTOR, "iceberg",
+                CatalogState.ACTIVE, properties, "", Set.of("tenant"));
+        new PostgresCatalogDeploymentRepository(db).saveCatalogDescriptor(descriptor);
+        var declaration = new SourceCatalogDeclaration(
+                new SourceCatalogDeployment("iceberg_local", descriptor.incarnationId(), 1),
+                "iceberg", properties, Set.of("tenant"));
+        return CatalogExecutionBinding.newBuilder().setCatalogName("iceberg_local").setConnectorProvider("iceberg")
+                .setCatalogIncarnationId(descriptor.incarnationId()).setCatalogRevision(1)
+                .setConfigurationFingerprint(CatalogDeploymentFingerprint.checksum(declaration)).build();
+    }
+
+    private static void register(DataSource db, IcebergIndependentCompactionWorker.Endpoint endpoint) throws Exception {
+        try (var conn = db.getConnection(); var insert = conn.prepareStatement("""
+                INSERT INTO worker_registry(worker_id,host,http_port,transport_port,last_heartbeat_ms,registered_at_ms,
+                    admission_domain_id,incarnation_id,capability_inventory_proto) VALUES (?,?,?,8082,?,?,?,?,?)
+                """)) {
+            insert.setString(1, IcebergIndependentCompactionWorker.WORKER);
+            insert.setString(2, "127.0.0.1");
+            insert.setInt(3, endpoint.port());
+            insert.setLong(4, System.currentTimeMillis());
+            insert.setLong(5, System.currentTimeMillis());
+            insert.setString(6, endpoint.identity().getAdmissionDomainId());
+            insert.setString(7, endpoint.identity().getIncarnationId());
+            // Issuance-only fixture records the actual process identity, not Native inventory.
+            insert.setString(8, "fixture-unqualified-no-native-inventory");
+            assertThat(insert.executeUpdate()).isOne();
+        }
+    }
+
+    private static IcebergCompactionMaintenance maintenance(Table table) {
+        return new IcebergCompactionMaintenance(() -> table, IcebergIndependentCompactionWorker.LIMITS,
+                new IcebergCompactionGroupPlanner.Window(4, 8, 1_000_000), () -> {});
+    }
+
+    private static void writeFile(Table table, String name, long id) throws IOException {
+        var row = GenericRecord.create(SCHEMA);
+        row.setField("id", id);
+        row.setField("name", name);
+        var partition = new PartitionKey(table.spec(), SCHEMA);
+        partition.partition(row);
+        var output = table.io().newOutputFile(table.location() + "/data/" + UUID.randomUUID() + ".parquet");
+        var writer = Parquet.writeData(output).schema(SCHEMA).createWriterFunc(GenericParquetWriter::create)
+                .withSpec(table.spec()).withPartition(partition).build();
+        try (writer) {
+            writer.write(row);
+        }
+        table.newAppend().appendFile(writer.toDataFile()).commit();
+    }
+}
