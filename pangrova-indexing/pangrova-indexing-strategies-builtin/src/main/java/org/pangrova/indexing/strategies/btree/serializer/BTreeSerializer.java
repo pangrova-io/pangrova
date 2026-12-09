@@ -1,7 +1,7 @@
 package org.pangrova.indexing.strategies.btree.serializer;
 
-import org.pangrova.indexing.api.data.BTreeIndexData;
-import org.pangrova.indexing.api.data.BTreePage;
+import org.pangrova.indexing.api.data.btree.BTreeIndexData;
+import org.pangrova.indexing.api.data.btree.BTreePage;
 
 import java.util.ArrayList;
 import java.util.List;

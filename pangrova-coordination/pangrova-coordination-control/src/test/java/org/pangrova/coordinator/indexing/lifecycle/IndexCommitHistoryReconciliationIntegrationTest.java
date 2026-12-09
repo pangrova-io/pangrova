@@ -25,7 +25,7 @@ import org.pangrova.coordinator.indexing.ddl.DeferredSnapshotPinProvider;
 import org.pangrova.coordinator.indexing.ddl.IndexBuildServices;
 import org.pangrova.coordinator.indexing.ddl.IndexDdlContext;
 import org.pangrova.coordinator.indexing.ddl.IndexDdlExecutor;
-import org.pangrova.indexing.api.data.BTreeIndexData;
+import org.pangrova.indexing.api.data.btree.BTreeIndexData;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
 import org.pangrova.indexing.api.enums.IndexState;
 import org.pangrova.indexing.api.enums.IndexType;

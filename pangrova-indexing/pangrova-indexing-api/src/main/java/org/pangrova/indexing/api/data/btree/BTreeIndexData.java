@@ -1,7 +1,8 @@
-package org.pangrova.indexing.api.data;
+package org.pangrova.indexing.api.data.btree;
 
 import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.indexing.api.enums.IndexType;
+import org.pangrova.indexing.api.data.IndexData;
 
 import java.util.List;
 

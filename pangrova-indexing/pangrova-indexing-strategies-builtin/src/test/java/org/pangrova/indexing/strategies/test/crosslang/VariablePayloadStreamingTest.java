@@ -2,8 +2,8 @@ package org.pangrova.indexing.strategies.test.crosslang;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.indexing.api.codec.TypeSerializer;
-import org.pangrova.indexing.api.data.BTreeIndexData;
-import org.pangrova.indexing.api.data.BTreePage;
+import org.pangrova.indexing.api.data.btree.BTreeIndexData;
+import org.pangrova.indexing.api.data.btree.BTreePage;
 import org.pangrova.indexing.api.data.IndexData;
 import org.pangrova.indexing.api.data.bitmap.BitmapIndexData;
 import org.pangrova.indexing.api.data.spatial.BoundingBox;

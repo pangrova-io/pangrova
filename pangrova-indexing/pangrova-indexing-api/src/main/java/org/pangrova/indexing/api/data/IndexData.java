@@ -9,7 +9,8 @@ import org.pangrova.indexing.api.enums.IndexType;
  *
  * <p>Implementations reside in domain-specific sub-packages:</p>
  * <ul>
- *   <li>{@code data} — BTree, BloomFilter, Hash (general-purpose)</li>
+ *   <li>{@code data} — BloomFilter, Hash (general-purpose)</li>
+ *   <li>{@code data.btree} — sorted keys and leaf pages (ordered pruning)</li>
  *   <li>{@code data.text} — NGramBloom, Gin, Prefix (text pruning)</li>
  *   <li>{@code data.spatial} — RTree, BoundingBox (spatial geometry)</li>
  *   <li>{@code data.sparse} — sampled scalar keys and row offsets (range narrowing)</li>
@@ -22,7 +23,8 @@ import org.pangrova.indexing.api.enums.IndexType;
  * concurrent evaluators must support concurrent reads under their ownership contract.</p>
  *
  * <p><strong>Known implementations (9):</strong>
- * {@link BTreeIndexData}, {@link BloomFilterIndexData}, {@link HashIndexData},
+ * {@link org.pangrova.indexing.api.data.btree.BTreeIndexData BTreeIndexData},
+ * {@link BloomFilterIndexData}, {@link HashIndexData},
  * {@link org.pangrova.indexing.api.data.text.NGramBloomIndexData NGramBloomIndexData},
  * {@link org.pangrova.indexing.api.data.text.GinIndexData GinIndexData},
  * {@link org.pangrova.indexing.api.data.text.PrefixIndexData PrefixIndexData},

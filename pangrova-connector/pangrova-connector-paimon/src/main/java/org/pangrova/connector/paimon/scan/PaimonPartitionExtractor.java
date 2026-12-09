@@ -11,6 +11,7 @@ import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DecimalType;
+import org.apache.paimon.types.LocalZonedTimestampType;
 import org.apache.paimon.types.TimestampType;
 import org.apache.paimon.types.TimeType;
 import org.apache.paimon.types.RowType;
@@ -90,18 +91,21 @@ public final class PaimonPartitionExtractor {
             // SDK TIME is milliseconds since midnight; the ordinary connector
             // TIME column maps to the canonical planner TIME(6) microseconds.
             case TIME_WITHOUT_TIME_ZONE -> Long.toString(row.getInt(index) * 1_000L);
-            case TIMESTAMP_WITHOUT_TIME_ZONE -> timestampMicros(row, index, (TimestampType) field.type());
+            case TIMESTAMP_WITHOUT_TIME_ZONE -> timestampMicros(row, index,
+                    ((TimestampType) field.type()).getPrecision());
+            case TIMESTAMP_WITH_LOCAL_TIME_ZONE -> timestampMicros(row, index,
+                    ((LocalZonedTimestampType) field.type()).getPrecision());
             default -> row.getString(index).toString();
         };
     }
 
     /** The shared Native partition injector consumes signed epoch microseconds. */
-    private static String timestampMicros(BinaryRow row, int index, TimestampType type) {
-        if (type.getPrecision() > 6) {
+    private static String timestampMicros(BinaryRow row, int index, int precision) {
+        if (precision > 6) {
             throw new ConnectorException(PangrovaErrorCode.CONNECTOR_UNSUPPORTED_OPERATION,
                     "Paimon Native partition values do not represent nanosecond timestamps");
         }
-        var timestamp = row.getTimestamp(index, type.getPrecision());
+        var timestamp = row.getTimestamp(index, precision);
         return Long.toString(Math.addExact(Math.multiplyExact(timestamp.getMillisecond(), 1_000L),
                 timestamp.getNanoOfMillisecond() / 1_000L));
     }

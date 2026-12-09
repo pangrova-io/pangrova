@@ -1,4 +1,4 @@
-package org.pangrova.indexing.api.data;
+package org.pangrova.indexing.api.data.btree;
 
 import org.pangrova.common.api.annotation.Experimental;
 

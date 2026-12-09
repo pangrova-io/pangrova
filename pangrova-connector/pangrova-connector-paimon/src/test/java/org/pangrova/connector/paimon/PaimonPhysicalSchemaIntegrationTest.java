@@ -32,6 +32,7 @@ import org.pangrova.protocol.source.DataSplitProtoCodec;
 
 import java.math.BigDecimal;
 import java.nio.file.Path;
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.LinkedHashMap;
@@ -310,14 +311,14 @@ class PaimonPhysicalSchemaIntegrationTest {
                 catalog.createTable(id, schema.build(), false);
                 var table = (FileStoreTable) catalog.getTable(id);
                 if (primary) {
-                    writeLancePartitionRows(table, GenericRow.of(1L, 45_296_789, 10L),
+                    writePartitionRows(table, GenericRow.of(1L, 45_296_789, 10L),
                             GenericRow.of(2L, 45_296_789, 20L));
-                    writeLancePartitionRows(table, GenericRow.of(1L, 45_296_789, 30L),
+                    writePartitionRows(table, GenericRow.of(1L, 45_296_789, 30L),
                             GenericRow.of(3L, 45_296_789, 40L));
                 } else {
-                    writeLancePartitionRows(table, GenericRow.of(1L, 45_296_789, 10L),
+                    writePartitionRows(table, GenericRow.of(1L, 45_296_789, 10L),
                             GenericRow.of(2L, null, 20L), GenericRow.of(3L, 0, 30L));
-                    writeLancePartitionRows(table, GenericRow.of(4L, null, 40L),
+                    writePartitionRows(table, GenericRow.of(4L, null, 40L),
                             GenericRow.of(5L, 86_399_999, 50L));
                 }
                 var reopened = (FileStoreTable) catalog.getTable(id);
@@ -375,12 +376,76 @@ class PaimonPhysicalSchemaIntegrationTest {
         }
     }
 
-    private void writeLancePartitionRows(FileStoreTable table, GenericRow... rows) throws Exception {
+    private void writePartitionRows(FileStoreTable table, GenericRow... rows) throws Exception {
         var write = table.newBatchWriteBuilder();
         try (var io = new IOManagerImpl(directory.resolve("spill").toString());
                 var writer = write.newWrite().withIOManager(io); var commit = write.newCommit()) {
             for (var row : rows) writer.write(row);
             commit.commit(writer.prepareCommit());
+        }
+    }
+
+    @Test
+    void localZonedParquetPartitionsUseExactEpochMicrosFromTheSdk() throws Exception {
+        Options options = new Options();
+        options.setString("warehouse", directory.resolve("warehouse").toUri().toString());
+        try (var catalog = CatalogFactory.createCatalog(CatalogContext.create(options))) {
+            catalog.createDatabase("db", false);
+            var id = Identifier.create("db", "observations");
+            catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.BIGINT())
+                    .column("observed", DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(6)).partitionKeys("observed")
+                    .option("bucket", "1").option("bucket-key", "id")
+                    .option("file.format", "parquet").build(), false);
+            var table = (FileStoreTable) catalog.getTable(id);
+            var expected = Map.of(1L, Instant.parse("1969-12-31T23:59:59.123456Z"),
+                    2L, Instant.parse("2026-12-09T12:34:56.789123Z"));
+            writePartitionRows(table, GenericRow.of(1L, Timestamp.fromInstant(expected.get(1L))),
+                    GenericRow.of(2L, Timestamp.fromInstant(expected.get(2L))), GenericRow.of(3L, null));
+            var current = (FileStoreTable) catalog.getTable(id);
+            var read = current.newReadBuilder();
+            var plan = read.newScan().plan();
+            var exactValues = new HashSet<String>();
+            for (var raw : plan.splits()) {
+                var data = (DataSplit) raw;
+                var values = PaimonPartitionExtractor.extractPartitionValues(data, current);
+                if (data.partition().isNullAt(0)) {
+                    assertThat(values).isEmpty();
+                } else {
+                    var instant = data.partition().getTimestamp(0, 6).toInstant();
+                    var micros = Long.toString(instant.getEpochSecond() * 1_000_000 + instant.getNano() / 1_000);
+                    assertThat(values).containsExactlyEntriesOf(Map.of("observed", micros));
+                    exactValues.add(micros);
+                }
+            }
+            assertThat(exactValues).containsExactlyInAnyOrder("-876544", "1796819696789123");
+            try (var registry = new PaimonSplitRegistry()) {
+                var metadata = new PaimonMetadata(catalog, "metadata", registry);
+                var session = new ReadSession();
+                metadata.beginQuery(session);
+                var handle = metadata.getTableHandle(session, new SchemaTableName("db", "observations"));
+                var binding = metadata.bindRead(session, handle);
+                var splits = new PaimonSplitManager(catalog, registry)
+                        .getBoundSplits(null, session, metadata, binding, DynamicFilter.ALL,
+                                Constraint.EMPTY, SplitPlanningBudget.standard())
+                        .getNextBatch(16).stream().map(PaimonSplit.class::cast).toList();
+                assertThat(splits).hasSize(3).allSatisfy(split -> {
+                    assertThat(split.typePromotions()).isEmpty();
+                    assertThat(split.toDataSplit().getPartitionValuesList()).hasSize(split.partitionValues().size());
+                });
+                assertThat(splits.stream().filter(split -> split.partitionValues().isEmpty())).hasSize(1);
+                assertThat(splits.stream().filter(split -> !split.partitionValues().isEmpty())
+                        .map(split -> split.partitionValues().get("observed")))
+                        .containsExactlyInAnyOrderElementsOf(exactValues);
+                metadata.validateReadBinding(session, binding);
+            }
+            try (var rows = read.newRead().createReader(plan).toCloseableIterator()) {
+                var actual = new HashMap<Long, Instant>();
+                while (rows.hasNext()) {
+                    var row = rows.next();
+                    actual.put(row.getLong(0), row.isNullAt(1) ? null : row.getTimestamp(1, 6).toInstant());
+                }
+                assertThat(actual).hasSize(3).containsAllEntriesOf(expected).containsEntry(3L, null);
+            }
         }
     }
 

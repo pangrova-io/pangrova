@@ -59,7 +59,7 @@ import org.pangrova.indexing.pruning.IndexSplitFilter;
 import org.pangrova.indexing.storage.IndexStorageManager;
 import org.pangrova.indexing.strategies.bloom.provider.BloomFilterStrategyProvider;
 import org.pangrova.indexing.strategies.btree.provider.BTreeStrategyProvider;
-import org.pangrova.indexing.api.data.BTreeIndexData;
+import org.pangrova.indexing.api.data.btree.BTreeIndexData;
 import org.pangrova.indexing.api.data.CompositeIndexKey;
 import org.pangrova.indexing.strategy.IndexEngineRegistry;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
