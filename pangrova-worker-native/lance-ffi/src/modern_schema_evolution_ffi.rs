@@ -137,3 +137,7 @@ pub unsafe extern "C" fn lance_ffi_observe_schema_mutation(
         Ok(0)
     })
 }
+
+#[cfg(all(test, feature = "qualification"))]
+#[path = "../sdk-tests/modern-catalog/src/modern_schema_evolution_ffi_tests.rs"]
+mod tests;

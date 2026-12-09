@@ -181,6 +181,55 @@ jobs:
             modern_staged_writer::tests::canonical_physical_plan_stages_with_the_official_sdk \
             -- --exact --test-threads=1 2>&1 | tee "$work/full-graph-writer-reopen.log"
           grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/full-graph-writer-reopen.log"
+      - name: Qualify exact schema evolution ABI against isolated versioned storage
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/lance-ordinary-dataset"
+          crate=pangrova-worker-native/lance-ffi/Cargo.toml
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          test -n "$host"
+          fixture=pangrova-worker-native/lance-ffi/sdk-tests/modern-catalog
+          archive="pangrova-worker-native/lance-ffi/target/$host/release/liblance_c_ffi.a"
+          test -f "$archive"
+          link_flags="$(sed -n 's/^note: native-static-libs: //p' "$work/native-static-libs.log" | tail -n 1)"
+          test -n "$link_flags"
+          read -r -a native_libs <<< "$link_flags"
+          "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I pangrova-worker-native/lance-ffi/include \
+            "$fixture/modern_schema_evolution_abi_probe.cc" "$archive" "${native_libs[@]}" \
+            -o "$work/modern-schema-evolution-abi-probe"
+          # Same versioned MinIO image and normalized entrypoint as the Java testkit.
+          # Only localhost is exposed; this is never an external provider account.
+          container="$(docker run -d --rm --user root --entrypoint /opt/bitnami/minio/bin/minio \
+            -p 127.0.0.1::9000 -e MINIO_ROOT_USER=fixture-access -e MINIO_ROOT_PASSWORD=fixture-secret \
+            bitnamilegacy/minio:2024.12.18 server /data)"
+          trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
+          address="$(docker port "$container" 9000/tcp)"
+          case "$address" in 127.0.0.1:*) ;; *) exit 1 ;; esac
+          export PANGROVA_LANCE_SCHEMA_S3_ENDPOINT="http://$address"
+          for attempt in $(seq 1 60); do
+            if curl --silent --fail "$PANGROVA_LANCE_SCHEMA_S3_ENDPOINT/minio/health/ready" >/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          curl --silent --fail "$PANGROVA_LANCE_SCHEMA_S3_ENDPOINT/minio/health/ready" >/dev/null
+          command -v aws >/dev/null
+          export AWS_ACCESS_KEY_ID=fixture-access AWS_SECRET_ACCESS_KEY=fixture-secret
+          export AWS_DEFAULT_REGION=us-east-1 AWS_EC2_METADATA_DISABLED=true AWS_PAGER=
+          bucket=pangrova-schema-evolution-fixture
+          aws --endpoint-url "$PANGROVA_LANCE_SCHEMA_S3_ENDPOINT" s3api create-bucket --bucket "$bucket"
+          aws --endpoint-url "$PANGROVA_LANCE_SCHEMA_S3_ENDPOINT" s3api put-bucket-versioning \
+            --bucket "$bucket" --versioning-configuration Status=Enabled
+          test "$(aws --endpoint-url "$PANGROVA_LANCE_SCHEMA_S3_ENDPOINT" s3api get-bucket-versioning \
+            --bucket "$bucket" --query Status --output text)" = Enabled
+          export PANGROVA_LANCE_SCHEMA_ABI_FIXTURE_ROOT="$work/schema-abi"
+          cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" --features qualification \
+            modern_schema_evolution_ffi::tests::official_schema_rename_drop_and_historical_reads_via_c_abi \
+            -- --exact --ignored --test-threads=1 2>&1 | tee "$work/schema-evolution-abi.log"
+          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/schema-evolution-abi.log"
+          "$work/modern-schema-evolution-abi-probe" "$PANGROVA_LANCE_SCHEMA_ABI_FIXTURE_ROOT" \
+            | tee "$work/schema-evolution-cpp.log"
       - name: Retain the sealed production provenance receipt
         uses: actions/upload-artifact@v7
         with:
@@ -196,6 +245,8 @@ jobs:
             ${{ runner.temp }}/lance-ordinary-dataset/prepared_write_publishes_the_reserved_candidate_from_a_real_winner_sidecar.log
             ${{ runner.temp }}/lance-ordinary-dataset/ordinary_create_row_delete_reopens_survivors_and_unchanged_parent.log
             ${{ runner.temp }}/lance-ordinary-dataset/empty_ordinary_create_preserves_stable_allocation_for_first_append.log
+            ${{ runner.temp }}/lance-ordinary-dataset/schema-evolution-abi.log
+            ${{ runner.temp }}/lance-ordinary-dataset/schema-evolution-cpp.log
             ${{ runner.temp }}/lance-ordinary-dataset/ordinary-dataset-cpp.log
             ${{ runner.temp }}/lance-ordinary-dataset/full-graph-writer-fixture.log
             ${{ runner.temp }}/lance-ordinary-dataset/full-graph-writer-cpp.log
