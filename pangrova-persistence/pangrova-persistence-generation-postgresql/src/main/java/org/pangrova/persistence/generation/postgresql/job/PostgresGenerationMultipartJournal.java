@@ -1,0 +1,377 @@
+package org.pangrova.persistence.generation.postgresql.job;
+
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.generation.api.enums.GenerationJobState;
+import org.pangrova.generation.api.enums.GenerationPageKind;
+import org.pangrova.generation.api.execution.GenerationExecutionOwner;
+import org.pangrova.generation.api.job.GenerationJob;
+import org.pangrova.generation.api.page.GenerationLease;
+import org.pangrova.generation.codec.format.TabularOutputCohortContract;
+import org.pangrova.persistence.generation.api.execution.GenerationMultipartJournal;
+import org.pangrova.persistence.generation.postgresql.execution.PostgresCurrentGenerationAuthority;
+import org.pangrova.persistence.jdbc.api.generation.GenerationExecutionTransactionFence;
+import org.pangrova.persistence.jdbc.api.generation.GenerationTransactionAuthority;
+
+import javax.sql.DataSource;
+import java.nio.charset.StandardCharsets;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.SQLException;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
+
+import static org.pangrova.persistence.jdbc.operation.JdbcOperations.setInstant;
+
+/**
+ * Durable original multipart ACKs for ordered Native tabular artifacts. The existing
+ * generation transaction owns the exact job and page; provider calls occur after commit.
+ */
+public final class PostgresGenerationMultipartJournal extends PostgresGenerationJobStoreMappings
+        implements GenerationMultipartJournal {
+    private static final String IDENTITY =
+            "tenant_id=? AND job_id=? AND page_id=? AND fencing_token=? AND object_ordinal=?";
+    private static final int MAX_TARGET_URI_LENGTH = 2048;
+    private final GenerationTransactionAuthority authority;
+    private final GenerationExecutionTransactionFence executionFence;
+
+    public PostgresGenerationMultipartJournal(DataSource dataSource, GenerationTransactionAuthority authority,
+            GenerationExecutionTransactionFence executionFence) {
+        super(dataSource);
+        this.authority = Objects.requireNonNull(authority);
+        this.executionFence = Objects.requireNonNull(executionFence);
+    }
+
+    @Override
+    public State reserve(GenerationLease lease, Draft draft, Instant now) {
+        Objects.requireNonNull(draft);
+        return current(lease, now, (connection, context) -> {
+            String target = target(context.job(), lease, draft);
+            var existing = find(connection, lease, draft.ordinal());
+            if (existing.isPresent()) {
+                State state = existing.orElseThrow();
+                if (!state.draft().equals(draft) || !state.targetUri().equals(target)) {
+                    throw new IllegalStateException("Multipart draft differs from original durable content");
+                }
+                return state;
+            }
+            long reserved = Math.addExact(reservedBytes(connection, lease), draft.sizeBytes());
+            context.contract().requireMultipartDraft(draft.sizeBytes(), reserved, context.maxSpillBytes());
+            try (var insert = connection.prepareStatement("""
+                    INSERT INTO artifact_multipart_transfers (tenant_id,job_id,page_id,fencing_token,object_ordinal,
+                        attempt_id,owner_epoch,execution_owner_id,execution_owner_incarnation,execution_owner_token,
+                        target_uri,content_sha256,size_bytes,phase,updated_at)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'RESERVED',?)
+                    """)) {
+                identity(insert, 1, lease, draft.ordinal());
+                int index = 6;
+                insert.setInt(index++, lease.attemptId());
+                insert.setLong(index++, lease.ownerEpoch());
+                var original = GenerationExecutionOwner.from(lease.executionAnchor());
+                insert.setString(index++, original.ownerId());
+                insert.setString(index++, original.ownerIncarnation());
+                insert.setLong(index++, original.fencingToken());
+                insert.setString(index++, target);
+                insert.setString(index++, draft.sha256());
+                insert.setLong(index++, draft.sizeBytes());
+                setInstant(insert, index, now);
+                insert.executeUpdate();
+            }
+            return new State(draft, target, Phase.RESERVED, Optional.empty(), 0, Optional.empty());
+        });
+    }
+
+    @Override
+    public State load(GenerationLease lease, int ordinal, Instant now) {
+        return current(lease, now, (connection, context) -> requireState(connection, lease, ordinal));
+    }
+
+    @Override
+    public State beginInitiation(GenerationLease lease, int ordinal, Instant now) {
+        return phase(lease, ordinal, now, Phase.RESERVED, Phase.INITIATING);
+    }
+
+    @Override
+    public State recordUpload(GenerationLease lease, int ordinal, String originalUploadId, Instant now) {
+        Objects.requireNonNull(originalUploadId);
+        return current(lease, now, (connection, context) -> {
+            var state = requireState(connection, lease, ordinal);
+            if (state.uploadId().filter(originalUploadId::equals).isPresent()) return state;
+            requirePhase(state, Phase.INITIATING);
+            return update(connection, lease, state, Phase.UPLOADING, Optional.of(originalUploadId), 0,
+                    Optional.empty(), now);
+        });
+    }
+
+    @Override
+    public State beginPart(GenerationLease lease, int ordinal, int part, Instant now) {
+        return current(lease, now, (connection, context) -> {
+            var state = requireState(connection, lease, ordinal);
+            requirePhase(state, Phase.UPLOADING);
+            if (part != state.acknowledgedParts() + 1 || part > state.draft().partCount()) {
+                throw new IllegalStateException("Multipart part differs from the next original window");
+            }
+            return updatePhase(connection, lease, state, Phase.PART_ISSUED, now);
+        });
+    }
+
+    @Override
+    public State recordPart(GenerationLease lease, int ordinal, String uploadId, Part original, Instant now) {
+        Objects.requireNonNull(original);
+        return current(lease, now, (connection, context) -> {
+            var state = requireState(connection, lease, ordinal);
+            requireUpload(state, uploadId);
+            if (original.number() <= state.acknowledgedParts()) {
+                if (!part(connection, lease, ordinal, original.number()).filter(original::equals).isPresent()) {
+                    throw new IllegalStateException("Multipart receipt differs from persisted original part");
+                }
+                return state;
+            }
+            requirePhase(state, Phase.PART_ISSUED);
+            if (original.number() != state.acknowledgedParts() + 1
+                    || original.sizeBytes() != state.draft().partSize(original.number())) {
+                throw new IllegalStateException("Multipart original part differs from its planned byte window");
+            }
+            try (var insert = connection.prepareStatement("""
+                    INSERT INTO artifact_multipart_parts (tenant_id,job_id,page_id,fencing_token,object_ordinal,
+                        part_number,size_bytes,etag) VALUES (?,?,?,?,?,?,?,?)
+                    """)) {
+                identity(insert, 1, lease, ordinal);
+                insert.setInt(6, original.number());
+                insert.setLong(7, original.sizeBytes());
+                insert.setString(8, original.etag());
+                insert.executeUpdate();
+            }
+            return update(connection, lease, state, Phase.UPLOADING, state.uploadId(), original.number(),
+                    Optional.empty(), now);
+        });
+    }
+
+    @Override
+    public List<Part> partsAfter(GenerationLease lease, int ordinal, int afterPart, Instant now) {
+        return current(lease, now, (connection, context) -> {
+            var state = requireState(connection, lease, ordinal);
+            if (afterPart < 0 || afterPart > state.acknowledgedParts()) {
+                throw new IllegalArgumentException("Multipart cursor is outside its original receipts");
+            }
+            var result = new ArrayList<Part>();
+            try (var select = connection.prepareStatement(
+                    "SELECT part_number,size_bytes,etag FROM artifact_multipart_parts WHERE " + IDENTITY
+                            + " AND part_number>? ORDER BY part_number LIMIT ?")) {
+                identity(select, 1, lease, ordinal);
+                select.setInt(6, afterPart);
+                select.setInt(7, MAX_PAGE);
+                try (var rows = select.executeQuery()) {
+                    while (rows.next()) {
+                        var part = new Part(rows.getInt(1), rows.getLong(2), rows.getString(3));
+                        if (part.number() != afterPart + result.size() + 1
+                                || part.sizeBytes() != state.draft().partSize(part.number())) {
+                            throw new IllegalStateException("Multipart original receipts are not contiguous");
+                        }
+                        result.add(part);
+                    }
+                }
+            }
+            if (result.size() != Math.min(MAX_PAGE, state.acknowledgedParts() - afterPart)) {
+                throw new IllegalStateException("Multipart durable receipt page is incomplete");
+            }
+            return List.copyOf(result);
+        });
+    }
+
+    @Override
+    public State beginCompletion(GenerationLease lease, int ordinal, Instant now) {
+        return current(lease, now, (connection, context) -> {
+            var state = requireState(connection, lease, ordinal);
+            requirePhase(state, Phase.UPLOADING);
+            if (state.acknowledgedParts() != state.draft().partCount()) {
+                throw new IllegalStateException("Multipart completion requires all original parts");
+            }
+            return updatePhase(connection, lease, state, Phase.COMPLETING, now);
+        });
+    }
+
+    @Override
+    public State recordCompletion(GenerationLease lease, int ordinal, String uploadId,
+            Completion original, Instant now) {
+        Objects.requireNonNull(original);
+        return current(lease, now, (connection, context) -> {
+            var state = requireState(connection, lease, ordinal);
+            requireUpload(state, uploadId);
+            if (state.completion().filter(original::equals).isPresent()) return state;
+            requirePhase(state, Phase.COMPLETING);
+            return update(connection, lease, state, Phase.COMPLETED, state.uploadId(),
+                    state.acknowledgedParts(), Optional.of(original), now);
+        });
+    }
+
+    @Override
+    public State beginAbort(GenerationLease lease, int ordinal, Instant now) {
+        return phase(lease, ordinal, now, Phase.UPLOADING, Phase.ABORTING);
+    }
+
+    @Override
+    public State recordAbort(GenerationLease lease, int ordinal, String uploadId, Instant now) {
+        return current(lease, now, (connection, context) -> {
+            var state = requireState(connection, lease, ordinal);
+            requireUpload(state, uploadId);
+            if (state.phase() == Phase.ABORTED) return state;
+            requirePhase(state, Phase.ABORTING);
+            return updatePhase(connection, lease, state, Phase.ABORTED, now);
+        });
+    }
+
+    private State phase(GenerationLease lease, int ordinal, Instant now, Phase before, Phase after) {
+        return current(lease, now, (connection, context) -> {
+            var state = requireState(connection, lease, ordinal);
+            requirePhase(state, before);
+            return updatePhase(connection, lease, state, after, now);
+        });
+    }
+
+    private static State updatePhase(Connection connection, GenerationLease lease, State state, Phase phase,
+            Instant now) throws SQLException {
+        return update(connection, lease, state, phase, state.uploadId(), state.acknowledgedParts(),
+                state.completion(), now);
+    }
+
+    private static State update(Connection connection, GenerationLease lease, State previous, Phase phase,
+            Optional<String> upload, int count, Optional<Completion> completion, Instant now) throws SQLException {
+        var state = new State(previous.draft(), previous.targetUri(), phase, upload, count, completion);
+        try (var statement = connection.prepareStatement(
+                "UPDATE artifact_multipart_transfers SET phase=?,upload_id=?,acknowledged_parts=?,"
+                        + "version_id=?,completion_etag=?,updated_at=? WHERE " + IDENTITY)) {
+            statement.setString(1, phase.name());
+            statement.setString(2, upload.orElse(null));
+            statement.setInt(3, count);
+            statement.setString(4, completion.map(Completion::versionId).orElse(null));
+            statement.setString(5, completion.map(Completion::etag).orElse(null));
+            setInstant(statement, 6, now);
+            identity(statement, 7, lease, state.draft().ordinal());
+            if (statement.executeUpdate() != 1) throw new IllegalStateException("Multipart receipt row disappeared");
+        }
+        return state;
+    }
+
+    private static State requireState(Connection connection, GenerationLease lease, int ordinal) throws SQLException {
+        return find(connection, lease, ordinal).orElseThrow(() ->
+                new IllegalStateException("Multipart artifact has no original reservation"));
+    }
+
+    private static Optional<State> find(Connection connection, GenerationLease lease, int ordinal) throws SQLException {
+        try (var select = connection.prepareStatement("""
+                SELECT target_uri,content_sha256,size_bytes,phase,upload_id,acknowledged_parts,
+                    version_id,completion_etag,attempt_id,owner_epoch,execution_owner_id,
+                    execution_owner_incarnation,execution_owner_token
+                FROM artifact_multipart_transfers WHERE
+                """ + IDENTITY)) {
+            identity(select, 1, lease, ordinal);
+            try (var row = select.executeQuery()) {
+                if (!row.next()) return Optional.empty();
+                var original = new GenerationExecutionOwner(row.getString("execution_owner_id"),
+                        row.getString("execution_owner_incarnation"), row.getLong("execution_owner_token"));
+                if (row.getInt(9) != lease.attemptId() || row.getLong(10) != lease.ownerEpoch()
+                        || !original.equals(GenerationExecutionOwner.from(lease.executionAnchor()))) {
+                    throw new IllegalStateException("Multipart reservation differs from its originally issued attempt");
+                }
+                String version = row.getString(7);
+                var completion = version == null ? Optional.<Completion>empty()
+                        : Optional.of(new Completion(version, row.getString(8)));
+                return Optional.of(new State(new Draft(ordinal, row.getString(2), row.getLong(3)),
+                        row.getString(1), Phase.valueOf(row.getString(4)), Optional.ofNullable(row.getString(5)),
+                        row.getInt(6), completion));
+            }
+        }
+    }
+
+    private static long reservedBytes(Connection connection, GenerationLease lease) throws SQLException {
+        try (var select = connection.prepareStatement("""
+                SELECT coalesce(sum(size_bytes),0) FROM artifact_multipart_transfers
+                WHERE tenant_id=? AND job_id=? AND page_id=? AND fencing_token=?
+                """)) {
+            select.setString(1, lease.tenantId());
+            select.setString(2, lease.jobId());
+            select.setString(3, lease.pageId());
+            select.setLong(4, lease.fencingToken());
+            try (var row = select.executeQuery()) {
+                if (!row.next()) throw new IllegalStateException("Multipart reservation sum is absent");
+                return row.getLong(1);
+            }
+        }
+    }
+
+    private static Optional<Part> part(Connection connection, GenerationLease lease, int ordinal, int number)
+            throws SQLException {
+        try (var select = connection.prepareStatement(
+                "SELECT size_bytes,etag FROM artifact_multipart_parts WHERE " + IDENTITY + " AND part_number=?")) {
+            identity(select, 1, lease, ordinal);
+            select.setInt(6, number);
+            try (var row = select.executeQuery()) {
+                return row.next() ? Optional.of(new Part(number, row.getLong(1), row.getString(2))) : Optional.empty();
+            }
+        }
+    }
+
+    private static void identity(PreparedStatement statement, int start, GenerationLease lease, int ordinal)
+            throws SQLException {
+        statement.setString(start, lease.tenantId());
+        statement.setString(start + 1, lease.jobId());
+        statement.setString(start + 2, lease.pageId());
+        statement.setLong(start + 3, lease.fencingToken());
+        statement.setInt(start + 4, ordinal);
+    }
+
+    private static void requirePhase(State state, Phase expected) {
+        if (state.phase() != expected) throw new IllegalStateException("Multipart phase is " + state.phase());
+    }
+
+    private static void requireUpload(State state, String uploadId) {
+        Objects.requireNonNull(uploadId);
+        if (!state.uploadId().filter(uploadId::equals).isPresent()) {
+            throw new IllegalStateException("Multipart ACK differs from original upload");
+        }
+    }
+
+    private <T> T current(GenerationLease lease, Instant now, JournalWork<T> work) {
+        Objects.requireNonNull(lease);
+        Objects.requireNonNull(now);
+        return inTransaction("record original generation multipart evidence", connection -> {
+            var current = PostgresCurrentGenerationAuthority.resolve(authority, executionFence, connection,
+                    lease.tenantId(), lease.jobId(), GenerationExecutionOwner.from(lease.executionAnchor()));
+            var job = findJob(connection, lease.tenantId(), lease.jobId(), true).orElseThrow();
+            var page = PostgresGenerationPageSelection.findPage(
+                    connection, lease.tenantId(), lease.jobId(), lease.pageId(), true).orElseThrow();
+            PostgresGenerationStageExecutionStore.requireIssuedLease(page, lease, now);
+            if (job.state() != GenerationJobState.RUNNING || lease.kind() != GenerationPageKind.RELATIONAL_PARTITION) {
+                throw new IllegalStateException("Multipart journal requires an issued ordered tabular generation page");
+            }
+            var stage = current.dispatchSpec().stageGraph().requireStage(lease.stageId());
+            var contract = TabularOutputCohortContract.fromFrozenStage(stage, job.artifactId(),
+                    job.stagingGeneration(), job.sourceId(), job.sourceSnapshot()).orElseThrow();
+            contract.requireJob(job);
+            return work.execute(connection, new Current(job, contract, current.dispatchSpec().maxSpillBytes()));
+        });
+    }
+
+    private static String target(GenerationJob job, GenerationLease lease, Draft draft) {
+        // Same physical layout as Native ArtifactBuildOperator and ArtifactObjectDraft.
+        String staging = job.stagingUri().endsWith("/") ? job.stagingUri() : job.stagingUri() + "/";
+        String attempt = Sha256Digests.sha256Hex(
+                (lease.pageId() + ":" + lease.fencingToken()).getBytes(StandardCharsets.UTF_8));
+        String target = staging + "attempt-" + attempt + "/chunk-" + draft.ordinal()
+                + "/TABULAR_DATA-" + draft.sha256() + ".bin";
+        if (target.length() > MAX_TARGET_URI_LENGTH) {
+            throw new IllegalArgumentException("Multipart target exceeds URI limit");
+        }
+        return target;
+    }
+
+    private record Current(GenerationJob job, TabularOutputCohortContract contract, long maxSpillBytes) {}
+
+    @FunctionalInterface
+    private interface JournalWork<T> {
+        T execute(Connection connection, Current context) throws SQLException;
+    }
+}

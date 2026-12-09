@@ -157,6 +157,15 @@ public final class TabularOutputCohortContract {
         }
     }
 
+    /** Bounded private multipart metadata must retain the original ordered write allowance. */
+    public void requireMultipartDraft(long chunkBytes, long reservedBytes, long maxSpillBytes) {
+        if (ArtifactStorageAuthorityContract.qualifiedVersionProvider(authority).isEmpty()
+                || chunkBytes <= 0 || chunkBytes > MAX_CHUNK_BYTES || reservedBytes < chunkBytes
+                || reservedBytes > maxWriteBytes || reservedBytes > maxSpillBytes) {
+            throw invalid("Multipart draft exceeds its frozen versioned chunk or aggregate allowance");
+        }
+    }
+
     /** One successful work page commits exactly one complete ordinal-dense cohort, never a partial report. */
     public void requireOutputs(String workUnitId, List<GenerationOutput> outputs) {
         if (outputs.isEmpty() || outputs.size() > MAX_CHUNKS_PER_PAGE) {
