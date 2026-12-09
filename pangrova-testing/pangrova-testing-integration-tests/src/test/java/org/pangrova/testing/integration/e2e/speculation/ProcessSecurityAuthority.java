@@ -42,8 +42,8 @@ final class ProcessSecurityAuthority implements AutoCloseable {
     static final String USER = "spec_user";
     static final String PASSWORD = "spéc:process-password";
     static final String TENANT = "spec-process-tenant";
+    // Migrations own fixed schemas (materialization, cdc, ...), so isolation is a whole database.
     private final String schema = "spec_" + UUID.randomUUID().toString().replace("-", "");
-    private final boolean isolatedDatabase;
     private final boolean isolatedServer;
     private final Network network;
     private PostgreSQLContainer<?> ownedPostgres;
@@ -58,13 +58,8 @@ final class ProcessSecurityAuthority implements AutoCloseable {
         this(network, false);
     }
 
-    ProcessSecurityAuthority(Network network, boolean isolatedDatabase) {
-        this(network, isolatedDatabase, false);
-    }
-
-    ProcessSecurityAuthority(Network network, boolean isolatedDatabase, boolean isolatedServer) {
+    ProcessSecurityAuthority(Network network, boolean isolatedServer) {
         this.network = network;
-        this.isolatedDatabase = isolatedDatabase;
         this.isolatedServer = isolatedServer;
         ldap = new GenericContainer<>(DockerImageName.parse("osixia/openldap:1.5.0"))
                 .withNetwork(network).withNetworkAliases("spec-directory").withExposedPorts(389)
@@ -123,13 +118,13 @@ final class ProcessSecurityAuthority implements AutoCloseable {
     }
 
     String hostJdbcUrl() {
-        String url = postgres().getJdbcUrl();
-        if (isolatedDatabase) return url.replaceFirst("/[^/?]+(?=\\?|$)", "/" + schema);
+        String url = postgres().getJdbcUrl().replaceFirst("/[^/?]+(?=\\?|$)", "/" + schema);
         return url + (url.contains("?") ? "&" : "?") + "currentSchema=" + schema;
     }
     String processJdbcUrl() {
-        return "jdbc:postgresql://host.testcontainers.internal:" + postgres().getMappedPort(5432)
-                + (isolatedDatabase ? "/" + schema : "/pangrova_meta?currentSchema=" + schema);
+        String url = "jdbc:postgresql://host.testcontainers.internal:" + postgres().getMappedPort(5432)
+                + "/" + schema;
+        return url + "?currentSchema=" + schema;
     }
     int postgresPort() { return postgres().getMappedPort(5432); }
 
@@ -137,12 +132,15 @@ final class ProcessSecurityAuthority implements AutoCloseable {
         var postgres = postgres();
         try (var connection = DriverManager.getConnection(postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
              var statement = connection.createStatement()) {
-            statement.execute((isolatedDatabase ? "CREATE DATABASE " : "CREATE SCHEMA ") + schema);
+            statement.execute("CREATE DATABASE " + schema);
             storageCreated = true;
         }
         dataSource.setURL(hostJdbcUrl());
         dataSource.setUser(postgres.getUsername());
         dataSource.setPassword(postgres.getPassword());
+        try (var connection = dataSource.getConnection(); var statement = connection.createStatement()) {
+            statement.execute("CREATE SCHEMA " + schema);
+        }
         SchemaMigrationRunner.migrate(dataSource);
         initializePermissions();
     }
@@ -188,8 +186,7 @@ final class ProcessSecurityAuthority implements AutoCloseable {
                 try (var connection = DriverManager.getConnection(
                         postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
                      var statement = connection.createStatement()) {
-                    String drop = isolatedDatabase ? "DROP DATABASE " + schema : "DROP SCHEMA " + schema + " CASCADE";
-                    statement.execute(drop);
+                    statement.execute("DROP DATABASE " + schema + " WITH (FORCE)");
                     storageCreated = false;
                 }
             }

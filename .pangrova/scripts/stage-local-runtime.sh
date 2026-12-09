@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+# Usage: stage-local-runtime.sh <Release-native-build-dir> <empty-stage-dir> [--skip-maven]
+#
+# Freeze the packaged role classpaths, the classifier Native bundle and its SHA-256 manifest
+# from this workstation instead of from a production image. The layout and inventory order are
+# identical to stage-production-regression-native.sh so the independent-process E2E consumers
+# (LocalRuntimeArtifacts) verify local evidence with the same rules.
+set -euo pipefail
+export LC_ALL=C
+
+die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+[[ $# -ge 2 && $# -le 3 ]] || die "Usage: $0 <Release-native-build-dir> <empty-stage-dir> [--skip-maven]"
+resolve() { [[ -d "$1" ]] && (cd "$1" && pwd) || { printf 'ERROR: Missing directory: %s\n' "$1" >&2; return 1; }; }
+build_dir="$(resolve "${1%/}")"
+stage="$(resolve "${2%/}")"
+skip_maven="${3:-}"
+[[ "$skip_maven" == "" || "$skip_maven" == --skip-maven ]] || die "Unknown argument: $skip_maven"
+
+case "$(uname -s)" in
+    Darwin) resource_os=osx; library_suffix=dylib ;;
+    Linux) resource_os=linux; library_suffix=so ;;
+    *) die "Unsupported platform: $(uname -s)" ;;
+esac
+case "$(uname -m)" in
+    arm64|aarch64) resource_arch=aarch64; classifier_arch=aarch_64 ;;
+    x86_64|amd64) resource_arch=x86_64; classifier_arch=x86_64 ;;
+    *) die "Unsupported architecture: $(uname -m)" ;;
+esac
+classifier="${resource_os}-${classifier_arch}"
+library="libpangrova_native.${library_suffix}"
+native_library="$build_dir/$library"
+native_entry="META-INF/native/${resource_os}/${resource_arch}/${library}"
+
+[[ -f "$native_library" ]] || die "Missing Native library: $native_library"
+grep -Fx 'CMAKE_BUILD_TYPE:STRING=Release' "$build_dir/CMakeCache.txt" >/dev/null \
+    || die "The Native build directory is not a Release CMake build"
+[[ -d "$stage" && -z "$(find "$stage" -mindepth 1 -maxdepth 1 -print -quit)" ]] \
+    || die "Stage directory must exist and be empty: $stage"
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+cd "$root"
+maven_python="${PANGROVA_FUNCTION_CONTRACT_PYTHON:-python3.12}"
+
+if [[ "$skip_maven" != --skip-maven ]]; then
+    echo "Building the ${classifier} Native classifier bundle"
+    mvn -B -q -pl pangrova-native-bundle -am package -DskipTests \
+        -Dpangrova.function-contract.python="$maven_python" \
+        -Dnative.platform.classifier="$classifier" \
+        -Dnative.resource.os="$resource_os" -Dnative.resource.arch="$resource_arch" \
+        -Dnative.resource.dir="$build_dir" -Dnative.library.path="$native_library"
+    bundle_target=($(ls pangrova-native-bundle/target/pangrova-native-bundle-*-"$classifier".jar))
+    [[ ${#bundle_target[@]} -eq 1 ]] || die "Expected exactly one ${classifier} classifier bundle"
+    bundle="${bundle_target[0]}"
+    mvn -B -q install:install-file -Dfile="$bundle" -DpomFile=pangrova-native-bundle/pom.xml \
+        -Dclassifier="$classifier" -Dpackaging=jar
+    echo "Installing the Native-runtime role reactor"
+    mvn -B -q -Pnative-runtime -DskipTests \
+        -Dpangrova.function-contract.python="$maven_python" \
+        -pl pangrova-standalone,pangrova-client/pangrova-client-cli,pangrova-shuffle/pangrova-shuffle-service,pangrova-connector/pangrova-connector-iceberg,pangrova-connector/pangrova-connector-paimon,pangrova-connector/pangrova-connector-lance,'!pangrova-native-bundle' \
+        -am install
+fi
+
+mkdir -p "$stage/lib" "$stage/cli" "$stage/shuffle"
+python3 deploy/docker/stage-role-classpaths.py . "$stage/lib"
+cli_exec=("$root"/pangrova-client/pangrova-client-cli/target/pangrova-client-cli-*-exec.jar)
+shuffle_exec=("$root"/pangrova-shuffle/pangrova-shuffle-service/target/pangrova-shuffle-service-*-exec.jar)
+[[ ${#cli_exec[@]} -eq 1 && ${#shuffle_exec[@]} -eq 1 ]] || die "Missing the CLI or Shuffle executable"
+cp "${cli_exec[0]}" "$stage/cli/"
+cp "${shuffle_exec[0]}" "$stage/shuffle/"
+
+bundle_name="$(basename "$root"/pangrova-native-bundle/target/pangrova-native-bundle-*-"$classifier".jar)"
+[[ -f "$stage/lib/$bundle_name" && -f "$stage/lib/worker/$bundle_name" ]] \
+    || die "The ${classifier} classifier is absent from the staged role classpaths"
+native_sha="$(python3 - "$stage/lib/$bundle_name" "$native_entry" <<'PY'
+import hashlib, sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as bundle:
+    print(hashlib.sha256(bundle.read(sys.argv[2])).hexdigest())
+PY
+)"
+expected_sha="$(python3 - "$native_library" <<'PY'
+import hashlib, sys
+print(hashlib.sha256(open(sys.argv[1], 'rb').read()).hexdigest())
+PY
+)"
+[[ "$native_sha" == "$expected_sha" ]] \
+    || die "Staged classifier JNI differs from the Release Native library"
+
+python3 - "$stage" <<'PY'
+import hashlib
+import sys
+from pathlib import Path
+
+stage = Path(sys.argv[1]).resolve()
+inventory = []
+
+
+def frozen(directory):
+    return sorted(directory.glob("*.jar")) if directory.is_dir() else []
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+cli = frozen(stage / "cli")
+if len(cli) != 1:
+    raise SystemExit("Stage must contain exactly one CLI executable")
+inventory.extend(cli)
+inventory.extend(frozen(stage / "lib"))
+for role in ("coordinator", "worker"):
+    role_dir = stage / "lib" / role
+    jars = frozen(role_dir)
+    listed = [role_dir / name for name in (role_dir / "classpath.list").read_text().split()]
+    if sorted(listed) != jars or len(set(listed)) != len(listed):
+        raise SystemExit(f"Role classpath differs from its inventory: {role}")
+    inventory.append(role_dir / "classpath.list")
+    inventory.extend(jars)
+inventory.extend(frozen(stage / "shuffle"))
+manifest = stage / "runtime.sha256"
+manifest.write_text("".join(f"{digest(path)}  {path.relative_to(stage)}\n" for path in inventory))
+PY
+
+cat <<EOF
+Frozen local runtime staged in: $stage
+Native library SHA-256: $expected_sha
+Run the independent-process suites with:
+  -Dpangrova.e2e.local.lib-dir="$stage/lib" \
+  -Dpangrova.e2e.local.native-lib="$native_library" \
+  -Dpangrova.e2e.local.jar-manifest="$stage/runtime.sha256"
+EOF

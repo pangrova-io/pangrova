@@ -68,6 +68,27 @@ Daily tests exclude native-required, routing-integration, performance and E2E.
 Full regression includes them but excludes native-runtime-owner selections,
 which run separately in isolated JVMs. Check actual counts and assumptions.
 
+### Independent-process suites
+
+The `e2e` suites under `…integration.e2e.speculation` launch real Coordinator,
+Worker and CLI JVMs from a frozen runtime stage instead of the test classpath, so
+they verify packaged classpaths, service discovery and the shipped JNI resource.
+CI stages that layout from the production image with
+`.pangrova/scripts/stage-production-regression-native.sh`, which requires Linux
+x86_64. Locally, build the same layout from this workstation with:
+
+```bash
+mkdir -p /tmp/pangrova-runtime
+.pangrova/scripts/stage-local-runtime.sh pangrova-worker-native/build /tmp/pangrova-runtime
+```
+
+The script needs a Release CMake build directory and prints the three
+`-Dpangrova.e2e.local.*` properties that the suites require. Pass the AI fixture
+image ID and `-Dpangrova.e2e.excludedGroups=` as the other E2E suites do. The
+consumer re-verifies the frozen JAR manifest, the ordered role classpaths and
+that every staged JNI entry matches the Release library byte for byte, so a
+stale stage fails instead of testing old code.
+
 ## 5. Reference checks and performance
 
 The current operator-fuzzer script generates DuckDB reference results; that

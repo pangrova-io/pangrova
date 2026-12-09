@@ -185,9 +185,9 @@ final class IndependentLocalProcesses implements AutoCloseable {
             createdWarehouse = Files.createDirectory(workspace.resolve("warehouse"));
             if (ownsSecurity) {
                 // CDC asserts exact statement counts. PostgreSQL's statistics are server-wide,
-                // so other test schemas can otherwise evict the observations between reads.
+                // so an otherwise shared container can still evict the observations between reads.
                 createdSecurity = new ProcessSecurityAuthority(
-                        SharedTestContainers.NETWORK, shuffleMode == ShuffleMode.REMOTE, cdcKafkaBootstrap != null);
+                        SharedTestContainers.NETWORK, cdcKafkaBootstrap != null);
             }
             createdReports = new ProcessStatusReportRelay();
             if (ownsSecurity) createdTls = new TestTlsAuthority(workspace);
