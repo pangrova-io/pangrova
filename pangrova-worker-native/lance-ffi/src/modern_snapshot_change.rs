@@ -254,6 +254,85 @@ pub(crate) fn prepare_field_project(
     Ok(candidate)
 }
 
+/// Prepare one newly allocated nullable scalar on an already accepted V2.2
+/// stable snapshot. Lance 15's metadata-only AllNulls path is a schema merge
+/// over the unchanged fragments, not a Project or a data-file rewrite.
+/// The caller must still separately own the durable field allocation and CAS
+/// publication. This private core does not expose another Native ABI.
+#[cfg(feature = "schema-project")]
+#[cfg_attr(not(feature = "qualification"), allow(dead_code))]
+pub(crate) fn prepare_nullable_field(
+    original: &Manifest,
+    source_manifest_sha256: [u8; 32],
+    field: &arrow_schema::Field,
+    allocated_field_id: i32,
+    intent_id: &str,
+    transaction_id: Uuid,
+    timestamp_nanos: u128,
+    metadata_budget: u64,
+) -> Result<PreparedSnapshotChange> {
+    use lance_core::datatypes::Schema;
+    use lance_file::version::ConcreteFileVersion;
+
+    let expected_id = original.max_field_id().checked_add(1)
+        .ok_or_else(|| invalid("Nullable-field allocation exhausted persistent field identities"))?;
+    if !original.uses_non_reusable_field_ids()
+        || original.max_allocated_field_id.is_none()
+        || original.data_storage_format.lance_file_format() != ConcreteFileVersion::V2_2
+        || original.has_managed_blobs()
+        || !original.base_paths.is_empty()
+        || original.fragments.iter().any(|fragment| !fragment.overlays.is_empty())
+        || allocated_field_id != expected_id
+        || !field.is_nullable()
+        || field.name().is_empty()
+        || field.name().len() > 1024
+        || !field.metadata().is_empty()
+        || original.schema.fields.iter().any(|item| item.name.eq_ignore_ascii_case(field.name()))
+    {
+        return Err(invalid("Nullable-field addition requires its original non-reusable SDK schema and allocation"));
+    }
+    let arrow = arrow_schema::Schema::new(vec![field.clone()]);
+    let incoming = Schema::try_from(&arrow)?;
+    incoming.validate_writable()?;
+    let added = incoming.fields.first()
+        .ok_or_else(|| invalid("Nullable-field addition lacks its scalar schema"))?;
+    if !added.children.is_empty() || added.dictionary.is_some()
+        || added.is_blob() || added.is_packed_struct()
+    {
+        return Err(invalid("Nullable-field addition requires one ordinary top-level scalar"));
+    }
+
+    // Use the official schema merge and allocation rule of NewColumnTransform::AllNulls.
+    let mut schema = original.schema.merge(&arrow)?;
+    schema.try_set_field_id(Some(original.max_field_id()))?;
+    schema.validate_writable()?;
+    if schema.fields.len() != original.schema.fields.len() + 1
+        || schema.fields[..original.schema.fields.len()] != original.schema.fields[..]
+        || schema.metadata != original.schema.metadata
+        || schema.fields.last().is_none_or(|item| {
+            item.id != allocated_field_id || item.name.as_str() != field.name().as_str() || !item.nullable
+        })
+    {
+        return Err(invalid("SDK nullable-field merge differs from its admitted allocation"));
+    }
+
+    let candidate = build_ordinary_change_with_mark(original, source_manifest_sha256,
+        Operation::Merge {
+            fragments: original.fragments.as_ref().clone(),
+            schema: schema.clone(),
+            preserves_nullability: true,
+        }, Some(allocated_field_id), intent_id, transaction_id, timestamp_nanos, metadata_budget)?;
+    if candidate.manifest.schema.fields != schema.fields
+        || candidate.manifest.schema.metadata != schema.metadata
+        || candidate.manifest.fragments != original.fragments
+        || candidate.manifest.next_row_id != original.next_row_id
+        || candidate.manifest.max_fragment_id != original.max_fragment_id
+    {
+        return Err(invalid("SDK nullable-field addition changed unrelated ordinary carriers or row identity"));
+    }
+    Ok(candidate)
+}
+
 /// Build one ordinary stable-row candidate with the same inherited authority
 /// semantics for metadata projects and append. The original manifest is
 /// exact and already admitted by the caller. This function performs no CAS,

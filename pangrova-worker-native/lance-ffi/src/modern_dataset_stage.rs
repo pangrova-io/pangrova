@@ -403,7 +403,7 @@ mod tests {
     use crate::{control_metadata::observe, physical_file::{self, METADATA_BUDGET}};
 
     #[test]
-    fn creates_real_v22_candidate_with_stable_ids_and_empty_schema() {
+    fn creates_real_v22_candidates_with_stable_ids_empty_schema_and_nullable_evolution() {
         tokio::runtime::Builder::new_multi_thread().worker_threads(2)
             .enable_all().build().unwrap().block_on(async {
             let schema = Arc::new(ArrowSchema::new(vec![
@@ -460,6 +460,7 @@ mod tests {
                 assert_eq!(reopened.next_row_id, prepared.manifest.next_row_id);
                 assert_eq!(ArrowSchema::from(&reopened.schema), *schema);
                 if let Some(output) = output {
+                    qualify_nullable_field_add(&sdk, &location, &reopened, &root, &output).await;
                     let reader = physical_file::open_exact_file(output,
                         ConcreteFileVersion::V2_2, 3, None, METADATA_BUDGET).await.unwrap();
                     let mut rows = physical_file::read_projected(&reader, &["id", "label"], 0..3, 2).await.unwrap();
@@ -474,6 +475,84 @@ mod tests {
             }
         });
     }
+    async fn qualify_nullable_field_add(
+        sdk: &LanceStore, initial_path: &Path, initial: &Manifest, root: &Path, data: &ExactObject,
+    ) {
+        use crate::{
+            accepted_objects::{AcceptedObjects, SnapshotAuthority},
+            modern_snapshot_change::{build_ordinary_change, prepare_nullable_field, PreparedSnapshotChange},
+            row_lineage::StableRowScope,
+            schema_projection::read_visible_projection,
+        };
+        use arrow_array::Array;
+
+        async fn persist_candidate(
+            sdk: &LanceStore, path: &Path, prepared: PreparedSnapshotChange,
+        ) -> (Manifest, [u8; 32]) {
+            let frozen = prepared.freeze_candidate(&std::env::temp_dir(), METADATA_BUDGET).await.unwrap();
+            let txn_path = Path::from(format!("_transactions/{}", frozen.transaction_file));
+            sdk.inner.put(&txn_path, frozen.transaction_bytes.clone().into()).await.unwrap();
+            assert_eq!(<[u8; 32]>::from(sha2::Sha256::digest(
+                sdk.inner.get(&txn_path).await.unwrap().bytes().await.unwrap())),
+                frozen.transaction_sha256);
+            sdk.inner.put(path, frozen.manifest_bytes.into()).await.unwrap();
+            let receipt = observe(sdk.inner.as_ref(), path, None).await.unwrap();
+            let size = receipt.size;
+            let actual = sdk.inner.get(path).await.unwrap().bytes().await.unwrap();
+            let digest = <[u8; 32]>::from(sha2::Sha256::digest(&actual));
+            assert_eq!(digest, frozen.candidate_manifest_sha256);
+            let reopened = lance_table::io::manifest::read_manifest(sdk, path, Some(size)).await.unwrap();
+            assert_eq!(reopened.version, frozen.version);
+            (reopened, digest)
+        }
+
+        // Actual initial SDK creation allocated non-reusable persistent IDs.
+        // Remove one column and then add the same name with a different type;
+        // the old carrier must never supply the new logical field.
+        let original_bytes = sdk.inner.get(initial_path).await.unwrap().bytes().await.unwrap();
+        let original_sha = <[u8; 32]>::from(sha2::Sha256::digest(&original_bytes));
+        let old_label = initial.schema.fields.iter().find(|field| field.name == "label").unwrap().id;
+        let mut dropped_schema = initial.schema.clone();
+        dropped_schema.fields.retain(|field| field.name != "label");
+        let drop = build_ordinary_change(initial, original_sha,
+            Operation::Project { schema: dropped_schema, preserves_nullability: true },
+            &"f".repeat(64), Uuid::new_v4(), initial.timestamp_nanos + 1, METADATA_BUDGET).unwrap();
+        let drop_path = root.clone().join("dropped-candidate.manifest");
+        let (dropped, drop_sha) = persist_candidate(sdk, &drop_path, drop).await;
+        assert_eq!(dropped.max_allocated_field_id, initial.max_allocated_field_id);
+        assert_eq!(dropped.fragments, initial.fragments);
+        let allocated = dropped.max_field_id() + 1;
+        assert!(allocated > old_label);
+        let addition = prepare_nullable_field(&dropped, drop_sha,
+            &Field::new("label", DataType::Int64, true), allocated, &"e".repeat(64),
+            Uuid::new_v4(), dropped.timestamp_nanos + 1, METADATA_BUDGET).unwrap();
+        assert!(matches!(&addition.transaction.operation, Operation::Merge { .. }));
+        let added_path = root.clone().join("nullable-field-candidate.manifest");
+        let (added, added_sha) = persist_candidate(sdk, &added_path, addition).await;
+        assert_eq!(added.max_allocated_field_id, Some(allocated));
+        assert_eq!(added.fragments, initial.fragments);
+        assert_eq!(added.next_row_id, initial.next_row_id);
+        assert_eq!(added.schema.fields.last().unwrap().id, allocated);
+
+        // Read the real unchanged carrier through the same exact retained
+        // projection path (new typed nulls, old physical IDs and row lineage).
+        let objects = AcceptedObjects {
+            authority: SnapshotAuthority::verified(added_path, added.version,
+                added_sha.iter().map(|byte| format!("{byte:02x}")).collect::<String>()),
+            base_roots: [(None, root.clone())].into_iter().collect(),
+            receipts: [((None, data.location().clone()), data.clone())].into_iter().collect(),
+        };
+        let scope = StableRowScope::from_manifest("nullable-field-add".to_owned(), &added,
+            &objects, 3, METADATA_BUDGET).await.unwrap();
+        let selected = [2, 0, 1].into_iter().map(|id| scope.resolve(id).unwrap()).collect::<Vec<_>>();
+        let decoded = read_visible_projection(&added, &objects, &selected, &["label", "id"],
+            METADATA_BUDGET, METADATA_BUDGET as usize).await.unwrap();
+        assert_eq!(decoded.column(0).data_type(), &DataType::Int64);
+        assert_eq!(decoded.column(0).null_count(), 3);
+        let ids = decoded.column(1).as_any().downcast_ref::<Int32Array>().unwrap();
+        assert_eq!(ids.iter().collect::<Vec<_>>(), vec![Some(30), Some(10), Some(20)]);
+    }
+
     #[test]
     fn assembles_multiple_closed_files_in_attempt_order_without_row_materialization() {
         tokio::runtime::Builder::new_multi_thread()
