@@ -1,6 +1,8 @@
 package org.pangrova.testing.integration.e2e.read;
 
 import org.pangrova.types.value.TypedRow;
+import org.pangrova.parser.format.AstPrinter;
+import org.pangrova.parser.syntax.AntlrSqlParser;
 import org.pangrova.query.api.enums.QueryState;
 import org.pangrova.testing.integration.e2e.SqlE2ETestBase;
 import org.pangrova.testing.integration.e2e.config.ConnectorTestConfig;
@@ -202,6 +204,21 @@ class ConstantQueryE2ETest extends SqlE2ETestBase {
             assertThat(row.getDouble("scalar_value")).isEqualTo(3.25);
             assertThat(row.getDouble("array_value")).isEqualTo(2.0);
             assertThat(row.getDouble("nested_value")).isEqualTo(2.0);
+        });
+    }
+
+    @Test
+    @DisplayName("Canonical ARRAY and MAP subscript SQL keeps values through Native transport")
+    void canonicalCollectionSubscriptsRetainValuesThroughTransport() {
+        String sql = "SELECT ARRAY[ARRAY[1,2],ARRAY[3,4]][2][1] AS nested_item,"
+                + " MAP['host','local','mode','batch']['mode'] AS mode_value,"
+                + " (CASE WHEN TRUE THEN ARRAY[10,20] ELSE ARRAY[30,40] END)[2] AS chosen_item";
+        String normalized = new AstPrinter().print(new AntlrSqlParser().parse(sql));
+        List<TypedRow> rows = sqlRunner.execute(normalized);
+        assertThat(rows).singleElement().satisfies(row -> {
+            assertThat(row.getInt("nested_item")).isEqualTo(3);
+            assertThat(row.getString("mode_value")).isEqualTo("batch");
+            assertThat(row.getInt("chosen_item")).isEqualTo(20);
         });
     }
 

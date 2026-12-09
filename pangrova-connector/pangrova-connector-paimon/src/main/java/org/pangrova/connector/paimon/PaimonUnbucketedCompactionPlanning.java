@@ -58,17 +58,29 @@ final class PaimonUnbucketedCompactionPlanning {
                 cohort.clear();
                 files = 0;
             }
-            cohort.add(entry.getKey());
+            cohort.add(entry.getKey().partition);
             files += count;
         }
         if (!cohort.isEmpty()) appendCohort(table, cohort, files, tasks);
         return List.copyOf(tasks);
     }
 
+    /** One detached SDK partition and its exact unsigned comparison bytes. */
+    private static final class OrderedPartition {
+        private final BinaryRow partition;
+        private final byte[] encoded;
+
+        private OrderedPartition(BinaryRow partition) {
+            this.partition = partition.copy();
+            this.encoded = this.partition.toBytes();
+        }
+    }
+
     /** Counts live immutable SDK metadata only, never physical directory contents. */
-    private static Map<BinaryRow, Integer> countPartitions(FileStoreTable table, Snapshot original, int limit) {
-        Map<BinaryRow, Integer> counts = new TreeMap<>(
-                (left, right) -> Arrays.compareUnsigned(left.toBytes(), right.toBytes()));
+    private static Map<OrderedPartition, Integer> countPartitions(
+            FileStoreTable table, Snapshot original, int limit) {
+        Map<OrderedPartition, Integer> counts = new TreeMap<>(
+                (left, right) -> Arrays.compareUnsigned(left.encoded, right.encoded));
         var entries = table.store().newScan().withSnapshot(original).withKind(ScanMode.ALL).readFileIterator();
         int total = 0;
         while (entries.hasNext()) {
@@ -79,7 +91,7 @@ final class PaimonUnbucketedCompactionPlanning {
             if (++total > MAX_FALLBACK_FILES) {
                 throw new UnsupportedOperationException("Unbucketed COMPACT exceeds bounded partition planning");
             }
-            if (counts.merge(entry.partition().copy(), 1, Math::addExact) > limit) {
+            if (counts.merge(new OrderedPartition(entry.partition()), 1, Math::addExact) > limit) {
                 throw new UnsupportedOperationException("Unbucketed COMPACT partition exceeds one SDK planning batch");
             }
         }

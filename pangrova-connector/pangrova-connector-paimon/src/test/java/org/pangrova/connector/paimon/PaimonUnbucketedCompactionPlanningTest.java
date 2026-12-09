@@ -25,6 +25,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Supplier;
+import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -46,12 +47,26 @@ class PaimonUnbucketedCompactionPlanningTest {
         verify(directory, localCatalogs(directory), 6);
     }
 
+    @Test
+    void manyOriginalPartitionsRemainOneAtomicCompaction() throws Exception {
+        verify(directory, localCatalogs(directory), 16, manyRegions());
+    }
+
+    static List<String> manyRegions() {
+        return IntStream.range(0, 64).mapToObj(i -> "region-" + (63 - i) + "-partition").toList();
+    }
+
     private static Supplier<Catalog> localCatalogs(java.nio.file.Path directory) {
         var warehouse = new Path(directory.resolve("warehouse").toString());
         return () -> new FileSystemCatalog(new LocalFileIO(), warehouse);
     }
 
     static void verify(java.nio.file.Path directory, Supplier<Catalog> catalogs, int limit) throws Exception {
+        verify(directory, catalogs, limit, List.of("east", "west", "north"));
+    }
+
+    static void verify(java.nio.file.Path directory, Supplier<Catalog> catalogs, int limit,
+            List<String> regions) throws Exception {
         var id = Identifier.create("db", "partitioned");
         try (var catalog = catalogs.get()) {
             catalog.createDatabase("db", true);
@@ -62,22 +77,24 @@ class PaimonUnbucketedCompactionPlanningTest {
                     .option(CoreOptions.COMPACTION_MIN_FILE_NUM.key(), "2").build(), false);
             try (var initialCatalog = catalogs.get()) {
                 var table = (FileStoreTable) initialCatalog.getTable(id);
-                append(table, directory, 0);
-                append(table, directory, 1);
-                verifyPublished(catalogs, id, table, limit);
+                append(table, directory, 0, regions);
+                append(table, directory, 1, regions);
+                verifyPublished(catalogs, id, table, limit, regions.size());
             }
         }
     }
 
-    private static void verifyPublished(Supplier<Catalog> catalogs, Identifier id, FileStoreTable table, int limit) throws Exception {
+    private static void verifyPublished(Supplier<Catalog> catalogs, Identifier id,
+            FileStoreTable table, int limit, int partitions) throws Exception {
+        long inputFiles = 2L * partitions;
         var source = table.snapshotManager().latestSnapshot();
-        assertThat(fileCount(table, source)).isEqualTo(6);
+        assertThat(fileCount(table, source)).isEqualTo(inputFiles);
         var originalRows = rows(table);
-        assertThat(originalRows).hasSize(6);
+        assertThat(originalRows).hasSize(Math.toIntExact(inputFiles));
 
         var first = new AppendCompactCoordinator(table, false);
         first.run();
-        assertThat(first.batchRemainFiles()).isEqualTo(limit < 6);
+        assertThat(first.batchRemainFiles()).isEqualTo(limit < inputFiles);
         var run = new ConnectorMaintenanceRun(UUID.randomUUID(), UUID.randomUUID(), "owner", 1,
                 PaimonReadBinder.version(table, source).token());
         var arguments = Map.of("arg0", "db.partitioned");
@@ -85,18 +102,18 @@ class PaimonUnbucketedCompactionPlanningTest {
             var result = new PaimonMetadata(owner, "partition_fixture", new PaimonSplitRegistry())
                     .executeCompaction(null, arguments, run).get(0);
             assertThat(result.getString("compaction_observation")).isEqualTo("COMMITTED");
-            assertThat(result.getLong("planned_buckets")).isEqualTo(3L);
+            assertThat(result.getLong("planned_buckets")).isEqualTo((long) partitions);
             assertThat(result.getLong("committed_snapshot_id")).isEqualTo(source.id() + 1);
-            assertThat(result.getLong("files_compacted")).isEqualTo(6L);
-            assertThat(result.getLong("files_produced")).isEqualTo(3L);
+            assertThat(result.getLong("files_compacted")).isEqualTo(inputFiles);
+            assertThat(result.getLong("files_produced")).isEqualTo((long) partitions);
 
             try (var reopened = catalogs.get()) {
                 var fresh = (FileStoreTable) reopened.getTable(id);
                 var published = fresh.snapshotManager().latestSnapshot();
                 assertThat(published.id()).isEqualTo(result.getLong("committed_snapshot_id"));
                 assertThat(published.uuid()).isEqualTo(result.getString("committed_snapshot_uuid"));
-                assertThat(fileCount(fresh, published)).isEqualTo(3);
-                assertThat(fileCount(fresh, source)).isEqualTo(6);
+                assertThat(fileCount(fresh, published)).isEqualTo((long) partitions);
+                assertThat(fileCount(fresh, source)).isEqualTo(inputFiles);
                 assertThat(rows(fresh)).isEqualTo(originalRows);
                 assertThat(rows(fresh.copy(Map.of("scan.snapshot-id", Long.toString(source.id())))))
                         .isEqualTo(originalRows);
@@ -104,20 +121,21 @@ class PaimonUnbucketedCompactionPlanningTest {
                         .executeCompaction(null, arguments, run).get(0);
                 assertThat(replay.getLong("committed_snapshot_id")).isEqualTo(published.id());
                 assertThat(replay.getString("committed_snapshot_uuid")).isEqualTo(published.uuid());
-                assertThat(replay.getLong("files_compacted")).isEqualTo(6L);
-                assertThat(replay.getLong("files_produced")).isEqualTo(3L);
-                assertThat(replay.getLong("planned_buckets")).isEqualTo(3L);
+                assertThat(replay.getLong("files_compacted")).isEqualTo(inputFiles);
+                assertThat(replay.getLong("files_produced")).isEqualTo((long) partitions);
+                assertThat(replay.getLong("planned_buckets")).isEqualTo((long) partitions);
                 assertThat(fresh.snapshotManager().latestSnapshot().id()).isEqualTo(published.id());
             }
         }
     }
 
-    private static void append(FileStoreTable table, java.nio.file.Path directory, long id) throws Exception {
+    private static void append(FileStoreTable table, java.nio.file.Path directory, long id,
+            List<String> regions) throws Exception {
         var builder = table.newBatchWriteBuilder();
         try (var spill = new IOManagerImpl(directory.resolve("append-spill").toString());
              var writer = builder.newWrite(); var commit = builder.newCommit()) {
             writer.withIOManager(spill);
-            for (String region : List.of("east", "west", "north")) {
+            for (String region : regions) {
                 writer.write(GenericRow.of(BinaryString.fromString(region), id));
             }
             commit.commit(writer.prepareCommit());

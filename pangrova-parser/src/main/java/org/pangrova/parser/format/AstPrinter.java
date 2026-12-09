@@ -52,6 +52,7 @@ import org.pangrova.parser.api.ast.RerankClause.RerankStrategy;
 import org.pangrova.parser.api.ast.expression.StarFunctionCall;
 import org.pangrova.parser.api.ast.expression.StructConstructor;
 import org.pangrova.parser.api.ast.expression.SubstringExpression;
+import org.pangrova.parser.api.ast.expression.SubscriptExpression;
 import org.pangrova.parser.api.ast.expression.SubqueryExpression;
 import org.pangrova.parser.api.ast.expression.BetweenExpression;
 import org.pangrova.parser.api.ast.expression.UnaryMinusExpression;
@@ -273,6 +274,7 @@ public final class AstPrinter {
                 Map.entry(UnaryMinusExpression.class, e -> printUnaryMinus((UnaryMinusExpression) e)),
                 Map.entry(ExtractExpression.class, e -> printExtract((ExtractExpression) e)),
                 Map.entry(SubstringExpression.class, e -> printSubstringExpr((SubstringExpression) e)),
+                Map.entry(SubscriptExpression.class, e -> printSubscript((SubscriptExpression) e)),
                 Map.entry(ArrayConstructor.class, e -> printArrayConstructor((ArrayConstructor) e)),
                 Map.entry(MapConstructor.class, e -> printMapConstructor((MapConstructor) e)),
                 Map.entry(StructConstructor.class, e -> printStructConstructor((StructConstructor) e))
@@ -486,6 +488,11 @@ public final class AstPrinter {
     private String printSubstringExpr(SubstringExpression sub) {
         return "SUBSTRING(" + printExpr(sub.source()) + " FROM " + printExpr(sub.start())
                 + " FOR " + printExpr(sub.length()) + ")";
+    }
+
+    private String printSubscript(SubscriptExpression expression) {
+        // Bracket access binds more tightly than its base may; keep the original grouping.
+        return "(" + printExpr(expression.base()) + ")[" + printExpr(expression.index()) + "]";
     }
 
     private String printMapConstructor(MapConstructor map) {
