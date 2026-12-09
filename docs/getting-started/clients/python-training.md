@@ -427,3 +427,72 @@ python pangrova-client/pangrova-client-python/tests/qualification/rgbd_numpy_con
 
 Neither component qualification proves distributed trainer execution, a managed
 production Native Worker, or retention of externally referenced media.
+
+## External document and image shard supply
+
+For applications that consume grouped image/text samples or document
+payloads as local archives, `examples/python/multimodal_shard.py` writes one
+bounded, uncompressed standard TAR shard from an exact materialized Dataset
+range. The application owns the descriptor table and the selected FILE
+space. Publish the following columns in its descriptor Dataset:
+
+| Column | Meaning |
+| --- | --- |
+| `sample_id` | Stable application sample ID (string) |
+| `caption` | UTF-8 text or annotation (string, at most 1 MiB) |
+| `media_path`, `media_version`, `media_size`, `media_etag` | Exact relative FILE location and original conditional read identity; size is BIGINT, ETag may be null |
+| `media_sha256`, `media_type` | Original content SHA-256 and declared MIME (PNG, JPEG, plain text or PDF) |
+
+The immutable ordinal is the archive member stem. Each sample comprises
+`<ordinal>.txt` (caption), `<ordinal>.png`, `.jpg`, `.document.txt` or
+`.pdf` (original media), and `<ordinal>.json` (Dataset/FILE identity and
+checksums). This is an application-owned WebDataset-style layout; decoding,
+tokenization, transformations and model training remain external. No
+WebDataset runtime is required or qualified by the standard TAR example.
+
+Choose fixed partitions, a maximum sample count and a bounded local shard
+size. One invocation exports one shard and prints its resulting application
+cursor and artifact receipt:
+
+```bash
+python examples/python/multimodal_shard.py \
+  --dataset lake.training.image_text --version 7 \
+  --volume lake.training.media --worker-origin https://worker.example:8081 \
+  --output-dir /approved/shards --partitions 8 --partition 3 \
+  --max-samples 128 --max-shard-bytes 536870912 > state-next.json
+```
+
+Persist the printed state with the artifact receipt before advancing the
+application's assignment. The next invocation uses the same options and
+`--checkpoint state-next.json`; write its new state to a separate file.
+The exported shard's filename is deterministic for the fixed job assignment
+and ordinal interval. An exact replay may reuse an existing byte-identical
+artifact, never overwrite conflicting output. The example requires a local
+POSIX output directory supporting hard links and directory synchronization;
+one application writer owns each assignment. Saving the printed cursor is
+not automatically atomic with installing a filesystem artifact. An export
+checkpoint confirms only the source ordinal and the application's artifact
+receipt; it does not restore a trainer's sample order, shuffle/RNG state,
+batch or distributed worker topology, model or optimizer state.
+
+For applications with transactional output, the `export_shard` function
+provides the complete verified private shard to a publication callback
+`publish(before, after, artifact)`. The callback owns committing the output
+receipt and its checkpoint together. A completed checkpoint opens no
+Dataset or FILE stream. Each source is located from its selected descriptor
+and exact FILE version, not by listing storage directories. The original read
+uses one authorized sequential FILE range per media object in bounded chunks
+and verifies its full SHA-256 before publication. The example never collects the full media file into
+memory; its TAR copy window is 64 KiB and its configured per-shard disk limit
+is at most 512 MiB. Choose fixed limits appropriate for the media before
+starting an assignment. If its exact selected shard cannot fit, no output
+receipt or checkpoint is published; the application must explicitly choose
+a new suitable assignment rather than silently changing its saved identity.
+External current-version media must still be retained and independently
+authorized; the descriptor does not pin external bytes.
+
+The component regression uses actual PyArrow Flight, file-backed HTTP ranges,
+a real synthetic PNG and multi-MiB UTF-8 document, standard-library TAR
+readback and a SQLite application receipt/checkpoint transaction. A fresh
+reader following a committed shard opens only the remaining Dataset range.
+This is not a deployed Native Worker or a distributed training benchmark.

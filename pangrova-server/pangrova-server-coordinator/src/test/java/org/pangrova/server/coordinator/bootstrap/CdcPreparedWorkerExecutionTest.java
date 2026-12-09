@@ -15,6 +15,7 @@ import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService
 import org.pangrova.coordinator.query.task.report.CanonicalTaskReportValidator;
 import org.pangrova.coordinator.query.task.write.WriteAllocationIntent;
 import org.pangrova.coordinator.streaming.CdcStreamExecution;
+import org.pangrova.coordinator.streaming.CdcTaskDispatchPort;
 import org.pangrova.coordinator.streaming.CdcTaskCompletionRegistry;
 import org.pangrova.coordinator.streaming.CdcTaskPlanner;
 import org.pangrova.coordinator.streaming.CdcWriteAuthority;
@@ -89,6 +90,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
+import java.util.function.BiConsumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -160,41 +162,9 @@ class CdcPreparedWorkerExecutionTest extends ContainerTestBase {
                 var backend = new CdcWorkerTaskBackend(request -> resources(staged, closed),
                         new CdcWorkerTaskOptions(10, Duration.ofMillis(1), Duration.ofSeconds(2)))) {
             var publishedIntent = new AtomicReference<WriteCommitEntry>();
-            var execution = new CdcStreamExecution(request -> {
-                var issued = request.toBuilder().setAttempt(request.getAttempt().toBuilder()
-                        .setWorkerExecutionIdentity(workerId.toProto())).build();
-                var submitted = SubmitTaskRequest.from(issued);
-                // In-process transport: persist the actual canonical request before entering its real JVM owner.
-                // This component does not advertise a Native capability catalogue or qualify remote placement.
-                var task = issued.getAttempt();
-                tracker.registerTask(task.getQueryOrJobId(), task.getTaskId());
-                tracker.registerTaskRequest(task.getTaskId(), submitted);
-                tracker.markScheduled(task.getQueryOrJobId(), task.getTaskId());
-                var seal = CanonicalTaskAdmissionSeals.create(issued);
-                var issuance = new TaskIssuance("127.0.0.1", 8080, anchor.ownerIncarnation(),
-                        anchor.fencingToken(), seal.toByteArray(), null, null,
-                        new TaskIssuance.DrainIdentity(
-                                Sha256Digests.sha256Hex(seal.getAttempt().toByteArray()), false));
-                taskJournal.appendTaskIssuancesSync(List.of(new TaskStateEvent(
-                        JournalEventContext.create(System.currentTimeMillis(), anchor.ownerId()),
-                        task.getQueryOrJobId(), task.getTaskId(), "worker", "SCHEDULED", task.getStageId(),
-                        0, issuance)));
-                long handle = backend.create(issued);
-                backend.start(handle);
-                try {
-                    assertThat(backend.awaitFinished(handle, 5_000)).isTrue();
-                    var fragments = backend.getCommitFragments(handle);
-                    byte[] terminal = backend.release(handle).orElseThrow();
-                    var report = TaskStatusReport.fromAttempt(issued.getAttempt(), "CDC_INGEST", "worker",
-                            "FINISHED", null, null, new WriteResultDescriptor(List.of(), 0, 0, new byte[0], fragments),
-                            1, System.currentTimeMillis(), terminal);
-                    assertThat(closed.get()).isTrue();
-                    assertThat(completions.accept(submitted, report, validator.validate(report, submitted))).isTrue();
-                } catch (InterruptedException interrupted) {
-                    Thread.currentThread().interrupt();
-                    throw new IllegalStateException(interrupted);
-                }
-            }, completions, writes, intent -> {
+            var execution = new CdcStreamExecution(joinedWorkerDispatch(anchor, workerId, tracker, completions,
+                    validator, taskJournal, backend, () -> assertThat(closed.get()).isTrue()),
+                    completions, writes, intent -> {
                 assertThat(writes.getEntry(intent.queryId()).orElseThrow().state()).isEqualTo(WriteCommitState.PENDING);
                 assertReceipt(db, intent.queryId(), intent.commitFingerprint());
                 try {
@@ -243,9 +213,58 @@ class CdcPreparedWorkerExecutionTest extends ContainerTestBase {
         }
     }
 
+    static CdcTaskDispatchPort joinedWorkerDispatch(ExecutionAnchor anchor, WorkerExecutionIdentity workerId,
+            CoordinatorTaskTracker tracker, CdcTaskCompletionRegistry completions,
+            CanonicalTaskReportValidator validator, JdbcQueryStateJournal taskJournal, CdcWorkerTaskBackend backend,
+            Runnable afterRelease) {
+        return request -> {
+            var issued = request.toBuilder().setAttempt(request.getAttempt().toBuilder()
+                    .setWorkerExecutionIdentity(workerId.toProto())).build();
+            var submitted = SubmitTaskRequest.from(issued);
+            // In-process transport: persist the actual canonical request before entering its real JVM owner.
+            // This component does not advertise a Native capability catalogue or qualify remote placement.
+            var task = issued.getAttempt();
+            tracker.registerTask(task.getQueryOrJobId(), task.getTaskId());
+            tracker.registerTaskRequest(task.getTaskId(), submitted);
+            tracker.markScheduled(task.getQueryOrJobId(), task.getTaskId());
+            var seal = CanonicalTaskAdmissionSeals.create(issued);
+            var issuance = new TaskIssuance("127.0.0.1", 8080, anchor.ownerIncarnation(),
+                    anchor.fencingToken(), seal.toByteArray(), null, null,
+                    new TaskIssuance.DrainIdentity(
+                            Sha256Digests.sha256Hex(seal.getAttempt().toByteArray()), false));
+            taskJournal.appendTaskIssuancesSync(List.of(new TaskStateEvent(
+                    JournalEventContext.create(System.currentTimeMillis(), anchor.ownerId()),
+                    task.getQueryOrJobId(), task.getTaskId(), "worker", "SCHEDULED", task.getStageId(),
+                    0, issuance)));
+            long handle = backend.create(issued);
+            backend.start(handle);
+            try {
+                assertThat(backend.awaitFinished(handle, 5_000)).isTrue();
+                var fragments = backend.getCommitFragments(handle);
+                byte[] terminal = backend.release(handle).orElseThrow();
+                var report = TaskStatusReport.fromAttempt(issued.getAttempt(), "CDC_INGEST", "worker",
+                        "FINISHED", null, null, new WriteResultDescriptor(List.of(), 0, 0, new byte[0], fragments),
+                        1, System.currentTimeMillis(), terminal);
+                afterRelease.run();
+                assertThat(completions.accept(submitted, report, validator.validate(report, submitted))).isTrue();
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(interrupted);
+            }
+        };
+    }
+
     private static void recoverPrepared(DataSource db, JdbcExecutionAnchorStore anchors,
             JdbcQueryStateJournal journal, JdbcCdcPreparedExecutionStore prepared, JdbcStreamOffsetStore offsets,
             StreamState stream, ExecutionAnchor original, WriteCommitEntry intent) {
+        recoverPrepared(db, anchors, journal, prepared, offsets, stream, original,
+                intent, (ha, claim) -> { });
+    }
+
+    static void recoverPrepared(DataSource db, JdbcExecutionAnchorStore anchors,
+            JdbcQueryStateJournal journal, JdbcCdcPreparedExecutionStore prepared, JdbcStreamOffsetStore offsets,
+            StreamState stream, ExecutionAnchor original, WriteCommitEntry intent,
+            BiConsumer<HighAvailabilityCoordinationService, ExecutionAnchor> reconcile) {
         assertThat(offsets.loadOffsets(stream.streamName())).isEqualTo(Map.of(PARTITION, 0L));
         try (var authority = new CoordinatorExecutionAuthority(anchors, "successor", UUID.randomUUID().toString(),
                     Duration.ofMinutes(1));
@@ -255,6 +274,7 @@ class CdcPreparedWorkerExecutionTest extends ContainerTestBase {
             assertThat(ha.isLeader("successor")).isTrue();
             var runtime = new CdcPreparedRecoveryRuntime(ha, prepared);
             var first = claim(ha, original.executionId());
+            reconcile.accept(ha, first);
             assertThat(runtime.visit(first)).isEqualTo(CdcVisit.DEFERRED);
             assertThat(anchors.isQueryRetired(original.executionId())).isFalse();
             assertThat(prepared.observe(original.executionId())).hasSize(1);
@@ -288,7 +308,7 @@ class CdcPreparedWorkerExecutionTest extends ContainerTestBase {
                 .findFirst().orElseThrow();
     }
 
-    private static void assertReceipt(DataSource db, String executionId, String fingerprint) {
+    static void assertReceipt(DataSource db, String executionId, String fingerprint) {
         try (var connection = db.getConnection(); var statement = connection.prepareStatement("""
                 SELECT commit_fingerprint,attempt_sha256,compact_receipt FROM cdc_prepared_worker_execution
                 WHERE execution_id=?
