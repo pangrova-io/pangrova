@@ -626,14 +626,17 @@ inventory, and the task planner derives bounded ranges from committed offsets pl
 ends while retaining the end offsets that may be acknowledged only after publication. A
 dedicated CDC terminal-report registry updates task state without entering SQL/DML completion,
 and the intent factory binds collected fragments plus the CDC source into the PENDING journal
-record. Paimon preserves `UPDATE_BEFORE`/`UPDATE_AFTER` row kinds in one MERGE
-commit fragment. Iceberg stages CDC mutations for bounded unpartitioned v2
+record. Paimon preserves `UPDATE_BEFORE`/`UPDATE_AFTER` row kinds in one ordered
+source range and one SDK MERGE fragment. It requires a single source partition
+for mutation ordering; multiple polls of the range use one writer because
+separate writers based on the same snapshot cannot establish repeated-key
+order. Multi-partition MERGE remains unqualified. Iceberg stages CDC mutations for bounded unpartitioned v2
 Parquet tables. The ordered range sink resolves visible row positions against
 the exact base, folds changes to earlier rows from the range, and returns one
 typed fragment. The Coordinator atomically publishes the position deletes and
 after-images under the existing catalog CAS and source-fingerprint fences.
 A live acceptance test drives real Kafka records through two independent
-Worker CDC backends into one Paimon merge. It injects failure before one backend reports a
+Worker CDC backends into one Paimon INSERT publication for distinct keys. It injects failure before one backend reports a
 terminal state and verifies that the attempt leaves both publication and offsets unchanged.
 The retry publishes once and acknowledges only after publication. Independent
 process tests also exercise Iceberg and Paimon recovery before Worker staging,

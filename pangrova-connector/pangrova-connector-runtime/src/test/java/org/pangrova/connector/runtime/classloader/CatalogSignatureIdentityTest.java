@@ -43,7 +43,7 @@ class CatalogSignatureIdentityTest {
                 "PaimonInitialSchema", "PaimonIssuedWrite", "PaimonObjectReservationAuthority",
                 "PaimonRetainedFileRead", "PaimonRetainedPublication", "PaimonServingCatalog",
                 "PaimonStageOutputCommitment", "PaimonStagedObject", "PaimonTaskReadAccess",
-                "PaimonWorkerWriteReceipt", "CatalogWriteObjectState");
+                "PaimonWorkerWriteReceipt", "CatalogWriteObjectState", "PaimonAcceptedRequestKind");
         Path jar = root.resolve("catalog-signatures.jar");
         try (var output = new JarOutputStream(Files.newOutputStream(jar))) {
             for (var type : types) writeClass(output, type);

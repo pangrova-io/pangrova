@@ -89,6 +89,41 @@ its persisted metadata, then closes both installed classloaders. All three
 options qualify the actual declared Java module closure, not remote
 object-store data or the full Native production path.
 
+The separate test executable
+`org.pangrova.testing.integration.catalog.PaimonScopedServiceQualification`
+extends this qualification to the authoritative catalog's actual private
+format-service callbacks. Launch it in the candidate Coordinator role with
+the original bundled Paimon provider artifact removed, the compiled
+integration-test support on the host classpath, and the complete independently
+resolved Paimon plugin runtime directory (including the official
+`paimon-core` and its `paimon-codegen-loader` dependency of the pinned release).
+The qualification requires the original official core to load from that
+private directory, not from the host or a substitute assembly.
+
+For a disposable local PostgreSQL endpoint, configure
+`PANGROVA_TEST_PG_URL`, `PANGROVA_TEST_PG_USER`, and
+`PANGROVA_TEST_PG_PASSWORD`. The qualification creates and migrates a new
+isolated test schema. Without an endpoint it uses the existing Testcontainers
+PostgreSQL fixture. Never provide production database or cloud credentials.
+
+```sh
+java --add-opens=java.base/java.nio=ALL-UNNAMED \
+  -cp "$QUALIFIED_COORDINATOR_TEST_CLASSPATH" \
+  org.pangrova.testing.integration.catalog.PaimonScopedServiceQualification \
+  "$QUALIFIED_PLUGIN_ROOT" /tmp/pangrova-new-qualification-directory
+```
+
+The test uses a real official OSS client against the isolated versioned TLS
+fixture, the actual PostgreSQL journal/registration transactions and two
+independent plugin inventories. It creates a table and publishes an append,
+reopens the original retained data, closes the loader, restores the persisted
+publication with a new loader, publishes a second append, and proves both
+historical and current values and retained file metadata. The narrow shared
+contract includes the public `PaimonAcceptedRequestKind` enum used in the
+retained request signature; the Paimon implementation and its SDK stay
+private. This is an explicit qualification candidate, not a change to the
+bundled production Coordinator/Worker admission or to Native qualification.
+
 `ConnectorQueryAuthority` owns operation admission and drain evidence without
 depending on metadata. `.api.metadata.ConnectorMetadataScope` adds retained metadata
 and cleanup to the same state-bound query owner. Metadata consumers require that

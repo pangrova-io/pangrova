@@ -370,7 +370,13 @@ phases, or ambiguous outcomes are safe across both Iceberg and Paimon.
 
 The journal records tenant, source ranges, table identity, base snapshot, attempt
 and ownership fence before publishing a snapshot. Paimon stages UPDATE before
-and after images as native row kinds in one merge. Iceberg stages one ordered
+and after images as native row kinds in one ordered range and SDK MERGE
+fragment. Its SDK assigns row sequences within each writer; independent
+writers opened from the same snapshot do not impose a shared key-event order.
+The Paimon output handle therefore requires the existing bounded single-range
+contract for MERGE, including across multiple source polls. Cross-partition
+mutation ordering is not qualified; INSERT-only staging remains independent.
+Iceberg stages one ordered
 range against the allocated snapshot. It resolves each full before-image to a
 live position or an earlier staged row, then emits one fragment containing
 position delete files and surviving after-images. The Coordinator publishes

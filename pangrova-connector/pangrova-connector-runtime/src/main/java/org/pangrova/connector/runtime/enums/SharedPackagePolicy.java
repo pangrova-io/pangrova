@@ -117,6 +117,7 @@ public enum SharedPackagePolicy {
             "org.pangrova.protocol.catalog.PaimonTaskReadAccess",
             "org.pangrova.protocol.catalog.PaimonWorkerWriteReceipt",
             "org.pangrova.protocol.catalog.enums.CatalogWriteObjectState",
+            "org.pangrova.protocol.catalog.enums.PaimonAcceptedRequestKind",
             "org.pangrova.protocol.execution.AiTaskLifecycle",
             "org.pangrova.protocol.maintenance.CompactionCatalogFormat",
             "org.pangrova.protocol.maintenance.CompactionStageCodec",

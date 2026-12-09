@@ -474,13 +474,22 @@ public class CdcCheckpointPublicationIntegrationTest extends ContainerTestBase {
 
     static void verifyPaimonJdbcPublication(PGSimpleDataSource db, Path warehouse, String mode, boolean visible)
             throws Exception {
+        var batch = visible && "MERGE".equals(mode) ? RangeFixture.mutations() : RangeFixture.inserts(visible);
+        verifyPaimonJdbcPublication(db, warehouse, mode, batch);
+    }
+
+    static void verifyPaimonJdbcOrderedUpdates(PGSimpleDataSource db, Path warehouse) throws Exception {
+        verifyPaimonJdbcPublication(db, warehouse, "MERGE", RangeFixture.orderedUpdates());
+    }
+
+    private static void verifyPaimonJdbcPublication(PGSimpleDataSource db, Path warehouse, String mode,
+            RangeFixture batch) throws Exception {
         var options = new org.apache.paimon.options.Options();
         options.setString("warehouse", warehouse.toUri().toString());
         options.setString("metastore", "jdbc");
         options.setString("uri", db.getURL());
         options.setString("jdbc.user", db.getUser());
         options.setString("jdbc.password", db.getPassword() == null ? "" : db.getPassword());
-        var batch = visible && "MERGE".equals(mode) ? RangeFixture.mutations() : RangeFixture.inserts(visible);
         verifyRangeModePaimon(db, options, warehouse, mode, batch, OptionalInt.empty());
     }
 
@@ -570,7 +579,24 @@ public class CdcCheckpointPublicationIntegrationTest extends ContainerTestBase {
     }
 
     private record RangeFixture(List<String> payloads, List<String> expectedRows,
-            long envelopeCount, Optional<Instant> earliest, Optional<Instant> latest) {
+            long envelopeCount, Optional<Instant> earliest, Optional<Instant> latest, int recordsPerPoll) {
+        private RangeFixture(List<String> payloads, List<String> expectedRows, long envelopeCount,
+                Optional<Instant> earliest, Optional<Instant> latest) {
+            this(payloads, expectedRows, envelopeCount, earliest, latest, Integer.MAX_VALUE);
+        }
+
+        private static RangeFixture orderedUpdates() {
+            return new RangeFixture(List.of("""
+                    {"type":"UPDATE","database":"raw","table":"events","es":1700000000000,
+                     "data":[{"id":2,"region":"m","value":7}],"old":[{"region":"x","value":8}]}
+                    """, """
+                    {"type":"UPDATE","database":"raw","table":"events","es":1700000001000,
+                     "data":[{"id":2,"region":"q","value":9}],"old":[{"region":"m","value":7}]}
+                    """), List.of("1:x:4", "2:q:9", "3:x:6"), 2,
+                    Optional.of(Instant.ofEpochMilli(1700000000000L)),
+                    Optional.of(Instant.ofEpochMilli(1700000001000L)), 1);
+        }
+
         private static RangeFixture inserts(boolean visible) {
             var time = visible ? Optional.of(Instant.ofEpochMilli(1700000000000L)) : Optional.<Instant>empty();
             return new RangeFixture(visible ? List.of("""
@@ -635,7 +661,8 @@ public class CdcCheckpointPublicationIntegrationTest extends ContainerTestBase {
                         .addAllWriteColumnNames(codec.writeColumnNames(output)))).build();
         var writePlan = new CdcWriteAuthority.CdcWritePlan(output, binding, receipt,
                 new WriteAllocationIntent(mode, Map.of()));
-        var reader = new FixtureReader(5, 8, batch.payloads(), Optional.of(inventory(stream.sourceProvider(), 5, 8)));
+        var reader = new FixtureReader(PARTITION, 5, 8, batch.payloads(),
+                Optional.of(inventory(stream.sourceProvider(), 5, 8)), batch.recordsPerPoll());
         long base = output.writeBaseSnapshotId().orElseThrow();
         var plan = CdcTaskPlanner.plan(stream, CdcTaskPlanner.SourceOffsets.observe(reader), writePlan, starts,
                 100L, 100L, 1, attempt(anchor),
@@ -652,6 +679,13 @@ public class CdcCheckpointPublicationIntegrationTest extends ContainerTestBase {
                         CdcCheckpointPublicationIntegrationTest.class.getClassLoader()).get(stream.sourceFormat()),
                 new BoundCdcPageSinkWriter(sinks, SESSION, codec.deserialize(codec.codecVersion(), payload)),
                 () -> false).ingest();
+        if (batch.recordsPerPoll() == 1) {
+            assertThat(output.requiresSingleCdcRange()).isTrue();
+            assertThat(codec.deserialize(codec.codecVersion(), payload).requiresSingleCdcRange()).isTrue();
+            assertThat(plan.tasks()).hasSize(1);
+            assertThat(ranges).hasSize(1);
+            assertThat(reader.polls).isEqualTo(batch.payloads().size());
+        }
         assertThat(ingested.consumedRecordCount()).isEqualTo(batch.payloads().size());
         assertThat(ingested.decodedEnvelopeCount()).isEqualTo(batch.envelopeCount());
         assertThat(ingested.commitFragments()).singleElement().satisfies(fragment -> assertThat(fragment).isNotEmpty());
@@ -1147,8 +1181,10 @@ public class CdcCheckpointPublicationIntegrationTest extends ContainerTestBase {
         private final long end;
         private final List<String> payloads;
         private final Optional<CdcSourceInventory> exact;
+        private final int recordsPerPoll;
         private boolean sought;
-        private boolean polled;
+        private int polls;
+        private int nextRecord;
 
         private FixtureReader(long start, long end, List<String> payloads, Optional<CdcSourceInventory> exact) {
             this(PARTITION, start, end, payloads, exact);
@@ -1156,11 +1192,17 @@ public class CdcCheckpointPublicationIntegrationTest extends ContainerTestBase {
 
         private FixtureReader(TopicPartitionOffset partition, long start, long end, List<String> payloads,
                 Optional<CdcSourceInventory> exact) {
+            this(partition, start, end, payloads, exact, Integer.MAX_VALUE);
+        }
+
+        private FixtureReader(TopicPartitionOffset partition, long start, long end, List<String> payloads,
+                Optional<CdcSourceInventory> exact, int recordsPerPoll) {
             this.partition = partition;
             this.start = start;
             this.end = end;
             this.payloads = List.copyOf(payloads);
             this.exact = exact;
+            this.recordsPerPoll = recordsPerPoll;
         }
 
         @Override public List<TopicPartitionOffset> partitions() {
@@ -1184,10 +1226,12 @@ public class CdcCheckpointPublicationIntegrationTest extends ContainerTestBase {
         }
         @Override public List<SourceRecord> pollBatch(int maxRecords, Duration timeout) {
             assertThat(sought).isTrue();
-            assertThat(polled).isFalse();
-            polled = true;
+            assertThat(polls == 0 || nextRecord < payloads.size()).isTrue();
+            polls++;
             List<SourceRecord> result = new ArrayList<>();
-            for (int index = 0; index < payloads.size(); index++) {
+            int count = Math.min(Math.min(recordsPerPoll, maxRecords), payloads.size() - nextRecord);
+            for (int remaining = count; remaining > 0; remaining--) {
+                int index = nextRecord++;
                 long offset = index + 1 == payloads.size() ? end - 1 : start + index;
                 result.add(new SourceRecord(partition.topic(), partition.partition(), offset, new byte[]{(byte) index},
                         payloads.get(index).getBytes(java.nio.charset.StandardCharsets.UTF_8), 1900000000000L));
@@ -1199,7 +1243,7 @@ public class CdcCheckpointPublicationIntegrationTest extends ContainerTestBase {
             if (!payloads.isEmpty()) {
                 return Map.of();
             }
-            assertThat(polled).isTrue();
+            assertThat(polls).isPositive();
             assertThat(partitions).containsExactly(partition);
             return Map.of(partition, new CdcTraversedPosition(start, end, start, end));
         }

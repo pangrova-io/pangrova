@@ -51,7 +51,12 @@ Coordinator never infers write authority from the source format. Missing or
 invalid actions fail before connector allocation. A decoded event outside the declared
 operation set fails the batch without catalog publication or offset advancement.
 Paimon primary-key tables and a bounded subset of Iceberg tables support CDC
-`UPDATE` and `DELETE`. Iceberg mutations require a format v2 table that is
+`UPDATE` and `DELETE`. Paimon primary-key MERGE uses one ordered source
+partition and one SDK writer per bounded publication range. Multiple polls of
+that range are staged together; independent writers that start at the same
+snapshot cannot establish the order of repeated changes to the same key.
+Multi-partition MERGE is not qualified for publication. INSERT-only streams
+retain independent bounded append ranges. Iceberg mutations require a format v2 table that is
 unpartitioned or has one stable identity partition specification, whole Parquet files, Parquet position
 deletes, and boolean, integer, bigint or string columns. An update may change
 identity partition values; the delete uses the exact source file's partition and
@@ -62,7 +67,7 @@ existing data requires an explicit repair before mutation. Capture complete
 before and after images. Each before-image must identify exactly one visible
 row, including changes from earlier events in the same range. Use a single source partition to preserve that event order.
 The connector rejects a mutation scan above 1,024 files, 100,000 records, or
-64 MiB of file data. The ordered CDC range also has a 16 MiB payload limit.
+64 MiB of file data. The ordered CDC range has a 16 MiB payload limit and at most 10,000 offsets.
 Append-only Iceberg streams continue to use the append sink.
 The Coordinator admits up to 1,000 source offsets per partition in each
 publication cycle. An empty poll can occur while records are still available.

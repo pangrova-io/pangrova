@@ -140,6 +140,15 @@ public record PaimonOutputTableHandle(
         return overwritePartition().isEmpty() ? mode() : "OVERWRITE_PARTITIONED";
     }
 
+    /**
+     * Paimon allocates row sequences inside a writer. Independent writers prepared from
+     * the same snapshot cannot order repeated changes to one key across poll boundaries.
+     */
+    @Override
+    public boolean requiresSingleCdcRange() {
+        return "MERGE".equals(mode());
+    }
+
     @Override
     public OptionalLong writeBaseSnapshotId() {
         return baseSnapshotId() < 0 ? OptionalLong.empty() : OptionalLong.of(baseSnapshotId());

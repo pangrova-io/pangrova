@@ -166,6 +166,14 @@ final class PaimonWriteLifecycle {
             existingPublication = () -> snapshot;
         } else {
             prepared = PaimonDistributedWriteFinisher.deserialize(fragments, journaled);
+            if (context.cdcSource() != null && journaled.requiresSingleCdcRange()) {
+                var snapshot = existingPublication.get();
+                if (snapshot.isEmpty() && (context.cdcSource().ranges().size() != 1 || fragments.size() != 1)) {
+                    throw new ConnectorException(PangrovaErrorCode.CONNECTOR_WRITE_ERROR,
+                            "Paimon CDC MERGE requires one ordered source range and SDK fragment");
+                }
+                existingPublication = () -> snapshot;
+            }
         }
         PaimonDistributedWriteFinisher.finish(exactTable, journaled, prepared, context, existingPublication,
                 (schema, target, added, removed, snapshot, event, fingerprint) -> notifier.notify(
