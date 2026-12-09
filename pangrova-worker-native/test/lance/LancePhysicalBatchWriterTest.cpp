@@ -10,6 +10,7 @@
 #include <arrow/array/util.h>
 #include <arrow/ipc/reader.h>
 #include "engine/columnar/ColumnarImportLayout.h"
+#include "engine/memory/ColumnarMemoryPool.h"
 #include "engine/executor/driver/TaskExecutor.h"
 #include "command/StatusSerializer.h"
 #include "velox/expression/FunctionRegistrySnapshot.h"

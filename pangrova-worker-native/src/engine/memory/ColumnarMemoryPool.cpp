@@ -1,4 +1,5 @@
 #include "engine/memory/ColumnarMemoryPool.h"
+#include "engine/memory/ArrowBufferOwnership.h"
 
 #include <arrow/array.h>
 #include <arrow/buffer.h>
@@ -58,13 +59,7 @@ void ColumnarMemoryPool::Free(uint8_t* buffer, int64_t size, int64_t) {
 
 std::shared_ptr<arrow::Buffer> retainColumnarBuffer(
     std::shared_ptr<arrow::Buffer> buffer, std::shared_ptr<ColumnarMemoryPool> pool) {
-  struct Owner {
-    std::shared_ptr<ColumnarMemoryPool> pool;
-    std::shared_ptr<arrow::Buffer> buffer;
-  };
-  if (!buffer) return nullptr;
-  auto owner = std::make_shared<Owner>(Owner{std::move(pool), std::move(buffer)});
-  return std::shared_ptr<arrow::Buffer>(owner, owner->buffer.get());
+  return retainArrowBuffer(std::move(buffer), std::move(pool));
 }
 
 namespace {

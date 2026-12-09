@@ -1,4 +1,5 @@
 #include "engine/columnar/ColumnarImportLayout.h"
+#include "engine/memory/ColumnarMemoryPool.h"
 #include "engine/columnar/ArrowCData.h"
 
 #include "TestMemoryHelper.h"
@@ -19,6 +20,45 @@
 
 namespace pangrova::columnar {
 namespace {
+TEST(ColumnarImportLayoutTest, SlicedArrowOwnerSurvivesUntilExportedBatchConsumption) {
+  arrow::Int64Builder ids;
+  arrow::StringBuilder labels;
+  for (int64_t value : {10, 20, 30, 40, 50, 60}) ASSERT_TRUE(ids.Append(value).ok());
+  ASSERT_TRUE(labels.Append("CN").ok());
+  ASSERT_TRUE(labels.Append("SG").ok());
+  ASSERT_TRUE(labels.AppendNull().ok());
+  ASSERT_TRUE(labels.Append("DE").ok());
+  ASSERT_TRUE(labels.Append("FR").ok());
+  ASSERT_TRUE(labels.Append("US").ok());
+  auto original = arrow::RecordBatch::Make(
+      arrow::schema({arrow::field("id", arrow::int64()), arrow::field("label", arrow::utf8())}),
+      6, {ids.Finish().ValueOrDie(), labels.Finish().ValueOrDie()});
+  auto input = original->Slice(1, 4);
+  auto owner = std::make_shared<arrow::ProxyMemoryPool>(arrow::default_memory_pool());
+  std::weak_ptr<arrow::MemoryPool> retained = owner;
+  ColumnarImportUsage usage;
+  {
+    auto normalized = normalizeImportLayout(*input, owner, usage).ValueOrDie();
+    ASSERT_TRUE(normalized->ValidateFull().ok());
+    EXPECT_TRUE(normalized->Equals(*input));
+    EXPECT_GT(usage.copiedBytes, 0);
+    EXPECT_EQ(usage.allocatedOffsetBytes, 0);
+    EXPECT_EQ(normalized->column(0)->data()->buffers[1]->data(),
+              original->column(0)->data()->buffers[1]->data() + sizeof(int64_t));
+    ArrowCData exported;
+    ASSERT_TRUE(arrow::ExportRecordBatch(*normalized, &exported.array, &exported.schema).ok());
+    ASSERT_EQ(exported.array.n_children, 2);
+    EXPECT_EQ(exported.array.children[0]->offset, 0);
+    EXPECT_EQ(exported.array.children[1]->offset, 0);
+    normalized.reset();
+    owner.reset();
+    EXPECT_FALSE(retained.expired());
+    auto reopened = arrow::ImportRecordBatch(&exported.array, &exported.schema).ValueOrDie();
+    EXPECT_TRUE(reopened->Equals(*input));
+  }
+  EXPECT_TRUE(retained.expired());
+}
+
 TEST(ColumnarImportLayoutTest, SlicedCanonicalUuidPreservesTypeAndSharesBigEndianPayload) {
   arrow::FixedSizeBinaryBuilder builder(arrow::fixed_size_binary(16));
   ASSERT_TRUE(builder.Append(std::string(16, '\0')).ok());

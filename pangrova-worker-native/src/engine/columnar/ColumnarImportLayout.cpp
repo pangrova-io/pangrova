@@ -2,6 +2,7 @@
 
 #include "engine/columnar/ArrowDictionaryIndices.h"
 #include "engine/columnar/ArrowListOffsetWindow.h"
+#include "engine/memory/ArrowBufferOwnership.h"
 
 #include <arrow/array.h>
 #include <arrow/buffer.h>
@@ -42,23 +43,23 @@ arrow::Result<std::shared_ptr<arrow::DataType>> normalizeType(
 
 arrow::Result<std::shared_ptr<arrow::Buffer>> alignedBitmap(
     const std::shared_ptr<arrow::Buffer>& source, int64_t offset, int64_t length,
-    const std::shared_ptr<memory::ColumnarMemoryPool>& pool,
+    const std::shared_ptr<arrow::MemoryPool>& pool,
     ColumnarImportUsage& usage) {
   if (!source || offset == 0) return source;
   ARROW_ASSIGN_OR_RAISE(auto copied,
       arrow::internal::CopyBitmap(pool.get(), source->data(), offset, length));
   usage.copiedBytes += copied->size();
-  return memory::retainColumnarBuffer(std::move(copied), pool);
+  return memory::retainArrowBuffer(std::move(copied), pool);
 }
 
 arrow::Result<std::shared_ptr<arrow::ArrayData>> normalizeData(
     const std::shared_ptr<arrow::ArrayData>& source,
-    const std::shared_ptr<memory::ColumnarMemoryPool>& pool,
+    const std::shared_ptr<arrow::MemoryPool>& pool,
     ColumnarImportUsage& usage);
 
 arrow::Status normalizeFixedList(
     const std::shared_ptr<arrow::ArrayData>& source, arrow::ArrayData& output,
-    const std::shared_ptr<memory::ColumnarMemoryPool>& pool,
+    const std::shared_ptr<arrow::MemoryPool>& pool,
     ColumnarImportUsage& usage) {
   const auto dimension = static_cast<const arrow::FixedSizeListType&>(*source->type).list_size();
   if (dimension < 0 || (dimension > 0 &&
@@ -71,7 +72,7 @@ arrow::Status normalizeFixedList(
   for (int64_t row = 0; row <= source->length; ++row) values[row] = row * dimension;
   usage.allocatedOffsetBytes += offsets->capacity();
   output.buffers = {output.buffers.at(0),
-      memory::retainColumnarBuffer(std::move(offsets), pool)};
+      memory::retainArrowBuffer(std::move(offsets), pool)};
   auto child = source->child_data.at(0)->Slice(source->offset * dimension,
       source->length * dimension);
   ARROW_ASSIGN_OR_RAISE(output.child_data.at(0), normalizeData(child, pool, usage));
@@ -80,13 +81,13 @@ arrow::Status normalizeFixedList(
 
 template <typename Array>
 arrow::Status normalizeList(const std::shared_ptr<arrow::ArrayData>& source,
-    arrow::ArrayData& output, const std::shared_ptr<memory::ColumnarMemoryPool>& pool,
+    arrow::ArrayData& output, const std::shared_ptr<arrow::MemoryPool>& pool,
     ColumnarImportUsage& usage) {
   auto list = std::static_pointer_cast<Array>(arrow::MakeArray(source));
   ARROW_ASSIGN_OR_RAISE(auto window, listOffsetWindow32(*list, pool.get()));
   if (window.allocatedOffsets) {
     usage.allocatedOffsetBytes += window.offsets->capacity();
-    window.offsets = memory::retainColumnarBuffer(std::move(window.offsets), pool);
+    window.offsets = memory::retainArrowBuffer(std::move(window.offsets), pool);
   }
   output.buffers = {output.buffers.at(0), std::move(window.offsets)};
   auto child = source->child_data.at(0)->Slice(window.childStart, window.childLength);
@@ -96,7 +97,7 @@ arrow::Status normalizeList(const std::shared_ptr<arrow::ArrayData>& source,
 
 arrow::Status normalizeOffsetBuffers(
     const arrow::ArrayData& source, arrow::ArrayData& output,
-    const std::shared_ptr<memory::ColumnarMemoryPool>& pool,
+    const std::shared_ptr<arrow::MemoryPool>& pool,
     ColumnarImportUsage& usage) {
   if (source.offset == 0 || source.type->id() == arrow::Type::NA) return arrow::Status::OK();
   if (source.type->id() == arrow::Type::BOOL) {
@@ -145,7 +146,7 @@ arrow::Status normalizeOffsetBuffers(
 
 arrow::Result<std::shared_ptr<arrow::ArrayData>> normalizeData(
     const std::shared_ptr<arrow::ArrayData>& source,
-    const std::shared_ptr<memory::ColumnarMemoryPool>& pool,
+    const std::shared_ptr<arrow::MemoryPool>& pool,
     ColumnarImportUsage& usage) {
   auto output = source->Copy();
   ARROW_ASSIGN_OR_RAISE(output->type, normalizeType(source->type));
@@ -161,7 +162,7 @@ arrow::Result<std::shared_ptr<arrow::ArrayData>> normalizeData(
     for (auto& buffer : output->buffers) {
       if (!buffer) continue;
       usage.copiedBytes += buffer->size();
-      buffer = memory::retainColumnarBuffer(std::move(buffer), pool);
+      buffer = memory::retainArrowBuffer(std::move(buffer), pool);
     }
   } else {
     if (!output->buffers.empty()) {
@@ -203,7 +204,7 @@ arrow::Result<std::shared_ptr<arrow::Schema>> normalizeImportSchema(const arrow:
 
 arrow::Result<std::shared_ptr<arrow::RecordBatch>> normalizeImportLayout(
     const arrow::RecordBatch& batch,
-    const std::shared_ptr<memory::ColumnarMemoryPool>& pool,
+    const std::shared_ptr<arrow::MemoryPool>& pool,
     ColumnarImportUsage& usage) {
   if (!pool) return arrow::Status::Invalid("Columnar layout conversion requires its task allocator owner");
   ARROW_RETURN_NOT_OK(batch.ValidateFull());
