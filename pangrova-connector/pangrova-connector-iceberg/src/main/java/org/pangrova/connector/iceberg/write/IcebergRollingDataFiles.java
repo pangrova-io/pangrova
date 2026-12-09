@@ -34,6 +34,7 @@ final class IcebergRollingDataFiles implements AutoCloseable {
     private final int maxFiles;
     private final long maxBytes;
     private final Runnable beforeIo;
+    private final Runnable reserveOutput;
     private final boolean bounded;
     private final List<DataFile> files = new ArrayList<>();
     private long completedBytes;
@@ -60,6 +61,13 @@ final class IcebergRollingDataFiles implements AutoCloseable {
     IcebergRollingDataFiles(Table table, Schema schema, PartitionSpec spec,
             org.apache.iceberg.StructLike partition, long targetBytes, SortOrder order, String stagedPathPrefix,
             FileFormat format, OutputBudget budget) {
+        this(table, schema, spec, partition, targetBytes, order, stagedPathPrefix, format, budget, () -> {});
+    }
+
+    /** Allows one ordinary partition-routing owner to bound all of its rolling writers together. */
+    IcebergRollingDataFiles(Table table, Schema schema, PartitionSpec spec,
+            org.apache.iceberg.StructLike partition, long targetBytes, SortOrder order, String stagedPathPrefix,
+            FileFormat format, OutputBudget budget, Runnable reserveOutput) {
         this.table = table;
         this.schema = schema;
         this.spec = spec;
@@ -71,6 +79,7 @@ final class IcebergRollingDataFiles implements AutoCloseable {
         this.maxFiles = budget.maxFiles();
         this.maxBytes = budget.maxBytes();
         this.beforeIo = budget.beforeIo();
+        this.reserveOutput = java.util.Objects.requireNonNull(reserveOutput);
         this.bounded = budget.bounded();
     }
 
@@ -81,6 +90,7 @@ final class IcebergRollingDataFiles implements AutoCloseable {
                     throw new IllegalStateException("Iceberg compaction exceeds its admitted stage output");
                 }
                 beforeIo.run();
+                reserveOutput.run();
                 current = newWriter(table, schema, spec, partition, order, stagedPathPrefix, format,
                         bounded ? targetBytes : 0L);
             }
