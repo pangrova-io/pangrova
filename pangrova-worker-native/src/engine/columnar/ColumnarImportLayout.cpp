@@ -10,6 +10,7 @@
 #include <arrow/extension_type.h>
 #include <arrow/util/bitmap_ops.h>
 
+#include <cstdint>
 #include <limits>
 
 namespace pangrova::columnar {
@@ -64,6 +65,16 @@ arrow::Result<std::shared_ptr<arrow::Buffer>> alignedBitmap(
     const std::shared_ptr<arrow::MemoryPool>& pool,
     ColumnarImportUsage& usage) {
   if (!source || offset == 0) return source;
+  // Native bitmaps are also consumed by word/SIMD readers. Share only a
+  // naturally aligned complete Arrow allocation-alignment block window.
+  // The exact visible length needs no tail masking, and Arrow retains the
+  // original owner. Other slices still materialize the aligned bitmap.
+  constexpr int64_t alignment = arrow::kDefaultBufferAlignment;
+  constexpr int64_t blockBits = alignment * 8;
+  if (length > 0 && offset % 8 == 0 && length % blockBits == 0 &&
+      reinterpret_cast<uintptr_t>(source->data() + offset / 8) % alignment == 0) {
+    return arrow::SliceBuffer(source, offset / 8, length / 8);
+  }
   ARROW_ASSIGN_OR_RAISE(auto copied,
       arrow::internal::CopyBitmap(pool.get(), source->data(), offset, length));
   usage.copiedBytes += copied->size();

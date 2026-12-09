@@ -60,6 +60,56 @@ TEST(ColumnarImportLayoutTest, SlicedArrowOwnerSurvivesUntilExportedBatchConsump
   EXPECT_TRUE(retained.expired());
 }
 
+TEST(ColumnarImportLayoutTest, AlignedBooleanAndValiditySlicesKeepOriginalBuffers) {
+  constexpr int64_t prefix = arrow::kDefaultBufferAlignment * 8;
+  constexpr int64_t rows = 65'536;
+  arrow::BooleanBuilder flags;
+  arrow::Int32Builder ids;
+  for (int64_t row = 0; row < prefix + rows + 37; ++row) {
+    ASSERT_TRUE((row % 7 == 0 ? flags.AppendNull() : flags.Append(row % 3 == 0)).ok());
+    ASSERT_TRUE((row % 11 == 0 ? ids.AppendNull() : ids.Append(static_cast<int32_t>(row))).ok());
+  }
+  auto originalFlags = flags.Finish().ValueOrDie();
+  auto originalIds = ids.Finish().ValueOrDie();
+  auto source = arrow::RecordBatch::Make(arrow::schema({arrow::field("flag", arrow::boolean()),
+      arrow::field("id", arrow::int32())}), rows,
+      {originalFlags->Slice(prefix, rows), originalIds->Slice(prefix, rows)});
+  auto task = pangrova::test::testLeafPool("aligned-bitmaps-import");
+  auto pool = std::make_shared<memory::ColumnarMemoryPool>(task);
+  ColumnarImportUsage usage;
+  auto normalized = normalizeImportLayout(*source, pool, usage).ValueOrDie();
+  EXPECT_TRUE(normalized->Equals(*source));
+  EXPECT_EQ(usage.copiedBytes, 0);
+  EXPECT_EQ(usage.allocatedOffsetBytes, 0);
+  for (int buffer : {0, 1}) {
+    const auto& input = originalFlags->data()->buffers.at(buffer);
+    const auto& output = normalized->column(0)->data()->buffers.at(buffer);
+    EXPECT_EQ(output->data(), input->data() + prefix / 8);
+    EXPECT_EQ(output->size(), rows / 8);
+  }
+  EXPECT_EQ(normalized->column(1)->data()->buffers.at(0)->data(),
+      originalIds->data()->buffers.at(0)->data() + prefix / 8);
+
+  ArrowCData exported;
+  ASSERT_TRUE(arrow::ExportRecordBatch(*normalized, &exported.array, &exported.schema).ok());
+  auto imported = std::dynamic_pointer_cast<facebook::velox::RowVector>(
+      facebook::velox::importFromArrowAsOwner(exported.schema, exported.array, task.get()));
+  ASSERT_NE(imported, nullptr);
+  originalFlags.reset();
+  originalIds.reset();
+  source.reset();
+  normalized.reset();
+  facebook::velox::DecodedVector values(*imported->childAt(0));
+  facebook::velox::DecodedVector integers(*imported->childAt(1));
+  for (int64_t row = 0; row < rows; ++row) {
+    const auto original = prefix + row;
+    EXPECT_EQ(values.isNullAt(row), original % 7 == 0);
+    if (original % 7 != 0) EXPECT_EQ(values.valueAt<bool>(row), original % 3 == 0);
+    EXPECT_EQ(integers.isNullAt(row), original % 11 == 0);
+    if (original % 11 != 0) EXPECT_EQ(integers.valueAt<int32_t>(row), original);
+  }
+}
+
 template <typename Builder, typename Array>
 void expectVariableWindow(const std::shared_ptr<arrow::DataType>& type) {
   constexpr int64_t prefixBytes = 2 * 1024 * 1024;
