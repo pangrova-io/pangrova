@@ -1,4 +1,4 @@
-package org.pangrova.filesystem.s3.object;
+package org.pangrova.filesystem.s3.transfer;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.filesystem.api.profile.StorageProfile;
@@ -22,12 +22,14 @@ public final class S3ReservedEncryption {
         this.key = key;
     }
 
-    static S3ReservedEncryption from(StorageProfile profile) {
+    /** Reads the immutable request settings from the selected storage profile. */
+    public static S3ReservedEncryption from(StorageProfile profile) {
         return new S3ReservedEncryption(profile.options().getOrDefault("sse-type", ""),
                 profile.options().getOrDefault("sse-kms-key-id", ""));
     }
 
-    boolean supported() {
+    /** Checks whether this storage policy can be represented in a reserved object request. */
+    public boolean supported() {
         return (algorithm.isEmpty() || S3.equals(algorithm) || KMS.equals(algorithm))
                 && (key.isEmpty() || KMS.equals(algorithm));
     }
@@ -42,12 +44,14 @@ public final class S3ReservedEncryption {
         return KMS.equals(policy.algorithm) && key.matches() && profile.region().equals(key.group(1));
     }
 
-    void apply(Consumer<String> setAlgorithm, Consumer<String> setKey) {
+    /** Writes this policy onto the original reserved request. */
+    public void apply(Consumer<String> setAlgorithm, Consumer<String> setKey) {
         if (!algorithm.isEmpty()) setAlgorithm.accept(algorithm);
         if (!key.isEmpty()) setKey.accept(key);
     }
 
-    boolean matches(String actualAlgorithm, String actualKey) {
+    /** Checks the separately observed policy against the original reserved request. */
+    public boolean matches(String actualAlgorithm, String actualKey) {
         return supported() && (algorithm.isEmpty() || algorithm.equals(actualAlgorithm))
                 && (key.isEmpty() || key.equals(actualKey));
     }

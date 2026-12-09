@@ -1,4 +1,4 @@
-package org.pangrova.observability.logging;
+package org.pangrova.observability.api.context;
 
 import java.util.Collection;
 import java.util.List;
@@ -9,25 +9,13 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
-import org.pangrova.observability.api.context.TaskWrapper;
-
-/**
- * An {@link ExecutorService} wrapper that propagates MDC context for every submitted task.
- *
- * <p>Delegates all operations to the underlying service, wrapping each task with MDC
- * snapshot/restore via {@link TaskWrapper}. This ensures trace_id, queryId,
- * and taskId are available in async execution threads.</p>
- *
- * <p>Thread safety: delegates to the underlying ExecutorService which manages its own
- * concurrency. This wrapper is stateless beyond holding references to the delegate
- * and the task wrapping instance.</p>
- */
-final class MdcPropagatingExecutorService implements ExecutorService {
+/** Decorates submissions with the supplied context policy; the delegate owns the executor lifecycle. */
+final class ContextPropagatingExecutorService implements ExecutorService {
 
     private final ExecutorService delegate;
     private final TaskWrapper taskWrapping;
 
-    MdcPropagatingExecutorService(ExecutorService delegate, TaskWrapper taskWrapping) {
+    ContextPropagatingExecutorService(ExecutorService delegate, TaskWrapper taskWrapping) {
         this.delegate = delegate;
         this.taskWrapping = taskWrapping;
     }
