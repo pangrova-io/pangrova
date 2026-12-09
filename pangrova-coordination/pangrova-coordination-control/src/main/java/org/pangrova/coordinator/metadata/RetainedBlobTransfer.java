@@ -103,6 +103,40 @@ final class RetainedBlobTransfer {
             return copied;
         }
 
+        /**
+         * Deliver complete joined pages directly to a synchronous consumer, without the
+         * default InputStream intermediate buffer. The retained operation remains entered
+         * until each sink write completes, including the final partial page.
+         */
+        @Override
+        public long transferTo(OutputStream sink) throws IOException {
+            Objects.requireNonNull(sink);
+            long transferred = 0;
+            int count;
+            while ((count = transferPage(sink)) >= 0) {
+                transferred += count;
+            }
+            return transferred;
+        }
+
+        private synchronized int transferPage(OutputStream sink) throws IOException {
+            if (!prepareRead()) return -1;
+            int count = page.size() - pageOffset;
+            try {
+                page.substring(pageOffset).writeTo(sink);
+            } catch (IOException | RuntimeException | Error failure) {
+                // A partially delivered page cannot be replayed automatically.
+                try {
+                    close();
+                } catch (RuntimeException | Error closing) {
+                    failure.addSuppressed(closing);
+                }
+                throw failure;
+            }
+            consumed(count);
+            return count;
+        }
+
         private boolean prepareRead() throws IOException {
             requireOpen();
             if (finished) return false;

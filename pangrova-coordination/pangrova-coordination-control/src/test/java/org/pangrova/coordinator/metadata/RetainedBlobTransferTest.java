@@ -117,6 +117,94 @@ class RetainedBlobTransferTest {
     }
 
     @Test
+    void transferToDeliversJoinedPagesDirectlyAndRetainsOperationThroughTheFinalSinkWrite() throws Exception {
+        int window = 64 * 1024;
+        long size = 64L * 1024 * 1024 + 137;
+        byte[] block = new byte[window];
+        for (int i = 0; i < block.length; i++) block[i] = (byte) (i % 251);
+        var bytes = ByteString.copyFrom(block);
+        var expected = java.security.MessageDigest.getInstance("SHA-256");
+        var actual = java.security.MessageDigest.getInstance("SHA-256");
+        expected.update(block, 1, window - 1);
+        for (long remaining = size - window; remaining > 0; remaining -= window) {
+            expected.update(block, 0, (int) Math.min(window, remaining));
+        }
+
+        var releases = new AtomicInteger();
+        var requests = new AtomicLong();
+        var writes = new AtomicLong();
+        var sinkCloses = new AtomicInteger();
+        var delivered = new AtomicLong(1);
+        var reader = (RetainedBlobTransfer.RangeReader) (position, count) -> {
+            assertThat(position).isEqualTo(requests.get() * window);
+            assertThat(count).isEqualTo((int) Math.min(window, size - position));
+            assertThat(delivered.get()).isEqualTo(Math.max(1, position));
+            requests.incrementAndGet();
+            return LanceBlobReadResult.newBuilder().setSdkJoined(true).setBlobSize(size)
+                    .setRangeOffset(position).setData(bytes.substring(0, count))
+                    .setEof(position + count == size).build();
+        };
+        var sink = new OutputStream() {
+            @Override public void write(int value) {
+                throw new AssertionError("Expected direct joined page delivery");
+            }
+
+            @Override public void write(byte[] data, int offset, int count) {
+                assertThat(releases).hasValue(0);
+                assertThat(count).isEqualTo(
+                        (int) Math.min(size - delivered.get(), window - delivered.get() % window));
+                actual.update(data, offset, count);
+                delivered.addAndGet(count);
+                writes.incrementAndGet();
+            }
+
+            @Override public void close() {
+                sinkCloses.incrementAndGet();
+            }
+        };
+        try (var stream = RetainedBlobTransfer.open(size, 0, size, window, reader,
+                () -> {}, releases::incrementAndGet)) {
+            assertThat(stream.read()).isZero();
+            assertThat(stream.transferTo(sink)).isEqualTo(size - 1);
+            assertThat(stream.transferTo(sink)).isZero();
+            assertThat(releases).hasValue(1);
+        }
+        assertThat(requests).hasValue(1025);
+        assertThat(writes).hasValue(1025);
+        assertThat(sinkCloses).hasValue(0);
+        assertThat(delivered).hasValue(size);
+        assertThat(actual.digest()).isEqualTo(expected.digest());
+        assertThat(releases).hasValue(1);
+    }
+
+    @Test
+    void transferToReleasesOperationOnOrdinarySinkCloseWithoutRereadingOrClosingTheSink() throws Exception {
+        var requests = new AtomicInteger();
+        var releases = new AtomicInteger();
+        var sinkCloses = new AtomicInteger();
+        var sink = new OutputStream() {
+            @Override public void write(int value) throws IOException {
+                throw new IOException("Consumer output closed");
+            }
+
+            @Override public void close() {
+                sinkCloses.incrementAndGet();
+            }
+        };
+        try (var stream = RetainedBlobTransfer.open(PAYLOAD.length, 0, PAYLOAD.length, 3, (offset, length) -> {
+            requests.incrementAndGet();
+            return page(offset, length);
+        }, () -> {}, releases::incrementAndGet)) {
+            assertThatThrownBy(() -> stream.transferTo(sink)).isInstanceOf(IOException.class)
+                    .hasMessage("Consumer output closed");
+            assertThat(releases).hasValue(1);
+            assertThat(requests).hasValue(1);
+        }
+        assertThat(releases).hasValue(1);
+        assertThat(sinkCloses).hasValue(0);
+    }
+
+    @Test
     void earlyCloseAndExplicitResumeDoNotReadUnconsumedRanges() throws Exception {
         var ranges = new ArrayList<String>();
         var releases = new AtomicInteger();
