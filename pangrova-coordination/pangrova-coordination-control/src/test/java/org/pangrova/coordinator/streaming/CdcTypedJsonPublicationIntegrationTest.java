@@ -105,6 +105,14 @@ class CdcTypedJsonPublicationIntegrationTest {
                             for (int field = 1; field < 6; field++) assertThat(row.isNullAt(field)).isTrue();
                             continue;
                         }
+                        if (row.getLong(0) == 3L) {
+                            assertThat(row.getDecimal(1, 38, 6).toBigDecimal()).isEqualTo(
+                                    new BigDecimal("12345678901234567890.123400"));
+                            assertThat(row.getDecimal(2, 24, 0).toBigDecimal()).isEqualTo(
+                                    new BigDecimal("18446744073709551615"));
+                            for (int field = 3; field < 6; field++) assertThat(row.isNullAt(field)).isTrue();
+                            continue;
+                        }
                         assertThat(row.getLong(0)).isEqualTo(2L);
                         assertThat(row.getDecimal(1, 38, 6).toBigDecimal().equals(
                                 new BigDecimal("12345678901234567890.123400"))).isTrue();
@@ -130,7 +138,7 @@ class CdcTypedJsonPublicationIntegrationTest {
                         assertThat(pose.getBoolean(1)).isTrue();
                     }
                 }
-                assertThat(ids).containsExactlyInAnyOrder(1L, 2L);
+                assertThat(ids).containsExactlyInAnyOrder(1L, 2L, 3L);
             }
         }
     }
@@ -187,6 +195,14 @@ class CdcTypedJsonPublicationIntegrationTest {
                             }
                             continue;
                         }
+                        if (rowId == 3L) {
+                            assertThat(row.getField("amount")).isEqualTo(new BigDecimal("12345678901234567890.123400"));
+                            assertThat(row.getField("wide")).isEqualTo(new BigDecimal("18446744073709551615"));
+                            for (String field : List.of("tags", "weights", "pose")) {
+                                assertThat(row.getField(field)).isNull();
+                            }
+                            continue;
+                        }
                         assertThat(rowId).isEqualTo(2L);
                         assertThat(row.getField("amount").equals(
                                 new BigDecimal("12345678901234567890.123400"))).isTrue();
@@ -202,7 +218,7 @@ class CdcTypedJsonPublicationIntegrationTest {
                         assertThat(pose.getField("valid")).isEqualTo(true);
                     }
                 }
-                assertThat(ids).containsExactlyInAnyOrder(1L, 2L);
+                assertThat(ids).containsExactlyInAnyOrder(1L, 2L, 3L);
             }
         }
     }
@@ -214,7 +230,14 @@ class CdcTypedJsonPublicationIntegrationTest {
                  "data":[{"id":2,"amount":12345678901234567890.123400,"wide":9223372036854775808,
                  "tags":["camera",null,"lidar"],"weights":{"front":1.234500,"missing":null},
                  "pose":{"x":1.234567890123456789,"valid":true}}]}
-                """), List.of(), 1, time, time);
+                """, """
+                {"type":"INSERT","database":"raw","table":"events","es":1700000000000,
+                 "sqlType":{"id":-5,"amount":3,"wide":3,"tags":12,"weights":12,"pose":12},
+                 "mysqlType":{"id":"bigint","amount":"decimal(38,6)","wide":"bigint unsigned",
+                 "tags":"json","weights":"json","pose":"json"},
+                 "data":[{"id":"3","amount":"12345678901234567890.123400","wide":"18446744073709551615",
+                 "tags":null,"weights":null,"pose":null}]}
+                """), List.of(), 2, time, time);
     }
 
 }

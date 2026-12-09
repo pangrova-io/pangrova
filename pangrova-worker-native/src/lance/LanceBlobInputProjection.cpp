@@ -36,7 +36,7 @@ bool canWidenVariableOffsets(const arrow::DataType& physical, const arrow::DataT
 }
 
 bool compatible(const arrow::Field& physical, const arrow::Field& logical,
-    bool allowWiden, bool allowBlobStruct, bool topLevel) {
+    bool allowBlobDataWiden, bool allowBlobStruct, bool topLevel, bool ordinaryAncestors) {
   if (physical.name() != logical.name() ||
       (!topLevel && physical.nullable() != logical.nullable()) ||
       !retainedMetadata(physical.metadata(), logical.metadata())) {
@@ -44,16 +44,20 @@ bool compatible(const arrow::Field& physical, const arrow::Field& logical,
   }
   const auto& from = *physical.type();
   const auto& to = *logical.type();
-  if ((topLevel || (allowWiden && from.id() == arrow::Type::BINARY)) &&
+  // Recurse through an ordinary SQL ROW using its exact field tree. An
+  // extension-owned field does not gain any new representation rule; the
+  // official logical Blob data child keeps its existing explicit conversion.
+  const bool ordinary = ordinaryAncestors && (!logical.metadata() ||
+      !logical.metadata()->Contains("ARROW:extension:name"));
+  if ((ordinary || (allowBlobDataWiden && from.id() == arrow::Type::BINARY)) &&
       canWidenVariableOffsets(from, to)) return true;
-  if (!from.Equals(to) &&
-      !(allowBlobStruct && from.id() == arrow::Type::STRUCT && to.id() == arrow::Type::STRUCT)) {
-    return false;
-  }
+  const bool structLayout = from.id() == arrow::Type::STRUCT && to.id() == arrow::Type::STRUCT;
+  if (!from.Equals(to) && !(structLayout && (allowBlobStruct || ordinary))) return false;
   if (from.num_fields() != to.num_fields()) return false;
   for (int i = 0; i < from.num_fields(); ++i) {
     const bool blobData = allowBlobStruct && i == 0 && to.field(i)->name() == "data";
-    if (!compatible(*from.field(i), *to.field(i), blobData, false, false)) return false;
+    if (!compatible(*from.field(i), *to.field(i), blobData, false, false,
+        ordinary && structLayout)) return false;
   }
   return true;
 }
@@ -127,7 +131,7 @@ LanceBlobInputProjection::LanceBlobInputProjection(std::shared_ptr<arrow::Schema
   }
   for (int column = 0; column < logical_->num_fields(); ++column) {
     if (!compatible(*physical_->field(column), *logical_->field(column), false,
-        blobField(*logical_->field(column)), true)) {
+        blobField(*logical_->field(column)), true, true)) {
       throw std::invalid_argument("Original Blob input requires the matching logical column layout");
     }
   }

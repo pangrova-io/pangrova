@@ -73,19 +73,29 @@ def main(root: Path, library: Path) -> None:
     # The same logical VARCHAR/VARBINARY values may have either Arrow offset
     # width. Preserve the SDK's frozen ordinary columns through the real
     # physical-to-logical Native spool without changing their semantics.
+    logical_annotations = pa.struct([
+        pa.field("description", pa.large_string(), metadata={b"role": b"caption"}),
+        pa.field("signature", pa.large_binary()),
+    ])
     wide_schema = SCHEMA.append(pa.field("caption", pa.large_string(),
                                          metadata={b"role": b"description"})).append(
-        pa.field("thumbnail", pa.large_binary(), metadata={b"role": b"auxiliary-media"}))
+        pa.field("thumbnail", pa.large_binary(), metadata={b"role": b"auxiliary-media"})).append(
+        pa.field("annotations", logical_annotations, metadata={b"kind": b"ordinary-row"}))
     blob_children = [child.with_type(pa.binary()) if child.name == "data" else child
                      for child in SCHEMA.field(MEDIA).type.storage_type]
     physical_schema = pa.schema([
         pa.field("key", pa.int64()), pa.field(MEDIA, pa.struct(blob_children)),
         pa.field("caption", pa.string()), pa.field("thumbnail", pa.binary()),
+        pa.field("annotations", pa.struct([pa.field("description", pa.string()),
+                                           pa.field("signature", pa.binary())])),
     ])
     captions = [None if key % 5 == 0 else "" if key % 7 == 0 else f"帧-{key}"
                 for key in range(len(values))]
     thumbnails = [None if key % 9 == 0 else b"" if key % 3 == 0 else bytes([key]) * 31
                   for key in range(len(values))]
+    annotations = [None if key % 11 == 0 else {"description": captions[key],
+                                              "signature": thumbnails[key]}
+                   for key in range(len(values))]
     wide_paths = [root / "physical-wide-0.arrow", root / "physical-wide-1.arrow"]
     for ordinal, path in enumerate(wide_paths):
         first = ordinal * 66
@@ -93,6 +103,7 @@ def main(root: Path, library: Path) -> None:
             *table(first, values[first:first + 66]).columns,
             pa.array(captions[first:first + 66], type=pa.large_string()),
             pa.array(thumbnails[first:first + 66], type=pa.large_binary()),
+            pa.array(annotations[first:first + 66], type=logical_annotations),
         ], schema=wide_schema)
         with pa.OSFile(str(path), "wb") as sink, pa.ipc.new_stream(sink, physical_schema) as writer:
             writer.write_table(logical.cast(physical_schema), max_chunksize=66)
@@ -123,19 +134,21 @@ raise SystemExit(stage(*(value.encode() for value in sys.argv[2:])) != 0)
         assert restored.column("key").to_pylist() == list(range(len(values)))
         assert restored.column("caption").to_pylist() == captions
         assert restored.column("thumbnail").to_pylist() == thumbnails
+        assert restored.column("annotations").to_pylist() == annotations
     with wide_reader(root / "wide-write-spool") as reader:
         wide_dataset = lance.write_dataset(reader, root / "wide-dataset", data_storage_version="2.2",
                                           enable_stable_row_ids=True, max_rows_per_file=32)
     assert wide_dataset.version == 1
     wide_reopened = lance.dataset(root / "wide-dataset", version=1)
     verify_media(wide_reopened, dict(enumerate(values)))
-    for column in ("caption", "thumbnail"):
+    for column in ("caption", "thumbnail", "annotations"):
         assert wide_reopened.schema.field(column).equals(wide_schema.field(column), check_metadata=True)
-    ordinary = wide_reopened.to_table(columns=["key", "caption", "thumbnail"])
+    ordinary = wide_reopened.to_table(columns=["key", "caption", "thumbnail", "annotations"])
     assert ordinary.column("key").to_pylist() == list(range(len(values)))
     assert ordinary.column("caption").to_pylist() == captions
     assert ordinary.column("thumbnail").to_pylist() == thumbnails
-    print("Production Native physical spool → exact logical LargeString/LargeBinary + Blob → "
+    assert ordinary.column("annotations").to_pylist() == annotations
+    print("Production Native physical spool → exact logical LargeString/LargeBinary + nested ROW + Blob → "
           "official Lance15 version1: 132 stable ordinary values, NULL/empty/Unicode, "
           "metadata, media SHA-256 and ordinary seek ranges")
 
