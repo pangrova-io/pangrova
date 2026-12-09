@@ -2,6 +2,8 @@
 // Licensed under the Apache License, Version 2.0.
 
 #include "engine/velox/plan/GeneratedValuesOverlayOperator.h"
+#include "capabilities/artifact/GeneratedValueBatchRead.h"
+#include "engine/velox/plan/OperatorMemoryResource.h"
 
 #include <algorithm>
 #include <chrono>
@@ -143,35 +145,29 @@ void GeneratedValuesOverlayOperator::addInput(
       rows, pool(), facebook::velox::bits::kNotNull);
   auto* raw_nulls = nulls->asMutable<uint64_t>();
 
-  for (size_t begin = 0; begin < claims.size();) {
-    checkpoint();
-    const auto& claim = claims[begin];
-    const auto& source = config_->sources.at(claim.source_object_id);
-    if (opened_source_ != &source) {
-      // Artifact leases in the immutable plan keep the exact local files
-      // pinned. Each driver owns at most one selected stream, never the
-      // other sources' matrices or an unbounded set of open descriptors.
-      reader_ = std::make_unique<artifact::GeneratedValueSegmentReader>(
-          source.values.local_path, source.row_count, source.dimension, source.values.size_bytes);
-      opened_source_ = &source;
-    }
-    size_t end = begin + 1;
-    while (end < claims.size() && end - begin < reader_->maxRowsPerRead() &&
-        claims[end].source_object_id == claim.source_object_id &&
-        claims[end].ordinal == claims[end - 1].ordinal + 1) {
-      ++end;
-    }
-    const auto element_offset = begin * dimension;
-    reader_->readRows(claim.ordinal, end - begin,
-        std::span<float>(raw_elements + element_offset, (end - begin) * dimension),
-        [&](size_t relative, bool valid) {
-          const auto row = static_cast<facebook::velox::vector_size_t>(begin + relative);
-          raw_offsets[row] = row * dimension;
-          raw_sizes[row] = valid ? dimension : 0;
-          facebook::velox::bits::setNull(raw_nulls, row, !valid);
-        }, [this] { checkpoint(); });
-    begin = end;
-  }
+  OperatorMemoryResource scratchOwner(pool());
+  artifact::GeneratedValueBatchRead::read(claims.size(), dimension,
+      std::span<float>(raw_elements, static_cast<size_t>(rows) * dimension),
+      [&](size_t row) {
+        return artifact::GeneratedValueReadKey{claims[row].source_object_id, claims[row].ordinal};
+      },
+      [&](size_t row) -> artifact::GeneratedValueSegmentReader& {
+        const auto& source = config_->sources.at(claims[row].source_object_id);
+        if (opened_source_ != &source) {
+          // The immutable plan keeps the exact local objects pinned. Each
+          // driver still owns at most one selected segment reader.
+          reader_ = std::make_unique<artifact::GeneratedValueSegmentReader>(
+              source.values.local_path, source.row_count, source.dimension, source.values.size_bytes);
+          opened_source_ = &source;
+        }
+        return *reader_;
+      },
+      [&](size_t outputRow, bool valid) {
+        const auto row = static_cast<facebook::velox::vector_size_t>(outputRow);
+        raw_offsets[row] = row * dimension;
+        raw_sizes[row] = valid ? dimension : 0;
+        facebook::velox::bits::setNull(raw_nulls, row, !valid);
+      }, scratchOwner, [this] { checkpoint(); });
   checkpoint();
 
   auto generated_values = std::make_shared<facebook::velox::ArrayVector>(
