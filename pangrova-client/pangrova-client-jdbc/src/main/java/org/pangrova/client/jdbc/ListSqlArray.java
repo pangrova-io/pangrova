@@ -13,7 +13,7 @@
  */
 package org.pangrova.client.jdbc;
 
-import org.pangrova.transport.client.ColumnDescriptor;
+import org.pangrova.transport.client.schema.ColumnDescriptor;
 
 import java.sql.Array;
 import java.sql.ResultSet;

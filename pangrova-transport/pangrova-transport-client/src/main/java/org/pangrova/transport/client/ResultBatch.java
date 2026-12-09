@@ -13,6 +13,7 @@
  */
 package org.pangrova.transport.client;
 
+import org.pangrova.transport.client.schema.ColumnDescriptor;
 import org.apache.arrow.vector.PeriodDuration;
 import org.apache.arrow.vector.util.Text;
 

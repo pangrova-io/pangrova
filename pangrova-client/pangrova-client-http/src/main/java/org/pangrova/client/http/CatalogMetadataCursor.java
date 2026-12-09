@@ -5,7 +5,7 @@ import org.pangrova.common.client.enums.CancelOutcome;
 import org.pangrova.common.client.exception.PangrovaClientException;
 import org.pangrova.common.client.query.QueryStatusResponse;
 import org.pangrova.common.enums.QueryWaitTarget;
-import org.pangrova.transport.client.ColumnDescriptor;
+import org.pangrova.transport.client.schema.ColumnDescriptor;
 import org.pangrova.transport.client.ResultCursor;
 
 import java.util.List;

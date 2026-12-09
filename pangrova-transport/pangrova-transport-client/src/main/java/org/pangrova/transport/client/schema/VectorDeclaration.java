@@ -11,10 +11,10 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package org.pangrova.transport.client;
+package org.pangrova.transport.client.schema;
 
 import org.pangrova.protocol.type.VectorLogicalType;
-import org.pangrova.transport.client.enums.VectorElementType;
+import org.pangrova.transport.client.schema.enums.VectorElementType;
 
 import java.util.Objects;
 

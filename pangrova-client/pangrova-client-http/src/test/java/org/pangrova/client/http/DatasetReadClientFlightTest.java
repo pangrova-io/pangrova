@@ -39,7 +39,7 @@ import org.pangrova.common.client.session.RetryPolicy;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
-import org.pangrova.transport.client.ColumnDescriptor;
+import org.pangrova.transport.client.schema.ColumnDescriptor;
 import org.pangrova.transport.client.security.ResultTransportSecurity;
 
 import java.io.ByteArrayOutputStream;

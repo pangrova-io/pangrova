@@ -7,7 +7,7 @@ import org.pangrova.common.client.metadata.DatasetVersionStatus;
 import org.pangrova.common.client.query.QueryStatusResponse;
 import org.pangrova.common.enums.QueryWaitTarget;
 import org.pangrova.common.lifecycle.ResourceCloser;
-import org.pangrova.transport.client.ColumnDescriptor;
+import org.pangrova.transport.client.schema.ColumnDescriptor;
 import org.pangrova.transport.client.ResultCursor;
 import org.pangrova.transport.client.DetachableResultCursor;
 import org.pangrova.transport.client.ResultSchemaIdentity;

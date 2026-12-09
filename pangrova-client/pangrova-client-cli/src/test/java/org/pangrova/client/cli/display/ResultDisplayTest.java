@@ -1,7 +1,7 @@
 package org.pangrova.client.cli.display;
 
 import org.pangrova.transport.client.ArrowBatchDecoder;
-import org.pangrova.transport.client.ColumnDescriptor;
+import org.pangrova.transport.client.schema.ColumnDescriptor;
 import org.pangrova.transport.client.ResultCursor;
 
 import org.apache.arrow.memory.BufferAllocator;

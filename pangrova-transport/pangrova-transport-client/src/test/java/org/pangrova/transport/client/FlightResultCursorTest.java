@@ -15,6 +15,7 @@ package org.pangrova.transport.client;
 
 // behaviour: result.detach-reopen
 
+import org.pangrova.transport.client.schema.ColumnDescriptor;
 import org.apache.arrow.flight.FlightProducer;
 import org.apache.arrow.flight.FlightServer;
 import org.apache.arrow.flight.Location;

@@ -3,7 +3,7 @@ package org.pangrova.client.http;
 import org.pangrova.common.client.metadata.DatasetPage;
 import org.pangrova.common.client.metadata.DatasetRangeRequest;
 import org.pangrova.common.lifecycle.ResourceCloser;
-import org.pangrova.transport.client.ColumnDescriptor;
+import org.pangrova.transport.client.schema.ColumnDescriptor;
 import org.pangrova.transport.client.ResultCursor;
 import org.pangrova.transport.client.ResultSchemaIdentity;
 

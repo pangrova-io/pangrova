@@ -1,6 +1,8 @@
 package org.pangrova.transport.client;
 
-import org.pangrova.transport.client.enums.VectorElementType;
+import org.pangrova.transport.client.schema.VectorDeclaration;
+import org.pangrova.transport.client.schema.ColumnDescriptor;
+import org.pangrova.transport.client.schema.enums.VectorElementType;
 import org.pangrova.transport.client.exception.TransportException;
 
 import org.apache.arrow.memory.RootAllocator;

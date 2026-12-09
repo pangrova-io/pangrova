@@ -11,7 +11,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package org.pangrova.transport.client.enums;
+package org.pangrova.transport.client.schema.enums;
 
 /**
  * Coordinate precision a client must use to read a declared VECTOR column.

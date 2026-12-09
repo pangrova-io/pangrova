@@ -1,5 +1,6 @@
 package org.pangrova.transport.client;
 
+import org.pangrova.transport.client.schema.ColumnDescriptor;
 import org.apache.arrow.vector.util.Text;
 import org.junit.jupiter.api.Test;
 

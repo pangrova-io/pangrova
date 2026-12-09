@@ -5494,8 +5494,10 @@ artifacts:
     path: pangrova-transport/pangrova-transport-client
     mainPackages:
       - org.pangrova.transport.client
-      - org.pangrova.transport.client.enums
       - org.pangrova.transport.client.exception
+      - org.pangrova.transport.client.ipc
+      - org.pangrova.transport.client.schema
+      - org.pangrova.transport.client.schema.enums
       - org.pangrova.transport.client.security
     pomDependencies:
       pangrova-common: compile
@@ -5510,8 +5512,9 @@ artifacts:
         - pangrova-testing-kit
     exportedPackages:
       - org.pangrova.transport.client
-      - org.pangrova.transport.client.enums
       - org.pangrova.transport.client.exception
+      - org.pangrova.transport.client.schema
+      - org.pangrova.transport.client.schema.enums
       - org.pangrova.transport.client.security
     providers:
       {}

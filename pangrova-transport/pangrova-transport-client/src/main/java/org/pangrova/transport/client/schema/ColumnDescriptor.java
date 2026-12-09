@@ -11,7 +11,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package org.pangrova.transport.client;
+package org.pangrova.transport.client.schema;
 
 import java.sql.JDBCType;
 import java.sql.Types;
@@ -20,7 +20,7 @@ import java.util.Optional;
 
 /**
  * Type-erased column descriptor carrying metadata needed for JDBC ResultSetMetaData.
- * Populated by {@link ArrowBatchDecoder} from the Arrow schema; contains no Arrow types.
+ * Populated from the Arrow schema by the transport decoder; contains no Arrow types.
  *
  * @param name      column name
  * @param sqlType   JDBC SQL type constant from {@link java.sql.Types}

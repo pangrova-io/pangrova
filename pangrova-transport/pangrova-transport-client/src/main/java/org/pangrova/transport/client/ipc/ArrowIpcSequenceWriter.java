@@ -1,4 +1,4 @@
-package org.pangrova.transport.client;
+package org.pangrova.transport.client.ipc;
 
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.vector.VectorLoader;
@@ -16,7 +16,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 
 /** One bounded native Arrow stream writer whose buffers outlive individual Flight pages. */
-final class ArrowIpcSequenceWriter implements AutoCloseable {
+public final class ArrowIpcSequenceWriter implements AutoCloseable {
     private final BufferAllocator allocator;
     private final WritableByteChannel output;
     private final DictionaryProvider.MapDictionaryProvider dictionaries =
@@ -25,12 +25,13 @@ final class ArrowIpcSequenceWriter implements AutoCloseable {
     private VectorLoader loader;
     private ArrowStreamWriter writer;
 
-    ArrowIpcSequenceWriter(BufferAllocator owner, WritableByteChannel output) {
+    public ArrowIpcSequenceWriter(BufferAllocator owner, WritableByteChannel output) {
         allocator = owner.newChildAllocator("flight-ipc-sequence", 0, owner.getLimit());
         this.output = output;
     }
 
-    void write(VectorSchemaRoot source, DictionaryProvider sourceDictionaries) throws IOException {
+    /** Writes a borrowed Arrow batch and its dictionaries using the sequence-owned allocator. */
+    public void write(VectorSchemaRoot source, DictionaryProvider sourceDictionaries) throws IOException {
         if (root == null) {
             root = VectorSchemaRoot.create(source.getSchema(), allocator);
             loader = new VectorLoader(root);
@@ -90,7 +91,8 @@ final class ArrowIpcSequenceWriter implements AutoCloseable {
         }
     }
 
-    void finish() throws IOException {
+    /** Completes the one IPC stream without assuming ownership of its output channel. */
+    public void finish() throws IOException {
         if (writer == null) {
             throw new IllegalStateException("Arrow IPC sequence did not receive a nonempty page");
         }

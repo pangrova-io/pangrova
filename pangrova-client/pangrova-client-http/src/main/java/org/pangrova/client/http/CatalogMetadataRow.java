@@ -1,6 +1,6 @@
 package org.pangrova.client.http;
 
-import org.pangrova.transport.client.ColumnDescriptor;
+import org.pangrova.transport.client.schema.ColumnDescriptor;
 import org.pangrova.transport.client.ResultCursor;
 
 import java.util.ArrayList;

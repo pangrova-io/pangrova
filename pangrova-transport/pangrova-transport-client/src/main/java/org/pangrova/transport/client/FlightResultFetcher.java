@@ -13,6 +13,7 @@
  */
 package org.pangrova.transport.client;
 
+import org.pangrova.transport.client.schema.ColumnDescriptor;
 import org.pangrova.transport.client.exception.TransportConnectionException;
 import org.pangrova.transport.client.exception.TransportException;
 import org.pangrova.transport.client.exception.TransportServerException;
@@ -33,6 +34,7 @@ import org.pangrova.common.client.result.ResultEndpoint;
 import org.pangrova.common.client.enums.ResultProtocol;
 import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.transport.client.security.ResultTransportSecurity;
+import org.pangrova.transport.client.ipc.ArrowIpcSequenceWriter;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 

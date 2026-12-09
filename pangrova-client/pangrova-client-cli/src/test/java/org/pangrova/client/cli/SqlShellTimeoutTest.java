@@ -5,7 +5,7 @@ import org.pangrova.client.cli.display.TerminalStyle;
 import org.pangrova.client.cli.exception.QueryTimeoutException;
 import org.pangrova.client.http.QueryClient;
 import org.pangrova.client.http.QueryExecution;
-import org.pangrova.transport.client.ColumnDescriptor;
+import org.pangrova.transport.client.schema.ColumnDescriptor;
 import org.pangrova.transport.client.DetachedResult;
 import org.pangrova.transport.client.DetachableResultCursor;
 import org.pangrova.common.client.enums.CancelOutcome;
