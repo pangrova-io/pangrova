@@ -16,7 +16,7 @@ public final class NativeRetainedManifestScan {
 
     /** The original accepted catalog closure supplies the manifest revision independently of any physical partition. */
     public static void attach(DatasetScanPartitionsRequest.Builder request, AcceptedSourceSnapshot original,
-            AcceptedSourceClosure closure) {
+            AcceptedSourceClosure closure, long metadataBudgetBytes) {
         if (request.hasRetainedManifest() || request.getMetadataBudgetBytes() != 0
                 || original.exactRevisionScopeSha256().isEmpty()
                 || !SourceRetentionIdentity.from(original).equals(closure.publication())
@@ -24,7 +24,7 @@ public final class NativeRetainedManifestScan {
             throw new IllegalArgumentException("Manifest discovery requires the original accepted publication");
         }
         var receipt = NativeDatasetReadReceiptCodec.encodeObject(original.datasetUri(), closure.manifest());
-        request.setRetainedManifest(receipt).setMetadataBudgetBytes(MAX_METADATA_BYTES);
+        request.setRetainedManifest(receipt).setMetadataBudgetBytes(metadataBudgetBytes);
         requireMode(request.build(), original);
     }
 
@@ -58,7 +58,7 @@ public final class NativeRetainedManifestScan {
     }
 
     /** A joined exact-revision echo is required before releasing the metadata owner or handing out a partition. */
-    public static void requireResult(DatasetScanPartitionsRequest request, RuntimeCommandResponse response) {
+    public static long requireResult(DatasetScanPartitionsRequest request, RuntimeCommandResponse response) {
         try {
             if (!response.getSuccess()) throw new IllegalArgumentException("Manifest discovery did not succeed");
             var result = response.getPayload().unpack(DatasetScanPartitionsResult.class);
@@ -70,6 +70,19 @@ public final class NativeRetainedManifestScan {
                     || request.getVersion() != result.getVersion()))) {
                 throw new IllegalArgumentException("Manifest discovery completed for another revision");
             }
+            if (!request.hasRetainedManifest()) {
+                if (result.hasRetainedMetadataReadBytes()) {
+                    throw new IllegalArgumentException("Ordinary manifest discovery has no retained byte receipt");
+                }
+                return 0;
+            }
+            long consumed = result.getRetainedMetadataReadBytes();
+            if (!result.hasRetainedMetadataReadBytes()
+                    || consumed < request.getRetainedManifest().getRevision().getSizeBytes()
+                    || consumed > request.getMetadataBudgetBytes()) {
+                throw new IllegalArgumentException("Manifest discovery lacks its actual bounded joined read receipt");
+            }
+            return consumed;
         } catch (InvalidProtocolBufferException malformed) {
             throw new IllegalArgumentException("Native manifest discovery response is malformed", malformed);
         }

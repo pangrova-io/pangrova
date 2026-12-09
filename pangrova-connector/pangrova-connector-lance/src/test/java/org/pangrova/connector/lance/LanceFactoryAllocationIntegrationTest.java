@@ -130,7 +130,8 @@ class LanceFactoryAllocationIntegrationTest extends ContainerTestBase {
             @Override public org.pangrova.connector.api.metadata.NativeDatasetScanPage scanPartitions(
                     org.pangrova.connector.api.session.ConnectorSession session,
                     org.pangrova.connector.api.metadata.AcceptedSourceSnapshot snapshot,
-                    java.util.OptionalLong afterPartitionId, int pageSize) { throw new AssertionError(); }
+                    java.util.OptionalLong afterPartitionId, int pageSize,
+                org.pangrova.connector.api.metadata.SplitPlanningBudget budget) { throw new AssertionError(); }
 
             @Override public void cleanupSourceObjects(org.pangrova.connector.api.session.ConnectorSession session,
                     org.pangrova.connector.api.metadata.SourcePublicationReservation reservation) {

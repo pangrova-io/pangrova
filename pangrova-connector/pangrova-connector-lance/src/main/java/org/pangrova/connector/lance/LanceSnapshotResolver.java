@@ -3,6 +3,7 @@ package org.pangrova.connector.lance;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
 import org.pangrova.connector.api.metadata.NativeDatasetScanPage;
+import org.pangrova.connector.api.metadata.SplitPlanningBudget;
 
 import java.security.MessageDigest;
 import java.util.Arrays;
@@ -71,6 +72,11 @@ final class LanceSnapshotResolver {
     }
 
     Selection select(ConnectorSession session, LanceTableHandle selector) {
+        return select(session, selector, SplitPlanningBudget.standard());
+    }
+
+    Selection select(ConnectorSession session, LanceTableHandle selector, SplitPlanningBudget budget) {
+        budget.check(0);
         var selection = exactCatalogSelection(session, selector);
         if (selection.publication().isEmpty()) {
             return selection;
@@ -78,13 +84,14 @@ final class LanceSnapshotResolver {
         var historical = selection.table();
         var evidence = selection.publication().orElseThrow();
         var page = control.orElseThrow(() -> new IllegalStateException("Lance snapshot requires Native control"))
-                .scanPartitions(session, evidence, OptionalLong.empty(), 1);
+                .scanPartitions(session, evidence, OptionalLong.empty(), 1, budget);
         if (page.version() != historical.version()
                 || !MessageDigest.isEqual(page.schemaFingerprint(), historical.schemaFence())
                 || !MessageDigest.isEqual(page.manifestSha256(), evidence.manifestSha256())) {
             throw new IllegalStateException("Lance Native manifest differs from historical publication evidence");
         }
         requireFirstPage(historical, page);
+        budget.check(0);
         // The first exact immutable page is useful to split enumeration too.
         // Keep the validated probe instead of requesting it again from the start.
         return new Selection(historical, selection.publication(), Optional.of(page));

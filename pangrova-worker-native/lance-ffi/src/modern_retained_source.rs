@@ -97,6 +97,12 @@ pub(crate) struct RetainedSource<'a> {
     grant: Arc<ReadGrant>,
 }
 impl RetainedSource<'_> {
+    /// Remaining actual provider byte grant; observe after all entered
+    /// command reads have joined, not at the time a range is merely queued.
+    pub(crate) fn remaining_read_bytes(&self) -> u64 {
+        self.grant.remaining.load(Ordering::Acquire)
+    }
+
     /// Actual scope/key/version/length facts are original receipts, never
     /// current object lookup. The shared transport independently verifies
     /// each historical HEAD and bounded range response.

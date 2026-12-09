@@ -336,7 +336,8 @@ class LanceFileDeclarationAuthorityTest {
         }
 
         @Override public NativeDatasetScanPage scanPartitions(ConnectorSession session, AcceptedSourceSnapshot snapshot,
-                OptionalLong afterPartitionId, int pageSize) { throw new AssertionError(); }
+                OptionalLong afterPartitionId, int pageSize,
+                org.pangrova.connector.api.metadata.SplitPlanningBudget budget) { throw new AssertionError(); }
 
         @Override public void cleanupSourceObjects(ConnectorSession session, SourcePublicationReservation reservation) {
             throw new AssertionError();

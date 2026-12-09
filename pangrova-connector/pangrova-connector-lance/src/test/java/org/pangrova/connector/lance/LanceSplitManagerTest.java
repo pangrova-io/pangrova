@@ -6,6 +6,7 @@ import org.pangrova.protocol.source.DataSplitProtoCodec;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.v2.FileFormat;
 import org.pangrova.connector.api.metadata.NativeDatasetScanPage;
+import org.pangrova.connector.api.metadata.SplitPlanningBudget;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.transaction.ConnectorTransactionHandle;
 import org.pangrova.connector.api.metadata.Constraint;
@@ -85,8 +86,10 @@ class LanceSplitManagerTest extends org.pangrova.testing.testkit.ContainerTestBa
         var retained = fixture.authority().pinRetainedSnapshot(key, 1, identity, held);
         assertThat(retained.reference().membershipId()).isEqualTo(original.getMembershipId());
         var calls = new java.util.concurrent.atomic.AtomicInteger();
-        var scan = LanceScanTestSupport.control((reference, after, limit) -> {
+        var budgets = new java.util.ArrayList<SplitPlanningBudget>();
+        var scan = LanceScanTestSupport.controlWithBudget((reference, after, limit, budget) -> {
             calls.incrementAndGet();
+            budgets.add(budget);
             try {
                 var result = sdk.scanPage(org.pangrova.protocol.source.SourceSnapshotCodec.encode(reference, catalog),
                         after, limit);
@@ -116,9 +119,9 @@ class LanceSplitManagerTest extends org.pangrova.testing.testkit.ContainerTestBa
                 .isEqualTo(org.pangrova.connector.api.metadata.SourceRetentionIdentity.from(retained.reference()));
         assertThat(publication.exactRevisionScopeSha256()).isEqualTo(retained.reference().exactRevisionScopeSha256());
         int before = calls.get();
+        var stageBudget = SplitPlanningBudget.standard();
         var historicalSplits = connector.getSplitManager().getBoundSplits(ConnectorTransactionHandle.empty(), actor,
-                metadata, selected, DynamicFilter.ALL, Constraint.EMPTY,
-                org.pangrova.connector.api.metadata.SplitPlanningBudget.standard());
+                metadata, selected, DynamicFilter.ALL, Constraint.EMPTY, stageBudget);
         try {
             assertThat(calls).hasValue(before + 1);
             var ids = new java.util.HashSet<Long>();
@@ -145,6 +148,8 @@ class LanceSplitManagerTest extends org.pangrova.testing.testkit.ContainerTestBa
             assertThat(ids).hasSize(43);
             assertThat(rows).isEqualTo(historical.table().rowCount()).isEqualTo(43 * 9L);
             assertThat(visibleRows).isEqualTo(rows);
+            assertThat(budgets.subList(before, budgets.size())).hasSize(4)
+                    .allSatisfy(budget -> assertThat(budget).isSameAs(stageBudget));
         } finally {
             historicalSplits.close();
             fixture.authority().unpinRetainedSnapshot(key, 1, identity, held);

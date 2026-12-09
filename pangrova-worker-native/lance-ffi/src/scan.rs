@@ -94,8 +94,8 @@ async fn enumerate_retained(storage: &StorageContext, request: &Request) -> Resu
     let receipt = request.retained_manifest.as_ref().ok_or("Missing retained manifest receipt")?;
     storage.require_source_revision_scope(&reference.dataset_uri, &reference.exact_revision_scope_sha256)?;
     let task = std::sync::Arc::new(JoinedReadTask::default());
+    let source = joined_source(storage, reference, request.deadline_epoch_ms, request.metadata_budget_bytes, task.clone())?;
     let result = async {
-        let source = joined_source(storage, reference, request.deadline_epoch_ms, request.metadata_budget_bytes, task.clone())?;
         let input = manifest_input(&source, reference, receipt).await?;
         SnapshotReadSession::retained_partition_page(input, request.has_cursor.then_some(request.after_partition_id),
             request.page_size as usize, request.metadata_budget_bytes).await.map_err(|error| error.to_string())
@@ -105,6 +105,9 @@ async fn enumerate_retained(storage: &StorageContext, request: &Request) -> Resu
     task.close().await.map_err(|error| error.to_string())?;
     remaining_commit_time(request.deadline_epoch_ms)?;
     let page = result?;
+    let consumed = request.metadata_budget_bytes.checked_sub(source.remaining_read_bytes())
+        .filter(|bytes| *bytes >= reference.size_bytes)
+        .ok_or("Joined retained manifest read did not account for its complete original bytes")?;
     let manifest = Some(checksum(&page.manifest_sha256));
     let partitions = page.partitions.into_iter().map(|entry| Partition {
         partition_id: entry.partition_id, physical_rows: entry.physical_rows,
@@ -117,6 +120,7 @@ async fn enumerate_retained(storage: &StorageContext, request: &Request) -> Resu
         total_partitions: page.total_partitions as u64, partitions,
         has_more: page.next_partition_id.is_some(), next_partition_id: page.next_partition_id.unwrap_or(0),
         accepted_snapshot: Some(reference.clone()), retained_manifest: Some(receipt.clone()),
+        retained_metadata_read_bytes: Some(consumed),
     }.encode_to_vec())
 }
 
@@ -179,6 +183,7 @@ async fn enumerate_page(storage: &StorageContext, request: Request) -> Result<Ve
         next_partition_id,
         accepted_snapshot: Some(reference.clone()),
         retained_manifest: None,
+        retained_metadata_read_bytes: None,
     }
     .encode_to_vec())
 }

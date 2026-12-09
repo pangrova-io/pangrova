@@ -74,6 +74,9 @@ import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
 import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
+import org.pangrova.connector.api.metadata.SplitPlanningBudget;
+import org.pangrova.connector.api.exception.ConnectorException;
+import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.connector.api.metadata.NativeWritePreparation;
 import org.pangrova.connector.api.metadata.PreparedSourcePublication;
 import org.pangrova.connector.api.metadata.SourceObjectPage;
@@ -302,7 +305,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     @Override
     public org.pangrova.connector.api.metadata.NativeDatasetScanPage scanPartitions(
             ConnectorSession session, AcceptedSourceSnapshot snapshot,
-            java.util.OptionalLong afterPartitionId, int pageSize) {
+            java.util.OptionalLong afterPartitionId, int pageSize, SplitPlanningBudget budget) {
         long version = snapshot.version();
         byte[] schemaFingerprint = snapshot.schemaSha256();
         if (!security(session).getTenantId().equals(snapshot.tenant())) {
@@ -312,27 +315,63 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 || (afterPartitionId.isPresent() && afterPartitionId.getAsLong() < 0)) {
             throw new IllegalArgumentException("Invalid dataset scan pagination");
         }
-        long deadline = deadline();
+        budget.check(0);
         var binding = catalogBinding();
         var request = DatasetScanPartitionsRequest.newBuilder().setCatalog(binding).setSecurity(security(session))
                 .setDatasetUri(snapshot.datasetUri()).setVersion(version).setPhysicalSchemaSha256(Checksum.newBuilder()
                         .setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
                         .setDigest(ByteString.copyFrom(schemaFingerprint)))
                 .setAcceptedSnapshot(org.pangrova.protocol.source.SourceSnapshotCodec.encode(snapshot, binding))
-                .setDeadlineEpochMs(deadline).setPageSize(pageSize).setHasCursor(afterPartitionId.isPresent());
+                .setPageSize(pageSize).setHasCursor(afterPartitionId.isPresent());
         afterPartitionId.ifPresent(request::setAfterPartitionId);
-        if (!snapshot.exactRevisionScopeSha256().isEmpty()) {
-            var closure = readReceiptAuthority.orElseThrow(() ->
-                    new IllegalStateException("Retained manifest requires the original catalog authority"))
-                    .acceptedExactClosure(snapshot).orElseThrow(() ->
-                            new IllegalStateException("Original immutable manifest receipt is unavailable"));
-            NativeRetainedManifestScan.attach(request, snapshot, closure);
+        return executeScan(snapshot, afterPartitionId, pageSize, budget, binding, request);
+    }
+
+    private org.pangrova.connector.api.metadata.NativeDatasetScanPage executeScan(
+            AcceptedSourceSnapshot snapshot, java.util.OptionalLong afterPartitionId,
+            int pageSize, SplitPlanningBudget budget, CatalogExecutionBinding binding,
+            DatasetScanPartitionsRequest.Builder request) {
+        int grant = 0;
+        boolean entered = false;
+        try {
+            if (!snapshot.exactRevisionScopeSha256().isEmpty()) {
+                var closure = readReceiptAuthority.orElseThrow(() ->
+                        new IllegalStateException("Retained manifest requires the original catalog authority"))
+                        .acceptedExactClosure(snapshot).orElseThrow(() ->
+                                new IllegalStateException("Original immutable manifest receipt is unavailable"));
+                grant = budget.encodedMetadata()
+                        .reserve(Math.toIntExact(NativeRetainedManifestScan.MAX_METADATA_BYTES));
+                if (grant < snapshot.manifestSize()) {
+                    throw new ConnectorException(PangrovaErrorCode.CONNECTOR_SPLIT_LIMIT_REACHED,
+                            "Lance retained manifest exceeds the remaining stage metadata byte grant");
+                }
+                NativeRetainedManifestScan.attach(request, snapshot, closure, grant);
+            }
+            long deadline = scanDeadline(budget);
+            var scan = request.setDeadlineEpochMs(deadline).build();
+            var command = command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_DATASET_SCAN_PARTITIONS, scan);
+            var worker = endpoint();
+            budget.check(0);
+            entered = true;
+            var response = client.call(worker, command, deadline);
+            long consumed = NativeRetainedManifestScan.requireResult(scan, response);
+            var page = NativeDatasetScanPages.decode(response, binding, snapshot, afterPartitionId, pageSize);
+            // Only a complete, original joined response can return unused
+            // physical read credit. Failed or uncertain calls retain their grant.
+            if (grant != 0) budget.encodedMetadata().refund(Math.toIntExact(grant - consumed));
+            budget.check(0);
+            return page;
+        } finally {
+            if (!entered && grant != 0) budget.encodedMetadata().refund(grant);
         }
-        var scan = request.build();
-        var response = client.call(endpoint(), command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_DATASET_SCAN_PARTITIONS,
-                scan), deadline);
-        NativeRetainedManifestScan.requireResult(scan, response);
-        return NativeDatasetScanPages.decode(response, binding, snapshot, afterPartitionId, pageSize);
+    }
+
+    static long scanDeadline(SplitPlanningBudget budget) {
+        budget.check(0);
+        long remaining = budget.deadlineNanos() - System.nanoTime();
+        if (remaining <= 0) budget.check(0);
+        long millis = Math.max(1, java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(remaining));
+        return Math.addExact(System.currentTimeMillis(), Math.min(REQUEST_TIMEOUT_MS, millis));
     }
 
     /** Plan against the original manifest alone; hydrate only the actual SDK-selected members. */

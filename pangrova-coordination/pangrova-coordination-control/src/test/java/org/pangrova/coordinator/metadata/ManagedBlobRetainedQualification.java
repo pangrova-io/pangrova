@@ -31,7 +31,16 @@ public final class ManagedBlobRetainedQualification {
         if (!(nativeControl instanceof WorkerNativeDatasetControl worker)) {
             throw new IllegalStateException("Independent Blob fixture requires the actual Worker control plane");
         }
-        var page = worker.scanPartitions(session, snapshot, OptionalLong.empty(), 2);
+        var budget = org.pangrova.connector.api.metadata.SplitPlanningBudget.standard();
+        long originalGrant = budget.encodedMetadata().remainingBytes();
+        var page = worker.scanPartitions(session, snapshot, OptionalLong.empty(), 2, budget);
+        // This helper runs against the genuine packaged Native SDK and
+        // retained provider, never against a fabricated byte receipt.
+        long consumed = originalGrant - budget.encodedMetadata().remainingBytes();
+        if (consumed < snapshot.manifestSize()
+                || consumed > org.pangrova.protocol.catalog.NativeRetainedManifestScan.MAX_METADATA_BYTES) {
+            throw new IllegalStateException("Retained manifest scan did not settle its actual stage byte grant");
+        }
         if (page.totalPartitions() != 1 || page.partitions().size() != 1 || page.nextAfter().isPresent()
                 || page.partitions().get(0).physicalRows() != 1) {
             throw new IllegalStateException("First managed Blob fixture requires one physical SDK row");

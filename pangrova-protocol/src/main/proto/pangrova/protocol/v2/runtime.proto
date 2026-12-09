@@ -208,6 +208,9 @@ message DatasetScanPartitionsResult {
   AcceptedSourceSnapshotRef accepted_snapshot = 8;
   // Echoed only after the original retained revision was opened, validated and all SDK reads joined.
   LanceReadObjectReceipt retained_manifest = 9;
+  // Actual provider range bytes charged by the original joined retained scan.
+  // Absent for ordinary scan paths without the exact retained read owner.
+  optional uint64 retained_metadata_read_bytes = 10;
 }
 
 // Private modern read planning. The original selected envelope contains ONLY

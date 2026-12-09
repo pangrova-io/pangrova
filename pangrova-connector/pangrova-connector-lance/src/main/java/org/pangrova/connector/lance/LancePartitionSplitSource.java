@@ -59,7 +59,7 @@ final class LancePartitionSplitSource implements ConnectorSplitSource {
             long expectedWorkUnits, NativeDatasetScanPage firstPage) {
         this.table = table;
         this.snapshot = snapshot;
-        this.budget = budget;
+        this.budget = budget == null ? SplitPlanningBudget.standard() : budget;
         this.expectedWorkUnits = expectedWorkUnits;
         this.firstPage = firstPage;
         if ((table.version() == 0) != (snapshot == null) || (table.version() == 0 && table.rowCount() != 0)) {
@@ -83,22 +83,20 @@ final class LancePartitionSplitSource implements ConnectorSplitSource {
             if (closed.get() || finished) return List.of();
             if (failed) throw new IllegalStateException("Lance split enumeration previously failed");
             int limit = Math.min(maxSize, 256);
-            if (budget != null) {
-                budget.check(enumeratedPartitions);
-                limit = (int) Math.min(limit, budget.remainingSplits() - enumeratedPartitions + 1);
-            }
+            budget.check(enumeratedPartitions);
+            limit = (int) Math.min(limit, budget.remainingSplits() - enumeratedPartitions + 1);
             // The resolver's one-descriptor probe is already the first page
             // of this accepted snapshot. Consume it under the same source
             // cursor, current budget and identity checks as every other page.
             var page = firstPage == null
-                    ? control.orElseThrow().scanPartitions(session, snapshot, after, limit)
+                    ? control.orElseThrow().scanPartitions(session, snapshot, after, limit, budget)
                     : firstPage;
             Progress progress = validate(page, limit);
-            if (budget != null) budget.check(page.totalPartitions());
+            budget.check(page.totalPartitions());
             var splits = page.partitions().stream().<ConnectorSplit>map(partition -> new LanceDataSplit(
                     table, partition, page.serializedCatalogBinding(), page.manifestSha256(), snapshot)).toList();
             if (closed.get()) return List.of();
-            if (budget != null) budget.check(progress.partitions());
+            budget.check(progress.partitions());
             // Publish cursor state only after the complete page and all returned descriptors are validated.
             if (catalogIdentity == null) {
                 catalogIdentity = page.serializedCatalogBinding();

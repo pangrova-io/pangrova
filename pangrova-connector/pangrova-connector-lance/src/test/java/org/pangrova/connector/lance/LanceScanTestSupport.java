@@ -7,6 +7,7 @@ import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
 import org.pangrova.connector.api.metadata.NativeDatasetScanPage;
 import org.pangrova.connector.api.metadata.NativeWritePreparation;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
+import org.pangrova.connector.api.metadata.SplitPlanningBudget;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.session.ConnectorSession;
 
@@ -21,11 +22,20 @@ final class LanceScanTestSupport {
         NativeDatasetScanPage read(AcceptedSourceSnapshot snapshot, OptionalLong after, int limit);
     }
 
+    @FunctionalInterface interface BudgetedScan {
+        NativeDatasetScanPage read(AcceptedSourceSnapshot snapshot, OptionalLong after, int limit,
+                SplitPlanningBudget budget);
+    }
+
     static NativeDatasetControlPlane control(Scan scan) {
+        return controlWithBudget((snapshot, after, limit, budget) -> scan.read(snapshot, after, limit));
+    }
+
+    static NativeDatasetControlPlane controlWithBudget(BudgetedScan scan) {
         return new NativeDatasetControlPlane() {
             @Override public NativeDatasetScanPage scanPartitions(ConnectorSession session,
-                    AcceptedSourceSnapshot snapshot, OptionalLong after, int limit) {
-                return scan.read(snapshot, after, limit);
+                    AcceptedSourceSnapshot snapshot, OptionalLong after, int limit, SplitPlanningBudget budget) {
+                return scan.read(snapshot, after, limit, budget);
             }
             @Override public byte[] schemaFingerprint(ConnectorSession session, List<ConnectorTableMetadata.Column> columns) {
                 throw new AssertionError("Not a schema operation");

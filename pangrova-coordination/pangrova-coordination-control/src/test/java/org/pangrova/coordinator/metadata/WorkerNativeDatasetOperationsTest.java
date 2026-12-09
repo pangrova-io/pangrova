@@ -40,6 +40,15 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class WorkerNativeDatasetOperationsTest {
     @Test
+    void ordinaryScanDeadlineUsesTheRemainingStageTimeRatherThanASeparateRpcTimeout() {
+        var budget = new org.pangrova.connector.api.metadata.SplitPlanningBudget(
+                System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5), 10);
+        long before = System.currentTimeMillis();
+        long deadline = WorkerNativeDatasetControl.scanDeadline(budget);
+        assertThat(deadline).isBetween(before, System.currentTimeMillis() + 5_000);
+    }
+
+    @Test
     void publicationOperationsBorrowTheSameLiveAuthorityAndExactReceipts() {
         var data = receipts();
         var calls = new ArrayList<String>();

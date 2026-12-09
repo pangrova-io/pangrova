@@ -37,9 +37,11 @@ public interface NativeDatasetControlPlane {
         throw new UnsupportedOperationException("Managed Blob input schema observation is unavailable");
     }
 
-    /** Enumerates bounded physical partitions from one immutable dataset manifest, without rows. */
+    /** Enumerates bounded physical partitions from one immutable dataset manifest, without rows.
+     *  Every page shares the caller's original stage deadline and encoded metadata grant.
+     */
     NativeDatasetScanPage scanPartitions(ConnectorSession session, AcceptedSourceSnapshot snapshot,
-            OptionalLong afterPartitionId, int pageSize);
+            OptionalLong afterPartitionId, int pageSize, SplitPlanningBudget budget);
 
     /** Executes only an exact authoritative deletion batch and returns after actual SDK deletion joins. */
     void cleanupSourceObjects(ConnectorSession session, SourcePublicationReservation reservation);

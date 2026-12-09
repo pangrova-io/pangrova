@@ -68,7 +68,7 @@ class NativeLanceBlobCodecTest {
                 .setDatasetUri(root).setVersion(snapshot.version()).setPhysicalSchemaSha256(snapshotRef.getPhysicalSchemaSha256())
                 .setSecurity(SecurityContext.newBuilder().setTenantId("tenant").setPrincipal("reader"))
                 .setPageSize(1).setDeadlineEpochMs(1000);
-        NativeRetainedManifestScan.attach(discover, snapshot, closure);
+        NativeRetainedManifestScan.attach(discover, snapshot, closure, 4096);
         var discovery = DatasetScanPartitionsRequest.parseFrom(discover.build().toByteArray());
         assertThat(discovery.getRetainedManifest().getRevision().getVersionId()).isEqualTo("manifest-v1");
         var bare = ScanPartitionDetail.newBuilder().setAcceptedSnapshot(snapshotRef)
@@ -77,9 +77,13 @@ class NativeLanceBlobCodecTest {
         var discovered = DatasetScanPartitionsResult.newBuilder().setVersion(snapshot.version())
                 .setAcceptedSnapshot(snapshotRef).setRetainedManifest(discovery.getRetainedManifest())
                 .setPhysicalSchemaSha256(snapshotRef.getPhysicalSchemaSha256()).setManifestSha256(snapshotRef.getManifestSha256())
-                .setTotalPartitions(1).addPartitions(bare).build();
-        NativeRetainedManifestScan.requireResult(discovery, RuntimeCommandResponse.newBuilder().setSuccess(true)
-                .setPayload(com.google.protobuf.Any.pack(discovered)).build());
+                .setTotalPartitions(1).addPartitions(bare)
+                .setRetainedMetadataReadBytes(2 * snapshot.manifestSize()).build();
+        assertThat(discovery.getMetadataBudgetBytes()).isEqualTo(4096);
+        assertThat(NativeRetainedManifestScan.requireResult(discovery,
+                RuntimeCommandResponse.newBuilder().setSuccess(true)
+                        .setPayload(com.google.protobuf.Any.pack(discovered)).build()))
+                .isEqualTo(2 * snapshot.manifestSize());
         var noObjects = new NativeDatasetReadReceiptPort.Requirements(SourceRetentionIdentity.from(snapshot),
                 4, 3, List.of());
         var historical = NativeDatasetReadReceiptCodec.bind(bare, new NativeDatasetReadReceiptPort.Hydrated(

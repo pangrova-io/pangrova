@@ -4371,6 +4371,8 @@ file {
     field { name: "next_partition_id" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "nextPartitionId" }
     field { name: "accepted_snapshot" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.AcceptedSourceSnapshotRef" json_name: "acceptedSnapshot" }
     field { name: "retained_manifest" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "retainedManifest" }
+    field { name: "retained_metadata_read_bytes" number: 10 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "retainedMetadataReadBytes" proto3_optional: true }
+    oneof_decl { name: "_retained_metadata_read_bytes" }
   }
   message_type {
     name: "DatasetPlanPartitionReadRequest"

@@ -60,6 +60,27 @@ class LancePartitionSplitSourceTest {
     }
 
     @Test
+    void continuationUsesTheSameStageBudgetAsItsAlreadyObservedFirstPage() {
+        var budget = org.pangrova.connector.api.metadata.SplitPlanningBudget.standard();
+        var first = new LanceSnapshotResolver.Selection(table(3), Optional.of(SNAPSHOT),
+                Optional.of(page(2, OptionalLong.of(4), new Partition(4, 1))));
+        var source = new LancePartitionSplitSource(first, session(),
+                Optional.of(LanceScanTestSupport.controlWithBudget((snapshot, after, limit, stage) -> {
+                    assertThat(stage).isSameAs(budget);
+                    assertThat(stage.encodedMetadata()).isSameAs(budget.encodedMetadata());
+                    assertThat(after).isEqualTo(OptionalLong.of(4));
+                    return page(2, OptionalLong.empty(), new Partition(17, 2));
+                })), budget);
+        try {
+            assertThat(source.getNextBatch(1)).hasSize(1);
+            assertThat(source.getNextBatch(1)).hasSize(1);
+            assertThat(source.isFinished()).isTrue();
+        } finally {
+            source.close();
+        }
+    }
+
+    @Test
     void manifestVisibleCountsValidateAcceptedCardinalityWithoutShrinkingPhysicalSplitBounds() {
         var first = page(3, OptionalLong.of(4), new Partition(4, 8, OptionalLong.of(3)));
         LanceSnapshotResolver.requireFirstPage(table(5), first);

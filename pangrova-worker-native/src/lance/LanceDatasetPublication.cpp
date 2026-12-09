@@ -655,6 +655,10 @@ proto::DatasetScanPartitionsResult LanceDatasetPublication::scanPartitions(
   require(result.has_retained_manifest() == retained &&
       (!retained || canonical(result.retained_manifest()) == canonical(request.retained_manifest())),
       "Partition listing differs from its joined original manifest receipt");
+  require(result.has_retained_metadata_read_bytes() == retained &&
+      (!retained || (result.retained_metadata_read_bytes() >= accepted.size_bytes() &&
+          result.retained_metadata_read_bytes() <= request.metadata_budget_bytes())),
+      "Partition listing lacks its actual bounded joined read receipt");
   if (retained) {
     require(result.total_partitions() >= static_cast<uint64_t>(result.partitions_size()) &&
         (!result.has_more() || result.partitions_size() == static_cast<int>(request.page_size())) &&
