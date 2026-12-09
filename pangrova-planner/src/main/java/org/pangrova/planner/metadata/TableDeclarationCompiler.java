@@ -2,7 +2,7 @@ package org.pangrova.planner.metadata;
 
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
-import org.pangrova.parser.api.ast.LiteralColumnValues;
+import org.pangrova.parser.api.value.LiteralColumnValues;
 import org.pangrova.parser.api.ast.statement.CreateTableStatement;
 import org.pangrova.types.value.ColumnValue;
 

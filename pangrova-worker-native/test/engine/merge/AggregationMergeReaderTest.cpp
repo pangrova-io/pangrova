@@ -983,6 +983,73 @@ TEST_F(AggregationMergeReaderTest, MergeMapOverridesKeysAndRetractsExactKeys) {
   EXPECT_EQ(map->mapValues()->asFlatVector<int64_t>()->valueAt(map->offsetAt(0)), 200);
 }
 
+TEST_F(AggregationMergeReaderTest, OrderedMapStatePreservesNullResetAndExactKeyRetraction) {
+  auto type = ROW({"key", "seq", "value", "_VALUE_KIND"},
+      {BIGINT(), BIGINT(), MAP(BIGINT(), BIGINT()), TINYINT()});
+  auto offsets = AlignedBuffer::allocate<vector_size_t>(8, pool_.get());
+  auto sizes = AlignedBuffer::allocate<vector_size_t>(8, pool_.get());
+  const std::vector<vector_size_t> sourceOffsets{0, 1, 1, 3, 3, 3, 5, 7};
+  const std::vector<vector_size_t> sourceSizes{1, 0, 2, 0, 0, 2, 2, 1};
+  for (vector_size_t row = 0; row < 8; ++row) {
+    offsets->asMutable<vector_size_t>()[row] = sourceOffsets[row];
+    sizes->asMutable<vector_size_t>()[row] = sourceSizes[row];
+  }
+  auto values = std::make_shared<MapVector>(pool_.get(), type->childAt(2), nullptr, 8, offsets, sizes,
+      makeFlatVector<int64_t>({1, 1, 2, 2, 3, 2, 4, 3}),
+      makeFlatVectorNullable<int64_t>({42, 10, 0, 20, 0, 0, 40, 999},
+          {false, false, true, false, true, true, false, false}));
+  values->setNull(1, true);
+  values->setNull(3, true);
+  auto batch = std::make_shared<RowVector>(pool_.get(), type, nullptr, 8, std::vector<VectorPtr>{
+      makeFlatVector<int64_t>({1, 1, 2, 2, 3, 3, 3, 3}),
+      makeFlatVector<int64_t>({1, 2, 1, 2, 1, 2, 3, 4}), values,
+      makeFlatVector<int8_t>({1, 0, 3, 0, 0, 0, 0, 1})});
+  std::vector<std::unique_ptr<RowReaderWrapper>> readers;
+  readers.push_back(std::make_unique<TestRowReaderWrapper>(std::vector<RowVectorPtr>{batch}));
+  AggregationMergeReader merger({0}, 1, type,
+      {{2, AggFunction::MERGE_MAP}}, MergeDeletePolicy{false, true});
+  merger.initialize(std::move(readers));
+  auto result = drainAll(merger);
+  ASSERT_NE(result, nullptr);
+  ASSERT_EQ(result->size(), 3);
+  auto* output = result->childAt(2)->as<MapVector>();
+  EXPECT_TRUE(output->isNullAt(0));
+  ASSERT_EQ(output->sizeAt(1), 2);
+  ASSERT_EQ(output->sizeAt(2), 2);
+  auto* keys = output->mapKeys()->asFlatVector<int64_t>();
+  auto* actual = output->mapValues()->asFlatVector<int64_t>();
+  const auto reset = output->offsetAt(1);
+  EXPECT_EQ(keys->valueAt(reset), 1);
+  EXPECT_EQ(actual->valueAt(reset), 10);
+  EXPECT_EQ(keys->valueAt(reset + 1), 2);
+  EXPECT_TRUE(actual->isNullAt(reset + 1));
+  const auto updated = output->offsetAt(2);
+  EXPECT_EQ(keys->valueAt(updated), 2);
+  EXPECT_TRUE(actual->isNullAt(updated));
+  EXPECT_EQ(keys->valueAt(updated + 1), 4);
+  EXPECT_EQ(actual->valueAt(updated + 1), 40);
+  EXPECT_EQ(merger.getStats().input_rows, 8);
+  EXPECT_EQ(merger.getStats().output_rows, 3);
+}
+
+TEST_F(AggregationMergeReaderTest, OrderedMapScratchIsOwnedAndReleasedByLeafPool) {
+  const auto baseline = pool_->usedBytes();
+  pangrova::velox::OperatorMemoryResource owner(pool_.get());
+  OrderedMapAccumulator<int64_t> map(owner);
+  const MergeCheckpoint checkpoint = [] {};
+  const auto get = [](size_t i) {
+    return std::pair{static_cast<int64_t>(i), static_cast<int64_t>(i * 2)};
+  };
+  map.resetRaw(true, 4096, get, checkpoint);
+  ASSERT_TRUE(map.present());
+  ASSERT_EQ(map.entries().size(), 4096);
+  EXPECT_EQ(map.entries()[4095].second, 8190);
+  EXPECT_GT(pool_->usedBytes(), baseline);
+  map.release();
+  EXPECT_FALSE(map.present());
+  EXPECT_EQ(pool_->usedBytes(), baseline);
+}
+
 TEST_F(AggregationMergeReaderTest, OrderedArrayStatePreservesRawResetNullAndInitialRetract) {
   auto elementType = ROW({"value"}, {BIGINT()});
   auto type = ROW({"key", "seq", "collected", "nested", "_VALUE_KIND"},

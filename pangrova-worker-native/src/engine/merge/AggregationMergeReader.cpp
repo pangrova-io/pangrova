@@ -32,7 +32,13 @@ void updateArrayState(OrderedArrayAccumulator<AggregateElementReference>& state,
 facebook::velox::VectorPtr materializeArray(const OrderedArrayAccumulator<AggregateElementReference>& state,
     const facebook::velox::TypePtr& type, facebook::velox::memory::MemoryPool* pool,
     const MergeCheckpoint& checkpoint);
-
+void updateMapState(OrderedMapAccumulator<AggregateElementReference>& state,
+    const facebook::velox::TypePtr& type, const facebook::velox::VectorPtr& source,
+    facebook::velox::vector_size_t row, bool retract, bool raw,
+    const MergeCheckpoint& checkpoint);
+facebook::velox::VectorPtr materializeMap(const OrderedMapAccumulator<AggregateElementReference>& state,
+    const facebook::velox::TypePtr& type, facebook::velox::memory::MemoryPool* pool,
+    const MergeCheckpoint& checkpoint);
 
 // Read a view only while the decoded input and its backing vector remain
 // alive. The owner-backed accumulator copies or appends during this call.
@@ -253,6 +259,7 @@ facebook::velox::RowVectorPtr AggregationMergeReader::next(
     if (function == AggFunction::COLLECT || function == AggFunction::NESTED_UPDATE) {
       states[col].array.emplace(owner);
     }
+    if (function == AggFunction::MERGE_MAP) states[col].map.emplace(owner);
   }
   while (!heap_->empty() && output_rows.size() < batch_size) {
     for (auto& state : states) state.first = FirstValueAccumulator{};
@@ -283,6 +290,7 @@ facebook::velox::RowVectorPtr AggregationMergeReader::next(
             if (!isKeyOrSequenceColumn(col)) {
               accumulated->childAt(col)->setNull(0, true);
               if (states[col].array) states[col].array->release();
+              if (states[col].map) states[col].map->release();
             }
           }
         }
@@ -290,7 +298,7 @@ facebook::velox::RowVectorPtr AggregationMergeReader::next(
       }
     }
     if (accumulated && !deleted) {
-      // LISTAGG and ordered arrays become Velox values once, after the complete key history.
+      // LISTAGG, ordered arrays and maps become Velox values once, after the complete key history.
       // The final vectors own the selected values, independently of scratch state.
       for (size_t col = 0; col < states.size(); ++col) {
         if (states[col].listagg) {
@@ -301,6 +309,9 @@ facebook::velox::RowVectorPtr AggregationMergeReader::next(
         } else if (states[col].array && states[col].array->present()) {
           accumulated->childAt(col) = materializeArray(*states[col].array,
               output_type_->childAt(col), pool, checkpoint);
+        } else if (states[col].map && states[col].map->present()) {
+          accumulated->childAt(col) = materializeMap(*states[col].map,
+              output_type_->childAt(col), pool, checkpoint);
         }
       }
       output_rows.push_back(std::move(accumulated));
@@ -309,6 +320,7 @@ facebook::velox::RowVectorPtr AggregationMergeReader::next(
     for (auto& state : states) {
       if (state.listagg) state.listagg->release();
       if (state.array) state.array->release();
+      if (state.map) state.map->release();
     }
   }
 
@@ -461,6 +473,10 @@ facebook::velox::RowVectorPtr AggregationMergeReader::copyRow(
       children[i]->setNull(0, true);
       updateArrayState(*states[i].array, children[i]->type(), source, entry.row, false,
           function == AggFunction::NESTED_UPDATE, !initializeAggregates, checkpoint);
+    } else if (states[i].map) {
+      children[i]->setNull(0, true);
+      updateMapState(*states[i].map, children[i]->type(), source, entry.row, false,
+          !initializeAggregates, checkpoint);
     } else if (initializeAggregates && !isKeyOrSequenceColumn(i) &&
         (function == AggFunction::FIRST_VALUE || function == AggFunction::FIRST_NON_NULL_VALUE)) {
       // Unlike DELETE reset's literal row initialization, a first ordinary
@@ -681,50 +697,46 @@ facebook::velox::BufferPtr singleOffset(facebook::velox::memory::MemoryPool* poo
   return buffer;
 }
 
-void applyMapAgg(const facebook::velox::VectorPtr& target, const facebook::velox::VectorPtr& source,
-    facebook::velox::vector_size_t row, bool retract) {
+void updateMapState(OrderedMapAccumulator<AggregateElementReference>& state,
+    const facebook::velox::TypePtr& type, const facebook::velox::VectorPtr& source,
+    facebook::velox::vector_size_t row, bool retract, bool raw,
+    const MergeCheckpoint& checkpoint) {
   using namespace facebook::velox;
-  if (target->typeKind() != TypeKind::MAP) throw std::invalid_argument("Paimon merge_map requires MAP");
+  if (type->kind() != TypeKind::MAP) throw std::invalid_argument("Paimon merge_map requires MAP");
   DecodedVector input(*source);
-  if (input.isNullAt(row) || (retract && target->isNullAt(0))) return;
-  if (target->isNullAt(0)) {
-    target->copy(source.get(), 0, row, 1);
-    return;
-  }
-  auto* old = target->as<MapVector>();
-  auto* next = input.base()->as<MapVector>();
-  const auto input_row = input.index(row);
-  if (old->sizeAt(0) > static_cast<vector_size_t>(kMaxComplexAggregateElements) ||
-      next->sizeAt(input_row) > static_cast<vector_size_t>(kMaxComplexAggregateElements)) {
-    throw std::runtime_error("Paimon merge_map input exceeds 65536 elements");
-  }
-  std::vector<std::pair<AggregateElementReference, AggregateElementReference>> entries;
-  for (vector_size_t i = old->offsetAt(0); i < old->offsetAt(0) + old->sizeAt(0); ++i) {
-    entries.push_back({{old->mapKeys(), i}, {old->mapValues(), i}});
-  }
-  for (vector_size_t i = next->offsetAt(input_row); i < next->offsetAt(input_row) + next->sizeAt(input_row); ++i) {
-    AggregateElementReference key{next->mapKeys(), i};
-    auto existing = std::find_if(entries.begin(), entries.end(), [&](const auto& value) {
-      return sameElement(value.first, key);
-    });
-    if (retract) {
-      if (existing != entries.end()) entries.erase(existing);
-    } else if (existing != entries.end()) {
-      existing->second = {next->mapValues(), i};
-    } else {
-      if (entries.size() == kMaxComplexAggregateElements) throw std::runtime_error("Paimon merge_map exceeds 65536 elements");
-      entries.push_back({key, {next->mapValues(), i}});
-    }
-  }
-  auto keys = BaseVector::create(target->type()->childAt(0), entries.size(), target->pool());
-  auto values = BaseVector::create(target->type()->childAt(1), entries.size(), target->pool());
+  const bool present = !input.isNullAt(row);
+  const auto* map = present ? input.base()->as<MapVector>() : nullptr;
+  if (present && !map) throw std::invalid_argument("Paimon complex aggregate requires exact physical type");
+  const auto inputRow = present ? input.index(row) : 0;
+  const auto count = present ? map->sizeAt(inputRow) : 0;
+  const auto offset = present ? map->offsetAt(inputRow) : 0;
+  const auto keys = present ? map->mapKeys() : nullptr;
+  const auto values = present ? map->mapValues() : nullptr;
+  if (keys) keys->loadedVector();
+  if (values) values->loadedVector();
+  const auto get = [&](size_t i) {
+    const auto index = offset + static_cast<vector_size_t>(i);
+    return OrderedMapAccumulator<AggregateElementReference>::Entry{{keys, index}, {values, index}};
+  };
+  if (raw) state.resetRaw(present, count, get, checkpoint);
+  else state.update(present, count, retract, get, sameElement, checkpoint);
+}
+
+facebook::velox::VectorPtr materializeMap(const OrderedMapAccumulator<AggregateElementReference>& state,
+    const facebook::velox::TypePtr& type, facebook::velox::memory::MemoryPool* pool,
+    const MergeCheckpoint& checkpoint) {
+  using namespace facebook::velox;
+  const auto& entries = state.entries();
+  auto keys = BaseVector::create(type->childAt(0), entries.size(), pool);
+  auto values = BaseVector::create(type->childAt(1), entries.size(), pool);
   for (size_t i = 0; i < entries.size(); ++i) {
-    keys->copy(entries[i].first.values.get(), i, entries[i].first.row, 1);
-    values->copy(entries[i].second.values.get(), i, entries[i].second.row, 1);
+    mergeCheckpointAt(i, checkpoint);
+    const auto& [key, value] = entries[i];
+    keys->copy(key.values->loadedVector(), i, key.row, 1);
+    values->copy(value.values->loadedVector(), i, value.row, 1);
   }
-  auto merged = std::make_shared<MapVector>(target->pool(), target->type(), nullptr, 1,
-      singleOffset(target->pool(), 0), singleOffset(target->pool(), entries.size()), keys, values);
-  target->copy(merged.get(), 0, 0, 1);
+  return std::make_shared<MapVector>(pool, type, nullptr, 1, singleOffset(pool, 0),
+      singleOffset(pool, entries.size()), std::move(keys), std::move(values));
 }
 
 void updateArrayState(OrderedArrayAccumulator<AggregateElementReference>& state,
@@ -806,7 +818,7 @@ void AggregationMergeReader::applyAggFunction(
       updateArrayState(*state.array, target->type(), source, source_row, false, false, false, checkpoint);
       break;
     case AggFunction::MERGE_MAP:
-      applyMapAgg(target, source, source_row, false);
+      updateMapState(*state.map, target->type(), source, source_row, false, false, checkpoint);
       break;
     case AggFunction::FIRST_VALUE:
     case AggFunction::FIRST_NON_NULL_VALUE:
@@ -829,7 +841,7 @@ void AggregationMergeReader::applyRetractFunction(AggFunction func,
     facebook::velox::vector_size_t row, ColumnState& state, const MergeCheckpoint& checkpoint) const {
   if (func == AggFunction::SUM) dispatchNumericAgg<RetractSumOp>(target, source, row);
   else if (func == AggFunction::PRODUCT) dispatchNumericAgg<RetractProductOp>(target, source, row);
-  else if (func == AggFunction::MERGE_MAP) applyMapAgg(target, source, row, true);
+  else if (func == AggFunction::MERGE_MAP) updateMapState(*state.map, target->type(), source, row, true, false, checkpoint);
   else if (func == AggFunction::COLLECT) updateArrayState(*state.array, target->type(), source, row, true, false, false, checkpoint);
   else if (func == AggFunction::NESTED_UPDATE) updateArrayState(*state.array, target->type(), source, row, true, true, false, checkpoint);
   else throw std::invalid_argument("Paimon aggregate function does not support retraction");

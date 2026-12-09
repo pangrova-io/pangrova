@@ -7,7 +7,7 @@ import java.util.function.BiFunction;
 import org.pangrova.parser.api.ast.Expression;
 import org.pangrova.parser.api.ast.Identifier;
 import org.pangrova.parser.api.ast.Literal;
-import org.pangrova.parser.api.ast.LiteralColumnValues;
+import org.pangrova.parser.api.value.LiteralColumnValues;
 import org.pangrova.parser.api.ast.expression.BinaryExpression;
 import org.pangrova.parser.api.ast.expression.CastExpression;
 import org.pangrova.parser.api.ast.expression.InExpression;

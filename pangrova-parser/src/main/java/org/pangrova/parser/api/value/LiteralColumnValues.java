@@ -1,4 +1,7 @@
-package org.pangrova.parser.api.ast;
+package org.pangrova.parser.api.value;
+
+import org.pangrova.parser.api.ast.Literal;
+import org.pangrova.parser.api.ast.LiteralValue;
 
 import org.pangrova.types.value.ColumnValue;
 

@@ -16,6 +16,7 @@
 #include "engine/merge/FirstValueAccumulator.h"
 #include "engine/merge/PaimonListaggText.h"
 #include "engine/merge/OrderedArrayAccumulator.h"
+#include "engine/merge/OrderedMapAccumulator.h"
 #include "engine/merge/MergeReader.h"
 #include "velox/vector/ComplexVector.h"
 
@@ -76,6 +77,7 @@ class AggregationMergeReader final : public MergeReader {
     FirstValueAccumulator first;
     std::optional<ListaggAccumulator> listagg;
     std::optional<OrderedArrayAccumulator<AggregateElementReference>> array;
+    std::optional<OrderedMapAccumulator<AggregateElementReference>> map;
   };
   using ColumnStates = resource::OwnerVector<ColumnState>;
 

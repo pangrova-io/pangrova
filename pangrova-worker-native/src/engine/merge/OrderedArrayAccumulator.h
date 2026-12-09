@@ -8,11 +8,11 @@
 #include <stdexcept>
 #include <utility>
 
+#include "engine/merge/ComplexAggregateBounds.h"
 #include "engine/resource/OwnerMemoryResource.h"
 
 namespace pangrova::merge {
 
-inline constexpr size_t kMaxComplexAggregateElements = 65536;
 
 // Store the chronological element references under the executing owner.
 // The caller materializes a single final array while the referenced source
