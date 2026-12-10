@@ -152,9 +152,14 @@ final class QueryAuditDispatcher implements org.pangrova.query.lifecycle.QueryAu
             }
         }
         queryDispatcher.releaseLineage(queryId);
-        events.fireQueryCompleted(new QueryCompletedEvent(queryId, null, state.getAuditPrincipal(), finalState,
+        // The commit is the only place a row count is proven, so a write query reports its published rows and
+        // every other query reports absence rather than a zero the engine never measured.
+        var committed = state.committedWrite();
+        events.fireQueryCompleted(new QueryCompletedEvent(queryId, state.getSql(), state.getAuditPrincipal(),
+                finalState,
                 state.getCreatedAt().toEpochMilli(), fact == null ? System.currentTimeMillis() : fact.timestampMs(),
-                QueryStatistics.wallTimeOnly(state.getDurationMs()), error, lineage));
+                QueryStatistics.wallTimeAndCommittedRows(state.getDurationMs(),
+                        committed == null ? null : committed.rowsWritten()), error, lineage));
     }
 
     public static QueryAuditEmitter createAuditEmitter(AuditEventEmitter emitter,

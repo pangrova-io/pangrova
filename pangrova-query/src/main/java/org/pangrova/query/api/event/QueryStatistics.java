@@ -32,4 +32,15 @@ public record QueryStatistics(
     public static QueryStatistics wallTimeOnly(long wallTimeMillis) {
         return new QueryStatistics(wallTimeMillis, null, null, null);
     }
+
+    /**
+     * Builds the statistics a Coordinator can prove for a query whose commit published counted rows.
+     *
+     * @param wallTimeMillis end-to-end wall time
+     * @param committedRows rows the connector commit published, or null when the commit cannot count them
+     * @return statistics whose CPU and byte counters are absent
+     */
+    public static QueryStatistics wallTimeAndCommittedRows(long wallTimeMillis, Long committedRows) {
+        return new QueryStatistics(wallTimeMillis, null, committedRows, null);
+    }
 }

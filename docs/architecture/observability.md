@@ -588,12 +588,14 @@ constructor, factory or service registration selected it. Its private queue test
 removed with it; the active audit-service and shared-cache tests remain. The historical
 `query_audit_records` migration is preserved byte-for-byte, but this table is not the
 current resource-audit persistence path. The separately implemented
-`org.pangrova.persistence.query.postgresql.event.JdbcQueryEventListener` writes completion/split
-observations to `query_events` / `query_split_profiles`. It has PostgreSQL integration
-coverage but is not registered by current production assembly; split-completion
-publishing is also not wired in the execution path. Its callback logs and swallows
-SQL failures, so it cannot serve as a durable resource-usage audit ledger or replace
-the query journal, committed lineage facts, or publication authority.
+`org.pangrova.persistence.query.postgresql.event.JdbcQueryEventListener` is registered by the
+Coordinator assembly whenever a metadata database exists, so every terminal query event is
+written to `query_events` with its SQL text and only the counters the Coordinator proves:
+CPU time, delivered rows and processed bytes stay NULL unless measured, and a write query
+reports the rows its connector commit published. The listener has PostgreSQL and end-to-end
+coverage. Its callback logs and swallows SQL failures, so it cannot serve as a durable
+resource-usage audit ledger or replace the query journal, committed lineage facts, or
+publication authority.
 
 Metric getters intentionally expose the same registered live instrument, JVM collectors
 retain live management beans, and no-op instruments are stateless shared singletons.

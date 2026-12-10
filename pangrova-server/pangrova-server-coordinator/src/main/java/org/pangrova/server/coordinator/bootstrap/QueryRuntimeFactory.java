@@ -38,9 +38,23 @@ final class QueryRuntimeFactory {
     private static final double DEFAULT_THROTTLE_BURST = 50.0;
 
     private final Dependencies dependencies;
+    private final org.pangrova.query.event.QueryEventDispatcher queryEvents;
 
     QueryRuntimeFactory(Dependencies dependencies) {
         this.dependencies = dependencies;
+        // Query history is durable only with a metadata database. Without one the bus keeps zero listeners, so
+        // the audit dispatcher skips event construction rather than buffering records nobody will read.
+        this.queryEvents = org.pangrova.query.event.QueryEventDispatcher.of(
+                dependencies.metadataDataSource() == null
+                        ? java.util.List.<org.pangrova.query.api.event.QueryEventListener>of()
+                        : java.util.List.of(
+                                new org.pangrova.persistence.query.postgresql.event.JdbcQueryEventListener(
+                                        dependencies.metadataDataSource())));
+        if (dependencies.metadataDataSource() != null) {
+            LOG.info("event=query_event_store_selected type=JDBC");
+        } else {
+            LOG.warn("event=query_event_store_selected type=none reason=no_datasource");
+        }
     }
 
     WorkerRegistry createWorkerRegistry() {
@@ -119,7 +133,7 @@ final class QueryRuntimeFactory {
             var audit = org.pangrova.coordinator.query.QueryManagerCollaborators.audit(
                     auditEmitter, dependencies.queryAuditService(),
                     dependencies.moduleBootstrap().getLineageEmitter(),
-                    queryDispatcher, null, stateJournal.commitsLineageFacts());
+                    queryDispatcher, queryEvents, stateJournal.commitsLineageFacts());
             QueryManagerContext context = new QueryManagerContext(
                     queryDispatcher, dependencies.tracingProvider(), dependencies.metricsProvider(),
                     org.pangrova.coordinator.query.QueryManagerCollaborators.tenant(

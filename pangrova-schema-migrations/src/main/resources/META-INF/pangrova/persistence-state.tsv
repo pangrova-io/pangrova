@@ -193,7 +193,6 @@ public	query_audit_records	table	query-execution	history-export
 public	query_events	table	query-execution	history-export
 public	query_evidence_retention	table	query-execution	control
 public	query_lineage_outbox	table	query-execution	history-export
-public	query_split_profiles	table	query-execution	history-export
 public	query_state_journal	table	query-execution	control
 public	retired_physical_write_issuance	table	query-execution	control
 public	row_policy	table	security	control

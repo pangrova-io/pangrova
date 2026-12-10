@@ -12,18 +12,3 @@ CREATE TABLE IF NOT EXISTS query_events (
     failure_message TEXT,
     success         BOOLEAN
 );
-
-CREATE TABLE IF NOT EXISTS query_split_profiles (
-    query_id            VARCHAR(128) NOT NULL,
-    stage_id            VARCHAR(128) NOT NULL,
-    split_id            VARCHAR(256) NOT NULL,
-    catalog_name        VARCHAR(256),
-    start_time          TIMESTAMP,
-    end_time            TIMESTAMP,
-    duration_ms         BIGINT,
-    processed_rows      BIGINT,
-    processed_bytes     BIGINT,
-    failure_message     TEXT,
-    success             BOOLEAN,
-    PRIMARY KEY (query_id, stage_id, split_id)
-);
