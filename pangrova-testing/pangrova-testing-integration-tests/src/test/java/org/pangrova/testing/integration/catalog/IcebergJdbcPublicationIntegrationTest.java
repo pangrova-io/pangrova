@@ -25,6 +25,8 @@ import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.iceberg.IcebergReservedWritePlan;
 import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.connector.iceberg.IcebergWriteCandidate;
 import org.pangrova.connector.iceberg.IcebergRetainedFileScan;
@@ -135,6 +137,18 @@ public class IcebergJdbcPublicationIntegrationTest {
 
     static void verifyRetainedBatches(DataSource db, Path spool, S3SdkWireFixture.Session wire,
             int fileCount, Optional<ActualNativeTaskFixture> nativeRuntime) throws Exception {
+        verifyRetainedBatches(db, spool, wire, fileCount, nativeRuntime, false);
+    }
+
+    @Test
+    void originalRetainedCompactionAtomicSdkPublicationAndReplay() throws Exception {
+        S3SdkWireFixture.exercise(directory, "fixture-bucket", wire ->
+                verifyRetainedBatches(MigratedPostgres.create(),
+                        Files.createDirectory(directory.resolve("spool")), wire, 2, Optional.empty(), true));
+    }
+
+    static void verifyRetainedBatches(DataSource db, Path spool, S3SdkWireFixture.Session wire,
+            int fileCount, Optional<ActualNativeTaskFixture> nativeRuntime, boolean finishCompaction) throws Exception {
         PaimonCatalogAuthorityIntegrationTest.installSecurity(db);
         String root = "s3://fixture-bucket/warehouse/db/docs";
         var drafts = new ArrayList<Draft>(fileCount);
@@ -187,14 +201,106 @@ public class IcebergJdbcPublicationIntegrationTest {
         assertThat(reads).isNotEmpty().allSatisfy(r ->
                 assertThat(r.query()).startsWith("versionId=original-version"));
         historicalRows(first, retained.members(), wire::provider, spool, retained.snapshot(), values);
-        IcebergRetainedCompactionPlanningFixture.verify(db, first, retained, wire, fileCount, nativeRuntime);
-        assertThat(pointer(db)).isEqualTo(originalPointer);
-        if (fileCount == 2) historicalRows(first, retained.members(), wire::provider, spool, retained.snapshot(), values);
+        var finalSpool = finishCompaction ? Optional.of(Files.createDirectory(spool.resolve("compact-final")))
+                : Optional.<Path>empty();
+        var rewrite = IcebergRetainedCompactionPlanningFixture.verify(db, first, retained, wire, fileCount,
+                nativeRuntime, finalSpool);
+        if (finishCompaction) {
+            var compact = rewrite.orElseThrow();
+            verifyCompactionPublication(db, first, retained, wire, spool, compact);
+        } else {
+            assertThat(rewrite).isEmpty();
+            assertThat(pointer(db)).isEqualTo(originalPointer);
+            if (fileCount == 2) {
+                historicalRows(first, retained.members(), wire::provider, spool, retained.snapshot(), values);
+            }
+        }
         org.slf4j.LoggerFactory.getLogger(IcebergJdbcPublicationIntegrationTest.class)
                 .info("event=retained_connector_reopen inventory={} descriptors={} "
                         + "originalRevisionRequests={} verifiedRows={} jdbcLoadMillis={} "
                         + "jdbcLoadThreadAllocatedBytes={}",
                 retained.members().size(), expected.size(), reads.size(), values.length, loadMillis, loadAllocated);
+    }
+
+    private static void verifyCompactionPublication(DataSource db, IcebergWriteObjectAuthorityIntegrationTest.Fixture first,
+            IcebergCatalogPublication.Retained parent, S3SdkWireFixture.Session wire, Path spool,
+            IcebergRetainedCompactionWorkerFixture.FinalRun compact) throws Exception {
+        var terminal = compact.terminal();
+        assertThat(count(db, "iceberg_catalog_publications")).isEqualTo(2);
+        var selected = acceptedCompaction(db, first, terminal.snapshotId());
+        assertThat(selected.digest()).isEqualTo(terminal.membershipDigest());
+        assertThat(selected.sequence()).isEqualTo(Math.addExact(parent.sequence(), 1));
+        assertThat(selected.members().keySet()).noneMatch(uri -> uri.endsWith(".iceberg"));
+        var splits = IcebergRetainedFileScan.plan(selected, first.declaration(), wire::provider);
+        assertThat(splits).hasSize(1);
+        var history = acceptedCompaction(db, first, parent.snapshot());
+        assertThat(history).isEqualTo(parent);
+        rows(first, selected.members(), wire::provider, spool, 7L, 9L);
+        retainedRows(first, history, wire, spool, 7L, 9L);
+        var metadata = readMetadata(first, selected.members(), wire::provider, spool);
+        assertThat(metadata.currentSnapshot().operation()).isEqualTo(org.apache.iceberg.DataOperations.REPLACE);
+        assertThat(metadata.currentSnapshot().snapshotId()).isEqualTo(terminal.snapshotId());
+
+        // A real later ordinary APPEND inherits the original committed stage member, without a new physical owner.
+        var extra = draft(parent.plan().scope().tableRoot(), spool, 11L);
+        var append = IcebergWriteObjectAuthorityIntegrationTest.nextWrite(db, first, metadata, wire::provider,
+                List.of(extra.fragment()));
+        upload(append, extra, selected.members(), wire::provider, spool);
+        var after = write(append, selected.metadataUri(), wire::provider, spool);
+        var current = acceptedCompaction(db, first, after.publishedVersion());
+        rows(append, current.members(), wire::provider, spool, 7L, 9L, 11L);
+        retainedRows(first, selected, wire, spool, 7L, 9L);
+        retainedRows(first, history, wire, spool, 7L, 9L);
+        assertThat(compact.replay()).isEqualTo(terminal);
+        assertThat(pointer(db)).isEqualTo(current.metadataUri());
+        assertThat(acceptedCompaction(db, first, terminal.snapshotId())).isEqualTo(selected);
+    }
+
+    /** Independent historical snapshot owner: never read unselected old files through the current membership. */
+    private static void retainedRows(IcebergWriteObjectAuthorityIntegrationTest.Fixture first,
+            IcebergCatalogPublication.Retained retained, S3SdkWireFixture.Session wire, Path spool,
+            Long... expected) throws IOException {
+        var files = IcebergRetainedFileScan.plan(retained, first.declaration(), wire::provider);
+        var scope = retained.plan().scope();
+        var route = IcebergReservedWritePlan.location(first.declaration(), scope.tableRoot());
+        var exact = retained.forRead(first.declaration()).members();
+        var schema = first.metadata().schema();
+        var observed = new ArrayList<Long>();
+        try (var provider = wire.provider()) {
+            var accessor = provider.accessor(route.profile());
+            for (var split : files) {
+                var member = exact.get(split.getOpaqueLocation());
+                var revision = member.revision();
+                Path draft = Files.createTempFile(spool, "retained-exact-history-", ".parquet");
+                try {
+                    byte[] bytes;
+                    try (var input = accessor.openRevisionRange(route, revision, 0, revision.sizeBytes())) {
+                        bytes = input.readAllBytes();
+                    }
+                    assertThat(Sha256Digests.sha256Hex(bytes)).isEqualTo(member.sha256());
+                    Files.write(draft, bytes);
+                    try (var rows = Parquet.read(org.apache.iceberg.Files.localInput(draft.toFile())).project(schema)
+                            .createReaderFunc(t -> GenericParquetReaders.buildReader(schema, t)).<Record>build()) {
+                        for (var row : rows) observed.add((Long) row.getField("id"));
+                    }
+                } finally {
+                    Files.deleteIfExists(draft);
+                }
+            }
+        }
+        assertThat(observed).containsExactlyInAnyOrder(expected);
+    }
+
+    private static IcebergCatalogPublication.Retained acceptedCompaction(DataSource db,
+            IcebergWriteObjectAuthorityIntegrationTest.Fixture first, long snapshot) throws SQLException {
+        var identity = first.plan();
+        try (var connection = db.getConnection()) {
+            connection.setAutoCommit(false);
+            var selected = JdbcIcebergRetainedSnapshots.load(connection, first.declaration(), identity.tenant(),
+                    identity.controlTableId(), identity.tableUuid(), snapshot);
+            connection.commit();
+            return selected;
+        }
     }
 
     @Test

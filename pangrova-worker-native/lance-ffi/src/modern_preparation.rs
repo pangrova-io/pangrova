@@ -48,6 +48,9 @@ pub(crate) fn proof(
     object: &wire::PreparedSourceObject,
     digest: &mut Sha256,
 ) -> Result<usize, String> {
+    if object.exact_revision.is_some() {
+        return Err("Typed source winner proof is not qualified in the existing cohort".into());
+    }
     validate_relative_object_key(&object.relative_path, "prepared source object")?;
     if !object.relative_path.is_ascii() {
         return Err("Source object paths must be ASCII".into());
@@ -136,6 +139,9 @@ fn validate_fragment_reference(
         || checksum.digest.len() != SHA256_DIGEST_SIZE
     {
         return Err("Lance transaction reference has an invalid SHA-256".to_owned());
+    }
+    if reference.exact_revision.is_some() {
+        return Err("Typed source winner reference is not qualified in the existing cohort".into());
     }
     validate_sidecar_version(&fragment.dataset_uri, &reference.s3_version_id)?;
     let expected_key = transaction_object_key(expected_staging_prefix, &checksum.digest)?;
@@ -867,6 +873,7 @@ pub(crate) async fn prepare(
                 size_bytes,
                 purpose: purpose as i32,
                 s3_version_id,
+                exact_revision: None,
             },
         );
     }
@@ -1021,6 +1028,7 @@ mod tests {
                 size_bytes: 23,
                 purpose: wire::SourceObjectPurpose::WinnerSidecar as i32,
                 s3_version_id: version.into(),
+                exact_revision: None,
             };
             let mut digest = Sha256::new();
             proof(&object, &mut digest).unwrap();
@@ -1036,6 +1044,7 @@ mod tests {
             size_bytes: 23,
             purpose: wire::SourceObjectPurpose::WinnerSidecar as i32,
             s3_version_id: String::new(),
+            exact_revision: None,
         };
         assert!(proof(&traversal, &mut digest).is_err());
         let foreign_purpose = wire::PreparedSourceObject {
@@ -1043,6 +1052,7 @@ mod tests {
             size_bytes: 23,
             purpose: 99,
             s3_version_id: String::new(),
+            exact_revision: None,
         };
         assert!(proof(&foreign_purpose, &mut digest).is_err());
     }

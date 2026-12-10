@@ -5,6 +5,10 @@ import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.text.Utf8Order;
 import org.pangrova.connector.api.commit.NativeWriteFinalization;
+import org.pangrova.connector.api.compaction.CompactionMaintenance;
+import org.pangrova.protocol.catalog.IcebergCompactionAdmission;
+import org.pangrova.protocol.catalog.IcebergCompactionTerminalEvidence;
+import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.connector.api.enums.NativeWriteCommitOutcome;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.persistence.catalog.postgresql.enums.IcebergPublicationOwnerKind;
@@ -23,6 +27,8 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Optional;
 import java.util.HexFormat;
 import java.util.Iterator;
 import java.util.NoSuchElementException;
@@ -83,6 +89,52 @@ final class JdbcIcebergCatalogPublication {
         return Map.copyOf(result);
     }
 
+    /** Original exact verified inventory; stage result descriptors must not become table members. */
+    record CompactionInput(IcebergCatalogPublication.Retained parent, String settlementSha256,
+            Map<String, Member> inventory, Set<String> resultUris, Set<String> dataUris) {
+        CompactionInput {
+            inventory = Map.copyOf(inventory);
+            resultUris = Set.copyOf(resultUris);
+            dataUris = Set.copyOf(dataUris);
+        }
+        Map<String, Receipt> receipts() { return retainedReceipts(inventory); }
+    }
+
+    static CompactionInput compactionInput(Connection c, IcebergCompactionAdmission.PublicationInput input,
+            JdbcIcebergRetainedSnapshots.AcceptedParent selected, CompactionMaintenance.SettlementSource settlements,
+            boolean requireVerifiedMetadata) throws SQLException {
+        var reference = input.original().admission();
+        var parentHeader = reference.parent();
+        var plan = reference.plan();
+        var accepted = selected.accepted();
+        var parents = new Inventory(parentHeader.plan());
+        loadRetained(c, parentHeader.plan(), accepted, parents);
+        var parent = new IcebergCatalogPublication.Retained(parentHeader.plan(), parentHeader.metadataUri(),
+                parentHeader.snapshot(), parentHeader.sequence(), parentHeader.digest(), parents.receipts());
+        reference.materialize(parent);
+        var inventory = new Inventory(plan);
+        parents.rows.values().forEach(inventory::add);
+        var results = new HashSet<String>();
+        var outputs = new HashSet<String>();
+        var scope = plan.scope();
+        String seal = JdbcCompactionSettlement.requireComplete(c, input.plan(), settlements,
+                Optional.of(new JdbcCompactionSettlement.Physical(scope,
+                        id -> IcebergCompactionAdmission.stageResultUri(scope.tableRoot(), id))),
+                "Iceberg", "pangrova-iceberg-compaction-physical-settlement-v1", verified -> {
+                    var result = verified.result();
+                    results.add(result.object().uri());
+                    inventory.add(new Member(result.reservation(), verified.fingerprint(),
+                            result.object().toMembershipReceipt(scope)));
+                    for (var slot : verified.data()) {
+                        outputs.add(slot.object().uri());
+                        inventory.add(new Member(slot.reservation(), verified.fingerprint(),
+                                slot.object().toMembershipReceipt(scope)));
+                    }
+                });
+        loadOriginal(c, plan, inventory, requireVerifiedMetadata);
+        return new CompactionInput(parent, seal, inventory.rows, results, outputs);
+    }
+
     /** Original input acquisition before any candidate SDK write; no sealing or visible catalog mutation. */
     static WriteInput originalWrite(Connection c, WriteCommitEntry intent, SourceCatalogDeclaration declaration,
             CatalogWriteObjectReservation.Plan p, String baseUri) throws SQLException {
@@ -139,13 +191,21 @@ final class JdbcIcebergCatalogPublication {
 
     private static void loadOriginal(Connection c, CatalogWriteObjectReservation.Plan p, Inventory inventory)
             throws SQLException {
+        loadOriginal(c, p, inventory, true);
+    }
+
+    private static void loadOriginal(Connection c, CatalogWriteObjectReservation.Plan p, Inventory inventory,
+            boolean requireVerified) throws SQLException {
         UUID after = null;
         while (true) {
             var page = JdbcWriteReservedObjectRows.recoverPage(c, p, after, PAGE);
             if (page.isEmpty()) return;
             for (var record : page) {
                 if (record.state() != CatalogWriteObjectState.VERIFIED) {
-                    throw new IllegalStateException("Original physical slots have not all drained and verified");
+                    if (requireVerified) {
+                        throw new IllegalStateException("Original physical slots have not all drained and verified");
+                    }
+                    continue;
                 }
                 var slot = record.slot();
                 inventory.add(new Member(slot.id(), p.fingerprint(),
@@ -183,7 +243,9 @@ final class JdbcIcebergCatalogPublication {
         // A forward-only JDBC cursor keeps the result page bounded. SQL's bytea order is the
         // canonical unsigned UTF-8 URI order, independent of the database's text collation.
         try (var read = c.prepareStatement("""
-                SELECT s.* FROM iceberg_catalog_publication_members m
+                SELECT s.*, CASE WHEN s.format_table_uuid IS NOT NULL THEN s.format_table_uuid
+                     ELSE iceberg_accepted_compaction_data_uuid(s.reservation) END AS retained_format_table_uuid
+                FROM iceberg_catalog_publication_members m
                 JOIN write_commit_reserved_objects s ON s.reservation=m.reservation
                 WHERE m.fingerprint=? ORDER BY convert_to(s.uri,'UTF8') LIMIT ?
                 """, ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY)) {
@@ -220,7 +282,9 @@ final class JdbcIcebergCatalogPublication {
         var inventory = new Inventory(p);
         var pathArray = c.createArrayOf("text", paths);
         try (var read = c.prepareStatement("""
-                SELECT s.* FROM unnest(?::text[]) wanted(uri)
+                SELECT s.*, CASE WHEN s.format_table_uuid IS NOT NULL THEN s.format_table_uuid
+                     ELSE iceberg_accepted_compaction_data_uuid(s.reservation) END AS retained_format_table_uuid
+                FROM unnest(?::text[]) wanted(uri)
                 JOIN write_commit_reserved_objects s ON s.provider=? AND md5(s.uri)=md5(wanted.uri)
                   AND s.uri=wanted.uri
                 JOIN iceberg_catalog_publication_members m ON m.reservation=s.reservation AND m.fingerprint=?
@@ -305,7 +369,7 @@ final class JdbcIcebergCatalogPublication {
     private static Member retainedMember(ResultSet row, CatalogWriteObjectReservation.Plan p) throws SQLException {
         if (!"VERIFIED".equals(row.getString("state"))
                 || !p.controlTableId().equals(row.getObject("control_table_id", UUID.class))
-                || !p.tableUuid().equals(row.getObject("format_table_uuid", UUID.class))
+                || !p.tableUuid().equals(row.getObject("retained_format_table_uuid", UUID.class))
                 || !p.deployment().catalog().equals(row.getString("catalog_name"))
                 || !p.deployment().incarnation().equals(row.getString("catalog_incarnation"))
                 || p.deployment().revision() != row.getLong("catalog_revision")
@@ -365,6 +429,101 @@ final class JdbcIcebergCatalogPublication {
         compareAndSet(c, p, prepared);
         JdbcWriteCommitJournal.commitPublication(c, intent, outcome);
         return outcome;
+    }
+
+    /** The original run owns the final metadata and its original independently settled data members. */
+    static IcebergCompactionTerminalEvidence publishCompaction(Connection c,
+            IcebergCompactionAdmission.PublicationInput original, CompactionInput input, String schema,
+            IcebergCompactionAdmission.FinalCandidate verified) throws SQLException {
+        var p = original.original().admission().plan();
+        var evidence = verified.evidence();
+        var request = verified.request();
+        var terminal = verified.terminal();
+        if (!request.baseMetadataUri().equals(input.parent().metadataUri())
+                || !input.settlementSha256().equals(verified.settlementSha256())
+                || !IcebergCompactionTerminalEvidence.fromCandidate(
+                        original.original().admission().materialize(input.parent()), evidence, terminal.versionAfter())
+                        .equals(terminal)) {
+            throw new IllegalStateException("Iceberg final publication differs from its original admitted proof");
+        }
+        var base = input.inventory().get(request.baseMetadataUri());
+        var next = input.inventory().get(request.metadataUri());
+        if (base == null || next == null || !p.fingerprint().equals(next.fingerprint())) {
+            throw new IllegalStateException("Iceberg final SDK metadata has no exact original verified slot");
+        }
+        var selected = new ArrayList<Member>(evidence.selected().size());
+        var paths = new HashSet<String>();
+        for (var required : evidence.selected()) {
+            var member = input.inventory().get(required.uri());
+            if (member == null || input.resultUris().contains(required.uri()) || !paths.add(required.uri())) {
+                throw new IllegalStateException("Iceberg closure differs from its exact original verified SDK slots");
+            }
+            selected.add(member);
+        }
+        var seal = CatalogObjectMembership.verify(p.scope(), evidence.selected().iterator(),
+                selected.stream().map(Member::receipt).iterator());
+        if (!selected.contains(next) || !paths.containsAll(input.dataUris())
+                || !Sha256Digests.equalSha256(seal.digest(p.scope()), evidence.membershipDigest())) {
+            throw new IllegalStateException("Iceberg final closure differs from its complete verified settlement");
+        }
+        var prepared = new Prepared(schema, input.parent().plan().fingerprint(), base, next, input.inventory(), null);
+        insertAccepted(c, p, prepared, evidence, selected);
+        compareAndSet(c, p, prepared);
+        var details = new HashMap<>(terminal.terminalDetails());
+        details.put("iceberg_compaction_physical_settlement_sha256", verified.settlementSha256());
+        try (var update = c.prepareStatement("""
+                UPDATE table_control_maintenance_run SET state='SUCCEEDED',version_after=?,
+                    finished_at=clock_timestamp(),details=details||CAST(? AS jsonb)
+                WHERE run_id=? AND state='RUNNING' AND version_before=?
+                """)) {
+            update.setString(1, terminal.versionAfter());
+            update.setString(2, CanonicalJsonMapper.writeValueAsStringUnchecked(details));
+            update.setObject(3, original.plan().run().runId());
+            update.setString(4, original.plan().run().versionBefore());
+            if (update.executeUpdate() != 1) throw new IllegalStateException("Original Iceberg run was not finalized");
+        }
+        // Original V246 deferred transaction guard independently confirms exact pointer, members and run.
+        return terminal;
+    }
+
+    /** Historical observation only: the persisted original complete physical settlement must match exactly. */
+    static IcebergCompactionTerminalEvidence replayCompaction(Connection c,
+            IcebergCompactionAdmission.PublicationInput input, CompactionMaintenance.SettlementSource settlements,
+            IcebergCatalogPublication.Request request) throws SQLException {
+        var plan = input.original().admission().plan();
+        var accepted = accepted(c, plan.fingerprint());
+        if (accepted == null) return null;
+        if (accepted.ownerKind() != IcebergPublicationOwnerKind.COMPACTION
+                || !request.equals(new IcebergCatalogPublication.Request(accepted.baseUri(), accepted.uri()))) {
+            throw new IllegalStateException("Iceberg compaction replay differs from its exact accepted publication");
+        }
+        var source = input.request();
+        var scope = plan.scope();
+        String seal = JdbcCompactionSettlement.requireComplete(c, input.plan(), settlements,
+                Optional.of(new JdbcCompactionSettlement.Physical(scope,
+                        id -> IcebergCompactionAdmission.stageResultUri(scope.tableRoot(), id))),
+                "Iceberg", "pangrova-iceberg-compaction-physical-settlement-v1");
+        try (var query = c.prepareStatement("""
+                SELECT version_after FROM table_control_maintenance_run
+                WHERE run_id=? AND state='SUCCEEDED' AND version_before=?
+                    AND details->>'compaction_catalog_sha256'=? AND details->>'compaction_table_sha256'=?
+                    AND details->>'compaction_security_sha256'=? AND details->>'compaction_deadline_ms'=?
+                    AND details->>'iceberg_compaction_physical_settlement_sha256'=?
+                """)) {
+            query.setObject(1, input.plan().run().runId());
+            query.setString(2, input.plan().run().versionBefore());
+            query.setString(3, source.catalogSha256());
+            query.setString(4, source.tableSha256());
+            query.setString(5, source.securitySha256());
+            query.setString(6, Long.toString(source.deadlineEpochMs()));
+            query.setString(7, seal);
+            try (var row = query.executeQuery()) {
+                if (!row.next()) throw new IllegalStateException("Iceberg original accepted terminal differs");
+                return new IcebergCompactionTerminalEvidence(input.plan().run().runId(), plan.fingerprint(),
+                        input.original().admission().parent().plan().fingerprint(), accepted.snapshot(),
+                        accepted.sequence(), accepted.membershipDigest(), row.getString(1));
+            }
+        }
     }
 
     private static void insertAccepted(Connection c, CatalogWriteObjectReservation.Plan p, Prepared prepared,

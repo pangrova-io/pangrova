@@ -3799,6 +3799,7 @@ file {
     field { name: "write_id" number: 6 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "writeId" }
     field { name: "task_attempt" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.TaskAttemptId" json_name: "taskAttempt" }
     field { name: "s3_version_id" number: 8 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "s3VersionId" }
+    field { name: "exact_revision" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExactObjectRevisionRef" json_name: "exactRevision" }
   }
   message_type {
     name: "LanceWriteFragment"
@@ -4472,6 +4473,7 @@ file {
     field { name: "size_bytes" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "sizeBytes" }
     field { name: "purpose" number: 3 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.SourceObjectPurpose" json_name: "purpose" }
     field { name: "s3_version_id" number: 4 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "s3VersionId" }
+    field { name: "exact_revision" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExactObjectRevisionRef" json_name: "exactRevision" }
   }
   message_type {
     name: "PreparedSourcePublication"

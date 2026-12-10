@@ -2,6 +2,7 @@ package org.pangrova.connector.iceberg.write;
 
 import org.apache.iceberg.ContentFileParser;
 import org.apache.iceberg.DataOperations;
+import org.apache.iceberg.DataFile;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.PartitionSpec;
@@ -20,6 +21,7 @@ import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.metadata.table.TableVersionToken;
 import org.pangrova.connector.iceberg.handle.IcebergTableIdentity;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
 import org.pangrova.protocol.maintenance.CompactionWorkerResources.NativeSortResources;
 import org.pangrova.protocol.task.CanonicalTaskRequests;
@@ -295,6 +297,28 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
         var input = readStageInput(attempt);
         return input.tasks().stream().map(task -> new CatalogObjectMembership.Required(
                 task.file().location(), task.file().fileSizeInBytes())).toList();
+    }
+
+    /** The official source descriptors and its exact original independently settled output. No SDK commit. */
+    public record RetainedRewriteGroup(List<DataFile> input, List<DataFile> output) {
+        public RetainedRewriteGroup {
+            input = List.copyOf(input);
+            output = List.copyOf(output);
+        }
+    }
+
+    /** Reopen the same sorted/ordinary plan policy against the exact retained parent and physical result. */
+    public RetainedRewriteGroup retainedRewriteGroup(CompactionStage.Attempt attempt,
+            CatalogObjectMembership.Scope scope, MaintenanceStageObjectAuthority.Settled settled,
+            byte[] exactResult, Runnable checkpoint) {
+        checkpoint.run();
+        var original = readStageInput(attempt);
+        var table = original.table();
+        var output = IcebergCompactionResult.reopen(attempt, scope, settled, exactResult, table.spec(), checkpoint);
+        IcebergCompactionSettlementAccounting.verifyRetained(table.spec(), original.tasks(), attempt.group(),
+                output, IcebergCompactionOutputPolicy.configuredFormat(table),
+                order.sorted() ? table.sortOrder().orderId() : null, checkpoint);
+        return new RetainedRewriteGroup(original.tasks().stream().map(FileScanTask::file).toList(), output);
     }
 
     private PreparedStage prepareStage(CompactionStage.Attempt attempt) {

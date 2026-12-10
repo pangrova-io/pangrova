@@ -12,6 +12,8 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.HexFormat;
+import java.util.List;
+import java.util.UUID;
 
 /** Reopens one independently drained original Worker output, without opening a live mutation session. */
 final class JdbcSettledMaintenanceStageObjects {
@@ -47,6 +49,20 @@ final class JdbcSettledMaintenanceStageObjects {
     static MaintenanceStageObjectAuthority.Settled read(Connection connection, CompactionPlan plan, long pageOrdinal,
             CompactionPlan.Group group, CompactionStage.Receipt receipt, CatalogObjectMembership.Scope scope,
             String resultUri) throws SQLException {
+        return readVerified(connection, plan, pageOrdinal, group, receipt, scope, resultUri).settled();
+    }
+
+    /** Original slot identity is needed only for an exact final SDK publication member. */
+    record Slot(UUID reservation, CatalogObjectMembership.ExactReceipt object) {}
+
+    record Verified(String fingerprint, MaintenanceStageObjectAuthority.Settled settled,
+            Slot result, List<Slot> data) {
+        Verified { data = List.copyOf(data); }
+    }
+
+    static Verified readVerified(Connection connection, CompactionPlan plan, long pageOrdinal,
+            CompactionPlan.Group group, CompactionStage.Receipt receipt, CatalogObjectMembership.Scope scope,
+            String resultUri) throws SQLException {
         if (connection.getAutoCommit() || pageOrdinal < 0
                 || !new CompactionStage.Attempt(plan, group, receipt.identity().attemptId()).identity()
                         .equals(receipt.identity())
@@ -57,9 +73,10 @@ final class JdbcSettledMaintenanceStageObjects {
         String owner = originalDrainedOwner(connection, plan, pageOrdinal, receipt, scope);
         var receipts = new ArrayList<CatalogObjectMembership.Receipt>(Math.min(256, receipt.outputFiles()));
         var data = new ArrayList<CatalogObjectMembership.ExactReceipt>(Math.min(256, receipt.outputFiles() - 1));
-        CatalogObjectMembership.ExactReceipt result = null;
+        var slots = new ArrayList<Slot>(Math.min(256, receipt.outputFiles() - 1));
+        Slot result = null;
         try (var query = connection.prepareStatement("""
-                SELECT uri,provider,storage_scope,table_root,object_key,bytes,sha256,state,object_version
+                SELECT reservation,uri,provider,storage_scope,table_root,object_key,bytes,sha256,state,object_version
                 FROM write_commit_reserved_objects WHERE fingerprint=? ORDER BY uri COLLATE "C" LIMIT ?
                 """)) {
             query.setString(1, owner);
@@ -77,10 +94,12 @@ final class JdbcSettledMaintenanceStageObjects {
                             target.acknowledged(rows.getString("object_version")),
                             HexFormat.of().formatHex(rows.getBytes("sha256")));
                     receipts.add(object.toMembershipReceipt(scope));
+                    var slot = new Slot(rows.getObject("reservation", UUID.class), object);
                     if (resultUri.equals(object.uri())) {
-                        result = object;
+                        result = slot;
                     } else {
                         data.add(object);
+                        slots.add(slot);
                     }
                 }
             }
@@ -90,7 +109,8 @@ final class JdbcSettledMaintenanceStageObjects {
                         .equals(receipt.outputInventorySha256())) {
             throw new IllegalStateException("Settled physical inventory differs from its original terminal result");
         }
-        return new MaintenanceStageObjectAuthority.Settled(receipt, result, data);
+        return new Verified(owner, new MaintenanceStageObjectAuthority.Settled(receipt, result.object(), data),
+                result, slots);
     }
 
     private static String originalDrainedOwner(Connection connection, CompactionPlan plan, long pageOrdinal,

@@ -324,6 +324,9 @@ message PreparedSourceObject {
   SourceObjectPurpose purpose = 3;
   // Write-response evidence, covered by the page, total membership and cleanup hashes.
   string s3_version_id = 4;
+  // Same original typed revision as the winning transaction reference. This is
+  // a data fact for the private qualification cohort, not a cleanup grant.
+  ExactObjectRevisionRef exact_revision = 5;
 }
 
 message PreparedSourcePublication {

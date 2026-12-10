@@ -39,6 +39,9 @@ import org.pangrova.table.api.maintenance.TableMaintenanceRun;
 import org.pangrova.table.api.observation.TableVersionObservation;
 
 import javax.sql.DataSource;
+import java.nio.file.Path;
+import org.pangrova.connector.iceberg.IcebergRetainedCompactionCandidate;
+import org.pangrova.connector.iceberg.IcebergReservedFileIO;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -62,10 +65,12 @@ final class IcebergRetainedCompactionPlanningFixture {
 
     private IcebergRetainedCompactionPlanningFixture() {}
 
-    static void verify(DataSource db, IcebergWriteObjectAuthorityIntegrationTest.Fixture first,
+    static Optional<IcebergRetainedCompactionWorkerFixture.FinalRun> verify(DataSource db,
+            IcebergWriteObjectAuthorityIntegrationTest.Fixture first,
             IcebergCatalogPublication.Retained retained, S3SdkWireFixture.Session wire,
-            int expectedFiles, Optional<ActualNativeTaskFixture> nativeRuntime) throws Exception {
-        var context = planningSource(db, first, retained);
+            int expectedFiles, Optional<ActualNativeTaskFixture> nativeRuntime, Optional<Path> finalSpool)
+            throws Exception {
+        var context = planningSource(db, first, retained, wire, finalSpool);
         var source = context.source();
         var lookups = Collections.synchronizedList(new ArrayList<String>());
         var host = ConnectorServiceLease.captureHostContext();
@@ -133,16 +138,18 @@ final class IcebergRetainedCompactionPlanningFixture {
                     assertThat(r.query()).startsWith("versionId=original-version");
                 });
         if (expectedFiles == GROUP_FILES) {
-            IcebergRetainedCompactionWorkerFixture.verify(db, first, retained, wire, context,
-                    prepared.page(CompactionPlanPage.Cursor.start(plan)), resolved, nativeRuntime);
+            return IcebergRetainedCompactionWorkerFixture.verify(db, first, retained, wire, context,
+                    prepared.page(CompactionPlanPage.Cursor.start(plan)), resolved, nativeRuntime, finalSpool);
         }
+        return Optional.empty();
     }
 
     record PlanningContext(IcebergCompactionAdmission.PlanningSource source,
             JdbcManagedSourceCatalog host, ExecutionAnchor anchor) {}
 
     private static PlanningContext planningSource(DataSource db,
-            IcebergWriteObjectAuthorityIntegrationTest.Fixture first, IcebergCatalogPublication.Retained retained) {
+            IcebergWriteObjectAuthorityIntegrationTest.Fixture first, IcebergCatalogPublication.Retained retained,
+            S3SdkWireFixture.Session wire, Optional<Path> finalSpool) {
         var declaration = first.declaration();
         var identity = IcebergTableIdentity.of(first.metadata());
         String version = IcebergServingReadFixture.observeVersion(db, first);
@@ -174,9 +181,15 @@ final class IcebergRetainedCompactionPlanningFixture {
         new JdbcTableControlMaintenanceStore(db).createRun(new TableMaintenanceRun(runId, tableId,
                 MaintenanceOperation.COMPACT, "MANUAL", MaintenanceRunState.RUNNING, version, "",
                 admitted.details(actor.getTenantId(), lease), actor.getPrincipal(), now, null));
-        var host = new JdbcManagedSourceCatalog(db, declaration.deployment(), ignored -> anchor,
-                new JdbcExecutionTransactionFence(), new JdbcCurrentModelAuthority(),
-                new PostgresTableControlWriteAuthority(new MetadataTableControlPolicyProjections()));
+        var ownership = new PostgresTableControlWriteAuthority(new MetadataTableControlPolicyProjections());
+        var host = finalSpool.isPresent()
+                ? new JdbcManagedSourceCatalog(db, declaration.deployment(), ignored -> anchor,
+                        new JdbcExecutionTransactionFence(), new JdbcCurrentModelAuthority(), ownership,
+                        (source, settlements, request) -> IcebergRetainedCompactionCandidate.verify(
+                                source, settlements, request, wire.provider(), finalSpool.orElseThrow(),
+                                new IcebergReservedFileIO.Limits(2 * MIB, 4 * MIB, 4096, 4)))
+                : new JdbcManagedSourceCatalog(db, declaration.deployment(), ignored -> anchor,
+                        new JdbcExecutionTransactionFence(), new JdbcCurrentModelAuthority(), ownership);
         var original = host.admitIcebergCompactionReference(key, actor.getPrincipal(), run).orElseThrow();
         assertThat(original.admission().parent().digest()).isEqualTo(retained.digest());
         assertThat(original.admission().parent().memberCount()).isEqualTo(retained.members().size());

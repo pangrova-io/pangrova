@@ -62,6 +62,35 @@ final class IcebergCompactionSettlementAccounting {
         return outputs;
     }
 
+    /** The retained physical inventory has already independently verified the exact SDK descriptors. */
+    static void verifyRetained(PartitionSpec spec, List<FileScanTask> input, CompactionPlan.Group group,
+            List<DataFile> output, FileFormat format, Integer sortOrderId, Runnable checkpoint) {
+        if (input.isEmpty() || input.size() != group.inputFiles() || output.isEmpty()) {
+            throw new IllegalStateException("Iceberg retained rewrite differs from the original group count");
+        }
+        var partition = StructLikeWrapper.forType(spec.partitionType()).set(input.get(0).file().partition());
+        long inputRows = 0;
+        long inputBytes = 0;
+        for (var task : input) {
+            checkpoint.run();
+            inputRows = Math.addExact(inputRows, task.file().recordCount());
+            inputBytes = Math.addExact(inputBytes, task.file().fileSizeInBytes());
+        }
+        long outputRows = 0;
+        for (var file : output) {
+            checkpoint.run();
+            if (file.format() != format || file.specId() != spec.specId()
+                    || !partition.equals(StructLikeWrapper.forType(spec.partitionType()).set(file.partition()))
+                    || sortOrderId != null && !sortOrderId.equals(file.sortOrderId())) {
+                throw new IllegalStateException("Iceberg retained output differs from the original group policy");
+            }
+            outputRows = Math.addExact(outputRows, file.recordCount());
+        }
+        if (inputBytes != group.inputBytes() || inputRows != outputRows) {
+            throw new IllegalStateException("Iceberg retained rewrite does not conserve the original rows");
+        }
+    }
+
     private static List<DataFile> readOutputs(PartitionSpec spec, String reference, FileFormat outputFormat,
             StructLikeWrapper partition, Runnable checkpoint) {
         if (EMPTY_OUTPUT.equals(reference)) return List.of();

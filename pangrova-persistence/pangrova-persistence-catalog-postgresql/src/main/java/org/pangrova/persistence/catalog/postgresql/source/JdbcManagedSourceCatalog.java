@@ -44,6 +44,8 @@ import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.connector.api.metadata.SourceObjectPage;
 import org.pangrova.protocol.catalog.IcebergCompactionAdmission;
+import org.pangrova.protocol.catalog.IcebergCatalogPublication;
+import org.pangrova.protocol.catalog.IcebergCompactionTerminalEvidence;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.Required;
 import org.pangrova.protocol.catalog.AcceptedSourceClosure;
@@ -115,11 +117,26 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     private final Function<String, ExecutionAnchor> currentOwner;
     private final ExecutionTransactionFence executionFence;
     private final JdbcCatalogWriteGuard guard;
+    private final IcebergCompactionAdmission.FinalPublicationVerifier icebergFinalVerifier;
+    private static final IcebergCompactionAdmission.FinalPublicationVerifier NO_ICEBERG_FINAL_PUBLICATION =
+            (source, settlements, request) -> {
+                throw new UnsupportedOperationException("Exact Iceberg final publication SDK is not installed");
+            };
 
     /** Borrows the assembly-owned source; transactions close connections, never the shared source. */
     public JdbcManagedSourceCatalog(DataSource dataSource, SourceCatalogDeployment deployment,
         Function<String, ExecutionAnchor> currentOwner, ExecutionTransactionFence executionFence,
         CurrentModelAuthority modelAuthority, TableControlWriteAuthority writeAuthority) {
+        this(dataSource, deployment, currentOwner, executionFence, modelAuthority, writeAuthority,
+                NO_ICEBERG_FINAL_PUBLICATION);
+    }
+
+    /** Installs the trusted format verifier without changing catalog or production admission. */
+    public JdbcManagedSourceCatalog(DataSource dataSource, SourceCatalogDeployment deployment,
+            Function<String, ExecutionAnchor> currentOwner, ExecutionTransactionFence executionFence,
+            CurrentModelAuthority modelAuthority, TableControlWriteAuthority writeAuthority,
+            IcebergCompactionAdmission.FinalPublicationVerifier icebergFinalVerifier) {
+        this.icebergFinalVerifier = Objects.requireNonNull(icebergFinalVerifier);
         this.dataSource = Objects.requireNonNull(dataSource);
         this.deployment = Objects.requireNonNull(deployment);
         this.externalSources = new JdbcExternalSourceRegistrationAuthority(deployment);
@@ -507,6 +524,16 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                     "Iceberg", "pangrova-iceberg-compaction-physical-settlement-v1");
             return new IcebergSettledReference(parent.declaration(), seal);
         });
+        return icebergSettledSource(input, expected, ready);
+    }
+
+    private IcebergCompactionAdmission.SettledSource icebergSettledSource(
+            IcebergCompactionAdmission.PublicationInput input, ExecutionAnchor expected,
+            IcebergSettledReference ready) {
+        var original = input.original();
+        var request = input.request();
+        var plan = input.plan();
+        var scope = original.admission().parent().plan().scope();
         return new IcebergCompactionAdmission.SettledSource(input, ready.declaration(), ready.seal(),
                 () -> transaction(c -> {
                     requireExecutionOwner(c, expected);
@@ -519,6 +546,121 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                             IcebergCompactionAdmission.stageResultUri(scope.tableRoot(),
                                     receipt.identity().attemptId()));
                 }));
+    }
+
+    @Override
+    public IcebergCompactionAdmission.FinalMetadataSource openIcebergCompactionFinalMetadata(
+            IcebergCompactionAdmission.PublicationInput input, CompactionMaintenance.SettlementSource settlements) {
+        if (icebergFinalVerifier == NO_ICEBERG_FINAL_PUBLICATION) {
+            throw new UnsupportedOperationException("Exact Iceberg final publication SDK is not installed");
+        }
+        Objects.requireNonNull(input);
+        var original = input.original();
+        var request = input.request();
+        var plan = input.plan();
+        var expected = currentOwner.apply(plan.run().runId().toString());
+        var ready = transaction(c -> {
+            AuthorizationTransactionGate.lockPublication(c);
+            requireExecutionOwner(c, expected);
+            var parent = JdbcIcebergRetainedSnapshots.requirePlanningCurrent(c, deployment, original, request,
+                    expected);
+            requireIssuedIcebergPlan(c, plan);
+            return new IcebergFinalInput(parent.declaration(),
+                    JdbcIcebergCatalogPublication.compactionInput(c, input, parent, settlements, false));
+        });
+        return icebergFinalSource(input, expected, ready);
+    }
+
+    private IcebergCompactionAdmission.FinalMetadataSource icebergFinalSource(
+            IcebergCompactionAdmission.PublicationInput input, ExecutionAnchor expected, IcebergFinalInput ready) {
+        var original = input.original();
+        var request = input.request();
+        var plan = input.plan();
+        var settled = icebergSettledSource(input, expected,
+                new IcebergSettledReference(ready.declaration(), ready.input().settlementSha256()));
+        var transactions = new JdbcMaintenanceObjectSlots.Transactions() {
+            @Override
+            public <T> T run(JdbcMaintenanceObjectSlots.Operation<T> operation) {
+                return transaction(c -> {
+                    AuthorizationTransactionGate.lockPublication(c);
+                    requireExecutionOwner(c, expected);
+                    JdbcIcebergRetainedSnapshots.requirePlanningCurrent(c, deployment, original, request, expected);
+                    requireIssuedIcebergPlan(c, plan);
+                    return operation.run(c);
+                });
+            }
+        };
+        return new IcebergCompactionAdmission.FinalMetadataSource(settled, ready.input().parent(),
+                ready.input().receipts(), new JdbcIcebergCompactionMetadataAuthority(
+                        original.admission().plan(), transactions));
+    }
+
+    private record IcebergFinalInput(SourceCatalogDeclaration declaration,
+            JdbcIcebergCatalogPublication.CompactionInput input) {}
+
+    @Override
+    public IcebergCompactionTerminalEvidence publishIcebergCompaction(IcebergCompactionAdmission.PublicationInput input,
+            CompactionMaintenance.SettlementSource settlements, IcebergCatalogPublication.Request request)
+            throws java.io.IOException {
+        if (icebergFinalVerifier == NO_ICEBERG_FINAL_PUBLICATION) {
+            throw new UnsupportedOperationException("Exact Iceberg final publication SDK is not installed");
+        }
+        var expected = currentOwner.apply(input.plan().run().runId().toString());
+        var initial = transaction(c -> {
+            AuthorizationTransactionGate.lockPublication(c);
+            requireExecutionOwner(c, expected);
+            requireIcebergFinalOriginal(c, input);
+            var replay = JdbcIcebergCatalogPublication.replayCompaction(c, input, settlements, request);
+            if (replay != null) return new IcebergFinalDecision(null, replay);
+            return new IcebergFinalDecision(icebergFinalInput(c, input, settlements, expected), null);
+        });
+        if (initial.replay() != null) return initial.replay();
+        var verified = icebergFinalVerifier.verify(icebergFinalSource(input, expected, initial.before()), settlements,
+                request);
+        if (!request.equals(verified.request())) {
+            throw new IllegalStateException("Iceberg final publication differs from its exact verified SDK candidate");
+        }
+        return transaction(c -> {
+            AuthorizationTransactionGate.lockPublication(c);
+            requireExecutionOwner(c, expected);
+            requireIcebergFinalOriginal(c, input);
+            // Serialize final decisions of this same already-issued run before acquiring shared planning locks.
+            try (var lock = c.prepareStatement("SELECT run_id FROM table_control_maintenance_run WHERE run_id=? "
+                    + "FOR UPDATE")) {
+                lock.setObject(1, input.plan().run().runId());
+                try (var row = lock.executeQuery()) {
+                    if (!row.next()) throw new IllegalStateException("Original Iceberg maintenance run is absent");
+                }
+            }
+            var replay = JdbcIcebergCatalogPublication.replayCompaction(c, input, settlements, request);
+            if (replay != null) return replay;
+            var current = icebergFinalInput(c, input, settlements, expected);
+            if (!current.equals(initial.before())) {
+                throw new IllegalStateException("Iceberg verified final metadata or original settlement changed");
+            }
+            String schema = JdbcIcebergCatalogPublication.sameCatalog(c, current.declaration());
+            return JdbcIcebergCatalogPublication.publishCompaction(c, input, current.input(), schema, verified);
+        });
+    }
+
+    private record IcebergFinalDecision(IcebergFinalInput before, IcebergCompactionTerminalEvidence replay) {}
+
+    private void requireIcebergFinalOriginal(Connection c, IcebergCompactionAdmission.PublicationInput input)
+            throws SQLException {
+        guard.requireCatalog(c, input.request().tenant());
+        if (!input.request().matchesDeployment(guard.currentDeclaration(c))) {
+            throw new IllegalStateException("Iceberg final publication differs from the original catalog");
+        }
+        JdbcIcebergCompactionAdmissions.requireRecorded(c, input.original());
+    }
+
+    private IcebergFinalInput icebergFinalInput(Connection c, IcebergCompactionAdmission.PublicationInput input,
+            CompactionMaintenance.SettlementSource settlements, ExecutionAnchor expected) throws SQLException {
+        var parent = JdbcIcebergRetainedSnapshots.requirePlanningCurrent(c, deployment, input.original(),
+                input.request(), expected);
+        requireIssuedIcebergPlan(c, input.plan());
+        return new IcebergFinalInput(parent.declaration(),
+                JdbcIcebergCatalogPublication.compactionInput(c, input, parent, settlements, true));
     }
 
     private record IcebergSettledReference(SourceCatalogDeclaration declaration, String seal) {}

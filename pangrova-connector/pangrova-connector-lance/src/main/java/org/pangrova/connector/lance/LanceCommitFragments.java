@@ -1,5 +1,6 @@
 package org.pangrova.connector.lance;
 
+import org.pangrova.protocol.source.SourceWinnerWireShape;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 
 import com.google.protobuf.InvalidProtocolBufferException;
@@ -152,6 +153,7 @@ final class LanceCommitFragments {
 
     private static void validateReferenceLocation(NativeWriteAllocation allocation, LanceWriteFragment fragment) {
         LanceTransactionReference reference = fragment.getTransaction();
+        SourceWinnerWireShape.requireLegacy(reference);
         String prefix = NativeWriteBinder.attemptPrefix(
                 allocation.stagingPrefix(), fragment.getTaskAttempt());
         String expected = prefix + "/transaction-"
@@ -160,7 +162,6 @@ final class LanceCommitFragments {
                 || reference.getSha256().getAlgorithm() != Checksum.Algorithm.ALGORITHM_SHA256
                 || reference.getSha256().getDigest().size() != 32
                 || (!reference.getS3VersionId().isEmpty() && (!allocation.datasetUri().startsWith("s3://")
-                        && !allocation.datasetUri().startsWith("oss://")
                         || reference.getS3VersionId().equals("null") || reference.getS3VersionIdBytes().size() > 1024))
                 || !reference.getRelativeObjectKey().equals(expected)) {
             throw new IllegalArgumentException("Lance fragment reference location or bounds are invalid");

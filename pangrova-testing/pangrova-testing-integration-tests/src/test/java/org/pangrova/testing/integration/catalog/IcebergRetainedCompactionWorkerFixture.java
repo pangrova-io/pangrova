@@ -13,6 +13,9 @@ import org.pangrova.connector.api.compaction.CompactionPlanPage;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.connector.iceberg.IcebergCompactionWorkerResources;
 import org.pangrova.connector.iceberg.IcebergReservedFileIO;
+import org.pangrova.connector.iceberg.IcebergRetainedCompactionCandidate;
+import org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog;
+import org.pangrova.protocol.catalog.IcebergCompactionTerminalEvidence;
 import org.pangrova.connector.iceberg.IcebergReservedWritePlan;
 import org.pangrova.connector.iceberg.write.IcebergCompactionResult;
 import org.pangrova.persistence.query.api.state.StateJournalConfig;
@@ -93,10 +96,20 @@ final class IcebergRetainedCompactionWorkerFixture {
 
     private IcebergRetainedCompactionWorkerFixture() {}
 
-    static void verify(DataSource db, IcebergWriteObjectAuthorityIntegrationTest.Fixture first,
+    record FinalRun(JdbcManagedSourceCatalog host, IcebergCompactionAdmission.PublicationInput original,
+            CompactionMaintenance.SettlementSource settlements, IcebergCatalogPublication.Request candidate,
+            IcebergCompactionTerminalEvidence terminal) {
+        IcebergCompactionTerminalEvidence replay() throws java.io.IOException {
+            return host.publishIcebergCompaction(original, settlements, candidate);
+        }
+    }
+
+    static Optional<FinalRun> verify(DataSource db, IcebergWriteObjectAuthorityIntegrationTest.Fixture first,
             IcebergCatalogPublication.Retained retained, S3SdkWireFixture.Session wire,
             IcebergRetainedCompactionPlanningFixture.PlanningContext context, CompactionPlanPage page,
-            Map<String, String> resolved, Optional<ActualNativeTaskFixture> nativeRuntime) throws Exception {
+            Map<String, String> resolved, Optional<ActualNativeTaskFixture> nativeRuntime, Optional<Path> finalSpool)
+            throws Exception {
+        Optional<FinalRun> published = Optional.empty();
         var original = context.source().request();
         var pages = new JdbcCompactionPageAuthority(db);
         var issued = pages.issue(page).issued();
@@ -185,6 +198,10 @@ final class IcebergRetainedCompactionWorkerFixture {
                 assertThat(context.host().openIcebergCompactionSettlements(finalInput, settledPages)
                         .settlementSha256()).isEqualTo(finalSource.settlementSha256());
                 verifyPhysical(first, retained, wire, context, attempt, settled, reopened, directory, sorted);
+                if (finalSpool.isPresent()) {
+                    published = Optional.of(publish(db, retained, wire, context.host(), finalInput, settledPages,
+                            finalSpool.orElseThrow()));
+                }
                 try (var files = Files.list(drafts)) {
                     assertThat(files).isEmpty();
                 }
@@ -193,6 +210,40 @@ final class IcebergRetainedCompactionWorkerFixture {
         assertThat(node.getUsedBytes()).isEqualTo(beforeNode);
         assertThat(arbitrator.getUsedMemory()).isEqualTo(beforeShared);
         assertThat(tenants.getMemoryUsage(original.tenant())).isZero();
+        return published;
+    }
+
+    private static FinalRun publish(DataSource db, IcebergCatalogPublication.Retained retained,
+            S3SdkWireFixture.Session wire, JdbcManagedSourceCatalog host,
+            IcebergCompactionAdmission.PublicationInput input, CompactionMaintenance.SettlementSource settlements,
+            Path spool) throws Exception {
+        var source = host.openIcebergCompactionFinalMetadata(input, settlements);
+        var limits = new IcebergReservedFileIO.Limits(2 * MIB, 4 * MIB, 4096, 4);
+        var prepared = IcebergRetainedCompactionCandidate.prepare(source, settlements, wire.provider(), spool, limits);
+        assertThat(source.settled().settlementSha256()).isEqualTo(prepared.settlementSha256());
+        assertThat(pointer(db)).isEqualTo(retained.metadataUri());
+        long puts = wire.wire().requests().stream().filter(r -> "PUT".equals(r.method())).count();
+        var resumed = host.openIcebergCompactionFinalMetadata(input, settlements);
+        assertThat(IcebergRetainedCompactionCandidate.prepare(resumed, settlements, wire.provider(), spool, limits))
+                .isEqualTo(prepared);
+        assertThat(wire.wire().requests().stream().filter(r -> "PUT".equals(r.method())).count()).isEqualTo(puts);
+        var terminal = host.publishIcebergCompaction(input, settlements, prepared.request());
+        assertThat(terminal).isEqualTo(prepared.terminal());
+        assertThat(pointer(db)).isEqualTo(prepared.request().metadataUri());
+        var result = new FinalRun(host, input, settlements, prepared.request(), terminal);
+        assertThat(result.replay()).isEqualTo(terminal);
+        assertThat(wire.wire().requests().stream().filter(r -> "PUT".equals(r.method())).count()).isEqualTo(puts);
+        return result;
+    }
+
+    private static String pointer(DataSource db) throws java.sql.SQLException {
+        try (var c = db.getConnection(); var q = c.prepareStatement("""
+                SELECT metadata_location FROM iceberg_tables WHERE catalog_name='lake'
+                    AND table_namespace='db' AND table_name='docs' AND iceberg_type='TABLE'
+                """); var row = q.executeQuery()) {
+            if (!row.next()) throw new IllegalStateException("Original Iceberg SDK catalog pointer is absent");
+            return row.getString(1);
+        }
     }
 
     private static TaskRequest request(CompactionPlanningRequest original, CompactionStageCodec.Work work,

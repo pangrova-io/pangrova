@@ -15,6 +15,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Function;
+import java.util.function.Consumer;
 
 /** Verifies the complete existing Worker settlement while the original catalog run remains fenced.
  * No second settlement ledger and no authority inferred from provider directory contents. */
@@ -31,10 +32,17 @@ final class JdbcCompactionSettlement {
     static String requireComplete(Connection connection, CompactionPlan plan,
             CompactionMaintenance.SettlementSource settlements, Optional<Physical> physical,
             String format, String domain) throws SQLException {
+        return requireComplete(connection, plan, settlements, physical, format, domain, ignored -> {});
+    }
+
+    static String requireComplete(Connection connection, CompactionPlan plan,
+            CompactionMaintenance.SettlementSource settlements, Optional<Physical> physical,
+            String format, String domain, Consumer<JdbcSettledMaintenanceStageObjects.Verified> verified)
+            throws SQLException {
         if (connection.getAutoCommit()) {
             throw new IllegalArgumentException(format + " compaction settlement requires its catalog transaction");
         }
-        var replay = new Replay(connection, plan, physical, format, domain);
+        var replay = new Replay(connection, plan, physical, format, domain, verified);
         Objects.requireNonNull(settlements).visit(replay::accept);
         return replay.finish();
     }
@@ -44,16 +52,19 @@ final class JdbcCompactionSettlement {
         private final CompactionPlan plan;
         private final Optional<Physical> physical;
         private final String format;
+        private final Consumer<JdbcSettledMaintenanceStageObjects.Verified> verified;
         private final MessageDigest digest = Sha256Digests.sha256();
         private Optional<CompactionPlanPage.Cursor> next;
         private long pages;
         private long groups;
 
-        Replay(Connection connection, CompactionPlan plan, Optional<Physical> physical, String format, String domain) {
+        Replay(Connection connection, CompactionPlan plan, Optional<Physical> physical, String format, String domain,
+                Consumer<JdbcSettledMaintenanceStageObjects.Verified> verified) {
             this.connection = connection;
             this.format = format;
             this.plan = plan;
             this.physical = Objects.requireNonNull(physical);
+            this.verified = Objects.requireNonNull(verified);
             this.next = Optional.of(CompactionPlanPage.Cursor.start(plan));
             frame(domain, plan.identity().admissionSha256());
         }
@@ -128,8 +139,9 @@ final class JdbcCompactionSettlement {
                         }
                         if (physical.isPresent()) {
                             var original = physical.orElseThrow();
-                            JdbcSettledMaintenanceStageObjects.read(connection, plan, page.cursor().ordinal(), group,
-                                    receipt, original.scope(), original.resultUri().apply(attempt.attemptId()));
+                            verified.accept(JdbcSettledMaintenanceStageObjects.readVerified(connection, plan,
+                                    page.cursor().ordinal(), group, receipt, original.scope(),
+                                    original.resultUri().apply(attempt.attemptId())));
                         }
                         frame(attempt.attemptId().toString(), receipt.outputInventorySha256(),
                                 receipt.receiptReference(), Integer.toString(receipt.outputFiles()),

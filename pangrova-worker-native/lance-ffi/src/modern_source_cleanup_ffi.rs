@@ -63,6 +63,7 @@ pub(crate) async fn cleanup_objects(
     if !request.exact_revision_scope_sha256.is_empty()
         || !request.exact_revisions.is_empty()
         || request.exact_receipt_sha256.is_some()
+        || request.objects.iter().any(|object| object.exact_revision.is_some())
     {
         return Err("Typed winner cleanup must use the shared filesystem exact reclaim route".into());
     }
@@ -239,6 +240,7 @@ mod tests {
             size_bytes: 23,
             purpose: wire::SourceObjectPurpose::WinnerSidecar as i32,
             s3_version_id: version.into(),
+            exact_revision: None,
         }
     }
 
@@ -413,6 +415,7 @@ mod tests {
             size_bytes: SIZE,
             purpose: wire::SourceObjectPurpose::WinnerSidecar as i32,
             s3_version_id: VERSION.into(),
+            exact_revision: None,
         }]);
         let runtime = crate::modern_read_ffi::runtime().expect("runtime");
         let result = runtime

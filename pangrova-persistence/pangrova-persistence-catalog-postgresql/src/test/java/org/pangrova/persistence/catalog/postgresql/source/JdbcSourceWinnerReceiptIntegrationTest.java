@@ -19,6 +19,10 @@ import org.pangrova.connector.api.metadata.SourceWinnerReceipt;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider;
+import org.pangrova.protocol.catalog.SourceWinnerWireReceipt;
+import org.pangrova.protocol.checksum.ProtocolChecksums;
+import org.pangrova.protocol.v2.LanceTransactionReference;
+import org.pangrova.protocol.v2.PreparedSourceObject;
 import org.pangrova.testing.testkit.file.OssVersionedObjectFixture;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
@@ -144,6 +148,7 @@ class JdbcSourceWinnerReceiptIntegrationTest {
                 assertThat(original.provider()).isEqualTo(StorageType.OSS);
                 var receipt = new SourceWinnerReceipt(PATH, original, CHECKSUM);
                 receipt.requireOriginal(OSS_ROOT, projection.revisionScopeSha256());
+                verifyWire(receipt, projection.revisionScopeSha256());
                 assertThat(objects.statReservedRevision(location, original).immutableVersionId())
                         .isEqualTo(original.versionId());
                 try (var content = objects.openRevisionRange(location, original, 0, SIDECAR.length)) {
@@ -154,6 +159,22 @@ class JdbcSourceWinnerReceiptIntegrationTest {
             }
             verifyNoOssPublication(data, deployment, projection);
         }
+    }
+
+    private static void verifyWire(SourceWinnerReceipt original, String scope) throws Exception {
+        var header = LanceTransactionReference.newBuilder().setRelativeObjectKey(original.relativePath())
+                .setSizeBytes(original.revision().sizeBytes()).setSha256(ProtocolChecksums.sha256(SIDECAR))
+                .setTenantId(TENANT).setGeneration("fixture-generation").setWriteId("fixture-write").build();
+        var winner = SourceWinnerWireReceipt.encodeOriginal(header, original, OSS_ROOT, scope);
+        var member = SourceWinnerWireReceipt.encodePrepared(original, OSS_ROOT, scope);
+        assertThat(winner.getS3VersionId()).isEmpty();
+        assertThat(member.getS3VersionId()).isEmpty();
+        assertThat(winner.hasExactRevision()).isTrue();
+        assertThat(member.hasExactRevision()).isTrue();
+        var decoded = SourceWinnerWireReceipt.decodePair(
+                LanceTransactionReference.parseFrom(winner.toByteArray()),
+                PreparedSourceObject.parseFrom(member.toByteArray()), OSS_ROOT, scope);
+        assertThat(decoded).isEqualTo(original);
     }
 
     private static void verifyNoOssPublication(DataSource data, SourceCatalogDeployment deployment,

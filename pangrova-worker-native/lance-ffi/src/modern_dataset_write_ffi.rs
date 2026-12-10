@@ -593,6 +593,7 @@ pub unsafe extern "C" fn lance_ffi_writer_finish(
             transaction: Some(LanceTransactionReference {
                 relative_object_key: relative_object_key.clone(),
                 s3_version_id: String::new(),
+                exact_revision: None,
                 generation: writer.generation.clone(),
                 size_bytes: lance_transaction.len() as u64,
                 sha256: Some(CanonicalChecksum {

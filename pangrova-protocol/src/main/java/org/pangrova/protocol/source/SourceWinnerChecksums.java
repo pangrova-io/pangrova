@@ -32,6 +32,7 @@ public final class SourceWinnerChecksums {
                 }
                 var fragment = LanceWriteFragment.parseFrom(winner.getCommitMetadata());
                 var reference = fragment.getTransaction();
+                SourceWinnerWireShape.requireLegacy(reference);
                 String checksum = checksum(reference);
                 if (!fragment.hasTransaction() || !fragment.getTaskAttempt().equals(winner.getTaskAttempt())
                         || !reference.getTaskAttempt().equals(winner.getTaskAttempt())

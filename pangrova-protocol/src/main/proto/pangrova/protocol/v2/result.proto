@@ -50,6 +50,10 @@ message LanceTransactionReference {
   TaskAttemptId task_attempt = 7;
   // Immutable S3 version returned by the original sidecar PUT. Empty when unavailable.
   string s3_version_id = 8;
+  // Original provider-neutral version acknowledgement; OSS uses only this typed
+  // field. Existing S3 receipts keep their original wire identity. This field
+  // alone does not qualify a provider or establish publication ownership.
+  ExactObjectRevisionRef exact_revision = 9;
 }
 
 // Task-attempt-private Lance transaction reference returned as commit_metadata

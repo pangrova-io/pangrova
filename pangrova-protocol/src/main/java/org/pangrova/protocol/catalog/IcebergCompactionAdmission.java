@@ -268,6 +268,46 @@ public record IcebergCompactionAdmission(String principal, ConnectorMaintenanceR
         }
     }
 
+    /** Final metadata operation of the original complete settlement, never a Worker or DML owner. */
+    public record FinalMetadataSource(SettledSource settled, IcebergCatalogPublication.Retained parent,
+            Map<String, CatalogObjectMembership.Receipt> admitted, CatalogWriteObjectReservation.Authority metadata) {
+        public FinalMetadataSource {
+            Objects.requireNonNull(settled);
+            Objects.requireNonNull(parent);
+            Objects.requireNonNull(metadata);
+            admitted = Map.copyOf(admitted);
+            var original = settled.input().original().admission();
+            original.materialize(parent);
+            if (!metadata.plan().equals(original.plan())
+                    || admitted.size() > IcebergCatalogPublication.MAX_MEMBERS
+                    || !admitted.entrySet().containsAll(parent.members().entrySet())) {
+                throw new IllegalArgumentException("Final Iceberg metadata differs from the original settled input");
+            }
+        }
+    }
+
+    /** An SDK verified private candidate, never a catalog commit decision. */
+    public record FinalCandidate(IcebergCatalogPublication.Request request, IcebergCatalogPublication.Evidence evidence,
+            IcebergCompactionTerminalEvidence terminal, String settlementSha256) {
+        public FinalCandidate {
+            Objects.requireNonNull(request);
+            Objects.requireNonNull(evidence);
+            Objects.requireNonNull(terminal);
+            Sha256Digests.requireSha256(settlementSha256, "Original Iceberg physical settlement");
+            if (terminal.snapshotId() != evidence.snapshotId() || terminal.sequence() != evidence.sequence()
+                    || !Sha256Digests.equalSha256(terminal.membershipDigest(), evidence.membershipDigest())) {
+                throw new IllegalArgumentException("Iceberg SDK result differs from its original terminal evidence");
+            }
+        }
+    }
+
+    /** Installed trusted format verifier, outside the short catalog transaction. */
+    @FunctionalInterface
+    public interface FinalPublicationVerifier {
+        FinalCandidate verify(FinalMetadataSource source, CompactionMaintenance.SettlementSource settlements,
+                IcebergCatalogPublication.Request candidate) throws java.io.IOException;
+    }
+
     /** Reopens only an original already settled exact stage from the complete plan. */
     @FunctionalInterface
     public interface SettledGroups {
@@ -300,5 +340,14 @@ public record IcebergCompactionAdmission(String principal, ConnectorMaintenanceR
         /** Original complete issued/drained settlement for read-only private final preparation. */
         SettledSource openIcebergCompactionSettlements(PublicationInput input,
                 CompactionMaintenance.SettlementSource settlements);
+
+        /** Internal metadata staging only after all original Worker receipts have been verified and drained. */
+        FinalMetadataSource openIcebergCompactionFinalMetadata(PublicationInput input,
+                CompactionMaintenance.SettlementSource settlements);
+
+        /** Installed format verification and original catalog decision; never accepts caller-supplied evidence. */
+        IcebergCompactionTerminalEvidence publishIcebergCompaction(PublicationInput input,
+                CompactionMaintenance.SettlementSource settlements, IcebergCatalogPublication.Request candidate)
+                throws java.io.IOException;
     }
 }
