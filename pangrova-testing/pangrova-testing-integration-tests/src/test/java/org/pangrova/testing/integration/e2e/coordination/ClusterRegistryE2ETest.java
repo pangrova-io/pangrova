@@ -8,7 +8,7 @@ import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.coordinator.worker.WorkerManager;
 import org.pangrova.persistence.coordination.postgresql.membership.JdbcCoordinatorRegistry;
 import org.pangrova.persistence.coordination.postgresql.membership.JdbcWorkerRegistry;
-import org.pangrova.persistence.jdbc.datasource.DriverManagerDataSource;
+import org.pangrova.persistence.jdbc.datasource.PooledDataSourceFactory;
 import org.pangrova.common.enums.MemoryPressure;
 import org.pangrova.coordination.api.membership.CoordinatorSnapshot;
 import org.pangrova.persistence.coordination.api.lease.DistributedLease;
@@ -64,7 +64,7 @@ class ClusterRegistryE2ETest extends ContainerTestBase {
     @BeforeEach
     void setUp() throws Exception {
         var pg = RegistryPostgresFixture.requirePostgres();
-        dataSource = new DriverManagerDataSource(
+        dataSource = PooledDataSourceFactory.create(
                 pg.getJdbcUrl(), pg.getUsername(), pg.getPassword());
         MetadataSchemaInitializer.createSchema(dataSource);
         RegistryPostgresFixture.truncateAll(dataSource,
@@ -79,8 +79,12 @@ class ClusterRegistryE2ETest extends ContainerTestBase {
         if (dataSource == null) {
             return;
         }
-        RegistryPostgresFixture.truncateAll(dataSource,
-                "worker_registry", "coordinator_registry");
+        try {
+            RegistryPostgresFixture.truncateAll(dataSource,
+                    "worker_registry", "coordinator_registry");
+        } finally {
+            PooledDataSourceFactory.close(dataSource);
+        }
     }
 
     // -----------------------------------------------------------------------

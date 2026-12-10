@@ -6,11 +6,12 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import javax.sql.DataSource;
+import java.util.Objects;
 
 /**
  * Creates a production-grade connection-pooled {@link DataSource} backed by HikariCP.
  *
- * <p>Replaces {@code DriverManagerDataSource} for production use. The pool provides
+ * <p>This is the only {@link DataSource} factory the deployment uses. The pool provides
  * connection reuse, health checking, and bounded concurrency to prevent
  * connection exhaustion under load.</p>
  *
@@ -68,5 +69,23 @@ public final class PooledDataSourceFactory {
         LOG.info("event=pooled_datasource_created jdbcUrl={} maxPoolSize={} minIdle={}",
                 jdbcUrl, maxPoolSize, config.getMinimumIdle());
         return dataSource;
+    }
+
+    /**
+     * Retires a pool created by this factory.
+     *
+     * <p>{@link DataSource} is not {@link AutoCloseable}, so a borrowed reference cannot close
+     * itself. A DataSource of another type was never created here and leaving it open would keep
+     * metadata connections held past shutdown, so the mismatch fails instead of being skipped.</p>
+     *
+     * @param dataSource the pooled DataSource to retire
+     */
+    public static void close(DataSource dataSource) {
+        Objects.requireNonNull(dataSource, "dataSource");
+        if (!(dataSource instanceof HikariDataSource pool)) {
+            throw new IllegalStateException("DataSource was not created by PooledDataSourceFactory: "
+                    + dataSource.getClass().getName());
+        }
+        pool.close();
     }
 }

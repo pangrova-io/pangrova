@@ -24,6 +24,7 @@ import static org.pangrova.common.lifecycle.ResourceCloser.present;
 import java.util.LinkedHashSet;
 import java.util.Set;
 import java.util.concurrent.ScheduledExecutorService;
+import org.pangrova.persistence.jdbc.datasource.PooledDataSourceFactory;
 import javax.sql.DataSource;
 
 /**
@@ -212,14 +213,8 @@ final class CoordinatorShutdownSequence {
     }
 
     static void closeDataSource(DataSource dataSource) {
-        if (dataSource instanceof AutoCloseable closeable) {
-            try {
-                closeable.close();
-            } catch (RuntimeException | Error failure) {
-                throw failure;
-            } catch (Exception failure) {
-                throw new IllegalStateException("Metadata DataSource has not closed", failure);
-            }
+        if (dataSource != null) {
+            PooledDataSourceFactory.close(dataSource);
         }
     }
 

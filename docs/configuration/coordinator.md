@@ -224,6 +224,13 @@ redact the connection parameters. The bundled development defaults retain empty
 credentials for deployments that deliberately use the JDBC driver's default
 authentication mode.
 
+The metadata pool is the only `javax.sql.DataSource` the Coordinator creates. Its
+retirement belongs to the same owner that created it, so the shutdown sequence
+closes the pool through `PooledDataSourceFactory.close` and rejects a
+`DataSource` of any other type rather than skipping an uncloseable one; a
+Coordinator that reports a clean shutdown has therefore released its metadata
+connections.
+
 ---
 
 ## Feature Flags
