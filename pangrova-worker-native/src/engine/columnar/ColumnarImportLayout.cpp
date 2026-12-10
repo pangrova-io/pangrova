@@ -6,6 +6,7 @@
 
 #include <arrow/array.h>
 #include <arrow/buffer.h>
+#include <arrow/array/builder_primitive.h>
 #include <arrow/type.h>
 #include <arrow/extension_type.h>
 #include <arrow/util/bitmap_ops.h>
@@ -23,6 +24,10 @@ arrow::Result<std::shared_ptr<arrow::DataType>> normalizeType(
     fields.push_back(field->WithType(std::move(child)));
   }
   switch (type->id()) {
+    // Both standard Arrow date encodings represent an exact calendar day.
+    // Velox's DATE import uses Date32 (tdD), not Date64 (tdm).
+    case arrow::Type::DATE64:
+      return arrow::date32();
     case arrow::Type::FIXED_SIZE_LIST:
     case arrow::Type::LARGE_LIST:
     case arrow::Type::LIST:
@@ -237,11 +242,47 @@ arrow::Status normalizeOffsetBuffers(
   return arrow::Status::OK();
 }
 
+// Date64 stores milliseconds from the Unix epoch at precisely whole-day
+// boundaries. Convert only those exact DAY values representable by Native
+// DATE. A cast with truncation would change the user's calendar date.
+arrow::Result<std::shared_ptr<arrow::ArrayData>> normalizeDate64(
+    const std::shared_ptr<arrow::ArrayData>& source,
+    const std::shared_ptr<arrow::MemoryPool>& pool, ColumnarImportUsage& usage) {
+  constexpr int64_t millisPerDay = 86'400'000;
+  arrow::Date64Array input(source);
+  arrow::Date32Builder builder(pool.get());
+  ARROW_RETURN_NOT_OK(builder.Reserve(input.length()));
+  for (int64_t row = 0; row < input.length(); ++row) {
+    if (input.IsNull(row)) {
+      ARROW_RETURN_NOT_OK(builder.AppendNull());
+      continue;
+    }
+    const auto millis = input.Value(row);
+    const auto days = millis / millisPerDay;
+    if (millis % millisPerDay != 0 || days < std::numeric_limits<int32_t>::min() ||
+        days > std::numeric_limits<int32_t>::max()) {
+      return arrow::Status::Invalid("Arrow Date64 is not an exact Native DATE");
+    }
+    ARROW_RETURN_NOT_OK(builder.Append(static_cast<int32_t>(days)));
+  }
+  ARROW_ASSIGN_OR_RAISE(auto converted, builder.Finish());
+  auto output = converted->data()->Copy();
+  for (auto& buffer : output->buffers) {
+    if (!buffer) continue;
+    usage.copiedBytes += buffer->size();
+    buffer = memory::retainArrowBuffer(std::move(buffer), pool);
+  }
+  return output;
+}
+
 arrow::Result<std::shared_ptr<arrow::ArrayData>> normalizeData(
     const std::shared_ptr<arrow::ArrayData>& source,
     const std::shared_ptr<arrow::DataType>& normalized_type,
     const std::shared_ptr<arrow::MemoryPool>& pool,
     ColumnarImportUsage& usage) {
+  if (source->type->id() == arrow::Type::DATE64 && normalized_type->id() == arrow::Type::DATE32) {
+    return normalizeDate64(source, pool, usage);
+  }
   auto output = source->Copy();
   output->type = normalized_type;
   const bool recodeDictionary = source->type->id() == arrow::Type::DICTIONARY &&

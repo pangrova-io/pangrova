@@ -60,6 +60,62 @@ TEST(ColumnarImportLayoutTest, SlicedArrowOwnerSurvivesUntilExportedBatchConsump
   EXPECT_TRUE(retained.expired());
 }
 
+TEST(ColumnarImportLayoutTest, Date64WholeDaysPreserveNestedNullsAndArrowDateLayout) {
+  constexpr int64_t day = 86'400'000;
+  arrow::Date64Builder dates;
+  for (int64_t value : {day * -25'568, day * -2, day * -1, int64_t{0}, day}) {
+    ASSERT_TRUE(dates.Append(value).ok());
+  }
+  ASSERT_TRUE(dates.AppendNull().ok());
+  ASSERT_TRUE(dates.Append(day * 20'797).ok());
+  auto values = dates.Finish().ValueOrDie();
+  auto field = arrow::field("capture_date", arrow::date64(), true,
+      arrow::key_value_metadata({"calendar"}, {"UTC-date"}));
+  auto schema = arrow::schema({field, arrow::field("frame", arrow::struct_({field}))},
+      arrow::key_value_metadata({"purpose"}, {"training"}));
+  auto full = arrow::RecordBatch::Make(schema, values->length(),
+      {values, arrow::StructArray::Make({values}, {field}).ValueOrDie()});
+  auto input = full->Slice(1, 6);
+  auto owner = std::make_shared<arrow::ProxyMemoryPool>(arrow::default_memory_pool());
+  std::weak_ptr<arrow::MemoryPool> retained = owner;
+  ColumnarImportUsage usage;
+  auto normalized = normalizeImportLayout(*input, owner, usage).ValueOrDie();
+  auto expectedSchema = normalizeImportSchema(*schema).ValueOrDie();
+  ASSERT_TRUE(normalized->schema()->Equals(*expectedSchema, true));
+  EXPECT_TRUE(expectedSchema->field(0)->type()->Equals(arrow::date32()));
+  EXPECT_TRUE(expectedSchema->field(1)->type()->field(0)->type()->Equals(arrow::date32()));
+  EXPECT_TRUE(expectedSchema->metadata()->Equals(*schema->metadata()));
+  EXPECT_TRUE(expectedSchema->field(0)->metadata()->Equals(*field->metadata()));
+  auto assertDays = [](const arrow::Array& array) {
+    const auto& actual = static_cast<const arrow::Date32Array&>(array);
+    EXPECT_EQ(actual.offset(), 0);
+    EXPECT_EQ(actual.length(), 6);
+    EXPECT_EQ(actual.Value(0), -2);
+    EXPECT_EQ(actual.Value(1), -1);
+    EXPECT_EQ(actual.Value(2), 0);
+    EXPECT_EQ(actual.Value(3), 1);
+    EXPECT_TRUE(actual.IsNull(4));
+    EXPECT_EQ(actual.Value(5), 20'797);
+  };
+  assertDays(*normalized->column(0));
+  assertDays(*std::static_pointer_cast<arrow::StructArray>(normalized->column(1))->field(0));
+  EXPECT_GT(usage.copiedBytes, 0);
+  EXPECT_EQ(usage.allocatedOffsetBytes, 0);
+  {
+    ArrowCData exported;
+    ASSERT_TRUE(arrow::ExportRecordBatch(*normalized, &exported.array, &exported.schema).ok());
+    EXPECT_STREQ(exported.schema.children[0]->format, "tdD");
+    EXPECT_STREQ(exported.schema.children[1]->children[0]->format, "tdD");
+    normalized.reset();
+    owner.reset();
+    EXPECT_FALSE(retained.expired());
+    auto reopened = arrow::ImportRecordBatch(&exported.array, &exported.schema).ValueOrDie();
+    assertDays(*reopened->column(0));
+    assertDays(*std::static_pointer_cast<arrow::StructArray>(reopened->column(1))->field(0));
+  }
+  EXPECT_TRUE(retained.expired());
+}
+
 TEST(ColumnarImportLayoutTest, AlignedBooleanAndValiditySlicesKeepOriginalBuffers) {
   constexpr int64_t prefix = arrow::kDefaultBufferAlignment * 8;
   constexpr int64_t rows = 65'536;

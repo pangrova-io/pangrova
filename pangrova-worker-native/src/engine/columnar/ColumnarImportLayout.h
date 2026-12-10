@@ -9,14 +9,17 @@
 namespace pangrova::columnar {
 // New offsets are layout allocations, not copied value payloads. Bitmap copies
 // are counted only when a sliced input requires bit alignment; recoded
-// Dictionary index/validity buffers count as copied physical bytes.
+// Dictionary index/validity and exact Date64 day conversions count as copied
+// physical bytes.
 struct ColumnarImportUsage {
   uint64_t allocatedOffsetBytes = 0;
   uint64_t copiedBytes = 0;
 };
 
 // Normalize Arrow layouts unsupported by the task vector importer, without SQL
-// type interpretation. Fields, nullability and metadata retain their authority.
+// type interpretation. Temporal representations are converted only when exact
+// (e.g. Date64 whole days into Native Date32). Field names, nullability and
+// metadata retain their authority.
 // Production callers supply their actual task-owned ColumnarMemoryPool; the
 // Arrow-only layout code depends on its explicit allocator owner, not Velox.
 arrow::Result<std::shared_ptr<arrow::Schema>> normalizeImportSchema(
