@@ -452,6 +452,33 @@ public final class IcebergReservedFileIO implements IcebergOriginalFileIO, Icebe
         return members.containsKey(uri);
     }
 
+    /** Reconfirm one original catalog ACK using this exact existing provider; never submit or replace a key. */
+    void recoverFinalMetadata(CatalogWriteObjectReservation slot) throws IOException {
+        IcebergReservedObjectWriter reserved;
+        synchronized (this) {
+            requireWritable();
+            if (!(writer instanceof IcebergReservedObjectWriter original) || !slot.plan().equals(boundPlan)
+                    || slot.bytes() > fileLimit || members.containsKey(slot.uri()) || reads != 0 || drafts != 0
+                    || transferring || !activeDraftOutputs.isEmpty()) {
+                throw new IllegalStateException("Iceberg final metadata recovery differs from its original owner");
+            }
+            reserved = original;
+            transferring = true;
+        }
+        try {
+            var receipt = reserved.recoverAcknowledged(new IcebergReservedObjectWriter.Slot(slot.id(),
+                    slot.plan().executionId(), scope, slot.uri(), slot.bytes(), slot.sha256()));
+            addMember(slot.uri(), receipt);
+        } catch (IOException | RuntimeException | Error failure) {
+            fail();
+            throw failure;
+        } finally {
+            synchronized (this) {
+                transferring = false;
+            }
+        }
+    }
+
     /** Original accepted receipts must be present verbatim; a replay may also contain its own stage receipts. */
     synchronized void requireRetainedMembers(Map<String, CatalogObjectMembership.Receipt> original) {
         requireOpen();

@@ -167,7 +167,9 @@ public final class IcebergCompactionFinalizationArtifact
     }
 
     @FunctionalInterface
-    private interface Checked<T> { T run() throws IOException; }
+    private interface Checked<T> {
+        T run() throws IOException;
+    }
 
     private static <T> T io(Checked<T> action) {
         try {

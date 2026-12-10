@@ -1702,7 +1702,7 @@
     <Match>
         <Class name="org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog"/>
         <Method name="&lt;init&gt;"
-                params="javax.sql.DataSource,org.pangrova.connector.api.metadata.SourceCatalogDeployment,java.util.function.Function,org.pangrova.persistence.jdbc.api.query.ExecutionTransactionFence,org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority,org.pangrova.persistence.workflow.api.security.TableControlWriteAuthority"
+                params="javax.sql.DataSource,org.pangrova.connector.api.metadata.SourceCatalogDeployment,java.util.function.Function,org.pangrova.persistence.jdbc.api.query.ExecutionTransactionFence,org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority,org.pangrova.persistence.workflow.api.security.TableControlWriteAuthority,org.pangrova.protocol.catalog.IcebergCompactionAdmission$FinalPublicationVerifier"
                 returns="void"/>
         <Field name="dataSource" type="javax.sql.DataSource"/>
         <Bug pattern="EI_EXPOSE_REP2"/>

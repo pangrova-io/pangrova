@@ -17,6 +17,8 @@ import org.pangrova.connector.iceberg.write.IcebergCompactionExecutor;
 import org.pangrova.connector.iceberg.write.IcebergCompactionMaintenance;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.protocol.catalog.CatalogWriteObjectReservation;
+import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
 import org.pangrova.protocol.catalog.IcebergCatalogPublication;
 import org.pangrova.protocol.catalog.IcebergCompactionAdmission;
 import org.pangrova.protocol.catalog.IcebergCompactionTerminalEvidence;
@@ -29,6 +31,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.TreeMap;
+import java.util.UUID;
 
 /** Official private SDK REPLACE from the original fully drained Worker settlement; never mutates the catalog. */
 @Internal
@@ -101,6 +104,9 @@ public final class IcebergRetainedCompactionCandidate {
         if (expected != null && (!expected.equals(request) || !io.hasVerified(candidateUri))) {
             throw new IllegalStateException("Iceberg verification requires its exact independently verified candidate");
         }
+        if (expected == null && !io.hasVerified(candidateUri)) {
+            recoverFinalMetadata(source, io, candidateUri);
+        }
         if (!io.hasVerified(candidateUri)) {
             var next = new BaseTable(new IcebergWriteCandidate.CandidateOperations(io, base, candidateUri),
                     plan.qualifiedTable());
@@ -148,6 +154,39 @@ public final class IcebergRetainedCompactionCandidate {
         active.run();
         return new IcebergCompactionAdmission.FinalCandidate(request, evidence, terminal,
                 settled.settlementSha256());
+    }
+
+    /** The SDK writes its final metadata after all manifests. Only that original durable ACK can resume. */
+    private static void recoverFinalMetadata(IcebergCompactionAdmission.FinalMetadataSource source,
+            IcebergReservedFileIO io, String candidateUri) throws IOException {
+        var authority = source.metadata();
+        var originalPlan = authority.plan();
+        UUID after = null;
+        int seen = 0;
+        CatalogWriteObjectReservation candidate = null;
+        while (true) {
+            source.settled().requireActive().run();
+            var page = authority.recoverPage(after, 256);
+            if (page.isEmpty()) break;
+            seen = Math.addExact(seen, page.size());
+            if (seen > IcebergCatalogPublication.MAX_MEMBERS || page.size() > 256) {
+                throw new IllegalStateException("Iceberg final metadata recovery exceeds its inventory bound");
+            }
+            for (var record : page) {
+                if (record.state() == CatalogWriteObjectState.VERIFIED) continue;
+                if (record.state() != CatalogWriteObjectState.ACKNOWLEDGED || candidate != null
+                        || !candidateUri.equals(record.slot().uri())
+                        || !originalPlan.equals(record.slot().plan())) {
+                    throw new IllegalStateException("Iceberg original final metadata has an unresolved physical slot");
+                }
+                candidate = record.slot();
+            }
+            after = page.get(page.size() - 1).slot().id();
+        }
+        if (candidate != null) {
+            source.settled().requireActive().run();
+            io.recoverFinalMetadata(candidate);
+        }
     }
 
     private static void requireRewrittenFiles(TableMetadata metadata, IcebergReservedFileIO io,

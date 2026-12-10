@@ -123,7 +123,7 @@ public final class ImmutableFilterBoundary {
 
     private static void verifyPolicyStoreConstructor(String path) throws Exception {
         Filter full = Filter.parseFilter(path);
-        String owner = "org.pangrova.persistence.security.postgresql.policy.JdbcPolicyStoreBase";
+        String owner = "org.pangrova.persistence.security.postgresql.store.JdbcPolicyStoreBase";
         String signature = "(Ljavax/sql/DataSource;)V";
         command(full, owner, "<init>", signature, "CT_CONSTRUCTOR_THROW", true);
         command(full, owner + "Other", "<init>", signature, "CT_CONSTRUCTOR_THROW", false);
@@ -133,6 +133,8 @@ public final class ImmutableFilterBoundary {
         command(full, owner, "<init>", signature, "SQL_INJECTION_JDBC", false);
         command(full, owner, "execute", "(Ljava/lang/String;)V", "SQL_INJECTION_JDBC", false);
         command(full, "org.pangrova.persistence.jdbc.security.support.JdbcPolicyStoreBase",
+                "<init>", signature, "CT_CONSTRUCTOR_THROW", false);
+        command(full, "org.pangrova.persistence.security.postgresql.policy.JdbcPolicyStoreBase",
                 "<init>", signature, "CT_CONSTRUCTOR_THROW", false);
     }
 
@@ -225,9 +227,13 @@ public final class ImmutableFilterBoundary {
                 + "Ljava/util/function/Function;";
         String previousParams = oldParams + "Lorg/pangrova/persistence/jdbc/api/query/ExecutionTransactionFence;";
         String modelParams = previousParams + "Lorg/pangrova/persistence/jdbc/api/security/model/CurrentModelAuthority;";
-        String params = modelParams + "Lorg/pangrova/persistence/workflow/api/security/TableControlWriteAuthority;";
+        String writeParams = modelParams + "Lorg/pangrova/persistence/workflow/api/security/TableControlWriteAuthority;";
+        String params = writeParams + "Lorg/pangrova/protocol/catalog/IcebergCompactionAdmission$FinalPublicationVerifier;";
         String sourceType = "Ljavax/sql/DataSource;";
         check(full, owner, "<init>", params, "V", "dataSource", sourceType, "EI_EXPOSE_REP2", true);
+        check(full, owner, "<init>", writeParams, "V", "dataSource", sourceType, "EI_EXPOSE_REP2", false);
+        check(full, owner, "<init>", writeParams + "Ljava/util/function/Function;", "V", "dataSource", sourceType,
+                "EI_EXPOSE_REP2", false);
         check(full, owner, "<init>", modelParams, "V", "dataSource", sourceType, "EI_EXPOSE_REP2", false);
         check(full, owner, "<init>", oldParams, "V", "dataSource", sourceType, "EI_EXPOSE_REP2", false);
         check(full, owner, "<init>", previousParams, "V", "dataSource", sourceType, "EI_EXPOSE_REP2", false);

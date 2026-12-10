@@ -7,6 +7,7 @@ import org.apache.iceberg.data.parquet.GenericParquetReaders;
 import org.apache.iceberg.parquet.Parquet;
 import org.apache.iceberg.util.JsonUtil;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.lifecycle.ProcessIncarnationStore;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
@@ -24,6 +25,8 @@ import org.pangrova.persistence.table.postgresql.maintenance.JdbcCompactionPageA
 import org.pangrova.persistence.workflow.api.maintenance.CompactionWorkerTaskAuthority;
 import org.pangrova.persistence.workflow.postgresql.maintenance.JdbcCompactionWorkerAuthority;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.protocol.catalog.CatalogWriteObjectReservation;
+import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
 import org.pangrova.protocol.catalog.CompactionPlanningRequest;
 import org.pangrova.protocol.catalog.CompactionStageRequest;
 import org.pangrova.protocol.catalog.IcebergCatalogPublication;
@@ -67,6 +70,7 @@ import org.pangrova.worker.task.TransportRefs;
 import org.pangrova.worker.task.memory.MemoryRefs;
 
 import javax.sql.DataSource;
+import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -87,6 +91,7 @@ import org.pangrova.coordinator.query.statement.WorkerCompactionPlanningLease;
 import java.util.concurrent.Executors;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 
 /** Actual same-host Worker and original PostgreSQL source, with no deployed remote Iceberg qualification. */
@@ -225,10 +230,27 @@ final class IcebergRetainedCompactionWorkerFixture {
             FinalizationCall finalization) throws Exception {
         var artifact = finalization.artifact();
         var source = host.openIcebergCompactionFinalMetadata(input, settlements);
-        var prepared = artifact.prepare(source, settlements);
+        var interrupted = new InterruptedFinalConfirmation(source.metadata());
+        var interruptedSource = new IcebergCompactionAdmission.FinalMetadataSource(source.settled(),
+                source.parent(), source.admitted(), interrupted);
+        assertThatThrownBy(() -> artifact.prepare(interruptedSource, settlements))
+                .isInstanceOf(IOException.class).hasMessage("Ordinary final metadata confirmation interrupted");
+        assertThat(pointer(db)).isEqualTo(retained.metadataUri());
+        var original = interrupted.slot.get();
+        assertThat(original).isNotNull();
+        var exactAck = source.metadata().acknowledged(original);
+        var before = host.openIcebergCompactionFinalMetadata(input, settlements);
+        assertThat(before.admitted()).doesNotContainKey(original.uri());
+        assertThat(originalState(before.metadata(), original)).isEqualTo(CatalogWriteObjectState.ACKNOWLEDGED);
+        long puts = wire.wire().requests().stream().filter(r -> "PUT".equals(r.method())).count();
+        // Restart the actual original finalizer with its real host authority, not the interruption fixture.
+        var prepared = artifact.prepare(before, settlements);
+        assertThat(prepared.request().metadataUri()).isEqualTo(original.uri());
+        assertThat(originalState(before.metadata(), original)).isEqualTo(CatalogWriteObjectState.VERIFIED);
+        assertThat(before.metadata().acknowledged(original)).isEqualTo(exactAck);
         assertThat(source.settled().settlementSha256()).isEqualTo(prepared.settlementSha256());
         assertThat(pointer(db)).isEqualTo(retained.metadataUri());
-        long puts = wire.wire().requests().stream().filter(r -> "PUT".equals(r.method())).count();
+        assertThat(wire.wire().requests().stream().filter(r -> "PUT".equals(r.method())).count()).isEqualTo(puts);
         var resumed = host.openIcebergCompactionFinalMetadata(input, settlements);
         assertThat(artifact.prepare(resumed, settlements)).isEqualTo(prepared);
         assertThat(wire.wire().requests().stream().filter(r -> "PUT".equals(r.method())).count()).isEqualTo(puts);
@@ -246,6 +268,46 @@ final class IcebergRetainedCompactionWorkerFixture {
         assertThat(result.replay()).isEqualTo(terminal);
         assertThat(wire.wire().requests().stream().filter(r -> "PUT".equals(r.method())).count()).isEqualTo(puts);
         return result;
+    }
+
+    private static CatalogWriteObjectState originalState(CatalogWriteObjectReservation.Authority authority,
+            CatalogWriteObjectReservation slot) throws IOException {
+        UUID after = null;
+        while (true) {
+            var page = authority.recoverPage(after, 32);
+            if (page.isEmpty()) throw new IllegalStateException("Original exact metadata slot is absent");
+            for (var record : page) {
+                if (record.slot().equals(slot)) return record.state();
+            }
+            after = page.get(page.size() - 1).slot().id();
+        }
+    }
+
+    /** Ordinary process interruption after a real provider PUT and independently persisted original ACK. */
+    private static final class InterruptedFinalConfirmation implements CatalogWriteObjectReservation.Authority {
+        private final CatalogWriteObjectReservation.Authority original;
+        private final AtomicReference<CatalogWriteObjectReservation> slot = new AtomicReference<>();
+
+        InterruptedFinalConfirmation(CatalogWriteObjectReservation.Authority original) { this.original = original; }
+        @Override public CatalogWriteObjectReservation.Plan plan() { return original.plan(); }
+        @Override public List<CatalogWriteObjectReservation.Recorded> recoverPage(UUID after, int maximum)
+                throws IOException { return original.recoverPage(after, maximum); }
+        @Override public CatalogWriteObjectReservation reserve(String uri, long bytes, String digest)
+                throws IOException { return original.reserve(uri, bytes, digest); }
+        @Override public void start(CatalogWriteObjectReservation value) throws IOException { original.start(value); }
+        @Override public void acknowledge(CatalogWriteObjectReservation value, ExactObjectRevision revision)
+                throws IOException { original.acknowledge(value, revision); }
+        @Override public ExactObjectRevision acknowledged(CatalogWriteObjectReservation value)
+                throws IOException { return original.acknowledged(value); }
+        @Override public CatalogObjectMembership.Receipt confirm(CatalogWriteObjectReservation value,
+                ExactObjectRevision revision, String digest) throws IOException {
+            if (value.uri().contains(plan().fingerprint()) && slot.compareAndSet(null, value)) {
+                // The official upload has finished and the original real journal contains its exact ACK.
+                assertThat(original.acknowledged(value)).isEqualTo(revision);
+                throw new IOException("Ordinary final metadata confirmation interrupted");
+            }
+            return original.confirm(value, revision, digest);
+        }
     }
 
     private static String pointer(DataSource db) throws java.sql.SQLException {
