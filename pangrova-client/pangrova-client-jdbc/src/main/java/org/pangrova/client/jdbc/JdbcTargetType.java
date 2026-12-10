@@ -1,6 +1,9 @@
 package org.pangrova.client.jdbc;
 
+import org.pangrova.transport.client.schema.CanonicalTypeDeclarations;
+
 import java.math.BigDecimal;
+import java.sql.JDBCType;
 import java.sql.SQLException;
 import java.sql.Time;
 import java.sql.Timestamp;
@@ -47,8 +50,12 @@ final class JdbcTargetType {
                 require(value, value instanceof Number, targetSqlType, "Number");
                 requireIntegeral((Number) value, targetSqlType);
             }
-            case Types.FLOAT, Types.REAL, Types.DOUBLE, Types.DECIMAL, Types.NUMERIC ->
-                require(value, value instanceof Number, targetSqlType, "Number");
+            // Types.REAL is this engine's 32-bit FLOAT and Types.FLOAT is double precision, so the two
+            // admit different widths; treating them alike would report one code as two domains.
+            case Types.REAL -> require(value, value instanceof Float, targetSqlType, "Float");
+            case Types.FLOAT, Types.DOUBLE -> require(value, value instanceof Number number
+                    && Math.abs(number.doubleValue()) <= Double.MAX_VALUE, targetSqlType, "Number");
+            case Types.DECIMAL, Types.NUMERIC -> require(value, value instanceof Number, targetSqlType, "Number");
             case Types.CHAR, Types.NCHAR, Types.VARCHAR, Types.NVARCHAR, Types.LONGVARCHAR, Types.LONGNVARCHAR,
                     Types.CLOB, Types.NCLOB -> require(value, value instanceof String, targetSqlType, "String");
             case Types.BINARY, Types.VARBINARY, Types.LONGVARBINARY, Types.BLOB ->
@@ -87,38 +94,13 @@ final class JdbcTargetType {
         }
     }
 
+    /**
+     * Names a declared code by the domain this engine publishes for it, so a rejection tells the caller what
+     * the driver will send rather than echoing one of the several JDBC aliases for the same domain.
+     */
     private static String name(int targetSqlType) {
-        return switch (targetSqlType) {
-            case Types.BIT -> "BIT";
-            case Types.BOOLEAN -> "BOOLEAN";
-            case Types.TINYINT -> "TINYINT";
-            case Types.SMALLINT -> "SMALLINT";
-            case Types.INTEGER -> "INTEGER";
-            case Types.BIGINT -> "BIGINT";
-            case Types.FLOAT -> "FLOAT";
-            case Types.REAL -> "REAL";
-            case Types.DOUBLE -> "DOUBLE";
-            case Types.NUMERIC -> "NUMERIC";
-            case Types.DECIMAL -> "DECIMAL";
-            case Types.CHAR -> "CHAR";
-            case Types.NCHAR -> "NCHAR";
-            case Types.VARCHAR -> "VARCHAR";
-            case Types.NVARCHAR -> "NVARCHAR";
-            case Types.LONGVARCHAR -> "LONGVARCHAR";
-            case Types.LONGNVARCHAR -> "LONGNVARCHAR";
-            case Types.CLOB -> "CLOB";
-            case Types.NCLOB -> "NCLOB";
-            case Types.BINARY -> "BINARY";
-            case Types.VARBINARY -> "VARBINARY";
-            case Types.LONGVARBINARY -> "LONGVARBINARY";
-            case Types.BLOB -> "BLOB";
-            case Types.DATE -> "DATE";
-            case Types.TIME -> "TIME";
-            case Types.TIMESTAMP -> "TIMESTAMP";
-            case Types.TIMESTAMP_WITH_TIMEZONE -> "TIMESTAMP WITH TIME ZONE";
-            case Types.ARRAY -> "ARRAY";
-            case Types.SQLXML -> "SQLXML";
-            default -> "SQL type " + targetSqlType;
-        };
+        return CanonicalTypeDeclarations.declarationRoot(targetSqlType)
+                .map(root -> root + " (JDBC " + JDBCType.valueOf(targetSqlType).getName() + ")")
+                .orElseGet(() -> "SQL type " + targetSqlType);
     }
 }

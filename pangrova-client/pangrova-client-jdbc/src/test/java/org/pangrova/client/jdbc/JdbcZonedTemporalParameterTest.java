@@ -33,9 +33,9 @@ class JdbcZonedTemporalParameterTest {
                 Map.of(1, OffsetDateTime.parse("2024-01-15T10:30:00+08:00"),
                         2, Instant.ofEpochSecond(1_705_285_800L),
                         3, ZonedDateTime.of(LocalDateTime.of(2024, 1, 15, 10, 30), ZoneId.of("Asia/Shanghai")))))
-                .isEqualTo("SELECT TIMESTAMP WITH TIME ZONE '2024-01-15 02:30:00+00:00', "
-                        + "TIMESTAMP WITH TIME ZONE '2024-01-15 02:30:00+00:00', "
-                        + "TIMESTAMP WITH TIME ZONE '2024-01-15 02:30:00+00:00'");
+                .isEqualTo("SELECT TIMESTAMP WITH TIME ZONE '2024-01-15 02:30:00.000000+00:00', "
+                        + "TIMESTAMP WITH TIME ZONE '2024-01-15 02:30:00.000000+00:00', "
+                        + "TIMESTAMP WITH TIME ZONE '2024-01-15 02:30:00.000000+00:00'");
     }
 
     @Test

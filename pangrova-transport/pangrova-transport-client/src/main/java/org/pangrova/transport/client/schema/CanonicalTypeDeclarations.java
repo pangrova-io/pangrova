@@ -35,8 +35,8 @@ import java.util.Optional;
  * never publishes, and it read precision out of any text that happened to contain parentheses.</p>
  *
  * <p>Accepted declarations are {@code BOOLEAN}, {@code TINYINT}, {@code SMALLINT}, {@code INTEGER},
- * {@code BIGINT}, {@code FLOAT}, {@code REAL}, {@code DOUBLE}, {@code DECIMAL(p,s)}, {@code VARCHAR} and {@code VARCHAR(n)},
- * {@code CHAR(n)}, {@code VARBINARY}, {@code BINARY(n)}, {@code DATE}, {@code TIME}[{@code (p)}],
+ * {@code BIGINT}, {@code FLOAT}, {@code REAL}, {@code DOUBLE}, {@code DECIMAL(p,s)}, {@code VARCHAR} and
+ * {@code VARCHAR(n)}, {@code CHAR(n)}, {@code VARBINARY}, {@code BINARY(n)}, {@code DATE}, {@code TIME}[{@code (p)}],
  * {@code TIMESTAMP}[{@code (p)}], {@code TIMESTAMP_TZ}[{@code (p)}], {@code TIMESTAMP WITH TIME ZONE},
  * {@code UUID}, {@code NULL_ONLY}, {@code ARRAY(<decl>)}, {@code ROW(<name> <decl>,...)},
  * {@code MAP(<decl>,<decl>)} and {@code VECTOR(n[,DOUBLE])}.</p>
@@ -71,6 +71,25 @@ public final class CanonicalTypeDeclarations {
             "DATE", "TIME(" + DEFAULT_TEMPORAL_SCALE + ")", "TIMESTAMP(" + DEFAULT_TEMPORAL_SCALE + ")",
             "TIMESTAMP_TZ(" + DEFAULT_TEMPORAL_SCALE + ")", "UUID", "ARRAY(INTEGER)", "ROW(a INTEGER)",
             "MAP(VARCHAR,INTEGER)", "VECTOR(1)", "NULL_ONLY");
+
+    /** Each code this engine has a domain for, and the declaration root that names it. */
+    private static final Map<Integer, String> DECLARATION_ROOTS = Map.ofEntries(
+            Map.entry(Types.BIT, "BOOLEAN"), Map.entry(Types.BOOLEAN, "BOOLEAN"),
+            Map.entry(Types.TINYINT, "TINYINT"), Map.entry(Types.SMALLINT, "SMALLINT"),
+            Map.entry(Types.INTEGER, "INTEGER"), Map.entry(Types.BIGINT, "BIGINT"),
+            Map.entry(Types.FLOAT, "DOUBLE"), Map.entry(Types.REAL, "FLOAT"),
+            Map.entry(Types.DOUBLE, "DOUBLE"), Map.entry(Types.NUMERIC, "DECIMAL"),
+            Map.entry(Types.DECIMAL, "DECIMAL"),
+            Map.entry(Types.CHAR, "CHAR"), Map.entry(Types.NCHAR, "CHAR"),
+            Map.entry(Types.VARCHAR, "VARCHAR"), Map.entry(Types.NVARCHAR, "VARCHAR"),
+            Map.entry(Types.LONGVARCHAR, "VARCHAR"), Map.entry(Types.LONGNVARCHAR, "VARCHAR"),
+            Map.entry(Types.CLOB, "VARCHAR"), Map.entry(Types.NCLOB, "VARCHAR"),
+            Map.entry(Types.BINARY, "BINARY"), Map.entry(Types.VARBINARY, "VARBINARY"),
+            Map.entry(Types.LONGVARBINARY, "VARBINARY"), Map.entry(Types.BLOB, "VARBINARY"),
+            Map.entry(Types.DATE, "DATE"), Map.entry(Types.TIME, "TIME"),
+            Map.entry(Types.TIMESTAMP, "TIMESTAMP"),
+            Map.entry(Types.TIMESTAMP_WITH_TIMEZONE, "TIMESTAMP_TZ"),
+            Map.entry(Types.ARRAY, "ARRAY"), Map.entry(Types.NULL, "NULL_ONLY"));
 
     private CanonicalTypeDeclarations() {
     }
@@ -120,6 +139,20 @@ public final class CanonicalTypeDeclarations {
     /** The canonical declaration text of each published vocabulary entry. */
     public static List<String> publishedDeclarations() {
         return PUBLISHED_DECLARATIONS;
+    }
+
+    /**
+     * The declaration root a declared JDBC type code denotes, empty when this engine has no such domain.
+     *
+     * <p>A caller that knows a code but not its parameters — a declared target type, or a {@code setNull} —
+     * composes its declaration text from this root, so the code-to-name table exists in one place instead of
+     * beside each driver surface that reports a type. {@code Types.FLOAT} and {@code Types.REAL} follow the JDBC
+     * specification, in which {@code FLOAT} is double precision and {@code REAL} is this engine's 32-bit
+     * {@code FLOAT}; a code with no engine domain, such as {@code OTHER} or {@code REF}, is reported as absent
+     * rather than mapped onto a similar-looking type.</p>
+     */
+    public static Optional<String> declarationRoot(int sqlType) {
+        return Optional.ofNullable(DECLARATION_ROOTS.get(sqlType));
     }
 
     /**

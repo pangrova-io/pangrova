@@ -15,27 +15,16 @@ package org.pangrova.client.jdbc;
 
 import org.pangrova.transport.client.schema.ColumnDescriptor;
 
-import java.math.BigDecimal;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.Types;
-import java.time.LocalDate;
-import java.time.LocalDateTime;
-import java.time.LocalTime;
-import java.time.OffsetDateTime;
 import java.util.List;
-import java.util.Set;
-import java.util.UUID;
 
 /**
  * JDBC ResultSetMetaData backed by a list of {@link ColumnDescriptor}s.
  * Contains no Arrow imports — metadata is populated by {@code pangrova-transport}.
  */
 public final class PangrovaResultSetMetaData implements ResultSetMetaData {
-
-    /** Numeric columns whose values carry a sign, so a driver caller can plan a fixed-width column. */
-    private static final Set<Integer> SIGNED_TYPES = Set.of(Types.TINYINT, Types.SMALLINT, Types.INTEGER,
-            Types.BIGINT, Types.REAL, Types.DOUBLE, Types.DECIMAL, Types.NUMERIC);
 
     private static final int BOOLEAN_DISPLAY_SIZE = 5;
     private static final int UUID_DISPLAY_SIZE = 36;
@@ -87,32 +76,9 @@ public final class PangrovaResultSetMetaData implements ResultSetMetaData {
         var vectorClass = descriptor.vectorArrayClass();
         if (vectorClass.isPresent()) return vectorClass.orElseThrow().getName();
         if (descriptor.arrayElement().isPresent()) return List.class.getName();
-        return switch (descriptor.sqlType()) {
-            case Types.BOOLEAN -> Boolean.class.getName();
-            case Types.TINYINT -> Byte.class.getName();
-            case Types.SMALLINT -> Short.class.getName();
-            case Types.INTEGER -> Integer.class.getName();
-            case Types.BIGINT -> Long.class.getName();
-            case Types.REAL -> Float.class.getName();
-            case Types.DOUBLE -> Double.class.getName();
-            case Types.DECIMAL -> BigDecimal.class.getName();
-            case Types.BINARY, Types.VARBINARY -> byte[].class.getName();
-            case Types.DATE -> LocalDate.class.getName();
-            case Types.TIME -> LocalTime.class.getName();
-            case Types.TIMESTAMP -> LocalDateTime.class.getName();
-            case Types.TIMESTAMP_WITH_TIMEZONE -> OffsetDateTime.class.getName();
-            case Types.VARCHAR -> String.class.getName();
-            default -> objectClassName(descriptor);
-        };
+        return JdbcColumnSemantics.className(descriptor.sqlType(), descriptor.sqlTypeName());
     }
 
-    /**
-     * The class the decoder actually emits for a field the JDBC type constants cannot describe: a UUID is
-     * reported as its canonical name, and a ROW, MAP or NULL_ONLY field as {@link Object}.
-     */
-    private static String objectClassName(ColumnDescriptor descriptor) {
-        return "UUID".equals(descriptor.sqlTypeName()) ? UUID.class.getName() : Object.class.getName();
-    }
 
     @Override
     public boolean isAutoIncrement(int column) { return false; }
@@ -133,7 +99,7 @@ public final class PangrovaResultSetMetaData implements ResultSetMetaData {
 
     @Override
     public boolean isSigned(int column) throws SQLException {
-        return SIGNED_TYPES.contains(getColumnType(column));
+        return JdbcColumnSemantics.isSigned(getColumnType(column));
     }
 
     /**

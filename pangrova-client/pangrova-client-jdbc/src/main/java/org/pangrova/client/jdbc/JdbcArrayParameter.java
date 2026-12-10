@@ -13,6 +13,7 @@
  */
 package org.pangrova.client.jdbc;
 
+import org.pangrova.transport.client.schema.CanonicalTypeDeclarations;
 import org.pangrova.transport.client.schema.ColumnDescriptor;
 
 import java.math.BigDecimal;
@@ -31,23 +32,27 @@ import java.time.LocalTime;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
-import java.util.Optional;
 import java.util.Set;
 import java.util.StringJoiner;
 import java.util.UUID;
-import java.util.regex.Pattern;
 
 /** Detached, recursively typed SQL ARRAY parameter bound through the ordinary JDBC scalar literal path. */
 final class JdbcArrayParameter {
-    private static final int MAX_DECIMAL_PRECISION = 38;
+    /**
+     * The element domains an array can carry, which is what the value normalizer and the per-element cast
+     * actually support rather than everything the declaration grammar can read. A zone-bearing timestamp,
+     * CHAR or BINARY width, ROW, MAP, VECTOR and NULL_ONLY elements are refused here at declaration time
+     * instead of after the caller has built its values.
+     */
+    private static final Set<Integer> CARRIED_ELEMENT_CODES = Set.of(Types.BOOLEAN, Types.TINYINT,
+            Types.SMALLINT, Types.INTEGER, Types.BIGINT, Types.REAL, Types.DOUBLE, Types.DECIMAL,
+            Types.VARCHAR, Types.VARBINARY, Types.DATE, Types.TIME, Types.TIMESTAMP, Types.ARRAY);
 
-    /** JDBC codes that name an engine type whose authoritative code differs. */
-    private static final Map<Integer, Set<Integer>> ALTERNATE_CODES = Map.of(
-            Types.REAL, Set.of(Types.FLOAT), Types.DECIMAL, Set.of(Types.NUMERIC));
-    private static final int NANOS_PER_MICROSECOND = 1_000;
-    private static final Pattern DECIMAL_TYPE = Pattern.compile("(?:DECIMAL|NUMERIC)\\((\\d+),\\s*(\\d+)\\)");
+    /** DECIMAL is the engine's name for the domain JDBC also spells {@code Types.NUMERIC}. */
+    private static final Map<Integer, Set<Integer>> ALTERNATE_CODES =
+            Map.of(Types.DECIMAL, Set.of(Types.NUMERIC));
+
     private final ColumnDescriptor element;
     private final List<Object> values;
 
@@ -77,12 +82,18 @@ final class JdbcArrayParameter {
     /**
      * Reports whether a caller's JDBC code names the type its own declaration says.
      *
-     * <p>The declared name is authoritative; the code only has to agree. Two engine types answer to a second
-     * JDBC code: the 32-bit float FLOAT is {@code Types.REAL}, which callers may report as the legacy
-     * {@code Types.FLOAT}, and DECIMAL is also spelled {@code Types.NUMERIC}.</p>
+     * <p>The declared name is authoritative; the code only has to agree. One engine type answers to a second
+     * JDBC code: DECIMAL is also spelled {@code Types.NUMERIC}. The 32-bit float is {@code Types.REAL} and
+     * nothing else, because JDBC defines {@code Types.FLOAT} as double precision; reporting it here would make
+     * the same code mean two widths depending on which surface asked.</p>
      */
     private static boolean sameSqlType(int actual, int declared) {
         return actual == declared || ALTERNATE_CODES.getOrDefault(declared, Set.of()).contains(actual);
+    }
+
+    /** The declared element type, which is what parameter metadata reports for this array. */
+    ColumnDescriptor element() {
+        return element;
     }
 
     String render(LiteralWriter literal) throws SQLException {
@@ -112,49 +123,32 @@ final class JdbcArrayParameter {
         return element.sqlTypeName();
     }
 
+    /**
+     * Reads an element declaration through the grammar that reads every other engine declaration.
+     *
+     * <p>The array path used to keep its own table, which accepted spellings the engine never authors
+     * ({@code STRING}, {@code INT}, {@code DOUBLE PRECISION}, {@code NUMERIC}) and defaulted a bare
+     * {@code DECIMAL} to precision 38, so an element type could be declared a way no result column ever
+     * reports. Nesting comes from the same recursive reader, which makes arrays of {@code ROW}, {@code MAP}
+     * and {@code VECTOR} elements reachable too.</p>
+     */
     private static ColumnDescriptor parseElement(String typeName) throws SQLException {
         if (typeName == null) throw new SQLException("ARRAY element type is required", "07006");
-        String name = typeName.trim().toUpperCase(Locale.ROOT);
-        if (name.startsWith("ARRAY(") && name.endsWith(")")) {
-            var child = parseElement(name.substring(6, name.length() - 1));
-            return new ColumnDescriptor("item", Types.ARRAY, "ARRAY(" + child.sqlTypeName() + ")", 0, 0,
-                    true, Optional.empty(), Optional.of(child));
+        ColumnDescriptor element;
+        try {
+            element = CanonicalTypeDeclarations.describe("item", typeName);
+        } catch (IllegalArgumentException notPublished) {
+            throw new SQLException("Unsupported ARRAY element type: " + typeName
+                    + " — " + notPublished.getMessage(), "07006", notPublished);
         }
-        var match = DECIMAL_TYPE.matcher(name);
-        if (match.matches()) {
-            try {
-                int precision = Integer.parseInt(match.group(1));
-                int scale = Integer.parseInt(match.group(2));
-                if (precision <= 0 || precision > MAX_DECIMAL_PRECISION || scale < 0 || scale > precision) {
-                    throw new IllegalArgumentException("Decimal precision or scale exceeds the SQL type domain");
-                }
-                return scalar(Types.DECIMAL, "DECIMAL(" + precision + "," + scale + ")", precision, scale);
-            } catch (IllegalArgumentException failure) {
-                throw new SQLException("Invalid ARRAY DECIMAL declaration", "07006", failure);
-            }
+        // Types.OTHER stands for several declarations, so the name decides whether it is a carried UUID column.
+        boolean carried = CARRIED_ELEMENT_CODES.contains(element.sqlType())
+                || ("UUID".equals(element.sqlTypeName()) && element.sqlType() == Types.OTHER);
+        if (!carried) {
+            throw new SQLException("ARRAY of " + element.sqlTypeName()
+                    + " has no element casting or normalization path in this driver", "0A000");
         }
-        return switch (name) {
-            case "BOOLEAN" -> scalar(Types.BOOLEAN, name, 0, 0);
-            case "TINYINT" -> scalar(Types.TINYINT, name, 0, 0);
-            case "SMALLINT" -> scalar(Types.SMALLINT, name, 0, 0);
-            case "INT", "INTEGER" -> scalar(Types.INTEGER, "INTEGER", 0, 0);
-            case "BIGINT" -> scalar(Types.BIGINT, name, 0, 0);
-            case "FLOAT", "REAL" -> scalar(Types.REAL, "FLOAT", 0, 0);
-            case "DOUBLE", "DOUBLE PRECISION" -> scalar(Types.DOUBLE, "DOUBLE", 0, 0);
-            case "DECIMAL", "NUMERIC" -> scalar(Types.DECIMAL,
-                    "DECIMAL(" + MAX_DECIMAL_PRECISION + ",0)", MAX_DECIMAL_PRECISION, 0);
-            case "VARCHAR", "STRING" -> scalar(Types.VARCHAR, "VARCHAR", 0, 0);
-            case "VARBINARY" -> scalar(Types.VARBINARY, name, 0, 0);
-            case "DATE" -> scalar(Types.DATE, name, 0, 0);
-            case "TIME" -> scalar(Types.TIME, name, 0, 0);
-            case "TIMESTAMP" -> scalar(Types.TIMESTAMP, name, 0, 0);
-            case "UUID" -> scalar(Types.OTHER, name, 0, 0);
-            default -> throw new SQLFeatureNotSupportedException("Unsupported ARRAY element type: " + typeName);
-        };
-    }
-
-    private static ColumnDescriptor scalar(int type, String name, int precision, int scale) {
-        return new ColumnDescriptor("item", type, name, precision, scale, true, Optional.empty(), Optional.empty());
+        return element;
     }
 
     private static List<Object> normalizeArray(Object array, ColumnDescriptor element) throws SQLException {
@@ -193,10 +187,10 @@ final class JdbcArrayParameter {
                 case Types.VARBINARY -> requireType(value, byte[].class).clone();
                 case Types.DATE -> value instanceof Date date ? date.toLocalDate()
                         : requireType(value, LocalDate.class);
+                case Types.TIMESTAMP -> exactTimestamp(value instanceof Timestamp timestamp
+                        ? timestamp.toLocalDateTime() : requireType(value, LocalDateTime.class), element);
                 case Types.TIME -> exactTime(value instanceof Time time ? time.toLocalTime()
                         : requireType(value, LocalTime.class));
-                case Types.TIMESTAMP -> value instanceof Timestamp timestamp
-                        ? timestamp.toLocalDateTime() : requireType(value, LocalDateTime.class);
                 case Types.OTHER -> requireType(value, UUID.class);
                 default -> throw new SQLFeatureNotSupportedException(
                         "Unsupported ARRAY element: " + element.typeName());
@@ -214,8 +208,20 @@ final class JdbcArrayParameter {
     }
 
     private static LocalTime exactTime(LocalTime value) throws SQLException {
-        if (value.getNano() % NANOS_PER_MICROSECOND != 0) {
-            throw new SQLException("ARRAY temporal value requires exact microsecond precision", "22003");
+        JdbcTemporalLiterals.declaredScale(value);
+        return value;
+    }
+
+    /**
+     * A timestamp element wider than its declaration would be cast into fewer digits than it carries, which is
+     * a loss the caller declared away only by naming the nine-digit element {@code TIMESTAMP(9)}.
+     */
+    private static LocalDateTime exactTimestamp(LocalDateTime value, ColumnDescriptor element)
+            throws SQLException {
+        int declared = element.scale() > 0 ? element.scale() : JdbcTemporalLiterals.MICROSECOND_SCALE;
+        if (JdbcTemporalLiterals.declaredScale(value) > declared) {
+            throw new SQLException("ARRAY TIMESTAMP element value is finer than the declared element type",
+                    "22003");
         }
         return value;
     }

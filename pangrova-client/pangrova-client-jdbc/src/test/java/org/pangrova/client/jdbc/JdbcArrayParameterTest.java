@@ -109,8 +109,8 @@ class JdbcArrayParameterTest {
             statement.setArray(5, weights);
             assertThat(statement.substituteParameters()).isEqualTo(
                     "SELECT ARRAY[CAST(DATE '2026-12-09' AS DATE),CAST(NULL AS DATE)], "
-                    + "ARRAY[CAST(TIME '12:30:00.123456' AS TIME)], "
-                    + "ARRAY[CAST(TIMESTAMP '2026-12-09 10:00:00.123456' AS TIMESTAMP)], "
+                    + "ARRAY[CAST(TIME '12:30:00.123456' AS TIME(6))], "
+                    + "ARRAY[CAST(TIMESTAMP '2026-12-09 10:00:00.123456' AS TIMESTAMP(6))], "
                     + "ARRAY[CAST(UUID '00112233-4455-6677-8899-aabbccddeeff' AS UUID),CAST(NULL AS UUID)], "
                     + "ARRAY[CAST(1.25 AS FLOAT),CAST(NULL AS FLOAT)]");
         } finally {

@@ -14,13 +14,8 @@ import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.OffsetDateTime;
 import java.time.OffsetTime;
-import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
-import java.time.format.DateTimeFormatter;
-import java.time.format.DateTimeFormatterBuilder;
-import java.time.temporal.ChronoField;
 import java.util.HexFormat;
-import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 
@@ -36,16 +31,6 @@ final class SqlParameterSubstitutor {
 
     /** Rough size estimate of one inlined literal, used for buffer sizing. */
     private static final int LITERAL_SIZE_ESTIMATE = 10;
-    private static final int TIME_PRECISION = 6;
-    private static final int NANOS_PER_MICROSECOND = 1_000;
-    private static final DateTimeFormatter TIME_FORMAT = new DateTimeFormatterBuilder()
-            .appendPattern("HH:mm:ss").appendFraction(ChronoField.NANO_OF_SECOND, 0, TIME_PRECISION, true)
-            .toFormatter(Locale.ROOT);
-    /** Renders the instant in the documented canonical spelling, always with a numeric UTC offset. */
-    private static final DateTimeFormatter INSTANT_FORMAT = new DateTimeFormatterBuilder()
-            .appendPattern("yyyy-MM-dd HH:mm:ss").appendFraction(ChronoField.NANO_OF_SECOND, 0, TIME_PRECISION, true)
-            .appendOffset("+HH:MM", "+00:00")
-            .toFormatter(Locale.ROOT);
 
     private SqlParameterSubstitutor() {}
 
@@ -97,10 +82,14 @@ final class SqlParameterSubstitutor {
             return "NULL";
         }
         String typed = toTypedLiteral(value);
-        if (typed != null) {
-            return typed;
+        if (typed == null) {
+            // Rendering toString() as a string literal would send a value the caller never chose a type for,
+            // and the engine would either reject it or coerce it into a column of a different domain.
+            throw new SQLException("A parameter of class " + value.getClass().getName()
+                    + " has no SQL literal form in this driver; bind a value of an admitted class, or"
+                    + " convert it to String, byte[] or a temporal type first", "07006");
         }
-        return "'" + value.toString().replace("'", "''") + "'";
+        return typed;
     }
 
     private static String toTypedLiteral(Object value) throws SQLException {
@@ -164,28 +153,28 @@ final class SqlParameterSubstitutor {
                 return "DATE '" + date + "'";
             }
             if (value instanceof LocalDateTime timestamp) {
-                return localTimestampLiteral(timestamp);
+                return JdbcTemporalLiterals.timestamp(timestamp);
             }
             if (value instanceof Date d) {
                 return "DATE '" + Date.valueOf(d.toLocalDate()) + "'";
             }
             if (value instanceof Timestamp ts) {
-                return localTimestampLiteral(ts.toLocalDateTime());
+                return JdbcTemporalLiterals.timestamp(ts.toLocalDateTime());
             }
             if (value instanceof Time t) {
-                return "TIME '" + TIME_FORMAT.format(t.toLocalTime()) + "'";
+                return JdbcTemporalLiterals.time(t.toLocalTime());
             }
             if (value instanceof LocalTime time) {
-                return localTimeLiteral(time);
+                return JdbcTemporalLiterals.time(time);
             }
             if (value instanceof OffsetDateTime zoned) {
-                return instantLiteral(zoned.toInstant());
+                return JdbcTemporalLiterals.timestampTz(zoned);
             }
             if (value instanceof ZonedDateTime zoned) {
-                return instantLiteral(zoned.toInstant());
+                return JdbcTemporalLiterals.timestampTz(zoned.toInstant());
             }
             if (value instanceof Instant instant) {
-                return instantLiteral(instant);
+                return JdbcTemporalLiterals.timestampTz(instant);
             }
             if (value instanceof OffsetTime) {
                 // The engine stores time of day without a zone, so a zone-bearing time has no target type
@@ -196,26 +185,6 @@ final class SqlParameterSubstitutor {
             throw new SQLException("Invalid temporal parameter", "07006", failure);
         }
         return null;
-    }
-
-    private static String instantLiteral(Instant instant) throws SQLException {
-        if (instant.getNano() % NANOS_PER_MICROSECOND != 0) {
-            throw new SQLException("TIMESTAMP WITH TIME ZONE exceeds microsecond parameter precision", "22003");
-        }
-        return "TIMESTAMP WITH TIME ZONE '" + INSTANT_FORMAT.format(instant.atOffset(ZoneOffset.UTC)) + "'";
-    }
-
-    private static String localTimestampLiteral(LocalDateTime timestamp) {
-        // Rendered from the value's own fields, never from a caller-overridden toString(), and kept at the
-        // precision the value actually carries: TIMESTAMP defaults to 6 and TIMESTAMP_NS is the 9-digit spelling.
-        return "TIMESTAMP '" + Timestamp.valueOf(timestamp) + "'";
-    }
-
-    private static String localTimeLiteral(LocalTime time) throws SQLException {
-        if (time.getNano() % NANOS_PER_MICROSECOND != 0) {
-            throw new SQLException("TIME exceeds microsecond parameter precision", "22003");
-        }
-        return "TIME '" + TIME_FORMAT.format(time) + "'";
     }
 
     /**

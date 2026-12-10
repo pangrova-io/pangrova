@@ -15,6 +15,6 @@ class JdbcTimeParameterTest {
         var exact = LocalTime.of(23, 59, 59, 123_456_000);
         assertThat(SqlParameterSubstitutor.substitute("SELECT ?, ?, ?",
                 Map.of(1, exact, 2, LocalTime.MIDNIGHT, 3, Time.valueOf("04:05:06"))))
-                .isEqualTo("SELECT TIME '23:59:59.123456', TIME '00:00:00', TIME '04:05:06'");
+                .isEqualTo("SELECT TIME '23:59:59.123456', TIME '00:00:00.000000', TIME '04:05:06.000000'");
     }
 }

@@ -47,6 +47,10 @@ public final class PangrovaPreparedStatement implements PreparedStatement {
     private final int parameterCount;
     private final Map<Integer, Object> parameters = new TreeMap<>();
 
+    /** The target type and width a caller declared for a parameter, which a bound value cannot express. */
+    private final Map<Integer, Integer> declaredTypes = new TreeMap<>();
+    private final Map<Integer, Integer> declaredWidths = new TreeMap<>();
+
     PangrovaPreparedStatement(PangrovaConnection connection, String sql) {
         this.connection = connection;
         this.delegate = new PangrovaStatement(connection);
@@ -102,10 +106,14 @@ public final class PangrovaPreparedStatement implements PreparedStatement {
     public void clearParameters() throws SQLException {
         checkOpen();
         parameters.clear();
+        declaredTypes.clear();
+        declaredWidths.clear();
     }
 
     @Override
     public void setNull(int parameterIndex, int sqlType) throws SQLException {
+        JdbcTargetType.requireRenderable(null, sqlType);
+        declare(parameterIndex, sqlType, 0);
         bind(parameterIndex, null);
     }
 
@@ -177,12 +185,14 @@ public final class PangrovaPreparedStatement implements PreparedStatement {
     @Override
     public void setObject(int parameterIndex, Object x, int targetSqlType) throws SQLException {
         JdbcTargetType.requireRenderable(x, targetSqlType);
+        declare(parameterIndex, targetSqlType, 0);
         bind(parameterIndex, x);
     }
 
     @Override
     public void setObject(int parameterIndex, Object x, int targetSqlType, int scaleOrLength) throws SQLException {
         JdbcTargetType.requireRenderable(x, targetSqlType);
+        declare(parameterIndex, targetSqlType, scaleOrLength);
         bind(parameterIndex, x);
     }
 
@@ -201,13 +211,15 @@ public final class PangrovaPreparedStatement implements PreparedStatement {
     @Override
     public ParameterMetaData getParameterMetaData() throws SQLException {
         checkOpen();
-        return new PangrovaParameterMetaData(parameterCount);
+        return new PangrovaParameterMetaData(parameterCount, parameters, declaredTypes, declaredWidths);
     }
 
     @Override
     public void close() throws SQLException {
         delegate.close();
         parameters.clear();
+        declaredTypes.clear();
+        declaredWidths.clear();
         connection.statementClosed(this);
     }
 
@@ -297,6 +309,7 @@ public final class PangrovaPreparedStatement implements PreparedStatement {
 
     @Override
     public void setNull(int parameterIndex, int sqlType, String typeName) throws SQLException {
+        declare(parameterIndex, sqlType, 0);
         bind(parameterIndex, null);
     }
 
@@ -471,6 +484,14 @@ public final class PangrovaPreparedStatement implements PreparedStatement {
     private void checkOpen() throws SQLException {
         if (delegate.isClosed()) {
             throw new SQLException("PreparedStatement is closed");
+        }
+    }
+
+    /** Records the type a caller declared, which parameter metadata reports for a SQL null. */
+    private void declare(int parameterIndex, int sqlType, int width) {
+        declaredTypes.put(parameterIndex, sqlType);
+        if (width > 0) {
+            declaredWidths.put(parameterIndex, width);
         }
     }
 

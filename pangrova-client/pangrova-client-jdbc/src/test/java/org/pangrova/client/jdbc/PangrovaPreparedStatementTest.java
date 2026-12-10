@@ -137,7 +137,7 @@ class PangrovaPreparedStatementTest {
         void timestampParameter() throws SQLException {
             PangrovaPreparedStatement ps = createPreparedStatement("SELECT * FROM t WHERE ts = ?");
             ps.setTimestamp(1, Timestamp.valueOf("2024-01-15 10:30:00"));
-            assertThat(ps.substituteParameters()).isEqualTo("SELECT * FROM t WHERE ts = TIMESTAMP '2024-01-15 10:30:00.0'");
+            assertThat(ps.substituteParameters()).isEqualTo("SELECT * FROM t WHERE ts = TIMESTAMP '2024-01-15 10:30:00.000000'");
         }
 
         @Test

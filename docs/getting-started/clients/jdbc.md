@@ -203,6 +203,10 @@ of being rounded, and an `OffsetTime` fails with `07006` because zoned time has 
 A plain `LocalDateTime` or `java.sql.Timestamp` keeps every fractional digit the value carries, up to
 the precision-9 `TIMESTAMP_NS` spelling; the target column decides the final scale.
 
+`Types.REAL` is this engine's 32-bit `FLOAT` and `Types.FLOAT` is double precision, following the JDBC
+definition of those two constants; the driver does not treat them as aliases, because one code that meant two
+widths would make a declared type unreportable.
+
 `setObject(index, value, targetSqlType)` and its `scaleOrLength` overload admit the declared type
 against the bound value: `0`, `Types.OTHER` and `Types.JAVA_OBJECT` let the driver derive the SQL type
 from the value's class, `NULL` is valid for every type, and a value that cannot render as the declared
@@ -224,12 +228,37 @@ try-with-resources to close statements and results. Query timeout and fetch-size
 values must be non-negative; fetch size is a hint, not an Arrow batch-size or
 memory bound.
 
+### Parameter Metadata
+
+`getParameterMetaData()` reports the declaration the driver will actually render, because this driver decides a
+parameter's SQL type from the bound Java class: a `long` is `BIGINT`, a `float` is `FLOAT` (`Types.REAL`),
+a `BigDecimal("12.34")` is `DECIMAL(4,2)` with precision 4 and scale 2, a `LocalDateTime` of
+`2026-12-11T01:02:03.1` is `TIMESTAMP(6)`, the same clock reading with nanosecond digits is `TIMESTAMP(9)`, an
+`Instant` is `TIMESTAMP_TZ(6)`, and a bound array is `ARRAY(<declared element>)`. A timestamp's width comes from
+the digits the value itself carries, exactly as a decimal's does, and the literal is written out to that width
+rather than to the shortest form Java's `toString()` would pick — so the digits sent are the digits declared. For a SQL null the caller's declared target type answers, so
+`setNull(1, Types.DATE)` reports `DATE`; temporal domains report the six fractional digits the literal carries.
+Widths the caller never declared are reported as unknown (`precision` and `scale` 0) rather than invented, and a
+parameter with neither a bound value nor a declared type reports `Types.OTHER` / `UNKNOWN` instead of assuming
+`VARCHAR`. Nullability is `parameterNullableUnknown` because the driver neither sees the target column nor asks
+the server. `getParameterClassName()` shares its table with result-set metadata, so the class a caller reads a
+column back as is the class it may bind.
+
+A bound value whose class has no SQL literal form is refused with SQLState `07006` both by parameter metadata and
+by substitution; the driver never renders `toString()` as a quoted string, which would send a value the caller
+had not chosen a type for.
+
 ### Typed ARRAY Parameters
 
-`Connection.createArrayOf` accepts the element type names `BOOLEAN`, `TINYINT`, `SMALLINT`, `INT`,
-`INTEGER`, `BIGINT`, `FLOAT`, `REAL`, `DOUBLE`, `DOUBLE PRECISION`, `DECIMAL(p, s)`, `NUMERIC(p, s)`,
-`VARCHAR`, `STRING`, `VARBINARY`, `DATE`, `TIME`, `TIMESTAMP`, `UUID`, and the nested form
-`ARRAY(<element>)`. `PreparedStatement.setArray` binds through the same typed literal renderer as scalar
+`Connection.createArrayOf` reads its element type through the same declaration grammar that turns a result
+schema and a `DESCRIBE` row into a column type, so it accepts exactly the engine's own spellings: `BOOLEAN`,
+`TINYINT`, `SMALLINT`, `INTEGER`, `BIGINT`, `FLOAT`, `DOUBLE`, `DECIMAL(p,s)`, `VARCHAR`, `VARBINARY`, `DATE`,
+`TIME`, `TIMESTAMP`, `UUID`, and the nested form `ARRAY(<element>)`. Vendor aliases the engine never authors
+(`INT`, `STRING`, `DOUBLE PRECISION`, `NUMERIC`) are refused with SQLState `07006` rather than mapped onto a
+similar-looking type, and a bare `DECIMAL` is refused because this engine only publishes a decimal with its
+declared precision and scale. An element type the array path cannot carry — a zoned timestamp, `CHAR` or
+`BINARY` width, `ROW`, `MAP`, `VECTOR` — is refused with SQLState `0A000` at declaration time, before the
+caller has built any values. `PreparedStatement.setArray` binds through the same typed literal renderer as scalar
 parameters and casts each element to its declared type, so null elements keep their declared type and an
 empty array renders as `CAST(ARRAY[] AS ARRAY(<element>))`.
 
