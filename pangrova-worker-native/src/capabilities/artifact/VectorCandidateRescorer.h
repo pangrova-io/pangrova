@@ -18,7 +18,7 @@ namespace pangrova::artifact {
 
 class RowLocatorIndex;
 
-// Shared opened raw-vector cursor for the filtered single-row and ordinary
+// Shared opened raw-vector cursor for filtered and ordinary
 // grouped candidate paths. The caller supplies its existing task-owned
 // scratch; an adjacent physical run does not reopen or reseek its file.
 class ExactVectorReadCursor final {
@@ -27,6 +27,16 @@ class ExactVectorReadCursor final {
   void read(uint64_t firstNode, std::span<float> rows);
   static double score(std::span<const float> query, std::span<const float> row,
       vector::DistanceMetric metric);
+
+  // Rescore only the supplied discovered ordinals. Reuse task-owned scratch
+  // and the opened cursor across batches, reading adjacent candidates as one
+  // exact run. Scores and physical row identities are independent of arrival
+  // order; the caller owns candidate admission and final ranking.
+  void visitCandidates(std::span<int64_t> nodes, const RowLocatorIndex& row_locators,
+      std::span<const float> query, vector::DistanceMetric metric,
+      resource::OwnerVector<float>& scratch,
+      const std::function<void(vector::ScoredRow)>& consume,
+      const std::function<void()>& checkpoint);
 
  private:
   std::ifstream input_;

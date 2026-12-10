@@ -101,10 +101,32 @@ resource::OwnerVector<vector::ScoredRow> selectOwned(
     resource::OwnerMemoryResource& owner,
     const std::function<void()>& checkpoint) {
   if (nodes.empty()) return resource::OwnerVector<vector::ScoredRow>(&owner);
+  ExactVectorReadCursor input(raw_path, row_locators.size() * row_bytes, query.size());
+  resource::OwnerVector<float> values(&owner);
+  vector::AllocatedVectorTopKHeap<resource::OwnerAllocator<vector::ScoredRow>> top(
+      static_cast<size_t>(std::min<uint64_t>(limit, nodes.size())), &owner);
+  input.visitCandidates(nodes, row_locators, query, metric, values, [&](auto scored) {
+    top.push(scored.rowId, scored.distance);
+  }, checkpoint);
+  return top.drainSorted();
+}
+
+}  // namespace
+
+void ExactVectorReadCursor::visitCandidates(std::span<int64_t> nodes,
+    const RowLocatorIndex& row_locators, std::span<const float> query,
+    vector::DistanceMetric metric, resource::OwnerVector<float>& values,
+    const std::function<void(vector::ScoredRow)>& consume,
+    const std::function<void()>& checkpoint) {
+  if (!consume || !checkpoint || query.size_bytes() != row_bytes_ ||
+      row_locators.size() != raw_bytes_ / row_bytes_) {
+    throw std::invalid_argument("ANN exact rescore batch differs from its opened vector domain");
+  }
+  if (nodes.empty()) return;
 
   // The exact rescore order is independent of graph exploration order. Sort
-  // only the bounded discovered ordinals, proving uniqueness and accessing
-  // each full-precision raw row once in file order.
+  // just the bounded discovered ordinals, proving uniqueness and reading
+  // each candidate exactly once. Never include an unselected gap.
   size_t comparisons = 0;
   std::sort(nodes.begin(), nodes.end(), [&](int64_t left, int64_t right) {
     if (++comparisons == 4096) {
@@ -119,10 +141,10 @@ resource::OwnerVector<vector::ScoredRow> selectOwned(
     throw std::runtime_error("ANN discovered candidate ordinals are invalid or duplicated");
   }
 
-  // Only consecutive selected nodes share a read: no extra candidate bytes
-  // are fetched. Reserve once for the actual maximum run, limited to 64 KiB
-  // or one full vector for wider rows. Sparse probes still use one row.
-  const size_t max_rows = static_cast<size_t>(std::max<uint64_t>(1, kRescoreReadBytes / row_bytes));
+  // Bound an exact run to 64 KiB or one wider vector. Scratch grows only
+  // when a larger selected run requires it, and remains charged to the
+  // same task owner between batches.
+  const size_t max_rows = static_cast<size_t>(std::max<uint64_t>(1, kRescoreReadBytes / row_bytes_));
   size_t largest_run = 1;
   for (size_t begin = 0; begin < nodes.size();) {
     checkpoint();
@@ -130,30 +152,31 @@ resource::OwnerVector<vector::ScoredRow> selectOwned(
     largest_run = std::max(largest_run, end - begin);
     begin = end;
   }
-  ExactVectorReadCursor input(raw_path, row_locators.size() * row_bytes, query.size());
-  resource::OwnerVector<float> values(largest_run * query.size(), &owner);
-  vector::AllocatedVectorTopKHeap<resource::OwnerAllocator<vector::ScoredRow>> top(
-      static_cast<size_t>(std::min<uint64_t>(limit, nodes.size())), &owner);
+  const auto required = largest_run * query.size();
+  if (required > values.size()) {
+    if (required > values.capacity()) {
+      // Do not keep the previous allocation alive while reserving the
+      // larger exact scratch region in a shared operator memory grant.
+      resource::OwnerVector<float> retired(values.get_allocator());
+      retired.swap(values);
+    }
+    values.resize(required);
+  }
   for (size_t begin = 0; begin < nodes.size();) {
     checkpoint();
     const size_t end = endOfRun(nodes, begin, max_rows);
     auto run = std::span<float>(values).first((end - begin) * query.size());
-    input.read(static_cast<uint64_t>(nodes[begin]), run);
+    read(static_cast<uint64_t>(nodes[begin]), run);
     for (size_t i = begin; i < end; ++i) {
       checkpoint();
       const auto row = run.subspan((i - begin) * query.size(), query.size());
       const auto physical_position = row_locators.positionForNode(static_cast<size_t>(nodes[i]));
-      // The canonical physical locator, not graph insertion order, ranks
-      // equal exact distances for every supported ANN producer.
-      top.push(static_cast<int64_t>(physical_position), ExactVectorReadCursor::score(query, row, metric));
+      consume({static_cast<int64_t>(physical_position), score(query, row, metric)});
     }
     begin = end;
   }
   checkpoint();
-  return top.drainSorted();
 }
-
-}  // namespace
 
 resource::OwnerVector<vector::ScoredRow> VectorCandidateRescorer::select(
     const std::string& raw_path,

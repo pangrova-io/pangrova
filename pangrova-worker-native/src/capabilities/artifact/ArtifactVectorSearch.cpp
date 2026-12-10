@@ -240,9 +240,22 @@ pangrova::resource::OwnerVector<uint64_t> ArtifactVectorSearch::search(
     throw std::runtime_error("ANN graph exploration grant exhausted");
   }
   ExactVectorReadCursor raw(state_->raw.local_path, state_->raw.size_bytes, query.size());
-  pangrova::resource::OwnerVector<float> scratch(query.size(), &state_->resource);
+  pangrova::resource::OwnerVector<float> scratch(&state_->resource);
   vector::AllocatedVectorTopKHeap<resource::OwnerAllocator<vector::ScoredRow>> heap(
       static_cast<size_t>(std::min(work.output_limit, state_->eligible_count)), &state_->resource);
+  // Keep only a small bounded window of eligible, already-discovered graph
+  // nodes. The authoritative graph walk and its work grant do not change.
+  constexpr uint64_t kRescoreBatch = 256;
+  const auto batch_capacity = std::min({kRescoreBatch, state_->eligible_count,
+      work.max_expanded - usage.expanded,
+      work.max_rescored - std::min(work.max_rescored, usage.rescored)});
+  pangrova::resource::OwnerVector<int64_t> nodes(&state_->resource);
+  nodes.reserve(static_cast<size_t>(batch_capacity));
+  const auto flush = [&] {
+    raw.visitCandidates(nodes, state_->row_locators, query, vector::DistanceMetric::L2, scratch,
+        [&](auto scored) { heap.push(scored.rowId, scored.distance); }, checkpoint);
+    nodes.clear();
+  };
   auto stats = state_->index->traverse(query.data(), work.max_expanded - usage.expanded,
       state_->resource, checkpoint, [&](int64_t node, float) {
         if (!state_->eligible.at(static_cast<size_t>(node))) {
@@ -252,11 +265,10 @@ pangrova::resource::OwnerVector<uint64_t> ArtifactVectorSearch::search(
           throw std::runtime_error("ANN exact-rescore grant exhausted");
         }
         ++usage.rescored;
-        raw.read(static_cast<uint64_t>(node), scratch);
-        const auto position = state_->row_locators.positionForNode(static_cast<size_t>(node));
-        heap.push(static_cast<int64_t>(position),
-            ExactVectorReadCursor::score(query, scratch, vector::DistanceMetric::L2));
+        nodes.push_back(node);
+        if (nodes.size() == batch_capacity) flush();
       });
+  if (!nodes.empty()) flush();
   usage.expanded += stats.expanded;
   const auto wanted = static_cast<size_t>(
       std::min<uint64_t>(work.output_limit, state_->eligible_count));

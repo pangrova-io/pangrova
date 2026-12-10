@@ -15,6 +15,8 @@
 #include "TestMemoryHelper.h"
 #include "capabilities/artifact/ArtifactVectorSearch.h"
 #include "capabilities/artifact/RowLocatorSidecar.h"
+#include "capabilities/artifact/RowLocatorIndex.h"
+#include "capabilities/artifact/VectorCandidateRescorer.h"
 #include "engine/resource/TaskObjectReadBudget.h"
 #include "vector/diskann/DiskAnnBuilder.h"
 #include "engine/resource/ParsedArtifactCache.h"
@@ -80,7 +82,7 @@ class ArtifactVectorSearchTest : public ::testing::Test {
     add(graph_.string() + ".vecs", "RAW_VECTORS", 1);
     add(locators, "ROW_LOCATORS", 2);
   }
-  void add(const std::filesystem::path& path, std::string role, uint32_t ordinal) {
+  void add(const std::filesystem::path& path, std::string role, uint32_t ordinal, uint64_t rows = 4) {
     proto::ArtifactObject object;
     object.set_object_id("source-object:" + role);
     object.set_source_object_id("source-object");
@@ -88,7 +90,7 @@ class ArtifactVectorSearchTest : public ::testing::Test {
     object.set_scope(proto::ARTIFACT_OBJECT_SCOPE_SOURCE_OBJECT);
     object.set_object_role(std::move(role));
     object.set_ordinal(ordinal);
-    object.set_row_count(4);
+    object.set_row_count(rows);
     object.set_size_bytes(std::filesystem::file_size(path));
     object.mutable_checksum()->set_algorithm(proto::Checksum::ALGORITHM_SHA256);
     object.mutable_checksum()->set_digest(digest(path));
@@ -162,6 +164,80 @@ TEST_F(ArtifactVectorSearchTest, DenseUnorderedLocatorsPreserveExactFilteredNode
   EXPECT_EQ(usage.rescored, 2);
   search.reset();
   EXPECT_EQ(pool_->usedBytes(), 0);
+}
+
+TEST_F(ArtifactVectorSearchTest, FilteredExactRankingAcrossSeveralRescoreRuns) {
+  constexpr size_t rows = 777;
+  std::vector<float> values;
+  std::vector<uint64_t> positions;
+  std::vector<std::pair<double, uint64_t>> expected;
+  for (size_t i = 0; i < rows; ++i) {
+    const auto physical = 1000 + ((i * 13) % rows);
+    positions.push_back(physical);
+    const auto x = static_cast<float>(i % 29);
+    const auto y = static_cast<float>((i / 29) % 13);
+    const auto z = static_cast<float>(i % 7);
+    values.insert(values.end(), {x, y, z, 0.0f});
+    if (i % 7 != 0) {
+      const double dx = x - 0.25;
+      expected.emplace_back(dx * dx + double(y) * y + double(z) * z, physical);
+    }
+  }
+  std::sort(expected.begin(), expected.end());
+  vector::diskann::VamanaConfig config;
+  config.dimension = 4;
+  config.maxDegree = 8;
+  config.searchListSize = 24;
+  config.pqSubvectors = 2;
+  config.pqBitsPerCode = 2;
+  config.beamWidth = 2;
+  const auto graph = directory_ / "wide.graph";
+  vector::diskann::DiskAnnBuilder(config).buildFromVectors(values.data(), rows, 4, graph.string());
+  const auto locators = directory_ / "wide.locators";
+  RowLocatorSidecar::writePhysicalRowPositions(locators.string(), positions);
+  objects_.clear();
+  bytes_ = 0;
+  add(graph, "DISKANN_GRAPH", 0, rows);
+  add(graph.string() + ".vecs", "RAW_VECTORS", 1, rows);
+  add(locators, "ROW_LOCATORS", 2, rows);
+  auto search = source();
+  for (size_t i = 0; i < rows; ++i) {
+    if (i % 7 != 0) search->addEligible(positions[i]);
+  }
+  const auto retained = pool_->usedBytes();
+  for (const auto limit : {size_t{17}, expected.size()}) {
+    VectorSearchUsage usage;
+    {
+      auto result = search->search(query_, {limit, rows, rows}, usage, [] {});
+      ASSERT_EQ(result.size(), limit);
+      for (size_t i = 0; i < limit; ++i) EXPECT_EQ(result[i], expected[i].second);
+    }
+    EXPECT_EQ(usage.expanded, rows);
+    EXPECT_EQ(usage.rescored, expected.size());
+    EXPECT_EQ(usage.candidate_shortfall, 0);
+    EXPECT_EQ(pool_->usedBytes(), retained);
+  }
+}
+
+TEST_F(ArtifactVectorSearchTest, SharedExactBatchReportsShortReadBeforeReturningARow) {
+  auto shortened = directory_ / "shortened.vecs";
+  std::filesystem::copy_file(graph_.string() + ".vecs", shortened);
+  const auto bytes = std::filesystem::file_size(shortened);
+  RowLocatorIndex locators(*resource_);
+  locators.load((directory_ / "source.locators").string(), 4,
+      RowLocatorIndex::Lookup::FORWARD_ONLY, [] {});
+  const auto retained = pool_->usedBytes();
+  size_t returned = 0;
+  {
+    ExactVectorReadCursor reader(shortened.string(), bytes, query_.size());
+    std::filesystem::resize_file(shortened, bytes - 1);
+    resource::OwnerVector<float> scratch(resource_.get());
+    std::array<int64_t, 1> rows{3};
+    EXPECT_THROW(reader.visitCandidates(rows, locators, query_, vector::DistanceMetric::L2, scratch,
+        [&](auto) { ++returned; }, [] {}), std::runtime_error);
+  }
+  EXPECT_EQ(returned, 0);
+  EXPECT_EQ(pool_->usedBytes(), retained);
 }
 
 TEST_F(ArtifactVectorSearchTest, EmptyEligibilityIsSuccessfulAndUnderfilledExplorationReportsShortfall) {
