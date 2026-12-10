@@ -1,6 +1,7 @@
 package org.pangrova.persistence.catalog.postgresql.catalog;
 
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
+import org.pangrova.metadata.api.catalog.CatalogArtifactProfileReference;
 import org.pangrova.connector.api.enums.RoutePolicy;
 import org.pangrova.connector.api.enums.WarehouseRoute;
 import org.pangrova.connector.api.metadata.ConnectorStorageContract;
@@ -95,6 +96,31 @@ class PostgresCatalogDeploymentRepositoryTest {
         assertThatThrownBy(() -> store.seedCatalog(proposed)).hasMessageContaining("belongs to SQL");
         assertThat(store.findStartupSeed(original.name())).isEmpty();
         assertThat(store.getCatalogDescriptor(original.name())).isEmpty();
+    }
+
+    @Test
+    void declaredArtifactProfileIsBoundToExactCatalogRevision() {
+        verifyArtifactProfileHistory(store);
+    }
+
+    static void verifyArtifactProfileHistory(PostgresCatalogDeploymentRepository repository) {
+        var original = seed("artifact_profile_history", "s3://artifacts/warehouse");
+        repository.saveCatalogDescriptor(original);
+        var id = java.util.UUID.fromString("88b9c9e9-2231-490a-a300-c39027a728c7");
+        var props = new java.util.HashMap<>(original.properties());
+        props.put(CatalogArtifactProfileReference.NAME, "media_profile");
+        props.put(CatalogArtifactProfileReference.INCARNATION, id.toString());
+        props.put(CatalogArtifactProfileReference.REVISION, "7");
+        var successor = new CatalogDescriptor(original.name(), original.type(), original.provider(), original.state(),
+                props, original.comment(), original.allowedTenants(), original.incarnationId(), 2);
+        repository.saveCatalogDescriptor(successor);
+        var exact = repository.findCatalogDescriptorRevision(original.name(), original.incarnationId(), 2)
+                .orElseThrow().artifactProfileReference();
+        assertThat(exact).contains(new CatalogArtifactProfileReference("media_profile", id, 7));
+        assertThat(repository.findCatalogDescriptorRevision(original.name(), original.incarnationId(), 1)
+                .orElseThrow().artifactProfileReference()).isEmpty();
+        assertThat(repository.getCatalogDescriptor(original.name()).orElseThrow().artifactProfileReference())
+                .isEqualTo(exact);
     }
 
     @Test

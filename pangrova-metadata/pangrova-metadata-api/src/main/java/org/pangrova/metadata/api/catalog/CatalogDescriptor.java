@@ -6,6 +6,7 @@ import org.pangrova.metadata.api.enums.CatalogType;
 import org.pangrova.connector.api.metadata.ConnectorStorageContract;
 
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 
@@ -75,6 +76,7 @@ public record CatalogDescriptor(
             throw new IllegalArgumentException("Private retained metadata requires an authoritative Paimon descriptor");
         }
         properties = properties == null ? Map.of() : Map.copyOf(properties);
+        CatalogArtifactProfileReference.from(properties);
         comment = comment == null ? "" : comment;
         allowedTenants = allowedTenants == null ? Set.of() : Set.copyOf(allowedTenants);
         if (incarnationId == null || incarnationId.isBlank()) {
@@ -83,6 +85,11 @@ public record CatalogDescriptor(
         if (revision <= 0) {
             throw new IllegalArgumentException("revision must be positive");
         }
+    }
+
+    /** A declared immutable artifact destination reference, never an admission or a serving route. */
+    public Optional<CatalogArtifactProfileReference> artifactProfileReference() {
+        return CatalogArtifactProfileReference.from(properties);
     }
 
     /** Seals a new revision from the actual installed role; never replaces an existing seal. */
