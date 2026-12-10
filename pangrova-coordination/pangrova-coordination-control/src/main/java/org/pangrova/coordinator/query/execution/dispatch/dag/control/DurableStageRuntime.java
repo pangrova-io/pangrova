@@ -72,10 +72,11 @@ public final class DurableStageRuntime {
             BiConsumer<PreparedTask, SubmitTaskRequest> beforeSend,
             BiConsumer<PreparedTask, CompletableFuture<DispatchResult>> dispatched,
             GenerationStageExchangeStore exchanges, ExecutionTraceContextFactory traceContexts,
-            ToIntFunction<WorkerInfo> localPlacementLoad) {
+            ToIntFunction<WorkerInfo> localPlacementLoad, DurableSourceReadPreparation sourceReads) {
         public Dependencies {
             java.util.Objects.requireNonNull(traceContexts, "traceContexts");
             java.util.Objects.requireNonNull(localPlacementLoad, "localPlacementLoad");
+            java.util.Objects.requireNonNull(sourceReads, "sourceReads");
             java.util.Objects.requireNonNull(stages, "stages");
             java.util.Objects.requireNonNull(workers, "workers");
             java.util.Objects.requireNonNull(scheduler, "scheduler");
@@ -251,11 +252,19 @@ public final class DurableStageRuntime {
     public StageWindows bindStageWindows(int stage, DurablePartitionRequest.StageRequestPlan plan,
             IntFunction<DurablePartitionRequest.ExchangeAccess> input) {
         var placement = dependencies.scheduler().bindTenant(job.tenantId());
-        return (first, count, now) -> dependencies.stages().<WindowPartition>prepareWindow(
-                new PartitionWindow(job, execution.authority().executionAnchor(), stage, first, count,
-                        dependencies.controlTerm().getAsLong(), dependencies.leaseDuration(), now),
-                (partition, stored) -> new RestoredTask(winner(stage, partition, stored)),
-                taskPreparation(plan, input, now, placement));
+        return (first, count, now) -> {
+            var prepared = dependencies.stages().<WindowPartition>prepareWindow(
+                    new PartitionWindow(job, execution.authority().executionAnchor(), stage, first, count,
+                            dependencies.controlTerm().getAsLong(), dependencies.leaseDuration(), now),
+                    (partition, stored) -> new RestoredTask(winner(stage, partition, stored)),
+                    taskPreparation(plan, input, now, placement));
+            var tasks = prepared.stream().filter(PreparedTask.class::isInstance).map(PreparedTask.class::cast).toList();
+            if (!tasks.isEmpty()) {
+                dependencies.sourceReads().revalidate(tasks.get(0).evidence().job(),
+                        tasks.stream().map(PreparedTask::request).toList());
+            }
+            return prepared;
+        };
     }
 
     private Function<PreparedPartition, WindowPartition> taskPreparation(DurablePartitionRequest.StageRequestPlan plan,

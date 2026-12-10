@@ -41,11 +41,14 @@ public final class DurablePartitionRequest {
     public static final class StageRequestPlan {
         private final GenerationPartitionBinder.ValidatedStageInputs bindings;
         private final TaskRequestFactory.FrozenStagePlan plan;
+        private final RetainedExportReadLayout reads;
 
         /** Freezes the canonical request plan before taking any partition claim. */
         public StageRequestPlan(StagePlan stage, List<ModelSnapshot> models) {
             bindings = new GenerationPartitionBinder.ValidatedStageInputs(stage, models);
-            plan = new TaskRequestFactory.FrozenStagePlan(bindings.planBytes());
+            byte[] bytes = bindings.planBytes();
+            plan = new TaskRequestFactory.FrozenStagePlan(bytes);
+            reads = stage.pageKind().isRelational() ? RetainedExportReadLayout.freeze(stage, bytes) : null;
         }
     }
 
@@ -66,6 +69,9 @@ public final class DurablePartitionRequest {
         var spec = partition.authority().dispatchSpec();
         var stage = spec.stageGraph().requireStage(lease.stageId());
         var prepared = GenerationPartitionBinder.bind(partition, requestPlan.bindings, now);
+        if (stage.pageKind().isRelational() && partition.job().dependencySet().tabularInputs().isPresent()) {
+            requestPlan.reads.requireLocalSplits(prepared.splits());
+        }
         TaskPurpose taskType = switch (stage.pageKind()) {
             case RELATIONAL_COMPUTE -> TaskPurpose.COMPUTE;
             case RELATIONAL_PARTITION -> TaskPurpose.OUTPUT;

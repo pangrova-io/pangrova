@@ -150,12 +150,14 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
         }
         this.maxInFlight = settings.maxInFlight();
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
-        this.requestFactory = new GenerationDispatchRequestFactory(dependencies.stages(), traceContexts);
+        var sourceReads = new org.pangrova.coordinator.query.execution.dispatch.dag.control
+                .DurableSourceReadPreparation(snapshotValidator, clock);
+        this.requestFactory = new GenerationDispatchRequestFactory(dependencies.stages(), traceContexts, sourceReads);
         var runtime = new org.pangrova.coordinator.query.execution.dispatch.dag.control
                 .DurableStageRuntime.Dependencies(
                 dependencies.stages(), workerManager, scheduler, epochSupplier, leaseDuration,
                 this::registerGraphBeforeSend, this::attachGraphAcknowledgement,
-                dependencies.exchanges(), traceContexts, taskTracker::placementLoad);
+                dependencies.exchanges(), traceContexts, taskTracker::placementLoad, sourceReads);
         this.graphs = new org.pangrova.coordinator.generation.runtime.DurableGenerationGraphs(
                 new org.pangrova.coordinator.generation.runtime.DurableGenerationGraphs.Dependencies(
                         store, runtime, dependencies.dagEngine(), retryBackoff), clock);

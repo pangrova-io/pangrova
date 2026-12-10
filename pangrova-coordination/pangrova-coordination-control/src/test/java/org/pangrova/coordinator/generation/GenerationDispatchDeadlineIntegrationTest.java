@@ -79,7 +79,11 @@ class GenerationDispatchDeadlineIntegrationTest extends ContainerTestBase {
         builds = ModelAuthorityFixtures.artifacts().builds(dataSource);
         executions = new org.pangrova.coordinator.testinfra.CoordinatorGenerationExecutionFixtures(dataSource);
         factory = new GenerationDispatchRequestFactory(
-                ModelAuthorityFixtures.artifacts().stages(dataSource), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory());
+                ModelAuthorityFixtures.artifacts().stages(dataSource),
+                new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory(),
+                new org.pangrova.coordinator.query.execution.dispatch.dag.control.DurableSourceReadPreparation(
+                        ignored -> { throw new AssertionError("Index jobs have their existing pre-claim validator"); },
+                        java.time.Clock.fixed(NOW, java.time.ZoneOffset.UTC)));
     }
 
     @ParameterizedTest

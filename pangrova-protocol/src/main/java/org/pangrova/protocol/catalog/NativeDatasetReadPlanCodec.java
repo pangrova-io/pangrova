@@ -3,6 +3,11 @@ package org.pangrova.protocol.catalog;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.ObjectRequirement;
+import org.pangrova.protocol.capability.BuiltInCapabilityCatalog;
+import org.pangrova.protocol.v2.ArtifactExecutionKind;
+import org.pangrova.protocol.v2.ArtifactWorkKind;
+import org.pangrova.protocol.v2.OperatorBinding;
+import org.pangrova.protocol.v2.RelationDetailEnvelope;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.Requirements;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.v2.DatasetPlanPartitionReadRequest;
@@ -140,6 +145,49 @@ public final class NativeDatasetReadPlanCodec {
             throw new IllegalArgumentException("Retained read requires an ordinary physical scan");
         }
         return new PhysicalProjection(sources);
+    }
+
+    /**
+     * Describes the exact source projection of the current ordered export sink, not its output columns.
+     * This is a preparation contract only: the independent Native export-reader qualification is unchanged.
+     */
+    public static PhysicalProjection physicalExportProjection(Plan plan, List<OperatorBinding> bindings) {
+        SubstraitProtocolVersion.validate(plan);
+        if (plan.getRelationsCount() != 1 || !plan.getRelations(0).hasRoot() || bindings.size() != 1) {
+            throw new IllegalArgumentException("Exact retained export requires one bound terminal sink");
+        }
+        var root = plan.getRelations(0).getRoot();
+        if (!root.getInput().hasExtensionSingle()) {
+            throw new IllegalArgumentException("Exact retained export requires the original tabular sink");
+        }
+        var sink = root.getInput().getExtensionSingle();
+        var binding = bindings.get(0);
+        try {
+            var detail = sink.getDetail().unpack(RelationDetailEnvelope.class);
+            requireExportSink(detail, binding);
+            // The actual stage bytes and sink remain immutable. Only the projection walk
+            // traverses its input, with the original relation kinds and source bounds.
+            var input = plan.getRelations(0).toBuilder().setRoot(root.toBuilder().setInput(sink.getInput()));
+            return physicalProjection(plan.toBuilder().setRelations(0, input).build());
+        } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
+            throw new IllegalArgumentException("Malformed retained export sink", malformed);
+        }
+    }
+
+    private static void requireExportSink(RelationDetailEnvelope detail, OperatorBinding binding) {
+        var build = detail.getArtifactBuild();
+        var capability = BuiltInCapabilityCatalog.tabularExportPlanRef();
+        var output = binding.getOutputArtifact();
+        if (detail.getSchemaVersion() != 1 || !detail.hasArtifactBuild()
+                || !build.getPlanNodeId().equals(binding.getPlanNodeId())
+                || !build.getInvocation().getCapability().equals(capability)
+                || !binding.getCapability().equals(capability) || !binding.hasOutputArtifact()
+                || !output.hasTabularOutputSchema()
+                || !output.getFormat().equals(BuiltInCapabilityCatalog.tabularExportFormat())
+                || output.getExecutionKind() != ArtifactExecutionKind.ARTIFACT_EXECUTION_KIND_EXPORT
+                || output.getWorkKind() != ArtifactWorkKind.ARTIFACT_WORK_KIND_RELATIONAL_PARTITION) {
+            throw new IllegalArgumentException("Exact retained export differs from its original bound tabular sink");
+        }
     }
 
     private static void addRead(Map<String, ScanProjection> sources, ReadRel read) {
