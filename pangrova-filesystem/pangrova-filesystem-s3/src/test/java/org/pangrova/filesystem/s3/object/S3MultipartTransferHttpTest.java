@@ -110,6 +110,36 @@ class S3MultipartTransferHttpTest {
     }
 
     @Test
+    void ordinarySinglePutStreamsOneExactBorrowedWindowAndReturnsTheOriginalVersion() throws Exception {
+        long size = 96L * 1024 * 1024 + 137;
+        headSize = size;
+        var source = new RepeatedInput(size + 1);
+        try (var input = new BufferedInputStream(source, 8192) {
+            @Override public synchronized void mark(int readLimit) {
+                throw new AssertionError("S3 single PUT must not mark or replay the borrowed stream");
+            }
+        }) {
+            var receipt = storage.put(location, "object", input, size, "application/octet-stream");
+            assertThat(receipt.immutableVersionId()).isEqualTo(VERSION);
+            assertThat(receipt.size()).isEqualTo(size);
+            assertThat(source.closed).isFalse();
+            assertThat(input.read()).isEqualTo(42);
+            assertThat(input.read()).isEqualTo(-1);
+        }
+        assertThat(source.closed).isTrue();
+        assertThat(source.maximumRead).isLessThanOrEqualTo(64 * 1024);
+        assertThat(uploaded.bytes()).isEqualTo(size);
+        byte[] block = new byte[64 * 1024];
+        Arrays.fill(block, (byte) 42);
+        var digest = Sha256Digests.sha256();
+        for (long offset = 0; offset < size; offset += block.length) {
+            digest.update(block, 0, (int) Math.min(block.length, size - offset));
+        }
+        assertThat(uploaded.sha256()).isEqualTo(HexFormat.of().formatHex(digest.digest()));
+        assertThat(calls).containsExactly("put", "head:" + VERSION);
+    }
+
+    @Test
     void eachMultipartOperationHasOnlyOneProviderAttemptOnOrdinaryServiceFailure() {
         var upload = new MultipartUpload(UPLOAD_ID, location, "object");
         var part = new UploadedPart(1, PART, 4);
@@ -173,7 +203,7 @@ class S3MultipartTransferHttpTest {
                 return;
             }
             calls.add(operation);
-            if ("part".equals(operation)) uploaded = S3UploadWire.read(exchange);
+            if ("part".equals(operation) || "put".equals(operation)) uploaded = S3UploadWire.read(exchange);
             else exchange.getRequestBody().transferTo(java.io.OutputStream.nullOutputStream());
             if (operation.equals(rejectedOperation)) {
                 xml(exchange, 503, "<Error><Code>SlowDown</Code></Error>");
@@ -182,6 +212,11 @@ class S3MultipartTransferHttpTest {
             switch (operation) {
                 case "begin" -> xml(exchange, 200, "<InitiateMultipartUploadResult><Bucket>bucket</Bucket>"
                         + "<Key>root/object</Key><UploadId>" + UPLOAD_ID + "</UploadId></InitiateMultipartUploadResult>");
+                case "put" -> {
+                    exchange.getResponseHeaders().set("x-amz-version-id", VERSION);
+                    exchange.getResponseHeaders().set("ETag", ETAG);
+                    exchange.sendResponseHeaders(200, -1);
+                }
                 case "part" -> {
                     exchange.getResponseHeaders().set("ETag", PART);
                     exchange.sendResponseHeaders(200, -1);
@@ -219,7 +254,7 @@ class S3MultipartTransferHttpTest {
         if ("HEAD".equals(method)) return "head";
         if ("GET".equals(method)) return "abort-probe";
         if ("DELETE".equals(method)) return "abort";
-        if ("PUT".equals(method)) return "part";
+        if ("PUT".equals(method)) return query == null ? "put" : "part";
         if ("POST".equals(method) && query != null && query.startsWith("uploads")) return "begin";
         return "complete";
     }
@@ -234,6 +269,7 @@ class S3MultipartTransferHttpTest {
     private static final class RepeatedInput extends InputStream {
         private long remaining;
         private boolean closed;
+        private int maximumRead;
 
         private RepeatedInput(long remaining) { this.remaining = remaining; }
         @Override public int read() {
@@ -242,6 +278,7 @@ class S3MultipartTransferHttpTest {
             return 42;
         }
         @Override public int read(byte[] bytes, int offset, int length) {
+            maximumRead = Math.max(maximumRead, length);
             if (length == 0) return 0;
             if (remaining == 0) return -1;
             int count = (int) Math.min(remaining, length);

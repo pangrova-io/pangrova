@@ -458,10 +458,15 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
     public FileStat put(ObjectLocation location, String path, InputStream data, long size,
             String contentType) throws IOException {
         requireUploadSize(path, size);
-        var request = putRequest(location.profile(), location.key(path), size, contentType);
+        var input = new ExactUploadStream(data, size);
+        var request = putRequest(location.profile(), location.key(path), size, contentType)
+                .overrideConfiguration(S3ObjectStoreAccessor::singleAttempt);
         PutObjectResponse response;
         try {
-            response = client.putObject(request.build(), RequestBody.fromInputStream(data, size));
+            // Borrowed input is a single bounded window, as in the multipart
+            // path. A provider retry cannot rewind or consume its next object.
+            response = client.putObject(request.build(), RequestBody.fromInputStream(input, size));
+            input.requireConsumed();
         } catch (S3Exception failure) {
             throw translate("Failed to write '" + path + "'", failure);
         } catch (SdkException failure) {
