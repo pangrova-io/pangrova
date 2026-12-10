@@ -2,6 +2,7 @@ package org.pangrova.worker.maintenance;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.concurrency.ExecutorDrain;
+import org.pangrova.protocol.catalog.NativeLanceRewriteLease;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
 import org.pangrova.protocol.maintenance.CompactionWorkerResources;
 import org.pangrova.protocol.task.CanonicalTaskRequests;
@@ -15,7 +16,9 @@ import org.pangrova.protocol.v2.TaskReport;
 import org.pangrova.protocol.v2.TaskReportOrigin;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.protocol.v2.TaskState;
+import org.pangrova.worker.catalog.WorkerNativeRewriteLease;
 import org.pangrova.worker.execution.WorkerExecutedTaskBackend;
+import org.pangrova.worker.file.ObjectStoreAccessorFactory;
 import org.pangrova.worker.resource.memory.MemoryArbitrator;
 import org.pangrova.worker.resource.memory.NodeMemoryPool;
 import org.slf4j.Logger;
@@ -52,6 +55,7 @@ public final class WorkerCompactionTaskBackend implements WorkerExecutedTaskBack
     private final Supplier<MemoryArbitrator> memoryArbitrator;
     private final Supplier<NodeMemoryPool> nodeMemoryPool;
     private final Supplier<String> nativeSpillDirectory;
+    private final Supplier<ObjectStoreAccessorFactory> objectStores;
     private boolean deploymentClosed;
     private final ConcurrentHashMap<Long, Session> sessions = new ConcurrentHashMap<>();
     private final AtomicLong nextHandle = new AtomicLong();
@@ -85,6 +89,16 @@ public final class WorkerCompactionTaskBackend implements WorkerExecutedTaskBack
             int maxConcurrent, int queueCapacity, Runnable closeDeployment,
             Supplier<MemoryArbitrator> memoryArbitrator, Supplier<NodeMemoryPool> nodeMemoryPool,
             Supplier<String> nativeSpillDirectory) {
+        this(providers, maxConcurrent, queueCapacity, closeDeployment, memoryArbitrator, nodeMemoryPool,
+                nativeSpillDirectory, () -> null);
+    }
+
+    /** Explicitly installed original rewrite roles borrow the same deployment-owned filesystem SPI. */
+    public WorkerCompactionTaskBackend(java.util.Collection<? extends CompactionWorkerResources> providers,
+            int maxConcurrent, int queueCapacity, Runnable closeDeployment,
+            Supplier<MemoryArbitrator> memoryArbitrator, Supplier<NodeMemoryPool> nodeMemoryPool,
+            Supplier<String> nativeSpillDirectory, Supplier<ObjectStoreAccessorFactory> objectStores) {
+        this.objectStores = Objects.requireNonNull(objectStores, "Original Worker filesystem factory");
         this.closeDeployment = Objects.requireNonNull(closeDeployment, "compaction deployment close");
         this.memoryArbitrator = Objects.requireNonNull(memoryArbitrator, "Worker memory arbitrator");
         this.nodeMemoryPool = Objects.requireNonNull(nodeMemoryPool, "Worker node memory pool");
@@ -202,6 +216,7 @@ public final class WorkerCompactionTaskBackend implements WorkerExecutedTaskBack
         private final TaskRequest request;
         private final CompactionWorkerResources.Lease physical;
         private WorkerCompactionNativeResources nativeResources;
+        private volatile WorkerLanceRewriteResources nativeRewrite;
         private boolean physicalClosed;
 
         private ScopedLease(TaskRequest request, CompactionWorkerResources.Lease physical) {
@@ -215,12 +230,28 @@ public final class WorkerCompactionTaskBackend implements WorkerExecutedTaskBack
 
         /** The Worker's cancellation reaches the provider stage, not only the host thread. */
         @Override public void cancel() {
+            var rewrite = nativeRewrite;
+            if (rewrite != null) rewrite.cancel();
             physical.cancel();
         }
 
         @Override public org.pangrova.connector.api.compaction.CompactionStage.Receipt stage(
                 org.pangrova.connector.api.compaction.CompactionStage.Attempt attempt, Runnable requireActive) {
             var budget = physical.nativeSortBudget();
+            Optional<NativeLanceRewriteLease.Budget> rewrite = physical instanceof NativeLanceRewriteLease role
+                    ? role.nativeRewriteBudget() : Optional.empty();
+            if (rewrite.isPresent()) {
+                if (budget.isPresent() || !(physical instanceof WorkerNativeRewriteLease local)) {
+                    throw new IllegalStateException(
+                            "Native rewrite requires its exclusive original Worker-local lease");
+                }
+                requireActive.run();
+                nativeRewrite = WorkerLanceRewriteResources.open(rewrite.orElseThrow(), request,
+                        local.originalNativeStorageBinding(), nativeSpillDirectory.get(),
+                        nodeMemoryPool.get(), memoryArbitrator.get(), objectStores.get());
+                requireActive.run();
+                return local.stage(attempt, requireActive, nativeRewrite);
+            }
             if (budget.isEmpty()) {
                 return physical.stage(attempt, requireActive);
             }
@@ -233,6 +264,7 @@ public final class WorkerCompactionTaskBackend implements WorkerExecutedTaskBack
 
         @Override public void close() {
             if (nativeResources != null) nativeResources.joinNative();
+            if (nativeRewrite != null) nativeRewrite.joinNative();
             if (!physicalClosed) {
                 physical.close();
                 physicalClosed = true;
@@ -240,6 +272,10 @@ public final class WorkerCompactionTaskBackend implements WorkerExecutedTaskBack
             if (nativeResources != null) {
                 nativeResources.close();
                 nativeResources = null;
+            }
+            if (nativeRewrite != null) {
+                nativeRewrite.close();
+                nativeRewrite = null;
             }
         }
     }

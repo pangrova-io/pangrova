@@ -25,6 +25,72 @@ public record IcebergCompactionAdmission(String principal, ConnectorMaintenanceR
 
     /** The accepted parent and maintenance run must describe the same controlled table. */
     public IcebergCompactionAdmission {
+        requireOriginal(principal, run, ParentReference.from(parent));
+    }
+
+    /** Header only: the original immutable accepted publication, not a second member set or authority. */
+    public record ParentReference(CatalogWriteObjectReservation.Plan plan, String metadataUri, long snapshot,
+            long sequence, String digest, long memberCount) {
+        public ParentReference {
+            Objects.requireNonNull(plan);
+            requireText(metadataUri);
+            Sha256Digests.requireSha256(digest, "Iceberg accepted membership");
+            if (snapshot <= 0 || sequence <= 0 || memberCount <= 0
+                    || memberCount > IcebergCatalogPublication.MAX_MEMBERS) {
+                throw new IllegalArgumentException("Incomplete original Iceberg parent reference");
+            }
+        }
+
+        static ParentReference from(IcebergCatalogPublication.Retained retained) {
+            return new ParentReference(retained.plan(), retained.metadataUri(), retained.snapshot(),
+                    retained.sequence(), retained.digest(), retained.members().size());
+        }
+    }
+
+    /** Same original admission identity without retaining or loading all source members. */
+    public record Reference(String principal, ConnectorMaintenanceRun run, ParentReference parent) {
+        public Reference {
+            requireOriginal(principal, run, parent);
+        }
+
+        /** Domain-separated identity is byte-for-byte the original accepted admission fingerprint. */
+        public CatalogWriteObjectReservation.Plan plan() {
+            var original = parent.plan();
+            var deployment = original.deployment();
+            var scope = original.scope();
+            var digest = Sha256Digests.sha256();
+            for (String field : List.of("pangrova-iceberg-compaction-admission-v1",
+                    run.runId().toString(), run.tableId().toString(), principal, run.holder(),
+                    Long.toString(run.epoch()), run.versionBefore(),
+                    original.executionId(), original.fingerprint(), deployment.catalog(), deployment.incarnation(),
+                    Long.toString(deployment.revision()), original.tenant(), original.schema(), original.table(),
+                    original.tableUuid().toString(), Long.toString(original.baseSnapshot()),
+                    original.provider().name(), scope.namespaceId(), scope.tableRoot(),
+                    parent.metadataUri(), Long.toString(parent.snapshot()), Long.toString(parent.sequence()),
+                    parent.digest())) {
+                field(digest, field);
+            }
+            return new CatalogWriteObjectReservation.Plan(run.runId().toString(),
+                    HexFormat.of().formatHex(digest.digest()), deployment, original.tenant(), original.schema(),
+                    original.table(), run.tableId(), original.tableUuid(), parent.snapshot(),
+                    original.provider(), scope);
+        }
+
+        /** Reconstitutes the existing complete view only when it matches this same original accepted header. */
+        public IcebergCompactionAdmission materialize(IcebergCatalogPublication.Retained retained) {
+            if (!parent.equals(ParentReference.from(retained))) {
+                throw new IllegalArgumentException("Iceberg materialized parent differs from its original reference");
+            }
+            return new IcebergCompactionAdmission(principal, run, retained);
+        }
+    }
+
+    public Reference reference() { return new Reference(principal, run, ParentReference.from(parent)); }
+
+    /** Existing materialized caller uses exactly the same original header identity. */
+    public CatalogWriteObjectReservation.Plan plan() { return reference().plan(); }
+
+    private static void requireOriginal(String principal, ConnectorMaintenanceRun run, ParentReference parent) {
         Objects.requireNonNull(run);
         Objects.requireNonNull(parent);
         if (!run.tableId().equals(parent.plan().controlTableId())) {
@@ -33,28 +99,6 @@ public record IcebergCompactionAdmission(String principal, ConnectorMaintenanceR
         requireText(principal);
         requireText(run.holder());
         requireText(run.versionBefore());
-    }
-
-    /** Domain-separated, repeatable stage identity derived from the complete original input. */
-    public CatalogWriteObjectReservation.Plan plan() {
-        var original = parent.plan();
-        var deployment = original.deployment();
-        var scope = original.scope();
-        var digest = Sha256Digests.sha256();
-        for (String field : List.of("pangrova-iceberg-compaction-admission-v1",
-                run.runId().toString(), run.tableId().toString(), principal, run.holder(),
-                Long.toString(run.epoch()), run.versionBefore(),
-                original.executionId(), original.fingerprint(), deployment.catalog(), deployment.incarnation(),
-                Long.toString(deployment.revision()), original.tenant(), original.schema(), original.table(),
-                original.tableUuid().toString(), Long.toString(original.baseSnapshot()),
-                original.provider().name(), scope.namespaceId(), scope.tableRoot(),
-                parent.metadataUri(), Long.toString(parent.snapshot()), Long.toString(parent.sequence()),
-                parent.digest())) {
-            field(digest, field);
-        }
-        return new CatalogWriteObjectReservation.Plan(run.runId().toString(),
-                HexFormat.of().formatHex(digest.digest()), deployment, original.tenant(), original.schema(),
-                original.table(), run.tableId(), original.tableUuid(), parent.snapshot(), original.provider(), scope);
     }
 
     private static byte[] requireText(String value) {
@@ -82,6 +126,16 @@ public record IcebergCompactionAdmission(String principal, ConnectorMaintenanceR
             Objects.requireNonNull(admission);
             Objects.requireNonNull(admittedAt);
         }
+
+        public RecordedReference reference() { return new RecordedReference(admission.reference(), admittedAt); }
+    }
+
+    /** Same durable original admission timestamp and identity, without a source member Map. */
+    public record RecordedReference(Reference admission, Instant admittedAt) {
+        public RecordedReference {
+            Objects.requireNonNull(admission);
+            Objects.requireNonNull(admittedAt);
+        }
     }
 
     /** The catalog host's maintenance input port; neither method opens a provider or physical write slot. */
@@ -92,5 +146,13 @@ public record IcebergCompactionAdmission(String principal, ConnectorMaintenanceR
 
         /** Record the same original input once under the current lease and accepted catalog parent. */
         Optional<Recorded> admitIcebergCompaction(SourceTableKey key, String principal, ConnectorMaintenanceRun run);
+
+        /** Internal original-owner preview; no full membership or new physical grant. */
+        Optional<Reference> prepareIcebergCompactionReference(
+                SourceTableKey key, String principal, ConnectorMaintenanceRun run);
+
+        /** Record the existing original input without collecting the accepted member set. */
+        Optional<RecordedReference> admitIcebergCompactionReference(
+                SourceTableKey key, String principal, ConnectorMaintenanceRun run);
     }
 }

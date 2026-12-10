@@ -5,10 +5,12 @@ import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
 import org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease;
+import org.pangrova.protocol.catalog.NativeLanceRewriteLease;
 import org.pangrova.protocol.maintenance.CompactionCatalogFormat;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
 import org.pangrova.protocol.maintenance.CompactionWorkerResources;
 import org.pangrova.protocol.task.CanonicalTaskRequests;
+import org.pangrova.protocol.v2.ObjectStoreExecutionBinding;
 import org.pangrova.protocol.v2.TaskRequest;
 
 import java.nio.file.Files;
@@ -75,7 +77,7 @@ public final class CatalogCompactionResources<A, S extends CompactionCatalogForm
                     }
                     return Objects.requireNonNull(resources.open(request, work));
                 });
-                return new StageLease<>(serviceOwner, declaration, physical);
+                return new StageLease<>(serviceOwner, declaration, physical, request, work);
             } catch (RuntimeException | Error failure) {
                 declaration.close();
                 throw failure;
@@ -93,17 +95,21 @@ public final class CatalogCompactionResources<A, S extends CompactionCatalogForm
         }
     }
 
-    private static final class StageLease<S> implements Lease {
+    private static final class StageLease<S> implements WorkerNativeRewriteLease {
         private final ConnectorServiceLease<S> service;
         private final WorkerCatalogRegistry.DeclarationLease declaration;
         private final Lease physical;
+        private final TaskRequest request;
+        private final CompactionStageCodec.Work work;
         private final java.util.concurrent.locks.ReentrantLock retirement =
                 new java.util.concurrent.locks.ReentrantLock();
         private boolean retiring;
         private boolean closed;
 
         private StageLease(ConnectorServiceLease<S> service, WorkerCatalogRegistry.DeclarationLease declaration,
-                Lease physical) {
+                Lease physical, TaskRequest request, CompactionStageCodec.Work work) {
+            this.request = request;
+            this.work = work;
             this.service = service;
             this.declaration = declaration;
             this.physical = physical;
@@ -145,6 +151,30 @@ public final class CatalogCompactionResources<A, S extends CompactionCatalogForm
                 NativeSortResources resources) {
             var checkpoint = ConnectorServiceLease.hostCallback(requireActive);
             return service.call(format -> physical.stage(attempt, checkpoint, resources));
+        }
+
+        @Override public java.util.Optional<NativeLanceRewriteLease.Budget> nativeRewriteBudget() {
+            return service.call(format -> physical instanceof NativeLanceRewriteLease role
+                    ? role.nativeRewriteBudget() : java.util.Optional.empty());
+        }
+
+        @Override public ObjectStoreExecutionBinding originalNativeStorageBinding() {
+            if (nativeRewriteBudget().isEmpty()) {
+                throw new IllegalStateException("Original catalog lease has no Native rewrite role");
+            }
+            return NativeStorageScopeResolver.create(work.catalog(), request.getSecurity().getTenantId(),
+                    declaration.declaration().resolved());
+        }
+
+        @Override public CompactionStage.Receipt stage(CompactionStage.Attempt attempt, Runnable requireActive,
+                NativeLanceRewriteLease.Resources resources) {
+            var checkpoint = ConnectorServiceLease.hostCallback(requireActive);
+            return service.call(format -> {
+                if (!(physical instanceof NativeLanceRewriteLease role)) {
+                    throw new IllegalStateException("Original connector lease has no Native rewrite role");
+                }
+                return role.stage(attempt, checkpoint, resources);
+            });
         }
 
         @Override public void close() {

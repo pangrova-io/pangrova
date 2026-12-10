@@ -360,30 +360,57 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     @Override
     public Optional<IcebergCompactionAdmission> prepareIcebergCompaction(
             SourceTableKey key, String principal, ConnectorMaintenanceRun run) {
-        return transaction(c -> prepareCompaction(c, key, principal, run));
+        return transaction(c -> {
+            var prepared = prepareCompaction(c, key, principal, run);
+            return prepared.isEmpty() ? Optional.empty() : Optional.of(prepared.orElseThrow().materialize(c));
+        });
     }
 
     @Override
     public Optional<IcebergCompactionAdmission.Recorded> admitIcebergCompaction(
             SourceTableKey key, String principal, ConnectorMaintenanceRun run) {
         return transaction(c -> {
-            var original = prepareCompaction(c, key, principal, run);
-            if (original.isEmpty()) return Optional.empty();
-            return Optional.of(JdbcIcebergCompactionAdmissions.record(c, original.orElseThrow()));
+            var prepared = prepareCompaction(c, key, principal, run);
+            if (prepared.isEmpty()) return Optional.empty();
+            return Optional.of(JdbcIcebergCompactionAdmissions.record(c, prepared.orElseThrow().materialize(c)));
         });
     }
 
-    private Optional<IcebergCompactionAdmission> prepareCompaction(Connection c, SourceTableKey key,
+    @Override
+    public Optional<IcebergCompactionAdmission.Reference> prepareIcebergCompactionReference(
+            SourceTableKey key, String principal, ConnectorMaintenanceRun run) {
+        return transaction(c -> prepareCompaction(c, key, principal, run).map(PreparedIcebergCompaction::reference));
+    }
+
+    @Override
+    public Optional<IcebergCompactionAdmission.RecordedReference> admitIcebergCompactionReference(
+            SourceTableKey key, String principal, ConnectorMaintenanceRun run) {
+        return transaction(c -> {
+            var prepared = prepareCompaction(c, key, principal, run);
+            if (prepared.isEmpty()) return Optional.empty();
+            return Optional.of(JdbcIcebergCompactionAdmissions.record(c, prepared.orElseThrow().reference()));
+        });
+    }
+
+    private record PreparedIcebergCompaction(IcebergCompactionAdmission.Reference reference,
+            JdbcIcebergRetainedSnapshots.ReferenceSelection selected) {
+        IcebergCompactionAdmission materialize(Connection c) throws SQLException {
+            return reference.materialize(JdbcIcebergRetainedSnapshots.materialize(c, selected));
+        }
+    }
+
+    private Optional<PreparedIcebergCompaction> prepareCompaction(Connection c, SourceTableKey key,
             String principal, ConnectorMaintenanceRun run) throws SQLException {
         Objects.requireNonNull(key);
         Objects.requireNonNull(principal);
         Objects.requireNonNull(run);
         c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
         if (!JdbcIcebergRetainedSnapshots.lockForRewrite(c, deployment, key)) return Optional.empty();
-        var selected = JdbcIcebergRetainedSnapshots.selectRetained(c, deployment, key, OptionalLong.empty())
+        var selected = JdbcIcebergRetainedSnapshots.selectReference(c, deployment, key)
                 .orElseThrow(() -> new IllegalStateException("Missing enrolled Iceberg head"));
         JdbcCatalogMaintenanceFence.requireCurrent(c, deployment, key, principal, run, true);
-        return Optional.of(new IcebergCompactionAdmission(principal, run, selected.retained()));
+        var reference = new IcebergCompactionAdmission.Reference(principal, run, selected.parent());
+        return Optional.of(new PreparedIcebergCompaction(reference, selected));
     }
 
     @Override

@@ -2,6 +2,7 @@ package org.pangrova.worker.maintenance;
 
 import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.connector.api.compaction.CompactionStage;
+import org.pangrova.protocol.catalog.NativeLanceRewriteLease;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
 import org.pangrova.protocol.maintenance.CompactionWorkerResources;
 import org.pangrova.protocol.task.CanonicalTaskRequests;
@@ -30,8 +31,9 @@ public final class WorkerCompactionStage {
             throw new IllegalStateException("No qualified compaction resource owner");
         }
         try (var lease = Objects.requireNonNull(resources.open(request, work), "stage lease")) {
-            if (lease.nativeSortBudget().isPresent()) {
-                throw new UnsupportedOperationException("Native sorting requires the original Worker backend");
+            if (lease.nativeSortBudget().isPresent() || (lease instanceof NativeLanceRewriteLease rewrite
+                    && rewrite.nativeRewriteBudget().isPresent())) {
+                throw new UnsupportedOperationException("Native compaction requires the original Worker backend");
             }
             return executeLeased(work, lease, () -> {});
         }

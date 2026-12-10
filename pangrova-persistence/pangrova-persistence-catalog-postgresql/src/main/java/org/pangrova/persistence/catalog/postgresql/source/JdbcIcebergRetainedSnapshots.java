@@ -39,7 +39,31 @@ public final class JdbcIcebergRetainedSnapshots {
         return selectRetained(c, deployment, key, selected).map(Selection::forRead);
     }
 
+    record ReferenceSelection(SourceCatalogDeclaration declaration, IcebergCompactionAdmission.ParentReference parent,
+            JdbcIcebergCatalogPublication.Accepted accepted) {}
+
     static Optional<Selection> selectRetained(Connection c, SourceCatalogDeployment deployment,
+            SourceTableKey key, OptionalLong selected) throws SQLException {
+        var reference = selectParent(c, deployment, key, selected);
+        if (reference.isEmpty()) return Optional.empty();
+        var original = reference.orElseThrow();
+        return Optional.of(new Selection(original.declaration(), materialize(c, original)));
+    }
+
+    /** Header-only existing accepted owner path; independently checks the original metadata member. */
+    static Optional<ReferenceSelection> selectReference(Connection c, SourceCatalogDeployment deployment,
+            SourceTableKey key) throws SQLException {
+        var selected = selectParent(c, deployment, key, OptionalLong.empty());
+        if (selected.isPresent()) {
+            var reference = selected.orElseThrow();
+            var parent = reference.parent();
+            JdbcIcebergCatalogPublication.projectRetained(c, parent.plan(), reference.accepted(),
+                    List.of(new CatalogObjectMembership.Required(parent.metadataUri(), -1)));
+        }
+        return selected;
+    }
+
+    private static Optional<ReferenceSelection> selectParent(Connection c, SourceCatalogDeployment deployment,
             SourceTableKey key, OptionalLong selected) throws SQLException {
         JdbcCatalogWriteGuard.requireCatalog(c, key.tenant(), deployment);
         var declaration = JdbcCatalogWriteGuard.currentDeclaration(c, deployment);
@@ -92,8 +116,7 @@ public final class JdbcIcebergRetainedSnapshots {
                 if (rows.next()) throw new IllegalStateException("Ambiguous Iceberg JDBC pointer");
             }
         }
-        var result = load(c, declaration, key.tenant(), controlTable, tableUuid, selected.orElse(head));
-        return Optional.of(new Selection(declaration, result));
+        return Optional.of(loadReference(c, declaration, key.tenant(), controlTable, tableUuid, selected.orElse(head)));
     }
 
     /**
@@ -102,8 +125,8 @@ public final class JdbcIcebergRetainedSnapshots {
      * This first projection avoids rescanning the original retained inventory for each group.
      */
     static Map<String, CatalogObjectMembership.Receipt> projectCompactionGroup(Connection c,
-            IcebergCompactionAdmission.Recorded recorded, CompactionStageRequest request, ExecutionAnchor owner,
-            List<CatalogObjectMembership.Required> sdkGroup) throws SQLException {
+            IcebergCompactionAdmission.RecordedReference recorded, CompactionStageRequest request,
+            ExecutionAnchor owner, List<CatalogObjectMembership.Required> sdkGroup) throws SQLException {
         var admission = recorded.admission();
         var parent = admission.parent();
         var original = parent.plan();
@@ -129,15 +152,16 @@ public final class JdbcIcebergRetainedSnapshots {
         JdbcIcebergCatalogPublication.requireProjectedParentPointer(c, original, parent.metadataUri());
         var accepted = JdbcIcebergCatalogPublication.accepted(c, original.fingerprint());
         if (accepted == null || accepted.snapshot() != parent.snapshot() || accepted.sequence() != parent.sequence()
-                || !accepted.uri().equals(parent.metadataUri()) || accepted.count() != parent.members().size()
+                || !accepted.uri().equals(parent.metadataUri()) || accepted.count() != parent.memberCount()
                 || !Sha256Digests.equalSha256(accepted.membershipDigest(), parent.digest())) {
             throw new IllegalStateException("Original accepted Iceberg parent differs on projection");
         }
         return JdbcIcebergCatalogPublication.projectRetained(c, original, accepted, exact);
     }
 
-    private static List<CatalogObjectMembership.Required> exactGroupMembers(IcebergCatalogPublication.Retained parent,
-            CompactionStageRequest request, List<CatalogObjectMembership.Required> sdkGroup) {
+    private static List<CatalogObjectMembership.Required> exactGroupMembers(
+            IcebergCompactionAdmission.ParentReference parent, CompactionStageRequest request,
+            List<CatalogObjectMembership.Required> sdkGroup) {
         var group = request.attempt().group();
         if (sdkGroup.size() != group.inputFiles()) {
             throw new IllegalArgumentException("Iceberg SDK projection differs from its original group count");
@@ -216,6 +240,11 @@ public final class JdbcIcebergRetainedSnapshots {
     /** Loads the accepted snapshot and its versioned inventory using the caller's transaction. */
     public static IcebergCatalogPublication.Retained load(Connection c, SourceCatalogDeclaration declaration,
             String tenant, UUID controlTable, UUID tableUuid, long snapshot) throws SQLException {
+        return materialize(c, loadReference(c, declaration, tenant, controlTable, tableUuid, snapshot));
+    }
+
+    private static ReferenceSelection loadReference(Connection c, SourceCatalogDeclaration declaration,
+            String tenant, UUID controlTable, UUID tableUuid, long snapshot) throws SQLException {
         if (c.getAutoCommit() || snapshot <= 0 || !"iceberg".equals(declaration.provider())) {
             throw new IllegalArgumentException("Retained Iceberg reads require a transaction and selected snapshot");
         }
@@ -253,9 +282,17 @@ public final class JdbcIcebergRetainedSnapshots {
         if (accepted == null || accepted.snapshot() != snapshot) {
             throw new IllegalStateException("Iceberg snapshot has no matching committed publication receipt");
         }
-        var inventory = new JdbcIcebergCatalogPublication.Inventory(plan);
-        JdbcIcebergCatalogPublication.loadRetained(c, plan, accepted, inventory);
-        return new IcebergCatalogPublication.Retained(plan, accepted.uri(), snapshot, accepted.sequence(),
-                accepted.membershipDigest(), inventory.receipts());
+        var parent = new IcebergCompactionAdmission.ParentReference(plan, accepted.uri(), snapshot,
+                accepted.sequence(), accepted.membershipDigest(), accepted.count());
+        return new ReferenceSelection(declaration, parent, accepted);
+    }
+
+    static IcebergCatalogPublication.Retained materialize(Connection c, ReferenceSelection reference)
+            throws SQLException {
+        var parent = reference.parent();
+        var inventory = new JdbcIcebergCatalogPublication.Inventory(parent.plan());
+        JdbcIcebergCatalogPublication.loadRetained(c, parent.plan(), reference.accepted(), inventory);
+        return new IcebergCatalogPublication.Retained(parent.plan(), parent.metadataUri(), parent.snapshot(),
+                parent.sequence(), parent.digest(), inventory.receipts());
     }
 }

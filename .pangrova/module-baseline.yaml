@@ -664,6 +664,7 @@ artifacts:
     path: pangrova-connector/pangrova-connector-lance
     mainPackages:
       - org.pangrova.connector.lance
+      - org.pangrova.connector.lance.compaction
       - org.pangrova.connector.lance.enums
     pomDependencies:
       pangrova-common: compile
@@ -715,6 +716,8 @@ artifacts:
     providers:
       "org.pangrova.connector.api.plugin.ConnectorFactory":
         - org.pangrova.connector.lance.LanceConnectorFactory
+      "org.pangrova.protocol.catalog.LanceCompactionCatalogFormat":
+        - org.pangrova.connector.lance.compaction.LanceSdkCompactionCatalogFormat
   pangrova-connector-paimon:
     path: pangrova-connector/pangrova-connector-paimon
     mainPackages:
