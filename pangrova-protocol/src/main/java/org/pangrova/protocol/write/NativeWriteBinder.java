@@ -29,6 +29,9 @@ public final class NativeWriteBinder {
         }
         if (!output.hasLance()) return request;
         var lance = output.getLance();
+        if (lance.hasOrdinaryFile()) {
+            return LanceOrdinaryFilePlan.bind(request);
+        }
         if (lance.hasOriginalInputAllocation() || lance.hasOriginalInputTask()) {
             OriginalArrowInputTaskPlan.require(request);
             return request;

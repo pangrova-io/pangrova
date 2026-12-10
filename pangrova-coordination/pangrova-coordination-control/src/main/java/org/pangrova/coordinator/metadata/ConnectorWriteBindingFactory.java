@@ -19,6 +19,7 @@ import org.pangrova.connector.api.metadata.NativeWriteAllocation;
 import org.pangrova.connector.api.metadata.NativePhysicalWriteAllocation;
 import org.pangrova.protocol.write.PhysicalFileWriteBindingFactory;
 import org.pangrova.protocol.write.OriginalArrowInputAllocationCodec;
+import org.pangrova.protocol.write.LanceOrdinaryFilePlan;
 
 /** Builds the immutable connector write contract dispatched to Workers. */
 public final class ConnectorWriteBindingFactory {
@@ -38,6 +39,10 @@ public final class ConnectorWriteBindingFactory {
         var allocation = outputHandle.nativeWriteAllocation();
         var physical = outputHandle.nativePhysicalWriteAllocation();
         var originalInput = outputHandle.nativeOriginalArrowInputAllocation();
+        var ordinaryFile = outputHandle.nativeDatasetFileLimits();
+        if (ordinaryFile.isPresent() && (allocation.isEmpty() || originalInput.isPresent())) {
+            throw new IllegalArgumentException("Ordinary file requires its own Dataset allocation");
+        }
         if (originalInput.isPresent() && allocation.isEmpty()) {
             throw new IllegalArgumentException("Original Arrow input requires its exact Dataset allocation");
         }
@@ -53,6 +58,10 @@ public final class ConnectorWriteBindingFactory {
             if (originalInput.isPresent()) {
                 return output.toBuilder().setLance(output.getLance().toBuilder().setOriginalInputAllocation(
                         OriginalArrowInputAllocationCodec.encode(originalInput.orElseThrow()))).build();
+            }
+            if (ordinaryFile.isPresent()) {
+                return output.toBuilder().setLance(output.getLance().toBuilder().setOrdinaryFile(
+                        LanceOrdinaryFilePlan.template(ordinaryFile.orElseThrow()))).build();
             }
             return output;
         }

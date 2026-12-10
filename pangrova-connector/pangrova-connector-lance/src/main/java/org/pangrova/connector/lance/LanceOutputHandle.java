@@ -4,6 +4,8 @@ import com.fasterxml.jackson.annotation.JsonInclude;
 import org.pangrova.connector.api.enums.NativeWriteOperation;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.metadata.NativeWriteAllocation;
+import org.pangrova.connector.api.metadata.NativeDatasetFileLimits;
+import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.connector.api.metadata.NativeOriginalArrowInputAllocation;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import java.util.Optional;
@@ -47,6 +49,19 @@ public record LanceOutputHandle(LanceTableHandle table, NativeWriteAllocation al
 
     @Override public Optional<NativeOriginalArrowInputAllocation> nativeOriginalArrowInputAllocation() {
         return Optional.ofNullable(originalInput);
+    }
+
+    /** The private ordinary OSS cohort allocates one V2.0 file, not a Blob input or maintenance output. */
+    @Override public Optional<NativeDatasetFileLimits> nativeDatasetFileLimits() {
+        if (originalInput != null || LanceManagedBlobDeclaration.declared(table.properties())
+                || !table.datasetUri().startsWith("oss://")
+                || (allocation.operation() != NativeWriteOperation.CREATE
+                        && allocation.operation() != NativeWriteOperation.APPEND)
+                || !"INSERT".equals(mode)) {
+            return Optional.empty();
+        }
+        StorageObjectScope.canonical("oss", table.datasetUri());
+        return Optional.of(new NativeDatasetFileLimits(64L * 1024 * 1024, 1024 * 1024, 4L * 1024 * 1024));
     }
 
     @Override public Optional<SchemaTableName> targetTable() { return Optional.of(table.table()); }

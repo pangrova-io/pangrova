@@ -3601,6 +3601,15 @@ file {
     field { name: "base_snapshot" number: 12 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.AcceptedSourceSnapshotRef" json_name: "baseSnapshot" }
     field { name: "original_input_allocation" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.OriginalArrowInputAllocation" json_name: "originalInputAllocation" }
     field { name: "original_input_task" number: 14 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.OriginalArrowInputTaskIssuance" json_name: "originalInputTask" }
+    field { name: "ordinary_file" number: 15 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.OrdinaryDatasetFileIssuance" json_name: "ordinaryFile" }
+  }
+  message_type {
+    name: "OrdinaryDatasetFileIssuance"
+    field { name: "maximum_file_bytes" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "maximumFileBytes" }
+    field { name: "maximum_transaction_bytes" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "maximumTransactionBytes" }
+    field { name: "writer_cache_bytes" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "writerCacheBytes" }
+    field { name: "task_attempt" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.TaskAttemptId" json_name: "taskAttempt" }
+    field { name: "data_uri" number: 5 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "dataUri" }
   }
   message_type {
     name: "OriginalArrowInputAllocation"

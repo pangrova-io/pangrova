@@ -63,6 +63,11 @@ public interface ConnectorOutputTableHandle {
         return Optional.empty();
     }
 
+    /** Opt-in to one bounded ordinary file, distinct from the private original-input producer. */
+    default Optional<NativeDatasetFileLimits> nativeDatasetFileLimits() {
+        return Optional.empty();
+    }
+
     /** Exact catalog-accepted base required by a positive Native Dataset write allocation. */
     default Optional<AcceptedSourceSnapshot> acceptedWriteBaseSnapshot() {
         return Optional.empty();

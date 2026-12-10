@@ -330,6 +330,20 @@ message LanceWriteBinding {
   // writer does not consume it or gain capability merely from its presence.
   OriginalArrowInputAllocation original_input_allocation = 13;
   OriginalArrowInputTaskIssuance original_input_task = 14;
+  // Ordinary bounded file metadata, never a Blob or Artifact authority.
+  // The task attempt and data URI are assigned by the original dispatch owner.
+  OrdinaryDatasetFileIssuance ordinary_file = 15;
+}
+
+// One ordinary V2.0 data-file allocation. Bounds are present in the original
+// connector template; the attempt and data URI are present only after binding.
+// Publication requires a separately qualified Worker and exact object receipt.
+message OrdinaryDatasetFileIssuance {
+  uint64 maximum_file_bytes = 1;
+  uint64 maximum_transaction_bytes = 2;
+  uint64 writer_cache_bytes = 3;
+  TaskAttemptId task_attempt = 4;
+  string data_uri = 5;
 }
 
 // Private original Arrow producer allocation. The ordinary LanceWriteBinding

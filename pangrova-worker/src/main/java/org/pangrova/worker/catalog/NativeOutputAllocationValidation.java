@@ -73,15 +73,7 @@ final class NativeOutputAllocationValidation {
     }
 
     static void validate(LanceWriteBinding binding, ConnectorOutputTableHandle handle) {
-        var original = handle.nativeOriginalArrowInputAllocation();
-        if (original.isEmpty() && (binding.hasOriginalInputAllocation() || binding.hasOriginalInputTask())) {
-            throw new UnsupportedOperationException("Original Arrow input requires its private retained producer host");
-        }
-        if (original.isPresent() && (!binding.hasOriginalInputAllocation()
-                || !binding.getOriginalInputAllocation()
-                        .equals(OriginalArrowInputAllocationCodec.encode(original.orElseThrow())))) {
-            throw mismatch();
-        }
+        requireQualifiedInput(binding, handle);
         var allocation =
                 handle.nativeWriteAllocation()
                         .orElseThrow(
@@ -105,6 +97,21 @@ final class NativeOutputAllocationValidation {
             throw mismatch();
         }
         validateSchemaAndStaging(binding, allocation);
+    }
+
+    private static void requireQualifiedInput(LanceWriteBinding binding, ConnectorOutputTableHandle handle) {
+        if (binding.hasOrdinaryFile()) {
+            throw new UnsupportedOperationException("Ordinary Dataset file staging is not qualified");
+        }
+        var original = handle.nativeOriginalArrowInputAllocation();
+        if (original.isEmpty() && (binding.hasOriginalInputAllocation() || binding.hasOriginalInputTask())) {
+            throw new UnsupportedOperationException("Original Arrow input requires its private retained producer host");
+        }
+        if (original.isPresent() && (!binding.hasOriginalInputAllocation()
+                || !binding.getOriginalInputAllocation()
+                        .equals(OriginalArrowInputAllocationCodec.encode(original.orElseThrow())))) {
+            throw mismatch();
+        }
     }
 
     private static void validateSchemaAndStaging(
