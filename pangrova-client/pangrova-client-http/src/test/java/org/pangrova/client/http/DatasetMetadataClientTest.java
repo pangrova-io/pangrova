@@ -21,11 +21,24 @@ import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 
+import org.apache.arrow.vector.ipc.WriteChannel;
+import org.apache.arrow.vector.ipc.ArrowStreamWriter;
+import org.apache.arrow.vector.ipc.message.IpcOption;
+import org.apache.arrow.vector.ipc.message.MessageSerializer;
+import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.apache.arrow.vector.types.pojo.Field;
+import org.apache.arrow.vector.types.pojo.FieldType;
+import org.apache.arrow.vector.types.pojo.Schema;
+import org.pangrova.common.crypto.Sha256Digests;
+
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.file.Path;
+import java.nio.channels.Channels;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -84,6 +97,119 @@ class DatasetMetadataClientTest {
             }
         }
         assertThat(received).containsExactly(new Request("GET", PATH, "Bearer " + TOKEN, 0));
+    }
+
+    @Test
+    void reopensPublishedEmptySchemaOverAuthenticatedTlsWithoutAnyDataRequest() throws Exception {
+        var version = emptyResult();
+        var schema = new Schema(List.of(Field.notNullable("id", new ArrowType.Int(64, true)),
+                new Field("媒体", new FieldType(true, ArrowType.Struct.INSTANCE, null, Map.of("unit", "µs")),
+                        List.of(Field.nullable("url", ArrowType.Utf8.INSTANCE)))), Map.of("origin", "result"));
+        byte[] bytes = writeSchema(schema);
+        var proof = schemaEvidence(bytes);
+        var received = new CopyOnWriteArrayList<Request>();
+        var queries = new CopyOnWriteArrayList<String>();
+        try (var authority = new TestTlsAuthority(directory)) {
+            var identity = authority.issue("dataset-empty", "localhost", false);
+            var store = directory.resolve("dataset-empty.jks");
+            TestHttpsEndpoint.writeTrustStore(store, authority.root(), "fixture-password".toCharArray());
+            var server = HttpsServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            server.setHttpsConfigurator(new HttpsConfigurator(TestHttpsEndpoint.serverContext(authority.root(), identity)));
+            server.createContext("/v1/training-datasets", exchange -> {
+                received.add(capture(exchange));
+                String query = exchange.getRequestURI().getRawQuery();
+                queries.add(query == null ? "" : query);
+                var response = new HashMap<>(version);
+                if ("includeArrowSchema=true".equals(query)) response.put("arrowSchema", proof);
+                send(exchange, 200, response);
+            });
+            server.start();
+            try (var rest = PangrovaRestClient.builder().coordinatorHost("localhost")
+                    .coordinatorPort(server.getAddress().getPort()).useTls(true).trustStorePath(store.toString())
+                    .trustStorePassword("fixture-password").bearerToken(TOKEN).build()) {
+                var datasets = rest.trainingDatasets();
+                var status = datasets.versionStatus(ID);
+                assertThat(datasets.emptyArrowSchemaStream(status)).containsExactly(bytes);
+            } finally {
+                server.stop(0);
+            }
+        }
+        var get = new Request("GET", PATH, "Bearer " + TOKEN, 0);
+        assertThat(received).containsExactly(get, get);
+        assertThat(queries).containsExactly("", "includeArrowSchema=true");
+    }
+
+    @Test
+    void differentVersionOrPhysicalSchemaNeverReopensTheExpectedEmptyResult() throws Exception {
+        var reply = new AtomicReference<Map<String, Object>>(emptyResult());
+        var requests = new AtomicInteger();
+        var server = server(exchange -> {
+            requests.incrementAndGet();
+            send(exchange, 200, reply.get());
+        });
+        var bytes = writeSchema(new Schema(List.of(Field.nullable("id", ArrowType.Utf8.INSTANCE),
+                Field.nullable("媒体", ArrowType.Utf8.INSTANCE))));
+        var other = writeSchema(new Schema(List.of(Field.nullable("different", ArrowType.Utf8.INSTANCE))));
+        var changes = List.<Consumer<Map<String, Object>>>of(
+                v -> v.put("arrowSchema", schemaEvidence(other)),
+                v -> v.put("arrowSchema", schemaEvidence(new byte[24])),
+                v -> {
+                    var bad = new HashMap<>(schemaEvidence(bytes));
+                    bad.put("ipcSha256", "b".repeat(64));
+                    v.put("arrowSchema", bad);
+                },
+                v -> {
+                    var bad = new HashMap<>(schemaEvidence(bytes));
+                    bad.put("logicalSchemaSha256", "c".repeat(64));
+                    v.put("arrowSchema", bad);
+                },
+                v -> v.put("manifestSha256", "b".repeat(64)),
+                v -> v.put("state", "RETIRED"),
+                v -> v.remove("arrowSchema"));
+        try (var rest = rest(server)) {
+            var datasets = rest.trainingDatasets();
+            var status = datasets.versionStatus(ID);
+            for (var change : changes) {
+                var value = emptyResult();
+                value.put("arrowSchema", schemaEvidence(bytes));
+                change.accept(value);
+                reply.set(value);
+                assertThatThrownBy(() -> datasets.emptyArrowSchemaStream(status))
+                        .isInstanceOf(PangrovaProtocolException.class);
+            }
+            var nonempty = emptyResult();
+            nonempty.put("splitRowCounts", Map.of("all", 1));
+            reply.set(nonempty);
+            var rows = datasets.versionStatus(ID);
+            assertThatThrownBy(() -> datasets.emptyArrowSchemaStream(rows)).isInstanceOf(IllegalArgumentException.class);
+            assertThat(requests).hasValue(2 + changes.size());
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    private static Map<String, Object> emptyResult() {
+        var result = materialized("PUBLISHED");
+        result.put("manifestSha256", DIGEST);
+        result.put("generation", "generation-1");
+        result.put("jobId", "job-1");
+        result.put("splitRowCounts", Map.of("all", 0));
+        result.put("retentionUntilEpochMs", 4_102_444_800_000L);
+        return result;
+    }
+
+    private static Map<String, Object> schemaEvidence(byte[] bytes) {
+        return Map.of("format", "ARROW_IPC_SCHEMA_STREAM_V1", "ipcBase64", Base64.getEncoder().encodeToString(bytes),
+                "ipcSha256", Sha256Digests.sha256Hex(bytes), "logicalSchemaSha256", DIGEST);
+    }
+
+    private static byte[] writeSchema(Schema schema) throws IOException {
+        var bytes = new ByteArrayOutputStream();
+        try (var channel = new WriteChannel(Channels.newChannel(bytes))) {
+            MessageSerializer.serialize(channel, schema);
+            ArrowStreamWriter.writeEndOfStream(channel, IpcOption.DEFAULT);
+        }
+        return bytes.toByteArray();
     }
 
     @Test

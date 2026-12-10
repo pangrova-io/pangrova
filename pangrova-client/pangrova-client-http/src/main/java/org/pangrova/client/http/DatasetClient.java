@@ -80,6 +80,25 @@ public final class DatasetClient {
         return DatasetMetadataWire.version(transport.version(versionPath(id)), id);
     }
 
+    /**
+     * Returns the exact, independently reopenable Arrow schema stream of a retained, published zero-row
+     * materialization. This is version metadata: it acquires no read lease and cannot read any row.
+     * Nonempty results still require an explicit range.
+     */
+    public byte[] emptyArrowSchemaStream(DatasetVersionStatus status) {
+        Objects.requireNonNull(status, "Dataset version status");
+        if (status.state() != DatasetVersionState.PUBLISHED || status.readStrategy() != DatasetReadStrategy.MATERIALIZED
+                || status.readCapability() != DatasetReadCapability.MATERIALIZED_RANGE
+                || !Long.valueOf(0).equals(status.rowCount())) {
+            throw new IllegalArgumentException("Only a published empty materialized Dataset has empty-result metadata");
+        }
+        requireRetained(status);
+        byte[] stream = DatasetMetadataWire.emptySchema(transport.version(
+                versionPath(status.id()) + "?includeArrowSchema=true"), status);
+        requireRetained(status);
+        return stream;
+    }
+
     /** Discovers one contiguous immutable prefix without acquiring a read lease or object location. */
     public DatasetPage nextPage(DatasetRangeRequest request) {
         return nextPage(request, transport::page);
