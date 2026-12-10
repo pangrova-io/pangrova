@@ -1,7 +1,6 @@
 package org.pangrova.planner.analysis;
 
 import org.apache.calcite.DataContext;
-import org.apache.calcite.jdbc.CalciteConnection;
 import org.apache.calcite.jdbc.CalciteSchema;
 import org.apache.calcite.linq4j.Enumerable;
 import org.apache.calcite.linq4j.Linq4j;
@@ -28,7 +27,6 @@ import org.pangrova.planner.sqlnode.AstToSqlNodeConverter;
 import org.pangrova.planner.substrait.SubstraitConverter;
 import org.pangrova.planner.substrait.SubstraitPlanSerializer;
 
-import java.sql.DriverManager;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -111,18 +109,27 @@ class PivotAstPlanningTest {
         assertThat(resultPlan.preOptimizationColumnNames()).containsExactlyElementsOf(names);
         RelNode plan = resultPlan.plan();
         var dialect = CalciteSqlDialect.DEFAULT;
-        String sql = new RelToSqlConverter(dialect).visitRoot(plan).asStatement().toSqlString(dialect).getSql();
+        // The plan must convert back to dialect SQL.
+        new RelToSqlConverter(dialect).visitRoot(plan).asStatement().toSqlString(dialect).getSql();
+        // Evaluate the same logical nodes with Calcite's reference interpreter. The
+        // reference cluster carries no Pangrova distribution or Native costs but must
+        // share the PlannerTypeSystem: aggregate calls carry planner-derived types
+        // (SUM of an integer is BIGINT here), and Calcite 1.42 re-infers and rejects
+        // a mismatching call at construction.
+        var cluster = org.apache.calcite.tools.RelBuilder.create(
+                org.apache.calcite.tools.Frameworks.newConfigBuilder()
+                        .typeSystem(org.pangrova.planner.type.PlannerTypeSystem.INSTANCE).build())
+                .getCluster();
+        RelNode reference = referencePlan(plan, cluster);
         List<List<String>> rows = new ArrayList<>();
-        try (var connection = DriverManager.getConnection("jdbc:calcite:")) {
-            connection.unwrap(CalciteConnection.class).getRootSchema().add("T", new SalesTable());
-            try (var statement = connection.createStatement(); var result = statement.executeQuery(sql)) {
-                while (result.next()) {
-                    List<String> row = new ArrayList<>();
-                    for (int i = 1; i <= result.getMetaData().getColumnCount(); i++) {
-                        row.add(result.getString(i));
-                    }
-                    rows.add(row);
+        try (var statement = org.apache.calcite.tools.RelRunners.run(reference);
+                var result = statement.executeQuery()) {
+            while (result.next()) {
+                List<String> row = new ArrayList<>();
+                for (int i = 1; i <= result.getMetaData().getColumnCount(); i++) {
+                    row.add(result.getString(i));
                 }
+                rows.add(row);
             }
         }
         assertThat(rows).containsExactlyInAnyOrder(expected);
@@ -131,7 +138,59 @@ class PivotAstPlanningTest {
         assertThat(wire.getRelations(0).getRoot().getNamesList()).containsExactlyElementsOf(names);
     }
 
+    /** Rebuilds the plan in the reference cluster, replacing the table scan with its rows. */
+    private static RelNode referencePlan(RelNode node, org.apache.calcite.plan.RelOptCluster cluster) {
+        if (node instanceof org.apache.calcite.rel.core.TableScan) {
+            return salesValues(node.getRowType(), cluster);
+        }
+        if (node instanceof org.apache.calcite.rel.logical.LogicalValues values) {
+            return org.apache.calcite.rel.logical.LogicalValues.create(cluster,
+                    values.getRowType(), values.getTuples());
+        }
+        assertThat(node.getInputs()).hasSize(1);
+        RelNode input = referencePlan(node.getInput(0), cluster);
+        if (node instanceof org.apache.calcite.rel.logical.LogicalProject project) {
+            return org.apache.calcite.rel.logical.LogicalProject.create(input, project.getHints(),
+                    project.getProjects(), project.getRowType(), project.getVariablesSet());
+        }
+        if (node instanceof org.apache.calcite.rel.logical.LogicalFilter filter) {
+            return org.apache.calcite.rel.logical.LogicalFilter.create(input, filter.getCondition());
+        }
+        if (node instanceof org.apache.calcite.rel.logical.LogicalAggregate aggregate) {
+            return org.apache.calcite.rel.logical.LogicalAggregate.create(input, aggregate.getHints(),
+                    aggregate.getGroupSet(), aggregate.getGroupSets(), aggregate.getAggCallList());
+        }
+        if (node instanceof org.apache.calcite.rel.logical.LogicalSort sort) {
+            return org.apache.calcite.rel.logical.LogicalSort.create(input, sort.getCollation(),
+                    sort.offset, sort.fetch);
+        }
+        throw new AssertionError("Unsupported test relation " + node.getRelTypeName());
+    }
+
+    /** The canonical fixture rows as a Values leaf typed like the scanned table. */
+    private static RelNode salesValues(RelDataType rowType,
+            org.apache.calcite.plan.RelOptCluster cluster) {
+        var rex = cluster.getRexBuilder();
+        var tuples = new ArrayList<com.google.common.collect.ImmutableList<org.apache.calcite.rex.RexLiteral>>();
+        for (Object[] row : SalesTable.ROWS) {
+            var literals = new ArrayList<org.apache.calcite.rex.RexLiteral>(row.length);
+            for (int index = 0; index < row.length; index++) {
+                var type = rowType.getFieldList().get(index).getType();
+                org.apache.calcite.rex.RexNode literal = row[index] == null
+                        ? rex.makeNullLiteral(type) : rex.makeLiteral(row[index], type, false);
+                literals.add((org.apache.calcite.rex.RexLiteral) literal);
+            }
+            tuples.add(com.google.common.collect.ImmutableList.copyOf(literals));
+        }
+        return org.apache.calcite.rel.logical.LogicalValues.create(
+                cluster, rowType, com.google.common.collect.ImmutableList.copyOf(tuples));
+    }
+
     private static final class SalesTable extends AbstractTable implements ScannableTable {
+        /** Canonical fixture rows shared by the scan and the reference interpreter. */
+        static final Object[][] ROWS = {
+                {1, "Q1", 10}, {1, "Q1", 5}, {1, "Q2", 20}, {2, "Q2", 30}, {3, "Q1", null}};
+
         @Override
         public RelDataType getRowType(RelDataTypeFactory types) {
             var quarter = types.createTypeWithCharsetAndCollation(types.createSqlType(SqlTypeName.VARCHAR, 2),
@@ -143,8 +202,7 @@ class PivotAstPlanningTest {
 
         @Override
         public Enumerable<Object[]> scan(DataContext context) {
-            return Linq4j.asEnumerable(new Object[][]{
-                    {1, "Q1", 10}, {1, "Q1", 5}, {1, "Q2", 20}, {2, "Q2", 30}, {3, "Q1", null}});
+            return Linq4j.asEnumerable(ROWS);
         }
     }
 }

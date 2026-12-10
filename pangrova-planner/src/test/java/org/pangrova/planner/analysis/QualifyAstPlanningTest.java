@@ -21,6 +21,7 @@ import org.pangrova.parser.syntax.AntlrSqlParser;
 import org.pangrova.planner.sqlnode.AstToSqlNodeConverter;
 import org.pangrova.planner.substrait.SubstraitConverter;
 import org.pangrova.planner.substrait.SubstraitPlanSerializer;
+import org.pangrova.planner.type.PlannerTypeSystem;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -111,8 +112,12 @@ class QualifyAstPlanningTest {
     private static void assertRows(RelNode plan, List<String>... expected) throws Exception {
         List<List<String>> rows = new ArrayList<>();
         // Execute the same logical nodes with Calcite's reference convention.
-        // The reference cluster has no Pangrova distribution or Native costs.
-        var cluster = RelBuilder.create(Frameworks.newConfigBuilder().build()).getCluster();
+        // The reference cluster has no Pangrova distribution or Native costs, but it
+        // must share the PlannerTypeSystem: aggregate calls carry planner-derived
+        // types (SUM of an integer is BIGINT here), and Calcite 1.42 re-infers and
+        // rejects a mismatching call at construction.
+        var cluster = RelBuilder.create(Frameworks.newConfigBuilder()
+                .typeSystem(PlannerTypeSystem.INSTANCE).build()).getCluster();
         var reference = referencePlan(plan, cluster);
         try (var statement = RelRunners.run(reference); var result = statement.executeQuery()) {
             while (result.next()) {
