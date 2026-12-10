@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.http.endpoint.catalog.response;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -40,5 +41,18 @@ class CatalogRestResponseTest {
         assertThat(response.namespaces()).containsExactly(List.of("catalog"));
         assertThatThrownBy(() -> response.namespaces().get(0).add("unexpected"))
                 .isInstanceOf(UnsupportedOperationException.class);
+    }
+
+    @Test
+    void namespaceListingRetainsRestJsonOrderAndShape() throws Exception {
+        var mapper = new ObjectMapper();
+        var response = new CatalogRestResponse.ListNamespacesResponse(List.of(
+                List.of("warehouse", "数据"), List.of("analytics"), List.of()));
+        String json = mapper.writeValueAsString(response);
+        assertThat(mapper.readTree(json)).isEqualTo(mapper.readTree(
+                "{\"namespaces\":[[\"warehouse\",\"数据\"],[\"analytics\"],[]]}"));
+        assertThat(mapper.readValue(json, CatalogRestResponse.ListNamespacesResponse.class)).isEqualTo(response);
+        assertThat(mapper.writeValueAsString(new CatalogRestResponse.ListNamespacesResponse(List.of())))
+                .isEqualTo("{\"namespaces\":[]}");
     }
 }

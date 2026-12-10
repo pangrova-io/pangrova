@@ -30,7 +30,7 @@ public final class CatalogRestResponse {
     /** GET /v1/namespaces response. */
     public record ListNamespacesResponse(List<List<String>> namespaces) {
         public ListNamespacesResponse {
-            namespaces = namespaces.stream().map(List::copyOf).toList();
+            namespaces = List.copyOf(namespaces.stream().map(List::copyOf).toList());
         }
     }
 
