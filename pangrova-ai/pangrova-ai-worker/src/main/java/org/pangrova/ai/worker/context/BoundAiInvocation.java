@@ -4,6 +4,7 @@ import org.pangrova.ai.api.enums.AiFailureCategory;
 import org.pangrova.ai.api.enums.AiOperation;
 import org.pangrova.ai.api.capability.AiRequestConstraints;
 
+import java.security.MessageDigest;
 import java.util.Arrays;
 
 import static org.pangrova.common.validation.Preconditions.requireText;
@@ -34,7 +35,7 @@ public record BoundAiInvocation(
         modelVersion = requireText(modelVersion, "modelVersion");
         requireSignature(modelSignatureSha256, "modelSignatureSha256");
         requireSignature(modelBindingContractSha256, "modelBindingContractSha256");
-        if (Arrays.equals(modelSignatureSha256, modelBindingContractSha256)) {
+        if (MessageDigest.isEqual(modelSignatureSha256, modelBindingContractSha256)) {
             throw new IllegalArgumentException(
                     "modelBindingContractSha256 must commit to a serving deployment"
                             + " instead of repeating the public model signature");
@@ -101,9 +102,9 @@ public record BoundAiInvocation(
         return invocationId.equals(other.invocationId)
                 && modelId.equals(other.modelId)
                 && modelVersion.equals(other.modelVersion)
-                && Arrays.equals(
+                && MessageDigest.isEqual(
                         modelSignatureSha256, other.modelSignatureSha256)
-                && Arrays.equals(
+                && MessageDigest.isEqual(
                         modelBindingContractSha256, other.modelBindingContractSha256)
                 && operation == other.operation
                 && requestConstraints.equals(other.requestConstraints)
@@ -140,7 +141,7 @@ public record BoundAiInvocation(
         if (!modelId.equals(actualModelId)
                 || !modelVersion.equals(actualVersion)
                 || actualSignature == null
-                || !Arrays.equals(modelSignatureSha256, actualSignature)
+                || !MessageDigest.isEqual(modelSignatureSha256, actualSignature)
                 || operation != actualOperation) {
             throw new org.pangrova.ai.api.exception.AiInvocationException(
                     AiFailureCategory.CAPABILITY_MISMATCH,

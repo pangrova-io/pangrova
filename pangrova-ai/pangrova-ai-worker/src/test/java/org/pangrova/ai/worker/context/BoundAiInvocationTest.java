@@ -4,6 +4,7 @@ import org.pangrova.ai.api.enums.AiOperation;
 
 import org.junit.jupiter.api.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class BoundAiInvocationTest {
@@ -38,6 +39,17 @@ class BoundAiInvocationTest {
                 2, 100, 400, 1048576, 4194304, 0, 0))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("instead of repeating the public model signature");
+    }
+
+    @Test
+    void treatsIndependentlyAllocatedDigestBytesAsTheSameProviderIdentity() {
+        var bound = binding(AiOperation.EMBEDDING, 384);
+        var reopened = binding(AiOperation.EMBEDDING, 384);
+
+        assertThat(bound).isEqualTo(reopened);
+        assertThat(bound.hashCode()).isEqualTo(reopened.hashCode());
+        bound.requireExactProvider(reopened.modelId(), reopened.modelVersion(),
+                reopened.modelSignatureSha256(), reopened.operation());
     }
 
     private static BoundAiInvocation binding(
