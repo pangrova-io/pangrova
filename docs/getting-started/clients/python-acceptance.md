@@ -333,3 +333,46 @@ application. Repeat only for genuinely enabled provider/file-space cohorts;
 conditionally available FILE routes are not qualified simply by a connector's
 existence. Do not remove the old object or declare physical GC safe as a
 consequence of this client read acceptance.
+
+## External Lance training-data interchange
+
+Applications that use the official Python Lance SDK can consume the existing
+`open_dataset_record_batch_reader` directly. Lance is an application-owned
+consumer here, not an alternative Pangrova storage connector. Consume the
+reader within its context and write to a private application draft. Publish
+only after the complete stream succeeds, the output has been independently
+reopened at its exact version, and the application has verified its expected
+row count, column schema and required lineage. The SDK does not own the
+external publication or its training checkpoint.
+
+An explicit local qualification is available from the repository root.
+Prepare an isolated Unix Python environment containing the installed
+Pangrova wheel from the selected clean checkout, its Arrow extra
+(PyArrow 20.x), and the official `pylance==15.0.0` from an approved package
+source. No Lance dependency belongs to the Pangrova Python package.
+
+```bash
+python -I pangrova-client/pangrova-client-python/acceptance/lance_arrow_contract.py
+```
+
+The fixture uses ordinary authenticated loopback TLS REST and Arrow Flight.
+It streams 8,193 synthetic 128x128 grayscale frames with episode identifiers,
+nullable captions and three-axis values, writes a private Lance dataset,
+and independently tests projected scanning, random row access, appending
+to a new version and retention of the previous version. It generates
+roughly 130 MiB of temporary local output and no real corpus or cloud data.
+A terminal failure must never hand off the private draft.
+
+The qualification also exposes an upstream shape limitation: official Lance
+15 reopens a fixed-size list whose required child was named `axis` as a
+nullable child named `item`. Flight supplied the original schema unchanged.
+Applications requiring exact field constraints and metadata must compare the
+reopened schema with the original and reject such a result, or use an exact
+Arrow IPC stream instead. Do not silently infer that every Arrow schema has a
+lossless Lance interchange representation.
+
+The optional script fails if it cannot run all three cases against the
+specified SDK, and reports Arrow payload bytes, largest incoming batch and
+combined local process RSS. Those counters are not provider/network telemetry
+or separate consumer memory measurements, nor is this a deployed Native
+Worker, model-training framework, or end-to-end production acceptance run.
