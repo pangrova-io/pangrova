@@ -120,15 +120,7 @@ public final class WorkerCompactionCoordinator {
             throw new IllegalStateException("Original Worker compaction requires a format that settles its"
                     + " durable no-rewrite terminal: " + connector.getClass().getName());
         }
-        Runnable requireOwned = () -> {
-            var current = context.leases().currentHolder("table-maintenance:" + run.tableId())
-                    .orElseThrow(() -> new IllegalStateException("Original compaction table lease is absent"));
-            admission.requireOriginal(run, current, context.catalog(), anchor, context.security());
-            if (!context.coordination().validateDurableExecutionToken(anchor.executionId(), anchor.fencingToken())) {
-                throw new IllegalStateException("Original compaction execution is no longer owned");
-            }
-            context.requireAuthority().run();
-        };
+        Runnable requireOwned = originalCheckpoint(context, run, admission, anchor);
         requireOwned.run();
         var original = admission.requireOriginal(run, context.lease(), context.catalog(), anchor, context.security());
         var plan = connector.plan(original, admittedTable, admission.budget(), requireOwned);
@@ -138,6 +130,20 @@ public final class WorkerCompactionCoordinator {
         }
         requireOwned.run();
         return runs.open(plan, connector, context, anchor, admission, maxWorkerActionsPerVisit, requireOwned);
+    }
+
+    static Runnable originalCheckpoint(RecordedRun context,
+            org.pangrova.table.api.maintenance.TableMaintenanceRun run, WorkerCompactionRunAdmission admission,
+            ExecutionAnchor anchor) {
+        return () -> {
+            var current = context.leases().currentHolder("table-maintenance:" + run.tableId())
+                    .orElseThrow(() -> new IllegalStateException("Original compaction table lease is absent"));
+            admission.requireOriginal(run, current, context.catalog(), anchor, context.security());
+            if (!context.coordination().validateDurableExecutionToken(anchor.executionId(), anchor.fencingToken())) {
+                throw new IllegalStateException("Original compaction execution is no longer owned");
+            }
+            context.requireAuthority().run();
+        };
     }
 
     /** Host-owned exact maintenance identity and actual existing authorities; no fallback. */

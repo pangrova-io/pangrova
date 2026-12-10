@@ -4,6 +4,9 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.connector.api.compaction.CompactionPlan;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.protocol.catalog.CompactionPlanningRequest;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.coordination.api.lease.LeaseEntry;
@@ -153,9 +156,21 @@ public final class WorkerCompactionRunHost implements WorkerCompactionExecution,
     @FunctionalInterface
     public interface Policy {
         Optional<Limits> qualify(Target target);
+
+        /** Optional explicit private service only after the existing original deployment and run qualify. */
+        default Optional<RecordedPlanner> recordedPlanner(Target target) {
+            return Optional.empty();
+        }
+
     }
 
     /** Positive bounded scheduling and physical admission limits for one deployment. */
+    /** Private factory selected solely by the already qualified host. */
+    @FunctionalInterface
+    public interface RecordedPlanner {
+        WorkerCompactionPlanningLease open(CompactionPlanningRequest request, Runnable requireOwned);
+    }
+
     public record Limits(CompactionPlan.Budget budget, Duration runTimeout, int pagesPerVisit,
             int workerActionsPerVisit, Duration visitTimeout, Duration pollInterval) {
         public Limits {
@@ -348,6 +363,7 @@ public final class WorkerCompactionRunHost implements WorkerCompactionExecution,
         private ExecutionAnchor anchor;
         private TableMaintenanceRun admission;
         private WorkerCompactionRunExecution execution;
+        private WorkerCompactionPlanningLease planningLease;
         private Outcome outcome;
         private Target currentTarget;
         private boolean mayHaveAdmission;
@@ -489,13 +505,33 @@ public final class WorkerCompactionRunHost implements WorkerCompactionExecution,
                     });
         }
 
+        private CompactionMaintenance originalConnector(Target target,
+                WorkerCompactionCoordinator.RecordedRun context) {
+            var originalAdmission = WorkerCompactionRunAdmission.reopen(admission);
+            var source = originalAdmission.requireOriginal(
+                    admission, lease, target.catalog(), anchor, target.security());
+            if (planningLease == null) {
+                var selected = policy.recordedPlanner(target);
+                if (selected.isPresent()) {
+                    var checkpoint = WorkerCompactionCoordinator.originalCheckpoint(context, admission,
+                            originalAdmission, anchor);
+                    checkpoint.run();
+                    var key = new SourceTableKey(target.security().getTenantId(),
+                            new SchemaTableName(target.table().schema(), target.table().table()));
+                    var request = new CompactionPlanningRequest(source, key, target.physical(),
+                            originalAdmission.budget(), target.catalog(), target.security(),
+                            originalAdmission.deadline().toEpochMilli());
+                    planningLease = Objects.requireNonNull(selected.orElseThrow().open(request, checkpoint));
+                }
+            }
+            return planningLease == null ? target.connector().apply(source).orElseThrow(() ->
+                    new IllegalStateException("Original compaction connector is unavailable")) : planningLease;
+        }
+
         private Outcome drive(Target target, WorkerCompactionCoordinator.RecordedRun context) {
             try {
                 if (execution == null) {
-                    var source = WorkerCompactionRunAdmission.reopen(admission).requireOriginal(
-                            admission, lease, target.catalog(), anchor, target.security());
-                    var connector = target.connector().apply(source).orElseThrow(() ->
-                            new IllegalStateException("Original compaction connector is unavailable"));
+                    var connector = originalConnector(target, context);
                     execution = coordinator.openRecordedExecution(context, connector, target.physical(),
                             limits.workerActionsPerVisit());
                 }
@@ -539,7 +575,7 @@ public final class WorkerCompactionRunHost implements WorkerCompactionExecution,
         }
 
         private void retire() {
-            if (execution != null) execution.closePreparation();
+            closeOriginalPlanning();
             if (!coordination.releaseLocallyDrainedQuery(anchor, Optional.empty())
                     && !coordination.isQueryRetired(runId.toString())) {
                 throw new IllegalStateException("Compaction terminal exists but execution retirement is unconfirmed");
@@ -551,6 +587,14 @@ public final class WorkerCompactionRunHost implements WorkerCompactionExecution,
                         && entry.epoch() == lease.epoch()).isPresent()) {
                     throw new IllegalStateException("Original maintenance lease retirement is unconfirmed");
                 }
+            }
+        }
+
+        private void closeOriginalPlanning() {
+            if (execution != null) execution.closePreparation();
+            if (planningLease != null) {
+                planningLease.close();
+                planningLease = null;
             }
         }
 
@@ -573,7 +617,7 @@ public final class WorkerCompactionRunHost implements WorkerCompactionExecution,
         private void yieldOwnership() {
             // Stop renewing and let ordinary recovery retain physical drain facts. No
             // release or new maintenance admission is allowed solely because the visitor stopped.
-            if (execution != null) execution.closePreparation();
+            closeOriginalPlanning();
             if (guard != null) guard.close();
             if (anchor != null) coordination.yieldExecution(anchor);
             handedToRecovery = true;

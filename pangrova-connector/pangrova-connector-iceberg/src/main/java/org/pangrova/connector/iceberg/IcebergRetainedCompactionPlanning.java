@@ -4,18 +4,16 @@ import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.StaticTableOperations;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.lifecycle.ResourceCloser;
-import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.iceberg.handle.IcebergTableIdentity;
-import org.pangrova.connector.iceberg.write.IcebergCompactionDataStage;
-import org.pangrova.connector.iceberg.write.IcebergCompactionGroupPlanner;
 import org.pangrova.connector.iceberg.write.IcebergCompactionMaintenance;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.protocol.catalog.IcebergCompactionAdmission;
+import org.pangrova.protocol.catalog.RecordedCompactionPlanningFactory;
 
 import java.util.Objects;
 import java.util.Optional;
@@ -23,7 +21,7 @@ import java.util.function.Supplier;
 
 /** Actual official SDK metadata owner for one original retained compaction run, before Worker issuance. */
 @Internal
-public final class IcebergRetainedCompactionPlanning implements CompactionMaintenance, AutoCloseable {
+final class IcebergRetainedCompactionPlanning implements RecordedCompactionPlanningFactory.Lease {
     private final IcebergCompactionAdmission.PlanningSource source;
     private final IcebergRetainedFileIO io;
     private final IcebergCompactionMaintenance sdk;
@@ -37,10 +35,9 @@ public final class IcebergRetainedCompactionPlanning implements CompactionMainte
         this.sdk = sdk;
     }
 
-    /** Opens actual original SDK metadata and uses the existing format-specific planner. */
-    public static IcebergRetainedCompactionPlanning open(IcebergCompactionAdmission.PlanningSource source,
-            Supplier<ObjectStoreAccessorProvider> stores, IcebergCompactionDataStage.Limits limits,
-            IcebergCompactionGroupPlanner.Window window) {
+    /** Actual frozen parent SDK policy; the installed format service owns this exact provider lifetime. */
+    static IcebergRetainedCompactionPlanning openConfigured(IcebergCompactionAdmission.PlanningSource source,
+            Supplier<ObjectStoreAccessorProvider> stores) {
         source.requireActive().run();
         var parent = source.original().admission().parent();
         var plan = parent.plan();
@@ -62,9 +59,7 @@ public final class IcebergRetainedCompactionPlanning implements CompactionMainte
                 throw new IllegalStateException("Iceberg planning metadata differs from its original accepted parent");
             }
             var table = new BaseTable(new StaticTableOperations(metadata, io), plan.qualifiedTable());
-            var planner = table.sortOrder().isSorted()
-                    ? IcebergCompactionMaintenance.forSortedWorker(() -> table, limits, window, () -> {})
-                    : new IcebergCompactionMaintenance(() -> table, limits, window, () -> {});
+            var planner = IcebergCompactionMaintenance.configuredRetainedPlanning(table);
             return new IcebergRetainedCompactionPlanning(source, io, planner);
         } catch (RuntimeException | Error failure) {
             ResourceCloser.closeOnFailure(failure, io);

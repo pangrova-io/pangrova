@@ -176,7 +176,7 @@ public class IcebergJdbcPublicationIntegrationTest {
         assertThat(reads).isNotEmpty().allSatisfy(r ->
                 assertThat(r.query()).startsWith("versionId=original-version"));
         historicalRows(first, retained.members(), wire::provider, spool, retained.snapshot(), values);
-        IcebergRetainedCompactionPlanningFixture.verify(db, first, retained, wire, spool, fileCount);
+        IcebergRetainedCompactionPlanningFixture.verify(db, first, retained, wire, fileCount);
         assertThat(pointer(db)).isEqualTo(originalPointer);
         org.slf4j.LoggerFactory.getLogger(IcebergJdbcPublicationIntegrationTest.class)
                 .info("event=retained_connector_reopen inventory={} descriptors={} "

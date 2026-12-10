@@ -74,6 +74,45 @@ class IcebergCompactionPaginationTest {
     }
 
     @Test
+    void configuredOwnerUsesTheOriginalOrdinaryPolicyAndRetainedMetadataPages() throws Exception {
+        long target = 2L * 1024 * 1024;
+        var table = catalog.createTable(TableIdentifier.of(NAMESPACE, "configured_compaction"), TEST_SCHEMA,
+                PartitionSpec.builderFor(TEST_SCHEMA).identity("name").build(), Map.of("format-version", "2",
+                        org.apache.iceberg.TableProperties.WRITE_TARGET_FILE_SIZE_BYTES, Long.toString(target)));
+        writePartitionFile(table, "blue", 1L);
+        writePartitionFile(table, "blue", 2L);
+        writePartitionFile(table, "red", 3L);
+        writePartitionFile(table, "red", 4L);
+        var metadata = ((HasTableOperations) table).operations().current();
+        var identity = IcebergTableIdentity.of(metadata);
+        var run = new ConnectorMaintenanceRun(UUID.randomUUID(), UUID.randomUUID(), "leader", 1,
+                IcebergTableIdentity.currentVersion(metadata).token());
+        long bytes = 2 * target;
+        var budget = new CompactionPlan.Budget(1, 1_000_000, 2, bytes, bytes, 2, bytes);
+        var original = new IcebergCompactionMaintenance(() -> table,
+                new IcebergCompactionDataStage.Limits(IcebergCompactionExecutor.MAX_COMPACTION_SOURCE_FILES,
+                        Long.MAX_VALUE, IcebergCompactionExecutor.MAX_COMPACTION_SOURCE_FILES, Long.MAX_VALUE, target),
+                new IcebergCompactionGroupPlanner.Window(64, 1024, 8L * 1024 * 1024), () -> {});
+        var configured = IcebergCompactionMaintenance.configuredOrdinary(table, () -> table, () -> {});
+        var retained = IcebergCompactionMaintenance.configuredRetainedPlanning(table);
+        var plan = original.plan(run, identity, budget, () -> {});
+        assertThat(configured.plan(run, identity, budget, () -> {})).isEqualTo(plan);
+        assertThat(retained.plan(run, identity, budget, () -> {})).isEqualTo(plan);
+        var cursor = CompactionPlanPage.Cursor.start(plan);
+        int groups = 0;
+        while (true) {
+            var page = original.nextPage(cursor, () -> {});
+            assertThat(configured.nextPage(cursor, () -> {})).isEqualTo(page);
+            assertThat(retained.nextPage(cursor, () -> {})).isEqualTo(page);
+            groups += page.groups().size();
+            if (page.next().isEmpty()) break;
+            cursor = page.next().orElseThrow();
+        }
+        assertThat(groups).isEqualTo(2);
+        assertThat(table.currentSnapshot().snapshotId()).isEqualTo(metadata.currentSnapshot().snapshotId());
+    }
+
+    @Test
     void referenceBudgetPagesReopenAndPublishEveryOriginalPartitionGroup() throws Exception {
         var id = TableIdentifier.of(NAMESPACE, "reference_budget_compaction");
         var table = catalog.createTable(id, TEST_SCHEMA,

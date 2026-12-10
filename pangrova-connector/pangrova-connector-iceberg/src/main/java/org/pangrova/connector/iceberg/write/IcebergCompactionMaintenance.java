@@ -68,6 +68,31 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
         this(table, limits, window, discardUnsubmitted, IcebergCompactionOrder.UNSORTED);
     }
 
+    /** The ordinary connector and its retained planner use the same official table policy. */
+    public static IcebergCompactionMaintenance configuredOrdinary(Table selected, Supplier<Table> table,
+            Runnable discardUnsubmitted) {
+        return new IcebergCompactionMaintenance(table, configuredLimits(selected), configuredWindow(),
+                discardUnsubmitted);
+    }
+
+    /** Metadata-only original retained planning, including the actual official sorted policy where present. */
+    public static IcebergCompactionMaintenance configuredRetainedPlanning(Table selected) {
+        var order = selected.sortOrder().isSorted() ? IcebergCompactionOrder.sorted(selected)
+                : IcebergCompactionOrder.UNSORTED;
+        return new IcebergCompactionMaintenance(() -> selected, configuredLimits(selected), configuredWindow(),
+                () -> {}, order);
+    }
+
+    private static IcebergCompactionDataStage.Limits configuredLimits(Table table) {
+        return new IcebergCompactionDataStage.Limits(IcebergCompactionExecutor.MAX_COMPACTION_SOURCE_FILES,
+                Long.MAX_VALUE, IcebergCompactionExecutor.MAX_COMPACTION_SOURCE_FILES, Long.MAX_VALUE,
+                IcebergCompactionExecutor.configuredTarget(table));
+    }
+
+    private static IcebergCompactionGroupPlanner.Window configuredWindow() {
+        return new IcebergCompactionGroupPlanner.Window(64, 1024, 8L * 1024 * 1024);
+    }
+
     // Independently verifies the actual SDK metadata layout before an installed,
     // scoped Native sorting owner can qualify sorted physical execution.
     static IcebergCompactionMaintenance sortedMetadataPreview(Supplier<Table> table,

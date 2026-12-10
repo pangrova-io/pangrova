@@ -114,6 +114,9 @@ public final class CdcRangeIngestor {
             List<SourceRecord> batch = reader.pollBatch(
                     spec.maxRecordsPerPoll(), spec.bufferBudget().payloadBytes(),
                     remainingPollTimeout(lastProgress, idleNanos));
+            // A normal suspend/cancel arriving during the blocking poll must not
+            // decode or stage another delivery window.
+            requireNotCancelled();
             if (batch == null) {
                 throw new IllegalStateException("CDC source returned a null batch");
             }
@@ -190,6 +193,7 @@ public final class CdcRangeIngestor {
             Set<Cursor> completed, Staging staging, Map<TopicPartitionOffset, Long> provenPositions) {
         boolean progressed = false;
         for (SourceRecord record : batch) {
+            requireNotCancelled();
             var key = new TopicPartitionOffset(record.topic(), record.partition());
             Long proven = provenPositions.get(key);
             if (proven != null && record.offset() < proven) {

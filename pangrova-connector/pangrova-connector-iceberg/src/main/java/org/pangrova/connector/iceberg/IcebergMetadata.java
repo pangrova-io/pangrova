@@ -6,9 +6,7 @@ import org.pangrova.connector.iceberg.handle.IcebergOutputTableHandle;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandle;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandleFactory;
 import org.pangrova.connector.iceberg.schema.IcebergSchemaBuilder;
-import org.pangrova.connector.iceberg.write.IcebergCompactionDataStage;
 import org.pangrova.connector.iceberg.write.IcebergCompactionExecutor;
-import org.pangrova.connector.iceberg.write.IcebergCompactionGroupPlanner;
 import org.pangrova.connector.iceberg.write.IcebergCompactionMaintenance;
 import org.pangrova.connector.api.compaction.CompactionMaintenanceProvider;
 import org.pangrova.connector.api.session.ConnectorSession;
@@ -221,14 +219,8 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
         // Use the same official table policy as ordinary SDK COMPACT. The
         // effective policy is part of the immutable distributed plan identity.
         var selected = writeTable(session, handle);
-        var limits = new IcebergCompactionDataStage.Limits(
-                IcebergCompactionExecutor.MAX_COMPACTION_SOURCE_FILES, Long.MAX_VALUE,
-                IcebergCompactionExecutor.MAX_COMPACTION_SOURCE_FILES, Long.MAX_VALUE,
-                IcebergCompactionExecutor.configuredTarget(selected));
-        var window = new IcebergCompactionGroupPlanner.Window(64, 1024,
-                8L * 1024 * 1024);
-        return Optional.of(new IcebergCompactionMaintenance(
-                () -> writeTable(session, handle), limits, window, () -> {}));
+        return Optional.of(IcebergCompactionMaintenance.configuredOrdinary(selected,
+                () -> writeTable(session, handle), () -> {}));
     }
 
     @Override

@@ -441,7 +441,8 @@ final class JournaledCdcRuntime implements AutoCloseable {
         };
         if (local != null) {
             local.execute(state, catalog, session, reader, writePlan, plan, anchor,
-                    () -> !leaderActive.get() || maintenanceLeadership.activeEpoch() != owner.maintenanceEpoch(),
+                    () -> !leaderActive.get() || maintenanceLeadership.activeEpoch() != owner.maintenanceEpoch()
+                            || !sameStreamRevision(state, runningStreams.snapshot().get(state.streamName())),
                     () -> requireCurrentOwner(state, owner), publisher, acknowledger,
                     offsetStore.watermarkEnrollment(state));
             return true;
@@ -520,12 +521,17 @@ final class JournaledCdcRuntime implements AutoCloseable {
     private void requireCurrentStream(StreamState state, long maintenanceTerm) {
         requireMaintenanceTerm(state, maintenanceTerm);
         if (stateStore.loadState(state.streamName())
-                .filter(current -> current.tenantId().equals(state.tenantId())
-                        && current.checkpointId().equals(state.checkpointId())
-                        && current.epoch() == state.epoch()
-                        && current.lifecycleState() == state.lifecycleState()).isEmpty()) {
+                .filter(current -> sameStreamRevision(state, current)).isEmpty()) {
             throw new IllegalStateException("CDC stream changed or lost maintenance leadership: " + state.streamName());
         }
+    }
+
+    /** The feed is only an advisory prompt to stop local staging; publication still reloads durable state. */
+    static boolean sameStreamRevision(StreamState expected, StreamState current) {
+        return current != null && current.tenantId().equals(expected.tenantId())
+                && current.checkpointId().equals(expected.checkpointId())
+                && current.epoch() == expected.epoch()
+                && current.lifecycleState() == expected.lifecycleState();
     }
 
     private void requireMaintenanceTerm(StreamState state, long term) {

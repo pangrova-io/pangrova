@@ -35,15 +35,18 @@ class CatalogSignatureIdentityTest {
         // Explicitly list the existing shared DTO roots, including later
         // original write and fixed-output catalog contracts, not a count-only allowlist.
         assertThat(types).extracting(Class::getSimpleName).containsExactly(
-                "CatalogObjectMembership", "CatalogWriteObjectReservation", "IcebergCatalogPublication",
-                "IcebergCompactionAdmission", "IcebergIssuedWrite", "OriginalSdkWriteAdmission",
-                "OriginalSdkWriteIssuance", "PaimonAcceptedRequest", "PaimonAppendAuthority",
-                "PaimonAppendSelection", "PaimonCatalogCommit", "PaimonCatalogFormat", "PaimonCatalogProposal",
-                "PaimonCompactionAuthority", "PaimonFixedIssuedOutputs", "PaimonFixedWorkerWriteReceipt",
-                "PaimonInitialSchema", "PaimonIssuedWrite", "PaimonObjectReservationAuthority",
-                "PaimonRetainedFileRead", "PaimonRetainedPublication", "PaimonServingCatalog",
-                "PaimonStageOutputCommitment", "PaimonStagedObject", "PaimonTaskReadAccess",
-                "PaimonWorkerWriteReceipt", "CatalogWriteObjectState", "PaimonAcceptedRequestKind");
+                "AcceptedSourceClosure", "CatalogObjectMembership", "CatalogWriteObjectReservation",
+                "CompactionPlanningRequest", "CompactionStageRequest", "IcebergCatalogPublication",
+                "IcebergCompactionAdmission", "IcebergCompactionPlanningFormat", "IcebergIssuedWrite",
+                "LanceCompactionAuthority", "LanceCompactionCatalogFormat", "MaintenanceStageObjectAuthority",
+                "NativeLanceRewriteLease", "OriginalSdkWriteAdmission", "OriginalSdkWriteIssuance",
+                "PaimonAcceptedRequest", "PaimonAppendAuthority", "PaimonAppendSelection", "PaimonCatalogCommit",
+                "PaimonCatalogFormat", "PaimonCatalogProposal", "PaimonCompactionAuthority",
+                "PaimonFixedIssuedOutputs", "PaimonFixedWorkerWriteReceipt", "PaimonInitialSchema",
+                "PaimonIssuedWrite", "PaimonObjectReservationAuthority", "PaimonRetainedFileRead",
+                "PaimonRetainedPublication", "PaimonServingCatalog", "PaimonStageOutputCommitment",
+                "PaimonStagedObject", "PaimonTaskReadAccess", "PaimonWorkerWriteReceipt",
+                "RecordedCompactionPlanningFactory", "CatalogWriteObjectState", "PaimonAcceptedRequestKind");
         Path jar = root.resolve("catalog-signatures.jar");
         try (var output = new JarOutputStream(Files.newOutputStream(jar))) {
             for (var type : types) writeClass(output, type);

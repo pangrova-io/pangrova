@@ -2,13 +2,16 @@ package org.pangrova.testing.integration.catalog;
 
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
+import org.pangrova.connector.api.enums.ConnectorRole;
+import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
+import org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease;
+import org.pangrova.coordinator.query.statement.WorkerCompactionPlanningLease;
+import org.apache.iceberg.TableProperties;
+import org.apache.iceberg.util.PropertyUtil;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
-import org.pangrova.connector.iceberg.IcebergRetainedCompactionPlanning;
 import org.pangrova.connector.iceberg.handle.IcebergTableIdentity;
-import org.pangrova.connector.iceberg.write.IcebergCompactionDataStage;
-import org.pangrova.connector.iceberg.write.IcebergCompactionGroupPlanner;
 import org.pangrova.coordinator.query.statement.CompactionPlanPreparation;
 import org.pangrova.coordinator.query.statement.WorkerCompactionRunAdmission;
 import org.pangrova.metadata.security.MetadataTableControlPolicyProjections;
@@ -24,6 +27,7 @@ import org.pangrova.persistence.workflow.postgresql.security.PostgresTableContro
 import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
 import org.pangrova.protocol.catalog.IcebergCatalogPublication;
 import org.pangrova.protocol.catalog.IcebergCompactionAdmission;
+import org.pangrova.protocol.catalog.IcebergCompactionPlanningFormat;
 import org.pangrova.protocol.catalog.CompactionPlanningRequest;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.SecurityContext;
@@ -33,11 +37,13 @@ import org.pangrova.table.api.maintenance.TableMaintenanceRun;
 import org.pangrova.table.api.observation.TableVersionObservation;
 
 import javax.sql.DataSource;
-import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -45,44 +51,56 @@ import static org.assertj.core.api.Assertions.assertThat;
 /** Actual retained SDK planner with the original admitted host, no Worker issuance or publication. */
 final class IcebergRetainedCompactionPlanningFixture {
     private static final long MIB = 1024 * 1024;
-    private static final long WORKING_BYTES = 4 * MIB;
+    private static final long IO_BYTES = 4 * MIB;
+    private static final long WORKING_BYTES = 2 * IO_BYTES;
     private static final int GROUP_FILES = 2;
     private static final int PAGE_GROUPS = 4;
     private static final CompactionPlan.Budget BUDGET = new CompactionPlan.Budget(PAGE_GROUPS,
-            512 * 1024, GROUP_FILES, WORKING_BYTES, WORKING_BYTES, GROUP_FILES, WORKING_BYTES);
+            512 * 1024, GROUP_FILES, IO_BYTES, WORKING_BYTES, GROUP_FILES, IO_BYTES);
 
     private IcebergRetainedCompactionPlanningFixture() {}
 
     static void verify(DataSource db, IcebergWriteObjectAuthorityIntegrationTest.Fixture first,
-            IcebergCatalogPublication.Retained retained, S3SdkWireFixture.Session wire, Path scratch,
+            IcebergCatalogPublication.Retained retained, S3SdkWireFixture.Session wire,
             int expectedFiles) throws Exception {
         var source = planningSource(db, first, retained);
         var lookups = Collections.synchronizedList(new ArrayList<String>());
+        var host = ConnectorServiceLease.captureHostContext();
         var counted = new IcebergCompactionAdmission.PlanningSource(source.original(), source.declaration(),
-                source.request(), source.requireActive(), uri -> {
+                source.request(), host.callback(source.requireActive()), uri -> host.call(() -> {
                     lookups.add(uri);
                     return source.members().require(uri);
-                });
+                }));
+        var resolved = new HashMap<>(source.declaration().properties());
+        // Resolve only the existing ordinary local SDK fixture credentials; no mutable route is substituted.
+        resolved.put("native.storage.s3.access-key", "fixture");
+        resolved.put("native.storage.s3.secret-key", "fixture");
+        var checkpoints = new AtomicInteger();
         int start = wire.wire().requests().size();
-        var limits = new IcebergCompactionDataStage.Limits(GROUP_FILES, WORKING_BYTES, GROUP_FILES,
-                WORKING_BYTES, MIB);
-        var window = new IcebergCompactionGroupPlanner.Window(64, 1024, WORKING_BYTES,
-                16 * MIB, scratch);
         var pages = new JdbcCompactionPageAuthority(db);
         CompactionPlan plan;
-        try (var planner = IcebergRetainedCompactionPlanning.open(counted, wire::provider, limits, window)) {
-            var original = source.request();
-            plan = planner.plan(original.run(), original.table(), original.budget(), () -> {});
+        var original = source.request();
+        try (var inventory = ConnectorPluginInventory.open(
+                IcebergRetainedCompactionPlanningFixture.class.getClassLoader(), ConnectorRole.COORDINATOR,
+                Optional.empty());
+                var planner = WorkerCompactionPlanningLease.open(
+                        inventory.acquireService(source.declaration().provider(), IcebergCompactionPlanningFormat.class)
+                                .orElseThrow(), original, counted, resolved, checkpoints::incrementAndGet)) {
+            plan = planner.plan(original.run(), original.table(), original.budget(), checkpoints::incrementAndGet);
             assertThat(plan.table()).isEqualTo(original.table());
             assertThat(plan.source().token()).isEqualTo(original.run().versionBefore());
             assertThat(planner.settlesDurableNoRewrite()).isFalse();
             try (var preparation = new CompactionPlanPreparation(plan, planner, pages)) {
                 var cursor = CompactionPlanPage.Cursor.start(plan);
-                while (preparation.prepareVisit(cursor, 8, Duration.ofSeconds(30), () -> {})) {
+                while (preparation.prepareVisit(cursor, 8, Duration.ofSeconds(30), checkpoints::incrementAndGet)) {
                     // Original bounded visit depends on the same admitted SDK cursor.
                 }
             }
         }
+        assertThat(checkpoints.get()).isPositive();
+        long target = Math.min(original.budget().maxOutputBytesPerGroup(),
+                PropertyUtil.propertyAsLong(first.metadata().properties(), TableProperties.WRITE_TARGET_FILE_SIZE_BYTES,
+                        TableProperties.WRITE_TARGET_FILE_SIZE_BYTES_DEFAULT));
         var prepared = pages.planPreparation(plan).orElseThrow();
         assertThat(prepared.sealed()).isTrue();
         int files = 0;
@@ -92,6 +110,8 @@ final class IcebergRetainedCompactionPlanningFixture {
             for (var group : page.groups()) {
                 assertThat(group.inputFiles()).isEqualTo(GROUP_FILES);
                 assertThat(group.inputBytes()).isPositive();
+                assertThat(group.workingSetBytes()).isEqualTo(Math.max(group.inputBytes(),
+                        Math.multiplyExact(group.inputFiles(), target)));
                 files += group.inputFiles();
             }
             if (page.next().isEmpty()) break;

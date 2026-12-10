@@ -260,6 +260,47 @@ class CdcRangeIngestorTest {
         assertThat(reader.commits).isZero();
     }
 
+    @Test
+    void cancellationAtThePollBoundaryDoesNotDecodeTheReturnedDelivery() {
+        var reader = new BatchReader(List.of(List.of(record("orders", 0, 10))));
+        var writer = new RecordingOrderedWriter();
+        var cancelled = new AtomicBoolean();
+        reader.pollObserver = ignored -> cancelled.set(true);
+        var converter = new CdcRecordConverter() {
+            @Override public String formatId() { return CONVERTER.formatId(); }
+            @Override public CdcDecodedRecord decode(SourceRecord record) {
+                throw new AssertionError("Cancelled delivery must not be decoded");
+            }
+        };
+        assertThatThrownBy(() -> new CdcRangeIngestor(orderedSpec(), reader, converter, writer,
+                cancelled::get).ingest()).isInstanceOf(CdcIngestCancelledException.class);
+        assertThat(writer.values).isEmpty();
+        assertThat(writer.finishes).isZero();
+        assertThat(writer.closes).isEqualTo(1);
+        assertThat(reader.commits).isZero();
+    }
+
+    @Test
+    void cancellationDuringDecodingDoesNotDecodeTheNextRecordInTheSamePoll() {
+        var cancelled = new AtomicBoolean();
+        var reader = new BatchReader(List.of(List.of(record("orders", 0, 10), record("orders", 0, 11))));
+        var writer = new RecordingAppendWriter();
+        var decoded = new ArrayList<Long>();
+        var converter = new CdcRecordConverter() {
+            @Override public String formatId() { return CONVERTER.formatId(); }
+            @Override public CdcDecodedRecord decode(SourceRecord record) {
+                decoded.add(record.offset());
+                cancelled.set(true);
+                return CONVERTER.decode(record);
+            }
+        };
+        assertThatThrownBy(() -> new CdcRangeIngestor(oneRange(), reader, converter, writer,
+                cancelled::get).ingest()).isInstanceOf(CdcIngestCancelledException.class);
+        assertThat(decoded).containsExactly(10L);
+        assertThat(writer.pages).isEmpty();
+        assertThat(reader.commits).isZero();
+    }
+
     private static CdcRangeIngestSpec orderedSpec() {
         return new CdcRangeIngestSpec("stream", "epoch", SOURCE,
                 List.of(new CdcTaskRange("orders", 0, 10, 12)),

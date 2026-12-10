@@ -23,10 +23,15 @@ final class CdcOrderedStagingTrace {
     }
 
     CdcSourceReader observeSource(CdcSourceReader reader) {
+        return observeSource(reader, () -> { });
+    }
+
+    CdcSourceReader observeSource(CdcSourceReader reader, Runnable afterDelivery) {
         return observe(CdcSourceReader.class, reader, (method, args, result) -> {
             if ("pollBatch".equals(method) && result instanceof List<?> rows && !rows.isEmpty()) {
                 assertThat(rows).hasSize(1);
                 events.add("poll");
+                afterDelivery.run();
             }
             return result;
         });
@@ -47,6 +52,7 @@ final class CdcOrderedStagingTrace {
             switch (method) {
                 case "appendRow" -> events.add(args[1].toString());
                 case "finishWithMetadata" -> events.add("finish");
+                case "abort" -> events.add("abort");
                 case "close" -> events.add("close");
                 default -> { }
             }
