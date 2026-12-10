@@ -1,0 +1,155 @@
+package org.pangrova.connector.paimon;
+
+import org.apache.paimon.catalog.FileSystemCatalog;
+import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.schema.Schema;
+import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.types.DataTypes;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.connector.api.compaction.CompactionPlan;
+import org.pangrova.connector.api.compaction.CompactionPlanPage;
+import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
+import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
+import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.protocol.catalog.PaimonAcceptedRequest;
+import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
+import org.pangrova.protocol.catalog.PaimonInitialSchema;
+import org.pangrova.protocol.catalog.PaimonRetainedPublication;
+import org.pangrova.protocol.catalog.enums.PaimonAcceptedRequestKind;
+import org.pangrova.protocol.source.ExactSourceReadContract;
+
+import java.time.Instant;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.Callable;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/** Real SDK fixed-bucket planning across several bounded retained pages. */
+class PaimonRetainedCompactionPagesTest {
+    @TempDir java.nio.file.Path scratch;
+
+    @Test
+    void fixedRetainedPlanningReusesOnlyOneBoundedPage() throws Exception {
+        var local = new LocalFileIO();
+        try (var catalog = new FileSystemCatalog(local, new Path(scratch.resolve("fixed-plan").toString()))) {
+            catalog.createDatabase("db", true);
+            var id = Identifier.create("db", "events");
+            catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.BIGINT())
+                    .option("bucket", "16").option("bucket-key", "id").option("file.format", "parquet")
+                    .option("write-only", "true").option("manifest.merge-min-count", "1000").build(), false);
+            var schema = (FileStoreTable) catalog.getTable(id);
+            var provider = StorageType.S3;
+            var fixture = new PaimonSharedObjectFileIOTest.Owner(provider, false);
+            var profile = PaimonSharedObjectFileIOTest.location(fixture).profile();
+            String uri = "s3://bucket/root/events";
+            var location = ObjectLocation.forRoot(ExactSourceReadContract.PAIMON_REVISION_PROFILE,
+                    provider, uri, profile.endpoint(), profile.region(), profile.credentials(), profile.options());
+            var scope = new CatalogObjectMembership.Scope(location.revisionScopeSha256(), uri);
+            var deploy = new SourceCatalogDeployment("lake", "installed", 1);
+            var root = new PaimonRetainedPublication.Root(deploy, "tenant", UUID.randomUUID(), "main",
+                    "db", "events", scope, 0, PaimonTableIdentity.schemaFingerprint(schema.schema()));
+            var head = new PaimonSnapshotCommitPolicy.Head(root.tableUuid(), "main", uri,
+                    scope.namespaceId(), UUID.randomUUID(), 0);
+            var first = PaimonSdkAppendFixture.appendRows(catalog, schema, location, fixture, root, head,
+                    Optional.empty(), Optional.empty(), new PaimonSdkAppendFixture.AppendRows(
+                            scratch, 0L, 512, 1024 * 1024));
+            var next = new PaimonSnapshotCommitPolicy.Head(root.tableUuid(), "main", uri,
+                    scope.namespaceId(), UUID.randomUUID(), 1);
+            var firstPublished = new PaimonRetainedPublication(root, next.revision(), 1,
+                    first.proposal().fingerprint(), first.proposal().requestDigest(), first.proposal().membershipDigest(),
+                    first.receipts().size());
+            var second = PaimonSdkAppendFixture.appendRows(catalog, schema, location, fixture, root, next,
+                    Optional.of(new PaimonAcceptedRequest(firstPublished, first.proposal(),
+                            PaimonAcceptedRequestKind.APPEND)), Optional.of(first.acceptedInventory(scope)),
+                    new PaimonSdkAppendFixture.AppendRows(scratch, 512L, 512, 1024 * 1024));
+            var published = new PaimonRetainedPublication(root, UUID.randomUUID(), 2,
+                    second.proposal().fingerprint(), second.proposal().requestDigest(), second.proposal().membershipDigest(),
+                    second.receipts().size());
+            var run = new ConnectorMaintenanceRun(UUID.randomUUID(), UUID.randomUUID(), "leader", 1,
+                    PaimonCompactionAuthority.version(published).token());
+            String json = org.apache.paimon.utils.JsonSerdeUtil.toJson(schema.schema());
+            var admission = new PaimonCompactionAuthority.Admission(
+                    new SourceTableKey(root.tenant(), new SchemaTableName("db", "events")),
+                    "maintainer", run, new PaimonAcceptedRequest(published, second.proposal(),
+                            PaimonAcceptedRequestKind.APPEND),
+                    new PaimonInitialSchema(root.schemaFingerprint(), uri + "/schema/schema-0",
+                            json, Sha256Digests.sha256Hex(json)),
+                    new SourceCatalogDeclaration(deploy, "paimon", Map.of("metastore", "pangrova"),
+                            Set.of(root.tenant())));
+            var recorded = new PaimonCompactionAuthority.Recorded(admission, Instant.now());
+            var authority = new PaimonStagedFileIOTest.OriginalCompactionOwner(recorded, second.receipts());
+            var groupBudget = new PaimonCompactionGroupBudget(16, 16_000_000, 8, 16_000_000);
+            var schemaBudget = new PaimonManifestClosure.Budget(16_000_000, 32, 200, 200, 200_000);
+            var planBudget = new CompactionPlan.Budget(4, 1_000_000, 16, 16_000_000,
+                    1_000_000_000L, 8, 16_000_000);
+            var open = (Callable<PaimonRetainedCompactionSession>) () ->
+                    PaimonRetainedCompactionPlanning.open(authority, recorded, location,
+                            () -> new PaimonSharedObjectFileIOTest.Owner(provider, fixture.store),
+                            groupBudget, schemaBudget, () -> {});
+            verifyFixedPlanPages(open, second.receipts(), planBudget, fixture);
+        }
+    }
+
+    private static void verifyFixedPlanPages(Callable<PaimonRetainedCompactionSession> open,
+            List<CatalogObjectMembership.Receipt> original, CompactionPlan.Budget planBudget,
+            PaimonSharedObjectFileIOTest.Owner fixture) throws Exception {
+        var visited = new HashSet<String>();
+        var callbacks = new AtomicInteger();
+        Runnable checkpoint = callbacks::incrementAndGet;
+        CompactionPlanPage first;
+        try (var session = open.call()) {
+            var plan = session.plan(planBudget, () -> {});
+            first = session.nextPage(CompactionPlanPage.Cursor.start(plan), () -> {});
+            var page = first;
+            int pages = 0;
+            while (true) {
+                assertThat(page.groups()).hasSize(4);
+                int beforeRanges = fixture.store.ranges.size();
+                callbacks.set(0);
+                for (var group : page.groups()) {
+                    var selected = session.retainedInputs(page, group, checkpoint);
+                    assertThat(selected).hasSize(2);
+                    assertThat(selected.stream().mapToLong(receipt -> receipt.revision().sizeBytes()).sum())
+                            .isEqualTo(group.inputBytes());
+                    for (var receipt : selected) assertThat(visited.add(receipt.uri())).isTrue();
+                }
+                // The exact selected objects still receive their ordinary checks, but
+                // each lookup must not serialize all four groups again.
+                assertThat(callbacks.get()).isLessThan(4 * 12);
+                assertThat(fixture.store.ranges).hasSize(beforeRanges);
+                assertThat(session.nextPage(page.cursor(), () -> {})).isEqualTo(page);
+                pages++;
+                if (page.next().isEmpty()) break;
+                page = session.nextPage(page.next().orElseThrow(), () -> {});
+            }
+            assertThat(pages).isEqualTo(4);
+            callbacks.set(0);
+            assertThat(session.nextPage(first.cursor(), checkpoint)).isEqualTo(first);
+            // The first page was evicted when subsequent pages were traversed.
+            assertThat(callbacks.get()).isGreaterThan(8);
+        }
+        assertThat(visited).containsExactlyInAnyOrderElementsOf(original.stream()
+                .filter(receipt -> receipt.uri().endsWith(".parquet")).map(CatalogObjectMembership.Receipt::uri).toList());
+        assertThat(visited).hasSize(32);
+        try (var reopened = open.call()) {
+            assertThat(reopened.nextPage(first.cursor(), () -> {})).isEqualTo(first);
+        }
+    }
+
+}

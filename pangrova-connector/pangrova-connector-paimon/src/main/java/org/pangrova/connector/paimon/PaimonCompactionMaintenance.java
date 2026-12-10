@@ -59,6 +59,9 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
     // Only the serialized, invocation-owned retained planning session uses
     // this bounded metadata cohort. Ordinary current SDK views never cache it.
     private List<PaimonCompactionInputGroup> retainedGroups;
+    // Only one complete, budget-checked page of the same immutable retained
+    // session. Neither the caller's page nor any physical stage result enters this cache.
+    private CompactionPlanPage retainedPage;
 
     /** Creates maintenance operations using the supplied table view and group budget. */
     public PaimonCompactionMaintenance(Supplier<FileStoreTable> table, PaimonCompactionGroupBudget budget,
@@ -116,6 +119,16 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
                 continuationToken(plan.fingerprint(), cursor.ordinal()))) {
             throw new IllegalArgumentException("Paimon cursor differs from its original plan position");
         }
+        if (retained != null && retainedPage != null && retainedPage.cursor().equals(cursor)) {
+            // Every caller still independently checks the exact identity, source
+            // snapshot and active owner, and retainedInputs checks each selected object.
+            requireAuthority.run();
+            var page = retainedPage;
+            requireAuthority.run();
+            return page;
+        }
+        // Drop the previous page before constructing the next bounded one.
+        retainedPage = null;
         var tasks = originalGroups(table, snapshot, requireAuthority);
         requireAuthority.run();
         var collected = new ArrayList<CompactionPlan.Group>();
@@ -127,7 +140,9 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
             next = Optional.of(new CompactionPlanPage.Cursor(plan, nextOrdinal, Optional.of(token)));
         }
         requireAuthority.run();
-        return new CompactionPlanPage(cursor, collected, next);
+        var page = new CompactionPlanPage(cursor, collected, next);
+        if (retained != null) retainedPage = page;
+        return page;
     }
 
     /**
@@ -412,6 +427,7 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
     /** Releases only invocation-local metadata when its retained session closes. */
     void releaseOriginalGroups() {
         retainedGroups = null;
+        retainedPage = null;
     }
 
     private static List<PaimonCompactionInputGroup> planSdkGroups(

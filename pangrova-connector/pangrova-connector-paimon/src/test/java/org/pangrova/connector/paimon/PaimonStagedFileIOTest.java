@@ -1,16 +1,10 @@
 package org.pangrova.connector.paimon;
 
-import org.apache.paimon.Snapshot;
-import org.apache.paimon.catalog.CatalogLoader;
-import org.apache.paimon.catalog.CatalogSnapshotCommit;
-import org.apache.paimon.catalog.DelegateCatalog;
 import org.apache.paimon.catalog.FileSystemCatalog;
 import org.apache.paimon.catalog.Identifier;
-import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.io.DataFilePathFactory;
-import org.apache.paimon.partition.PartitionStatistics;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FileStoreTable;
@@ -33,7 +27,6 @@ import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonAcceptedRequest;
-import org.pangrova.protocol.catalog.PaimonAppendAuthority;
 import org.pangrova.protocol.catalog.PaimonCatalogProposal;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
 import org.pangrova.protocol.catalog.PaimonInitialSchema;
@@ -93,24 +86,24 @@ class PaimonStagedFileIOTest {
         var first = append(catalog, schema, location, fixture, root, head, Optional.empty(), Optional.empty(), 101L);
         var next = new PaimonSnapshotCommitPolicy.Head(root.tableUuid(), "main", uri, scope.namespaceId(),
                 UUID.randomUUID(), 1);
-        var published = new PaimonRetainedPublication(root, next.revision(), 1, first.proposal.fingerprint(),
-                first.proposal.requestDigest(), first.proposal.membershipDigest(), first.receipts.size());
+        var published = new PaimonRetainedPublication(root, next.revision(), 1, first.proposal().fingerprint(),
+                first.proposal().requestDigest(), first.proposal().membershipDigest(), first.receipts().size());
         // Every mutable current key is replaced with the same byte count, including the prior manifests.
         for (var entry : fixture.store.current.entrySet()) {
             fixture.store.replace(entry.getKey(), UUID.randomUUID().toString(), new byte[(int) entry.getValue().size()]);
         }
         var second = append(catalog, schema, location, fixture, root, next,
-                Optional.of(new PaimonAcceptedRequest(published, first.proposal, PaimonAcceptedRequestKind.APPEND)),
+                Optional.of(new PaimonAcceptedRequest(published, first.proposal(), PaimonAcceptedRequestKind.APPEND)),
                 Optional.of(first.acceptedInventory(root.scope())), 202L);
-        var previousData = first.receipts.stream().filter(r -> r.uri().endsWith(".parquet")).toList();
-        var currentData = second.receipts.stream().filter(r -> r.uri().endsWith(".parquet")).toList();
+        var previousData = first.receipts().stream().filter(r -> r.uri().endsWith(".parquet")).toList();
+        var currentData = second.receipts().stream().filter(r -> r.uri().endsWith(".parquet")).toList();
         assertThat(previousData).hasSize(1);
         assertThat(currentData).hasSize(2).containsAll(previousData);
         // Scan both accepted generations through the SDK's real manifest/parquet readers while current objects lie.
         var finalHead = new PaimonSnapshotCommitPolicy.Head(root.tableUuid(), "main", uri, scope.namespaceId(),
                 UUID.randomUUID(), 2);
-        var latest = new PaimonRetainedPublication(root, finalHead.revision(), 2, second.proposal.fingerprint(),
-                second.proposal.requestDigest(), second.proposal.membershipDigest(), second.receipts.size());
+        var latest = new PaimonRetainedPublication(root, finalHead.revision(), 2, second.proposal().fingerprint(),
+                second.proposal().requestDigest(), second.proposal().membershipDigest(), second.receipts().size());
         for (var entry : fixture.store.current.entrySet()) {
             fixture.store.replace(entry.getKey(), UUID.randomUUID().toString(), new byte[(int) entry.getValue().size()]);
         }
@@ -125,9 +118,10 @@ class PaimonStagedFileIOTest {
 
     private static List<Long> readAccepted(FileStoreTable schema, ObjectLocation location,
             PaimonSharedObjectFileIOTest.Owner fixture, PaimonRetainedPublication.Root root,
-            PaimonSnapshotCommitPolicy.Head head, PaimonRetainedPublication receipt, Capture captured) throws Exception {
+            PaimonSnapshotCommitPolicy.Head head, PaimonRetainedPublication receipt,
+            PaimonSdkAppendFixture.Capture captured) throws Exception {
         var loader = PaimonOriginalAppendParent.from(head, root, root.schemaFingerprint(),
-                Optional.of(new PaimonAcceptedRequest(receipt, captured.proposal, PaimonAcceptedRequestKind.APPEND)));
+                Optional.of(new PaimonAcceptedRequest(receipt, captured.proposal(), PaimonAcceptedRequestKind.APPEND)));
         try (var io = PaimonSharedObjectFileIO.published(root.scope().tableRoot(), location,
                 new PaimonSharedObjectFileIOTest.Owner(fixture.storageType(), fixture.store),
                 captured.acceptedInventory(root.scope()), loader)) {
@@ -173,15 +167,15 @@ class PaimonStagedFileIOTest {
                 var next = new PaimonSnapshotCommitPolicy.Head(root.tableUuid(), "main", uri,
                         scope.namespaceId(), UUID.randomUUID(), 1);
                 var firstPublished = new PaimonRetainedPublication(root, next.revision(), 1,
-                        first.proposal.fingerprint(), first.proposal.requestDigest(), first.proposal.membershipDigest(),
-                        first.receipts.size());
+                        first.proposal().fingerprint(), first.proposal().requestDigest(), first.proposal().membershipDigest(),
+                        first.receipts().size());
                 var second = append(catalog, schema, location, fixture, root, next,
-                        Optional.of(new PaimonAcceptedRequest(firstPublished, first.proposal,
+                        Optional.of(new PaimonAcceptedRequest(firstPublished, first.proposal(),
                                 PaimonAcceptedRequestKind.APPEND)), Optional.of(first.acceptedInventory(scope)), 2L);
                 var published = new PaimonRetainedPublication(root, UUID.randomUUID(), 2,
-                        second.proposal.fingerprint(), second.proposal.requestDigest(),
-                        second.proposal.membershipDigest(), second.receipts.size());
-                var accepted = new PaimonAcceptedRequest(published, second.proposal, PaimonAcceptedRequestKind.APPEND);
+                        second.proposal().fingerprint(), second.proposal().requestDigest(),
+                        second.proposal().membershipDigest(), second.receipts().size());
+                var accepted = new PaimonAcceptedRequest(published, second.proposal(), PaimonAcceptedRequestKind.APPEND);
                 var run = new ConnectorMaintenanceRun(UUID.randomUUID(),
                         UUID.randomUUID(), "leader", 1,
                         PaimonCompactionAuthority.version(published).token());
@@ -196,7 +190,7 @@ class PaimonStagedFileIOTest {
                                 Map.of("metastore", "pangrova"), Set.of(root.tenant())));
                 var recorded = new PaimonCompactionAuthority.Recorded(admission,
                         Instant.now());
-                var authority = new OriginalCompactionOwner(recorded, second.receipts);
+                var authority = new OriginalCompactionOwner(recorded, second.receipts());
                 int putsBefore = fixture.store.reservedPuts;
                 // Current-key metadata and underlying data bytes belong to unrelated revisions.
                 for (var entry : fixture.store.current.entrySet()) {
@@ -227,7 +221,7 @@ class PaimonStagedFileIOTest {
                     assertThat(exactInputs.stream().filter(receipt -> receipt.uri().endsWith(
                             DataFilePathFactory.INDEX_PATH_SUFFIX))).hasSize(2);
                     assertThat(exactInputs.stream().map(receipt -> receipt.toMembershipReceipt(scope)).toList())
-                            .containsExactlyInAnyOrderElementsOf(second.receipts.stream().filter(row ->
+                            .containsExactlyInAnyOrderElementsOf(second.receipts().stream().filter(row ->
                                     row.uri().endsWith(".parquet") || row.uri().endsWith(
                                             DataFilePathFactory.INDEX_PATH_SUFFIX)).toList());
                     var attempt = new CompactionStage.Attempt(plan, page.groups().get(0), UUID.randomUUID());
@@ -242,7 +236,7 @@ class PaimonStagedFileIOTest {
                     assertThat(output.outputs().stream().mapToLong(r -> r.revision().sizeBytes()).sum())
                             .isEqualTo(output.receipt().outputBytes());
                     assertThat(output.outputs().stream().map(CatalogObjectMembership.ExactReceipt::uri).toList())
-                            .doesNotContainAnyElementsOf(second.receipts.stream()
+                            .doesNotContainAnyElementsOf(second.receipts().stream()
                                     .map(CatalogObjectMembership.Receipt::uri).toList());
                     assertThat(stageOwner.sealed).isEqualTo(output.receipt());
                     int actualPuts = fixture.store.reservedPuts;
@@ -540,7 +534,7 @@ class PaimonStagedFileIOTest {
         }
     }
 
-    private static final class OriginalCompactionOwner
+    static final class OriginalCompactionOwner
             implements PaimonCompactionAuthority {
         private final Recorded original;
         private final List<CatalogObjectMembership.Receipt> members;
@@ -725,76 +719,12 @@ class PaimonStagedFileIOTest {
         }
     }
 
-    private Capture append(FileSystemCatalog catalog, FileStoreTable schema, ObjectLocation location,
+    private PaimonSdkAppendFixture.Capture append(FileSystemCatalog catalog, FileStoreTable schema, ObjectLocation location,
             PaimonSharedObjectFileIOTest.Owner fixture, PaimonRetainedPublication.Root root,
             PaimonSnapshotCommitPolicy.Head head, Optional<PaimonAcceptedRequest> previous,
             Optional<PaimonRetainedObjects> members, long value) throws Exception {
-        String fingerprint = Sha256Digests.sha256Hex("catalog-append-" + value);
-        var planned = new PaimonStagedObject.Plan(root, head.revision(), head.snapshotId(), fingerprint);
-        var parent = PaimonOriginalAppendParent.from(head, root, root.schemaFingerprint(), previous);
-        var journal = new PaimonSharedObjectFileIOTest.StageJournal();
-        var capture = new Capture();
-        var closure = new PaimonManifestClosure.Budget(16_000_000, 32, 200, 200, 200_000);
-        try (var staged = PaimonSharedObjectFileIO.staging(planned, parent, members, journal, location,
-                new PaimonSharedObjectFileIOTest.Owner(fixture.storageType(), fixture.store),
-                scratch, 16 * 1024 * 1024, 128 * 1024 * 1024)) {
-            if (head.snapshotId() == 0) {
-                String json = org.apache.paimon.utils.JsonSerdeUtil.toJson(schema.schema());
-                try (var output = staged.newOutputStream(new Path(root.scope().tableRoot() + "/schema/schema-0"), false)) {
-                    output.write(json.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-                }
-            }
-            var endpoint = new DelegateCatalog(catalog) {
-                @Override public boolean commitSnapshot(Identifier id, String uuid, String baseSnapshotUuid, Snapshot snapshot,
-                        List<PartitionStatistics> stats) {
-                    assertThat(baseSnapshotUuid).isEqualTo(parent.snapshotUuid());
-                    assertThat(snapshot.id()).isEqualTo(head.snapshotId() + 1);
-                    assertThat(snapshot.totalRecordCount()).isEqualTo(head.snapshotId() + 1);
-                    assertThat(capture.proposal).isNotNull();
-                    return true;
-                }
-
-                @Override public CatalogLoader catalogLoader() { return catalog.catalogLoader(); }
-                @Override public void close() { }
-            };
-            try (var callback = new PaimonPreparedAppendCommit(new PaimonPreparedAppendCommit.Plan(
-                    head, parent.snapshotUuid(), root.schemaFingerprint(), fingerprint, closure,
-                    parent.compactionHistory()), sdk -> {
-                        capture.inventory = staged.freezeStagedMembers();
-                        return PaimonSharedObjectFileIO.retained(root.scope().tableRoot(), location,
-                                new PaimonSharedObjectFileIOTest.Owner(fixture.storageType(), fixture.store),
-                                capture.inventory);
-                    }, capture, new CatalogSnapshotCommit(endpoint, Identifier.create("db", "events"),
-                            root.tableUuid().toString()))) {
-                var env = PaimonCatalogAppendSession.environment(parent, callback);
-                var remote = FileStoreTableFactory.create(staged, new Path(root.scope().tableRoot()), schema.schema(), env);
-                try (var writer = remote.newWrite(fingerprint); var commit = remote.newCommit(fingerprint)) {
-                    writer.write(GenericRow.of(value));
-                    commit.withOperation(Snapshot.Operation.WRITE);
-                    commit.commit(writer.prepareCommit());
-                }
-            }
-            assertThatThrownBy(() -> staged.newOutputStream(new Path(root.scope().tableRoot() + "/after"), false))
-                    .hasMessageContaining("no longer admits");
-        }
-        return capture;
+        return PaimonSdkAppendFixture.appendRows(catalog, schema, location, fixture, root, head,
+                previous, members, new PaimonSdkAppendFixture.AppendRows(scratch, value, 1, 16L * 1024 * 1024));
     }
 
-    private static final class Capture implements PaimonAppendAuthority.Preparations {
-        private PaimonCatalogProposal proposal;
-        private List<CatalogObjectMembership.Receipt> receipts;
-        private PaimonRetainedObjects inventory;
-
-        PaimonRetainedObjects acceptedInventory(CatalogObjectMembership.Scope scope) {
-            var exact = new java.util.HashMap<String, PaimonRetainedObjects.Member>();
-            for (var row : receipts) exact.put(row.uri(), inventory.members().get(row.uri()));
-            return new PaimonRetainedObjects(scope, exact);
-        }
-
-        @Override public Optional<PaimonCatalogProposal> restore() { return Optional.ofNullable(proposal); }
-        @Override public void retain(PaimonCatalogProposal p, List<CatalogObjectMembership.Receipt> rows) {
-            proposal = p;
-            receipts = List.copyOf(rows);
-        }
-    }
 }
