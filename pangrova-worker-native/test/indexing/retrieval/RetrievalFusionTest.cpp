@@ -126,6 +126,41 @@ TEST(RetrievalFusionTest, IndependentRankingAndRepresentativeSurviveRepartition)
   }
 }
 
+TEST(RetrievalFusionTest, AlreadyRankedAndLateInversionUseIdenticalCanonicalFusion) {
+  const auto sources = twoSources();
+  std::vector<Candidate> ranked;
+  // Source-rank order is independent of arrival interleaving. Deliberately
+  // include equal scores, overlapping keys and a partially absent source.
+  for (int i = 0; i < 128; ++i) {
+    const auto key = std::to_string(1000 + i);
+    ranked.push_back({key, "vector", double(i / 4), ranked.size()});
+    if (i % 5 != 0) {
+      ranked.push_back({key, "text", -double(i / 4), ranked.size()});
+    }
+  }
+  std::vector<Candidate> reordered = ranked;
+  // This is a late equal-score stable-key inversion rather than a change in
+  // scores: skipping a sort on score alone would change RRF and payload ranks.
+  std::swap(reordered.at(reordered.size() - 1), reordered.at(reordered.size() - 3));
+  for (const bool linear : {false, true}) {
+    for (const size_t limit : {size_t{32}, size_t{128}}) {
+      const auto run = [&](const std::vector<Candidate>& input) {
+        return linear ? RetrievalFusion::linear(input, sources, limit, input.size(), 2)
+                      : RetrievalFusion::rrf(input, sources, 60, limit, input.size(), 2);
+      };
+      const auto expected = run(ranked);
+      const auto actual = run(reordered);
+      ASSERT_EQ(actual.size(), expected.size());
+      ASSERT_EQ(expected.size(), limit);
+      for (size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_EQ(actual[i].stable_key, expected[i].stable_key);
+        EXPECT_DOUBLE_EQ(actual[i].fused_score, expected[i].fused_score);
+        EXPECT_EQ(actual[i].representative_ordinal, expected[i].representative_ordinal);
+      }
+    }
+  }
+}
+
 TEST(RetrievalFusionTest, ScratchAllocationsDrainOnSuccessCancellationAndBudgetFailure) {
   std::vector<Candidate> rows;
   const auto sources = twoSources();

@@ -102,13 +102,19 @@ SourceMap validateInputs(
         std::max(source->second.max_score, candidate.score);
   }
   for (auto& [id, source] : source_map) {
-    std::sort(source.ordinals.begin(), source.ordinals.end(), [&](size_t left, size_t right) {
+    const auto better = [&](size_t left, size_t right) {
       work.poll();
       const auto& a = candidates[left];
       const auto& b = candidates[right];
       if (a.score == b.score) return a.stable_key < b.stable_key;
       return source.direction == ScoreDirection::kHigherIsBetter ? a.score > b.score : a.score < b.score;
-    });
+    };
+    // Native top-K sources commonly deliver already-ranked rows. Verify the
+    // exact same score and stable-key order (including ties) after grouping
+    // interleaved sources before deciding whether a full sort is necessary.
+    if (!std::is_sorted(source.ordinals.begin(), source.ordinals.end(), better)) {
+      std::sort(source.ordinals.begin(), source.ordinals.end(), better);
+    }
   }
   return source_map;
 }
