@@ -461,6 +461,11 @@ import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
 import org.pangrova.protocol.catalog.PaimonCatalogFormat;
 import org.pangrova.types.enums.PangrovaType;
+import org.pangrova.connector.api.metadata.Constraint;
+import org.pangrova.connector.api.metadata.DynamicFilter;
+import org.pangrova.connector.api.transaction.ConnectorTransactionHandle;
+import org.pangrova.batch.api.page.Page;
+import org.pangrova.types.value.TypedRow;
 
 public class ReleaseIsolatedCatalogProbe {
     // Explicit official release qualification fixtures, not server/provider routing.
@@ -562,7 +567,19 @@ public class ReleaseIsolatedCatalogProbe {
         void seed() {
             var metadata = connector.getMetadata(session);
             metadata.createSchema(session, TABLE.schema(), Map.of());
-            metadata.createTable(session, DEFINITION);
+            var output = metadata.createTable(session, DEFINITION);
+            // The ordinary local Iceberg PageSink contract permits this write.
+            // Paimon durable publication requires its actual coordinator-owned
+            // commit context; metadata qualification must not simulate that authority.
+            if (candidate.format() == Format.ICEBERG) {
+                var rows = List.of(TypedRow.builder().putRaw("id", 1L).putString("value", "alpha").build(),
+                                   TypedRow.builder().putRaw("id", 2L).putString("value", "beta").build());
+                try (var sink = connector.getPageSinkProvider().createPageSink(
+                        ConnectorTransactionHandle.empty(), session, output)) {
+                    sink.appendPage(new Page(DEFINITION.columns(), rows));
+                    metadata.finishDistributedWrite(session, output, List.of(sink.finishWithMetadata()));
+                }
+            }
         }
 
         ClassLoader reopen() {
@@ -576,8 +593,49 @@ public class ReleaseIsolatedCatalogProbe {
                             && declaration.typedColumns().stream().map(ConnectorTableMetadata.Column::type).toList()
                                 .equals(DEFINITION.typedColumns().stream().map(ConnectorTableMetadata.Column::type).toList()),
                     candidate.format() + " did not reopen the actual shared typed declaration");
+            if (candidate.format() == Format.ICEBERG) {
+                verifyIcebergRows(metadata, handle);
+            }
             // Format-owned handles identify the genuine serving loader without private reflection.
             return handle.getClass().getClassLoader();
+        }
+
+        private void verifyIcebergRows(org.pangrova.connector.api.metadata.ConnectorMetadata metadata,
+                org.pangrova.connector.api.metadata.table.ConnectorTableHandle handle) {
+            var columnHandles = metadata.getColumnHandles(session, handle);
+            var tx = ConnectorTransactionHandle.empty();
+            var source = connector.getSplitManager().getSplits(tx, session, handle,
+                    DynamicFilter.ALL, Constraint.EMPTY);
+            var observed = new java.util.TreeMap<Long, String>();
+            try {
+                while (!source.isFinished()) {
+                    var batch = source.getNextBatch(1);
+                    require(batch.size() <= 1, "Iceberg split batch exceeded its bound");
+                    for (var split : batch) {
+                        var reader = connector.getPageSourceProvider().createPageSource(tx, session,
+                            split, handle, List.of(columnHandles.get("id"), columnHandles.get("value")),
+                            DynamicFilter.ALL);
+                        try {
+                            while (!reader.isFinished()) {
+                                var page = reader.getNextPage();
+                                if (page != null) {
+                                    require(page.columns().equals(DEFINITION.columns()), "Iceberg projection mismatch");
+                                    for (var record : page.rows()) {
+                                        require(observed.put((Long) record.getRaw("id"),
+                                                (String) record.getRaw("value")) == null, "Duplicate row");
+                                    }
+                                }
+                            }
+                        } finally {
+                            reader.close();
+                        }
+                    }
+                }
+            } finally {
+                source.close();
+            }
+            require(observed.equals(Map.of(1L, "alpha", 2L, "beta")), "Data roundtrip mismatch " + observed);
+            System.out.println("Private Iceberg data roundtrip rows=" + observed.size());
         }
 
         @Override public void close() {
