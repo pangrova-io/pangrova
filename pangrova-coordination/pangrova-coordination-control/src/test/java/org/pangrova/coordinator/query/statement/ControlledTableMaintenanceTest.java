@@ -626,6 +626,26 @@ class ControlledTableMaintenanceTest {
     }
 
     @Test
+    void workerBindingRequiresTheConnectorToOwnNoLocalCompactionPath() {
+        var record = registerManagedOrders();
+        var session = StatementTestSessions.connector("test_cat", "default");
+        var source = new WorkerCompactionStatement.Source(
+                new org.pangrova.connector.api.metadata.table.QualifiedTableName("test_cat", "default", "orders"),
+                record, metadata, session, metadata.getTableHandle(session, new SchemaTableName("default", "orders")));
+        var control = registry.tableControl();
+
+        // The connector still declares its guarded procedure path, so no Worker run may be admitted for it.
+        assertThat(WorkerCompactionStatement.bind(registry, control, source, MaintenanceOperation.COMPACT, "manual"))
+                .isEmpty();
+        assertThat(metadata.compactionCalls).isZero();
+
+        metadata.workerOnlyCompaction = true;
+        var hosted = WorkerCompactionStatement.bind(registry, control, source, MaintenanceOperation.COMPACT, "manual");
+        assertThat(hosted).isPresent();
+        assertThat(hosted.orElseThrow().table().tableId()).isEqualTo(record.tableId());
+    }
+
+    @Test
     void uninstalledDistributedRouteKeepsEstablishedGuardedConnectorCompaction() {
         var record = registerManagedOrders();
         // The connector declares an experimental page SPI, but the Worker route is not installed.

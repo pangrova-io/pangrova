@@ -51,6 +51,12 @@ final class WorkerCompactionStatement {
         if (!descriptor.allowedTenants().isEmpty() && !descriptor.allowedTenants().contains(tenant)) {
             throw new AccessDeniedException("Maintenance tenant does not own the catalog deployment");
         }
+        if (!metadata.requiresQualifiedWorkerCompaction(session, source.handle())) {
+            // Hosting compaction transfers the table's rewrite authority to the Worker run, so it requires the
+            // format's own durable admission and terminal. A connector that still declares its guarded local
+            // procedure path must keep that path instead of admitting a Worker run it cannot settle.
+            return Optional.empty();
+        }
         var security = SecurityContext.newBuilder().setTenantId(tenant).setPrincipal(session.getUser())
                 .setPolicyContextHash(session.getProperties().getOrDefault("pangrova.policy_context_hash", ""))
                 .build();

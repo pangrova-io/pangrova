@@ -131,6 +131,12 @@ version; the new request must acquire fresh ownership. Issued physical
 work remains unresolved until its own recovery and publication authority
 can establish a terminal disposition.
 
+Routing to that host is decided by the connector, never by the presence of a qualified
+deployment. A table whose connector still provides its own guarded compaction procedure keeps
+that procedure, so installing a Worker compaction deployment cannot admit a second compaction
+authority for it. Only a connector that states it has no local rewrite path is bound to the
+Worker run.
+
 A durable Worker compaction run is closed by its format, never by a Coordinator-side
 write. When the original plan proves that no group needs a rewrite, the format's own
 compaction authority records the durably issued empty page as the terminal receipt. A
