@@ -11,6 +11,7 @@ import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.io.CompactIncrement;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataIncrement;
+import org.apache.paimon.manifest.ManifestEntrySerializer;
 import org.apache.paimon.operation.BaseAppendFileStoreWrite;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.table.FileStoreTable;
@@ -19,14 +20,22 @@ import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.types.DataTypes;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.connector.api.compaction.CompactionPlan;
+import org.pangrova.connector.api.compaction.CompactionPlanPage;
+import org.pangrova.connector.api.compaction.CompactionStage;
+import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
+import org.pangrova.connector.api.metadata.table.TableIdentity;
+import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
 
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** SDK conformance only: production fixed-bucket planning still admits bounded complete buckets. */
 class PaimonFixedSegmentSdkTest {
@@ -107,6 +116,173 @@ class PaimonFixedSegmentSdkTest {
         }
     }
 
+    @Test
+    void explicitSequencePlanUsesOriginalPageIdentityAndActualStageReceipts() throws Exception {
+        var io = new LocalFileIO();
+        try (var catalog = new FileSystemCatalog(io, new Path(directory.resolve("warehouse").toString()))) {
+            var id = Identifier.create("db", "versioned_segments");
+            var table = createTable(catalog, id, 5);
+            var parent = table.snapshotManager().latestSnapshot();
+            var original = PaimonManifestClosure.inspectAppendCompactedBase(table, parent, io,
+                    PaimonManifestClosure.Budget.maximum(), () -> {});
+            var order = sdkBucketStreams(table);
+            var identity = new TableIdentity("PAIMON", table.uuid(), table.location().toString(),
+                    PaimonTableIdentity.schemaFingerprint(table.schema()));
+            var run = new ConnectorMaintenanceRun(UUID.randomUUID(), UUID.randomUUID(), "owner", 1,
+                    PaimonReadBinder.version(table, parent).token());
+            var physical = new PaimonCompactionGroupBudget(2, 16_000_000, 2, 16_000_000);
+            var spi = new CompactionPlan.Budget(1, 64 * 1024, 2, 16_000_000,
+                    1_000_000_000L, 2, 16_000_000);
+            var complete = new PaimonCompactionMaintenance(() -> table, physical,
+                    () -> directory.resolve("complete-spill"), () -> {});
+            var completePlan = complete.plan(run, identity, spi, () -> {});
+            assertThatThrownBy(() -> complete.nextPage(CompactionPlanPage.Cursor.start(completePlan), () -> {}))
+                    .isInstanceOf(RuntimeException.class);
+            var planner = sequenceMaintenance(table, physical, "plan-spill");
+            var plan = planner.plan(run, identity, spi, () -> {});
+            assertThat(plan.fingerprint()).isNotEqualTo(completePlan.fingerprint());
+            assertThatThrownBy(() -> complete.nextPage(CompactionPlanPage.Cursor.start(plan), () -> {}))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("differs from the admitted plan");
+            assertThatThrownBy(() -> planner.nextPage(CompactionPlanPage.Cursor.start(completePlan), () -> {}))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("differs from the admitted plan");
+            var restored = (FileStoreTable) catalog.getTable(id);
+            var worker = sequenceMaintenance(restored, physical, "worker-spill");
+            assertThat(worker.plan(run, identity, spi, () -> {})).isEqualTo(plan);
+            var verified = executePages(planner, worker, plan);
+            assertThat(verified).hasSize(4);
+            assertThat(table.snapshotManager().latestSnapshot().id()).isEqualTo(parent.id());
+            try (var commit = table.newCommit("sequence-local-publication")) {
+                commit.commit(verified.stream().map(PaimonCompactionStageMessage.Verified::message).toList());
+            }
+            var reopened = (FileStoreTable) catalog.getTable(id);
+            var after = reopened.snapshotManager().latestSnapshot();
+            var selection = PaimonManifestClosure.inspectCompactionSelection(reopened, after, io,
+                    PaimonManifestClosure.Budget.maximum(), () -> {});
+            var delta = PaimonCompactionDelta.inspect(parent, original, after, selection,
+                    verified.stream().map(PaimonCompactionStageMessage.Verified::effect).toList(), () -> {});
+            assertThat(delta.removed()).hasSize(8);
+            assertThat(delta.produced()).hasSize(4);
+            assertThat(selection.dataFiles()).hasSize(6);
+            checkReadOrderAfterAppend(catalog, id, reopened, parent, after, order);
+        }
+    }
+
+    @Test
+    void exactPhysicalWorkingSetAndWireBoundsIndependentlyLimitRealSegments() throws Exception {
+        var io = new LocalFileIO();
+        try (var catalog = new FileSystemCatalog(io, new Path(directory.resolve("warehouse").toString()))) {
+            var table = createTable(catalog, Identifier.create("db", "bounded_segments"), 5);
+            var parent = table.snapshotManager().latestSnapshot();
+            var identity = new TableIdentity("PAIMON", table.uuid(), table.location().toString(),
+                    PaimonTableIdentity.schemaFingerprint(table.schema()));
+            var run = new ConnectorMaintenanceRun(UUID.randomUUID(), UUID.randomUUID(), "owner", 1,
+                    PaimonReadBinder.version(table, parent).token());
+            var sizes = actualPairBounds(table, parent);
+            var fullPhysical = new PaimonCompactionGroupBudget(8, 16_000_000, 2, 16_000_000);
+            var objectLimit = new PaimonCompactionGroupBudget(2, 16_000_000, 2, 16_000_000);
+            var byteLimit = new PaimonCompactionGroupBudget(8, sizes.bytes(), 2, 16_000_000);
+            long twoTargets = 2 * table.coreOptions().targetFileSize(false);
+            var spacious = new CompactionPlan.Budget(1, 64 * 1024, 5, 16_000_000,
+                    1_000_000_000L, 2, 16_000_000);
+            var inputBytes = new CompactionPlan.Budget(1, 64 * 1024, 5, sizes.bytes(),
+                    1_000_000_000L, 2, 16_000_000);
+            var workingSet = new CompactionPlan.Budget(1, 64 * 1024, 5, 16_000_000,
+                    twoTargets, 2, 16_000_000);
+            // Use actual SDK encoded wire length, plus the contract's worst-case cursor reservation.
+            var references = new CompactionPlan.Budget(1, sizes.referenceBytes() + 168, 5, 16_000_000,
+                    1_000_000_000L, 2, 16_000_000);
+            var fingerprint = assertBoundedPages(table, identity, run, objectLimit, spacious);
+            assertThat(assertBoundedPages(table, identity, run, byteLimit, spacious)).isNotEqualTo(fingerprint);
+            assertThat(assertBoundedPages(table, identity, run, fullPhysical, inputBytes)).isNotEqualTo(fingerprint);
+            assertThat(assertBoundedPages(table, identity, run, fullPhysical, workingSet)).isNotEqualTo(fingerprint);
+            assertThat(assertBoundedPages(table, identity, run, fullPhysical, references)).isNotEqualTo(fingerprint);
+        }
+    }
+
+    private record Bounds(long bytes, int referenceBytes) {}
+
+    private static Bounds actualPairBounds(FileStoreTable table, Snapshot parent) throws Exception {
+        long pairBytes = 0;
+        long tripleBytes = Long.MAX_VALUE;
+        int pairReference = 0;
+        long tripleReference = Long.MAX_VALUE;
+        var serializer = new ManifestEntrySerializer();
+        for (int bucket : List.of(0, 1)) {
+            var group = fixedBucket(table, parent, bucket);
+            assertThat(group.files()).hasSize(5);
+            var files = group.files();
+            for (int i = 0; i < files.size() - 1; i++) {
+                long bytes = files.get(i).fileSize() + files.get(i + 1).fileSize();
+                int wire = PaimonCompactionGroupCodec.fileWireBytes(serializer, group.partition(), bucket, 2,
+                        files.get(i)) + PaimonCompactionGroupCodec.fileWireBytes(serializer, group.partition(),
+                        bucket, 2, files.get(i + 1));
+                pairBytes = Math.max(pairBytes, bytes);
+                pairReference = Math.max(pairReference,
+                        Math.toIntExact(PaimonCompactionGroupCodec.referenceBytes(wire)));
+                if (i + 2 < files.size()) {
+                    tripleBytes = Math.min(tripleBytes, bytes + files.get(i + 2).fileSize());
+                    int three = wire + PaimonCompactionGroupCodec.fileWireBytes(serializer, group.partition(),
+                            bucket, 2, files.get(i + 2));
+                    tripleReference = Math.min(tripleReference, PaimonCompactionGroupCodec.referenceBytes(three));
+                }
+            }
+        }
+        // Verify actual fixture costs distinguish pairs from triples, not synthetic estimated sizes.
+        assertThat(pairBytes).isLessThan(tripleBytes);
+        assertThat((long) pairReference).isLessThan(tripleReference);
+        return new Bounds(pairBytes, pairReference);
+    }
+
+    private String assertBoundedPages(FileStoreTable table, TableIdentity identity, ConnectorMaintenanceRun run,
+            PaimonCompactionGroupBudget physical, CompactionPlan.Budget spi) {
+        var planner = sequenceMaintenance(table, physical, "bounded-spill");
+        var plan = planner.plan(run, identity, spi, () -> {});
+        var cursor = CompactionPlanPage.Cursor.start(plan);
+        int groups = 0;
+        for (;;) {
+            var page = planner.nextPage(cursor, () -> {});
+            assertThat(page.groups()).hasSize(1);
+            var group = page.groups().get(0);
+            assertThat(group.inputFiles()).isEqualTo(2);
+            assertThat(group.inputBytes())
+                    .isLessThanOrEqualTo(Math.min(physical.maxInputBytes(), spi.maxInputBytesPerGroup()));
+            assertThat(group.workingSetBytes()).isLessThanOrEqualTo(spi.maxWorkingSetBytesPerGroup());
+            assertThat(group.inputReference().length()).isLessThanOrEqualTo(spi.maxReferenceBytesPerGroup());
+            groups++;
+            if (page.next().isEmpty()) break;
+            cursor = page.next().orElseThrow();
+        }
+        assertThat(groups).isEqualTo(4);
+        return plan.fingerprint();
+    }
+
+    private PaimonCompactionMaintenance sequenceMaintenance(FileStoreTable table,
+            PaimonCompactionGroupBudget physical, String spill) {
+        return new PaimonCompactionMaintenance(() -> table, physical, () -> directory.resolve(spill), () -> {},
+                PaimonCompactionPlanAlgorithm.FIXED_SEQUENCE);
+    }
+
+    private static List<PaimonCompactionStageMessage.Verified> executePages(PaimonCompactionMaintenance planner,
+            PaimonCompactionMaintenance worker, CompactionPlan plan) throws Exception {
+        var effects = new ArrayList<PaimonCompactionStageMessage.Verified>();
+        var cursor = CompactionPlanPage.Cursor.start(plan);
+        for (;;) {
+            var page = planner.nextPage(cursor, () -> {});
+            assertThat(page).isEqualTo(worker.nextPage(cursor, () -> {}));
+            assertThat(page.groups()).hasSize(1);
+            var group = page.groups().get(0);
+            assertThat(group.inputFiles()).isEqualTo(2);
+            assertThat(group.inputBytes()).isLessThanOrEqualTo(plan.budget().maxInputBytesPerGroup());
+            var attempt = new CompactionStage.Attempt(plan, group, UUID.randomUUID());
+            var receipt = worker.stage(attempt, () -> {});
+            effects.addAll(planner.verifyStagedPage(page, List.of(attempt), List.of(receipt), () -> {}));
+            if (page.next().isEmpty()) return List.copyOf(effects);
+            cursor = page.next().orElseThrow();
+        }
+    }
+
     private FileStoreTable createTable(FileSystemCatalog catalog, Identifier id, int batches) throws Exception {
         catalog.createDatabase("db", false);
         catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.INT())
@@ -120,9 +296,13 @@ class PaimonFixedSegmentSdkTest {
     private record FixedBucket(BinaryRow partition, List<DataFileMeta> files) {}
 
     private static FixedBucket fixedBucket(FileStoreTable table, Snapshot parent) throws Exception {
+        return fixedBucket(table, parent, 1);
+    }
+
+    private static FixedBucket fixedBucket(FileStoreTable table, Snapshot parent, int bucket) throws Exception {
         var splits = table.copy(Map.of("scan.snapshot-id", Long.toString(parent.id())))
                 .newReadBuilder().newScan().plan().splits().stream().map(DataSplit.class::cast)
-                .filter(split -> split.bucket() == 1).toList();
+                .filter(split -> split.bucket() == bucket).toList();
         assertThat(splits).isNotEmpty();
         return new FixedBucket(splits.get(0).partition(), splits.stream().flatMap(split -> split.dataFiles().stream())
                 .sorted(Comparator.comparingLong(DataFileMeta::minSequenceNumber)

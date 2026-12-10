@@ -47,6 +47,7 @@ final class PaimonAppendCompactionStage implements AutoCloseable {
     private final String commitUser;
     private final Path spillDirectory;
     private final PaimonCompactionGroupBudget budget;
+    private final PaimonCompactionPlanAlgorithm algorithm;
 
     private volatile boolean cancellationRequested;
     private boolean started;
@@ -58,6 +59,14 @@ final class PaimonAppendCompactionStage implements AutoCloseable {
     PaimonAppendCompactionStage(FileStoreTable table, Snapshot parent, List<PaimonManifestClosure.DataFile> expected,
             BinaryRow partition, List<DataFileMeta> inputs, String commitUser, Path spillDirectory,
             PaimonCompactionGroupBudget budget) {
+        this(table, parent, expected, partition, inputs, commitUser, spillDirectory, budget,
+                PaimonCompactionPlanAlgorithm.COMPLETE_GROUP);
+    }
+
+    PaimonAppendCompactionStage(FileStoreTable table, Snapshot parent, List<PaimonManifestClosure.DataFile> expected,
+            BinaryRow partition, List<DataFileMeta> inputs, String commitUser, Path spillDirectory,
+            PaimonCompactionGroupBudget budget, PaimonCompactionPlanAlgorithm algorithm) {
+        this.algorithm = Objects.requireNonNull(algorithm);
         this.table = Objects.requireNonNull(table);
         this.parent = Objects.requireNonNull(parent);
         this.budget = Objects.requireNonNull(budget);
@@ -98,7 +107,8 @@ final class PaimonAppendCompactionStage implements AutoCloseable {
             // The SDK's default full compaction may skip groups with fewer than three
             // files. Only this exact maintenance writer must rewrite the full group,
             // including when ingestion disables compaction.
-            var writerTable = table.bucketMode() == BucketMode.HASH_FIXED
+            var writerTable = algorithm == PaimonCompactionPlanAlgorithm.COMPLETE_GROUP
+                    && table.bucketMode() == BucketMode.HASH_FIXED
                     ? table.copy(Map.of(CoreOptions.WRITE_ONLY.key(), "false",
                             CoreOptions.COMPACTION_FORCE_REWRITE_ALL_FILES.key(), "true")) : table;
             writer = writerTable.newWrite(commitUser);
@@ -130,6 +140,12 @@ final class PaimonAppendCompactionStage implements AutoCloseable {
     }
 
     private CommitMessage compact(BaseAppendFileStoreWrite append) throws Exception {
+        if (algorithm == PaimonCompactionPlanAlgorithm.FIXED_SEQUENCE) {
+            if (table.bucketMode() != BucketMode.HASH_FIXED) {
+                throw new IOException("Paimon fixed sequence rewrite requires a fixed append bucket");
+            }
+            return PaimonFixedSequenceCompaction.rewrite(append, partition, bucket, totalBuckets, inputs);
+        }
         if (table.bucketMode() == BucketMode.BUCKET_UNAWARE) {
             return new AppendCompactTask(partition, inputs).doCompact(table, append);
         }

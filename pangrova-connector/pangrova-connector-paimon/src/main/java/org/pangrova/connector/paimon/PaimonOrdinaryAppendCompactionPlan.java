@@ -7,6 +7,7 @@ import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.ScanMode;
+import org.pangrova.connector.api.compaction.CompactionPlan;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -43,21 +44,27 @@ final class PaimonOrdinaryAppendCompactionPlan {
         }
     }
 
-    static List<PaimonCompactionInputGroup> plan(FileStoreTable table, Snapshot snapshot, Runnable checkpoint) {
+    static List<PaimonCompactionInputGroup> plan(FileStoreTable table, Snapshot snapshot,
+            PaimonCompactionPlanAlgorithm algorithm, CompactionPlan.Budget spiBudget,
+            PaimonCompactionGroupBudget physicalBudget, Runnable checkpoint) {
         if ((table.bucketMode() != BucketMode.HASH_FIXED && table.bucketMode() != BucketMode.BUCKET_UNAWARE)
+                || (algorithm == PaimonCompactionPlanAlgorithm.FIXED_SEQUENCE
+                        && table.bucketMode() != BucketMode.HASH_FIXED)
                 || !table.primaryKeys().isEmpty()
                 || snapshot.schemaId() != table.schema().id()
                 || !PaimonManifestClosure.ordinaryCompaction(table.coreOptions())) {
             throw new UnsupportedOperationException("Paimon planning requires ordinary stable append layouts");
         }
         try {
-            return scan(table, snapshot, checkpoint);
+            return scan(table, snapshot, algorithm, spiBudget, physicalBudget, checkpoint);
         } catch (IOException failure) {
             throw new UncheckedIOException("Cannot reconstruct original Paimon append inventory", failure);
         }
     }
 
-    private static List<PaimonCompactionInputGroup> scan(FileStoreTable table, Snapshot snapshot, Runnable checkpoint)
+    private static List<PaimonCompactionInputGroup> scan(FileStoreTable table, Snapshot snapshot,
+            PaimonCompactionPlanAlgorithm algorithm, CompactionPlan.Budget spiBudget,
+            PaimonCompactionGroupBudget physicalBudget, Runnable checkpoint)
             throws IOException {
         var maximum = PaimonManifestClosure.Budget.maximum();
         int limit = Math.min(MAX_PLANNING_FILES, table.coreOptions().compactionFileNumLimit());
@@ -94,6 +101,16 @@ final class PaimonOrdinaryAppendCompactionPlan {
         }
         if (!remaining.isEmpty()) {
             throw new IOException("Paimon SDK scan did not cover original manifest inventory");
+        }
+        if (algorithm == PaimonCompactionPlanAlgorithm.FIXED_SEQUENCE) {
+            var result = new ArrayList<PaimonCompactionInputGroup>();
+            for (var entry : groups.entrySet()) {
+                checkpoint.run();
+                var layout = entry.getKey();
+                result.addAll(PaimonFixedSequenceCompaction.groups(table, layout.partition(), layout.bucket(),
+                        entry.getValue(), spiBudget, physicalBudget, checkpoint));
+            }
+            return List.copyOf(result);
         }
         return table.bucketMode() == BucketMode.HASH_FIXED
                 ? fixedGroups(table, groups, checkpoint) : unbucketedGroups(table, groups, checkpoint);

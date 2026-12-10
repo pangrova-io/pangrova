@@ -73,10 +73,8 @@ final class PaimonCompactionGroupCodec {
             for (var file : input) {
                 // Validate and bound actual SDK metadata before handing it to
                 // this codec. The serializer itself materializes one descriptor.
-                byte[] sdk = serializer.serializeToBytes(ManifestEntry.create(
-                        FileKind.ADD, partition, bucket, totalBuckets, file));
-                if (sdk.length <= 0 || sdk.length > MAX_FILE_BYTES
-                        || sdk.length > MAX_WIRE_BYTES - bytes.size() - Integer.BYTES) {
+                byte[] sdk = serializedFile(serializer, partition, bucket, totalBuckets, file);
+                if (sdk.length > MAX_WIRE_BYTES - bytes.size() - Integer.BYTES) {
                     throw new IOException("Paimon compaction metadata exceeds its immutable wire budget");
                 }
                 out.writeInt(sdk.length);
@@ -85,6 +83,25 @@ final class PaimonCompactionGroupCodec {
         }
         byte[] wire = bytes.toByteArray();
         return new Encoded(wire, Sha256Digests.sha256Hex(wire));
+    }
+
+    static int fileWireBytes(ManifestEntrySerializer serializer, BinaryRow partition, int bucket, int totalBuckets,
+            DataFileMeta file) throws IOException {
+        return Integer.BYTES + serializedFile(serializer, partition, bucket, totalBuckets, file).length;
+    }
+
+    static long referenceBytes(int fileWireBytes) {
+        return 4 * ((HEADER_BYTES + (long) fileWireBytes + 2) / 3);
+    }
+
+    private static byte[] serializedFile(ManifestEntrySerializer serializer, BinaryRow partition, int bucket,
+            int totalBuckets, DataFileMeta file) throws IOException {
+        var sdk = serializer.serializeToBytes(
+                ManifestEntry.create(FileKind.ADD, partition, bucket, totalBuckets, file));
+        if (sdk.length <= 0 || sdk.length > MAX_FILE_BYTES) {
+            throw new IOException("Paimon compaction metadata exceeds its immutable wire budget");
+        }
+        return sdk;
     }
 
     static Inputs decode(FileStoreTable table, Snapshot parent, List<PaimonManifestClosure.DataFile> expected,
