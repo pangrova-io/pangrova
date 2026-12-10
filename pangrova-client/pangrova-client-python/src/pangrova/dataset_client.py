@@ -9,7 +9,7 @@ from re import fullmatch
 from datetime import datetime, timezone
 from io import RawIOBase
 from time import monotonic
-from typing import BinaryIO
+from typing import TYPE_CHECKING, BinaryIO
 from urllib.parse import quote
 
 from .client import Client, QueryBatchStream, _positive
@@ -31,6 +31,9 @@ from .dataset import (
     _epoch_ms,
     _projection,
 )
+
+if TYPE_CHECKING:
+    from pyarrow import RecordBatchReader
 
 _ORDER_VERSION = "artifact-manifest-order-v1"
 _MAX_PAGE_OBJECTS = 256
@@ -694,3 +697,57 @@ def iter_dataset_batches(client_factory: Callable[[], Client],
 
             with closing(batches()) as converted:
                 yield converted
+
+
+def _ordered_reader_batches(first: RecordBatch, stream) -> Iterator[RecordBatch]:
+    try:
+        yield first
+    finally:
+        del first
+    for _, _, batch in stream:
+        try:
+            yield batch
+        finally:
+            del batch
+
+
+@contextmanager
+def open_dataset_record_batch_reader(client_factory: Callable[[], Client],
+                                     selection: SnapshotDatasetManifest | DatasetRangeRequest, *,
+                                     timeout: float | None = None) -> Iterator[RecordBatchReader]:
+    """Borrow a standard PyArrow RecordBatchReader over a published Dataset.
+
+    The reader and any Arrow C Stream consumer must be used within this
+    context. The SDK closes the entered Flight read on exit, including after
+    early consumer close. A snapshot always exposes its Flight schema, even
+    when it has no rows. An ordered range opens its first verified batch to
+    establish the exact Arrow schema, then consumes successive bounded pages
+    using the original range reader. No additional row order or application
+    checkpoint is implied by this reader; use iter_dataset_batches when
+    verified ordinal intervals are needed. Consumers own any further buffering,
+    transforms, materialization and checkpoint persistence.
+    """
+    from pyarrow import RecordBatchReader
+
+    deadline = _dataset_deadline(timeout)
+    if isinstance(selection, SnapshotDatasetManifest):
+        with client_factory() as client:
+            with _open_snapshot_dataset(client, selection, deadline) as stream:
+                with closing(RecordBatchReader.from_batches(stream.schema, stream)) as reader:
+                    yield reader
+        return
+    if not isinstance(selection, DatasetRangeRequest):
+        raise ValueError("An exact snapshot manifest or explicit ordered Dataset range is required")
+
+    with _iter_dataset_range(client_factory, selection, deadline) as stream:
+        try:
+            first = next(stream)[2]
+        except StopIteration as error:
+            raise DatasetReadError("Nonempty Dataset range ended before its first batch") from error
+        schema = first.schema
+        # Explicitly close the Python producer as well as the Arrow reader:
+        # an external Arrow C Stream owner may still hold the iterator.
+        with closing(_ordered_reader_batches(first, stream)) as batches:
+            del first
+            with closing(RecordBatchReader.from_batches(schema, batches)) as reader:
+                yield reader

@@ -102,6 +102,34 @@ automatically retry or advance application checkpoints. An ordered checkpoint
 also stores its canonical source version vector and uses encoding version 2;
 it can be restored only for the exact saved publication and range.
 
+## Standard Arrow RecordBatchReader
+
+For external consumers that accept an Arrow reader or the Arrow C Stream
+interface, use `open_dataset_record_batch_reader` with the same exact selection
+as above. The reader exposes its verified Arrow schema even for a zero-row
+logical snapshot. A nonempty ordered range obtains its first verified batch
+before returning the reader, then continues through bounded pages.
+
+```python
+from pangrova.dataset_client import open_dataset_record_batch_reader
+
+if selection is not None:
+    with open_dataset_record_batch_reader(connect, selection) as reader:
+        print(reader.schema)
+        for batch in reader:
+            print(batch.num_rows)
+```
+
+PyArrow consumers can accept the reader directly, or import its Arrow C
+Stream with `pyarrow.RecordBatchReader.from_stream(reader)`. Consume and close
+such external readers within the SDK context; exiting it releases the
+entered Flight read even if the consumer stopped early. The SDK does not
+introduce a second storage path, copy the complete Dataset into a Table,
+or promise an external framework's buffering limits. Use batch iteration
+rather than `read_all()` for large datasets. For materialized application
+checkpoints use the ordinal-aware `iter_dataset_batches` above: the standard
+Arrow stream itself does not contain ordinal or progress receipts.
+
 ## Apache Arrow Dataset Scanner integration
 
 The repository example [arrow_dataset_scanner.py](https://github.com/pangrova-io/pangrova/blob/main/examples/python/arrow_dataset_scanner.py)
