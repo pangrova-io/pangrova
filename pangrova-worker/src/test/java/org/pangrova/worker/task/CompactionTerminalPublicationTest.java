@@ -124,6 +124,7 @@ class CompactionTerminalPublicationTest {
 
             @Override public Lease open(TaskRequest selected, CompactionStageCodec.Work planned) {
                 return new Lease() {
+                    @Override public void cancel() { }
                     @Override public void requireActive() { assertThat(actualClose.get()).isFalse(); }
 
                     @Override public CompactionStage.Receipt stage(CompactionStage.Attempt attempt, Runnable active) {
@@ -309,6 +310,7 @@ class CompactionTerminalPublicationTest {
             var input = Path.of(work.attempt().plan().table().location());
             var output = root.resolve(request.getAttempt().getTaskId());
             return new Lease() {
+                @Override public void cancel() { }
                 @Override public void requireActive() { }
                 @Override public CompactionStage.Receipt stage(CompactionStage.Attempt attempt, Runnable active) {
                     active.run();

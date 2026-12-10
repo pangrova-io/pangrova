@@ -40,6 +40,16 @@ headroom, and size the node and global memory budgets for both regular
 execution and maintenance reservations. The Worker rejects an unavailable
 full grant rather than partially admitting a maintenance task.
 
+Cancelling a stage task interrupts the Worker runner **and** delivers the request
+to the connector through the stage lease, because a format SDK can run part of a
+rewrite on an executor the interrupted thread never joins. The lease therefore has
+a required cancellation entry point that every provider states explicitly, and the
+Paimon stage forwards it to the cooperative checkpoint of its live SDK writer. A
+cancelled stage never returns a staged receipt, so nothing it produced can be
+published. Delivery is cooperative: the Worker reports `CANCELLED` only after the
+lease has actually closed, and a cancellation request is safe to repeat or to
+deliver while the lease is already being retired.
+
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `worker.compaction.stage.enabled` | bool | `false` | Install the qualified stage resources before Worker startup |

@@ -73,10 +73,12 @@ class WorkerCompactionStageTest {
             @Override public Lease open(TaskRequest admission, CompactionStageCodec.Work selected) {
                 assertThat(selected).isEqualTo(work);
                 return new CompactionWorkerResources.Lease() {
+                    @Override public void cancel() { }
                     @Override
                     public void requireActive() {
                         assertThat(closed.get()).isFalse();
                     }
+
 
                     @Override
                     public CompactionStage.Receipt stage(CompactionStage.Attempt attempt, Runnable requireActive) {
@@ -117,6 +119,69 @@ class WorkerCompactionStageTest {
         assertThat(Files.readString(input)).isEqualTo(Files.readString(output));
     }
 
+    /**
+     * A Worker cancellation must reach the provider stage, not only the host runner thread. A provider
+     * that runs its rewrite on its own executor never feels the interrupt, so without the lease hook it
+     * would keep producing data files after this Worker certified cancellation.
+     */
+    @Test
+    void cancellationReachesTheProviderLeaseOwningTheRunningStage() throws Exception {
+        var input = Files.writeString(root.resolve("cancellation-source"), "one\ntwo\n");
+        var work = work(input);
+        var request = request(work);
+        var enteredStage = new CountDownLatch(1);
+        var leaseCancelled = new CountDownLatch(1);
+
+        var resources = new CompactionWorkerResources() {
+            @Override public boolean supports(TaskRequest selected, CompactionStageCodec.Work planned) {
+                return request.equals(selected) && work.equals(planned);
+            }
+
+            @Override public CompactionWorkerResources.Lease open(TaskRequest selected,
+                    CompactionStageCodec.Work planned) {
+                return new CompactionWorkerResources.Lease() {
+                    @Override public void requireActive() { }
+                    @Override public void cancel() { leaseCancelled.countDown(); }
+
+                    @Override public CompactionStage.Receipt stage(CompactionStage.Attempt attempt,
+                            Runnable active) {
+                        enteredStage.countDown();
+                        // Clear the host interrupt so this wait is real rather than throwing on entry.
+                        Thread.interrupted();
+                        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                        boolean delivered = false;
+                        while (!delivered && System.nanoTime() < deadline) {
+                            try {
+                                delivered = leaseCancelled.await(100, TimeUnit.MILLISECONDS);
+                            } catch (InterruptedException ignored) {
+                                Thread.interrupted();
+                            }
+                        }
+                        if (!delivered) {
+                            throw new IllegalStateException("Provider lease never observed the cancellation");
+                        }
+                        // The stage refuses to hand back a receipt once it has been cancelled.
+                        throw new java.util.concurrent.CancellationException("Provider stage was cancelled");
+                    }
+
+                    @Override public void close() { }
+                };
+            }
+        };
+
+        try (var backend = new WorkerCompactionTaskBackend(resources, 1, 1)) {
+            long handle = backend.create(request);
+            backend.start(handle);
+            assertThat(enteredStage.await(10, TimeUnit.SECONDS)).isTrue();
+            backend.cancel(handle);
+            assertThat(leaseCancelled.await(10, TimeUnit.SECONDS))
+                    .as("Worker cancellation reached the provider lease").isTrue();
+            assertThat(backend.awaitFinished(handle, 10_000)).isTrue();
+            var status = org.pangrova.protocol.v2.TaskReport.parseFrom(backend.getTaskStatus(handle));
+            assertThat(status.getState()).isEqualTo(org.pangrova.protocol.v2.TaskState.TASK_STATE_CANCELLED);
+        }
+    }
+
     @Test
     void workerBackendExecutesActualStageAndRetainsFailedLeaseCloseUntilRealDrain() throws Exception {
         var input = Files.writeString(root.resolve("backend-source"), "one\ntwo\n");
@@ -133,6 +198,7 @@ class WorkerCompactionStageTest {
             @Override public CompactionWorkerResources.Lease open(TaskRequest selected, CompactionStageCodec.Work planned) {
                 assertThat(selected).isEqualTo(request);
                 return new CompactionWorkerResources.Lease() {
+                    @Override public void cancel() { }
                     @Override public void requireActive() { assertThat(closed.get()).isFalse(); }
                     @Override public CompactionStage.Receipt stage(CompactionStage.Attempt attempt, Runnable checkpoint) {
                         checkpoint.run();
@@ -209,6 +275,7 @@ class WorkerCompactionStageTest {
             @Override public Lease open(TaskRequest admission, CompactionStageCodec.Work selected) {
                 opened.incrementAndGet();
                 return new Lease() {
+                    @Override public void cancel() { }
                     @Override public void requireActive() { }
                     @Override public CompactionStage.Receipt stage(CompactionStage.Attempt attempt, Runnable active) {
                         active.run();
@@ -341,6 +408,7 @@ class WorkerCompactionStageTest {
 
             @Override public Lease open(TaskRequest admission, CompactionStageCodec.Work selected) {
                 return new Lease() {
+                    @Override public void cancel() { }
                     @Override public void requireActive() {
                         assertThat(physicalClosed).isFalse();
                     }

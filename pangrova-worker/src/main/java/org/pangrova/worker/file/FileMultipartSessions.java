@@ -109,10 +109,18 @@ final class FileMultipartSessions implements AutoCloseable {
                 maintenance.shutdown();
                 while (!maintenance.isTerminated()) {
                     try {
-                        maintenance.awaitTermination(1, TimeUnit.MINUTES);
+                        if (maintenance.awaitTermination(1, TimeUnit.MINUTES)) {
+                            break;
+                        }
                     } catch (InterruptedException ignored) {
+                        // An interrupted shutdown thread cannot wait any longer: every later await throws
+                        // on entry, so continuing the loop would spin at full CPU without draining.
                         interrupted = true;
+                        break;
                     }
+                }
+                if (!maintenance.isTerminated()) {
+                    LOG.warn("event=file_multipart_shutdown_drain_unconfirmed interrupted={}", interrupted);
                 }
                 synchronized (this) {
                     cursor = Collections.emptyIterator();

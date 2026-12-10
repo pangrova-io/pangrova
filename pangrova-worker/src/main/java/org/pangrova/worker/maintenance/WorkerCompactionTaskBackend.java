@@ -213,6 +213,11 @@ public final class WorkerCompactionTaskBackend implements WorkerExecutedTaskBack
             physical.requireActive();
         }
 
+        /** The Worker's cancellation reaches the provider stage, not only the host thread. */
+        @Override public void cancel() {
+            physical.cancel();
+        }
+
         @Override public org.pangrova.connector.api.compaction.CompactionStage.Receipt stage(
                 org.pangrova.connector.api.compaction.CompactionStage.Attempt attempt, Runnable requireActive) {
             var budget = physical.nativeSortBudget();
@@ -249,6 +254,7 @@ public final class WorkerCompactionTaskBackend implements WorkerExecutedTaskBack
         private Runnable queuedRun;
         private boolean closingLease;
         private Thread runner;
+        private volatile CompactionWorkerResources.Lease activeLease;
         private CompactionWorkerResources.Lease retainedLease;
         private TaskReport pending;
         private volatile TaskReport status;
@@ -274,12 +280,25 @@ public final class WorkerCompactionTaskBackend implements WorkerExecutedTaskBack
             }
         }
 
-        private synchronized void cancel() {
-            if (status != null) return;
+        /**
+         * Cancels the provider stage before interrupting the runner.
+         *
+         * <p>Interrupting the host thread alone is not enough. A connector can run part of its rewrite on
+         * an executor the interrupted thread never joins, so without the lease's own cancellation the stage
+         * keeps producing data files after this Worker has reported {@code CANCELLED}. The hook is invoked
+         * outside this monitor so a provider cannot block Worker state transitions.</p>
+         */
+        private void cancel() {
+            var lease = claimCancellation();
+            if (lease != null) {
+                lease.cancel();
+            }
+        }
+
+        private synchronized CompactionWorkerResources.Lease claimCancellation() {
+            if (status != null) return null;
             cancelled = true;
-            if (runner != null) {
-                runner.interrupt();
-            } else {
+            if (runner == null) {
                 // Remove only this exact not-yet-entered invocation. The task
                 // may already have been dequeued, in which case run() observes
                 // its terminal state before opening a resource lease.
@@ -290,7 +309,10 @@ public final class WorkerCompactionTaskBackend implements WorkerExecutedTaskBack
                 pending = cancelled();
                 // Cancellation never waits behind connector I/O or claims closure of a live lease.
                 publishIfJoined();
+                return null;
             }
+            runner.interrupt();
+            return activeLease;
         }
 
         private void requireActive() {
@@ -312,6 +334,9 @@ public final class WorkerCompactionTaskBackend implements WorkerExecutedTaskBack
                 requireActive();
                 opened = new ScopedLease(request,
                         Objects.requireNonNull(resources.open(request, work), "compaction stage lease"));
+                // Published before staging so a cancellation that arrives mid-provider reaches the lease;
+                // the monitor below drops the reference once no runner can observe it.
+                activeLease = opened;
                 var receipt = WorkerCompactionStage.executeLeased(work, opened, this::requireActive);
                 candidate = CompactionStageCodec.stageReport(request, receipt);
             } catch (RuntimeException | Error failure) {
@@ -320,6 +345,7 @@ public final class WorkerCompactionTaskBackend implements WorkerExecutedTaskBack
             }
             synchronized (this) {
                 runner = null;
+                activeLease = null;
                 retainedLease = opened;
                 pending = cancelled ? cancelled() : candidate;
             }

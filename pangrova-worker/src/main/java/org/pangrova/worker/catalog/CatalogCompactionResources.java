@@ -113,6 +113,15 @@ public final class CatalogCompactionResources<A, S extends CompactionCatalogForm
             });
         }
 
+        /** Reaches the provider stage while the plugin owner is still held; a joined lease has nothing left to stop. */
+        @Override public synchronized void cancel() {
+            if (closed) return;
+            service.call(format -> {
+                physical.cancel();
+                return null;
+            });
+        }
+
         @Override public CompactionStage.Receipt stage(CompactionStage.Attempt attempt, Runnable requireActive) {
             var checkpoint = ConnectorServiceLease.hostCallback(requireActive);
             return service.call(format -> physical.stage(attempt, checkpoint));

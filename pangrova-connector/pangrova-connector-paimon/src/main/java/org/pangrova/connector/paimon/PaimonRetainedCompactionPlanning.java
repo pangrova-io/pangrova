@@ -82,6 +82,14 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
         private PaimonCatalogAppendSession.AcceptedInput input;
         private PaimonRetainedCompactionPlanning session;
 
+        /** Cancels the stage the owned session opened so a Worker cancellation reaches the SDK. */
+        void requestCancellation() {
+            var current = session;
+            if (current != null) {
+                current.requestCancellation();
+            }
+        }
+
         PaimonRetainedCompactionPlanning open(PaimonCompactionAuthority authority,
                 PaimonCompactionAuthority.Recorded recorded, ObjectLocation location,
                 Supplier<ObjectStoreAccessorProvider> stores, PaimonCompactionGroupBudget groupBudget,
@@ -248,6 +256,19 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
         return result;
     }
 
+    /**
+     * Requests cooperative cancellation of the SDK stage this session owns.
+     *
+     * <p>The Worker interrupts its runner, but the SDK runs part of a rewrite on an executor that the
+     * interrupted thread never joins, so the stage has to learn the request itself. No drain is claimed:
+     * the caller still joins the stage through the lease.</p>
+     */
+    synchronized void requestCancellation() {
+        if (physicalStage != null) {
+            physicalStage.requestCancellation();
+        }
+    }
+
     private void closePhysicalStage() throws IOException {
         if (physicalStage != null) {
             physicalStage.close();
@@ -270,6 +291,14 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
                     location, provider, drafts, fileBytes, spoolBytes);
             provider = null; // FileIO now owns the original provider.
             return io;
+        }
+
+        /** Cooperative cancellation for the stage currently inside the SDK call, if any. */
+        void requestCancellation() {
+            var stage = sdk;
+            if (stage != null) {
+                stage.requestCancellation();
+            }
         }
 
         void closeSdk() throws IOException {

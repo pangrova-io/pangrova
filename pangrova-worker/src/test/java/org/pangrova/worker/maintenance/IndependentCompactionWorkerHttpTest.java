@@ -285,6 +285,7 @@ class IndependentCompactionWorkerHttpTest {
                 throw new UncheckedIOException(failure);
             }
             return new Lease() {
+                @Override public void cancel() { }
                 private boolean closed;
                 @Override public void requireActive() {
                     if (closed) throw new IllegalStateException("Fixture stage lease is closed");

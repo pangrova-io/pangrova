@@ -140,6 +140,9 @@ public final class PaimonWorkerCompactionResources implements CompactionWorkerRe
 
         @Override public void requireActive() { reservation.requireActive(); }
 
+        /** The Worker's cancellation reaches the SDK stage it currently owns. */
+        @Override public void cancel() { opening.requestCancellation(); }
+
         @Override
         public CompactionStage.Receipt stage(CompactionStage.Attempt attempt, Runnable active) {
             if (!work.attempt().equals(attempt)) {

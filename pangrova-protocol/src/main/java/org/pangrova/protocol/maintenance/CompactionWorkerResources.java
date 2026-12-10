@@ -122,6 +122,19 @@ public interface CompactionWorkerResources {
             return Optional.empty();
         }
 
+        /**
+         * Requests cooperative cancellation of the work this lease may still be producing.
+         *
+         * <p>The Worker calls this before interrupting its runner because interrupting the host thread
+         * cannot reach work a provider runs on its own executor: without this entry point a cancelled
+         * stage keeps writing data files after the Worker has certified cancellation. Implementations
+         * with nothing cooperative left to stop still state that here rather than inheriting silence.</p>
+         *
+         * <p>Must be idempotent, must not block on provider I/O, and must be safe after
+         * {@link #close()}, because a cancellation may arrive while the lease is being retired.</p>
+         */
+        void cancel();
+
         /** Only an explicitly qualified format may consume its host-owned Native sorting scope. */
         default CompactionStage.Receipt stage(CompactionStage.Attempt attempt, Runnable requireActive,
                 NativeSortResources resources) {
