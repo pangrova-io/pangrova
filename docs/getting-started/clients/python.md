@@ -85,6 +85,11 @@ exponent marker, so a wide value is never misparsed as BIGINT. Fractional
 decimal values preserve their exact digits and scale, including scale 38.
 The SQL planner still infers the result type of a small integral literal;
 use `CAST(? AS DECIMAL(p,s))` if the declared DECIMAL type is required.
+Temporal literals are always written with six fractional digits, because that
+is the scale the engine stores: `TIME '12:30:00.000000'` rather than the
+shorter text `isoformat()` would produce for a whole second. The digits sent
+are the digits declared.
+
 Neither client-side formatting nor this bound promises that arbitrary
 arithmetic or approximate float coercions are supported by the server.
 
@@ -102,9 +107,18 @@ client.execute_update("INSERT INTO training VALUES (?, ?)", [
 ])
 ```
 
-`SqlArray` supports ordinary integral, floating, decimal, boolean, text,
-binary, temporal and UUID element types, and recursively typed nested arrays.
-Plain lists are not value parameters because their element type is ambiguous.
+The element type is read through the engine's canonical type grammar, the same
+vocabulary a result schema and `DESCRIBE` publish: `BOOLEAN`, `TINYINT`,
+`SMALLINT`, `INTEGER`, `BIGINT`, `FLOAT`, `DOUBLE`, `DECIMAL(p,s)`, `VARCHAR`
+or `VARCHAR(n)`, `CHAR(n)`, `VARBINARY` or `VARBINARY(n)`, `BINARY(n)`, `DATE`,
+`TIME[(p)]`, `TIMESTAMP[(p)]`, `UUID`, and nested `ARRAY(<element>)`. Vendor
+spellings are refused instead of guessed, so `INT`, `STRING`, `NUMERIC` and
+`DOUBLE PRECISION` raise rather than silently mapping onto a similar domain.
+`REAL` is admitted as the SQL-standard spelling of this engine's 32-bit `FLOAT`.
+`DECIMAL` always carries its precision and scale, and a bare temporal name
+defaults to the stored scale, so `TIME` and `TIME(6)` render the same
+`CAST(... AS TIME(6))`. An element value finer than its declared scale is
+refused at construction rather than truncated by the engine.
 Large media must continue through the governed FILE/Blob streaming path,
 not inline SQL parameters. Timezone-aware temporal parameters are not
 supported by the current typed SQL parameter contract. Unsupported types, out-of-range exact

@@ -14,7 +14,14 @@ class SqlParameterTest(unittest.TestCase):
             date(2026, 1, 2), datetime(2026, 1, 2, 3, 4, 5),
             UUID("12345678-1234-5678-1234-567812345678"), b"\x00\xff",
         ])
-        self.assertEqual(rendered, "SELECT  NULL ,  TRUE ,  -7 ,  1.25 ,  3.10 ,  'O''Reilly' ,  DATE '2026-01-02' ,  TIMESTAMP '2026-01-02 03:04:05' ,  UUID '12345678-1234-5678-1234-567812345678' ,  X'00ff' ")
+        self.assertEqual(rendered, "SELECT  NULL ,  TRUE ,  -7 ,  1.25 ,  3.10 ,  'O''Reilly' ,  DATE '2026-01-02' ,  TIMESTAMP '2026-01-02 03:04:05.000000' ,  UUID '12345678-1234-5678-1234-567812345678' ,  X'00ff' ")
+
+    def test_temporal_literals_declare_the_microseconds_the_engine_stores(self):
+        # isoformat() omits a zero fraction, which would send a different width than the TIME(6)/TIMESTAMP(6)
+        # column the value lands in; the digits written are the digits declared.
+        self.assertEqual(bind_parameters("SELECT ?, ?", [time(12, 30, 0), datetime(2026, 1, 2, 3, 4, 5)]),
+                         "SELECT  TIME '12:30:00.000000' ,  TIMESTAMP '2026-01-02 03:04:05.000000' ")
+        self.assertEqual(bind_parameters("SELECT ?", [time(12, 30, 0, 123456)]), "SELECT  TIME '12:30:00.123456' ")
 
     def test_explicit_typed_arrays_preserve_cells_empty_null_and_snapshot(self):
         labels = ["lake", None, "river "]
@@ -45,9 +52,34 @@ class SqlParameterTest(unittest.TestCase):
                          "CAST(X'' AS VARBINARY),CAST(X'0f' AS VARBINARY)] , "
                          " ARRAY[CAST(1.25 AS DECIMAL(10,2)),CAST(NULL AS DECIMAL(10,2))] , "
                          " TIME '12:30:00.123456' , "
-                         " ARRAY[CAST(TIME '12:30:00.123456' AS TIME),CAST(NULL AS TIME)] , "
+                         " ARRAY[CAST(TIME '12:30:00.123456' AS TIME(6)),CAST(NULL AS TIME(6))] , "
                          " ARRAY[CAST(UUID '00112233-4455-6677-8899-aabbccddeeff' AS UUID),CAST(NULL AS UUID)] , "
                          " ARRAY[CAST(1.25 AS FLOAT),CAST(NULL AS FLOAT)] ")
+
+    def test_element_declarations_follow_the_canonical_type_grammar(self):
+        # A declaration is admitted in the vocabulary the engine authors, so the type the client renders and the
+        # type the column carries cannot drift apart; vendor spellings are refused rather than guessed.
+        for retired in ["INT", "STRING", "DOUBLE PRECISION", "NUMERIC", "NUMERIC(10,2)", "CHAR", "BINARY"]:
+            with self.subTest(element_type=retired), self.assertRaises(TypeError):
+                SqlArray(retired, [])
+        with self.assertRaises(ValueError):
+            SqlArray("DECIMAL", [Decimal("1")])
+        self.assertEqual(SqlArray("REAL", [1.5]).element_type, "FLOAT")
+        self.assertEqual(SqlArray("TIMESTAMP", [datetime(2026, 1, 2, 3, 4, 5)]).element_type, "TIMESTAMP(6)")
+        self.assertEqual(SqlArray("TIME(3)", [time(1, 2, 3, 100000)]).element_type, "TIME(3)")
+        self.assertEqual(SqlArray("VARCHAR(20)", ["a"]).element_type, "VARCHAR(20)")
+        self.assertEqual(SqlArray("ARRAY(DECIMAL(4,2))", [[Decimal("1.25")]]).element_type,
+                         "ARRAY(DECIMAL(4,2))")
+
+    def test_element_values_finer_than_the_declared_scale_are_refused(self):
+        with self.assertRaisesRegex(ValueError, "finer than the declared element type"):
+            SqlArray("TIME(3)", [time(1, 2, 3, 123456)])
+        with self.assertRaisesRegex(ValueError, "finer than the declared element type"):
+            SqlArray("TIMESTAMP(0)", [datetime(2026, 1, 2, 3, 4, 5, 1)])
+        self.assertEqual(bind_parameters("SELECT ?", [SqlArray("CHAR(3)", ["ab"])]),
+                         "SELECT  ARRAY[CAST('ab' AS CHAR(3))] ")
+        self.assertEqual(bind_parameters("SELECT ?", [SqlArray("BINARY(2)", [b"\x00"])]),
+                         "SELECT  ARRAY[CAST(X'00' AS BINARY(2))] ")
 
     def test_exact_decimal_and_wide_integer_use_server_decimal_grammar(self):
         values = [

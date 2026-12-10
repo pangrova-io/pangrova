@@ -1,4 +1,9 @@
-"""Explicit, immutable SQL ARRAY values for the ordinary client binding API."""
+"""Explicit, immutable SQL ARRAY values for the ordinary client binding API.
+
+The element type is read through the engine's canonical declaration grammar, the same vocabulary a result
+schema and ``DESCRIBE`` publish: no vendor aliases and no defaulted parameters. A declaration this client
+cannot carry is refused rather than mapped onto a similar-looking type.
+"""
 
 from dataclasses import dataclass, field
 from datetime import date, datetime, time
@@ -11,22 +16,36 @@ from uuid import UUID
 
 
 _MAX_DECIMAL_PRECISION = 38
-_DECIMAL = re.compile(r"(?:DECIMAL|NUMERIC)\(\s*(\d+)\s*,\s*(\d+)\s*\)")
+_TEMPORAL_SCALE = 6
+_MAX_TEMPORAL_SCALE = 9
+_DECIMAL = re.compile(r"DECIMAL\(\s*(\d+)\s*,\s*(\d+)\s*\)")
+_TEMPORAL = re.compile(r"(TIME|TIMESTAMP)\(\s*(\d+)\s*\)")
+_LENGTH = re.compile(r"(VARCHAR|VARBINARY|CHAR|BINARY)\(\s*(\d+)\s*\)")
 _INTEGER_BITS = {"TINYINT": 8, "SMALLINT": 16, "INTEGER": 32, "BIGINT": 64}
+# CHAR and BINARY are fixed-width domains the engine always authors with their width; the other length-bearing
+# domains admit a bare declaration.
+_WIDTH_REQUIRED = frozenset({"CHAR", "BINARY"})
+_ADMITTED = ("BOOLEAN, TINYINT, SMALLINT, INTEGER, BIGINT, FLOAT, REAL, DOUBLE, DECIMAL(p,s), VARCHAR[(n)], "
+             "CHAR(n), VARBINARY[(n)], BINARY(n), DATE, TIME[(p)], TIMESTAMP[(p)], UUID, ARRAY(<element>)")
 _SCALAR_VALUE_TYPES = {
-    "BOOLEAN": bool, "VARCHAR": str, "VARBINARY": bytes,
+    "BOOLEAN": bool, "VARCHAR": str, "CHAR": str, "VARBINARY": bytes, "BINARY": bytes,
     "DATE": date, "TIME": time, "TIMESTAMP": datetime, "UUID": UUID,
 }
-_SCALAR_TYPES = frozenset((*_INTEGER_BITS, "FLOAT", "DOUBLE", *_SCALAR_VALUE_TYPES))
-_ALIASES = {"INT": "INTEGER", "REAL": "FLOAT", "DOUBLE PRECISION": "DOUBLE", "STRING": "VARCHAR"}
 
 
 @dataclass(frozen=True, slots=True)
 class _Element:
+    """One declaration, kept as the engine authors it, plus the family its values are checked against."""
+
     sql: str
+    family: str = ""
     child: "_Element | None" = None
     precision: int = 0
     scale: int = 0
+
+    def __post_init__(self):
+        if not self.family:
+            object.__setattr__(self, "family", self.sql.partition("(")[0])
 
 
 def _element_type(type_name: str) -> _Element:
@@ -35,17 +54,37 @@ def _element_type(type_name: str) -> _Element:
     name = type_name.strip().upper()
     if name.startswith("ARRAY(") and name.endswith(")"):
         child = _element_type(name[6:-1])
-        return _Element(f"ARRAY({child.sql})", child)
-    decimal = _DECIMAL.fullmatch(name)
-    if decimal or name in {"DECIMAL", "NUMERIC"}:
-        precision, scale = (map(int, decimal.groups()) if decimal else (_MAX_DECIMAL_PRECISION, 0))
+        return _Element(f"ARRAY({child.sql})", "ARRAY", child)
+    if name == "REAL":
+        # REAL is the SQL-standard spelling of this engine's 32-bit FLOAT domain, which the engine publishes as
+        # FLOAT. The two names denote one column, so the canonical spelling is what reaches the engine.
+        return _Element("FLOAT")
+    if name.startswith("DECIMAL"):
+        decimal = _DECIMAL.fullmatch(name)
+        if decimal is None:
+            raise ValueError("SQL ARRAY DECIMAL requires its declared precision and scale as DECIMAL(p,s)")
+        precision, scale = (int(group) for group in decimal.groups())
         if not 1 <= precision <= _MAX_DECIMAL_PRECISION or not 0 <= scale <= precision:
             raise ValueError("SQL ARRAY DECIMAL precision or scale is outside the supported type domain")
-        return _Element(f"DECIMAL({precision},{scale})", precision=precision, scale=scale)
-    name = _ALIASES.get(name, name)
-    if name not in _SCALAR_TYPES:
-        raise TypeError(f"Unsupported SQL ARRAY element type: {type_name}")
-    return _Element(name)
+        return _Element(f"DECIMAL({precision},{scale})", "DECIMAL", precision=precision, scale=scale)
+    temporal = _TEMPORAL.fullmatch(name)
+    if name in {"TIME", "TIMESTAMP"} or temporal:
+        root = name if temporal is None else temporal[1]
+        scale = _TEMPORAL_SCALE if temporal is None else int(temporal[2])
+        if not 0 <= scale <= _MAX_TEMPORAL_SCALE:
+            raise ValueError("SQL ARRAY temporal scale is outside the supported type domain")
+        return _Element(f"{root}({scale})", root, scale=scale)
+    length = _LENGTH.fullmatch(name)
+    if length is not None:
+        root, declared = length[1], int(length[2])
+        if declared < 1:
+            raise ValueError(f"SQL ARRAY {root} declares an unusable width")
+        if root in _WIDTH_REQUIRED:
+            return _Element(f"{root}({declared})", root)
+        return _Element(name, root)
+    if name in _INTEGER_BITS or name in {"BOOLEAN", "VARCHAR", "VARBINARY", "FLOAT", "DOUBLE", "DATE", "UUID"}:
+        return _Element(name)
+    raise TypeError(f"Unsupported SQL ARRAY element type: {type_name}. Admitted declarations are: {_ADMITTED}")
 
 
 def _exact_decimal(value: object, element: _Element) -> Decimal:
@@ -91,21 +130,30 @@ def _normalize(value: object, element: _Element) -> object:
         return _normalize_values(value, element.child)
     if element.precision:
         return _exact_decimal(value, element)
-    if element.sql in _INTEGER_BITS:
+    if element.family in _INTEGER_BITS:
         if type(value) is not int:
             raise TypeError("SQL ARRAY integer values require int")
-        bits = _INTEGER_BITS[element.sql]
+        bits = _INTEGER_BITS[element.family]
         if not -(1 << (bits - 1)) <= value < (1 << (bits - 1)):
             raise ValueError("SQL ARRAY integer value exceeds its declared range")
         return value
-    if element.sql in {"FLOAT", "DOUBLE"}:
-        return _floating(value, element.sql == "FLOAT")
-    expected = _SCALAR_VALUE_TYPES[element.sql]
+    if element.family in {"FLOAT", "DOUBLE"}:
+        return _floating(value, element.family == "FLOAT")
+    expected = _SCALAR_VALUE_TYPES[element.family]
     if type(value) is not expected:
-        raise TypeError(f"SQL ARRAY {element.sql} values require {expected.__name__}")
-    if expected in {time, datetime} and value.utcoffset() is not None:
-        raise TypeError("Timezone-aware SQL ARRAY temporal values are not supported by this type")
+        raise TypeError(f"SQL ARRAY {element.family} values require {expected.__name__}")
+    if expected in {time, datetime}:
+        if value.utcoffset() is not None:
+            raise TypeError("Timezone-aware SQL ARRAY temporal values are not supported by this type")
+        _require_declared_microseconds(value, element)
     return value
+
+
+def _require_declared_microseconds(value, element: _Element) -> None:
+    """A value finer than its declared scale would be cast into fewer digits than it carries."""
+    fraction = getattr(value, "microsecond", 0)
+    if element.scale < _TEMPORAL_SCALE and fraction % 10 ** (_TEMPORAL_SCALE - element.scale):
+        raise ValueError(f"SQL ARRAY {element.family} value is finer than the declared element type")
 
 
 def _normalize_values(values: object, element: _Element) -> tuple[object, ...]:
