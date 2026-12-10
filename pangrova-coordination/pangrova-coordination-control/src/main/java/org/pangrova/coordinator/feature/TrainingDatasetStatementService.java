@@ -115,11 +115,10 @@ public final class TrainingDatasetStatementService {
         void revoke(String tenant, DatasetSourceHold hold);
     }
 
-    /** Existing storage configuration with the metadata-only current profile lookup, never provider credentials. */
-    public record ExportStorage(String artifactUri, CatalogRegistry catalogs, CurrentStorageProfile profiles) {
+    /** Export configuration and its metadata-only current profile lookup, never provider credentials. */
+    public record ExportStorage(String artifactUri, CurrentStorageProfile profiles) {
         public ExportStorage {
             Objects.requireNonNull(artifactUri);
-            Objects.requireNonNull(catalogs);
             Objects.requireNonNull(profiles);
         }
     }
@@ -131,7 +130,7 @@ public final class TrainingDatasetStatementService {
             org.pangrova.security.api.secret.SecretResolver secrets,
             java.util.Optional<PaimonSourceAuthority> paimonSourceAuthority) {
         this(catalog, lifecycle, jobs, access, compiler, splitPlanner,
-                new ExportStorage(artifactUri, catalogs, name -> java.util.Optional.empty()), secrets,
+                new ExportStorage(artifactUri, name -> java.util.Optional.empty()), catalogs, secrets,
                 paimonSourceAuthority, Clock.systemUTC());
     }
 
@@ -142,26 +141,26 @@ public final class TrainingDatasetStatementService {
             org.pangrova.security.api.secret.SecretResolver secrets,
             java.util.Optional<PaimonSourceAuthority> paimonSourceAuthority, Clock clock) {
         this(catalog, lifecycle, jobs, access, compiler, splitPlanner,
-                new ExportStorage(artifactUri, catalogs, name -> java.util.Optional.empty()), secrets,
+                new ExportStorage(artifactUri, name -> java.util.Optional.empty()), catalogs, secrets,
                 paimonSourceAuthority, clock);
     }
 
     /** Production assembly borrows the existing current profile authority for new exports. */
     public TrainingDatasetStatementService(FeatureCatalogStore catalog, TrainingDatasetLifecycleStore lifecycle,
             GenerationJobStore jobs, AccessControl access, FeatureSourceCompiler compiler,
-            SnapshotGenerationSplitPlanner splitPlanner, ExportStorage storage,
+            SnapshotGenerationSplitPlanner splitPlanner, ExportStorage storage, CatalogRegistry catalogs,
             org.pangrova.security.api.secret.SecretResolver secrets,
             java.util.Optional<PaimonSourceAuthority> paimonSourceAuthority) {
-        this(catalog, lifecycle, jobs, access, compiler, splitPlanner, storage, secrets, paimonSourceAuthority,
-                Clock.systemUTC());
+        this(catalog, lifecycle, jobs, access, compiler, splitPlanner, storage, catalogs, secrets,
+                paimonSourceAuthority, Clock.systemUTC());
     }
 
     private TrainingDatasetStatementService(FeatureCatalogStore catalog, TrainingDatasetLifecycleStore lifecycle,
             GenerationJobStore jobs, AccessControl access, FeatureSourceCompiler compiler,
-            SnapshotGenerationSplitPlanner splitPlanner, ExportStorage storage,
+            SnapshotGenerationSplitPlanner splitPlanner, ExportStorage storage, CatalogRegistry catalogs,
             org.pangrova.security.api.secret.SecretResolver secrets,
             java.util.Optional<PaimonSourceAuthority> paimonSourceAuthority, Clock clock) {
-        var catalogs = storage.catalogs();
+        Objects.requireNonNull(catalogs);
         this.catalog = Objects.requireNonNull(catalog);
         this.lifecycle = Objects.requireNonNull(lifecycle);
         this.jobs = Objects.requireNonNull(jobs);

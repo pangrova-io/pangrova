@@ -109,10 +109,10 @@ final class QueryMaterializationFactory {
                 artifactStores.authority(),
                 new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence());
         var storage = new TrainingDatasetStatementService.ExportStorage(dependencies.config().baseIndexPath(),
-                catalog, new JdbcStorageProfileRegistry(database));
+                new JdbcStorageProfileRegistry(database));
         return compiler -> new TrainingDatasetStatementService(dependencies.dataCatalogStores().features(),
                 lifecycle, dependencies.artifactBuildStore(), dependencies.accessControl(), compiler,
-                new SnapshotGenerationSplitPlanner(catalog), storage, dependencies.secretResolver(),
+                new SnapshotGenerationSplitPlanner(catalog), storage, catalog, dependencies.secretResolver(),
                 dependencies.paimonSourceAuthority());
     }
 

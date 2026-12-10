@@ -373,8 +373,8 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
                                     PlanningSnapshotSelectors.tableKey("lake", "raw", "b"), 17L));
                             return relation;
                         }, new SnapshotGenerationSplitPlanner(catalogs),
-                        new TrainingDatasetStatementService.ExportStorage(destinationRoot + "/exports", catalogs,
-                                countedProfiles(db, profileReads)),
+                        new TrainingDatasetStatementService.ExportStorage(destinationRoot + "/exports",
+                                countedProfiles(db, profileReads)), catalogs,
                         reference -> { throw new AssertionError("Local fixture requires no credentials"); },
                         Optional.empty());
         var store = new JdbcTrainingDatasetLifecycleStore(db, jobs, artifacts.authority(),
