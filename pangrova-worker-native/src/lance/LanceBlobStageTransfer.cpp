@@ -402,7 +402,9 @@ std::string LanceBlobStageTransfer::describeSealedInventory() const {
   result.set_inventory_sha256(info_.inventory_sha256, sizeof(info_.inventory_sha256));
   result.set_physical_schema_sha256(info_.physical_schema_sha256, sizeof(info_.physical_schema_sha256));
   result.set_semantic_schema_sha256(info_.semantic_schema_sha256, sizeof(info_.semantic_schema_sha256));
-  result.set_blob_field_id(info_.blob_field_id);
+  // The qualified C stage remains singleton. The private wire inventory
+  // distinguishes the stable SDK field ID from any logical column ordinal.
+  result.add_blob_field_ids(info_.blob_field_id);
   result.set_version(info_.version);
   result.set_rows(info_.row_count);
   result.set_total_bytes(info_.total_bytes);

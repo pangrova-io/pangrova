@@ -298,7 +298,8 @@ class JdbcSourceJoinedPreparationIntegrationTest {
                 .setInventorySha256(inventory.getInventorySha256())
                 .setPhysicalSchemaSha256(inventory.getPhysicalSchemaSha256())
                 .setSemanticSchemaSha256(inventory.getSemanticSchemaSha256())
-                .setRows(inventory.getRows()).setMediaRowsSha256(ByteString.copyFrom(SCHEMA_BYTES)).build();
+                .setRows(inventory.getRows()).addFieldRows(LanceBlobCandidateObserveResult.FieldRows.newBuilder()
+                        .setFieldId(0).setRowsSha256(ByteString.copyFrom(SCHEMA_BYTES))).build();
         var observed = authority.observeBlobCandidate(reservation, grant.invocation(), "https://observer.invalid",
                 selection, actual.toByteArray());
         assertThat(observed.candidate()).isEqualTo(candidate);
@@ -333,7 +334,7 @@ class JdbcSourceJoinedPreparationIntegrationTest {
                 .setTransactionUuid(ByteString.copyFrom(ByteBuffer.allocate(16)
                         .putLong(transaction.getMostSignificantBits()).putLong(transaction.getLeastSignificantBits())
                         .array()))
-                .setTimestampNanos(100L).setVersion(1).setRows(2).setBlobFieldId(0)
+                .setTimestampNanos(100L).setVersion(1).setRows(2).addBlobFieldIds(0)
                 .setTotalBytes(members.stream().mapToLong(Member::getSizeBytes).sum())
                 .setInventorySha256(ByteString.copyFrom(digest.digest()))
                 .setPhysicalSchemaSha256(ByteString.copyFrom(reservation.base().schemaSha256()))

@@ -94,7 +94,9 @@ class LanceBlobStageDispatcherTest {
                             .setInventorySha256(inventory().getInventorySha256())
                             .setPhysicalSchemaSha256(inventory().getPhysicalSchemaSha256())
                             .setSemanticSchemaSha256(inventory().getSemanticSchemaSha256())
-                            .setMediaRowsSha256(bytes("93".repeat(32))).setRows(inventory().getRows())
+                            .addFieldRows(LanceBlobCandidateObserveResult.FieldRows.newBuilder()
+                                    .setFieldId(0).setRowsSha256(bytes("93".repeat(32))))
+                            .setRows(inventory().getRows())
                             .setSdkJoined(true).build();
                     byte[] body = RuntimeCommandResponse.newBuilder().setSuccess(true)
                             .setPayload(Any.pack(observed)).build().toByteArray();
@@ -343,7 +345,7 @@ class LanceBlobStageDispatcherTest {
     private static LanceBlobStageInventory inventory() {
         return LanceBlobStageInventory.newBuilder().setPublicationIntentSha256(bytes(INTENT))
                 .setTransactionUuid(bytes("102030405060708090a0b0c0d0e0f001")).setTimestampNanos(1234567)
-                .setVersion(1).setRows(4).setBlobFieldId(0).setTotalBytes(40)
+                .setVersion(1).setRows(4).addBlobFieldIds(0).setTotalBytes(40)
                 .setInventorySha256(bytes("c6d3d6904d0519156ec59bba8dffb051d67bc5f9e55342cb162e479aef61242e"))
                 .setPhysicalSchemaSha256(bytes("ab".repeat(32))).setSemanticSchemaSha256(bytes("ef".repeat(32)))
                 .addMembers(member(Member.Role.MEDIA, "_blobs/media", "hello media"))

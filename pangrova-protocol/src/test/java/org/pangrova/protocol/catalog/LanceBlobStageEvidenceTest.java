@@ -42,7 +42,18 @@ class LanceBlobStageEvidenceTest {
         assertThat(evidence.target(3).sizeBytes()).isEqualTo(10);
         assertThat(evidence.inventory().getPhysicalSchemaSha256())
                 .isNotEqualTo(evidence.inventory().getSemanticSchemaSha256());
-        assertThat(evidence.inventory().getBlobFieldId()).isZero();
+        assertThat(evidence.inventory().getBlobFieldIdsList()).containsExactly(0);
+    }
+
+    @Test
+    void originalPublicationStillRequiresOneExplicitStableSdkField() {
+        assertThat(verify(original()).inventory().getBlobFieldIdsList()).containsExactly(0);
+        assertThatThrownBy(() -> verify(original().toBuilder().clearBlobFieldIds().build()))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> verify(original().toBuilder().addBlobFieldIds(7).build()))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(verify(original().toBuilder().clearBlobFieldIds().addBlobFieldIds(7).build())
+                .inventory().getBlobFieldIdsList()).containsExactly(7);
     }
 
     @Test
@@ -156,9 +167,23 @@ class LanceBlobStageEvidenceTest {
                 .setInventorySha256(candidate.inventory().getInventorySha256())
                 .setPhysicalSchemaSha256(candidate.inventory().getPhysicalSchemaSha256())
                 .setSemanticSchemaSha256(candidate.inventory().getSemanticSchemaSha256())
-                .setRows(candidate.inventory().getRows()).setMediaRowsSha256(bytes(ID)).build();
+                .setRows(candidate.inventory().getRows()).addFieldRows(LanceBlobCandidateObserveResult.FieldRows.newBuilder()
+                        .setFieldId(0).setRowsSha256(bytes(ID))).build();
         var observed = LanceBlobCandidateCodec.observeOriginal(candidate, "https://worker.invalid", selection,
                 original.toByteArray());
+        assertThat(LanceBlobCandidateCodec.requireOriginalResult(selection, original.toByteArray())
+                .getFieldRows(0).getFieldId()).isZero();
+        assertThatThrownBy(() -> LanceBlobCandidateCodec.requireOriginalResult(selection,
+                original.toBuilder().clearFieldRows().build().toByteArray()))
+                .isInstanceOf(IllegalArgumentException.class);
+        var undeclared = original.getFieldRows(0).toBuilder().setFieldId(7);
+        assertThatThrownBy(() -> LanceBlobCandidateCodec.requireOriginalResult(selection,
+                original.toBuilder().setFieldRows(0, undeclared).build().toByteArray()))
+                .isInstanceOf(IllegalArgumentException.class);
+        var immutable = original.getFieldRows(0).toBuilder().clearFieldId();
+        assertThatThrownBy(() -> LanceBlobCandidateCodec.requireOriginalResult(selection,
+                original.toBuilder().setFieldRows(0, immutable).build().toByteArray()))
+                .isInstanceOf(IllegalArgumentException.class);
         assertThat(observed.rows()).isEqualTo(original.getRows());
         assertThat(observed.selectionSha256()).isEqualTo(original.getSelectionSha256().toByteArray());
         assertThat(observed.observationSha256()).isEqualTo(Sha256Digests.sha256().digest(original.toByteArray()));
@@ -191,7 +216,7 @@ class LanceBlobStageEvidenceTest {
     private static LanceBlobStageInventory original() {
         return LanceBlobStageInventory.newBuilder().setPublicationIntentSha256(bytes(ID))
                 .setTransactionUuid(bytes("102030405060708090a0b0c0d0e0f001")).setTimestampNanos(1234567)
-                .setVersion(1).setRows(4).setBlobFieldId(0).setTotalBytes(40)
+                .setVersion(1).setRows(4).addBlobFieldIds(0).setTotalBytes(40)
                 .setInventorySha256(bytes("c6d3d6904d0519156ec59bba8dffb051d67bc5f9e55342cb162e479aef61242e"))
                 .setPhysicalSchemaSha256(bytes("ab".repeat(32))).setSemanticSchemaSha256(bytes("ef".repeat(32)))
                 .addMembers(member(Member.Role.MEDIA, "_blobs/media", "hello media"))

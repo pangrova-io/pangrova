@@ -986,8 +986,8 @@ proto::LanceBlobCandidateObserveResult LanceDatasetPublication::observeBlobCandi
       stage.publication_intent_sha256() == inventory.publication_intent_sha256() &&
       inventory.publication_intent_sha256().size() == 32 && inventory.transaction_uuid().size() == 16 &&
       inventory.inventory_sha256().size() == 32 && inventory.physical_schema_sha256().size() == 32 &&
-      inventory.semantic_schema_sha256().size() == 32 && inventory.has_blob_field_id() &&
-      inventory.blob_field_id() >= 0 && inventory.version() == 1 && inventory.rows() > 0 && inventory.rows() <= 4096 &&
+      inventory.semantic_schema_sha256().size() == 32 && inventory.blob_field_ids_size() == 1 &&
+      inventory.blob_field_ids(0) >= 0 && inventory.version() == 1 && inventory.rows() > 0 && inventory.rows() <= 4096 &&
       selection.retirement_response_sha256().size() == 32 && selection.metadata_budget_bytes() >= 64 * 1024 &&
       selection.metadata_budget_bytes() <= 8 * 1024 * 1024 && selection.data_and_media_size() > 0 &&
       selection.data_and_media_size() <= 256 && inventory.members_size() == selection.data_and_media_size() + 2,
@@ -998,7 +998,9 @@ proto::LanceBlobCandidateObserveResult LanceDatasetPublication::observeBlobCandi
       result.inventory_sha256() == inventory.inventory_sha256() &&
       result.physical_schema_sha256() == inventory.physical_schema_sha256() &&
       result.semantic_schema_sha256() == inventory.semantic_schema_sha256() &&
-      result.rows() == inventory.rows() && result.media_rows_sha256().size() == 32,
+      result.rows() == inventory.rows() && result.field_rows_size() == inventory.blob_field_ids_size() &&
+      result.field_rows(0).has_field_id() && result.field_rows(0).field_id() == inventory.blob_field_ids(0) &&
+      result.field_rows(0).rows_sha256().size() == 32,
       "Blob candidate observation differs from original exact retained selection");
   return result;
 }

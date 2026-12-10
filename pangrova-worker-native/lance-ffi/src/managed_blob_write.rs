@@ -521,11 +521,16 @@ pub(crate) struct ObservedManagedBlobCandidate {
 }
 
 impl ObservedManagedBlobCandidate {
-    pub(crate) fn media_rows_sha256(&self) -> Result<[u8; 32]> {
-        if self.media.len() != 1 {
-            return Err(invalid("Singleton publication seal cannot represent multiple managed Blob fields"));
-        }
-        let rows = self.media.values().next().ok_or_else(|| invalid("Missing observed managed Blob field"))?;
+    /// Return seals in the official manifest schema order, not numeric ID
+    /// order and never a field-index surrogate.
+    pub(crate) fn field_rows(&self) -> Result<Vec<(i32, [u8; 32])>> {
+        self.manifest.schema.fields.iter().filter(|field| field.is_blob_v2()).map(|field| {
+            let rows = self.media.get(&field.id).ok_or_else(|| invalid("Missing observed managed Blob field"))?;
+            Ok((field.id, Self::rows_sha256(rows)))
+        }).collect()
+    }
+
+    fn rows_sha256(rows: &[Option<MediaFact>]) -> [u8; 32] {
         let mut hash = Sha256::new();
         hash.update(b"pangrova.lance.managed-blob.rows.v1\0");
         hash.update((rows.len() as u64).to_be_bytes());
@@ -539,7 +544,7 @@ impl ObservedManagedBlobCandidate {
                 }
             }
         }
-        Ok(hash.finalize().into())
+        hash.finalize().into()
     }
 }
 
@@ -968,6 +973,11 @@ pub(crate) mod tests {
             let observed = observe_managed_blob_candidate(&root, manifest, transaction, objects, &original)
                 .await.unwrap();
             assert_eq!(observed.manifest.next_row_id, 4);
+            let facts = observed.field_rows().unwrap();
+            assert_eq!(facts.len(), 1);
+            assert_eq!(facts[0].0, original.blob_field_ids[0]);
+            assert_eq!(crate::write_identity::hex_digest(&facts[0].1),
+                "54c97892cb79c438af5f02838591405d857ca7a981da5e12f37b6acca6662d60");
             assert_eq!(observed.media.values().next().unwrap(), &vec![None,
                 Some(MediaFact { size: 0, digest: Sha256::digest(b"").into() }),
                 Some(MediaFact { size: 3, digest: Sha256::digest(b"abc").into() }),

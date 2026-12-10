@@ -184,6 +184,14 @@ public final class LanceBlobStageEvidence {
         }
     }
 
+    /**
+     * Original publication eligibility remains singleton even though the
+     * private wire can represent a field selection.
+     */
+    static boolean qualifiedField(LanceBlobStageInventory report) {
+        return report.getBlobFieldIdsCount() == 1 && report.getBlobFieldIds(0) >= 0;
+    }
+
     /** Checks the staged inventory against the original publication and its bounds. */
     public static LanceBlobStageEvidence verify(SourcePublicationReservation reservation, Expected expected,
             byte[] originalResponse) {
@@ -205,7 +213,7 @@ public final class LanceBlobStageEvidence {
                 || !report.getTransactionUuid().equals(ByteString.copyFrom(uuid.array()))
                 || report.getTimestampNanos() != expected.timestampNanos()
                 || report.getVersion() != 1 || report.getRows() <= 0 || report.getRows() > MAX_ROWS
-                || !report.hasBlobFieldId() || report.getBlobFieldId() < 0
+                || !qualifiedField(report)
                 || report.getInventorySha256().size() != 32 || report.getSemanticSchemaSha256().size() != 32
                 || !report.getPhysicalSchemaSha256().equals(ByteString.copyFrom(reservation.base().schemaSha256()))
                 || report.getMembersCount() < 3 || report.getMembersCount() > MAX_MEMBERS) {

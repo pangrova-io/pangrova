@@ -47,8 +47,8 @@ public final class LanceBlobCandidateCodec {
         if (inventory.getTransactionUuid().size() != 16 || inventory.getTimestampNanos() <= 0
                 || inventory.getPhysicalSchemaSha256().size() != 32 || inventory.getSemanticSchemaSha256().size() != 32
                 || !inventory.getPublicationIntentSha256().equals(intent)
-                || inventory.getInventorySha256().size() != 32 || !inventory.hasBlobFieldId()
-                || inventory.getBlobFieldId() < 0 || inventory.getRows() <= 0 || inventory.getRows() > MAX_ROWS
+                || inventory.getInventorySha256().size() != 32 || !LanceBlobStageEvidence.qualifiedField(inventory)
+                || inventory.getRows() <= 0 || inventory.getRows() > MAX_ROWS
                 || inventory.getVersion() != 1) {
             throw new IllegalArgumentException("Invalid bounded original retired Blob inventory");
         }
@@ -182,9 +182,15 @@ public final class LanceBlobCandidateCodec {
                 || !result.getInventorySha256().equals(inventory.getInventorySha256())
                 || !result.getPhysicalSchemaSha256().equals(inventory.getPhysicalSchemaSha256())
                 || !result.getSemanticSchemaSha256().equals(inventory.getSemanticSchemaSha256())
-                || result.getRows() != inventory.getRows() || result.getMediaRowsSha256().size() != 32) {
+                || result.getRows() != inventory.getRows() || !LanceBlobStageEvidence.qualifiedField(inventory)
+                || result.getFieldRowsCount() != inventory.getBlobFieldIdsCount()) {
             throw new IllegalArgumentException(
                     "SDK candidate observation differs from its original retained selection");
+        }
+        var field = result.getFieldRows(0);
+        if (!field.hasFieldId() || field.getFieldId() != inventory.getBlobFieldIds(0)
+                || field.getRowsSha256().size() != 32 || !field.getUnknownFields().asMap().isEmpty()) {
+            throw new IllegalArgumentException("SDK candidate field rows differ from the original inventory field");
         }
         return result;
     }

@@ -147,7 +147,9 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
                 var observed = LanceBlobCandidateObserveResult.parseFrom(observationBytes);
                 assertThat(observed.getSdkJoined()).isTrue();
                 assertThat(observed.getRows()).isOne();
-                assertThat(observed.getMediaRowsSha256().toByteArray()).isEqualTo(expectedMediaRows());
+                assertThat(observed.getFieldRowsCount()).isEqualTo(1);
+                assertThat(observed.getFieldRows(0).hasFieldId()).isTrue();
+                assertThat(observed.getFieldRows(0).getRowsSha256().toByteArray()).isEqualTo(expectedMediaRows());
                 int members = row.getInt("member_count");
                 assertThat(verifyExactMembers(db, receipt.fingerprint(), s3)).isEqualTo(members);
                 assertThat(row.next()).isFalse();

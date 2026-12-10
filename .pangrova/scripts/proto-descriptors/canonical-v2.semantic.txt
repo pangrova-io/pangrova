@@ -5022,9 +5022,17 @@ file {
     field { name: "inventory_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "inventorySha256" }
     field { name: "physical_schema_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "physicalSchemaSha256" }
     field { name: "semantic_schema_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "semanticSchemaSha256" }
-    field { name: "media_rows_sha256" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "mediaRowsSha256" }
     field { name: "rows" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "rows" }
     field { name: "sdk_joined" number: 7 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "sdkJoined" }
+    field { name: "field_rows" number: 8 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobCandidateObserveResult.FieldRows" json_name: "fieldRows" }
+    nested_type {
+      name: "FieldRows"
+      field { name: "field_id" number: 1 label: LABEL_OPTIONAL type: TYPE_INT32 oneof_index: 0 json_name: "fieldId" proto3_optional: true }
+      field { name: "rows_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "rowsSha256" }
+      oneof_decl { name: "_field_id" }
+    }
+    reserved_range { start: 5 end: 6 }
+    reserved_name: "media_rows_sha256"
   }
   message_type {
     name: "LanceBlobStageInventory"
@@ -5034,11 +5042,11 @@ file {
     field { name: "inventory_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "inventorySha256" }
     field { name: "physical_schema_sha256" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "physicalSchemaSha256" }
     field { name: "semantic_schema_sha256" number: 6 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "semanticSchemaSha256" }
-    field { name: "blob_field_id" number: 7 label: LABEL_OPTIONAL type: TYPE_INT32 oneof_index: 0 json_name: "blobFieldId" proto3_optional: true }
     field { name: "version" number: 8 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "version" }
     field { name: "rows" number: 9 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "rows" }
     field { name: "total_bytes" number: 10 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "totalBytes" }
     field { name: "members" number: 11 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobStageInventory.Member" json_name: "members" }
+    field { name: "blob_field_ids" number: 12 label: LABEL_REPEATED type: TYPE_INT32 json_name: "blobFieldIds" }
     nested_type {
       name: "Member"
       field { name: "role" number: 1 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.LanceBlobStageInventory.Member.Role" json_name: "role" }
@@ -5054,7 +5062,8 @@ file {
         value { name: "MEDIA" number: 4 }
       }
     }
-    oneof_decl { name: "_blob_field_id" }
+    reserved_range { start: 7 end: 8 }
+    reserved_name: "blob_field_id"
   }
   enum_type {
     name: "RuntimeCommandType"

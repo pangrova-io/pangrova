@@ -300,7 +300,8 @@ void sdkInventoryAndTransfer() {
   require(stageSlot.observe(invocation) == originalInventory, "reopen exact original live SDK inventory");
   LanceBlobStageInventory report;
   require(report.ParseFromString(originalInventory), "valid canonical SDK inventory");
-  require(report.rows() == elected.rows() && report.version() == 1 && report.has_blob_field_id() && report.blob_field_id() >= 0
+  require(report.rows() == elected.rows() && report.version() == 1 && report.blob_field_ids_size() == 1
+      && report.blob_field_ids(0) >= 0
       && report.physical_schema_sha256().size() == 32 && report.semantic_schema_sha256().size() == 32
       && report.publication_intent_sha256() == std::string(32, 0x41)
       && report.transaction_uuid() == std::string(16, 0x52) && report.timestamp_nanos() == options.timestamp_nanos,

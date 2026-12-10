@@ -201,11 +201,12 @@ public final class ManagedBlobQualificationMain {
             try (var row = query.executeQuery()) {
                 if (!row.next()) throw new IllegalStateException("Accepted Blob inventory is absent");
                 var inventory = LanceBlobStageInventory.parseFrom(row.getBytes(1));
-                if (!inventory.hasBlobFieldId() || inventory.getVersion() != 1 || inventory.getRows() != 1
+                if (inventory.getBlobFieldIdsCount() != 1 || inventory.getBlobFieldIds(0) < 0
+                        || inventory.getVersion() != 1 || inventory.getRows() != 1
                         || row.next()) {
                     throw new IllegalStateException("Retained Blob fixture lacks the exact accepted SDK field");
                 }
-                return inventory.getBlobFieldId();
+                return inventory.getBlobFieldIds(0);
             }
         }
     }

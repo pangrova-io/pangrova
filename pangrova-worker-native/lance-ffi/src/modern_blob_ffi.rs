@@ -16,6 +16,7 @@ use crate::{
         AcceptedSourceSnapshotRef, CatalogExecutionBinding, Checksum, LanceBlobDescriptor, LanceBlobPlanRequest,
         LanceBlobPlanResult, LanceBlobPlacement, LanceBlobReadRequest, LanceBlobReadResult,
         LanceBlobSelection, LanceReadObjectReceipt, SecurityContext,
+        lance_blob_candidate_observe_result::FieldRows,
         LanceBlobCandidateObserveRequest, LanceBlobCandidateObserveResult,
     },
     joined_owner::{complete_command, JoinedReadTask},
@@ -247,7 +248,7 @@ async fn run_candidate(
         || !stage.dataset_uri.starts_with("s3://") || selection.retirement_response_sha256.len() != 32
         || stage.publication_intent_sha256 != inventory.publication_intent_sha256
         || inventory.version != 1 || inventory.rows == 0 || inventory.rows > 4096
-        || inventory.blob_field_id.is_none_or(|id| id < 0)
+        || inventory.blob_field_ids.len() != 1 || inventory.blob_field_ids[0] < 0
         || selection.metadata_budget_bytes < 64 * 1024 || selection.metadata_budget_bytes > 8 * MIB
         || selection.data_and_media.is_empty() || selection.data_and_media.len() > 256
         || inventory.members.len() != selection.data_and_media.len() + 2
@@ -334,7 +335,7 @@ async fn run_candidate(
             transaction_sha256: transaction_sha.ok_or("Missing observed transaction hash")?,
             physical_schema_sha256: sha(&inventory.physical_schema_sha256)?,
             semantic_schema_sha256: sha(&inventory.semantic_schema_sha256)?,
-            blob_field_ids: vec![inventory.blob_field_id.ok_or("Missing original Blob field identity")?],
+            blob_field_ids: inventory.blob_field_ids.clone(),
             metadata_budget: selection.metadata_budget_bytes,
         };
         let observation = observe_managed_blob_candidate(&source.root,
@@ -347,7 +348,8 @@ async fn run_candidate(
             physical_schema_sha256: crate::physical_file::physical_shape_digest(&schema)
                 .map_err(|error| error.to_string())?.to_vec(),
             semantic_schema_sha256: SemanticSchemaIdentityV3::from_arrow(&schema).digest().to_vec(),
-            media_rows_sha256: observation.media_rows_sha256().map_err(|error| error.to_string())?.to_vec(),
+            field_rows: observation.field_rows().map_err(|error| error.to_string())?.into_iter()
+                .map(|(id, rows)| FieldRows { field_id: Some(id), rows_sha256: rows.to_vec() }).collect(),
             rows: observation.manifest.next_row_id, sdk_joined: true,
         })
     }.await;

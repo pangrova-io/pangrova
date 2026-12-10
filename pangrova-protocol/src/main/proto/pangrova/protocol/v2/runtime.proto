@@ -948,9 +948,17 @@ message LanceBlobCandidateObserveResult {
   bytes inventory_sha256 = 2;
   bytes physical_schema_sha256 = 3;
   bytes semantic_schema_sha256 = 4;
-  bytes media_rows_sha256 = 5;
+  reserved 5;
+  reserved "media_rows_sha256";
   uint64 rows = 6;
   bool sdk_joined = 7;
+  message FieldRows {
+    // SDK manifest field ID is not a schema ordinal; zero is valid.
+    optional int32 field_id = 1;
+    bytes rows_sha256 = 2;  // Original stable-row fact framing for this field.
+  }
+  // One independent seal per original inventory field, in original schema order.
+  repeated FieldRows field_rows = 8;
 }
 
 message LanceBlobStageInventory {
@@ -973,10 +981,14 @@ message LanceBlobStageInventory {
   bytes inventory_sha256 = 4;  // SDK lease v1 framing, independent of protobuf serialization
   bytes physical_schema_sha256 = 5;
   bytes semantic_schema_sha256 = 6;
-  optional int32 blob_field_id = 7;
+  reserved 7;
+  reserved "blob_field_id";
   uint64 version = 8;
   uint64 rows = 9;
   uint64 total_bytes = 10;
   // SDK bytewise path order = original member ordinal; at most 256 outputs plus two metadata files.
   repeated Member members = 11;
+  // Stable official field IDs in the exact original manifest schema order.
+  // The existing qualified publication producer still requires one field.
+  repeated int32 blob_field_ids = 12;
 }

@@ -187,7 +187,7 @@ class JdbcLanceBlobStagesIntegrationTest {
     private static byte[] inventory() {
         return LanceBlobStageInventory.newBuilder().setPublicationIntentSha256(bytes(ID))
                 .setTransactionUuid(bytes("102030405060708090a0b0c0d0e0f001")).setTimestampNanos(1234567)
-                .setVersion(1).setRows(4).setBlobFieldId(0).setTotalBytes(40)
+                .setVersion(1).setRows(4).addBlobFieldIds(0).setTotalBytes(40)
                 .setInventorySha256(bytes("c6d3d6904d0519156ec59bba8dffb051d67bc5f9e55342cb162e479aef61242e"))
                 .setPhysicalSchemaSha256(bytes("ab".repeat(32))).setSemanticSchemaSha256(bytes("ef".repeat(32)))
                 .addMembers(member(Member.Role.MEDIA, "_blobs/media", "hello media"))
