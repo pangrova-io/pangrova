@@ -153,4 +153,16 @@ class CdcKafkaPublicationIntegrationTest extends ContainerTestBase {
         CdcDeclaredFloatingPublicationIntegrationTest.verifyCanalIceberg((PGSimpleDataSource) MigratedPostgres.create(),
                 warehouse, Optional.of(KAFKA.getBootstrapServers()), reject);
     }
+
+    @Test
+    void officialCanalBitKafkaPublishesPaimonAndRecoversCheckpoint() throws Exception {
+        CdcCanalBitPublicationIntegrationTest.verifyPaimon((PGSimpleDataSource) MigratedPostgres.create(),
+                warehouse, Optional.of(KAFKA.getBootstrapServers()));
+    }
+
+    @Test
+    void officialCanalBitKafkaPublishesIcebergAndRecoversCheckpoint() throws Exception {
+        CdcCanalBitPublicationIntegrationTest.verifyIceberg((PGSimpleDataSource) MigratedPostgres.create(),
+                warehouse, Optional.of(KAFKA.getBootstrapServers()));
+    }
 }

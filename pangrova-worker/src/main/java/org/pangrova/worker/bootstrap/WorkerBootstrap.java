@@ -264,7 +264,8 @@ public final class WorkerBootstrap {
             int maxConcurrent, int queueCapacity, Runnable closeDeployment) {
         var backend = new org.pangrova.worker.maintenance.WorkerCompactionTaskBackend(
                 providers, maxConcurrent, queueCapacity, closeDeployment,
-                refs::memoryArbitrator, refs::nodeMemoryPool);
+                refs::memoryArbitrator, refs::nodeMemoryPool,
+                () -> config.resourceConfig().spillDirectory());
         try {
             registerWorkerExecutedTaskBackend(backend);
         } catch (RuntimeException | Error failure) {

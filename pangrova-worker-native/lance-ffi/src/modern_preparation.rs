@@ -1527,7 +1527,8 @@ mod tests {
     #[cfg(feature = "official-candidate")]
     #[test]
     fn ordinary_private_compaction_stages_exact_data_and_reopens_one_rewrite() {
-        use crate::exact_object::ExactObject;
+        use crate::exact_object::{ExactObject, MetadataReadBudget};
+        use crate::modern_read::ordinary_compaction::{ordinary_rewrite_result_relative, OrdinaryRewriteReceipt};
         use crate::modern_read::{ReadMembership, SnapshotReadInput, SnapshotReadSession};
         use crate::modern_snapshot_change::FrozenSnapshotCandidate;
         use lance::dataset::optimize::{CompactionMode, CompactionOptions, CompactionScope};
@@ -1645,16 +1646,12 @@ mod tests {
                 stages.push(source.stage_ordinary_compaction(&plan, ordinal, uuid::Uuid::new_v4(),
                     &fixture.root, 8, BUDGET as u64).await.unwrap());
             }
-            let prepared = source.prepare_ordinary_compaction(&plan, &stages,
-                &"b".repeat(64), uuid::Uuid::new_v4(), base.timestamp_nanos + 1).unwrap();
-            assert!(matches!(&prepared.transaction.operation, Operation::Rewrite { .. }));
-            assert_eq!(prepared.manifest.version, deleted.version + 1);
-            assert_eq!(prepared.manifest.next_row_id, base.next_row_id);
-            let expected = managed_manifest_facts(&prepared.manifest).unwrap();
-            assert_eq!(expected.visible_rows, 9);
-            assert!(prepared.manifest.fragments.len() < base.fragments.len());
+            // First Worker generation writes data and the actual SDK stage
+            // result under its original attempt. Keep only exact durable refs.
+            let mut receipts = Vec::new();
             let mut uploaded = HashSet::new();
             for stage in &stages {
+                let mut files = Vec::new();
                 for file in stage.outputs() {
                     use futures::TryStreamExt;
                     // Tiny synthetic fixture transfer only; method is the
@@ -1668,12 +1665,52 @@ mod tests {
                     assert!(!parent_files.contains_key(file.relative()));
                     let path = object_path(&root, file.relative()).unwrap();
                     store.put_opts(&path, bytes.into(), PutOptions::from(PutMode::Create)).await.unwrap();
-                    assert_eq!(hash_object(&exact(file.relative().to_owned()).await).await, file.sha256());
+                    let observed = exact(file.relative().to_owned()).await;
+                    assert_eq!(hash_object(&observed).await, file.sha256());
+                    files.push((observed, file.sha256()));
                 }
+                let result = stage.freeze_result(BUDGET as u64).unwrap();
+                let digest: [u8; 32] = Sha256::digest(&result).into();
+                let relative = ordinary_rewrite_result_relative(stage.attempt());
+                store.put_opts(&object_path(&root, &relative).unwrap(), result.into(),
+                    PutOptions::from(PutMode::Create)).await.unwrap();
+                let observed = exact(relative).await;
+                assert_eq!(hash_object(&observed).await, digest);
+                receipts.push(OrdinaryRewriteReceipt {
+                    ordinal: stage.ordinal(), attempt: stage.attempt(), result: observed,
+                    result_sha256: digest, data: files, output_files: 8, output_bytes: BUDGET as u64,
+                });
             }
+            // All local SDK stages truly join and retire before coordination
+            // reopens independently from the exact accepted source and refs.
+            for mut stage in stages { stage.retire().unwrap(); }
+            drop(plan);
+            drop(source);
+            let source = opened(&fixture, &deleted, &base).await;
+            let plan = source.plan_ordinary_compaction(&options).await.unwrap();
+            assert_eq!(plan.task_count(), receipts.len());
+            let metadata = MetadataReadBudget::new(BUDGET as u64);
+            let mut reopened_stages = Vec::new();
+            for receipt in receipts {
+                reopened_stages.push(source.reopen_ordinary_compaction_stage(&plan, receipt, &metadata).await.unwrap());
+            }
+            let transaction_id = uuid::Uuid::new_v4();
+            let prepared = source.prepare_ordinary_compaction(&plan, &reopened_stages,
+                &"b".repeat(64), transaction_id, base.timestamp_nanos + 1).unwrap();
+            assert!(matches!(&prepared.transaction.operation, Operation::Rewrite { .. }));
+            assert_eq!(prepared.manifest.version, deleted.version + 1);
+            assert_eq!(prepared.manifest.next_row_id, base.next_row_id);
+            let expected = managed_manifest_facts(&prepared.manifest).unwrap();
+            assert_eq!(expected.visible_rows, 9);
+            assert!(prepared.manifest.fragments.len() < base.fragments.len());
             assert!(uploaded.iter().all(|path| expected.data_objects.contains(path)));
-            let compacted = persist(&fixture, &deleted,
-                prepared.freeze_in_memory(BUDGET as u64).await.unwrap()).await;
+            let frozen = prepared.freeze_in_memory(BUDGET as u64).await.unwrap();
+            let replay = source.prepare_ordinary_compaction(&plan, &reopened_stages,
+                &"b".repeat(64), transaction_id, base.timestamp_nanos + 1).unwrap()
+                .freeze_in_memory(BUDGET as u64).await.unwrap();
+            assert_eq!(replay.transaction_bytes, frozen.transaction_bytes);
+            assert_eq!(replay.manifest_bytes, frozen.manifest_bytes);
+            let compacted = persist(&fixture, &deleted, frozen).await;
             let reopened = managed::open(&fixture.storage, &compacted).await.unwrap();
             assert_eq!(reopened.version_id(), deleted.version + 1);
             let transaction = reopened.read_transaction().await.unwrap().unwrap();
@@ -1683,7 +1720,6 @@ mod tests {
             for (path, digest) in parent_files {
                 assert_eq!(hash_object(&exact(path).await).await, digest);
             }
-            for mut stage in stages { stage.retire().unwrap(); }
             (deleted, compacted)
         });
         let survivors = parent_rows.iter().filter(|(key, _)| **key != 20 && **key != 110 && **key != 120)

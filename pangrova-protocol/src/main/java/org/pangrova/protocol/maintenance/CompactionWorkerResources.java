@@ -1,12 +1,16 @@
 package org.pangrova.protocol.maintenance;
 
 import org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.protocol.v2.StageResourceGrant;
 import org.pangrova.protocol.v2.TaskRequest;
 
+import java.util.HashSet;
+import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Consumer;
 
@@ -49,6 +53,49 @@ public interface CompactionWorkerResources {
         }
     }
 
+    /** Format-owned transformed key ordinals. The original physical ordinal is a separate final tie key. */
+    record NativeSortKey(int ordinal, boolean ascending, boolean nullsFirst) {
+        public NativeSortKey {
+            if (ordinal < 0) throw new IllegalArgumentException("Native sort key ordinal must be nonnegative");
+        }
+    }
+
+    /** Exact typed input/output layout for one already admitted whole group. */
+    record NativeSortLayout(Schema schema, List<NativeSortKey> keys, int stableOrdinal, long expectedRows,
+            int maxBatchRows, long maxBatchBytes) {
+        public NativeSortLayout {
+            Objects.requireNonNull(schema, "Exact Native sort schema");
+            keys = List.copyOf(keys);
+            if (keys.isEmpty() || stableOrdinal < 0 || stableOrdinal >= schema.getFields().size()
+                    || expectedRows < 0 || maxBatchRows <= 0 || maxBatchBytes <= 0) {
+                throw new IllegalArgumentException("Invalid Native sort layout");
+            }
+            var stable = schema.getFields().get(stableOrdinal);
+            if (stable.isNullable() || !new ArrowType.Int(64, true).equals(stable.getType())) {
+                throw new IllegalArgumentException("Native sorting requires the original required ordinal");
+            }
+            var seen = new HashSet<Integer>();
+            for (var key : keys) {
+                if (key.ordinal() >= schema.getFields().size() || key.ordinal() == stableOrdinal
+                        || !seen.add(key.ordinal())) {
+                    throw new IllegalArgumentException("Invalid Native sort key ordinal");
+                }
+            }
+        }
+
+        public void requireWithin(NativeSortBudget budget) {
+            if (maxBatchBytes > budget.hostArrowBytes() || maxBatchBytes > budget.veloxMemoryBytes()) {
+                throw new IllegalArgumentException("Native sort batch exceeds its original scoped resources");
+            }
+        }
+    }
+
+    /** Synchronously populates one borrowed host Arrow batch; false means exact EOF. */
+    @FunctionalInterface
+    interface NativeSortInput {
+        boolean next(VectorSchemaRoot batch);
+    }
+
     /** Borrowed host-controlled Arrow input/output scope; neither a task nor publication authority. */
     interface NativeSortResources {
         NativeSortBudget budget();
@@ -58,6 +105,10 @@ public interface CompactionWorkerResources {
          * No vectors, child allocators, or views may survive the callback.
          */
         void withArrowBatch(Schema schema, Consumer<VectorSchemaRoot> action);
+
+        /** One actual Native child, joined before the original stage may release its resources. */
+        void sort(NativeSortLayout layout, NativeSortInput input, Consumer<VectorSchemaRoot> output,
+                Runnable requireActive);
     }
 
     /** Scoped stage-only connector resources. No publication, source deletion or drain claim. */

@@ -1,4 +1,5 @@
 #include "jni/JniEntryPoints.h"
+#include "jni/JniAttachedEnv.h"
 
 #include <cstdio>
 #include <cstring>
@@ -53,31 +54,6 @@ namespace pangrova::jni {
 namespace {
 std::atomic<JavaVM*> g_cached_jvm{nullptr};
 
-// Result readiness and drain are published from Native threads.
-class TaskEventJniEnv {
- public:
-  explicit TaskEventJniEnv(JavaVM* vm) : vm_(vm) {
-    const auto status = vm_->GetEnv(reinterpret_cast<void**>(&env_), JNI_VERSION_1_8);
-    if (status == JNI_EDETACHED) {
-      attached_ = vm_->AttachCurrentThreadAsDaemon(reinterpret_cast<void**>(&env_), nullptr) == JNI_OK;
-      if (!attached_) env_ = nullptr;
-    } else if (status != JNI_OK) {
-      env_ = nullptr;
-    }
-  }
-
-  TaskEventJniEnv(const TaskEventJniEnv&) = delete;
-  TaskEventJniEnv& operator=(const TaskEventJniEnv&) = delete;
-
-  ~TaskEventJniEnv() { if (attached_) vm_->DetachCurrentThread(); }
-  JNIEnv* get() const { return env_; }
-
- private:
-  JavaVM* vm_;
-  JNIEnv* env_ = nullptr;
-  bool attached_ = false;
-};
-
 class TaskEventUpcall {
  public:
   TaskEventUpcall(JNIEnv* env, jobject runnable, int64_t handle)
@@ -92,7 +68,7 @@ class TaskEventUpcall {
 
   ~TaskEventUpcall() {
     if (!runnable_) return;
-    TaskEventJniEnv thread(vm_);
+    JniAttachedEnv thread(vm_);
     if (auto* env = thread.get()) {
       env->DeleteGlobalRef(runnable_);
     } else {
@@ -101,7 +77,7 @@ class TaskEventUpcall {
   }
 
   bool notify() noexcept {
-    TaskEventJniEnv thread(vm_);
+    JniAttachedEnv thread(vm_);
     auto* env = thread.get();
     if (!env) {
       PANGROVA_LOG_ERROR << "event=native_task_callback_attach_failed executor_handle=" << handle_;

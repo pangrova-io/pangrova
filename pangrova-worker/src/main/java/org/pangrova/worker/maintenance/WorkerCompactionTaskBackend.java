@@ -51,6 +51,7 @@ public final class WorkerCompactionTaskBackend implements WorkerExecutedTaskBack
     private final Runnable closeDeployment;
     private final Supplier<MemoryArbitrator> memoryArbitrator;
     private final Supplier<NodeMemoryPool> nodeMemoryPool;
+    private final Supplier<String> nativeSpillDirectory;
     private boolean deploymentClosed;
     private final ConcurrentHashMap<Long, Session> sessions = new ConcurrentHashMap<>();
     private final AtomicLong nextHandle = new AtomicLong();
@@ -76,9 +77,18 @@ public final class WorkerCompactionTaskBackend implements WorkerExecutedTaskBack
     public WorkerCompactionTaskBackend(java.util.Collection<? extends CompactionWorkerResources> providers,
             int maxConcurrent, int queueCapacity, Runnable closeDeployment,
             Supplier<MemoryArbitrator> memoryArbitrator, Supplier<NodeMemoryPool> nodeMemoryPool) {
+        this(providers, maxConcurrent, queueCapacity, closeDeployment, memoryArbitrator, nodeMemoryPool, () -> "");
+    }
+
+    /** Uses the original Worker resource and configured Native spill root. */
+    public WorkerCompactionTaskBackend(java.util.Collection<? extends CompactionWorkerResources> providers,
+            int maxConcurrent, int queueCapacity, Runnable closeDeployment,
+            Supplier<MemoryArbitrator> memoryArbitrator, Supplier<NodeMemoryPool> nodeMemoryPool,
+            Supplier<String> nativeSpillDirectory) {
         this.closeDeployment = Objects.requireNonNull(closeDeployment, "compaction deployment close");
         this.memoryArbitrator = Objects.requireNonNull(memoryArbitrator, "Worker memory arbitrator");
         this.nodeMemoryPool = Objects.requireNonNull(nodeMemoryPool, "Worker node memory pool");
+        this.nativeSpillDirectory = Objects.requireNonNull(nativeSpillDirectory, "Worker Native spill directory");
         this.providers = List.copyOf(Objects.requireNonNull(providers, "qualified compaction providers"));
         if (this.providers.isEmpty() || maxConcurrent <= 0 || queueCapacity <= 0) {
             throw new IllegalArgumentException("Compaction execution requires bounded positive concurrency and queue");
@@ -210,13 +220,14 @@ public final class WorkerCompactionTaskBackend implements WorkerExecutedTaskBack
                 return physical.stage(attempt, requireActive);
             }
             requireActive.run();
-            nativeResources = WorkerCompactionNativeResources.open(budget.orElseThrow(), request.getResourceGrant(),
-                    nodeMemoryPool.get(), memoryArbitrator.get());
+            nativeResources = WorkerCompactionNativeResources.open(budget.orElseThrow(), request,
+                    nativeSpillDirectory.get(), nodeMemoryPool.get(), memoryArbitrator.get());
             requireActive.run();
             return physical.stage(attempt, requireActive, nativeResources);
         }
 
         @Override public void close() {
+            if (nativeResources != null) nativeResources.joinNative();
             if (!physicalClosed) {
                 physical.close();
                 physicalClosed = true;

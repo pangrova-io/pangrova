@@ -169,7 +169,9 @@ use the original binary floating-point domain (32-bit and 64-bit respectively).
 Logical Decimal and schema-less JSON numbers retain their decimal values and
 scale. Canal FlatMessage JDBC REAL and DOUBLE similarly restore the declared
 32-bit and 64-bit source domains; JDBC FLOAT alone does not prove a binary
-width and retains its exact decimal-text representation. When appending to Iceberg or Paimon, a binary floating-point input to
+width and retains its exact decimal-text representation. Canal FlatMessage JDBC
+BIT represents an unsigned integer, even for BIT(1); values above signed BIGINT
+can be written exactly to DECIMAL(20,0). When appending to Iceberg or Paimon, a binary floating-point input to
 `DECIMAL(p,s)` is accepted only when its exact value fits both the declared
 precision and scale. For example, binary `0.5` fits `DECIMAL(10,2)`;
 binary `0.1` does not. If rounding is intended, provide an explicitly

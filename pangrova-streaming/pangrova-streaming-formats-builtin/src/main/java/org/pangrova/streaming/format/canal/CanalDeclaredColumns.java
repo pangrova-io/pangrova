@@ -24,7 +24,7 @@ import java.util.function.Function;
 /**
  * Recovers declared scalar values in Canal FlatMessage's string-valued row images.
  * Exact numeric types retain decimal values; REAL/DOUBLE recover their binary source values.
- * Binary JDBC types recover the original Latin-1 bytes.
+ * BIT recovers an unsigned integer; binary JDBC types recover the original Latin-1 bytes.
  * Explicit DATE/DATETIME declarations become neutral calendar values. MySQL TIMESTAMP and TIME
  * remain text because their source time-zone or signed duration domain is not a neutral wall time.
  */
@@ -70,6 +70,9 @@ final class CanalDeclaredColumns {
         if (isBinaryJdbcType(jdbcType) && (sourceType.isEmpty() || MYSQL_BINARY_TYPES.contains(sourceType))) {
             return binary(text, column);
         }
+        if (jdbcType == Types.BIT && (sourceType.isEmpty() || "bit".equals(sourceType))) {
+            return bit(text, column);
+        }
         if (jdbcType == Types.DATE && (sourceType.isEmpty() || "date".equals(sourceType))) {
             return calendarDate(text, column);
         }
@@ -77,9 +80,14 @@ final class CanalDeclaredColumns {
         if (jdbcType == Types.TIMESTAMP && "datetime".equals(sourceType)) {
             return calendarDateTime(text, column);
         }
+        return decodeNumericValue(column, value, sourceType, jdbcType);
+    }
+
+    private static Object decodeNumericValue(String column, JsonNode value, String sourceType, int jdbcType) {
         if (!sourceType.isEmpty() && !MYSQL_NUMERIC_TYPES.contains(sourceType)) {
             return CdcRowParser.decodeValue(value);
         }
+        String text = value.textValue();
         return switch (jdbcType) {
             case Types.TINYINT, Types.SMALLINT, Types.INTEGER, Types.BIGINT ->
                 integral(text, jdbcType == Types.BIGINT, column);
@@ -132,7 +140,21 @@ final class CanalDeclaredColumns {
     // Canal promotes unsigned numbers by value. In a multi-row message one
     // column-level code can describe rows with different numeric widths.
     private static Object integral(String text, boolean preferLong, String column) {
+        return integralValue(parse(text, column, BigInteger::new), preferLong);
+    }
+
+    // Canal 1.1.8 reads BIT as an unsigned integer, including BIT(1).
+    // The eight-byte domain can exceed a signed Java long.
+    private static Object bit(String text, String column) {
         BigInteger number = parse(text, column, BigInteger::new);
+        if (number.signum() < 0 || number.bitLength() > Long.SIZE) {
+            throw new CdcRecordConversionException(
+                    "Canal BIT is outside its unsigned 64-bit domain in " + column, null);
+        }
+        return integralValue(number, false);
+    }
+
+    private static Object integralValue(BigInteger number, boolean preferLong) {
         if (!preferLong && number.bitLength() <= Integer.SIZE - 1) {
             return number.intValueExact();
         }

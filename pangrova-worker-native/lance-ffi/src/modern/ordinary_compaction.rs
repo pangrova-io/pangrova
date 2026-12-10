@@ -15,10 +15,11 @@ use lance::{
 };
 use lance_file::{reader::FileReaderOptions, version::{ConcreteFileVersion, LanceFileVersion}};
 use lance_table::{
-    format::{RowDatasetVersionMeta, RowIdMeta},
+    format::{pb, RowDatasetVersionMeta, RowIdMeta},
     rowids::{read_row_ids, version::read_dataset_versions},
-    transaction::RewriteGroup,
+    transaction::{Operation, RewriteGroup, Transaction, TransactionBuilder},
 };
+use prost::Message;
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
     PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
@@ -63,16 +64,36 @@ impl OrdinaryRewriteObject {
 
 /// One original planned task and the actual outputs owned by its isolated stage.
 pub(crate) struct OrdinaryRewriteStage {
-    authority: SnapshotAuthority,
     source_hash: [u8; 32],
     ordinal: usize,
     attempt: uuid::Uuid,
     result: RewriteResult,
     outputs: Vec<OrdinaryRewriteObject>,
     owner: Arc<GeneratedStageStore>,
+    output_files: usize,
+    output_bytes: u64,
 }
 impl OrdinaryRewriteStage {
     pub(crate) fn outputs(&self) -> &[OrdinaryRewriteObject] { &self.outputs }
+    pub(crate) fn attempt(&self) -> uuid::Uuid { self.attempt }
+    pub(crate) fn ordinal(&self) -> usize { self.ordinal }
+
+    /// One official SDK transaction protobuf as an immutable stage result, NOT
+    /// a published transaction. The original maintenance attempt owns the
+    /// result file and all data files in its existing physical receipt journal.
+    pub(crate) fn freeze_result(&self, metadata_budget: u64) -> Result<Vec<u8>> {
+        let metadata = stage_transaction(self.result.read_version, self.attempt, self.source_hash,
+            &self.result.original_fragments, &self.result.new_fragments);
+        let proto = pb::Transaction::try_from(&metadata)?;
+        let size = proto.encoded_len() as u64;
+        let total = self.outputs.iter().try_fold(size, |bytes, file| bytes.checked_add(file.size()))
+            .ok_or_else(|| invalid("Ordinary stage result size overflow"))?;
+        if size == 0 || size > metadata_budget || metadata_budget > METADATA_BUDGET
+            || self.outputs.len() >= self.output_files || total > self.output_bytes {
+            return Err(invalid("Ordinary stage result and data exceed the original admitted grant"));
+        }
+        Ok(proto.encode_to_vec())
+    }
 
     /// Local cleanup only, after the caller finishes with its original outputs.
     pub(crate) fn retire(&mut self) -> Result<()> {
@@ -85,6 +106,80 @@ impl OrdinaryRewriteStage {
         self.outputs.clear();
         Ok(())
     }
+}
+
+/// Typed private result reopened from the original verified physical object
+/// receipts after the Worker has joined. A fresh local SDK admission owns it;
+/// no previously allocated read/session authority is transferred across processes.
+pub(crate) struct ReopenedOrdinaryRewriteStage {
+    authority: SnapshotAuthority,
+    source_hash: [u8; 32],
+    ordinal: usize,
+    attempt: uuid::Uuid,
+    group: RewriteGroup,
+    paths: Vec<String>,
+}
+
+/// The host supplies exact original versioned objects from one settled Worker
+/// issuance. Provider digests are the original recorded readback, not a listing.
+pub(crate) struct OrdinaryRewriteReceipt {
+    pub(crate) ordinal: usize,
+    pub(crate) attempt: uuid::Uuid,
+    pub(crate) result: ExactObject,
+    pub(crate) result_sha256: [u8; 32],
+    pub(crate) data: Vec<(ExactObject, [u8; 32])>,
+    pub(crate) output_files: usize,
+    pub(crate) output_bytes: u64,
+}
+
+/// Immutable non-public metadata path. The host reserves it along with the
+/// generated data objects; it is not in the SDK's publication namespace.
+pub(crate) fn ordinary_rewrite_result_relative(attempt: uuid::Uuid) -> String {
+    format!("_pangrova/maintenance/{}.rewrite", attempt.hyphenated())
+}
+
+fn stage_transaction(version: u64, attempt: uuid::Uuid, source_sha: [u8; 32],
+        old: &[Fragment], new: &[Fragment]) -> Transaction {
+    TransactionBuilder::new(version, Operation::Rewrite {
+        groups: vec![RewriteGroup { old_fragments: old.to_vec(), new_fragments: new.to_vec() }],
+        rewritten_indices: vec![], frag_reuse_index: None,
+    }).uuid(attempt.hyphenated().to_string())
+        .tag(Some(crate::write_identity::hex_digest(&source_sha)))
+        .build()
+}
+
+fn data_files(fragments: &[Fragment], file_limit: u64) -> Result<BTreeMap<String, u64>> {
+    let mut expected = BTreeMap::new();
+    for fragment in fragments {
+        for file in &fragment.files {
+            let path = Path::parse(&file.path)?;
+            if path.as_ref() != file.path || path.as_ref().contains('/') || !path.as_ref().ends_with(".lance") {
+                return Err(invalid("SDK rewrite returned an unallocated data file"));
+            }
+            let length = file.file_size_bytes.get().map(|length| length.get())
+                .ok_or_else(|| invalid("SDK rewrite returned an unmeasured data file"))?;
+            if length > file_limit {
+                return Err(invalid("SDK rewrite output exceeds its original planned file limit"));
+            }
+            if expected.insert(format!("data/{}", path.as_ref()), length).is_some() {
+                return Err(invalid("SDK rewrite repeated an output data file"));
+            }
+        }
+    }
+    Ok(expected)
+}
+
+async fn exact_digest(object: &ExactObject) -> Result<[u8; 32]> {
+    let mut digest = Sha256::new();
+    let mut chunks = object.stream_range(0..object.size(), TRANSFER_CHUNK).await?;
+    let mut observed = 0u64;
+    while let Some(bytes) = chunks.try_next().await? {
+        observed = observed.checked_add(bytes.len() as u64)
+            .ok_or_else(|| invalid("Rewrite file size overflow"))?;
+        digest.update(bytes);
+    }
+    if observed != object.size() { return Err(invalid("Closed rewrite output is incomplete")); }
+    Ok(digest.finalize().into())
 }
 
 fn denied(message: &'static str) -> object_store::Error {
@@ -336,7 +431,7 @@ impl SnapshotReadSession {
         spill: &FsPath, output_files: usize, output_bytes: u64,
     ) -> Result<OrdinaryRewriteStage> {
         if plan.authority != self.objects.authority || plan.source_hash != self.manifest_sha256
-            || attempt.is_nil() || output_files == 0 || output_files > MAX_STAGE_OUTPUTS || output_bytes == 0 {
+            || attempt.is_nil() || output_files < 2 || output_files > MAX_STAGE_OUTPUTS || output_bytes == 0 {
             return Err(invalid("Rewrite requires its original plan and allocated attempt limits"));
         }
         let task = plan.sdk.compaction_tasks().nth(ordinal).ok_or_else(|| invalid("Absent planned rewrite task"))?;
@@ -357,7 +452,7 @@ impl SnapshotReadSession {
         let original = self.objects.receipts.values().map(|object| object.location().clone())
             .collect::<HashSet<_>>();
         let source = Arc::new(ExactReadOnlyStore::with_inventory(sources, self.metadata_budget)?);
-        let output = GeneratedStageStore::new_rewrite(spill, output_bytes, output_files).map_err(invalid)?;
+        let output = GeneratedStageStore::new_rewrite(spill, output_bytes, output_files - 1).map_err(invalid)?;
         let owner = Arc::new(RewriteStore {
             source: source.clone(), selected, original, base: self.objects.root(None)?.clone(),
             output: output.clone(),
@@ -392,22 +487,9 @@ impl SnapshotReadSession {
         }
         let inventory = output.seal_rewrite()?;
         let mut expected = BTreeMap::new();
-        for fragment in &result.new_fragments {
-            for file in &fragment.files {
-                let path = Path::parse(&file.path)?;
-                if path.as_ref() != file.path || path.as_ref().contains('/') || !path.as_ref().ends_with(".lance") {
-                    return Err(invalid("SDK rewrite returned an unallocated data file"));
-                }
-                let length = file.file_size_bytes.get().map(|length| length.get())
-                    .ok_or_else(|| invalid("SDK rewrite returned an unmeasured data file"))?;
-                if length > task.options.max_bytes_per_file.unwrap_or(0) as u64 {
-                    return Err(invalid("SDK rewrite output exceeds its original planned file limit"));
-                }
-                let local = output.root().clone().join("data").join(path.as_ref());
-                if expected.insert(local, length).is_some() {
-                    return Err(invalid("SDK rewrite repeated an output data file"));
-                }
-            }
+        for (relative, size) in data_files(&result.new_fragments, task.options.max_bytes_per_file.unwrap_or(0) as u64)? {
+            let path = Path::from_iter(output.root().parts().chain(Path::parse(&relative)?.parts()));
+            expected.insert(path, size);
         }
         if expected != inventory {
             return Err(invalid("SDK rewrite output closure differs from its isolated write ledger"));
@@ -417,30 +499,105 @@ impl SnapshotReadSession {
             let metadata = crate::control_metadata::observe(output.as_ref(), &path, None).await?;
             if metadata.size != size { return Err(invalid("Closed rewrite data file changed size")); }
             let local = ExactObject::new(output.clone(), metadata, TRANSFER_CHUNK)?;
-            let mut chunks = local.stream_range(0..size, TRANSFER_CHUNK).await?;
-            let mut digest = Sha256::new();
-            let mut observed = 0u64;
-            while let Some(bytes) = chunks.try_next().await? {
-                observed = observed.checked_add(bytes.len() as u64).ok_or_else(|| invalid("Rewrite file size overflow"))?;
-                digest.update(bytes);
-            }
-            if observed != size { return Err(invalid("Closed rewrite output is incomplete")); }
+            let sha256 = exact_digest(&local).await?;
             outputs.push(OrdinaryRewriteObject {
-                relative: output.relative(&path)?, sha256: digest.finalize().into(), local,
+                relative: output.relative(&path)?, sha256, local,
             });
         }
         Ok(OrdinaryRewriteStage {
-            authority: self.objects.authority.clone(), source_hash: self.manifest_sha256,
-            ordinal, attempt, result, outputs, owner: output,
+            source_hash: self.manifest_sha256, ordinal, attempt, result, outputs, owner: output,
+            output_files, output_bytes,
         })
     }
 
-    /// Assemble exactly the elected complete task cohort with the official
-    /// one-version manifest builder. This produces metadata only, not a write
-    /// receipt; the host must upload the local outputs and join its original
-    /// durable maintenance ownership before accepting a candidate.
+    /// Reopen one original SDK stage result from its independent exact provider
+    /// receipts and a fresh admitted source. The visible source is untouched.
+    /// The caller, not this method, owns the durable issuance and drain proof.
+    pub(crate) async fn reopen_ordinary_compaction_stage(&self, plan: &OrdinaryCompactionPlan,
+            receipt: OrdinaryRewriteReceipt, metadata: &MetadataReadBudget)
+            -> Result<ReopenedOrdinaryRewriteStage> {
+        let task = plan.sdk.compaction_tasks().nth(receipt.ordinal)
+            .ok_or_else(|| invalid("Absent planned rewrite task"))?;
+        self.require_planned_rewrite(&task)?;
+        let result_path = ordinary_rewrite_result_relative(receipt.attempt);
+        let base = self.objects.root(None)?;
+        let object_path = |relative: &str| -> Result<Path> {
+            Ok(Path::from_iter(base.parts().chain(Path::parse(relative)?.parts())))
+        };
+        if plan.authority != self.objects.authority || plan.source_hash != self.manifest_sha256
+            || receipt.attempt.is_nil() || receipt.data.is_empty() || receipt.data.len() >= receipt.output_files
+            || receipt.output_files > MAX_STAGE_OUTPUTS || receipt.result.size() == 0
+            || receipt.result.size() > self.metadata_budget || metadata.remaining() > self.metadata_budget
+            || receipt.result.location() != &object_path(&result_path)? {
+            return Err(invalid("Original ordinary stage receipt differs from its admitted source or grant"));
+        }
+        let total = receipt.data.iter().try_fold(receipt.result.size(), |bytes, (file, _)|
+            bytes.checked_add(file.size())).ok_or_else(|| invalid("Ordinary stage receipt size overflow"))?;
+        if total > receipt.output_bytes { return Err(invalid("Ordinary stage receipt exceeds its original grant")); }
+        metadata.charge(receipt.result.size())?;
+        let length = usize::try_from(receipt.result.size())
+            .map_err(|_| invalid("Stage result size exceeds the metadata allocation"))?;
+        let mut bytes = Vec::with_capacity(length);
+        let mut stream = receipt.result.stream_range(0..receipt.result.size(), TRANSFER_CHUNK).await?;
+        while let Some(chunk) = stream.try_next().await? {
+            if bytes.len().checked_add(chunk.len()).is_none_or(|size| size > length) {
+                return Err(invalid("Original stage result exceeds its exact metadata size"));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if bytes.len() != length || <[u8; 32]>::from(Sha256::digest(&bytes)) != receipt.result_sha256 {
+            return Err(invalid("Original SDK result bytes differ from their exact physical receipt"));
+        }
+        let proto = pb::Transaction::decode(bytes.as_slice())
+            .map_err(|error| invalid(format!("Invalid original SDK rewrite result: {error}")))?;
+        let tx = Transaction::try_from(proto.clone())?;
+        let Operation::Rewrite { groups, rewritten_indices, frag_reuse_index } = tx.operation else {
+            return Err(invalid("Original stage result is not an SDK rewrite"));
+        };
+        if groups.len() != 1 || !rewritten_indices.is_empty() || frag_reuse_index.is_some() {
+            return Err(invalid("Original SDK result is not one ordinary rewrite group"));
+        }
+        let group = groups.into_iter().next().expect("one exact group");
+        let canonical = stage_transaction(self.manifest.version, receipt.attempt, self.manifest_sha256,
+            &group.old_fragments, &group.new_fragments);
+        if pb::Transaction::try_from(&canonical)? != proto || group.old_fragments != task.task.fragments
+            || group.new_fragments.is_empty() || group.new_fragments.iter().any(|fragment|
+                fragment.id != 0 || fragment.deletion_file.is_some())
+        { return Err(invalid("Retained SDK result differs from its original planned ordinary group")); }
+        let before = lineage(&group.old_fragments, self.manifest.version,
+            self.manifest.next_row_id, self.metadata_budget)?;
+        let after = lineage(&group.new_fragments, self.manifest.version,
+            self.manifest.next_row_id, self.metadata_budget)?;
+        if before != after || before.0 == 0 {
+            return Err(invalid("Retained SDK result changed original stable row lineage"));
+        }
+        let expected = data_files(&group.new_fragments, task.options.max_bytes_per_file.unwrap_or(0) as u64)?;
+        if expected.len() != receipt.data.len() { return Err(invalid("Incomplete original rewrite receipt closure")); }
+        let mut by_path = receipt.data.into_iter().map(|(file, digest)|
+            (file.location().clone(), (file, digest))).collect::<HashMap<_, _>>();
+        if by_path.len() != expected.len() { return Err(invalid("Repeated original output receipt")); }
+        let original = self.objects.receipts.values().map(|object| object.location().clone()).collect::<HashSet<_>>();
+        let mut paths = Vec::with_capacity(expected.len());
+        for (relative, size) in expected {
+            let path = object_path(&relative)?;
+            if original.contains(&path) { return Err(invalid("Rewrite aliases accepted data")); }
+            let (file, digest) = by_path.remove(&path).ok_or_else(|| invalid("Absent original output receipt"))?;
+            if file.size() != size || exact_digest(&file).await? != digest {
+                return Err(invalid("Original SDK data bytes differ from their exact physical receipt"));
+            }
+            paths.push(relative);
+        }
+        Ok(ReopenedOrdinaryRewriteStage {
+            authority: self.objects.authority.clone(), source_hash: self.manifest_sha256,
+            ordinal: receipt.ordinal, attempt: receipt.attempt, group, paths,
+        })
+    }
+
+    /// Assemble only independently reopened complete groups with the official
+    /// one-version manifest builder. No live Worker stage/spool is required and
+    /// no result here is itself a publication or a drain witness.
     pub(crate) fn prepare_ordinary_compaction(
-        &self, plan: &OrdinaryCompactionPlan, stages: &[OrdinaryRewriteStage],
+        &self, plan: &OrdinaryCompactionPlan, stages: &[ReopenedOrdinaryRewriteStage],
         intent: &str, transaction: uuid::Uuid, timestamp_nanos: u128,
     ) -> Result<PreparedSnapshotChange> {
         if plan.authority != self.objects.authority || plan.source_hash != self.manifest_sha256
@@ -454,21 +611,20 @@ impl SnapshotReadSession {
         for (ordinal, (task, stage)) in plan.sdk.compaction_tasks().zip(stages).enumerate() {
             if stage.ordinal != ordinal || stage.authority != self.objects.authority
                 || stage.source_hash != self.manifest_sha256 || !attempts.insert(stage.attempt)
-                || stage.outputs.is_empty() || stage.result.read_version != self.manifest.version
-                || stage.result.original_fragments != task.task.fragments {
+                || stage.paths.is_empty() || stage.group.old_fragments != task.task.fragments {
                 return Err(invalid("Rewrite receipt differs from its original ordered attempt"));
             }
-            for fragment in &stage.result.original_fragments {
+            for fragment in &stage.group.old_fragments {
                 if !original_ids.insert(fragment.id) { return Err(invalid("Repeated rewrite input fragment")); }
             }
-            for output in &stage.outputs {
-                if !new_paths.insert(output.relative.as_str()) {
+            for relative in &stage.paths {
+                if !new_paths.insert(relative.as_str()) {
                     return Err(invalid("Repeated rewrite output data file"));
                 }
             }
             groups.push(RewriteGroup {
-                old_fragments: stage.result.original_fragments.clone(),
-                new_fragments: stage.result.new_fragments.clone(),
+                old_fragments: stage.group.old_fragments.clone(),
+                new_fragments: stage.group.new_fragments.clone(),
             });
         }
         let original_files = self.objects.receipts.values().map(|object| object.location().clone())
@@ -479,7 +635,7 @@ impl SnapshotReadSession {
             if original_files.contains(&path) { return Err(invalid("Rewrite aliases original accepted data")); }
         }
         let new_count = stages.iter().try_fold(0u64, |count, stage|
-            count.checked_add(stage.result.new_fragments.len() as u64))
+            count.checked_add(stage.group.new_fragments.len() as u64))
             .ok_or_else(|| invalid("Rewrite fragment count overflow"))?;
         let old_highwater = self.manifest.max_fragment_id()
             .ok_or_else(|| invalid("Rewrite lacks original fragment highwater"))?;
@@ -505,8 +661,8 @@ impl SnapshotReadSession {
             expected_fragments.insert(original.id);
         }
         for stage in stages {
-            let mut actual = Vec::with_capacity(stage.result.new_fragments.len());
-            for new in &stage.result.new_fragments {
+            let mut actual = Vec::with_capacity(stage.group.new_fragments.len());
+            for new in &stage.group.new_fragments {
                 let item = prepared.manifest.fragments.iter().find(|item| item.id == next_fragment)
                     .ok_or_else(|| invalid("Rewrite did not allocate from original fragment highwater"))?;
                 if item.files != new.files || item.physical_rows != new.physical_rows
@@ -518,7 +674,7 @@ impl SnapshotReadSession {
                 next_fragment = next_fragment.checked_add(1).ok_or_else(|| invalid("Rewrite fragment highwater overflow"))?;
             }
             if lineage(&actual, self.manifest.version, self.manifest.next_row_id, self.metadata_budget)?
-                != lineage(&stage.result.original_fragments, self.manifest.version, self.manifest.next_row_id,
+                != lineage(&stage.group.old_fragments, self.manifest.version, self.manifest.next_row_id,
                     self.metadata_budget)? {
                 return Err(invalid("SDK candidate changed staged stable row identity"));
             }
