@@ -5,6 +5,7 @@ import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.protocol.catalog.CompactionPlanningRequest;
 
 import java.sql.Connection;
 import java.sql.SQLException;
@@ -57,12 +58,17 @@ final class JdbcCatalogMaintenanceFence {
     /** Rechecks the original distributed Worker execution owner and finite grant on the same run. */
     static void requireWorkerCurrent(Connection connection, SourceCatalogDeployment deployment, SourceTableKey key,
             String principal, CompactionPlan plan, ExecutionAnchor owner) throws SQLException {
-        var run = plan.run();
+        requireWorkerCurrent(connection, deployment, key, principal, plan.run(), plan.budget(), owner);
+    }
+
+    /** Same original finite grant and owner, before the format SDK computes a plan. */
+    static void requireWorkerCurrent(Connection connection, SourceCatalogDeployment deployment, SourceTableKey key,
+            String principal, ConnectorMaintenanceRun run, CompactionPlan.Budget budget, ExecutionAnchor owner)
+            throws SQLException {
         if (!run.runId().toString().equals(owner.executionId())) {
             throw new SecurityException("Maintenance execution differs from its original Worker run");
         }
         requireCurrent(connection, deployment, key, principal, run, true);
-        var budget = plan.budget();
         try (var query = connection.prepareStatement("""
                 SELECT 1 FROM table_control_maintenance_run WHERE run_id=?
                   AND details->>'compaction_execution'='WORKER'
@@ -92,6 +98,30 @@ final class JdbcCatalogMaintenanceFence {
             query.setString(p, Long.toString(budget.maxOutputBytesPerGroup()));
             try (var row = query.executeQuery()) {
                 if (!row.next()) throw new SecurityException("Original maintenance Worker owner or grant differs");
+            }
+        }
+    }
+
+    /** The metadata-only planning owner reopens all original durable run identities, never a stage receipt. */
+    static void requirePlanningCurrent(Connection connection, SourceCatalogDeployment deployment,
+            CompactionPlanningRequest admission, ExecutionAnchor owner) throws SQLException {
+        var key = admission.key();
+        requireWorkerCurrent(connection, deployment, key, admission.principal(),
+                admission.run(), admission.budget(), owner);
+        try (var query = connection.prepareStatement("""
+                SELECT 1 FROM table_control_maintenance_run WHERE run_id=?
+                  AND details->>'compaction_catalog_sha256'=?
+                  AND details->>'compaction_table_sha256'=?
+                  AND details->>'compaction_security_sha256'=?
+                  AND details->>'compaction_deadline_ms'=?
+                """)) {
+            query.setObject(1, admission.run().runId());
+            query.setString(2, admission.catalogSha256());
+            query.setString(3, admission.tableSha256());
+            query.setString(4, admission.securitySha256());
+            query.setString(5, Long.toString(admission.deadlineEpochMs()));
+            try (var row = query.executeQuery()) {
+                if (!row.next()) throw new SecurityException("Original maintenance planning admission differs");
             }
         }
     }

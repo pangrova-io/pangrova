@@ -9,6 +9,7 @@ import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
+import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.metadata.table.TableVersionToken;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.v2.AcceptedSourceSnapshotRef;
@@ -31,6 +32,29 @@ public interface LanceCompactionAuthority {
         LanceCompactionAuthority lanceCompactionAuthority();
     }
 
+    /** The original recorded run, before any plan fingerprint or V249 stage is allocated. */
+    record PlanningAdmission(CompactionPlanningRequest request, SourceSnapshot source) {
+        public PlanningAdmission {
+            Objects.requireNonNull(request);
+            Objects.requireNonNull(source);
+            var base = source.table();
+            var expected = version(base.tableId(), base.version(), base.revision());
+            var catalog = request.catalog();
+            if (!Admission.isExactAcceptedSource(source)
+                    || !Admission.isOriginalSelection(request.table(), expected, source)
+                    || !request.run().versionBefore().equals(expected.token()) || !base.key().equals(request.key())
+                    || !source.reference().deployment().catalog().equals(catalog.getCatalogName())
+                    || !source.reference().deployment().incarnation().equals(catalog.getCatalogIncarnationId())
+                    || source.reference().deployment().revision() != catalog.getCatalogRevision()
+                    || !source.reference().tenant().equals(request.security().getTenantId())) {
+                throw new IllegalArgumentException("Lance planning requires its original recorded run and source");
+            }
+        }
+    }
+
+    /** Bounded complete metadata-only original source before V249. No stage, mutation or read grant is allocated. */
+    StageSource openPlanningSource(PlanningAdmission admission);
+
     /** Original accepted complete source plus the same Worker physical output session. No public qualification. */
     Stage openStage(Admission admission, CompactionStageRequest request);
 
@@ -48,8 +72,20 @@ public interface LanceCompactionAuthority {
             this.completeMembershipSha256 = completeMembershipSha256;
         }
 
+        /** Original run-level metadata inventory, under the original catalog admission. */
+        public static StageSource complete(AcceptedSourceSnapshot reference, CompactionPlanningRequest request,
+                AcceptedSourceClosure closure, List<CatalogObjectMembership.ExactReceipt> data) {
+            return complete(reference, request.catalog(), closure, data);
+        }
+
+        /** Previously issued stage inventory, under that same original catalog admission. */
+        public static StageSource complete(AcceptedSourceSnapshot reference, CompactionStageRequest request,
+                AcceptedSourceClosure closure, List<CatalogObjectMembership.ExactReceipt> data) {
+            return complete(reference, request.catalogBinding(), closure, data);
+        }
+
         /** Only the actual original stage authority supplies the complete durable closure. */
-        public static StageSource complete(AcceptedSourceSnapshot reference, CatalogExecutionBinding binding,
+        private static StageSource complete(AcceptedSourceSnapshot reference, CatalogExecutionBinding binding,
                 AcceptedSourceClosure closure, List<CatalogObjectMembership.ExactReceipt> data) {
             Objects.requireNonNull(reference);
             Objects.requireNonNull(closure);
@@ -172,7 +208,7 @@ public interface LanceCompactionAuthority {
             }
             Objects.requireNonNull(plan, "original plan");
             Objects.requireNonNull(source, "original accepted source");
-            if (!isExactAcceptedSource(source) || !isOriginalSelection(plan, source)) {
+            if (!isExactAcceptedSource(source) || !isOriginalSelection(plan.table(), plan.source(), source)) {
                 throw new IllegalArgumentException("Lance compaction differs from its original accepted source");
             }
         }
@@ -187,13 +223,14 @@ public interface LanceCompactionAuthority {
                     && !reference.exactRevisionScopeSha256().isEmpty();
         }
 
-        private static boolean isOriginalSelection(CompactionPlan plan, SourceSnapshot source) {
+        private static boolean isOriginalSelection(TableIdentity selected, TableVersionToken version,
+                SourceSnapshot source) {
             var table = source.table();
-            var selected = plan.table();
             return "LANCE".equals(selected.format()) && selected.formatTableUuid().equals(table.tableId())
                     && selected.location().equals(table.datasetUri())
                     && selected.schemaFingerprint().equals(HexFormat.of().formatHex(table.schemaSha256()))
-                    && plan.source().equals(version(table.tableId(), table.version(), table.revision()));
+                    && version.equals(LanceCompactionAuthority.version(
+                            table.tableId(), table.version(), table.revision()));
         }
 
         /** This is the existing source reservation identity, not another durable run state. */

@@ -32,6 +32,8 @@ import org.pangrova.protocol.catalog.CompactionStageRequest;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
+import org.pangrova.protocol.catalog.CompactionPlanningRequest;
+import org.pangrova.protocol.catalog.CompactionRunIdentity;
 import org.pangrova.protocol.task.CanonicalExecutionDrainReports;
 import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
@@ -186,6 +188,7 @@ class JdbcLanceCompactionReservationIntegrationTest {
                     "ordinary exact inputs", 2, 1024, WORKING_BYTES);
             var page = new CompactionPlanPage(CompactionPlanPage.Cursor.start(plan), List.of(group), Optional.empty());
             var pages = new JdbcCompactionPageAuthority(source);
+            var plannedSource = openAndSealOriginalPlan(source, owner, principal, plan, page, pages);
             var issued = pages.issue(page).issued();
             var stage = issueWorker(source, owner, issued.attempts().get(0), principal, enroller);
             var catalog = catalog(source, owner);
@@ -193,6 +196,10 @@ class JdbcLanceCompactionReservationIntegrationTest {
             var admission = new LanceCompactionAuthority.Admission(principal, plan, base);
             var stageRequest = CompactionStageRequest.admitted(stage.request());
             var opened = catalog.openStage(admission, stageRequest);
+            assertThat(opened.source().accepted()).isEqualTo(plannedSource.accepted());
+            assertThat(opened.source().orderedReceipts()).isEqualTo(plannedSource.orderedReceipts());
+            assertThat(opened.source().completeMembershipSha256())
+                    .isEqualTo(plannedSource.completeMembershipSha256());
             verifyCompleteStageSource(opened.source(), catalog(source, owner).openStage(admission, stageRequest).source(),
                     catalog.acceptedExactClosure(base.reference()).orElseThrow(), stageRequest, original);
             var session = opened.objects();
@@ -402,6 +409,39 @@ class JdbcLanceCompactionReservationIntegrationTest {
 
     private record IssuedStage(TaskStateEvent event, TaskRequest request) {}
 
+    private static LanceCompactionAuthority.StageSource openAndSealOriginalPlan(DataSource source,
+            ExecutionAnchor owner, String principal, CompactionPlan plan, CompactionPlanPage page,
+            JdbcCompactionPageAuthority pages) throws Exception {
+        var planningCatalog = catalog(source, owner);
+        var planningBase = planningCatalog.snapshot(planningCatalog.load(KEY).orElseThrow());
+        CatalogExecutionBinding planningBinding;
+        try (var connection = source.getConnection()) {
+            planningBinding = originalCatalogBinding(connection);
+        }
+        var planning = new CompactionPlanningRequest(plan.run(), KEY, plan.table(), plan.budget(), planningBinding,
+                originalSecurity(principal), owner.expiresAt().toEpochMilli());
+        var planningAdmission = new LanceCompactionAuthority.PlanningAdmission(planning, planningBase);
+        var plannedSource = planningCatalog.openPlanningSource(planningAdmission);
+        assertThat(plannedSource.orderedReceipts()).hasSize(3);
+        var durablePlan = pages.planPreparation(plan).orElseThrow();
+        durablePlan.append(page);
+        assertThat(durablePlan.sealed()).isTrue();
+        assertThat(durablePlan.page(page.cursor())).isEqualTo(page);
+        return plannedSource;
+    }
+
+    private static CatalogExecutionBinding originalCatalogBinding(Connection c) throws SQLException {
+        var declaration = JdbcCatalogWriteGuard.currentDeclaration(c, DEPLOYMENT);
+        return CatalogExecutionBinding.newBuilder().setCatalogName(DEPLOYMENT.catalog())
+                .setCatalogIncarnationId(DEPLOYMENT.incarnation()).setCatalogRevision(DEPLOYMENT.revision())
+                .setConnectorProvider(declaration.provider())
+                .setConfigurationFingerprint(CatalogDeploymentFingerprint.checksum(declaration)).build();
+    }
+
+    private static SecurityContext originalSecurity(String principal) {
+        return SecurityContext.newBuilder().setTenantId(KEY.tenant()).setPrincipal(principal).build();
+    }
+
     private static IssuedStage issueWorker(DataSource source, ExecutionAnchor owner, CompactionStage.Attempt attempt,
             String principal, Enroller enroller) throws Exception {
         var worker = WorkerExecutionIdentity.newBuilder().setAdmissionDomainId(UUID.randomUUID().toString())
@@ -421,11 +461,7 @@ class JdbcLanceCompactionReservationIntegrationTest {
             insert.setString(5, worker.getIncarnationId());
             insert.setString(6, REGISTRY_ONLY_INVENTORY);
             insert.executeUpdate();
-            var declaration = JdbcCatalogWriteGuard.currentDeclaration(c, DEPLOYMENT);
-            binding = CatalogExecutionBinding.newBuilder().setCatalogName(DEPLOYMENT.catalog())
-                    .setCatalogIncarnationId(DEPLOYMENT.incarnation()).setCatalogRevision(DEPLOYMENT.revision())
-                    .setConnectorProvider(declaration.provider())
-                    .setConfigurationFingerprint(CatalogDeploymentFingerprint.checksum(declaration)).build();
+            binding = originalCatalogBinding(c);
         }
         var work = new CompactionStageCodec.Work(binding, KEY.table().schema(), KEY.table().table(), 0, attempt);
         var id = TaskAttemptId.newBuilder().setQueryOrJobId(owner.executionId())
@@ -436,7 +472,7 @@ class JdbcLanceCompactionReservationIntegrationTest {
                 .setWorkerExecutionIdentity(worker);
         var request = TaskRequest.newBuilder().setProtocol(CanonicalProtocolIdentity.current()).setAttempt(id)
                 .setTaskKind(TaskKind.TASK_KIND_COMPACT_STAGE)
-                .setSecurity(SecurityContext.newBuilder().setTenantId(KEY.tenant()).setPrincipal(principal))
+                .setSecurity(originalSecurity(principal))
                 .setResourceGrant(StageResourceGrant.newBuilder().setGrantId("ordinary-grant").setCpuSlots(1)
                         .setJvmHeapBytes(BYTE_BUDGET).setObjectStoreReadBytes(BYTE_BUDGET)
                         .setObjectStoreWriteBytes(BYTE_BUDGET))
@@ -692,8 +728,13 @@ class JdbcLanceCompactionReservationIntegrationTest {
         details.put("compaction_working_bytes", Long.toString(budget.maxWorkingSetBytesPerGroup()));
         details.put("compaction_output_files", Integer.toString(budget.maxOutputFilesPerGroup()));
         details.put("compaction_output_bytes", Long.toString(budget.maxOutputBytesPerGroup()));
+        details.put("compaction_table_sha256", CompactionRunIdentity.tableSha256(plan.table(),
+                KEY.table().schema(), KEY.table().table()));
+        details.put("compaction_security_sha256", Sha256Digests.sha256Hex(originalSecurity(principal).toByteArray()));
         try (var connection = source.getConnection()) {
             connection.setAutoCommit(false);
+            details.put("compaction_catalog_sha256",
+                    Sha256Digests.sha256Hex(originalCatalogBinding(connection).toByteArray()));
             try (var registry = connection.prepareStatement("""
                     INSERT INTO table_control_registry(table_id,catalog_name,schema_name,table_name,format,
                         format_table_uuid,format_location,ownership_mode,state,provenance,catalog_incarnation_id,

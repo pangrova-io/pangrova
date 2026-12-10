@@ -3,6 +3,10 @@ package org.pangrova.protocol.catalog;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
+import org.pangrova.connector.api.compaction.CompactionPlan;
+import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
+import org.pangrova.connector.api.metadata.table.TableIdentity;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 
 import java.nio.ByteBuffer;
@@ -138,6 +142,40 @@ public record IcebergCompactionAdmission(String principal, ConnectorMaintenanceR
         }
     }
 
+    /** Original planning metadata member lookup, internal trusted SDK owner only. */
+    @FunctionalInterface
+    public interface MetadataMembers {
+        CatalogObjectMembership.Receipt require(String uri);
+    }
+
+    /** Existing original run-level owner; metadata-only, never a stage or publication authority. */
+    public record PlanningSource(RecordedReference original, SourceCatalogDeclaration declaration,
+            CompactionPlanningRequest request, Runnable requireActive, MetadataMembers members) {
+        public PlanningSource {
+            Objects.requireNonNull(original);
+            Objects.requireNonNull(declaration);
+            Objects.requireNonNull(request);
+            Objects.requireNonNull(requireActive);
+            Objects.requireNonNull(members);
+            var admission = original.admission();
+            var parent = admission.parent().plan();
+            var table = request.table();
+            if (!parent.deployment().equals(declaration.deployment()) || !"iceberg".equals(declaration.provider())
+                    || !admission.run().equals(request.run())
+                    || !admission.principal().equals(request.principal())
+                    || !request.key().equals(new SourceTableKey(parent.tenant(),
+                            new SchemaTableName(parent.schema(), parent.table())))
+                    || !"ICEBERG".equals(table.format())
+                    || !parent.tableUuid().toString().equals(table.formatTableUuid())
+                    || !parent.scope().tableRoot().equals(table.location())) {
+                throw new IllegalArgumentException("Iceberg planning source differs from the original retained table");
+            }
+        }
+
+        public TableIdentity table() { return request.table(); }
+        public CompactionPlan.Budget budget() { return request.budget(); }
+    }
+
     /** The catalog host's maintenance input port; neither method opens a provider or physical write slot. */
     public interface Provider {
         /** Read-only preview; an empty result means the table is not enrolled in the retained cohort. */
@@ -154,5 +192,8 @@ public record IcebergCompactionAdmission(String principal, ConnectorMaintenanceR
         /** Record the existing original input without collecting the accepted member set. */
         Optional<RecordedReference> admitIcebergCompactionReference(
                 SourceTableKey key, String principal, ConnectorMaintenanceRun run);
+
+        /** Internal SDK metadata source for the exact unchanged original Worker planning request. */
+        PlanningSource openIcebergCompactionPlanning(RecordedReference original, CompactionPlanningRequest request);
     }
 }

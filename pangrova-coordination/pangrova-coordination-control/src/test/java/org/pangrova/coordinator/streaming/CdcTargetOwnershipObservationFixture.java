@@ -29,7 +29,9 @@ import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata.Column;
 import org.pangrova.connector.api.write.ExactValueCoercion;
 import org.pangrova.streaming.api.cdc.CdcRow;
 import org.pangrova.streaming.api.enums.CdcOperation;
-import org.pangrova.streaming.cdc.CdcTargetKeyMatcher;
+import org.pangrova.streaming.cdc.CdcFixedKeyCohort;
+import org.pangrova.streaming.cdc.CdcFixedKeyCohort.ObservedChange;
+import org.pangrova.coordinator.streaming.CdcDeclaredSourceObservationFixture.ObservedCohort;
 import org.pangrova.types.enums.PangrovaType;
 
 import java.nio.file.Path;
@@ -60,27 +62,20 @@ final class CdcTargetOwnershipObservationFixture {
         verifyIceberg(warehouse.resolve("iceberg"), source);
     }
 
-    private static Map<Long, List<CdcDeclaredSourceObservationFixture.ObservedChange>> groups(
-            List<CdcDeclaredSourceObservationFixture.ObservedChange> source, List<Column> target) {
-        Map<Long, List<CdcDeclaredSourceObservationFixture.ObservedChange>> groups = new LinkedHashMap<>();
-        for (var change : source) {
-            var matched = CdcTargetKeyMatcher.matchStableKey(change.key(), change.envelope(), target).orElseThrow();
+    private static Map<Long, List<ObservedChange>> groups(
+            ObservedCohort source, List<Column> target) {
+        Map<Long, List<ObservedChange>> groups = new LinkedHashMap<>();
+        CdcFixedKeyCohort.group(source.scope(), source.changes(), target).forEach((key, group) -> {
             // The fixture's real SDK identifier is a required BIGINT id, not a guessed source key.
-            long id = (Long) matched.get("id");
-            var group = groups.computeIfAbsent(id, ignored -> new ArrayList<>());
-            if (!group.isEmpty()) {
-                var prior = group.get(group.size() - 1);
-                assertThat(prior.sourcePartition()).isEqualTo(change.sourcePartition());
-                assertThat(prior.offset()).isLessThan(change.offset());
-            }
-            group.add(change);
-        }
+            var id = (Long) key.get("id");
+            groups.put(id, group);
+        });
         assertThat(groups).hasSize(3);
         assertThat(groups.values()).allSatisfy(group -> assertThat(group).hasSize(2));
         return groups;
     }
 
-    private static void verifyPaimon(Path warehouse, List<CdcDeclaredSourceObservationFixture.ObservedChange> source)
+    private static void verifyPaimon(Path warehouse, ObservedCohort source)
             throws Exception {
         var options = new org.apache.paimon.options.Options();
         options.setString("warehouse", warehouse.toUri().toString());
@@ -124,7 +119,7 @@ final class CdcTargetOwnershipObservationFixture {
     }
 
     private static Map<BucketOwner, List<GenericRow>> paimonOwners(FileStoreTable table,
-            Map<Long, List<CdcDeclaredSourceObservationFixture.ObservedChange>> groups) {
+            Map<Long, List<ObservedChange>> groups) {
         var extractor = new FixedBucketRowKeyExtractor(table.schema());
         Map<BucketOwner, List<GenericRow>> owners = new LinkedHashMap<>();
         Map<BucketOwner, Set<Integer>> sourcePartitions = new HashMap<>();
@@ -203,7 +198,7 @@ final class CdcTargetOwnershipObservationFixture {
         return Map.copyOf(result);
     }
 
-    private static void verifyIceberg(Path warehouse, List<CdcDeclaredSourceObservationFixture.ObservedChange> source)
+    private static void verifyIceberg(Path warehouse, ObservedCohort source)
             throws Exception {
         var conf = new org.apache.hadoop.conf.Configuration();
         conf.set("fs.file.impl", "org.apache.hadoop.fs.RawLocalFileSystem");

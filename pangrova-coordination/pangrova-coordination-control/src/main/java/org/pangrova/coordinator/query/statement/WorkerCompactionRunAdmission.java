@@ -7,6 +7,7 @@ import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.coordination.api.lease.LeaseEntry;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.protocol.catalog.CompactionRunIdentity;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.SecurityContext;
 import org.pangrova.table.api.enums.MaintenanceRunState;
@@ -50,7 +51,7 @@ public record WorkerCompactionRunAdmission(CompactionPlan.Budget budget, Instant
             CatalogExecutionBinding catalog, TableIdentity table, String schema, String name,
             ExecutionAnchor anchor, SecurityContext security) {
         return new WorkerCompactionRunAdmission(budget, Instant.ofEpochMilli(deadline.toEpochMilli()),
-                sha256(catalog.toByteArray()), tableDigest(table, schema, name),
+                sha256(catalog.toByteArray()), CompactionRunIdentity.tableSha256(table, schema, name),
                 sha256(security.toByteArray()), anchor.ownerId(),
                 anchor.ownerIncarnation(), anchor.fencingToken());
     }
@@ -112,18 +113,9 @@ public record WorkerCompactionRunAdmission(CompactionPlan.Budget budget, Instant
 
     /** Requires the exact logical and physical table admitted by the durable receipt. */
     void requireTable(TableIdentity table, String schema, String name) {
-        if (!tableSha256.equals(tableDigest(table, schema, name))) {
+        if (!tableSha256.equals(CompactionRunIdentity.tableSha256(table, schema, name))) {
             throw new IllegalStateException("Compaction table differs from its admitted identity");
         }
-    }
-
-    private static String tableDigest(TableIdentity table, String schema, String name) {
-        var digest = Sha256Digests.sha256();
-        for (String part : new String[] {schema, name, table.format(), table.formatTableUuid(),
-                table.location(), table.schemaFingerprint()}) {
-            Sha256Digests.updateUtf8Frame(digest, part);
-        }
-        return java.util.HexFormat.of().formatHex(digest.digest());
     }
 
     private static String sha256(byte[] bytes) { return Sha256Digests.sha256Hex(bytes); }

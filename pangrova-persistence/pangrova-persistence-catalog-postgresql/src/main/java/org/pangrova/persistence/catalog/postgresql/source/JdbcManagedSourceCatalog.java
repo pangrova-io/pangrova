@@ -82,6 +82,7 @@ import org.pangrova.protocol.catalog.enums.SourceMutationOutputKind;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
+import org.pangrova.protocol.catalog.CompactionPlanningRequest;
 import org.pangrova.protocol.catalog.CompactionStageRequest;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority;
 
@@ -141,6 +142,31 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     }
 
     @Override
+    public LanceCompactionAuthority.StageSource openPlanningSource(
+            LanceCompactionAuthority.PlanningAdmission admission) {
+        Objects.requireNonNull(admission);
+        var request = admission.request();
+        var key = request.key();
+        var expected = currentOwner.apply(request.run().runId().toString());
+        return transaction(c -> {
+            requireExecutionOwner(c, expected);
+            guard.requireCatalog(c, key.tenant());
+            var declaration = guard.currentDeclaration(c);
+            if (!deployment.equals(admission.source().reference().deployment())
+                    || !"lance".equals(declaration.provider())
+                    || !request.matchesDeployment(declaration)) {
+                throw new IllegalStateException("Original Lance planning catalog differs");
+            }
+            JdbcCatalogMaintenanceFence.requirePlanningCurrent(c, deployment, request, expected);
+            var original = requireOriginalCompactionHead(c, admission.source());
+            originalCompactionScope(c, original);
+            var inventory = completeCompactionInventory(c, original.reference());
+            return LanceCompactionAuthority.StageSource.complete(original.reference(), request,
+                    inventory.closure(), inventory.data());
+        });
+    }
+
+    @Override
     public LanceCompactionAuthority.Stage openStage(LanceCompactionAuthority.Admission admission,
             CompactionStageRequest request) {
         Objects.requireNonNull(admission);
@@ -169,23 +195,30 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         };
         var source = transactions.run(c -> {
             var reference = admission.source().reference();
-            var closure = JdbcSourceExactClosures.accepted(c, reference).orElseThrow();
-            if (closure.dataObjects() <= 0
-                    || closure.dataObjects() > SourceExactClosureAuthority.MAX_SELECTED_MEMBERS) {
-                throw new IllegalStateException("Ordinary maintenance complete source exceeds its bounded cohort");
-            }
-            var data = new ArrayList<CatalogObjectMembership.ExactReceipt>((int) closure.dataObjects());
-            JdbcSourceExactClosures.visitAcceptedMembers(c, reference, member -> {
-                if (data.size() >= closure.dataObjects()) {
-                    throw new IllegalStateException("Ordinary maintenance receipt inventory exceeds its seal");
-                }
-                data.add(member);
-            });
-            return LanceCompactionAuthority.StageSource.complete(
-                    reference, request.catalogBinding(), closure, data);
+            var inventory = completeCompactionInventory(c, reference);
+            return LanceCompactionAuthority.StageSource.complete(reference, request,
+                    inventory.closure(), inventory.data());
         });
         var session = new JdbcMaintenanceObjectSlots(request, scope, transactions);
         return new LanceCompactionAuthority.Stage(source, session);
+    }
+
+    private record CompleteCompactionInventory(AcceptedSourceClosure closure, List<ExactReceipt> data) {}
+
+    private CompleteCompactionInventory completeCompactionInventory(Connection c,
+            AcceptedSourceSnapshot reference) throws SQLException {
+        var closure = JdbcSourceExactClosures.accepted(c, reference).orElseThrow();
+        if (closure.dataObjects() <= 0 || closure.dataObjects() > SourceExactClosureAuthority.MAX_SELECTED_MEMBERS) {
+            throw new IllegalStateException("Ordinary maintenance complete source exceeds its bounded cohort");
+        }
+        var data = new ArrayList<CatalogObjectMembership.ExactReceipt>((int) closure.dataObjects());
+        JdbcSourceExactClosures.visitAcceptedMembers(c, reference, member -> {
+            if (data.size() >= closure.dataObjects()) {
+                throw new IllegalStateException("Ordinary maintenance receipt inventory exceeds its seal");
+            }
+            data.add(member);
+        });
+        return new CompleteCompactionInventory(closure, List.copyOf(data));
     }
 
     private SourceSnapshot requireOriginalCompactionSource(Connection c, LanceCompactionAuthority.Admission admission,
@@ -198,11 +231,16 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         }
         JdbcCatalogMaintenanceFence.requireWorkerCurrent(c, deployment, key, admission.principal(),
                 admission.plan(), expected);
+        return requireOriginalCompactionHead(c, admission.source());
+    }
+
+    private SourceSnapshot requireOriginalCompactionHead(Connection c, SourceSnapshot source) throws SQLException {
+        var key = source.table().key();
         var base = head(c, key, true);
-        requireBase(base, admission.source().table());
+        requireBase(base, source.table());
         JdbcSourceNamespace.requireCurrent(c, deployment, base.datasetUri());
         var original = exactSnapshot(c, base);
-        if (!sameReference(original.reference(), admission.source().reference())) {
+        if (!sameReference(original.reference(), source.reference())) {
             throw new IllegalStateException("Lance compaction lost its exact accepted source");
         }
         JdbcSourceExactClosures.accepted(c, original.reference()).orElseThrow(
@@ -389,6 +427,29 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             var prepared = prepareCompaction(c, key, principal, run);
             if (prepared.isEmpty()) return Optional.empty();
             return Optional.of(JdbcIcebergCompactionAdmissions.record(c, prepared.orElseThrow().reference()));
+        });
+    }
+
+    @Override
+    public IcebergCompactionAdmission.PlanningSource openIcebergCompactionPlanning(
+            IcebergCompactionAdmission.RecordedReference original,
+            CompactionPlanningRequest request) {
+        var expected = currentOwner.apply(request.run().runId().toString());
+        return transaction(c -> {
+            requireExecutionOwner(c, expected);
+            var parent = JdbcIcebergRetainedSnapshots.requirePlanningCurrent(c, deployment, original, request,
+                    expected);
+            return new IcebergCompactionAdmission.PlanningSource(original, parent.declaration(), request,
+                    () -> transaction(active -> {
+                        requireExecutionOwner(active, expected);
+                        JdbcIcebergRetainedSnapshots.requirePlanningCurrent(active, deployment, original, request,
+                                expected);
+                        return null;
+                    }), uri -> transaction(active -> {
+                        requireExecutionOwner(active, expected);
+                        return JdbcIcebergRetainedSnapshots.planningMetadata(active, deployment, original, request,
+                                expected, uri);
+                    }));
         });
     }
 

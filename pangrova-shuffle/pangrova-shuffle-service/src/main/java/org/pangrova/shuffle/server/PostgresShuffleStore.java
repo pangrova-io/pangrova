@@ -159,6 +159,15 @@ final class PostgresShuffleStore implements ShuffleLifecycleStore {
                     + "of the configured database; missing " + absent
                     + ". Apply the metadata migrations to this database before starting the shuffle service.");
         }
+        // Existence identifies deployment topology; the configured account must also retain
+        // the original normal shared-table read readiness before any shuffle migration.
+        read(dataSource, connection -> {
+            try (PreparedStatement statement = connection.prepareStatement(
+                    "SELECT 1 FROM public.execution_anchor CROSS JOIN public.execution_read_window WHERE FALSE")) {
+                statement.executeQuery().close();
+            }
+            return null;
+        });
     }
 
     PostgresShuffleBatchStore batchStore() {
