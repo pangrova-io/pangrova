@@ -27,8 +27,11 @@ impl AtomicCommitStore {
         if !uri.contains("://") || uri.starts_with("file://") {
             return Ok(Self::Local);
         }
-        if uri.starts_with("s3://") || uri.starts_with("oss://") {
+        if uri.starts_with("s3://") {
             return Ok(Self::S3ConditionalPut);
+        }
+        if uri.starts_with("oss://") {
+            return Err("Lance OSS requires its original qualified V4 provider owner".into());
         }
         Err(format!(
             "Lance atomic manifest commit is not configured for URI scheme: {uri}"
@@ -75,6 +78,7 @@ impl StorageContext {
                 warehouse,
                 tenant: "tenant".into(),
                 options: HashMap::new(),
+                oss: None,
             },
             #[cfg(pangrova_sdk_modern_storage)]
             registry: Arc::new(ObjectStoreRegistry::default()),
@@ -86,6 +90,12 @@ impl StorageContext {
     }
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, String> {
         let binding = FilesystemSourceContext::decode(bytes)?;
+        // The official OSS feature resolves the correct table-format cohort,
+        // not the original Worker V4 owner. Do not allow the default Lance
+        // registry to select an unqualified OSS implementation.
+        if binding.oss.is_some() {
+            return Err("Lance OSS requires its original qualified V4 provider owner".into());
+        }
         #[cfg(pangrova_sdk_modern_storage)]
         let runtime = crate::modern_read_ffi::runtime()?;
         #[cfg(pangrova_sdk_modern_storage)]
@@ -284,32 +294,49 @@ mod tests {
     }
 
     #[test]
-    fn oss_maps_to_the_same_aws_options_as_s3_and_rejects_without_credentials() {
+    fn oss_retains_its_own_typed_settings_without_aws_options() {
+        use crate::canonical::pangrova::protocol::v2::oss_execution_settings::AddressingMode;
         let mut value = binding("oss://bucket/warehouse");
         assert_eq!(
-            StorageContext::decode(&value.encode_to_vec()).err().as_deref(),
+            FilesystemSourceContext::decode(&value.encode_to_vec()).err().as_deref(),
             Some("OSS requires explicit catalog-scoped storage settings")
         );
-        value.oss = Some(OssSettings {
-            endpoint: "http://oss-cn-hangzhou.example.com".into(),
-            region: "cn-hangzhou".into(),
-            path_style_access: true,
-            tls_enabled: false,
-            access_key: "oss-access".into(),
-            secret_key: "oss-secret".into(),
-            ..Default::default()
-        });
-        let storage = StorageContext::decode(&value.encode_to_vec()).unwrap();
-        assert_eq!(storage.binding.options.get("aws_endpoint").unwrap(), "http://oss-cn-hangzhou.example.com");
-        assert_eq!(storage.binding.options.get("aws_region").unwrap(), "cn-hangzhou");
-        assert_eq!(storage.binding.options.get("aws_access_key_id").unwrap(), "oss-access");
-        assert_eq!(storage.binding.options.get("aws_secret_access_key").unwrap(), "oss-secret");
-        assert_eq!(storage.binding.options.get("aws_allow_http").unwrap(), "true");
-        assert_eq!(storage.binding.options.get("aws_virtual_hosted_style_request").unwrap(), "false");
+        for (addressing, endpoint, path_style) in [
+            (AddressingMode::PathStyle, "https://oss-cn-hangzhou.example.com", true),
+            (AddressingMode::VirtualHosted, "https://oss-cn-hangzhou.example.com", false),
+            (AddressingMode::Cname, "https://oss-owner.example.com", false),
+        ] {
+            let settings = OssSettings {
+                endpoint: endpoint.into(),
+                region: "cn-hangzhou".into(),
+                path_style_access: path_style,
+                tls_enabled: true,
+                access_key: "oss-access".into(),
+                secret_key: "oss-secret".into(),
+                security_token: "fixture-session".into(),
+                addressing_mode: addressing as i32,
+            };
+            value.oss = Some(settings.clone());
+            let bytes = value.encode_to_vec();
+            let neutral = FilesystemSourceContext::decode(&bytes).unwrap();
+            assert_eq!(neutral.oss.as_ref(), Some(&settings));
+            assert!(neutral.options.is_empty());
+            neutral.require_uri("oss://bucket/warehouse/table.lance", Some("tenant-a")).unwrap();
+            assert_eq!(StorageContext::decode(&bytes).err().as_deref(),
+                Some("Lance OSS requires its original qualified V4 provider owner"));
+        }
+        assert_eq!(AtomicCommitStore::for_uri("s3://bucket/warehouse/table.lance").unwrap(),
+            AtomicCommitStore::S3ConditionalPut);
+        assert_eq!(AtomicCommitStore::for_uri("/warehouse/table.lance").unwrap(),
+            AtomicCommitStore::Local);
+        // The capability remains unqualified, rather than silently selecting
+        // an S3 conditional implementation for a different provider.
+        assert_eq!(AtomicCommitStore::for_uri("oss://bucket/warehouse/table.lance").err().as_deref(),
+            Some("Lance OSS requires its original qualified V4 provider owner"));
         for uri in ["/warehouse", "s3://bucket/warehouse"] {
             let mut mismatched = binding(uri);
             mismatched.oss = Some(Default::default());
-            assert!(StorageContext::decode(&mismatched.encode_to_vec()).is_err());
+            assert!(FilesystemSourceContext::decode(&mismatched.encode_to_vec()).is_err());
         }
     }
 

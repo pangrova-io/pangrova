@@ -41,6 +41,7 @@ import org.pangrova.connector.api.materialization.ChangeSetPlan;
 import org.pangrova.connector.api.materialization.MaterializationCapabilities;
 import org.pangrova.connector.api.exception.MaterializationSourceException;
 import org.pangrova.connector.api.materialization.PinnedSource;
+import org.pangrova.connector.api.materialization.OrdinarySourceHoldObserver;
 import org.pangrova.connector.api.materialization.SourceRef;
 import org.pangrova.connector.api.materialization.SourceSnapshotRef;
 import org.pangrova.connector.api.metadata.Constraint;
@@ -162,6 +163,63 @@ class PaimonMaterializationSourceProviderTest {
                     .isInstanceOf(MaterializationSourceException.class)
                     .extracting(failure -> ((MaterializationSourceException) failure).reason())
                     .isEqualTo(MaterializationSourceFailureReason.CHANGESET_UNSUPPORTED);
+        }
+    }
+
+    @Test
+    void oneOrdinaryAttemptHoldsBothImmutableEndpointsAcrossCatalogReopen() throws Exception {
+        String owner = java.util.UUID.randomUUID().toString();
+        PinnedSource before;
+        PinnedSource target;
+        ChangeSetPlan plan;
+        List<String> originalTags;
+        OrdinarySourceHoldObserver.Selection beforeSelection;
+        OrdinarySourceHoldObserver.Selection targetSelection;
+        OrdinarySourceHoldObserver.Acquisition beforeAcquired;
+        OrdinarySourceHoldObserver.Acquisition targetAcquired;
+        try (Catalog catalog = catalog()) {
+            createTable(catalog, false);
+            var provider = new PaimonMaterializationSourceProvider("lake", catalog);
+            var observer = provider.ordinaryHoldObserver().orElseThrow();
+            commit(catalog, 1);
+            var beforeDescription = describe(provider, catalog);
+            beforeSelection = observer.select(new PinnedSource("t1", SOURCE, beforeDescription, owner));
+            assertThat(holds(catalog)).isEmpty();
+            before = provider.pin(SOURCE, "t1", beforeDescription, owner);
+            beforeAcquired = observer.acquireObservation(beforeSelection);
+            commit(catalog, 2);
+            var targetDescription = describe(provider, catalog);
+            targetSelection = observer.select(new PinnedSource("t1", SOURCE, targetDescription, owner));
+            assertThat(holds(catalog)).hasSize(1);
+            target = provider.pin(SOURCE, "t1", targetDescription, owner);
+            targetAcquired = observer.acquireObservation(targetSelection);
+            assertThat(beforeAcquired.observed()).isEqualTo(beforeSelection);
+            assertThat(targetAcquired.observed()).isEqualTo(targetSelection);
+            assertThat(beforeSelection.sourceIdentity()).isNotEqualTo(targetSelection.sourceIdentity());
+            assertThat(beforeSelection.holderReference()).isNotEqualTo(targetSelection.holderReference());
+            assertThat(beforeSelection.tableUuid()).isEqualTo(targetSelection.tableUuid());
+            assertThat(beforeSelection.tableLocation()).isEqualTo(targetSelection.tableLocation());
+            assertThat(before.pinOwner()).isEqualTo(target.pinOwner()).isEqualTo(owner);
+            assertThat(before.snapshot().snapshotToken()).isNotEqualTo(target.snapshot().snapshotToken());
+            plan = provider.changeSet(before, target, ChangeSetMode.APPEND_ONLY);
+            assertThat(provider.verify(before, target, plan).complete()).isTrue();
+            originalTags = holds(catalog);
+            assertThat(originalTags).hasSize(2);
+        }
+        try (Catalog reopened = catalog()) {
+            var provider = new PaimonMaterializationSourceProvider("lake", reopened);
+            var table = (FileStoreTable) reopened.getTable(Identifier.create("db", "items"));
+            assertThat(holds(reopened)).containsExactlyInAnyOrderElementsOf(originalTags);
+            var observer = provider.ordinaryHoldObserver().orElseThrow();
+            assertThat(observer.acquireObservation(beforeSelection).observed()).isEqualTo(beforeAcquired.observed());
+            assertThat(observer.acquireObservation(targetSelection).observed()).isEqualTo(targetAcquired.observed());
+            assertThat(table.tagManager().tags().keySet()).extracting(snapshot -> Long.toString(snapshot.id()))
+                    .containsExactlyInAnyOrder(before.snapshot().snapshotToken(), target.snapshot().snapshotToken());
+            assertThat(provider.verify(before, target, plan).complete()).isTrue();
+            assertThat(rows(table.copy(Map.of("scan.snapshot-id", before.snapshot().snapshotToken()))))
+                    .containsExactly(new Row(1L, "val-1"));
+            assertThat(rows(table.copy(Map.of("scan.snapshot-id", target.snapshot().snapshotToken()))))
+                    .containsExactlyInAnyOrder(new Row(1L, "val-1"), new Row(2L, "val-2"));
         }
     }
 

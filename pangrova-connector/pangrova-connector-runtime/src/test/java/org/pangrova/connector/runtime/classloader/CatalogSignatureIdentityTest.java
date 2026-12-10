@@ -37,7 +37,8 @@ class CatalogSignatureIdentityTest {
         assertThat(types).extracting(Class::getSimpleName).containsExactly(
                 "AcceptedSourceClosure", "CatalogObjectMembership", "CatalogWriteObjectReservation",
                 "CompactionPlanningRequest", "CompactionStageRequest", "IcebergCatalogPublication",
-                "IcebergCompactionAdmission", "IcebergCompactionPlanningFormat", "IcebergIssuedWrite",
+                "IcebergCompactionAdmission", "IcebergCompactionFinalizationFormat", "IcebergCompactionPlanningFormat",
+                "IcebergCompactionTerminalEvidence", "IcebergIssuedWrite",
                 "LanceCompactionAuthority", "LanceCompactionCatalogFormat", "MaintenanceStageObjectAuthority",
                 "NativeLanceRewriteLease", "OriginalSdkWriteAdmission", "OriginalSdkWriteIssuance",
                 "PaimonAcceptedRequest", "PaimonAppendAuthority", "PaimonAppendSelection", "PaimonCatalogCommit",

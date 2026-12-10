@@ -30,6 +30,8 @@ import org.pangrova.protocol.catalog.IcebergCatalogPublication;
 import org.pangrova.protocol.catalog.IcebergCompactionAdmission;
 import org.pangrova.testing.nativefixture.ActualNativeTaskFixture;
 import org.pangrova.protocol.catalog.IcebergCompactionPlanningFormat;
+import org.pangrova.protocol.catalog.IcebergCompactionFinalizationFormat;
+import org.pangrova.server.coordinator.bootstrap.IcebergCompactionFinalizationArtifact;
 import org.pangrova.protocol.catalog.CompactionPlanningRequest;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.SecurityContext;
@@ -40,8 +42,6 @@ import org.pangrova.table.api.observation.TableVersionObservation;
 
 import javax.sql.DataSource;
 import java.nio.file.Path;
-import org.pangrova.connector.iceberg.IcebergRetainedCompactionCandidate;
-import org.pangrova.connector.iceberg.IcebergReservedFileIO;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -49,6 +49,8 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.io.UncheckedIOException;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -70,7 +72,23 @@ final class IcebergRetainedCompactionPlanningFixture {
             IcebergCatalogPublication.Retained retained, S3SdkWireFixture.Session wire,
             int expectedFiles, Optional<ActualNativeTaskFixture> nativeRuntime, Optional<Path> finalSpool)
             throws Exception {
-        var context = planningSource(db, first, retained, wire, finalSpool);
+        try (var inventory = ConnectorPluginInventory.open(
+                IcebergRetainedCompactionPlanningFixture.class.getClassLoader(), ConnectorRole.COORDINATOR,
+                Optional.empty())) {
+            return verifyWithArtifact(db, first, retained, wire, expectedFiles, nativeRuntime, finalSpool, inventory);
+        }
+    }
+
+    private static Optional<IcebergRetainedCompactionWorkerFixture.FinalRun> verifyWithArtifact(DataSource db,
+            IcebergWriteObjectAuthorityIntegrationTest.Fixture first, IcebergCatalogPublication.Retained retained,
+            S3SdkWireFixture.Session wire, int expectedFiles, Optional<ActualNativeTaskFixture> nativeRuntime,
+            Optional<Path> finalSpool, ConnectorPluginInventory inventory) throws Exception {
+        var resolved = new HashMap<>(first.declaration().properties());
+        resolved.put("native.storage.s3.access-key", "fixture");
+        resolved.put("native.storage.s3.secret-key", "fixture");
+        var finalArtifact = finalSpool.map(spool -> new IcebergCompactionFinalizationArtifact(inventory, resolved,
+                new IcebergCompactionFinalizationFormat.MetadataResources(spool, 2 * MIB, 4 * MIB, 4096, 4)));
+        var context = planningSource(db, first, retained, finalArtifact);
         var source = context.source();
         var lookups = Collections.synchronizedList(new ArrayList<String>());
         var host = ConnectorServiceLease.captureHostContext();
@@ -79,21 +97,27 @@ final class IcebergRetainedCompactionPlanningFixture {
                     lookups.add(uri);
                     return source.members().require(uri);
                 }));
-        var resolved = new HashMap<>(source.declaration().properties());
-        // Resolve only the existing ordinary local SDK fixture credentials; no mutable route is substituted.
-        resolved.put("native.storage.s3.access-key", "fixture");
-        resolved.put("native.storage.s3.secret-key", "fixture");
         var checkpoints = new AtomicInteger();
         int start = wire.wire().requests().size();
         var pages = new JdbcCompactionPageAuthority(db);
         CompactionPlan plan;
         var original = source.request();
-        try (var inventory = ConnectorPluginInventory.open(
-                IcebergRetainedCompactionPlanningFixture.class.getClassLoader(), ConnectorRole.COORDINATOR,
-                Optional.empty());
-                var planner = WorkerCompactionPlanningLease.open(
+        var result = new AtomicReference<IcebergCompactionFinalizationArtifact.Result>();
+        var publisher = finalArtifact.<WorkerCompactionPlanningLease.PublicationInvoker>map(artifact ->
+                (inputPlan, settlements, requireOwned) -> {
+                    try {
+                        var input = new IcebergCompactionAdmission.PublicationInput(source.original(), original,
+                                inputPlan);
+                        var terminal = artifact.publish(context.host(), input, settlements, requireOwned);
+                        result.set(terminal);
+                        return terminal.publication();
+                    } catch (java.io.IOException failure) {
+                        throw new UncheckedIOException(failure);
+                    }
+                });
+        try (var planner = WorkerCompactionPlanningLease.open(
                         inventory.acquireService(source.declaration().provider(), IcebergCompactionPlanningFormat.class)
-                                .orElseThrow(), original, counted, resolved, checkpoints::incrementAndGet)) {
+                                .orElseThrow(), original, counted, resolved, publisher, checkpoints::incrementAndGet)) {
             plan = planner.plan(original.run(), original.table(), original.budget(), checkpoints::incrementAndGet);
             assertThat(plan.table()).isEqualTo(original.table());
             assertThat(plan.source().token()).isEqualTo(original.run().versionBefore());
@@ -104,44 +128,52 @@ final class IcebergRetainedCompactionPlanningFixture {
                     // Original bounded visit depends on the same admitted SDK cursor.
                 }
             }
-        }
-        assertThat(checkpoints.get()).isPositive();
-        long target = Math.min(original.budget().maxOutputBytesPerGroup(),
-                PropertyUtil.propertyAsLong(first.metadata().properties(), TableProperties.WRITE_TARGET_FILE_SIZE_BYTES,
-                        TableProperties.WRITE_TARGET_FILE_SIZE_BYTES_DEFAULT));
-        var prepared = pages.planPreparation(plan).orElseThrow();
-        assertThat(prepared.sealed()).isTrue();
-        int files = 0;
-        var cursor = CompactionPlanPage.Cursor.start(plan);
-        while (true) {
-            var page = prepared.page(cursor);
-            for (var group : page.groups()) {
-                assertThat(group.inputFiles()).isEqualTo(GROUP_FILES);
-                assertThat(group.inputBytes()).isPositive();
-                assertThat(group.workingSetBytes()).isEqualTo(Math.max(group.inputBytes(),
-                        Math.multiplyExact(group.inputFiles(), target)));
-                files += group.inputFiles();
+            assertThat(checkpoints.get()).isPositive();
+            long target = Math.min(original.budget().maxOutputBytesPerGroup(),
+                    PropertyUtil.propertyAsLong(first.metadata().properties(), TableProperties.WRITE_TARGET_FILE_SIZE_BYTES,
+                            TableProperties.WRITE_TARGET_FILE_SIZE_BYTES_DEFAULT));
+            var prepared = pages.planPreparation(plan).orElseThrow();
+            assertThat(prepared.sealed()).isTrue();
+            int files = 0;
+            var cursor = CompactionPlanPage.Cursor.start(plan);
+            while (true) {
+                var page = prepared.page(cursor);
+                for (var group : page.groups()) {
+                    assertThat(group.inputFiles()).isEqualTo(GROUP_FILES);
+                    assertThat(group.inputBytes()).isPositive();
+                    assertThat(group.workingSetBytes()).isEqualTo(Math.max(group.inputBytes(),
+                            Math.multiplyExact(group.inputFiles(), target)));
+                    files += group.inputFiles();
+                }
+                if (page.next().isEmpty()) break;
+                cursor = page.next().orElseThrow();
             }
-            if (page.next().isEmpty()) break;
-            cursor = page.next().orElseThrow();
+            assertThat(files).isEqualTo(expectedFiles - expectedFiles % GROUP_FILES);
+            String metadata = retained.plan().scope().tableRoot() + "/metadata/";
+            assertThat(lookups).contains(retained.metadataUri()).doesNotHaveDuplicates()
+                    .allMatch(uri -> uri.startsWith(metadata));
+            assertThat(lookups.size()).isEqualTo(retained.members().size() - expectedFiles);
+            var requests = wire.wire().requests();
+            assertThat(requests.subList(start, requests.size()).stream()
+                    .filter(r -> "GET".equals(r.method()) || "HEAD".equals(r.method())))
+                    .isNotEmpty().allSatisfy(r -> {
+                        assertThat(r.path()).contains("/warehouse/db/docs/metadata/");
+                        assertThat(r.query()).startsWith("versionId=original-version");
+                    });
+            if (expectedFiles == GROUP_FILES) {
+                var completed = IcebergRetainedCompactionWorkerFixture.verify(db, first, retained, wire, context,
+                        prepared.page(CompactionPlanPage.Cursor.start(plan)), resolved, nativeRuntime,
+                        finalArtifact.map(artifact -> new IcebergRetainedCompactionWorkerFixture.FinalizationCall(
+                                artifact, planner, result)));
+                if (finalSpool.isPresent()) {
+                    try (var drafts = java.nio.file.Files.list(finalSpool.orElseThrow())) {
+                        assertThat(drafts).isEmpty();
+                    }
+                }
+                return completed;
+            }
+            return Optional.empty();
         }
-        assertThat(files).isEqualTo(expectedFiles - expectedFiles % GROUP_FILES);
-        String metadata = retained.plan().scope().tableRoot() + "/metadata/";
-        assertThat(lookups).contains(retained.metadataUri()).doesNotHaveDuplicates()
-                .allMatch(uri -> uri.startsWith(metadata));
-        assertThat(lookups.size()).isEqualTo(retained.members().size() - expectedFiles);
-        var requests = wire.wire().requests();
-        assertThat(requests.subList(start, requests.size()).stream()
-                .filter(r -> "GET".equals(r.method()) || "HEAD".equals(r.method())))
-                .isNotEmpty().allSatisfy(r -> {
-                    assertThat(r.path()).contains("/warehouse/db/docs/metadata/");
-                    assertThat(r.query()).startsWith("versionId=original-version");
-                });
-        if (expectedFiles == GROUP_FILES) {
-            return IcebergRetainedCompactionWorkerFixture.verify(db, first, retained, wire, context,
-                    prepared.page(CompactionPlanPage.Cursor.start(plan)), resolved, nativeRuntime, finalSpool);
-        }
-        return Optional.empty();
     }
 
     record PlanningContext(IcebergCompactionAdmission.PlanningSource source,
@@ -149,7 +181,7 @@ final class IcebergRetainedCompactionPlanningFixture {
 
     private static PlanningContext planningSource(DataSource db,
             IcebergWriteObjectAuthorityIntegrationTest.Fixture first, IcebergCatalogPublication.Retained retained,
-            S3SdkWireFixture.Session wire, Optional<Path> finalSpool) {
+            Optional<IcebergCompactionFinalizationArtifact> finalArtifact) {
         var declaration = first.declaration();
         var identity = IcebergTableIdentity.of(first.metadata());
         String version = IcebergServingReadFixture.observeVersion(db, first);
@@ -182,12 +214,10 @@ final class IcebergRetainedCompactionPlanningFixture {
                 MaintenanceOperation.COMPACT, "MANUAL", MaintenanceRunState.RUNNING, version, "",
                 admitted.details(actor.getTenantId(), lease), actor.getPrincipal(), now, null));
         var ownership = new PostgresTableControlWriteAuthority(new MetadataTableControlPolicyProjections());
-        var host = finalSpool.isPresent()
+        var host = finalArtifact.isPresent()
                 ? new JdbcManagedSourceCatalog(db, declaration.deployment(), ignored -> anchor,
                         new JdbcExecutionTransactionFence(), new JdbcCurrentModelAuthority(), ownership,
-                        (source, settlements, request) -> IcebergRetainedCompactionCandidate.verify(
-                                source, settlements, request, wire.provider(), finalSpool.orElseThrow(),
-                                new IcebergReservedFileIO.Limits(2 * MIB, 4 * MIB, 4096, 4)))
+                        finalArtifact.orElseThrow())
                 : new JdbcManagedSourceCatalog(db, declaration.deployment(), ignored -> anchor,
                         new JdbcExecutionTransactionFence(), new JdbcCurrentModelAuthority(), ownership);
         var original = host.admitIcebergCompactionReference(key, actor.getPrincipal(), run).orElseThrow();

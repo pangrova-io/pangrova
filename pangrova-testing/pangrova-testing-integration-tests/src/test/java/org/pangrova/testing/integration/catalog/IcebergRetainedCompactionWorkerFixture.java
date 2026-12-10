@@ -13,7 +13,7 @@ import org.pangrova.connector.api.compaction.CompactionPlanPage;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.connector.iceberg.IcebergCompactionWorkerResources;
 import org.pangrova.connector.iceberg.IcebergReservedFileIO;
-import org.pangrova.connector.iceberg.IcebergRetainedCompactionCandidate;
+import org.pangrova.server.coordinator.bootstrap.IcebergCompactionFinalizationArtifact;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog;
 import org.pangrova.protocol.catalog.IcebergCompactionTerminalEvidence;
 import org.pangrova.connector.iceberg.IcebergReservedWritePlan;
@@ -82,6 +82,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicReference;
+import org.pangrova.coordinator.query.statement.WorkerCompactionPlanningLease;
 import java.util.concurrent.Executors;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -104,10 +106,14 @@ final class IcebergRetainedCompactionWorkerFixture {
         }
     }
 
+    record FinalizationCall(IcebergCompactionFinalizationArtifact artifact, WorkerCompactionPlanningLease planner,
+            AtomicReference<IcebergCompactionFinalizationArtifact.Result> result) {}
+
     static Optional<FinalRun> verify(DataSource db, IcebergWriteObjectAuthorityIntegrationTest.Fixture first,
             IcebergCatalogPublication.Retained retained, S3SdkWireFixture.Session wire,
             IcebergRetainedCompactionPlanningFixture.PlanningContext context, CompactionPlanPage page,
-            Map<String, String> resolved, Optional<ActualNativeTaskFixture> nativeRuntime, Optional<Path> finalSpool)
+            Map<String, String> resolved, Optional<ActualNativeTaskFixture> nativeRuntime,
+            Optional<FinalizationCall> finalArtifact)
             throws Exception {
         Optional<FinalRun> published = Optional.empty();
         var original = context.source().request();
@@ -198,9 +204,9 @@ final class IcebergRetainedCompactionWorkerFixture {
                 assertThat(context.host().openIcebergCompactionSettlements(finalInput, settledPages)
                         .settlementSha256()).isEqualTo(finalSource.settlementSha256());
                 verifyPhysical(first, retained, wire, context, attempt, settled, reopened, directory, sorted);
-                if (finalSpool.isPresent()) {
+                if (finalArtifact.isPresent()) {
                     published = Optional.of(publish(db, retained, wire, context.host(), finalInput, settledPages,
-                            finalSpool.orElseThrow()));
+                            finalArtifact.orElseThrow()));
                 }
                 try (var files = Files.list(drafts)) {
                     assertThat(files).isEmpty();
@@ -216,18 +222,24 @@ final class IcebergRetainedCompactionWorkerFixture {
     private static FinalRun publish(DataSource db, IcebergCatalogPublication.Retained retained,
             S3SdkWireFixture.Session wire, JdbcManagedSourceCatalog host,
             IcebergCompactionAdmission.PublicationInput input, CompactionMaintenance.SettlementSource settlements,
-            Path spool) throws Exception {
+            FinalizationCall finalization) throws Exception {
+        var artifact = finalization.artifact();
         var source = host.openIcebergCompactionFinalMetadata(input, settlements);
-        var limits = new IcebergReservedFileIO.Limits(2 * MIB, 4 * MIB, 4096, 4);
-        var prepared = IcebergRetainedCompactionCandidate.prepare(source, settlements, wire.provider(), spool, limits);
+        var prepared = artifact.prepare(source, settlements);
         assertThat(source.settled().settlementSha256()).isEqualTo(prepared.settlementSha256());
         assertThat(pointer(db)).isEqualTo(retained.metadataUri());
         long puts = wire.wire().requests().stream().filter(r -> "PUT".equals(r.method())).count();
         var resumed = host.openIcebergCompactionFinalMetadata(input, settlements);
-        assertThat(IcebergRetainedCompactionCandidate.prepare(resumed, settlements, wire.provider(), spool, limits))
-                .isEqualTo(prepared);
+        assertThat(artifact.prepare(resumed, settlements)).isEqualTo(prepared);
         assertThat(wire.wire().requests().stream().filter(r -> "PUT".equals(r.method())).count()).isEqualTo(puts);
-        var terminal = host.publishIcebergCompaction(input, settlements, prepared.request());
+        // The actual existing CompactionMaintenance.publish bridge runs the original host-owned finalization.
+        assertThat(finalization.planner().settlesDurableNoRewrite()).isFalse();
+        var publication = finalization.planner().publish(input.plan(), settlements, source.settled().requireActive());
+        var published = finalization.result().get();
+        assertThat(publication).isEqualTo(new CompactionMaintenance.Publication(2, 1, false));
+        assertThat(published.publication()).isEqualTo(publication);
+        assertThat(published.candidate()).isEqualTo(prepared.request());
+        var terminal = published.terminal();
         assertThat(terminal).isEqualTo(prepared.terminal());
         assertThat(pointer(db)).isEqualTo(prepared.request().metadataUri());
         var result = new FinalRun(host, input, settlements, prepared.request(), terminal);

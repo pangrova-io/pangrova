@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use prost::Message;
 use pangrova_native_filesystem::location;
 use crate::canonical::pangrova::protocol::v2::{
-    CatalogExecutionBinding, ObjectStoreExecutionBinding as Binding,
+    oss_execution_settings::AddressingMode, CatalogExecutionBinding,
+    ObjectStoreExecutionBinding as Binding, OssExecutionSettings,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -25,7 +26,11 @@ pub(crate) struct FilesystemSourceContext {
     pub(crate) catalog: CatalogExecutionBinding,
     pub(crate) warehouse: String,
     pub(crate) tenant: String,
+    // These options belong only to the already qualified S3 transport.
     pub(crate) options: HashMap<String, String>,
+    // Preserve the original typed OSS V4 declaration for its own provider.
+    // It is never translated into an AWS client configuration.
+    pub(crate) oss: Option<OssExecutionSettings>,
 }
 
 impl FilesystemSourceContext {
@@ -38,10 +43,14 @@ impl FilesystemSourceContext {
         if binding.catalog.is_none() || binding.tenant_id.trim().is_empty() {
             return Err("Worker-local storage binding requires catalog and tenant".into());
         }
-        // A typed binding must match its warehouse scheme. OSS bindings are mapped
-        // to the same aws_* options since OSS is S3-compatible at the API level.
+        // A typed declaration selects precisely one provider. Every credential
+        // stays with its original SDK; a neutral binding grants no SDK capability.
         normalized(&binding.warehouse_uri)?;
+        if binding.s3.is_some() && binding.oss.is_some() {
+            return Err("Worker-local storage binding has more than one provider".into());
+        }
         let mut options = HashMap::new();
+        let mut oss_settings = None;
         if binding.warehouse_uri.starts_with("s3://") {
             let s3 = binding
                 .s3
@@ -97,21 +106,16 @@ impl FilesystemSourceContext {
                     "OSS endpoint/TLS/region/credentials are incomplete or inconsistent".into(),
                 );
             }
-            options.extend([
-                ("aws_endpoint".into(), oss.endpoint),
-                ("aws_region".into(), oss.region),
-                ("aws_access_key_id".into(), oss.access_key),
-                ("aws_secret_access_key".into(), oss.secret_key),
-                ("aws_allow_http".into(), (!oss.tls_enabled).to_string()),
-                (
-                    "aws_virtual_hosted_style_request".into(),
-                    (!oss.path_style_access).to_string(),
-                ),
-                ("aws_skip_signature".into(), "false".into()),
-            ]);
-            if !oss.security_token.is_empty() {
-                options.insert("aws_session_token".into(), oss.security_token);
+            let addressing = AddressingMode::try_from(oss.addressing_mode)
+                .map_err(|_| "Unknown OSS addressing mode")?;
+            match addressing {
+                AddressingMode::Unspecified => {}
+                AddressingMode::PathStyle if oss.path_style_access => {}
+                AddressingMode::VirtualHosted | AddressingMode::Cname
+                    if !oss.path_style_access => {}
+                _ => return Err("OSS addressing mode differs from its original declaration".into()),
             }
+            oss_settings = Some(oss);
         } else if binding.s3.is_some() || binding.oss.is_some() {
             return Err("Local warehouse must not carry S3 or OSS credentials".into());
         }
@@ -120,6 +124,7 @@ impl FilesystemSourceContext {
             warehouse: binding.warehouse_uri,
             tenant: binding.tenant_id,
             options,
+            oss: oss_settings,
         })
     }
 
@@ -160,12 +165,13 @@ impl FilesystemSourceContext {
     }
 
     // The profile and its root are fixed by the original receipt authority.
-    // Qualify literal path-style object storage origins for both S3 and OSS.
+    // The existing Rust exact source session is S3-only. Native OSS V4 has
+    // its own genuine original provider owner; a declaration is not qualification.
     pub(crate) fn require_file_revision_scope(&self, uri: &str, scope: &[u8], publication: Option<(PublishedFormat, &str)>)
             -> Result<(), String> {
         self.require_uri(uri, None)?;
         if scope.len() != 32 || uri.contains('%')
-            || !(uri.starts_with("s3://") || uri.starts_with("oss://"))
+            || !uri.starts_with("s3://")
             || self.options.get("aws_virtual_hosted_style_request").map(String::as_str) != Some("false") {
             return Err("Ordinary exact read requires its canonical path-style object storage route".into());
         }

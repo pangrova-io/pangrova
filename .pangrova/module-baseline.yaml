@@ -660,6 +660,8 @@ artifacts:
     providers:
       "org.pangrova.connector.api.plugin.ConnectorFactory":
         - org.pangrova.connector.iceberg.IcebergConnectorFactory
+      "org.pangrova.protocol.catalog.IcebergCompactionFinalizationFormat":
+        - org.pangrova.connector.iceberg.IcebergSdkCompactionFinalizationFormat
       "org.pangrova.protocol.catalog.IcebergCompactionPlanningFormat":
         - org.pangrova.connector.iceberg.IcebergSdkCompactionPlanningFormat
   pangrova-connector-lance:

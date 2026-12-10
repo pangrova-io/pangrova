@@ -43,7 +43,7 @@ final class JdbcMaterializationReaderPins {
         try (Connection connection = dataSource.getConnection();
              PreparedStatement statement = connection.prepareStatement(
                      "UPDATE materialization.source_pins SET state='RELEASED' "
-                             + "WHERE attempt_id=? AND state='ACQUIRED'")) {
+                             + "WHERE attempt_id=? AND state='ACQUIRED' AND evidence_contract=0")) {
             statement.setObject(1, attempt.value());
             statement.executeUpdate();
         } catch (SQLException failure) {

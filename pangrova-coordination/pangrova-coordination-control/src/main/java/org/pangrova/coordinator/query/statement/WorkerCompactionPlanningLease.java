@@ -21,6 +21,7 @@ public final class WorkerCompactionPlanningLease implements CompactionMaintenanc
     private final ConnectorServiceLease<?> service;
     private final RecordedCompactionPlanningFactory.Lease physical;
     private final CompactionPlanningRequest original;
+    private final Optional<PublicationInvoker> publication;
     private int cursors;
     private int opening;
     private boolean retiring;
@@ -28,23 +29,39 @@ public final class WorkerCompactionPlanningLease implements CompactionMaintenanc
     private boolean closed;
 
     private WorkerCompactionPlanningLease(ConnectorServiceLease<?> service,
-            RecordedCompactionPlanningFactory.Lease physical, CompactionPlanningRequest original) {
+            RecordedCompactionPlanningFactory.Lease physical, CompactionPlanningRequest original,
+            Optional<PublicationInvoker> publication) {
         this.service = service;
         this.physical = physical;
         this.original = original;
+        this.publication = Objects.requireNonNull(publication);
+    }
+
+    /** Original host-owned final publication; only the complete settlement, never a stage grant. */
+    @FunctionalInterface
+    public interface PublicationInvoker {
+        Publication publish(CompactionPlan plan, SettlementSource settlements, Runnable requireOwned);
     }
 
     /** Only the already qualified host selects the actual service and supplies the original access. */
     public static <A, S extends RecordedCompactionPlanningFactory<A>> WorkerCompactionPlanningLease open(
             ConnectorServiceLease<S> service, CompactionPlanningRequest request, A originalAccess,
             Map<String, String> resolvedCatalog, Runnable requireOwned) {
+        return open(service, request, originalAccess, resolvedCatalog, Optional.empty(), requireOwned);
+    }
+
+    /** Optional internal original publisher; it does not change the format's durable no-rewrite qualification. */
+    public static <A, S extends RecordedCompactionPlanningFactory<A>> WorkerCompactionPlanningLease open(
+            ConnectorServiceLease<S> service, CompactionPlanningRequest request, A originalAccess,
+            Map<String, String> resolvedCatalog, Optional<PublicationInvoker> publication, Runnable requireOwned) {
         Objects.requireNonNull(service);
         try {
+            Objects.requireNonNull(publication);
             requireOwned.run();
             var checkpoint = ConnectorServiceLease.hostCallback(requireOwned);
             var physical = service.call(format -> Objects.requireNonNull(
                     format.open(request, originalAccess, resolvedCatalog, checkpoint)));
-            return new WorkerCompactionPlanningLease(service, physical, request);
+            return new WorkerCompactionPlanningLease(service, physical, request, publication);
         } catch (RuntimeException | Error failure) {
             try {
                 service.close();
@@ -148,6 +165,16 @@ public final class WorkerCompactionPlanningLease implements CompactionMaintenanc
     @Override public Publication publish(CompactionPlan plan, SettlementSource settlements, Runnable requireOwned) {
         var checkpoint = ConnectorServiceLease.hostCallback(requireOwned);
         var host = ConnectorServiceLease.captureHostContext();
+        if (publication.isPresent()) {
+            if (!original.run().equals(plan.run()) || !original.table().equals(plan.table())
+                    || !original.budget().equals(plan.budget())) {
+                throw new IllegalArgumentException("Private publication differs from its original maintenance run");
+            }
+            checkpoint.run();
+            // Pin the planning artifact while the original host invokes its separately scoped final metadata owner.
+            return service.call(ignored -> host.call(() ->
+                    publication.orElseThrow().publish(plan, settlements, requireOwned)));
+        }
         return service.call(ignored -> physical.publish(plan,
                 visitor -> host.run(() -> settlements.visit(settled -> service.call(format -> {
                     visitor.accept(settled);

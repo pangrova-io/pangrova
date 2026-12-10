@@ -9,6 +9,7 @@ import java.time.Instant;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.schema.TableSchema;
@@ -22,6 +23,7 @@ import org.pangrova.connector.api.materialization.ChangeSetPlan;
 import org.pangrova.connector.api.materialization.MaterializationCapabilities;
 import org.pangrova.connector.api.exception.MaterializationSourceException;
 import org.pangrova.connector.api.materialization.PinnedSource;
+import org.pangrova.connector.api.materialization.OrdinarySourceHoldObserver;
 import org.pangrova.connector.api.materialization.SourceProvider;
 import org.pangrova.connector.api.materialization.SourceRef;
 import org.pangrova.connector.api.materialization.SourceSnapshotRef;
@@ -40,7 +42,7 @@ import static org.pangrova.common.validation.Preconditions.requireText;
  * {@link Snapshot.CommitKind#APPEND}; primary-key tables merge changelogs and
  * therefore fail closed instead of being treated as appends.</p>
  */
-public final class PaimonMaterializationSourceProvider implements SourceProvider {
+public final class PaimonMaterializationSourceProvider implements SourceProvider, OrdinarySourceHoldObserver {
 
     private static final String CONNECTOR_ID = "paimon";
     private static final String STRATEGY_VERSION = "paimon-append-v2";
@@ -158,6 +160,55 @@ public final class PaimonMaterializationSourceProvider implements SourceProvider
             }
         }
         return pinned;
+    }
+
+    @Override
+    public Optional<OrdinarySourceHoldObserver> ordinaryHoldObserver() {
+        return Optional.of(this);
+    }
+
+    @Override
+    public Selection select(PinnedSource intended) {
+        var table = ordinarySelectedTable(intended);
+        long snapshotId = parseToken(intended.snapshot().snapshotToken(), intended.source(), table);
+        return ordinarySelection(intended, table, requireSnapshot(table, snapshotId, intended.source()));
+    }
+
+    @Override
+    public Acquisition acquireObservation(Selection selected) {
+        var intended = selected.intended();
+        var table = ordinarySelectedTable(intended);
+        long id = parseToken(intended.snapshot().snapshotToken(), intended.source(), table);
+        var tag = originalTag(intended, table, id);
+        // Ordinary acquisition uses a tag without a finite retention duration.
+        // A finite historical hold is not evidence for a new durable observation.
+        var actual = ordinarySelection(intended, table, tag.trimToSnapshot());
+        if (tag.getTagTimeRetained() != null || !actual.equals(selected)) {
+            throw new MaterializationSourceException(MaterializationSourceFailureReason.PIN_UNSUPPORTED,
+                    "Paimon ordinary hold differs from its original selected physical identity");
+        }
+        return new Acquisition(actual, Instant.now());
+    }
+
+    private FileStoreTable ordinarySelectedTable(PinnedSource intended) {
+        requireSource(intended.source());
+        requireExpected(intended.snapshot());
+        if (!intended.snapshot().pinnable() || exactToken(intended.snapshot().snapshotToken())
+                || intended.snapshot().isEmptySource()) {
+            throw new MaterializationSourceException(MaterializationSourceFailureReason.PIN_UNSUPPORTED,
+                    "Ordinary observation requires the existing ordinary physical snapshot");
+        }
+        var table = load(intended.source());
+        if (!schemaFingerprint(table.schema()).equals(intended.snapshot().schemaFingerprint())) {
+            throw new MaterializationSourceException(MaterializationSourceFailureReason.SHAPE_MISMATCH,
+                    "Paimon source shape differs from its ordinary selected snapshot");
+        }
+        return table;
+    }
+
+    private static Selection ordinarySelection(PinnedSource intended, FileStoreTable table, Snapshot snapshot) {
+        return new Selection(intended, snapshot.id(), PaimonReadBinder.identity(table, snapshot),
+                table.uuid(), table.location().toString(), tagName(intended.pinOwner(), snapshot.id()));
     }
 
     @Override

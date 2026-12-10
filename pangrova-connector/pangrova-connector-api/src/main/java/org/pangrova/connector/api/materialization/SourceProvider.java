@@ -228,6 +228,11 @@ public interface SourceProvider {
                 "Connector cannot verify exact retained read release");
     }
 
+    /** Existing ordinary hold observation is optional and grants no execution or release authority. */
+    default java.util.Optional<OrdinarySourceHoldObserver> ordinaryHoldObserver() {
+        return java.util.Optional.empty();
+    }
+
     /**
      * Releases a previously pinned snapshot. Calling this for a snapshot that
      * is not held by {@link PinnedSource#pinOwner()} must be a no-op.

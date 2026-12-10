@@ -633,6 +633,8 @@ artifacts:
         - org.pangrova.connector.iceberg.IcebergConnectorFactory
       org.pangrova.protocol.catalog.IcebergCompactionPlanningFormat:
         - org.pangrova.connector.iceberg.IcebergSdkCompactionPlanningFormat
+      org.pangrova.protocol.catalog.IcebergCompactionFinalizationFormat:
+        - org.pangrova.connector.iceberg.IcebergSdkCompactionFinalizationFormat
 
   pangrova-connector-lance:
     path: pangrova-connector/pangrova-connector-lance
