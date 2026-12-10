@@ -10,6 +10,8 @@ public record NativeDatasetFileLimits(long maximumFileBytes, long maximumTransac
                 || writerCacheBytes > maximumFileBytes) {
             throw new IllegalArgumentException("Invalid bounded Dataset file limits");
         }
-        Math.addExact(maximumFileBytes, maximumTransactionBytes);
+        if (maximumFileBytes > Long.MAX_VALUE - maximumTransactionBytes) {
+            throw new ArithmeticException("long overflow");
+        }
     }
 }
