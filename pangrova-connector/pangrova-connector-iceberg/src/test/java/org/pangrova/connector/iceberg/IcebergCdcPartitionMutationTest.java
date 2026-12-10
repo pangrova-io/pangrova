@@ -121,6 +121,8 @@ class IcebergCdcPartitionMutationTest {
             // Re-use the same physical database and catalog, with a new table lifetime.
             fixture.coordinatorCatalog.dropTable(IDENTIFIER, true);
             fixture.conflictAndAmbiguousBeforeImageCannotPublish();
+            fixture.coordinatorCatalog.dropTable(IDENTIFIER, true);
+            fixture.largeDestinationOnlyMovesPreserveRowsAndReplay();
         } finally {
             fixture.closeCatalogs();
         }
@@ -224,6 +226,54 @@ class IcebergCdcPartitionMutationTest {
         table.refresh();
         assertThat(read(table, table.currentSnapshot().snapshotId())).containsExactlyInAnyOrder(other, moved);
         assertThat(read(table, base)).containsExactlyInAnyOrder(original, other);
+    }
+
+    /** Runs through the JDBC catalog's existing whole-metadata CAS qualification. */
+    private void largeDestinationOnlyMovesPreserveRowsAndReplay() throws IOException {
+        var table = create(PartitionSpec.builderFor(SCHEMA).identity("region").build());
+        table.updateProperties().set(org.apache.iceberg.TableProperties.DEFAULT_WRITE_METRICS_MODE, "none").commit();
+        Row keep = new Row(1, "source", 1);
+        Row original = new Row(2, "source", 2);
+        Row removed = new Row(3, "source", 3);
+        Row moved = new Row(2, "destination", 9);
+        Row added = new Row(4, "destination", 4);
+        Row transientRow = new Row(5, "source", 5);
+        List<Row> existingDestination = java.util.stream.IntStream.rangeClosed(1000, 101000)
+                .mapToObj(id -> new Row(id, "destination", id)).toList();
+        append(List.of(keep, original, removed));
+        append(existingDestination);
+        table.refresh();
+        long base = table.currentSnapshot().snapshotId();
+        var output = roundTrip(beginMerge());
+        byte[] fragment = stage(output,
+                change(original, CdcRowKind.UPDATE_BEFORE), change(moved, CdcRowKind.UPDATE_AFTER),
+                change(removed, CdcRowKind.DELETE),
+                change(added, CdcRowKind.INSERT), change(added, CdcRowKind.INSERT),
+                change(transientRow, CdcRowKind.INSERT), change(transientRow, CdcRowKind.DELETE));
+        table.refresh();
+        assertThat(table.currentSnapshot().snapshotId()).isEqualTo(base);
+        var initial = new ArrayList<>(existingDestination);
+        initial.addAll(List.of(keep, original, removed));
+        var expected = new ArrayList<>(existingDestination);
+        expected.addAll(List.of(keep, moved, added, added));
+        var commit = context(output, List.of(fragment), "partition-move", 0, 6);
+        metadata.finishDistributedWrite(SESSION, output, List.of(fragment), commit);
+        table.refresh();
+        long committed = table.currentSnapshot().snapshotId();
+        assertThat(table.currentSnapshot().parentId()).isEqualTo(base);
+        assertThat(sortedRows(read(table, base))).isEqualTo(sortedRows(initial));
+        assertThat(sortedRows(read(table, committed))).isEqualTo(sortedRows(expected));
+        var recovered = new IcebergMetadata(coordinatorCatalog, CATALOG);
+        recovered.finishDistributedWrite(SESSION, roundTrip(output), List.of(fragment), commit);
+        table.refresh();
+        assertThat(table.currentSnapshot().snapshotId()).isEqualTo(committed);
+        assertThat(sortedRows(read(table, committed))).isEqualTo(sortedRows(expected));
+    }
+
+    private static List<Row> sortedRows(List<Row> rows) {
+        return rows.stream().sorted(java.util.Comparator.comparingLong(Row::id)
+                .thenComparing(Row::region, java.util.Comparator.nullsFirst(java.util.Comparator.naturalOrder()))
+                .thenComparingInt(Row::value)).toList();
     }
 
     @Test

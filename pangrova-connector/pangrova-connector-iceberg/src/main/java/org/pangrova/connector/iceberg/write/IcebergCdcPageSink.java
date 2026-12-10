@@ -145,8 +145,13 @@ public final class IcebergCdcPageSink implements ConnectorCdcPageSink {
         var matches = new LinkedHashMap<List<Object>, List<Match>>();
         changes.forEach(change -> matches.computeIfAbsent(change.key(), ignored -> new ArrayList<>()));
         Map<String, DataFile> sourceFiles = new LinkedHashMap<>();
-        if (changes.stream().anyMatch(change -> change.after() == null)) {
-            loadMatches(matches, sourceFiles);
+        Set<List<Object>> removalKeys = changes.stream()
+                .filter(change -> change.after() == null)
+                .map(Change::key).collect(Collectors.toCollection(LinkedHashSet::new));
+        if (!removalKeys.isEmpty()) {
+            // Only a DELETE or UPDATE_BEFORE identifies an existing row. A positive image
+            // is an append, not an old-row lookup; include it if a later operation removes it.
+            loadMatches(matches, sourceFiles, removalKeys);
         }
         var deletions = applyChanges(matches);
         for (var entry : deletions.entrySet()) {
@@ -182,12 +187,13 @@ public final class IcebergCdcPageSink implements ConnectorCdcPageSink {
         return deletes;
     }
 
-    private void loadMatches(Map<List<Object>, List<Match>> matches, Map<String, DataFile> sourceFiles) {
+    private void loadMatches(Map<List<Object>, List<Match>> matches, Map<String, DataFile> sourceFiles,
+            Set<List<Object>> removalKeys) {
         if (handle.baseSnapshotId() == IcebergOutputTableHandle.NO_SNAPSHOT) return;
         var budget = new ScanBudget();
         IcebergManifestCompatibility.requireSelected(table, table.snapshot(handle.baseSnapshotId()));
         var scan = table.newScan().useSnapshot(handle.baseSnapshotId())
-                .filter(candidateFiles(matches.keySet()));
+                .filter(candidateFiles(removalKeys));
         try (var tasks = scan.planFiles()) {
             for (var task : tasks) {
                 if (Thread.currentThread().isInterrupted()) {
@@ -215,8 +221,9 @@ public final class IcebergCdcPageSink implements ConnectorCdcPageSink {
                             List<Object> key = schema.columns().stream().map(field -> row.getField(field.name()))
                                     .map(value -> value instanceof CharSequence chars ? chars.toString() : value)
                                     .toList();
-                            var candidates = matches.get(key);
-                            if (candidates != null) candidates.add(new Match(path, position, null));
+                            if (removalKeys.contains(key)) {
+                                matches.get(key).add(new Match(path, position, null));
+                            }
                         });
             }
         } catch (IOException failure) {

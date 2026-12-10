@@ -102,6 +102,55 @@ class IcebergCdcPartitionScanIntegrationTest {
         }
     }
 
+    @Test
+    void moveAndAppendDoNotRequireReadingExistingDestinationRows(@TempDir Path directory) throws Exception {
+        var hadoop = new Configuration();
+        hadoop.set("fs.file.impl", org.apache.hadoop.fs.RawLocalFileSystem.class.getName());
+        hadoop.setBoolean("fs.file.impl.disable.cache", true);
+        try (var catalog = new HadoopCatalog(hadoop, directory.toUri().toString())) {
+            catalog.createNamespace(Namespace.of("raw"));
+            var schema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()),
+                    Types.NestedField.optional(2, "region", Types.StringType.get()),
+                    Types.NestedField.optional(3, "group_id", Types.IntegerType.get()),
+                    Types.NestedField.required(4, "value", Types.IntegerType.get()));
+            var spec = PartitionSpec.builderFor(schema).identity("region").identity("group_id").build();
+            var table = catalog.createTable(TABLE, schema, spec,
+                    Map.of("format-version", "2", TableProperties.DEFAULT_WRITE_METRICS_MODE, "none"));
+            append(table, "x", 1, 1, 3);
+            append(table, "x", 2, 1000, UNRELATED_ROWS);
+            table.refresh();
+            long before = table.currentSnapshot().snapshotId();
+            var metadata = new IcebergMetadata(catalog, "lake");
+            var handle = metadata.getTableHandle(SESSION, new SchemaTableName("raw", "events"));
+            var output = metadata.beginCdcMerge(SESSION, handle);
+            byte[] fragment;
+            try (var sink = new IcebergPageSinkProvider(catalog).createCdcPageSink(
+                    ConnectorTransactionHandle.empty(), SESSION, output)) {
+                sink.appendRow(row(2, "x", 1, 2), CdcRowKind.UPDATE_BEFORE);
+                sink.appendRow(row(2, "x", 2, 9), CdcRowKind.UPDATE_AFTER);
+                sink.appendRow(row(3, "x", 1, 3), CdcRowKind.DELETE);
+                sink.appendRow(row(4, "x", 2, 4), CdcRowKind.INSERT);
+                sink.appendRow(row(4, "x", 2, 4), CdcRowKind.INSERT);
+                sink.appendRow(row(5, "x", 1, 5), CdcRowKind.INSERT);
+                sink.appendRow(row(5, "x", 1, 5), CdcRowKind.DELETE);
+                fragment = sink.finishWithMetadata();
+            }
+            table.refresh();
+            assertThat(table.currentSnapshot().snapshotId()).isEqualTo(before);
+            publishStaged(table, fragment);
+            try (var independent = new HadoopCatalog(hadoop, directory.toUri().toString())) {
+                var current = independent.loadTable(TABLE);
+                long selected = current.currentSnapshot().snapshotId();
+                assertThat(selected).isNotEqualTo(before);
+                assertThat(affected(current, before)).containsExactlyInAnyOrder("1:x:1:1", "2:x:1:2", "3:x:1:3");
+                assertThat(affected(current, selected))
+                        .containsExactlyInAnyOrder("1:x:1:1", "2:x:2:9", "4:x:2:4", "4:x:2:4");
+                assertUnrelated(current, before, UNRELATED_ROWS);
+                assertUnrelated(current, selected, UNRELATED_ROWS);
+            }
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"full", "none"})
     void completeRowsUseWholeFileMetricsWithoutChangingOriginalRowPositions(String metricsMode,
