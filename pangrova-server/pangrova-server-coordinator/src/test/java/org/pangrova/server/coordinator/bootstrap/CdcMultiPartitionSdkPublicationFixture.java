@@ -8,13 +8,17 @@ import org.apache.kafka.common.serialization.ByteArraySerializer;
 import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.coordinator.coordination.CoordinatorExecutionAuthority;
 import org.pangrova.coordinator.metadata.ConnectorWriteBindingFactory;
+import org.pangrova.coordinator.query.task.DefaultWriteCommitReconciler;
+import org.pangrova.coordinator.query.task.write.WriteCommitRecoveryService;
 import org.pangrova.coordinator.query.task.report.CanonicalTaskReportValidator;
 import org.pangrova.coordinator.streaming.CdcStreamExecution;
 import org.pangrova.coordinator.streaming.CdcTaskCompletionRegistry;
 import org.pangrova.coordinator.streaming.CdcTaskDispatchPort;
 import org.pangrova.coordinator.streaming.CdcTaskPlanner;
 import org.pangrova.coordinator.streaming.CdcWriteAuthority;
+import org.pangrova.coordinator.streaming.CdcWriteCommitCoordinator;
 import org.pangrova.coordinator.task.CoordinatorTaskTracker;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
@@ -29,6 +33,7 @@ import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAncho
 import org.pangrova.persistence.query.postgresql.state.JdbcQueryStateJournal;
 import org.pangrova.persistence.query.postgresql.transaction.JdbcCdcPreparedExecutionStore;
 import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
+import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitQuarantineStore;
 import org.pangrova.persistence.streaming.postgresql.JdbcStreamOffsetStore;
 import org.pangrova.persistence.streaming.postgresql.JdbcStreamStateStore;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
@@ -76,6 +81,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -96,17 +102,27 @@ final class CdcMultiPartitionSdkPublicationFixture {
     private CdcMultiPartitionSdkPublicationFixture() { }
 
     static void verify(PGSimpleDataSource db, Path directory, String kafka) throws Exception {
-        verify(db, kafka, paimon(db, directory), new BatchProfile(1, 5, false));
+        verify(db, kafka, paimon(db, directory), new BatchProfile(1, 5, false, false));
     }
 
     static void verifyShortPolls(PGSimpleDataSource db, Path directory, String kafka) throws Exception {
-        verify(db, kafka, paimon(db, directory), new BatchProfile(10, 4, true));
+        verify(db, kafka, paimon(db, directory), new BatchProfile(10, 4, true, false));
     }
 
     static void verifyIcebergShortPolls(PGSimpleDataSource db, Path directory, String kafka) throws Exception {
         var table = new IcebergCdcSdkTestTable(CATALOG, directory, db.getURL(), db.getUser(),
                 db.getPassword() == null ? "" : db.getPassword());
-        verify(db, kafka, table, new BatchProfile(10, 4, true));
+        verify(db, kafka, table, new BatchProfile(10, 4, true, false));
+    }
+
+    static void verifyLocalShortPolls(PGSimpleDataSource db, Path directory, String kafka) throws Exception {
+        verify(db, kafka, paimon(db, directory), new BatchProfile(10, 4, true, true));
+    }
+
+    static void verifyLocalIcebergShortPolls(PGSimpleDataSource db, Path directory, String kafka) throws Exception {
+        var table = new IcebergCdcSdkTestTable(CATALOG, directory, db.getURL(), db.getUser(),
+                db.getPassword() == null ? "" : db.getPassword());
+        verify(db, kafka, table, new BatchProfile(10, 4, true, true));
     }
 
     private static CdcSdkTestTable paimon(PGSimpleDataSource db, Path directory) {
@@ -114,7 +130,7 @@ final class CdcMultiPartitionSdkPublicationFixture {
                 db.getPassword() == null ? "" : db.getPassword());
     }
 
-    private record BatchProfile(int workerRecords, int expectedFragments, boolean shortSourcePolls) { }
+    private record BatchProfile(int workerRecords, int expectedFragments, boolean shortSourcePolls, boolean local) { }
 
     private static void verify(PGSimpleDataSource db, String kafka, CdcSdkTestTable table, BatchProfile profile)
             throws Exception {
@@ -200,7 +216,9 @@ final class CdcMultiPartitionSdkPublicationFixture {
             var second = tasks.tasks().get(1).getCdcIngest().getRanges(0);
             assertThat(first.getPartition()).isEqualTo(second.getPartition());
             assertThat(first.getEndOffset()).isEqualTo(second.getStartOffset());
-            execute(context, stores, new Planned(anchor, write, tasks, expectedEnds));
+            var planned = new Planned(anchor, write, tasks, expectedEnds);
+            if (context.profile().local()) executeLocal(context, stores, planned);
+            else execute(context, stores, planned);
         } finally {
             leases.release(leader.leaseKey(), leader.holderId(), leader.epoch());
         }
@@ -222,6 +240,50 @@ final class CdcMultiPartitionSdkPublicationFixture {
         assertThat(write.writeBinding()).isEqualTo(ConnectorWriteBindingFactory.create(
                 context.coordinator(), write.outputHandle()));
         return write;
+    }
+
+    private static void executeLocal(Context context, Stores stores, Planned planned) throws Exception {
+        var anchor = planned.anchor();
+        try (var authority = new CoordinatorExecutionAuthority(stores.anchors(), anchor.ownerId(),
+                anchor.ownerIncarnation(), Duration.ofMinutes(5))) {
+            var quarantine = new JdbcWriteCommitQuarantineStore(context.db());
+            var recovery = new WriteCommitRecoveryService(stores.writes(), new DefaultWriteCommitReconciler(
+                    stores.writes(), name -> CATALOG.equals(name) ? context.coordinator() : null), quarantine);
+            var executor = new LocalCdcBatchExecutor(stores.writes(), authority, recovery, quarantine,
+                    CdcRecordConverterRegistry.discover(CdcMultiPartitionSdkPublicationFixture.class.getClassLoader()));
+            var admitted = new AtomicReference<WriteCommitEntry>();
+            CdcWriteCommitCoordinator.Publisher publisher = intent -> {
+                assertThat(stores.writes().getEntry(intent.queryId()).orElseThrow().state())
+                        .isEqualTo(WriteCommitState.PENDING);
+                var metadata = context.coordinator().getMetadata(SESSION);
+                var publication = metadata.requiresPublicationClaim()
+                        ? stores.writes().publicationContext(intent, anchor.fencingToken())
+                        : intent.commitContext();
+                metadata.finishDistributedWrite(SESSION, planned.write().outputHandle(), intent.fragments(),
+                        publication);
+                admitted.set(intent);
+            };
+            executor.execute(context.stream(), context.coordinator(), SESSION, context.observer(), planned.write(),
+                    planned.tasks(), anchor, () -> false, () -> assertThat(
+                            authority.backend().current(anchor.executionId())).contains(anchor), publisher,
+                    (source, fingerprint) -> assertThat(stores.offsets().acknowledgeCommitted(
+                            context.stream(), fingerprint)).isEqualTo(planned.expectedEnds()), Optional.empty());
+            var committed = admitted.get();
+            assertThat(stores.writes().isCommitted(committed.queryId())).isTrue();
+            var recovered = new JdbcWriteCommitJournal(context.db()).findCdcCheckpoint(context.stream().tenantId(),
+                    context.stream().streamName(), context.stream().checkpointId()).orElseThrow();
+            assertThat(recovered.commitFingerprint()).isEqualTo(committed.commitFingerprint());
+            assertThat(new JdbcStreamOffsetStore(context.db()).acknowledgeCommitted(context.stream(),
+                    recovered.commitFingerprint())).isEqualTo(planned.expectedEnds());
+            long selected = context.table().publishedSnapshot(committed.commitFingerprint()).orElseThrow();
+            assertThat(context.table().rows(context.base())).containsExactlyInAnyOrder("1:x:4", "2:x:8");
+            assertThat(context.table().rows(selected)).containsExactlyInAnyOrder(
+                    "1:x:4", "2:x:8", "3:q:3", "4:q:4", "5:q:5", "6:q:6");
+            stores.writes().acknowledgeNoDeferredWork(committed.commitFingerprint());
+            JournaledCdcRuntime.retireLocalCompletion(anchor, authority);
+            assertThat(stores.anchors().isQueryRetired(anchor.executionId())).isTrue();
+            assertThat(committed.fragments()).hasSize(context.profile().expectedFragments());
+        }
     }
 
     private static void execute(Context context, Stores stores, Planned planned) throws Exception {

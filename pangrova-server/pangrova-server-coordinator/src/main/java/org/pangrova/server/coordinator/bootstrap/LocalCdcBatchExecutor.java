@@ -18,9 +18,11 @@ import org.pangrova.persistence.query.api.commit.WriteCommitJournal;
 import org.pangrova.persistence.query.api.transaction.WriteCommitQuarantineStore;
 import org.pangrova.security.api.enums.Privilege;
 import org.pangrova.security.api.exception.AccessDeniedException;
+import org.pangrova.streaming.api.cdc.CdcEnvelope;
 import org.pangrova.streaming.api.checkpoint.StreamState;
 import org.pangrova.streaming.api.source.CdcSourceReader;
 import org.pangrova.streaming.cdc.BoundCdcPageSinkWriter;
+import org.pangrova.streaming.cdc.CdcRangeBatchWriter;
 import org.pangrova.streaming.cdc.CdcRangeIngestSpec;
 import org.pangrova.streaming.cdc.CdcRangeIngestor;
 import org.pangrova.streaming.cdc.CdcRecordConverterRegistry;
@@ -28,6 +30,7 @@ import org.pangrova.streaming.cdc.CdcTaskRange;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.function.BooleanSupplier;
@@ -63,6 +66,25 @@ final class LocalCdcBatchExecutor {
         var converter = converters.get(stream.sourceFormat());
         var writer = new BoundCdcPageSinkWriter(catalog.getPageSinkProvider(), session, writePlan.outputHandle());
         var allowed = CdcWriteAuthority.privileges(stream);
+        // Preserve the ordinary append sink's bounded short-poll grouping while keeping
+        // the same operation validation before staging every decoded batch.
+        var validatedWriter = new CdcRangeBatchWriter() {
+            @Override
+            public List<byte[]> writeBatch(List<CdcEnvelope> envelopes) {
+                envelopes.forEach(envelope -> {
+                    Privilege operation = Privilege.valueOf(envelope.operation().name());
+                    if (!allowed.contains(operation)) {
+                        throw new AccessDeniedException("CDC stream is not authorized for " + operation);
+                    }
+                });
+                return writer.writeBatch(envelopes);
+            }
+
+            @Override
+            public boolean coalescesShortPolls() {
+                return writer.coalescesShortPolls();
+            }
+        };
         var fragments = new ArrayList<byte[]>();
         var evidence = new ArrayList<RangeEvidence>();
         for (var task : plan.tasks()) {
@@ -74,15 +96,8 @@ final class LocalCdcBatchExecutor {
                     org.pangrova.streaming.api.source.CdcBufferBudget.forJvmHeap(
                             task.getResourceGrant().getJvmHeapBytes()));
             // Only private files are staged here. Check durable ownership again before recording the intent.
-            var ingested = new CdcRangeIngestor(spec, reader, converter, envelopes -> {
-                envelopes.forEach(envelope -> {
-                    Privilege operation = Privilege.valueOf(envelope.operation().name());
-                    if (!allowed.contains(operation)) {
-                        throw new AccessDeniedException("CDC stream is not authorized for " + operation);
-                    }
-                });
-                return writer.writeBatch(envelopes);
-            }, () -> Thread.currentThread().isInterrupted() || stagingCancelled.getAsBoolean()
+            var ingested = new CdcRangeIngestor(spec, reader, converter, validatedWriter,
+                    () -> Thread.currentThread().isInterrupted() || stagingCancelled.getAsBoolean()
                     || System.currentTimeMillis() >= task.getDeadlineEpochMs())
                     .ingest(writer.requiresSingleRange());
             fragments.addAll(ingested.commitFragments());

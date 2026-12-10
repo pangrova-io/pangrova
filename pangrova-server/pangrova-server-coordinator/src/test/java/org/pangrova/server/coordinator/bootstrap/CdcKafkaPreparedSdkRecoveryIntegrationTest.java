@@ -58,6 +58,18 @@ class CdcKafkaPreparedSdkRecoveryIntegrationTest extends ContainerTestBase {
                 directory, KAFKA.getBootstrapServers());
     }
 
+    @Test
+    void localPaimonShortPollsKeepOriginalBoundedPublicationAndOffsets(@TempDir Path directory) throws Exception {
+        CdcMultiPartitionSdkPublicationFixture.verifyLocalShortPolls((PGSimpleDataSource) MigratedPostgres.create(),
+                directory, KAFKA.getBootstrapServers());
+    }
+
+    @Test
+    void localIcebergShortPollsKeepOriginalBoundedPublicationAndOffsets(@TempDir Path directory) throws Exception {
+        CdcMultiPartitionSdkPublicationFixture.verifyLocalIcebergShortPolls(
+                (PGSimpleDataSource) MigratedPostgres.create(), directory, KAFKA.getBootstrapServers());
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void recoverIcebergCommittedKafkaMergeAfterOriginalWorkerReleasesCatalog(boolean published, @TempDir Path directory)
