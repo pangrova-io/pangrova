@@ -14,6 +14,8 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.util.List;
+import java.util.LinkedHashMap;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -31,6 +33,26 @@ class PaimonExactValueCoercionTest {
         var needsExplicitRounding = TypedRow.builder().putRaw("amount", new BigDecimal("12.345")).build();
         assertThatThrownBy(() -> converter.convert(needsExplicitRounding))
                 .isInstanceOf(ArithmeticException.class).hasMessageContaining("explicit scale conversion");
+    }
+
+    @Test
+    void mapKeyNarrowingCannotSilentlyOverwriteAnEntryWithNullValue() {
+        var converter = new PaimonRowConverter(new RowType(List.of(
+                new DataField(0, "weights", DataTypes.MAP(DataTypes.FLOAT(), DataTypes.STRING())))));
+        Map<Double, String> input = new LinkedHashMap<>();
+        input.put(16_777_216d, null);
+        input.put(16_777_217d, "distinct");
+        assertThatThrownBy(() -> converter.convert(TypedRow.builder().putRaw("weights", input).build()))
+                .isInstanceOf(org.pangrova.connector.api.exception.ConnectorException.class)
+                .hasMessageContaining("Distinct source MAP keys").hasMessageContaining("weights");
+        input.remove(16_777_217d);
+        input.put(16_777_218d, "distinct");
+        var converted = converter.convert(TypedRow.builder().putRaw("weights", input).build()).getMap(0);
+        assertThat(converted.size()).isEqualTo(2);
+        assertThat(converted.keyArray().getFloat(0)).isEqualTo(16_777_216f);
+        assertThat(converted.valueArray().isNullAt(0)).isTrue();
+        assertThat(converted.keyArray().getFloat(1)).isEqualTo(16_777_218f);
+        assertThat(converted.valueArray().getString(1).toString()).isEqualTo("distinct");
     }
 
     @Test

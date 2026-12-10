@@ -2,6 +2,8 @@ package org.pangrova.coordinator.streaming;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 import org.postgresql.ds.PGSimpleDataSource;
@@ -87,5 +89,19 @@ class CdcKafkaPublicationIntegrationTest extends ContainerTestBase {
     void officialCanalCalendarKafkaPublishesIcebergAndRecoversCheckpoint() throws Exception {
         CdcCanalCalendarPublicationIntegrationTest.verifyIceberg((PGSimpleDataSource) MigratedPostgres.create(),
                 warehouse, Optional.of(KAFKA.getBootstrapServers()));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void officialFloatMapKafkaTransactionRequiresDistinctTargetPaimonKeys(boolean reject) throws Exception {
+        CdcFloatMapPublicationIntegrationTest.verifyPaimon((PGSimpleDataSource) MigratedPostgres.create(),
+                warehouse, Optional.of(KAFKA.getBootstrapServers()), reject);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void officialFloatMapKafkaTransactionRequiresDistinctTargetIcebergKeys(boolean reject) throws Exception {
+        CdcFloatMapPublicationIntegrationTest.verifyIceberg((PGSimpleDataSource) MigratedPostgres.create(),
+                warehouse, Optional.of(KAFKA.getBootstrapServers()), reject);
     }
 }

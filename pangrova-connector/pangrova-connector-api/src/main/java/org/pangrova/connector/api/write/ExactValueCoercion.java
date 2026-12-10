@@ -5,6 +5,7 @@ import org.pangrova.common.enums.PangrovaErrorCode;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.util.Map;
 
 /**
  * Represents an incoming value inside a declared column domain, or refuses to.
@@ -19,6 +20,15 @@ import java.math.BigInteger;
 public final class ExactValueCoercion {
 
     private ExactValueCoercion() {
+    }
+
+    /** Preserve distinct source entries even when narrowing their keys to the target map domain. */
+    public static void putUniqueMapEntry(Map<Object, Object> target, Object key, Object value, String column) {
+        if (target.containsKey(key)) {
+            throw new ConnectorException(PangrovaErrorCode.CONNECTOR_WRITE_ERROR,
+                    "Distinct source MAP keys become equal in column " + column);
+        }
+        target.put(key, value);
     }
 
     /** The value as an {@code INTEGER}, refusing a fraction or a magnitude the domain cannot hold. */

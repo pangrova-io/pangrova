@@ -119,8 +119,9 @@ public final class PaimonRowConverter {
         Map<?, ?> entries = (Map<?, ?>) value;
         Map<Object, Object> converted = new LinkedHashMap<>(entries.size());
         for (Map.Entry<?, ?> entry : entries.entrySet()) {
-            converted.put(convertValue(entry.getKey(), type.getKeyType(), column + "[key]"),
-                    convertValue(entry.getValue(), type.getValueType(), column + "[value]"));
+            ExactValueCoercion.putUniqueMapEntry(converted,
+                    convertValue(entry.getKey(), type.getKeyType(), column + "[key]"),
+                    convertValue(entry.getValue(), type.getValueType(), column + "[value]"), column);
         }
         return new GenericMap(converted);
     }

@@ -124,6 +124,23 @@ class IcebergValueCoercionTest {
     }
 
     @Test
+    void mapKeyNarrowingCannotSilentlyOverwriteAnEntryWithNullValue() {
+        var type = Types.MapType.ofOptional(1, 2, Types.FloatType.get(), Types.StringType.get());
+        Map<Double, String> input = new LinkedHashMap<>();
+        input.put(16_777_216d, null);
+        input.put(16_777_217d, "distinct");
+        assertThatThrownBy(() -> IcebergValueCoercion.coerceValue(input, type, "weights"))
+                .isInstanceOf(org.pangrova.connector.api.exception.ConnectorException.class)
+                .hasMessageContaining("Distinct source MAP keys").hasMessageContaining("weights");
+        input.remove(16_777_217d);
+        input.put(16_777_218d, "distinct");
+        Map<?, ?> converted = (Map<?, ?>) IcebergValueCoercion.coerceValue(input, type, "weights");
+        assertThat(converted).hasSize(2);
+        assertThat(converted.get(16_777_216f)).isNull();
+        assertThat(converted.get(16_777_218f)).isEqualTo("distinct");
+    }
+
+    @Test
     void namedAndPositionalStructsTreatAbsentFieldsAsNull() {
         Types.StructType type = Types.StructType.of(
                 Types.NestedField.optional(1, "id", Types.LongType.get()),

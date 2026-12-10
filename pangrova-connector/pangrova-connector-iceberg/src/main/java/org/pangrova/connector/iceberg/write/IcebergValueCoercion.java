@@ -175,7 +175,7 @@ final class IcebergValueCoercion {
         for (Map.Entry<?, ?> entry : rawMap.entrySet()) {
             Object coercedKey = coerceValue(entry.getKey(), keyType, column + "[key]");
             Object coercedVal = coerceValue(entry.getValue(), valueType, column + "[value]");
-            coerced.put(coercedKey, coercedVal);
+            ExactValueCoercion.putUniqueMapEntry(coerced, coercedKey, coercedVal, column);
         }
         return coerced;
     }

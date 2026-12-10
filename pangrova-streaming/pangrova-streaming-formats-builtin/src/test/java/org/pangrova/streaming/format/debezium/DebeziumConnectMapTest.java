@@ -63,6 +63,36 @@ class DebeziumConnectMapTest {
         return encode(row, null, new Struct(row).put("id", id).put("weights", weights), "c", "BASE64");
     }
 
+    @Test
+    void officialDoubleMapKeepsDistinctKeysBeforeTargetNarrowing() {
+        var good = decode(floatMapPublicationMessage(2L));
+        var collidingAtDestination = decode(floatMapPublicationMessage(4L));
+        Map<?, ?> source = (Map<?, ?>) collidingAtDestination.after().get("weights");
+        assertThat(source).hasSize(2);
+        assertThat(source.keySet()).allSatisfy(key -> assertThat(key).isInstanceOf(Number.class));
+        assertThat(source.entrySet()).anySatisfy(entry -> {
+            assertThat(((Number) entry.getKey()).doubleValue()).isEqualTo(16_777_216d);
+            assertThat(entry.getValue()).isNull();
+        }).anySatisfy(entry -> {
+            assertThat(((Number) entry.getKey()).doubleValue()).isEqualTo(16_777_217d);
+            assertThat(entry.getValue()).isEqualTo("distinct");
+        });
+        assertThat((Map<?, ?>) good.after().get("weights")).hasSize(2);
+    }
+
+    /** Producer-side DOUBLE keys remain distinct until the destination's FLOAT conversion. */
+    static byte[] floatMapPublicationMessage(long id) {
+        Schema row = SchemaBuilder.struct().optional().field("id", Schema.INT64_SCHEMA)
+                .field("weights", SchemaBuilder.map(Schema.FLOAT64_SCHEMA, Schema.OPTIONAL_STRING_SCHEMA)
+                        .optional().build()).build();
+        var weights = new LinkedHashMap<Double, String>();
+        if (id != 3L) {
+            weights.put(16_777_216d, null);
+            weights.put(id == 4L ? 16_777_217d : 16_777_218d, "distinct");
+        }
+        return encode(row, null, new Struct(row).put("id", id).put("weights", weights), "c", "BASE64");
+    }
+
     private static Map<Integer, Struct> nestedMap(Schema schema, BigDecimal amount) {
         var weights = new LinkedHashMap<Integer, Struct>();
         weights.put(4, new Struct(schema).put("amount", amount).put("valid", true));
