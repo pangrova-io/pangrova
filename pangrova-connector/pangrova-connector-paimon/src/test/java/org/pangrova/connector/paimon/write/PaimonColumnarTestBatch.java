@@ -3,6 +3,8 @@ package org.pangrova.connector.paimon.write;
 import org.pangrova.batch.arrow.ColumnarBatch;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.vector.BigIntVector;
+import org.apache.arrow.vector.Float4Vector;
+import org.apache.arrow.vector.Float8Vector;
 import org.apache.arrow.vector.DateDayVector;
 import org.apache.arrow.vector.DecimalVector;
 import org.apache.arrow.vector.TimeMilliVector;
@@ -16,6 +18,7 @@ import org.apache.arrow.vector.complex.StructVector;
 import org.apache.arrow.vector.ipc.ArrowStreamWriter;
 import org.apache.arrow.vector.types.DateUnit;
 import org.apache.arrow.vector.types.TimeUnit;
+import org.apache.arrow.vector.types.FloatingPointPrecision;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
@@ -76,6 +79,31 @@ final class PaimonColumnarTestBatch {
             bytes = output.toByteArray();
         }
         return ColumnarBatch.open(ByteBuffer.wrap(bytes), allocator, 1, 4);
+    }
+
+    static ColumnarBatch openBinaryIntegers(BufferAllocator allocator, double[] doubles, float[] floats)
+            throws IOException {
+        Schema schema = new Schema(List.of(field("id", new ArrowType.Int(64, true)),
+                field("double_value", new ArrowType.FloatingPoint(FloatingPointPrecision.DOUBLE)),
+                field("float_value", new ArrowType.FloatingPoint(FloatingPointPrecision.SINGLE))));
+        byte[] bytes;
+        try (var root = VectorSchemaRoot.create(schema, allocator);
+                var output = new ByteArrayOutputStream()) {
+            root.allocateNew();
+            for (int row = 0; row < doubles.length; row++) {
+                ((BigIntVector) root.getVector("id")).setSafe(row, row + 1L);
+                ((Float8Vector) root.getVector("double_value")).setSafe(row, doubles[row]);
+                ((Float4Vector) root.getVector("float_value")).setSafe(row, floats[row]);
+            }
+            root.setRowCount(doubles.length);
+            try (var writer = new ArrowStreamWriter(root, null, output)) {
+                writer.start();
+                writer.writeBatch();
+                writer.end();
+            }
+            bytes = output.toByteArray();
+        }
+        return ColumnarBatch.open(ByteBuffer.wrap(bytes), allocator, doubles.length, 3);
     }
 
     private static Schema schema() {

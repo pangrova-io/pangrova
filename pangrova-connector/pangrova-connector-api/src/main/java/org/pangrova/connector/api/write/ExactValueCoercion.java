@@ -19,6 +19,8 @@ import java.util.Map;
  */
 public final class ExactValueCoercion {
 
+    private static final double LONG_EXCLUSIVE_UPPER_BOUND = 0x1.0p63;
+
     private ExactValueCoercion() {
     }
 
@@ -118,10 +120,14 @@ public final class ExactValueCoercion {
             throw refused(column, domain, value);
         }
         double asDouble = number.doubleValue();
-        if (!Double.isFinite(asDouble) || asDouble != Math.rint(asDouble)) {
+        // Do not pass a binary floating-point integer through its shortest
+        // decimal text representation: that representation may be a different integer.
+        // Guard the binary bounds before casting (2^63 is outside signed BIGINT).
+        if (!Double.isFinite(asDouble) || asDouble != Math.rint(asDouble)
+                || asDouble < -LONG_EXCLUSIVE_UPPER_BOUND || asDouble >= LONG_EXCLUSIVE_UPPER_BOUND) {
             throw refused(column, domain, value);
         }
-        return BigDecimal.valueOf(asDouble).toBigInteger();
+        return BigInteger.valueOf((long) asDouble);
     }
 
     private static long fit(BigInteger value, String column, String domain, int magnitudeBits) {

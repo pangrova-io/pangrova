@@ -60,6 +60,18 @@ class ExactValueCoercionTest {
         assertThat(ExactValueCoercion.toLong(Long.MIN_VALUE, "n")).isEqualTo(Long.MIN_VALUE);
     }
 
+    @Test
+    void exactBinaryFloatingIntegersDoNotRoundThroughDecimalText() {
+        assertThat(ExactValueCoercion.toLong(0x1.0p62, "n")).isEqualTo(1L << 62);
+        assertThat(ExactValueCoercion.toLong(-0x1.0p62f, "n")).isEqualTo(-(1L << 62));
+        assertThat(ExactValueCoercion.toLong(Math.nextDown(0x1.0p63), "n")).isEqualTo(Long.MAX_VALUE - 1023L);
+        assertThat(ExactValueCoercion.toLong(-0x1.0p63, "n")).isEqualTo(Long.MIN_VALUE);
+        assertThatThrownBy(() -> ExactValueCoercion.toLong(0x1.0p63, "n"))
+                .isInstanceOf(ConnectorException.class).hasMessageContaining("n");
+        assertThatThrownBy(() -> ExactValueCoercion.toLong(Math.nextDown(-0x1.0p63), "n"))
+                .isInstanceOf(ConnectorException.class).hasMessageContaining("n");
+    }
+
     /** A declared single-precision column loses precision by definition; only overflow is a refusal. */
     @Test
     void aFloatingDomainRefusesOnlyAnUnrepresentableMagnitude() {

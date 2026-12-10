@@ -90,6 +90,55 @@ class PaimonColumnarPageSinkTest {
     }
 
     @Test
+    void binaryFloatingIntegersReachTheExactPublishedBigintValues() throws Exception {
+        var schema = Schema.newBuilder().column("id", DataTypes.BIGINT().notNull())
+                .column("double_value", DataTypes.BIGINT()).column("float_value", DataTypes.BIGINT())
+                .primaryKey("id").option("bucket", "1").option("file.format", "parquet").build();
+        var identity = Identifier.create("db", "table");
+        catalog.createTable(identity, schema, false);
+        var table = catalog.getTable(identity);
+        var output = output(table, "APPEND");
+        try (var staged = sink(table, output); var allocator = new RootAllocator()) {
+            try (var batch = PaimonColumnarTestBatch.openBinaryIntegers(allocator,
+                    new double[]{0x1.0p62, Math.nextDown(0x1.0p63), -0x1.0p63},
+                    new float[]{-0x1.0p62f, Math.nextDown(0x1.0p63f), -0x1.0p63f})) {
+                assertThat(batch.value(0, 1)).isEqualTo(0x1.0p62);
+                assertThat(batch.value(0, 2)).isEqualTo(-0x1.0p62f);
+                staged.appendColumnarBatch(batch);
+            }
+            assertThat(allocator.getAllocatedMemory()).isZero();
+            commit(table, staged.finishWithMetadata(), output, "APPEND");
+        }
+        var options = new Options();
+        options.setString("warehouse", warehouse.resolve("catalog").toString());
+        try (var independent = CatalogFactory.createCatalog(CatalogContext.create(options))) {
+            var published = (FileStoreTable) independent.getTable(identity);
+            long original = published.latestSnapshot().orElseThrow().id();
+            var rows = readRows(published);
+            assertThat(rows).hasSize(3);
+            assertThat(rows.get(0).getLong(1)).isEqualTo(1L << 62);
+            assertThat(rows.get(0).getLong(2)).isEqualTo(-(1L << 62));
+            assertThat(rows.get(1).getLong(1)).isEqualTo(Long.MAX_VALUE - 1023L);
+            assertThat(rows.get(1).getLong(2)).isEqualTo(Long.MAX_VALUE - (1L << 39) + 1L);
+            assertThat(rows.get(2).getLong(1)).isEqualTo(Long.MIN_VALUE);
+            assertThat(rows.get(2).getLong(2)).isEqualTo(Long.MIN_VALUE);
+            var next = output(published, "APPEND");
+            try (var staged = sink(published, next); var allocator = new RootAllocator()) {
+                try (var invalid = PaimonColumnarTestBatch.openBinaryIntegers(allocator,
+                        new double[]{0x1.0p63}, new float[]{1.0f})) {
+                    assertThatThrownBy(() -> staged.appendColumnarBatch(invalid))
+                            .isInstanceOf(ConnectorException.class);
+                    staged.abort();
+                }
+                assertThat(allocator.getAllocatedMemory()).isZero();
+                assertThat(staged.finishWithMetadata()).isEmpty();
+            }
+            assertThat(((FileStoreTable) independent.getTable(identity)).latestSnapshot().orElseThrow().id())
+                    .isEqualTo(original);
+        }
+    }
+
+    @Test
     void writesExactDecimalAndTemporalValuesFromArrowAndTypedRows() throws Exception {
         var schema = Schema.newBuilder().column("id", DataTypes.BIGINT().notNull())
                 .column("amount", DataTypes.DECIMAL(24, 2)).column("day", DataTypes.DATE())

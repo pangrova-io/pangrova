@@ -107,6 +107,59 @@ class IcebergColumnarPageSinkTest {
     }
 
     @Test
+    void binaryFloatingIntegersReachTheExactPublishedBigintValues() throws Exception {
+        var schema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()),
+                Types.NestedField.optional(2, "double_value", Types.LongType.get()),
+                Types.NestedField.optional(3, "float_value", Types.LongType.get()));
+        var tables = new HadoopTables(new Configuration());
+        String location = warehouse.resolve("binary_integrals").toString();
+        Table table = tables.create(schema, PartitionSpec.unpartitioned(), location);
+        byte[] metadata;
+        try (var staged = sink(table, false); var allocator = new RootAllocator()) {
+            try (var batch = IcebergColumnarTestBatch.openBinaryIntegers(allocator,
+                    new double[]{0x1.0p62, Math.nextDown(0x1.0p63), -0x1.0p63},
+                    new float[]{-0x1.0p62f, Math.nextDown(0x1.0p63f), -0x1.0p63f})) {
+                assertThat(batch.value(0, 1)).isEqualTo(0x1.0p62);
+                assertThat(batch.value(0, 2)).isEqualTo(-0x1.0p62f);
+                staged.appendColumnarBatch(batch);
+            }
+            assertThat(allocator.getAllocatedMemory()).isZero();
+            metadata = staged.finishWithMetadata();
+        }
+        assertThat(table.currentSnapshot()).isNull();
+        var append = table.newAppend();
+        for (JsonNode file : new ObjectMapper().readTree(metadata)) {
+            append.appendFile((DataFile) ContentFileParser.fromJson(file, table.specs()));
+        }
+        append.commit();
+        var reopened = new HadoopTables(new Configuration()).load(location);
+        long original = reopened.currentSnapshot().snapshotId();
+        try (var reader = IcebergGenerics.read(reopened).useSnapshot(original).build()) {
+            Map<Long, List<Long>> values = new java.util.HashMap<>();
+            for (var row : reader) {
+                values.put((Long) row.getField("id"), List.of((Long) row.getField("double_value"),
+                        (Long) row.getField("float_value")));
+            }
+            assertThat(values).containsExactlyInAnyOrderEntriesOf(Map.of(
+                    1L, List.of(1L << 62, -(1L << 62)),
+                    2L, List.of(Long.MAX_VALUE - 1023L, Long.MAX_VALUE - (1L << 39) + 1L),
+                    3L, List.of(Long.MIN_VALUE, Long.MIN_VALUE)));
+        }
+        try (var staged = sink(reopened, false); var allocator = new RootAllocator()) {
+            try (var invalid = IcebergColumnarTestBatch.openBinaryIntegers(allocator,
+                    new double[]{0x1.0p63}, new float[]{1.0f})) {
+                assertThatThrownBy(() -> staged.appendColumnarBatch(invalid))
+                        .isInstanceOf(org.pangrova.connector.api.exception.ConnectorException.class);
+                staged.abort();
+            }
+            assertThat(allocator.getAllocatedMemory()).isZero();
+            assertThat(staged.finishWithMetadata()).isEmpty();
+        }
+        assertThat(new HadoopTables(new Configuration()).load(location).currentSnapshot().snapshotId())
+                .isEqualTo(original);
+    }
+
+    @Test
     void writesExactArrowAndTextTimeAtOfficialSdkMicrosecondPrecision() throws Exception {
         var schema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()),
                 Types.NestedField.optional(2, "clock_milli", Types.TimeType.get()),
