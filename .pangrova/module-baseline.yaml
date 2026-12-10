@@ -3777,6 +3777,7 @@ artifacts:
   pangrova-protocol:
     path: pangrova-protocol
     mainPackages:
+      - org.pangrova.protocol.arrow
       - org.pangrova.protocol.capability
       - org.pangrova.protocol.capability.inventory
       - org.pangrova.protocol.catalog
@@ -3841,6 +3842,7 @@ artifacts:
         - pangrova-types
     exportedPackages:
       - org.pangrova.protocol
+      - org.pangrova.protocol.arrow
       - org.pangrova.protocol.capability
       - org.pangrova.protocol.capability.inventory
       - org.pangrova.protocol.catalog
@@ -5538,6 +5540,7 @@ artifacts:
     exportedPackages:
       - org.pangrova.transport.client
       - org.pangrova.transport.client.exception
+      - org.pangrova.transport.client.ipc
       - org.pangrova.transport.client.result
       - org.pangrova.transport.client.schema
       - org.pangrova.transport.client.schema.enums
