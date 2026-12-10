@@ -291,6 +291,10 @@ RECLUSTER TABLE prod.analytics.events;
 
 **Partition filtering (qualified Iceberg v2 shapes):**
 
+An admitted whole Parquet file may store its identity partition column only in
+the selected snapshot's partition metadata. RECLUSTER restores that value by
+the Iceberg field ID before sorting and writing the replacement file.
+
 The connector admits exact constraints on current identity partition columns:
 typed equality, `IS NULL`, and ordered integer, long, date, decimal or
 timezone-free microsecond TIMESTAMP bounds (`<`, `<=`, `>`, `>=`, or `BETWEEN`).

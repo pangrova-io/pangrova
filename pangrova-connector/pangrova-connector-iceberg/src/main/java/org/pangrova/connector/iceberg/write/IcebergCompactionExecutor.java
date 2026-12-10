@@ -62,7 +62,6 @@ public final class IcebergCompactionExecutor {
 
     private static final Logger LOG = LoggerFactory.getLogger(IcebergCompactionExecutor.class);
 
-    private static final LongPredicate NO_DELETES = position -> false;
     private static final Schema POS_DELETE_SCHEMA = new Schema(
             Types.NestedField.required(2147483546, "file_path", Types.StringType.get()),
             Types.NestedField.required(2147483545, "pos", Types.LongType.get()));
@@ -123,12 +122,15 @@ public final class IcebergCompactionExecutor {
         long expected = 0;
         for (var task : group) {
             requireActive.run();
-            long observed = IcebergCompactionRows.scan(table, table.schema(), task, NO_DELETES,
-                    (row, position) -> rows.add(row), true, requireActive);
-            if (observed != task.file().recordCount()) {
+            // The selected whole-file Parquet cohort can have identity fields
+            // supplied by its original manifest. Reuse the SDK exact-row reader
+            // used by COMPACT rather than a physical projection without constants.
+            var observed = IcebergCompactionRows.readExactDeleteEffect(table, task, rows::add, requireActive);
+            if (observed.physicalRows() != task.file().recordCount()
+                    || observed.survivingRows() != task.file().recordCount()) {
                 throw new IllegalStateException("RECLUSTER source scan differs from original row count");
             }
-            expected = Math.addExact(expected, observed);
+            expected = Math.addExact(expected, observed.physicalRows());
         }
         return expected;
     }
