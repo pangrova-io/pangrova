@@ -81,28 +81,58 @@ final class JdbcDatasetPhysicalManifestIntakes {
                 || after.retainedBytes() > DatasetPhysicalManifest.MAX_ROOT_BYTES) {
             throw new IllegalStateException("Physical Dataset intake exceeds its configured budget");
         }
+        insertMembers(connection, claim.buildId(), segment.members());
+        update(connection, claim, after, false, now);
+    }
+
+    /**
+     * Send the already bounded intake segment as one fixed SQL statement. Parallel typed arrays
+     * preserve the row fields and the original transaction, exact member count and unique constraints.
+     */
+    private static void insertMembers(Connection connection, String buildId, List<StagedMember> members)
+            throws SQLException {
+        int count = members.size();
+        String[] ids = new String[count];
+        String[] domains = new String[count];
+        String[] keys = new String[count];
+        String[] revisions = new String[count];
+        String[] objects = new String[count];
+        String[] descriptors = new String[count];
+        String[] digests = new String[count];
+        long[] retained = new long[count];
+        for (int index = 0; index < count; index++) {
+            var entry = members.get(index);
+            var member = entry.member();
+            ids[index] = member.memberId();
+            domains[index] = entry.locator().domain().name();
+            keys[index] = entry.locator().key();
+            revisions[index] = entry.locator().revision();
+            objects[index] = member.split().dataObjectId();
+            descriptors[index] = member.split().canonicalSplitBase64();
+            digests[index] = member.split().splitSha256();
+            retained[index] = entry.retainedBytes();
+        }
         try (var insert = connection.prepareStatement("""
                 INSERT INTO dataset_physical_manifest_intake_members(build_id,member_id,locator_domain,locator_key,
-                    locator_revision,data_object_id,split_base64,split_sha256,retained_bytes) VALUES(?,?,?,?,?,?,?,?,?)
+                    locator_revision,data_object_id,split_base64,split_sha256,retained_bytes)
+                SELECT ?,batch.* FROM unnest(?::text[],?::text[],?::text[],?::text[],?::text[],
+                    ?::text[],?::text[],?::bigint[])
+                    AS batch(member_id,locator_domain,locator_key,locator_revision,data_object_id,
+                        split_base64,split_sha256,retained_bytes)
                 """)) {
-            for (var entry : segment.members()) {
-                var member = entry.member();
-                insert.setString(1, claim.buildId());
-                insert.setString(2, member.memberId());
-                insert.setString(3, entry.locator().domain().name());
-                insert.setString(4, entry.locator().key());
-                insert.setString(5, entry.locator().revision());
-                insert.setString(6, member.split().dataObjectId());
-                insert.setString(7, member.split().canonicalSplitBase64());
-                insert.setString(8, member.split().splitSha256());
-                insert.setLong(9, entry.retainedBytes());
-                insert.addBatch();
-            }
-            if (insert.executeBatch().length != segment.members().size()) {
+            insert.setString(1, buildId);
+            insert.setObject(2, ids);
+            insert.setObject(3, domains);
+            insert.setObject(4, keys);
+            insert.setObject(5, revisions);
+            insert.setObject(6, objects);
+            insert.setObject(7, descriptors);
+            insert.setObject(8, digests);
+            insert.setObject(9, retained);
+            if (insert.executeUpdate() != count) {
                 throw new IllegalStateException("Physical Dataset staged member batch differs");
             }
         }
-        update(connection, claim, after, false, now);
     }
 
     static void freeze(Connection connection, Claim claim, Progress expected, Instant now) throws SQLException {
