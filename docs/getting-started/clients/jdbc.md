@@ -40,7 +40,14 @@ jdbc:pangrova://localhost:8080/iceberg_catalog?connectTimeoutMs=5000
 jdbc:pangrova://coordinator.prod:8080/prod_iceberg?ssl=true
 ```
 
-The URL parser validates host (required) and port (1-65535, required). Catalog is optional — if omitted, queries must use fully-qualified table names (`catalog.schema.table`).
+The URL parser validates the whole address before it opens a socket. The host is required and the
+port must be `1-65535`. The path is at most one catalog name: `catalog/schema` is rejected instead
+of being sent as a catalog called `catalog/schema`. Userinfo (`jdbc:pangrova://user@host:8080`) is
+rejected because credentials reach this driver as the `user`/`password` properties or `token`, and
+an embedded userinfo would advertise authentication the connection never performs. Catalog is optional —
+if omitted, queries must use fully-qualified table names (`catalog.schema.table`). Every query pair
+must be a named `key=value`, and one property may not appear twice — a URL that states `ssl` twice is
+an unresolved conflict, not a setting that silently takes its last value.
 
 ### Java Example
 
@@ -351,11 +358,16 @@ statement exits. A closed-for-admission connection is not itself a physical drai
 
 ### SSL Configuration
 
-An explicit `sslTrustStore` requires `ssl=true` and is loaded into that connection's
-HTTPS context. A missing store or incorrect password fails connection construction;
-it never falls back to the driver's shared system-trust client. Connections without
-an explicit store retain the shared system-trust client. REST stores are not result
-channel PEM credentials.
+An explicit `sslTrustStore` requires `ssl=true`, and the driver enforces it: a trust store or trust
+store password supplied without `ssl=true` fails the connection instead of building a plaintext client
+that ignores the store. `sslTrustStorePassword` additionally requires `sslTrustStore`. Property names
+are matched against the documented spelling exactly, and a name that differs only in case (`SSL`,
+`Password`) is rejected rather than dropped, so a mistyped security setting cannot leave the connection
+on TLS or on no credentials. An unrecognized name that begins with a security prefix is rejected too,
+while unrecognized non-security properties are tolerated for tool compatibility. A missing store or
+incorrect password fails connection construction; it never falls back to the driver's shared
+system-trust client. Connections without an explicit store retain the shared system-trust client. REST
+stores are not result channel PEM credentials.
 
 Explicit trust-store connections own an executor of exactly `poolSize` threads
 (including the default of 4). System-trust connections share the driver's first
