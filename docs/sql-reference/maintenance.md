@@ -466,6 +466,12 @@ the SQL `CALL` admission rules above still apply. The unsupported Paimon
 operations listed below are excluded from discovery as well as rejected on
 direct connector invocation.
 
+`create_branch` and `delete_branch` accept only a user-managed branch name. A
+blank name and the default `main` branch are rejected before the connector is
+invoked: retained publication reads the table through `main`, so a branch
+procedure must not be able to remove the branch the publication authority
+depends on. A rejected call leaves snapshots and data files untouched.
+
 Each maintenance attempt has a unique lease holder, including concurrent requests
 on the same coordinator. The lease is renewed during execution and checked before
 the connector is invoked and before success is recorded. Lease loss before

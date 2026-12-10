@@ -173,13 +173,43 @@ final class PaimonAppendCompactionStage implements AutoCloseable {
         }
     }
 
-    /** Retry the same resources after an incomplete close; never discard an unresolved owner. */
+    /**
+     * Retry the same resources after an incomplete close; never discard an unresolved owner.
+     *
+     * <p>Every owned resource is released even when an earlier release fails: a writer that refuses to
+     * close must not strand the SDK spill directory or the executor, because the Worker lease keeps this
+     * stage for a later retry and the first failure would otherwise repeat forever.</p>
+     */
     @Override
     public synchronized void close() throws IOException {
         closing = true;
-        closeWriter();
-        joinExecutor();
-        closeSpill();
+        IOException primary = null;
+        try {
+            closeWriter();
+        } catch (IOException failure) {
+            primary = failure;
+        }
+        try {
+            joinExecutor();
+        } catch (IOException failure) {
+            primary = defer(primary, failure);
+        }
+        try {
+            closeSpill();
+        } catch (IOException failure) {
+            primary = defer(primary, failure);
+        }
+        if (primary != null) {
+            throw primary;
+        }
+    }
+
+    private static IOException defer(IOException primary, IOException failure) {
+        if (primary == null) {
+            return failure;
+        }
+        primary.addSuppressed(failure);
+        return primary;
     }
 
     private void closeWriter() throws IOException {
@@ -201,10 +231,14 @@ final class PaimonAppendCompactionStage implements AutoCloseable {
         }
         try {
             if (!compactExecutor.awaitTermination(JOIN_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+                // The SDK pool is not a daemon pool: without a force-stop an unfinished compaction
+                // task keeps running after the stage is abandoned and outlives the Worker task.
+                compactExecutor.shutdownNow();
                 throw new IOException("Paimon SDK compact executor has not exited");
             }
             compactExecutor = null;
         } catch (InterruptedException failure) {
+            compactExecutor.shutdownNow();
             throw sdkFailure("Interrupted while joining the Paimon SDK compact executor", failure);
         }
     }

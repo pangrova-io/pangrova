@@ -457,6 +457,29 @@ class PaimonProcedureEffectsTest {
         assertThat(rows()).containsExactlyEntriesOf(Map.of(1L, "main"));
     }
 
+    /**
+     * A branch procedure must not reach the SDK with a name it resolves to the default branch, which
+     * retained publication pins the table to, or to an empty path segment.
+     */
+    @Test
+    void branchProceduresRejectEmptyAndDefaultBranchNames() throws Exception {
+        write(1, "main");
+        long before = snapshotId();
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> metadata.executeProcedure(null,
+                "create_branch", Map.of("arg0", TABLE_NAME, "arg1", " ")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Branch name is required");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> metadata.executeProcedure(null,
+                "delete_branch", Map.of("arg0", TABLE_NAME, "arg1", "main")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("not a user-managed branch");
+
+        assertThat(freshTable().branchManager().branches()).doesNotContain(" ", "main");
+        assertThat(snapshotId()).isEqualTo(before);
+        assertThat(rows()).containsExactlyEntriesOf(Map.of(1L, "main"));
+    }
+
     @Test
     void orphanCleanupDeletesOldUnreferencedFilesAndPreservesLiveData() throws Exception {
         write(1, "live");

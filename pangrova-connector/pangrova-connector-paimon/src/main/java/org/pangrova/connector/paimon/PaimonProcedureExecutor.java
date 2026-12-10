@@ -235,6 +235,7 @@ final class PaimonProcedureExecutor {
     private List<TypedRow> executeCreateBranchProcedure(String tableName, Map<String, String> args) {
         Table table = loadFreshTableByName(tableName);
         String branchName = args.getOrDefault("arg1", "");
+        PaimonBranchTagOperations.requireOrdinaryBranch(branchName);
         table.createBranch(branchName);
         LOG.info("event=procedure_create_branch table={} branch={}", tableName, branchName);
         return List.of(TypedRow.builder()
@@ -247,6 +248,7 @@ final class PaimonProcedureExecutor {
     private List<TypedRow> executeDeleteBranchProcedure(String tableName, Map<String, String> args) {
         Table table = loadFreshTableByName(tableName);
         String branchName = args.getOrDefault("arg1", "");
+        PaimonBranchTagOperations.requireOrdinaryBranch(branchName);
         table.deleteBranch(branchName);
         LOG.info("event=procedure_delete_branch table={} branch={}", tableName, branchName);
         return List.of(TypedRow.builder()
