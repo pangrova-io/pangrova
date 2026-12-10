@@ -1,6 +1,7 @@
 package org.pangrova.worker.catalog;
 
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
 import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
@@ -118,9 +119,11 @@ public final class CatalogLancePlanningResources {
 
         @Override public synchronized void close() {
             if (closed) return;
-            planner.close();
-            service.close();
-            declaration.close();
+            // The Native planner refuses to join while its SDK read is still running. Releasing that
+            // owner first must not skip the counted plugin grant and declaration lease, or the Worker
+            // retains both pins for its whole process life. Retirement commits only once all three
+            // have joined, so an unjoined planner stays retryable for a later close.
+            ResourceCloser.closeAll(null, planner::close, service::close, declaration::close);
             closed = true;
         }
     }

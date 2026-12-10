@@ -271,6 +271,12 @@ whose release fails, and one the host abandoned, still retires the counted servi
 grant, so a broken SDK join cannot pin the connector artifact or leave the
 maintenance run unretirable. The ordering violation is reported to that host after
 the grant is retired, and an entry still in flight continues to reject close.
+The Worker's original Lance planning session applies the same ordering to its
+three pins: the Native read owner, the counted format service and the catalog
+declaration are all attempted on every close, so a Native owner that has not
+joined its SDK read cannot strand the service grant or the declaration. The
+session reports that join failure and stays retryable until all three have
+joined.
 
 Worker's bounded access-ordered catalog cache retires only idle connector owners.
 If an idle retirement returns a retryable runtime failure, a later cache miss
