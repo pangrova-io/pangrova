@@ -185,9 +185,7 @@ public class PaimonIssuedWorkerIntegrationTest {
     @CsvSource({"S3,2", "OSS,2", "S3,3", "OSS,3"})
     @Timeout(360)
     void fixedRetainedAppendCompactsThroughIndependentWorker(StorageType provider, int filesPerGroup) throws Exception {
-        var db = MigratedPostgres.create();
-        org.flywaydb.core.Flyway.configure().dataSource(db).schemas("shuffle").defaultSchema("shuffle")
-                .locations("classpath:org/pangrova/shuffle/migration").load().migrate();
+        var db = MigratedPostgres.createCoLocatedWithShuffle("fixed-worker");
         exerciseFixedCompaction(db, directory, provider, filesPerGroup);
     }
 

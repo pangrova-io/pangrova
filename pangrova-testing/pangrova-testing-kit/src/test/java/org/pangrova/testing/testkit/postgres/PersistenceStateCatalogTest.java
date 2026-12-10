@@ -1,9 +1,7 @@
 package org.pangrova.testing.testkit.postgres;
 
-import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
 import org.pangrova.testing.testkit.ContainerTestBase;
-import org.postgresql.ds.PGSimpleDataSource;
 
 import javax.sql.DataSource;
 import java.io.BufferedReader;
@@ -33,13 +31,13 @@ class PersistenceStateCatalogTest extends ContainerTestBase {
 
     @Test
     void installedRelationsExactlyMatchReviewedPhysicalState() throws Exception {
-        DataSource source = migrateProductionSchemas(SharedPostgres.isolatedDataSource());
+        DataSource source = MigratedPostgres.createCoLocatedWithShuffle("state-catalog");
         verifyInstalledRelations(source);
     }
 
     @Test
     void rejectsAnUnreviewedRelationInANewSchema() throws Exception {
-        DataSource source = migrateProductionSchemas(SharedPostgres.isolatedDataSource());
+        DataSource source = MigratedPostgres.createCoLocatedWithShuffle("state-catalog");
         verifyInstalledRelations(source);
         // An isolated test database only; no migration or product state is altered.
         try (var connection = source.getConnection(); var sql = connection.createStatement()) {
@@ -49,17 +47,6 @@ class PersistenceStateCatalogTest extends ContainerTestBase {
         assertThatThrownBy(() -> verifyInstalledRelations(source))
                 .isInstanceOf(AssertionError.class)
                 .hasMessageContaining("state_catalog_probe.extra");
-    }
-
-    static DataSource migrateProductionSchemas(DataSource isolatedDatabase) throws SQLException {
-        // The test fixture owns an isolated database but normally selects a generated
-        // test schema. Production main/Shuffle migrations share fixed public identities.
-        PGSimpleDataSource source = isolatedDatabase.unwrap(PGSimpleDataSource.class);
-        source.setCurrentSchema("public");
-        Flyway.configure().dataSource(source).locations("classpath:db/migration").load().migrate();
-        Flyway.configure().dataSource(source).schemas("shuffle").defaultSchema("shuffle")
-                .locations("classpath:org/pangrova/shuffle/migration").load().migrate();
-        return source;
     }
 
     static void verifyInstalledRelations(DataSource source) throws Exception {

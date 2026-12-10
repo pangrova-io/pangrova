@@ -1,6 +1,5 @@
 package org.pangrova.testing.integration.catalog;
 
-import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
@@ -32,12 +31,9 @@ class PaimonIndependentCompactionWireTest {
     }
 
     private static DataSource createWorkerRecoveryDatabase() throws Exception {
-        DataSource source = MigratedPostgres.create();
-        // The distributed role's retirement check observes the canonical shuffle
-        // schema, whose independently owned migrations are applied by the service.
-        Flyway.configure().dataSource(source).schemas("shuffle").defaultSchema("shuffle")
-                .locations("classpath:org/pangrova/shuffle/migration").load().migrate();
-        return source;
+        // The distributed role's retirement check observes the canonical shuffle schema, whose
+        // independently owned migrations share the control chain's fixed public identities.
+        return MigratedPostgres.createCoLocatedWithShuffle("worker-recovery");
     }
 
     static void exerciseS3(DataSource db, Path directory, boolean multiplePartitions) throws Exception {

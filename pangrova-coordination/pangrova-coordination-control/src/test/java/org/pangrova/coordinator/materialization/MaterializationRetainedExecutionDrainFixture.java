@@ -2,7 +2,7 @@ package org.pangrova.coordinator.materialization;
 
 import org.pangrova.persistence.materialization.api.enums.RetainedReadHoldOutcome;
 import org.pangrova.persistence.materialization.api.enums.RetainedReadHoldState;
-import org.flywaydb.core.Flyway;
+import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.ResultDisposition;
 import org.pangrova.common.lifecycle.ProcessIncarnationStore;
@@ -285,8 +285,7 @@ final class MaterializationRetainedExecutionDrainFixture implements AutoCloseabl
         boolean remote = mode == MaterializationRuntimeQualification.DRAIN_REMOTE_ZERO;
         JdbcShuffleCleanupIntentStore shuffle = null;
         if (remote) {
-            Flyway.configure().dataSource(db).schemas("shuffle").defaultSchema("shuffle")
-                    .locations("classpath:org/pangrova/shuffle/migration").load().migrate();
+            MigratedPostgres.applyShuffleChain(db);
             shuffle = new JdbcShuffleCleanupIntentStore(db);
             // Exactly the existing remote query terminal no-allocation protocol.
             shuffle.markPending(original);
