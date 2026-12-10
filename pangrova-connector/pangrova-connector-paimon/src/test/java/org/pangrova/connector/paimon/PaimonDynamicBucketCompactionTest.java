@@ -14,7 +14,8 @@ import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.sink.DynamicBucketRowKeyExtractor;
 import org.apache.paimon.types.DataTypes;
-import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 
@@ -31,8 +32,9 @@ class PaimonDynamicBucketCompactionTest {
 
     @TempDir Path warehouse;
 
-    @Test
-    void compactsOriginalCurrentDynamicBucketsInsteadOfHistoricalQuerySplits() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void compactsOriginalCurrentDynamicBucketsInsteadOfHistoricalQuerySplits(boolean writeOnly) throws Exception {
         Options options = new Options();
         options.set("warehouse", warehouse.toUri().toString());
         try (var catalog = CatalogFactory.createCatalog(CatalogContext.create(options))) {
@@ -40,12 +42,12 @@ class PaimonDynamicBucketCompactionTest {
             catalog.createTable(TABLE, Schema.newBuilder().column("id", DataTypes.BIGINT())
                     .column("value", DataTypes.STRING()).column("region", DataTypes.STRING())
                     .partitionKeys("region").primaryKey("region", "id").option("bucket", "-1")
-                    .option("compaction.min.file-num", "2").option("scan.snapshot-id", "1").build(), false);
-            exercise(catalog);
+                    .option("write-only", Boolean.toString(writeOnly)).option("compaction.min.file-num", "2").option("scan.snapshot-id", "1").build(), false);
+            exercise(catalog, writeOnly);
         }
     }
 
-    private static void exercise(Catalog catalog) throws Exception {
+    private static void exercise(Catalog catalog, boolean writeOnly) throws Exception {
         assertThat(reload(catalog).bucketMode()).isEqualTo(BucketMode.HASH_DYNAMIC);
         append(reload(catalog), 1, "east-before", "east");
         var initial = reload(catalog).latestSnapshot().orElseThrow();
@@ -63,6 +65,7 @@ class PaimonDynamicBucketCompactionTest {
         var result = metadata.executeCompaction(null, Map.of("arg0", "db.dynamic_buckets"), run).get(0);
 
         FileStoreTable after = reload(catalog);
+        assertThat(after.coreOptions().writeOnly()).isEqualTo(writeOnly);
         var compacted = after.latestSnapshot().orElseThrow();
         assertThat(result.getString("compaction_observation")).isEqualTo("COMMITTED");
         assertThat(result.getLong("planned_buckets")).isEqualTo(2L);
@@ -75,7 +78,11 @@ class PaimonDynamicBucketCompactionTest {
         assertThat(after.snapshotManager().snapshot(initial.id()).uuid()).isEqualTo(initial.uuid());
 
         append(after, 3, "north-current", "north");
-        var later = reload(catalog).latestSnapshot().orElseThrow();
+        var laterTable = reload(catalog);
+        assertThat(laterTable.coreOptions().writeOnly()).isEqualTo(writeOnly);
+        var later = laterTable.latestSnapshot().orElseThrow();
+        assertThat(rows(laterTable.copy(Map.of("scan.snapshot-id", Long.toString(later.id())))))
+                .isEqualTo(Map.of(1L, "east-current", 2L, "west-current", 3L, "north-current"));
         var replay = new PaimonMetadata(catalog, "dynamic_fixture", new PaimonSplitRegistry())
                 .executeCompaction(null, Map.of("arg0", "db.dynamic_buckets"), run).get(0);
         assertThat(replay.getLong("committed_snapshot_id")).isEqualTo(compacted.id());

@@ -15,7 +15,8 @@ import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.types.DataTypes;
-import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 
@@ -34,8 +35,9 @@ class PaimonKeyDynamicCompactionTest {
 
     @TempDir Path warehouse;
 
-    @Test
-    void compactsAllCurrentGlobalKeyPartitionsWithoutChangingHistoricalReadSelection() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void compactsAllCurrentGlobalKeyPartitionsWithoutChangingHistoricalReadSelection(boolean writeOnly) throws Exception {
         Options options = new Options();
         options.set("warehouse", warehouse.toUri().toString());
         try (var catalog = CatalogFactory.createCatalog(CatalogContext.create(options))) {
@@ -43,12 +45,12 @@ class PaimonKeyDynamicCompactionTest {
             catalog.createTable(TABLE, Schema.newBuilder().column("id", DataTypes.BIGINT())
                     .column("value", DataTypes.STRING()).column("region", DataTypes.STRING())
                     .partitionKeys("region").primaryKey("id").option("bucket", "-1")
-                    .option("merge-engine", "deduplicate").option("compaction.min.file-num", "2").build(), false);
-            exercise(catalog);
+                    .option("merge-engine", "deduplicate").option("write-only", Boolean.toString(writeOnly)).option("compaction.min.file-num", "2").build(), false);
+            exercise(catalog, writeOnly);
         }
     }
 
-    private void exercise(Catalog catalog) throws Exception {
+    private void exercise(Catalog catalog, boolean writeOnly) throws Exception {
         assertThat(reload(catalog).bucketMode()).isEqualTo(BucketMode.KEY_DYNAMIC);
         append(reload(catalog), 1, "east-before", "east");
         var initial = reload(catalog).latestSnapshot().orElseThrow();
@@ -70,6 +72,7 @@ class PaimonKeyDynamicCompactionTest {
         var result = metadata.executeCompaction(null, Map.of("arg0", "db.global_keys"), run).get(0);
 
         FileStoreTable after = reload(catalog);
+        assertThat(after.coreOptions().writeOnly()).isEqualTo(writeOnly);
         var compacted = after.latestSnapshot().orElseThrow();
         assertThat(result.getString("compaction_observation")).isEqualTo("COMMITTED");
         assertThat(result.getLong("planned_buckets")).isEqualTo(2L);
@@ -80,6 +83,24 @@ class PaimonKeyDynamicCompactionTest {
         assertThat(rows(after.copy(Map.of("scan.snapshot-id", Long.toString(parent.id()))))).isEqualTo(expected);
         assertThat(rows(after.copy(Map.of("scan.snapshot-id", Long.toString(compacted.id()))))).isEqualTo(expected);
         assertThat(after.snapshotManager().snapshot(initial.id()).uuid()).isEqualTo(initial.uuid());
+
+        // The direct SDK write fixture bootstraps its index from latest,
+        // independently of the persisted historical query startup selection.
+        var writeOptions = new HashMap<String, String>();
+        writeOptions.put("scan.snapshot-id", null);
+        writeOptions.put("scan.mode", "latest");
+        append(after.copyWithoutTimeTravel(writeOptions), 2, "north-moved", "north");
+        var laterTable = reload(catalog);
+        var later = laterTable.latestSnapshot().orElseThrow();
+        assertThat(laterTable.coreOptions().writeOnly()).isEqualTo(writeOnly);
+        assertThat(rows(laterTable.copy(Map.of("scan.snapshot-id", Long.toString(later.id())))))
+                .isEqualTo(Map.of(1L, "west-moved:west", 2L, "north-moved:north", 3L, "east-new:east"));
+        var replay = new PaimonMetadata(catalog, "global_fixture", new PaimonSplitRegistry())
+                .executeCompaction(null, Map.of("arg0", "db.global_keys"), run).get(0);
+        assertThat(replay.getLong("committed_snapshot_id")).isEqualTo(compacted.id());
+        assertThat(replay.getLong("files_compacted")).isEqualTo(result.getLong("files_compacted"));
+        assertThat(replay.getLong("files_produced")).isEqualTo(result.getLong("files_produced"));
+        assertThat(reload(catalog).latestSnapshot().orElseThrow().uuid()).isEqualTo(later.uuid());
     }
 
     private static FileStoreTable reload(Catalog catalog) throws Exception {

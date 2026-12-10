@@ -7,7 +7,6 @@ import org.apache.paimon.disk.IOManagerImpl;
 import org.apache.paimon.manifest.ManifestCommittable;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.operation.BaseAppendFileStoreWrite;
-import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.PostponeUtils;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
@@ -105,7 +104,7 @@ final class PaimonCompaction {
         int writerWindow = Math.max(1, table.coreOptions().writeMaxWritersToSpill());
         // Ingestion may disable background compaction. Only this dedicated writer
         // enables the SDK's compaction manager; the original commit view is unchanged.
-        var compactTable = table.bucketMode() == BucketMode.HASH_FIXED && table.coreOptions().writeOnly()
+        var compactTable = table.coreOptions().writeOnly()
                 ? table.copy(Map.of(CoreOptions.WRITE_ONLY.key(), "false")) : table;
         var messages = new ArrayList<CommitMessage>();
         int planned = 0;
@@ -263,7 +262,7 @@ final class PaimonCompaction {
     /** Compaction publishes its data-file effect, never the SDK's automatic expiration side effects. */
     private static TableCommitImpl openCompactionCommit(FileStoreTable table, String commitUser,
             boolean ignoreEmpty) {
-        // Only the commit view is write-only. Fixed-bucket writers still need their compaction manager.
+        // Only the commit view is write-only. Bucketed maintenance writers still need their compaction manager.
         return table.copy(Map.of(CoreOptions.WRITE_ONLY.key(), "true")).newCommit(commitUser)
                 .withOverwrite(null).ignoreEmptyCommit(ignoreEmpty);
     }
