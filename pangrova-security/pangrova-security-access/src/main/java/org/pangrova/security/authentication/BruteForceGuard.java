@@ -81,7 +81,7 @@ public final class BruteForceGuard {
      */
     public void recordFailedAttempt(String ip) {
         Objects.requireNonNull(ip, "ip must not be null");
-        int newCount = attemptsByIp.asMap().compute(ip, (key, current) -> 
+        int newCount = attemptsByIp.asMap().compute(ip, (key, current) ->
                 current == null ? 1 : current + 1);
 
         if (newCount >= maxAttempts) {
