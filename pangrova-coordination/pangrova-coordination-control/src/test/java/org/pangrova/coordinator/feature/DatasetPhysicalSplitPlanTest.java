@@ -360,6 +360,53 @@ class DatasetPhysicalSplitPlanTest {
         assertThat(reopened.metadataPage(Optional.of(new DatasetPhysicalSplitPlan.MetadataCursor(
                 reopened.sha256(), discovered.get(discovered.size() - 1))), 100).memberIds()).isEmpty();
         assertThat(enumerations.get()).isEqualTo(1);
+
+        verifyAllPageMembers(store, key, intent, clock, original, storedPages.get(0));
+    }
+
+    private void verifyAllPageMembers(DatasetPhysicalManifest.Store store, TrainingDatasetLifecycleStore.Key key,
+            TrainingDatasetLifecycleStore.Intent intent, java.time.Clock clock, DatasetPhysicalSplitPlan original,
+            DatasetPhysicalManifest.Page firstPage) {
+        // The common manifest owner may discard nonselected typed descriptors only after verifying them.
+        var decoded = new ArrayList<String>();
+        var common = DatasetStoredManifest.openOrSeal(context(), store, key, intent, clock,
+                visitor -> { throw new AssertionError("Existing sealed root must not be enumerated again"); },
+                member -> {
+                    decoded.add(member.memberId());
+                    var file = new DatasetPhysicalSplitPlan.QualifiedFile(member.split(),
+                            original.requireCheckpoint(new DatasetPhysicalSplitPlan.Checkpoint(
+                                    original.sha256(), member.memberId(), -1)).file().revision());
+                    return new DatasetStoredManifest.Decoded<>(file.descriptor(),
+                            DatasetPhysicalSplitPlan.retainedBytes(file));
+                });
+        var firstPageIds = firstPage.members().stream()
+                .map(DatasetPhysicalManifest.Member::memberId).toList();
+        var firstId = common.begin().orElseThrow();
+        assertThat(decoded).containsExactlyElementsOf(firstPageIds);
+        decoded.clear();
+        assertThat(common.requireCheckpoint(firstId).descriptor()).isEqualTo(
+                original.requireCheckpoint(firstId).file().descriptor());
+        assertThat(decoded).containsExactlyElementsOf(firstPageIds);
+        decoded.clear();
+        assertThat(common.metadataPage(Optional.empty(), 7).memberIds()).containsExactlyElementsOf(
+                firstPageIds.subList(0, 7));
+        assertThat(decoded).containsExactlyElementsOf(firstPageIds);
+        decoded.clear();
+        assertThat(common.resume(firstId)).contains(firstId);
+        assertThat(decoded).containsExactlyElementsOf(firstPageIds);
+
+        var lateFailure = DatasetStoredManifest.openOrSeal(context(), store, key, intent, clock,
+                visitor -> { throw new AssertionError("Existing sealed root must not be enumerated again"); },
+                member -> {
+                    if (member.memberId().equals(firstPageIds.get(firstPageIds.size() - 1))) {
+                        throw new IllegalStateException("Invalid trailing descriptor");
+                    }
+                    return new DatasetStoredManifest.Decoded<>(member.split(), 1);
+                });
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> lateFailure.requireCheckpoint(firstId))
+                .isInstanceOf(IllegalStateException.class).hasMessage("Invalid trailing descriptor");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> lateFailure.metadataPage(Optional.empty(), 1))
+                .isInstanceOf(IllegalStateException.class).hasMessage("Invalid trailing descriptor");
     }
 
     @Test

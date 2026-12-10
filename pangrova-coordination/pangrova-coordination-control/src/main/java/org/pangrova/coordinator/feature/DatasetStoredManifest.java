@@ -4,7 +4,6 @@ import org.pangrova.ai.control.feature.DatasetPhysicalManifest;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 
 import java.time.Clock;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -27,9 +26,10 @@ final class DatasetStoredManifest<T> {
         Decoded<T> decode(DatasetPhysicalManifest.Member member);
     }
 
-    private record Located<T>(DatasetPhysicalManifest.Page page, List<Member<T>> members,
-            int index, boolean finalPage) {
-        Member<T> current() { return members.get(index); }
+    private record Located<T>(DatasetPhysicalManifest.Page page, int index, boolean finalPage,
+            Optional<Member<T>> selected) {
+        String memberId(int position) { return page.members().get(position).memberId(); }
+        int size() { return page.members().size(); }
     }
 
     private final DatasetPhysicalManifest.Header header;
@@ -75,18 +75,18 @@ final class DatasetStoredManifest<T> {
 
     Optional<DatasetPhysicalSplitPlan.Checkpoint> begin() {
         if (count() == 0) return Optional.empty();
-        return Optional.of(initial(readNext("", 0).current().id()));
+        return Optional.of(initial(readNext("", 0).memberId(0)));
     }
 
     Optional<DatasetPhysicalSplitPlan.Checkpoint> resume(DatasetPhysicalSplitPlan.Checkpoint checkpoint) {
-        var located = locate(checkpoint);
+        var located = locate(checkpoint, false);
         if (!checkpoint.exhausted()) return Optional.of(checkpoint);
-        if (located.index() + 1 < located.members().size()) {
-            return Optional.of(initial(located.members().get(located.index() + 1).id()));
+        if (located.index() + 1 < located.size()) {
+            return Optional.of(initial(located.memberId(located.index() + 1)));
         }
         if (located.finalPage()) return Optional.empty();
         var next = readNext(located.page().lastMemberId(), Math.addExact(located.page().ordinal(), 1));
-        return Optional.of(initial(next.current().id()));
+        return Optional.of(initial(next.memberId(0)));
     }
 
     DatasetPhysicalSplitPlan.MetadataPage metadataPage(
@@ -103,25 +103,27 @@ final class DatasetStoredManifest<T> {
             start = 0;
         } else {
             var cursor = after.orElseThrow();
-            located = locate(new DatasetPhysicalSplitPlan.Checkpoint(cursor.planSha256(), cursor.lastMemberId(), -1));
+            located = locate(new DatasetPhysicalSplitPlan.Checkpoint(cursor.planSha256(), cursor.lastMemberId(), -1),
+                    false);
             start = located.index() + 1;
-            if (start == located.members().size()) {
+            if (start == located.size()) {
                 if (located.finalPage()) return emptyMetadataPage();
                 located = readNext(located.page().lastMemberId(), Math.addExact(located.page().ordinal(), 1));
                 start = 0;
             }
         }
         // At most one sealed page contributes members to a discovery response.
-        int end = Math.min(located.members().size(), start + limit);
-        var ids = located.members().subList(start, end).stream().map(Member::id).toList();
-        var next = end < located.members().size() || !located.finalPage()
+        int end = Math.min(located.size(), start + limit);
+        var ids = located.page().members().subList(start, end).stream()
+                .map(DatasetPhysicalManifest.Member::memberId).toList();
+        var next = end < located.size() || !located.finalPage()
                 ? Optional.of(new DatasetPhysicalSplitPlan.MetadataCursor(sha256(), ids.get(ids.size() - 1)))
                 : Optional.<DatasetPhysicalSplitPlan.MetadataCursor>empty();
         return new DatasetPhysicalSplitPlan.MetadataPage(ids, next);
     }
 
     Member<T> requireCheckpoint(DatasetPhysicalSplitPlan.Checkpoint checkpoint) {
-        return locate(checkpoint).current();
+        return locate(checkpoint, true).selected().orElseThrow();
     }
 
     private DatasetPhysicalSplitPlan.Checkpoint initial(String memberId) {
@@ -132,19 +134,13 @@ final class DatasetStoredManifest<T> {
         return new DatasetPhysicalSplitPlan.MetadataPage(List.of(), Optional.empty());
     }
 
-    private Located<T> locate(DatasetPhysicalSplitPlan.Checkpoint checkpoint) {
+    private Located<T> locate(DatasetPhysicalSplitPlan.Checkpoint checkpoint, boolean retainDescriptor) {
         if (!sha256().equals(checkpoint.planSha256())) {
             throw new IllegalStateException("Checkpoint belongs to another Dataset plan");
         }
         var stored = store.pageContaining(key, intent, sha256(), checkpoint.memberId(), clock.instant())
                 .orElseThrow(() -> new IllegalStateException("Checkpoint does not address an admitted member"));
-        var members = decode(stored.page());
-        for (int index = 0; index < members.size(); index++) {
-            if (members.get(index).id().equals(checkpoint.memberId())) {
-                return new Located<>(stored.page(), members, index, stored.finalPage());
-            }
-        }
-        throw new IllegalStateException("Stored physical page does not contain its requested member");
+        return verify(stored, checkpoint.memberId(), retainDescriptor);
     }
 
     private Located<T> readNext(String previous, int ordinal) {
@@ -155,23 +151,34 @@ final class DatasetStoredManifest<T> {
                 || (ordinal == 0 && stored.finalPage() != (page.members().size() == count()))) {
             throw new IllegalStateException("Sealed physical Dataset successor differs from its page chain");
         }
-        return new Located<>(page, decode(page), 0, stored.finalPage());
+        return verify(stored, page.members().get(0).memberId(), false);
     }
 
-    private List<Member<T>> decode(DatasetPhysicalManifest.Page page) {
+    /** Verify every member in order, but never retain the entire page of decoded descriptors. */
+    private Located<T> verify(DatasetPhysicalManifest.LocatedPage stored, String memberId,
+            boolean retainDescriptor) {
+        var page = stored.page();
         if (!sha256().equals(page.planSha256()) || page.members().size() > count()) {
             throw new IllegalStateException("Stored physical page differs from its immutable header");
         }
-        var result = new ArrayList<Member<T>>(page.members().size());
+        Member<T> selected = null;
+        int index = -1;
         long bytes = 0;
-        for (var member : page.members()) {
+        for (int position = 0; position < page.members().size(); position++) {
+            var member = page.members().get(position);
             var value = decoder.decode(member);
             bytes = Math.addExact(bytes, value.retainedBytes());
             if (bytes > DatasetPhysicalManifest.MAX_PAGE_BYTES) {
                 throw new IllegalStateException("Physical Dataset page exceeds retained descriptor budget");
             }
-            result.add(new Member<>(member.memberId(), value.descriptor()));
+            if (memberId.equals(member.memberId())) {
+                index = position;
+                if (retainDescriptor) selected = new Member<>(memberId, value.descriptor());
+            }
         }
-        return List.copyOf(result);
+        if (index < 0) {
+            throw new IllegalStateException("Stored physical page does not contain its requested member");
+        }
+        return new Located<>(page, index, stored.finalPage(), Optional.ofNullable(selected));
     }
 }
