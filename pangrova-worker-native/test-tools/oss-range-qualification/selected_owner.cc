@@ -1,5 +1,6 @@
 #include "SelectedLanceOwnerFixture.h"
 #include "lance/LanceSelectedReadOwners.h"
+#include "lance/LanceSelectedPartitionReader.h"
 #include "engine/resource/s3/S3ScopedVersionReader.h"
 #include "lance/LanceStorageContext.h"
 
@@ -18,6 +19,8 @@ namespace {
 using namespace pangrova::protocol::v2;
 using namespace pangrova::resource;
 using pangrova::lance::LanceSelectedReadOwners;
+using pangrova::lance::LanceSelectedReadTask;
+using pangrova::lance::LanceSelectedPartitionReader;
 using Clock = StorageReadLease::Clock;
 using namespace std::chrono_literals;
 
@@ -160,8 +163,17 @@ struct Fixture final {
     if (!deadline) throw ScopedRangeReadError(RangeStatus::DEADLINE);
     lease->requireReadActive(*deadline, until);
   }
+  std::unique_ptr<LanceSelectedPartitionReader> openSelected(
+      uint64_t rowBound, uint64_t metadataBytes, uint64_t decodedBytes) {
+    if (!selectedTask) {
+      selectedTask = std::make_shared<LanceSelectedReadTask>(lease, epoch, until, rowBound, metadataBytes, decodedBytes);
+    }
+    return std::make_unique<LanceSelectedPartitionReader>(
+        selectedTask, partition, storage, storage.tenant_id(), factory);
+  }
   void drain() {
     // The actual outer host owner, never an individual object, retires.
+    selectedTask.reset();
     budget->requestCancel();
     lease->revokeAndDrain();
     budget->stopAndDrain();
@@ -175,6 +187,7 @@ struct Fixture final {
   const std::shared_ptr<std::atomic_uint64_t> closed;
   ObjectStoreExecutionBinding storage;
   LanceSelectedReadOwners::Factory factory;
+  std::shared_ptr<LanceSelectedReadTask> selectedTask;
 };
 }  // namespace
 
@@ -242,4 +255,33 @@ extern "C" int32_t pangrova_selected_owner_fixture_close(void* task) {
     fixture->drain();
     return fixture->budget->activeReads() == 0 && fixture->budget->stopped() ? 0 : -1;
   } catch (...) { return -1; }
+}
+
+
+extern "C" int32_t pangrova_selected_reader_fixture_open(void* task, uint64_t row_bound,
+    uint64_t metadata_bytes, uint64_t decoded_bytes, void** cursor) {
+  if (!task || !cursor) return -1;
+  *cursor = nullptr;
+  try {
+    auto reader = static_cast<Fixture*>(task)->openSelected(row_bound, metadata_bytes, decoded_bytes);
+    *cursor = reader.release();
+    return 0;
+  } catch (...) { return -1; }
+}
+extern "C" int32_t pangrova_selected_reader_fixture_schema(void* cursor, struct ArrowSchema* schema) {
+  if (!cursor || !schema) return -1;
+  try {
+    static_cast<LanceSelectedPartitionReader*>(cursor)->schema(schema);
+    return 0;
+  } catch (...) { return -1; }
+}
+extern "C" int32_t pangrova_selected_reader_fixture_next(void* cursor, uint64_t max_rows,
+    struct ArrowArray* array, struct ArrowSchema* schema) {
+  if (!cursor || !array || !schema) return -1;
+  try {
+    return static_cast<LanceSelectedPartitionReader*>(cursor)->next(max_rows, array, schema);
+  } catch (...) { return -1; }
+}
+extern "C" void pangrova_selected_reader_fixture_close(void* cursor) {
+  delete static_cast<LanceSelectedPartitionReader*>(cursor);
 }

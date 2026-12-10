@@ -97,7 +97,7 @@ fn callbacks(objects: &[Arc<[u8]>], closed: &Arc<AtomicUsize>) -> Vec<LanceCJoin
 // Both branches consume the exact same actual SDK fixture and C ABI cursor.
 #[cfg(feature = "native-owner-fixtures")]
 pub(crate) mod native_host {
-    use super::{Arc, LanceCJoinedReadOwner};
+    use super::{Arc, LanceCJoinedReadOwner, arrow_ffi};
     use std::{ffi::c_void, ptr};
 
     #[repr(C)]
@@ -126,6 +126,12 @@ pub(crate) mod native_host {
         fn pangrova_selected_owner_fixture_require_active(task: *mut c_void) -> i32;
         fn pangrova_selected_owner_fixture_facts(task: *mut c_void, out: *mut Facts) -> i32;
         fn pangrova_selected_owner_fixture_close(task: *mut c_void) -> i32;
+        fn pangrova_selected_reader_fixture_open(task: *mut c_void, row_bound: u64,
+            metadata_bytes: u64, decoded_bytes: u64, cursor: *mut *mut c_void) -> i32;
+        fn pangrova_selected_reader_fixture_schema(cursor: *mut c_void, schema: *mut arrow_ffi::FFI_ArrowSchema) -> i32;
+        fn pangrova_selected_reader_fixture_next(cursor: *mut c_void, max_rows: u64,
+            array: *mut arrow_ffi::FFI_ArrowArray, schema: *mut arrow_ffi::FFI_ArrowSchema) -> i32;
+        fn pangrova_selected_reader_fixture_close(cursor: *mut c_void);
     }
     pub(crate) struct Task {
         owner: *mut c_void,
@@ -157,6 +163,14 @@ pub(crate) mod native_host {
                 slots.as_mut_ptr(), slots.len()) }, 0);
             slots
         }
+        pub(super) fn selected_reader(&self, row_bound: u64, metadata_bytes: u64,
+            decoded_bytes: u64) -> SelectedReader {
+            let mut cursor = ptr::null_mut();
+            assert_eq!(unsafe { pangrova_selected_reader_fixture_open(self.owner, row_bound,
+                metadata_bytes, decoded_bytes, &mut cursor) }, 0);
+            assert!(!cursor.is_null());
+            SelectedReader(cursor)
+        }
         pub(crate) fn require_active(&self) {
             assert_eq!(unsafe { pangrova_selected_owner_fixture_require_active(self.owner) }, 0);
         }
@@ -169,6 +183,30 @@ pub(crate) mod native_host {
             let owner = std::mem::replace(&mut self.owner, ptr::null_mut());
             assert_eq!(unsafe { pangrova_selected_owner_fixture_close(owner) }, 0);
         }
+    }
+    pub(super) struct SelectedReader(*mut c_void);
+    impl SelectedReader {
+        pub(super) fn schema(&self) -> arrow_ffi::FFI_ArrowSchema {
+            let mut schema = arrow_ffi::FFI_ArrowSchema::empty();
+            assert_eq!(unsafe { pangrova_selected_reader_fixture_schema(self.0, &mut schema) }, 0);
+            schema
+        }
+        pub(super) fn next(&mut self) -> Option<super::RecordBatch> {
+            let mut array = arrow_ffi::FFI_ArrowArray::empty();
+            let mut schema = arrow_ffi::FFI_ArrowSchema::empty();
+            match unsafe { pangrova_selected_reader_fixture_next(self.0, 1, &mut array, &mut schema) } {
+                1 => {
+                    let declared = Arc::new(super::Schema::try_from(&schema).unwrap());
+                    let data = unsafe { arrow_ffi::from_ffi(array, &schema) }.unwrap();
+                    Some(super::RecordBatch::from(super::StructArray::from(data)).with_schema(declared).unwrap())
+                }
+                0 => None,
+                _ => panic!("Original C++ selected reader failed"),
+            }
+        }
+    }
+    impl Drop for SelectedReader {
+        fn drop(&mut self) { unsafe { pangrova_selected_reader_fixture_close(self.0); } }
     }
     impl Drop for Task {
         fn drop(&mut self) {
@@ -377,4 +415,37 @@ pub(crate) fn actual_host_selected_partition_reads_original_values_and_retains_a
         native.finish();
     }
     assert_eq!(value(&retained, 0), i64::MIN);
+
+    // The positive ordinary SDK fixture now also exercises the real C++
+    // selected reader used by LanceBatchReader, with one SDK task owner for
+    // two independently closed cursors. The default ABI fixture above stays
+    // unchanged; this additional joined-owner path must not be claimed as
+    // a whole Velox/Flight or physical cloud deployment test.
+    #[cfg(feature = "native-owner-fixtures")]
+    {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+        let mut native = native_host::Task::create(&partition, &data, now + 60_000);
+        let mut first = native.selected_reader(1_048_576, METADATA_BUDGET, MAX_DECODED_BYTES as u64);
+        let mut second = native.selected_reader(1_048_576, METADATA_BUDGET, MAX_DECODED_BYTES as u64);
+        assert_eq!(Schema::try_from(&first.schema()).unwrap(), original_schema);
+        let held = first.next().unwrap();
+        drop(first);
+        assert_eq!(native.facts().closed, data.len() as u64);
+        native.require_active();
+        let left = second.next().unwrap();
+        let right = second.next().unwrap();
+        assert!(second.next().is_none());
+        assert_eq!(held, left);
+        assert_eq!([value(&left, 0), value(&right, 0)], [i64::MIN, i64::MAX]);
+        assert_eq!([value(&left, 1), value(&right, 1)], [0, 2]);
+        drop(second);
+        let facts = native.facts();
+        assert_eq!(facts.closed, (data.len() * 2) as u64);
+        assert_eq!(facts.active, 0);
+        assert_eq!(facts.stopped, 0);
+        assert!(facts.metadata_calls > 0 && facts.payload_calls > 0);
+        assert_eq!(facts.requested_bytes, facts.returned_bytes);
+        native.finish();
+        assert_eq!(value(&held, 0), i64::MIN);
+    }
 }

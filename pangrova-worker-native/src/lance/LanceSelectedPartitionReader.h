@@ -1,0 +1,148 @@
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include <google/protobuf/io/zero_copy_stream_impl_lite.h>
+#include <google/protobuf/io/coded_stream.h>
+
+#include "lance/LanceSelectedReadOwners.h"
+#include "lance_c_ffi.h"
+
+namespace pangrova::lance {
+
+class LanceSelectedPartitionReader;
+
+// The selected SDK task is subordinate to the already admitted Worker task.
+// One instance is shared by that task's selected partition readers. It does
+// not admit a read, resolve credentials, own the outer drain or alter the
+// separate ordinary READ gate.
+class LanceSelectedReadTask final {
+ public:
+  using Lease = resource::StorageReadLease;
+
+  LanceSelectedReadTask(std::shared_ptr<Lease> originalLease, uint64_t originalDeadlineEpochMs,
+      Lease::Deadline until, uint64_t rowBound, uint64_t metadataBytes, uint64_t decodedBytes)
+      : lease_(std::move(originalLease)), epoch_(originalDeadlineEpochMs), until_(until) {
+    if (!lease_) throw std::invalid_argument("Selected read requires the original Worker task lease");
+    deadline_ = lease_->exactReadDeadline(epoch_);
+    requireActive();
+    if (lance_ffi_abi_version() != PANGROVA_LANCE_C_FFI_ABI_VERSION) {
+      throw std::runtime_error("Selected Lance C FFI ABI version mismatch");
+    }
+    handle_.reset(lance_ffi_selected_read_task_open(epoch_, rowBound, metadataBytes, decodedBytes));
+    if (!handle_) throw failure("Cannot open original selected Lance task");
+    requireActive();
+  }
+
+  // Each cursor retains this task. Thus the SDK close joins after the last
+  // cursor releases its object owners and cannot race with a cursor call.
+  // The outer Worker task still owns its distinct StorageReadLease retirement.
+  LanceSelectedReadTask(const LanceSelectedReadTask&) = delete;
+  LanceSelectedReadTask& operator=(const LanceSelectedReadTask&) = delete;
+
+  void requireActive() const {
+    if (!deadline_) throw resource::ScopedRangeReadError(resource::RangeStatus::DEADLINE);
+    lease_->requireReadActive(*deadline_, until_);
+  }
+
+ private:
+  friend class LanceSelectedPartitionReader;
+  struct Deleter {
+    void operator()(LanceCSelectedReadTask* handle) const noexcept {
+      (void)lance_ffi_selected_read_task_close(handle);
+    }
+  };
+  static std::runtime_error failure(const char* operation) {
+    const auto* error = lance_ffi_last_error();
+    return std::runtime_error(std::string(operation) + (error ? std::string(": ") + error : ""));
+  }
+
+  const std::shared_ptr<Lease> lease_;
+  const uint64_t epoch_;
+  const Lease::Deadline until_;
+  std::shared_ptr<const resource::ScopedTaskReadDeadline> deadline_;
+  std::unique_ptr<LanceCSelectedReadTask, Deleter> handle_;
+};
+
+// One non-concurrent scan-driver cursor. After successful SDK consumption,
+// the caller owns its returned Arrow C Data, including on a subsequent host
+// checkpoint or import failure. The original typed receipt and provider
+// factory are the same ones already selected by the Worker task owner.
+class LanceSelectedPartitionReader final {
+ public:
+  LanceSelectedPartitionReader(std::shared_ptr<const LanceSelectedReadTask> task,
+      const protocol::v2::ScanPartitionDetail& partition,
+      const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& originalTenant,
+      LanceSelectedReadOwners::Factory originalFactory)
+      : task_(std::move(task)) {
+    if (!task_) throw std::invalid_argument("Selected partition requires its original SDK task");
+    task_->requireActive();
+    // The SDK's existing wire bound, checked before allocating/serializing.
+    const auto size = partition.ByteSizeLong();
+    if (!size || size > 2 * 1024 * 1024) {
+      throw std::invalid_argument("Selected partition exceeds its original wire bound");
+    }
+    std::string canonical(size, '\0');
+    {
+      google::protobuf::io::ArrayOutputStream output(canonical.data(), static_cast<int>(size));
+      google::protobuf::io::CodedOutputStream coded(&output);
+      coded.SetSerializationDeterministic(true);
+      if (!partition.SerializeToCodedStream(&coded) || coded.HadError()) {
+        throw std::runtime_error("Cannot encode original selected partition");
+      }
+    }
+    LanceSelectedReadOwners owners(partition, storage, originalTenant, task_->lease_, task_->epoch_,
+        task_->until_, std::move(originalFactory));
+    auto slots = owners.slots();
+    handle_.reset(lance_ffi_selected_partition_open(task_->handle_.get(),
+        reinterpret_cast<const uint8_t*>(canonical.data()), canonical.size(), slots.data(), slots.size()));
+    if (!handle_) throw LanceSelectedReadTask::failure("Cannot open original selected Lance partition");
+    task_->requireActive();
+    projection_.assign(partition.exact_read_receipts().physical_projection().begin(),
+        partition.exact_read_receipts().physical_projection().end());
+  }
+
+  LanceSelectedPartitionReader(const LanceSelectedPartitionReader&) = delete;
+  LanceSelectedPartitionReader& operator=(const LanceSelectedPartitionReader&) = delete;
+
+  void requireActive() const { task_->requireActive(); }
+  const std::vector<std::string>& projection() const noexcept { return projection_; }
+
+  // Original full physical base schema. Caller supplies an empty C Data slot.
+  void schema(struct ArrowSchema* out) const {
+    requireActive();
+    if (lance_ffi_selected_partition_schema(handle_.get(), out) != 0) {
+      throw LanceSelectedReadTask::failure("Cannot read original selected Lance schema");
+    }
+    requireActive();
+  }
+
+  // Successful output always retains the pre/post host check even if all
+  // bytes came from SDK caches. Caller must close this cursor after any
+  // terminal failure including a downstream Arrow import failure.
+  int32_t next(uint64_t maxRows, struct ArrowArray* outArray, struct ArrowSchema* outSchema) {
+    requireActive();
+    const auto status = lance_ffi_selected_partition_next(handle_.get(), maxRows, outArray, outSchema);
+    if (status < 0) throw LanceSelectedReadTask::failure("Cannot read original selected Lance partition");
+    requireActive();
+    return status;
+  }
+
+ private:
+  struct Deleter {
+    void operator()(LanceCSelectedPartition* cursor) const noexcept {
+      lance_ffi_selected_partition_close(cursor);
+    }
+  };
+  // Reverse destruction order: cursor first, SDK task reference second.
+  const std::shared_ptr<const LanceSelectedReadTask> task_;
+  std::unique_ptr<LanceCSelectedPartition, Deleter> handle_;
+  std::vector<std::string> projection_;
+};
+
+}  // namespace pangrova::lance

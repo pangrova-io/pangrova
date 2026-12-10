@@ -33,6 +33,14 @@ int32_t pangrova_selected_owner_fixture_slots(void* task, LanceCJoinedReadOwner*
 int32_t pangrova_selected_owner_fixture_require_active(void* task);
 int32_t pangrova_selected_owner_fixture_facts(void* task, PangrovaSelectedFixtureFacts* out);
 int32_t pangrova_selected_owner_fixture_close(void* task);
+// Exercise the exact C++ reader used by the Worker LanceBatchReader, on
+// the existing joined-owner fixture. Test-only, not the release ABI.
+int32_t pangrova_selected_reader_fixture_open(void* task, uint64_t row_bound,
+    uint64_t metadata_bytes, uint64_t decoded_bytes, void** cursor);
+int32_t pangrova_selected_reader_fixture_schema(void* cursor, struct ArrowSchema* schema);
+int32_t pangrova_selected_reader_fixture_next(void* cursor, uint64_t max_rows,
+    struct ArrowArray* array, struct ArrowSchema* schema);
+void pangrova_selected_reader_fixture_close(void* cursor);
 
 #ifdef __cplusplus
 }

@@ -16,6 +16,7 @@
 
 #include "lance_c_ffi.h"
 #include "lance/LanceStorageContext.h"
+#include "lance/LanceSelectedPartitionReader.h"
 #include "engine/columnar/ArrowCData.h"
 #include "engine/columnar/ColumnarImportLayout.h"
 #include "engine/memory/ColumnarMemoryPool.h"
@@ -44,16 +45,7 @@ void ensureLanceRuntime() {
   });
 }
 
-facebook::velox::RowTypePtr readDatasetType(LanceCReader* reader) {
-  columnar::ArrowCData data;
-  auto& schema = data.schema;
-  if (lance_ffi_reader_schema(reader, &schema) != 0) {
-    const char* error = lance_ffi_last_error();
-    throw std::runtime_error(
-        std::string("LanceBatchReader: failed to read dataset schema") +
-        (error == nullptr ? "" : std::string(": ") + error));
-  }
-
+facebook::velox::RowTypePtr importDatasetType(ArrowSchema& schema) {
   auto imported = arrow::ImportSchema(&schema);
   if (!imported.ok()) throw std::runtime_error(imported.status().ToString());
   auto normalized = columnar::normalizeImportSchema(**imported);
@@ -68,6 +60,17 @@ facebook::velox::RowTypePtr readDatasetType(LanceCReader* reader) {
         "LanceBatchReader: dataset schema must be a non-empty row");
   }
   return rowType;
+}
+
+facebook::velox::RowTypePtr readDatasetType(LanceCReader* reader) {
+  columnar::ArrowCData data;
+  if (lance_ffi_reader_schema(reader, &data.schema) != 0) {
+    const char* error = lance_ffi_last_error();
+    throw std::runtime_error(
+        std::string("LanceBatchReader: failed to read dataset schema") +
+        (error == nullptr ? "" : std::string(": ") + error));
+  }
+  return importDatasetType(data.schema);
 }
 
 // The ordinary accepted Dataset scanner already exposes a catalog-pinned
@@ -217,6 +220,30 @@ LanceBatchReader::LanceBatchReader(
   }
 }
 
+LanceBatchReader::LanceBatchReader(facebook::velox::memory::MemoryPool* pool,
+    const facebook::velox::RowTypePtr& exactPhysicalType,
+    std::unique_ptr<LanceSelectedPartitionReader> selectedCursor)
+    : selected_cursor_(std::move(selectedCursor)), pool_(pool), output_type_(exactPhysicalType) {
+  if (!pool_ || !output_type_ || output_type_->size() == 0 || !selected_cursor_) {
+    throw std::invalid_argument("Selected Lance reader requires its exact physical projection and task pool");
+  }
+  if (output_type_->names() != selected_cursor_->projection()) {
+    throw std::invalid_argument("Selected Lance projection differs from the original planned ordinal names");
+  }
+  columnar_pool_ = std::make_shared<memory::ColumnarMemoryPool>(pool_->shared_from_this());
+  columnar::ArrowCData data;
+  selected_cursor_->schema(&data.schema);
+  auto physicalType = resolvePhysicalProjection(output_type_, importDatasetType(data.schema),
+      output_type_->names(), false);
+  // Ordinary reads may synthesize a missing column or count carrier. A
+  // selected receipt already freezes every physical field in ordinal order:
+  // neither substitution nor a second SDK projection is permitted.
+  if (physicalType->names() != output_type_->names() || !physicalType->equivalent(*output_type_)) {
+    throw std::runtime_error("Selected Lance schema differs from the frozen physical projection");
+  }
+  selected_cursor_->requireActive();
+}
+
 void LanceBatchReader::ReaderDeleter::operator()(LanceCReader* reader) const noexcept {
   lance_ffi_reader_close(reader);
 }
@@ -232,6 +259,9 @@ bool LanceBatchReader::hasNext() const {
 
 uint64_t LanceBatchReader::lastBatchRowStart() const {
   if (failure_) std::rethrow_exception(failure_);
+  if (selected_cursor_) {
+    throw std::logic_error("Selected Lance partition exposes its exact row-position projection, not a file offset");
+  }
   uint64_t position = 0;
   if (lance_ffi_reader_last_batch_row_start(lance_reader_handle_.get(), &position) != 0) {
     const auto* error = lance_ffi_last_error();
@@ -254,8 +284,8 @@ facebook::velox::RowVectorPtr LanceBatchReader::next(uint64_t maxRows) {
 
   try {
     columnar::ArrowCData data;
-    const int32_t rc = lance_ffi_reader_next(
-        lance_reader_handle_.get(), &data.array, &data.schema, maxRows);
+    const int32_t rc = selected_cursor_ ? selected_cursor_->next(maxRows, &data.array, &data.schema)
+        : lance_ffi_reader_next(lance_reader_handle_.get(), &data.array, &data.schema, maxRows);
     if (rc == 0) {
       exhausted_ = true;
       return nullptr;
@@ -279,10 +309,12 @@ facebook::velox::RowVectorPtr LanceBatchReader::next(uint64_t maxRows) {
     if (rows->size() != emittedRows) {
       throw std::runtime_error("Lance Arrow import changed the emitted row count");
     }
+    if (selected_cursor_) selected_cursor_->requireActive();
     return rows;
   } catch (...) {
     failure_ = std::current_exception();
     lance_reader_handle_.reset();
+    selected_cursor_.reset();
     throw;
   }
 }
