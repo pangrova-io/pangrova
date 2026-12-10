@@ -1,12 +1,14 @@
 package org.pangrova.server.worker.bootstrap;
 
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.config.PangrovaConfiguration;
 import org.pangrova.config.constants.WorkerOptions;
 import org.pangrova.protocol.catalog.PaimonCatalogFormat;
 import org.pangrova.worker.bootstrap.WorkerBootstrap;
 import org.pangrova.worker.catalog.PaimonStageControlClient;
 import org.pangrova.worker.catalog.WorkerCatalogRuntime;
+import org.pangrova.worker.file.ObjectStoreAccessorFactory;
 
 import java.io.IOException;
 import java.net.URI;
@@ -40,14 +42,15 @@ public final class WorkerCompactionRuntimeBootstrap {
                 org.pangrova.transport.http.tls.PemTlsTrust.context(settings.rootCa()));
         // A Native rewrite role transfers its staged output through the Worker's own object-store
         // accessors, so this deployment owns one factory and retires it with the backend.
-        var accessors = org.pangrova.worker.file.ObjectStoreAccessorFactory.discover();
-        Runnable closeDeployment = () -> {
-            try {
-                stageControl.close();
-            } finally {
-                accessors.close();
-            }
-        };
+        ObjectStoreAccessorFactory accessors;
+        try {
+            accessors = ObjectStoreAccessorFactory.discover();
+        } catch (RuntimeException | Error failure) {
+            // The transport already owns resources even when provider discovery cannot finish.
+            ResourceCloser.closeAll(failure, stageControl::close);
+            throw failure;
+        }
+        Runnable closeDeployment = () -> ResourceCloser.closeAll(null, stageControl::close, accessors::close);
         try {
             var resources = catalogs.compactionResources(PaimonCatalogFormat.class,
                     (declaration, tenant) -> stageControl.access(declaration),
@@ -56,7 +59,7 @@ public final class WorkerCompactionRuntimeBootstrap {
             bootstrap.installCompactionResources(List.of(resources), settings.concurrent(), settings.queue(),
                     closeDeployment, () -> accessors);
         } catch (RuntimeException | Error failure) {
-            org.pangrova.common.lifecycle.ResourceCloser.closeAll(failure, closeDeployment);
+            ResourceCloser.closeAll(failure, closeDeployment);
             throw failure;
         }
     }

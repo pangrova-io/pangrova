@@ -159,6 +159,18 @@ class CdcPreparedSdkRecoveryIntegrationTest extends ContainerTestBase {
                 false, kafkaProperties, Optional.of(LocalMergeCase.EXACT_INTEGERS));
     }
 
+    static void verifyDeclaredKeyMerge(PGSimpleDataSource db, Path directory, String bootstrap,
+            boolean iceberg, boolean local) throws Exception {
+        CdcSdkTestTable table = iceberg
+                ? new IcebergCdcSdkTestTable(CATALOG, directory, db.getURL(), db.getUser(),
+                        db.getPassword() == null ? "" : db.getPassword())
+                : new PaimonCdcSdkTestTable(directory, db.getURL(), db.getUser(),
+                        db.getPassword() == null ? "" : db.getPassword());
+        var declared = CdcDeclaredKeyJournalFixture.produce(bootstrap);
+        verify(db, table, false, declared.properties(), local ? Optional.of(LocalMergeCase.ORDINARY) : Optional.empty(),
+                Optional.of(declared));
+    }
+
     private static void verify(PGSimpleDataSource db, CdcSdkTestTable table, boolean published,
             Map<String, String> kafkaProperties) throws Exception {
         verify(db, table, published, kafkaProperties, Optional.empty());
@@ -166,6 +178,12 @@ class CdcPreparedSdkRecoveryIntegrationTest extends ContainerTestBase {
 
     private static void verify(PGSimpleDataSource db, CdcSdkTestTable table, boolean published,
             Map<String, String> kafkaProperties, Optional<LocalMergeCase> local) throws Exception {
+        verify(db, table, published, kafkaProperties, local, Optional.empty());
+    }
+
+    private static void verify(PGSimpleDataSource db, CdcSdkTestTable table, boolean published,
+            Map<String, String> kafkaProperties, Optional<LocalMergeCase> local,
+            Optional<CdcDeclaredKeyJournalFixture> declared) throws Exception {
         long base = table.initialize();
         var descriptor = new CatalogDescriptor(CATALOG, CatalogType.CONNECTOR, table.storageContract().provider(),
                 CatalogState.ACTIVE,
@@ -174,7 +192,8 @@ class CdcPreparedSdkRecoveryIntegrationTest extends ContainerTestBase {
         try {
             var worker = openCatalog(table, descriptor);
             try {
-                recoverSdkPublication(db, table, coordinator, worker, base, published, kafkaProperties, local);
+                recoverSdkPublication(db, table, coordinator, worker, base, published, kafkaProperties, local, declared);
+                declared.ifPresent(CdcDeclaredKeyJournalFixture::assertObserved);
             } finally {
                 worker.shutdown();
             }
@@ -189,12 +208,14 @@ class CdcPreparedSdkRecoveryIntegrationTest extends ContainerTestBase {
 
     private static void recoverSdkPublication(PGSimpleDataSource db, CdcSdkTestTable table,
             ConnectorCatalogHandle catalog, ConnectorCatalogHandle worker, long base, boolean published,
-            Map<String, String> kafkaProperties, Optional<LocalMergeCase> local) throws Exception {
+            Map<String, String> kafkaProperties, Optional<LocalMergeCase> local,
+            Optional<CdcDeclaredKeyJournalFixture> declared) throws Exception {
         boolean kafka = !kafkaProperties.isEmpty();
         var stream = new StreamState("stream-" + UUID.randomUUID(), TENANT, "checkpoint-" + UUID.randomUUID(),
                 StreamLifecycleState.RUNNING, "lake.raw.events", kafka ? "kafka" : "fixture",
                 kafka ? kafkaProperties : Map.of("topic", "orders"),
-                "canal-json", Map.of(CdcWriteAuthority.PRIVILEGES_PROPERTY, "INSERT,UPDATE,DELETE"),
+                declared.map(CdcDeclaredKeyJournalFixture::format).orElse("canal-json"),
+                Map.of(CdcWriteAuthority.PRIVILEGES_PROPERTY, "INSERT,UPDATE,DELETE"),
                 PRINCIPAL, COORDINATOR, 1L, 1, null, 0L, 0L, 0L, null, Instant.EPOCH, Instant.EPOCH);
         var sources = CdcSourceRegistry.discover(CdcPreparedSdkRecoveryIntegrationTest.class.getClassLoader());
         try (var observer = kafka ? sources.open(stream) : null) {
@@ -202,7 +223,10 @@ class CdcPreparedSdkRecoveryIntegrationTest extends ContainerTestBase {
                     : Map.of(PARTITION, new CdcInitialPosition(CdcInitialPositionOrigin.EARLIEST, 0, 2, 0));
             Supplier<CdcSourceInventory> inventory = () -> kafka ? observer.exactInventory().orElseThrow() : INVENTORY;
             var observation = new SourceObservation(stream, inventory.get(), initial, inventory);
-            recoverObservedPublication(db, table, catalog, worker, base, published, observation, sources,
+            declared.ifPresent(contract -> contract.assertInventory(observation.inventory()));
+            var converters = declared.map(CdcDeclaredKeyJournalFixture::observingConverters).orElseGet(() ->
+                    CdcRecordConverterRegistry.discover(CdcPreparedSdkRecoveryIntegrationTest.class.getClassLoader()));
+            recoverObservedPublication(db, table, catalog, worker, base, published, observation, sources, converters,
                     local.map(merge -> new LocalMergeSource(java.util.Objects.requireNonNull(observer), merge)));
         }
     }
@@ -212,7 +236,8 @@ class CdcPreparedSdkRecoveryIntegrationTest extends ContainerTestBase {
 
     private static void recoverObservedPublication(PGSimpleDataSource db, CdcSdkTestTable table,
             ConnectorCatalogHandle catalog, ConnectorCatalogHandle worker, long base, boolean published,
-            SourceObservation observation, CdcSourceRegistry sources, Optional<LocalMergeSource> local) throws Exception {
+            SourceObservation observation, CdcSourceRegistry sources, CdcRecordConverterRegistry converters,
+            Optional<LocalMergeSource> local) throws Exception {
         var stream = observation.stream();
         var offsets = new JdbcStreamOffsetStore(db);
         var writes = new JdbcWriteCommitJournal(db);
@@ -251,7 +276,7 @@ class CdcPreparedSdkRecoveryIntegrationTest extends ContainerTestBase {
         if (local.isPresent()) {
             try {
                 executeLocalMerge(db, table, catalog, base, stream, session,
-                        new LocalMergePlan(anchor, writePlan, plan, starts, ends), local.orElseThrow());
+                        new LocalMergePlan(anchor, writePlan, plan, starts, ends), local.orElseThrow(), converters);
             } finally {
                 leases.release(leader.leaseKey(), leader.holderId(), leader.epoch());
             }
@@ -260,7 +285,7 @@ class CdcPreparedSdkRecoveryIntegrationTest extends ContainerTestBase {
 
         var closed = new AtomicBoolean();
         CdcWorkerTaskResourcesProvider provider = "kafka".equals(stream.sourceProvider())
-                ? configuredWorkerResources(worker, sources, stream.sourceProperties(), closed)
+                ? configuredWorkerResources(worker, sources, stream.sourceProperties(), closed, converters)
                 : request -> resources(worker, request, closed);
         var workerId = new WorkerExecutionIdentity(UUID.randomUUID().toString(), UUID.randomUUID().toString());
         var tracker = new CoordinatorTaskTracker();
@@ -323,7 +348,7 @@ class CdcPreparedSdkRecoveryIntegrationTest extends ContainerTestBase {
 
     private static void executeLocalMerge(PGSimpleDataSource db, CdcSdkTestTable table,
             ConnectorCatalogHandle catalog, long base, StreamState stream, ConnectorSession session,
-            LocalMergePlan planned, LocalMergeSource source) throws Exception {
+            LocalMergePlan planned, LocalMergeSource source, CdcRecordConverterRegistry converters) throws Exception {
         assertThat(planned.write().outputHandle().requiresSingleCdcRange()).isTrue();
         var anchor = planned.anchor();
         var anchors = new JdbcExecutionAnchorStore(db);
@@ -336,8 +361,7 @@ class CdcPreparedSdkRecoveryIntegrationTest extends ContainerTestBase {
         var admitted = new AtomicReference<WriteCommitEntry>();
         try (var authority = new CoordinatorExecutionAuthority(anchors, anchor.ownerId(),
                 anchor.ownerIncarnation(), Duration.ofMinutes(5))) {
-            var executor = new LocalCdcBatchExecutor(writes, authority, recovery, quarantine,
-                    CdcRecordConverterRegistry.discover(CdcPreparedSdkRecoveryIntegrationTest.class.getClassLoader()));
+            var executor = new LocalCdcBatchExecutor(writes, authority, recovery, quarantine, converters);
             executor.execute(stream, trace.observeCatalog(catalog), session, trace.observeSource(source.reader()),
                     planned.write(), planned.tasks(), anchor, () -> false,
                     () -> assertThat(authority.backend().current(anchor.executionId())).contains(anchor),
@@ -440,7 +464,8 @@ class CdcPreparedSdkRecoveryIntegrationTest extends ContainerTestBase {
     }
 
     private static CdcWorkerTaskResourcesProvider configuredWorkerResources(ConnectorCatalogHandle worker,
-            CdcSourceRegistry sources, Map<String, String> properties, AtomicBoolean released) {
+            CdcSourceRegistry sources, Map<String, String> properties, AtomicBoolean released,
+            CdcRecordConverterRegistry converters) {
         var resolver = new CatalogResourceResolver() {
             private CatalogResources bound;
             private String taskId;
@@ -475,8 +500,7 @@ class CdcPreparedSdkRecoveryIntegrationTest extends ContainerTestBase {
                 assertThat(released.compareAndSet(false, true)).isTrue();
             }
         };
-        return new ConfiguredCdcWorkerTaskResourcesProvider(sources, CdcRecordConverterRegistry.discover(
-                CdcPreparedSdkRecoveryIntegrationTest.class.getClassLoader()), resolver, ignored -> properties);
+        return new ConfiguredCdcWorkerTaskResourcesProvider(sources, converters, resolver, ignored -> properties);
     }
 
     private static CdcWorkerTaskResources resources(ConnectorCatalogHandle worker, TaskRequest request,

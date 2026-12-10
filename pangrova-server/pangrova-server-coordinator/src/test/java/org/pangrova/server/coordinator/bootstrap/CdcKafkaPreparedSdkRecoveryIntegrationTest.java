@@ -108,6 +108,22 @@ class CdcKafkaPreparedSdkRecoveryIntegrationTest extends ContainerTestBase {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
+    void declaredSourceKeysTraverseTheOriginalLocalJournalAndSdk(boolean iceberg, @TempDir Path directory)
+            throws Exception {
+        CdcPreparedSdkRecoveryIntegrationTest.verifyDeclaredKeyMerge((PGSimpleDataSource) MigratedPostgres.create(),
+                directory, KAFKA.getBootstrapServers(), iceberg, true);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void declaredSourceKeysTraverseTheOriginalWorkerAndSuccessorJournal(boolean iceberg, @TempDir Path directory)
+            throws Exception {
+        CdcPreparedSdkRecoveryIntegrationTest.verifyDeclaredKeyMerge((PGSimpleDataSource) MigratedPostgres.create(),
+                directory, KAFKA.getBootstrapServers(), iceberg, false);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
     void recoverIcebergCommittedKafkaMergeAfterOriginalWorkerReleasesCatalog(boolean published, @TempDir Path directory)
             throws Exception {
         CdcPreparedSdkRecoveryIntegrationTest.verifyIceberg((PGSimpleDataSource) MigratedPostgres.create(),
