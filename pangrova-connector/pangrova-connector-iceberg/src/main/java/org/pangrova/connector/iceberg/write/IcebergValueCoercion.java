@@ -212,9 +212,8 @@ final class IcebergValueCoercion {
             GenericRecord record = GenericRecord.create(structType);
             for (int i = 0; i < structFields.size(); i++) {
                 Types.NestedField field = structFields.get(i);
-                Object fieldValue = map.get(named ? field.name()
-                        : FunctionBindingDeclarations.anonymousComputedField(i));
-                record.setField(field.name(), coerceValue(fieldValue, field.type(), column + "." + field.name()));
+                String source = named ? field.name() : FunctionBindingDeclarations.anonymousComputedField(i);
+                record.setField(field.name(), coerceStructMember(map, field, source, named, column));
             }
             return record;
         }
@@ -226,6 +225,16 @@ final class IcebergValueCoercion {
             record.setField(field.name(), coerceValue(fields.get(i), field.type(), column + "." + field.name()));
         }
         return record;
+    }
+
+    private static Object coerceStructMember(Map<?, ?> source, Types.NestedField field, String sourceName,
+            boolean named, String column) {
+        if (named && !source.containsKey(sourceName) && field.type().isPrimitiveType()) {
+            // Match the top-level mapper: an absent primitive uses the SDK default;
+            // present NULL and the existing positional shape keep their meaning.
+            return omittedValue(field);
+        }
+        return coerceValue(source.get(sourceName), field.type(), column + "." + field.name());
     }
 
     /**

@@ -169,6 +169,37 @@ class IcebergValueCoercionTest {
         }
     }
 
+    @Test
+    void missingNamedPrimitiveFieldUsesSdkDefaultButPresentNullAndPositionsKeepTheirMeaning() {
+        var field = Types.NestedField.optional("label").withId(2).ofType(Types.StringType.get())
+                .withInitialDefault("initial").withWriteDefault("ready").build();
+        var type = Types.StructType.of(Types.NestedField.required(1, "id", Types.LongType.get()), field);
+
+        var absent = (GenericRecord) IcebergValueCoercion.coerceValue(Map.of("id", 7), type, "profile");
+        assertThat(absent.getField("id")).isEqualTo(7L);
+        assertThat(absent.getField("label")).isEqualTo("ready");
+        var input = new LinkedHashMap<String, Object>();
+        input.put("id", 7);
+        input.put("label", null);
+        var explicit = (GenericRecord) IcebergValueCoercion.coerceValue(input, type, "profile");
+        assertThat(explicit.getField("label")).isNull();
+        input.put("label", "actual");
+        var provided = (GenericRecord) IcebergValueCoercion.coerceValue(input, type, "profile");
+        assertThat(provided.getField("label")).isEqualTo("actual");
+        assertThatThrownBy(() -> IcebergValueCoercion.coerceValue(Map.of("label", "actual"), type, "profile"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> IcebergValueCoercion.coerceValue(Map.of("id", 7, "extra", 3), type, "profile"))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        var list = Types.ListType.ofOptional(3, type);
+        var nested = (List<?>) IcebergValueCoercion.coerceValue(Arrays.asList(Map.of("id", 7), null),
+                list, "profiles");
+        assertThat(((GenericRecord) nested.get(0)).getField("label")).isEqualTo("ready");
+        assertThat(nested.get(1)).isNull();
+        var positional = (GenericRecord) IcebergValueCoercion.coerceValue(List.of(7), type, "profile");
+        assertThat(positional.getField("label")).isNull();
+    }
+
     /** A nested refusal must reach the operator as the column path, not a bare element type. */
     @Test
     void aNestedValueBeyondItsDeclaredTypeNamesItsColumnPath() {

@@ -118,4 +118,9 @@ class CdcKafkaPublicationIntegrationTest extends ContainerTestBase {
         CdcIntegralDecimalPublicationIntegrationTest.verifyIceberg((PGSimpleDataSource) MigratedPostgres.create(),
                 warehouse, Optional.of(KAFKA.getBootstrapServers()), reject);
     }
+    @Test
+    void officialNestedDefaultsKafkaPublishesIcebergAndRecoversCheckpoint() throws Exception {
+        CdcNestedDefaultPublicationIntegrationTest.verifyIceberg((PGSimpleDataSource) MigratedPostgres.create(),
+                warehouse, Optional.of(KAFKA.getBootstrapServers()));
+    }
 }
