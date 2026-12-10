@@ -77,12 +77,7 @@ final class IcebergCompactionRows {
         }
         long[] surviving = {0};
         checkpoint.run();
-        // Identity fields may be supplied only by the manifest (for example, registered partitioned files).
-        // Use the same per-task constants and physical projection as the SDK's generic table scan.
-        var constants = PartitionUtil.constantsMap(task, IdentityPartitionConverters::convertConstant);
-        var reader = FormatModelRegistry.readBuilder(task.file().format(), Record.class,
-                        table.io().newInputFile(task.file().location()))
-                .project(table.schema()).idToConstant(constants).split(task.start(), task.length()).build();
+        var reader = openTask(table, table.schema(), task);
         long physical = visitRows(reader, task, deletedPositions, (row, position) -> {
             if (keep.test(row)) {
                 survivor.accept(row);
@@ -111,9 +106,16 @@ final class IcebergCompactionRows {
         if (task.file().format() != FileFormat.PARQUET) {
             throw new UnsupportedOperationException("Iceberg Parquet row scan requires its original Parquet file");
         }
-        var reader = IcebergDataFileReader.openProjected(table.io().newInputFile(task.file().location()),
-                FileFormat.PARQUET, schema, task.start(), task.length());
-        return visitRows(reader, task, deletedPositions, consumer, exact, checkpoint);
+        return visitRows(openTask(table, schema, task), task, deletedPositions, consumer, exact, checkpoint);
+    }
+
+    private static CloseableIterable<Record> openTask(Table table, Schema schema, FileScanTask task) {
+        // Project the SDK's manifest identity constants by field ID, including registered data files
+        // that store only non-partition columns. All existing scan callers share the same SDK semantics.
+        var constants = PartitionUtil.constantsMap(task, IdentityPartitionConverters::convertConstant);
+        return FormatModelRegistry.readBuilder(task.file().format(), Record.class,
+                        table.io().newInputFile(task.file().location()))
+                .project(schema).idToConstant(constants).split(task.start(), task.length()).build();
     }
 
     private static long visitRows(CloseableIterable<Record> reader, FileScanTask task,

@@ -29,7 +29,7 @@ import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-/** Ordinary registered Parquet identity partitions, with an actual scoped RECLUSTER. */
+/** Ordinary registered Parquet identity partitions and their maintenance read paths. */
 class IcebergReclusterIdentityPartitionTest {
     private static final Schema PHYSICAL = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()));
     private static final Schema TABLE_SCHEMA = new Schema(PHYSICAL.columns().get(0),
@@ -71,6 +71,44 @@ class IcebergReclusterIdentityPartitionTest {
                     .containsExactlyInAnyOrderElementsOf(expected);
             verifyPhysical(table, right);
         }
+    }
+
+    @Test
+    void logicalReaderReconstructsRegisteredPartitionValuesAcrossSelectedSnapshots() throws IOException {
+        HadoopTestGuard.assumeHadoopCompatible();
+        try (var catalog = new HadoopCatalog(new Configuration(), directory.toString())) {
+            catalog.createNamespace(Namespace.of("maintenance"));
+            var id = TableIdentifier.of("maintenance", "logical_registered");
+            var table = catalog.createTable(id, TABLE_SCHEMA,
+                    PartitionSpec.builderFor(TABLE_SCHEMA).identity("region").build(), Map.of("format-version", "2"));
+            var east = append(table, "华东", 1L, 4L);
+            append(table, "华西", 9L, 8L);
+            long first = table.currentSnapshot().snapshotId();
+            append(table, "华东", 2L, 3L);
+            long second = table.currentSnapshot().snapshotId();
+            table.newRowDelta().addDeletes(
+                    IcebergDeleteWriter.buildPositionDeleteFile(table, east, List.of(1L))).commit();
+            long third = table.currentSnapshot().snapshotId();
+            try (var independent = new HadoopCatalog(new Configuration(), directory.toString())) {
+                Table observed = independent.loadTable(id);
+                assertLogicalReader(observed, first, List.of("1:华东", "4:华东", "9:华西", "8:华西"));
+                assertLogicalReader(observed, second,
+                        List.of("1:华东", "4:华东", "9:华西", "8:华西", "2:华东", "3:华东"));
+                assertLogicalReader(observed, third, List.of("1:华东", "9:华西", "8:华西", "2:华东", "3:华东"));
+            }
+        }
+    }
+
+    private static void assertLogicalReader(Table table, long snapshot, List<String> expected) throws IOException {
+        var rows = new ArrayList<String>();
+        try (var tasks = table.newScan().useSnapshot(snapshot).planFiles()) {
+            for (var task : tasks) {
+                IcebergLogicalParquetReader.forEachWholeFile(table, task,
+                        row -> rows.add(row.getField("id") + ":" + row.getField("region")));
+            }
+        }
+        assertThat(rows).containsExactlyInAnyOrderElementsOf(expected);
+        assertThat(rows).containsExactlyInAnyOrderElementsOf(logicalRows(table, snapshot));
     }
 
     private static void verifyPhysical(Table table, DataFile untouched) throws IOException {
