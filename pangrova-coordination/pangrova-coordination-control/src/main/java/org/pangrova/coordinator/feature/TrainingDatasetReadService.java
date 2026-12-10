@@ -198,6 +198,11 @@ public final class TrainingDatasetReadService {
         return statements.describeVersion(key, caller);
     }
 
+    /** Active ordinary materialized result metadata, without a Worker or a row range. */
+    public TrainingDatasetStatementService.VersionDescription describeEmptyResult(Key key, QuerySession caller) {
+        return statements.describeEmptyResult(key, caller);
+    }
+
     /** Stateless page discovery reauthorizes the exact retained manifest on every request. */
     public NextPage nextPage(Range range, QuerySession caller) {
         return nextPage(range, caller, MaterializedReadAdmission.ORDINARY);

@@ -564,6 +564,21 @@ public interface TrainingDatasetLifecycleStore {
     Version markPublished(Key key, GenerationManifest manifest, Intent intent,
                           java.util.function.Consumer<GenerationOutput> requireOutput, Instant now);
 
+    /** Metadata of a published empty result. It is not a read lease or an object credential. */
+    record PublishedArrowSchema(String format, String ipcBase64, String ipcSha256, String logicalSchemaSha256) {
+        public PublishedArrowSchema {
+            if (!"ARROW_IPC_SCHEMA_STREAM_V1".equals(format) || ipcBase64 == null || ipcBase64.isEmpty()
+                    || ipcBase64.length() > 4 * ((1024 * 1024 + 2) / 3)) {
+                throw new IllegalArgumentException("Invalid bounded Arrow schema stream metadata");
+            }
+            requireDigest(ipcSha256);
+            requireDigest(logicalSchemaSha256);
+        }
+    }
+
+    /** Restores only original schema metadata under the exact active publication and current authorization. */
+    PublishedArrowSchema emptyResultSchema(Key key, GenerationManifest manifest, Intent intent, Instant now);
+
     /** One bounded verified page; offsets are local half-open intervals in exact immutable objects. */
     record IndexedRange(GenerationOutput output, long start, long stop) {
         public IndexedRange {

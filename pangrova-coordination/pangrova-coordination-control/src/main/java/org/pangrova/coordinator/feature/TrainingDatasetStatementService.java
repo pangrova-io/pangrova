@@ -555,9 +555,15 @@ public final class TrainingDatasetStatementService {
     }
 
     /** Authorized logical version and its immutable enrolled source set, never a public read grant. */
-    public record VersionDescription(Version version, List<SourceVersion> sourceVersions) {
+    public record VersionDescription(Version version, List<SourceVersion> sourceVersions,
+            java.util.Optional<TrainingDatasetLifecycleStore.PublishedArrowSchema> arrowSchema) {
+        public VersionDescription(Version version, List<SourceVersion> sourceVersions) {
+            this(version, sourceVersions, java.util.Optional.empty());
+        }
+
         public VersionDescription {
             Objects.requireNonNull(version, "Dataset version");
+            Objects.requireNonNull(arrowSchema, "optional Arrow schema");
             sourceVersions = List.copyOf(sourceVersions);
             if (sourceVersions.isEmpty() || sourceVersions.size() > DatasetSourceHold.MAX_SOURCES
                     || !sourceVersions.get(0).equals(SourceVersion.from(version.definition().source()))) {
@@ -582,6 +588,26 @@ public final class TrainingDatasetStatementService {
         return describeVersion(key, session, MaterializedReadAdmission.ORDINARY);
     }
 
+
+    /** Explicit zero-row metadata discovery; no object URI, read lease or Worker task is issued. */
+    public VersionDescription describeEmptyResult(Key key, QuerySession session) {
+        var description = describeVersion(key, session);
+        var version = description.version();
+        if (version.definition().strategy() != TrainingDatasetReadStrategy.MATERIALIZED
+                || version.state() != TrainingDatasetState.PUBLISHED
+                || version.published().orElseThrow().rowCount() != 0
+                || !version.definition().retentionUntil().isAfter(clock.instant())) {
+            throw invalid("Arrow schema metadata requires an active published empty materialized result");
+        }
+        validateRetainedSource(version);
+        storageAuthority.requireCurrent(version);
+        var proof = lifecycle.emptyResultSchema(
+                key, manifest(version), version.intent().orElseThrow(), clock.instant());
+        if (!version.definition().retentionUntil().isAfter(clock.instant())) {
+            throw invalid("Training Dataset retention promise expired while retrieving schema");
+        }
+        return new VersionDescription(version, description.sourceVersions(), java.util.Optional.of(proof));
+    }
 
     /** Internal process-selected mode; no caller metadata or public route can select qualification. */
     private VersionDescription describeVersion(Key key, QuerySession session, MaterializedReadAdmission admission) {

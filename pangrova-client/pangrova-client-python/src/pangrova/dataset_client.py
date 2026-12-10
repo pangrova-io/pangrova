@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from base64 import b64decode
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from re import fullmatch
 from datetime import datetime, timezone
+from hashlib import sha256
 from io import RawIOBase
 from time import monotonic
 from typing import TYPE_CHECKING, BinaryIO
@@ -88,6 +90,10 @@ def _source_versions(response: dict) -> tuple[DatasetSourceVersion, ...]:
 def get_dataset_version_status(client: Client, catalog: str, schema: str, name: str, version: int) -> DatasetVersionStatus:
     """Inspect any retained lifecycle state, including pending/failed/retired versions."""
     _, response = client._request_json("GET", _version_path(catalog, schema, name, version))
+    return _version_status(catalog, schema, name, version, response)
+
+
+def _version_status(catalog: str, schema: str, name: str, version: int, response: dict) -> DatasetVersionStatus:
     if (response.get("catalog"), response.get("schema"), response.get("name"), response.get("version")) != (
         catalog, schema, name, version
     ) or type(response.get("version")) is not int:
@@ -711,16 +717,63 @@ def _ordered_reader_batches(first: RecordBatch, stream) -> Iterator[RecordBatch]
             del batch
 
 
+def _empty_materialized_schema(client: Client, manifest: MaterializedDatasetManifest, deadline: float | None):
+    from pyarrow import BufferReader, ipc
+
+    if manifest.row_count != 0:
+        raise ValueError("Nonempty materialized Datasets require an explicit ordered range")
+    _check_expiry(manifest.retention_until)
+    path = _version_path(manifest.catalog, manifest.schema, manifest.name, manifest.version)
+    _, body = client._request_json("GET", path + "?includeArrowSchema=true", timeout=_remaining_timeout(deadline))
+    status = _version_status(manifest.catalog, manifest.schema, manifest.name, manifest.version, body)
+    if status.state != "PUBLISHED" or _materialized_manifest(status) != manifest:
+        raise ProtocolError("Empty Dataset schema differs from the requested publication")
+
+    evidence = body.get("arrowSchema")
+    if (not isinstance(evidence, dict) or evidence.get("format") != "ARROW_IPC_SCHEMA_STREAM_V1"
+            or evidence.get("logicalSchemaSha256") != manifest.schema_sha256):
+        raise ProtocolError("Empty Dataset lacks matching published Arrow schema evidence")
+    encoded = evidence.get("ipcBase64")
+    max_bytes = 1 << 20
+    if not isinstance(encoded, str) or not 0 < len(encoded) <= ((max_bytes + 2) // 3) * 4:
+        raise ProtocolError("Empty Dataset schema is missing or exceeds the IPC limit")
+    try:
+        payload = b64decode(encoded, validate=True)
+    except ValueError as exc:
+        raise ProtocolError("Invalid empty Dataset IPC encoding") from exc
+    if len(payload) > max_bytes or sha256(payload).hexdigest() != evidence.get("ipcSha256"):
+        raise ProtocolError("Empty Dataset IPC digest or byte size differs")
+    # Read just the schema message. Never decode a batch or silently accept another
+    # IPC stream after the terminator. Even an empty batch is not schema evidence.
+    with BufferReader(payload) as source:
+        try:
+            message = ipc.read_message(source)
+            if (message.type != "schema" or source.tell() != len(payload) - 8
+                    or source.read(8) != b"\xff\xff\xff\xff\x00\x00\x00\x00"):
+                raise ProtocolError("Expected one Arrow IPC schema message followed by EOS")
+            schema = ipc.read_schema(message)
+        except (ValueError, OSError, EOFError, StopIteration) as exc:
+            raise ProtocolError("Invalid published empty Dataset IPC schema") from exc
+    if tuple(schema.names) != manifest.columns:
+        raise ProtocolError("Empty Dataset Arrow schema differs from the published column order")
+    _remaining_timeout(deadline)
+    _check_expiry(manifest.retention_until)
+    return schema
+
+
 @contextmanager
 def open_dataset_record_batch_reader(client_factory: Callable[[], Client],
-                                     selection: SnapshotDatasetManifest | DatasetRangeRequest, *,
+                                     selection: SnapshotDatasetManifest | MaterializedDatasetManifest | DatasetRangeRequest, *,
                                      timeout: float | None = None) -> Iterator[RecordBatchReader]:
     """Borrow a standard PyArrow RecordBatchReader over a published Dataset.
 
     The reader and any Arrow C Stream consumer must be used within this
     context. The SDK closes the entered Flight read on exit, including after
     early consumer close. A snapshot always exposes its Flight schema, even
-    when it has no rows. An ordered range opens its first verified batch to
+    when it has no rows. For a published zero-row materialization, pass its
+    exact manifest instead of inventing a range. The existing version endpoint
+    supplies the recorded Arrow schema; absence is an error, not a guessed type.
+    An ordered range opens its first verified batch to
     establish the exact Arrow schema, then consumes successive bounded pages
     using the original range reader. No additional row order or application
     checkpoint is implied by this reader; use iter_dataset_batches when
@@ -730,6 +783,12 @@ def open_dataset_record_batch_reader(client_factory: Callable[[], Client],
     from pyarrow import RecordBatchReader
 
     deadline = _dataset_deadline(timeout)
+    if isinstance(selection, MaterializedDatasetManifest):
+        with client_factory() as client:
+            schema = _empty_materialized_schema(client, selection, deadline)
+        with closing(RecordBatchReader.from_batches(schema, ())) as reader:
+            yield reader
+        return
     if isinstance(selection, SnapshotDatasetManifest):
         with client_factory() as client:
             with _open_snapshot_dataset(client, selection, deadline) as stream:

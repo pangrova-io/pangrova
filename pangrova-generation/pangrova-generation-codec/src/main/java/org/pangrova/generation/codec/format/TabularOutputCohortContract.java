@@ -157,6 +157,13 @@ public final class TabularOutputCohortContract {
         }
     }
 
+    /** Use the frozen NamedStruct for ordered output names, not an execution stage alias or an object path. */
+    public void requireWireSchemaSource(TabularWireSchema receipt, boolean representative) {
+        receipt.requireSource(representative, representative
+                ? org.pangrova.protocol.substrait.SubstraitRelationLayout.topLevelNames(target.getTabularOutputSchema())
+                : List.of());
+    }
+
     /** Bounded private multipart metadata must retain the original ordered write allowance. */
     public void requireMultipartDraft(long chunkBytes, long reservedBytes, long maxSpillBytes) {
         if (ArtifactStorageAuthorityContract.qualifiedVersionProvider(authority).isEmpty()
@@ -226,19 +233,21 @@ public final class TabularOutputCohortContract {
      * Both page acceptance and publication check the exact original report, not a reconstructed
      * output list. A missing/truncated/substituted chunk cannot be made into a new manifest.
      */
-    public void requireReportEvidence(byte[] bytes, String reportSha256,
+    public GenerationArtifactReportEvidence.VerifiedReport requireReportEvidence(byte[] bytes, String reportSha256,
             GenerationArtifactReportEvidence.Identity expected, List<GenerationOutput> outputs) {
-        var admitted = verifiedReport(bytes, reportSha256, expected).stream()
+        var verified = verifiedReport(bytes, reportSha256, expected);
+        var admitted = verified.outputs().stream()
                 .map(this::persistedReceipt).toList();
         if (!admitted.equals(outputs)) {
             throw invalid("Ordered tabular artifact cohort differs from its original durable report and scope");
         }
+        return verified;
     }
 
     /** Admission derives a receipt once from original write evidence and the frozen deployment. */
     public List<GenerationOutput> admitReportEvidence(byte[] bytes, String reportSha256,
             GenerationArtifactReportEvidence.Identity expected, List<GenerationOutput> outputs) {
-        var reported = verifiedReport(bytes, reportSha256, expected);
+        var reported = verifiedReport(bytes, reportSha256, expected).outputs();
         if (!reported.equals(outputs)) {
             throw invalid("Ordered tabular artifact cohort differs from its original durable report");
         }
@@ -289,7 +298,7 @@ public final class TabularOutputCohortContract {
                 output.s3VersionId(), output.sizeBytes()));
     }
 
-    private List<GenerationOutput> verifiedReport(byte[] bytes, String reportSha256,
+    private GenerationArtifactReportEvidence.VerifiedReport verifiedReport(byte[] bytes, String reportSha256,
             GenerationArtifactReportEvidence.Identity expected) {
         requireReportBytes(bytes.length);
         var verified = GenerationArtifactReportEvidence.verifyOrderedReportWithAuthority(
@@ -301,7 +310,7 @@ public final class TabularOutputCohortContract {
         if (verified.spillBytes() < totalBytes || verified.objectStoreWriteBytes() < totalBytes) {
             throw invalid("Ordered tabular durable receipt exceeds its reported transfer/spill evidence");
         }
-        return reported;
+        return verified;
     }
 
     /** The Native receipt attests the exact projected schema, not just an Arrow format signature. */

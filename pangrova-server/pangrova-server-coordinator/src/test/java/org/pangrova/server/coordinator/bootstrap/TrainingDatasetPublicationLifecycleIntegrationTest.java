@@ -523,7 +523,11 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
 
     @Test
     void publishedZeroRowObjectHasAnExactReclaimReceipt() throws Exception {
-        verifyPublicationLifecycle(MigratedPostgres.create(), true, Cohort.ZERO_ROWS);
+        verifyEmptySchemaLifecycle(MigratedPostgres.create());
+    }
+
+    static void verifyEmptySchemaLifecycle(DataSource dataSource) throws Exception {
+        verifyPublicationLifecycle(dataSource, true, Cohort.ZERO_ROWS);
     }
 
     @Test
@@ -766,7 +770,19 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                 if (cohort == Cohort.ZERO_ROWS) {
                     assertThat(manifest.rowCount()).isZero();
                     lifecycle.markPublished(key, manifest, intent, ignored -> {}, now);
+                    var reopened = DataCatalogStores.trainingDatasets(ds, jobs, artifacts.authority(),
+                            new JdbcExecutionTransactionFence());
+                    var schemaReceipt = reopened.emptyResultSchema(key, manifest, intent, now);
+                    var ipc = java.util.Base64.getDecoder().decode(schemaReceipt.ipcBase64());
+                    assertThat(schemaReceipt.logicalSchemaSha256()).isEqualTo(definition.outputSchemaSha256());
+                    assertThat(schemaReceipt.ipcSha256()).isEqualTo(Sha256Digests.sha256Hex(ipc));
+                    assertThat(org.pangrova.protocol.arrow.SchemaOnlyIpc.open(ipc, 1024 * 1024))
+                            .isEqualTo(fixtureArrowSchema());
+                    assertThatThrownBy(() -> reopened.emptyResultSchema(key, manifest, intent, now.plusSeconds(61)))
+                            .isInstanceOf(RuntimeException.class);
                     retireCohort(lifecycle, key, job, executions, now);
+                    assertThatThrownBy(() -> reopened.emptyResultSchema(key, manifest, intent, now))
+                            .isInstanceOf(RuntimeException.class);
                     var receipts = lifecycle.artifactReclaimCandidates(key, 1, now.plusSeconds(61), Optional.empty());
                     assertThat(receipts).singleElement().satisfies(receipt ->
                             assertThat(receipt.exactRevision()).isEqualTo(expected.get(0).exactRevision()));
@@ -1084,15 +1100,34 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                     object.setExactRevision(org.pangrova.protocol.storage.ObjectRevisionCodec.encode(revision)));
             work.addOutputs(object);
         }
+        if (outputs.size() == 1 && outputs.get(0).rowCount() == 0) {
+            var encoded = new java.io.ByteArrayOutputStream();
+            try (var channel = new org.apache.arrow.vector.ipc.WriteChannel(
+                    java.nio.channels.Channels.newChannel(encoded))) {
+                org.apache.arrow.vector.ipc.message.MessageSerializer.serialize(channel, fixtureArrowSchema());
+                org.apache.arrow.vector.ipc.ArrowStreamWriter.writeEndOfStream(channel,
+                        org.apache.arrow.vector.ipc.message.IpcOption.DEFAULT);
+            } catch (java.io.IOException failed) {
+                throw new AssertionError(failed);
+            }
+            work.setTabularArrowSchemaIpc(ByteString.copyFrom(encoded.toByteArray()));
+            work.setTabularArrowSchemaIpcSha256(ByteString.copyFrom(Sha256Digests.sha256().digest(encoded.toByteArray())));
+        }
         long bytes = outputs.stream().mapToLong(GenerationOutput::sizeBytes).sum();
         work.setUsage(ResourceUsage.newBuilder().setSpillBytes(bytes).setObjectStoreWriteBytes(bytes));
         work.setReportChecksum(checksum(Sha256Digests.sha256().digest(work.build().toByteArray())));
         return TaskReport.newBuilder().setState(TaskState.TASK_STATE_FINISHED)
                 .setAttempt(TaskAttemptId.newBuilder().setQueryOrJobId(execution).setFencingToken(lease.fencingToken())
+                        .setStageId(lease.stageId()).setPartitionId(lease.partitionId()).setAttemptId(lease.attemptId())
                         .setControlEpoch(lease.ownerEpoch()).setExecutionOwner(ExecutionOwnerIdentity.newBuilder()
                                 .setOwnerId(owner.ownerId()).setOwnerIncarnation(owner.ownerIncarnation())
                                 .setFencingToken(owner.fencingToken())))
                 .setArtifactWork(work).build().toByteArray();
+    }
+
+    private static org.apache.arrow.vector.types.pojo.Schema fixtureArrowSchema() {
+        return new org.apache.arrow.vector.types.pojo.Schema(List.of(org.apache.arrow.vector.types.pojo.Field.nullable(
+                "label", new org.apache.arrow.vector.types.pojo.ArrowType.Int(64, true))));
     }
 
     private static io.substrait.proto.NamedStruct trainingSchema() {

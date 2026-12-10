@@ -64,7 +64,7 @@ final class GenerationPublicationOutputValidator {
         if (outputs.isEmpty()) {
             throw new IllegalStateException("Complete artifact generation has no objects");
         }
-        validateWorkPages(connection, job, outputs, relational, ordered);
+        validateWorkPages(connection, job, outputs, relational, ordered, graph);
         return outputs.stream().map(PageOutput::output)
                 .filter(output -> relational || output.scope() != GenerationOutputScope.WORK_UNIT)
                 .toList();
@@ -181,7 +181,7 @@ final class GenerationPublicationOutputValidator {
     private static void validateWorkPages(
             Connection connection, GenerationPublicationJob job,
             List<PageOutput> outputs, boolean relational,
-            Map<Integer, TabularOutputCohortContract> ordered) throws SQLException {
+            Map<Integer, TabularOutputCohortContract> ordered, GenerationStageGraph graph) throws SQLException {
         GenerationOutputFormat contract = BuiltInGenerationOutputFormats.require(
                 job.formatId(), job.artifactType());
         if (outputs.stream().anyMatch(page ->
@@ -191,13 +191,33 @@ final class GenerationPublicationOutputValidator {
         Map<String, List<PageOutput>> pages = outputs.stream().collect(
                 Collectors.groupingBy(PageOutput::pageId, LinkedHashMap::new, Collectors.toList()));
         if (relational) {
+            String wireDigest = null;
+            boolean absent = false;
+            boolean representative = false;
             for (List<PageOutput> pageOutputs : pages.values()) {
                 var cohort = ordered.get(pageOutputs.get(0).stageId());
                 if (cohort == null) {
                     validatePageOutputs(job, pageOutputs.get(0), null, pageOutputs, contract);
                 } else {
-                    requireExactOrderedReport(connection, job, pageOutputs, cohort);
+                    var evidence = requireExactOrderedReport(connection, job, pageOutputs, cohort);
+                    var schema = evidence.wireSchema();
+                    if (schema.isEmpty()) {
+                        absent = true;
+                    } else {
+                        var proof = schema.orElseThrow();
+                        boolean selected = graph.isRepresentativeOutputPage(evidence.stageId(), evidence.partitionId());
+                        cohort.requireWireSchemaSource(proof, selected);
+                        if ((wireDigest != null && !wireDigest.equals(proof.sha256()))
+                                || (selected && representative)) {
+                            throw new IllegalStateException("Ordered pages disagree on their physical Arrow schema");
+                        }
+                        wireDigest = proof.sha256();
+                        representative |= selected;
+                    }
                 }
+            }
+            if (wireDigest != null && (absent || !representative)) {
+                throw new IllegalStateException("Ordered physical Arrow schema lacks full page coverage");
             }
             return;
         }
@@ -269,25 +289,34 @@ final class GenerationPublicationOutputValidator {
                 row.getLong("owner_epoch"), owner);
     }
 
-    private static void requireExactOrderedReport(Connection connection, GenerationPublicationJob job,
+    private static GenerationArtifactReportEvidence.VerifiedReport requireExactOrderedReport(
+            Connection connection, GenerationPublicationJob job,
             List<PageOutput> pageOutputs, TabularOutputCohortContract cohort)
             throws SQLException {
         String pageId = pageOutputs.get(0).pageId();
         try (var statement = connection.prepareStatement("""
-                SELECT report_bytes,report_sha256,fencing_token,owner_epoch,execution_owner_id,
-                    execution_owner_incarnation,execution_owner_token
+                SELECT CASE WHEN octet_length(report_bytes)<=? THEN report_bytes END AS report_bytes,
+                    report_sha256,fencing_token,owner_epoch,execution_owner_id,execution_owner_incarnation,
+                    execution_owner_token,stage_id,partition_id,attempt_id
                 FROM artifact_build_pages WHERE tenant_id=? AND job_id=? AND page_id=? AND state='SUCCEEDED'
                 """)) {
-            statement.setString(1, job.tenantId());
-            statement.setString(2, job.jobId());
-            statement.setString(3, pageId);
+            statement.setInt(1, TabularOutputCohortContract.MAX_PAGE_REPORT_BYTES);
+            statement.setString(2, job.tenantId());
+            statement.setString(3, job.jobId());
+            statement.setString(4, pageId);
             try (var rows = statement.executeQuery()) {
-                if (!rows.next() || rows.getBytes("report_bytes") == null) {
+                byte[] bytes = rows.next() ? rows.getBytes("report_bytes") : null;
+                if (bytes == null) {
                     throw new IllegalStateException("Ordered tabular page lacks its admitted durable report");
                 }
                 var identity = reportIdentity(job, rows, pageId);
-                cohort.requireReportEvidence(rows.getBytes("report_bytes"), rows.getString("report_sha256"),
+                var evidence = cohort.requireReportEvidence(bytes, rows.getString("report_sha256"),
                         identity, pageOutputs.stream().map(PageOutput::output).toList());
+                if (evidence.wireSchema().isPresent()) {
+                    evidence.requirePageCoordinates(rows.getInt("stage_id"), rows.getInt("partition_id"),
+                            rows.getInt("attempt_id"));
+                }
+                return evidence;
             }
         }
     }

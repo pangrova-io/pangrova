@@ -746,6 +746,18 @@ public final class JdbcTrainingDatasetLifecycleStore
     }
 
     @Override
+    public PublishedArrowSchema emptyResultSchema(Key key, GenerationManifest manifest, Intent intent, Instant now) {
+        return transaction(connection -> {
+            authority.requireCurrent(connection, key.id().tenantId(), intent.principal(), intent.authorizationScope());
+            var version = find(connection, key, TrainingReadLock.SHARE).orElseThrow(
+                    () -> new IllegalStateException("Training Dataset lifecycle does not exist"));
+            requireIntent(version, intent);
+            requireUnexpired(version, now);
+            return JdbcTrainingPublishedSchema.read(connection, key, version, manifest);
+        });
+    }
+
+    @Override
     public IndexedPage indexedPage(Key key, GenerationManifest manifest, Intent intent, long start, long stop,
             long maxBytes, int maxObjects, Instant now) {
         return JdbcTrainingReadIndex.load(connections, authority, key, manifest, intent,

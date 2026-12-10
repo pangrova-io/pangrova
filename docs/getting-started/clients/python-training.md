@@ -110,14 +110,24 @@ as above. The reader exposes its verified Arrow schema even for a zero-row
 logical snapshot. A nonempty ordered range obtains its first verified batch
 before returning the reader, then continues through bounded pages.
 
+For a published **zero-row materialization**, pass its exact manifest rather
+than requesting a fictitious row range. The SDK refreshes that version using
+the ordinary authenticated metadata endpoint and reads the Arrow schema
+captured at publication; it does not open a Flight read. Field types,
+nullability, nested fields and metadata are available even with no batches.
+If the version has no retained schema evidence, the call fails explicitly
+instead of guessing from column names. Nonempty materializations still
+require an explicit ordered range.
+
 ```python
 from pangrova.dataset_client import open_dataset_record_batch_reader
 
-if selection is not None:
-    with open_dataset_record_batch_reader(connect, selection) as reader:
-        print(reader.schema)
-        for batch in reader:
-            print(batch.num_rows)
+# The selection above is None only for a zero-row ordered publication.
+reader_input = manifest if selection is None else selection
+with open_dataset_record_batch_reader(connect, reader_input) as reader:
+    print(reader.schema)
+    for batch in reader:
+        print(batch.num_rows)
 ```
 
 PyArrow consumers can accept the reader directly, or import its Arrow C

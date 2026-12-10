@@ -31,7 +31,8 @@ public final class GenerationArtifactReportEvidence {
 
     /** Verified metadata, not a storage receipt or an authorization to reclaim objects. */
     public record VerifiedReport(int stageId, int partitionId, int attemptId, String tabularOutputSchemaSha256,
-                                 long spillBytes, long objectStoreWriteBytes, List<GenerationOutput> outputs) {
+                                 java.util.Optional<TabularWireSchema> wireSchema, long spillBytes,
+                                 long objectStoreWriteBytes, List<GenerationOutput> outputs) {
         public VerifiedReport {
             outputs = List.copyOf(outputs);
         }
@@ -98,7 +99,8 @@ public final class GenerationArtifactReportEvidence {
         var attempt = report.getAttempt();
         return new VerifiedReport(attempt.getStageId(), attempt.getPartitionId(), attempt.getAttemptId(),
                 HexFormat.of().formatHex(work.getTabularOutputSchemaSha256().toByteArray()),
-                work.getUsage().getSpillBytes(), work.getUsage().getObjectStoreWriteBytes(),
+                TabularWireSchema.from(work), work.getUsage().getSpillBytes(),
+                work.getUsage().getObjectStoreWriteBytes(),
                 work.getOutputsList().stream().map(projection).toList());
     }
 

@@ -1,5 +1,7 @@
 """Ordinary Arrow reader integration over the existing real TLS REST/Flight fixtures."""
 
+from base64 import b64encode
+from hashlib import sha256
 from pathlib import Path
 from threading import Thread
 import unittest
@@ -7,6 +9,7 @@ import unittest
 import pyarrow as pa
 import pyarrow.dataset as ds
 
+from pangrova import ProtocolError
 from pangrova.dataset import DatasetRangeRequest
 from pangrova.dataset_client import (
     get_materialized_dataset_manifest,
@@ -50,6 +53,70 @@ class DatasetArrowReaderTest(unittest.TestCase):
         with self.rest.client() as client:
             manifest = get_materialized_dataset_manifest(client, "lake", "training", "samples", 7)
         return DatasetRangeRequest(manifest, 0, 7, tuple(self.rest.manifest["columns"]))
+
+    def _empty_materialized(self):
+        schema = pa.schema([
+            pa.field("frame_id", pa.int64(), nullable=False),
+            pa.field("observations", pa.list_(pa.field("item", pa.struct([
+                pa.field("clock", pa.timestamp("ns", tz="UTC"), nullable=False),
+                pa.field("depth", pa.decimal128(23, 7), metadata={b"unit": b"meters"}),
+            ]), nullable=False)), metadata={b"role": b"sensor"}),
+        ], metadata={b"dataset": b"episode"})
+        self.rest.manifest.update(columns=schema.names, splitRowCounts={"all": 0})
+        with self.rest.client() as client:
+            manifest = get_materialized_dataset_manifest(client, "lake", "training", "samples", 7)
+        output = pa.BufferOutputStream()
+        with pa.ipc.new_stream(output, schema):
+            pass
+        return manifest, schema, output.getvalue().to_pybytes()
+
+    @staticmethod
+    def _empty_evidence(manifest, data):
+        return {"format": "ARROW_IPC_SCHEMA_STREAM_V1", "logicalSchemaSha256": manifest.schema_sha256,
+                "ipcSha256": sha256(data).hexdigest(), "ipcBase64": b64encode(data).decode("ascii")}
+
+    def test_materialized_zero_rows_preserve_published_nested_schema_without_flight(self):
+        manifest, expected, data = self._empty_materialized()
+        self.rest.schema_response = {"arrowSchema": self._empty_evidence(manifest, data)}
+        with open_dataset_record_batch_reader(lambda: self.rest.client("ordinary-token"), manifest) as reader:
+            with pa.RecordBatchReader.from_stream(reader) as consumer:
+                self.assertTrue(consumer.schema.equals(expected, check_metadata=True))
+                self.assertEqual(list(consumer), [])
+        path = "/v1/training-datasets/lake/training/samples/versions/7"
+        self.assertEqual(self.rest.events, [("GET", path), ("GET", path + "?includeArrowSchema=true")])
+        self.assertEqual(self.rest.authorizations, [(path + "?includeArrowSchema=true", "Bearer ordinary-token")])
+        self.assertEqual(self.flight.calls, 0)
+
+    def test_empty_materialization_refuses_stale_absent_and_contradictory_publication_evidence(self):
+        manifest, schema, data = self._empty_materialized()
+        proof = self._empty_evidence(manifest, data)
+        batch_stream = pa.BufferOutputStream()
+        with pa.ipc.new_stream(batch_stream, schema) as writer:
+            writer.write_batch(pa.record_batch([[], []], schema=schema))
+        for update in ({}, {"state": "RETIRING"}, {"splitRowCounts": {"all": 1}, "arrowSchema": proof},
+                       {"manifestSha256": "0" * 64, "arrowSchema": proof},
+                       {"arrowSchema": proof | {"logicalSchemaSha256": "c" * 64}},
+                       {"arrowSchema": proof | {"ipcSha256": "0" * 64}},
+                       {"arrowSchema": proof | {"ipcBase64": "-"}},
+                       {"arrowSchema": self._empty_evidence(manifest, data[:-8])},
+                       {"arrowSchema": self._empty_evidence(manifest, data + data)},
+                       {"arrowSchema": self._empty_evidence(manifest, batch_stream.getvalue().to_pybytes())}):
+            with self.subTest(fields=list(update)):
+                self.rest.schema_response = update
+                with self.assertRaises(ProtocolError):
+                    with open_dataset_record_batch_reader(self.rest.client, manifest):
+                        self.fail("unexpected reader")
+        self.assertEqual(self.flight.calls, 0)
+        self.assertTrue(all(event[0] == "GET" for event in self.rest.events))
+
+    def test_nonempty_materialized_reader_still_needs_explicit_range(self):
+        manifest = self.range().manifest
+        before = list(self.rest.events)
+        with self.assertRaisesRegex(ValueError, "explicit ordered range"):
+            with open_dataset_record_batch_reader(self.rest.client, manifest):
+                self.fail("unexpected reader")
+        self.assertEqual(self.rest.events, before)
+        self.assertEqual(self.flight.calls, 0)
 
     def test_zero_row_snapshot_retains_schema_through_actual_arrow_c_stream(self):
         self.flight.rows = []

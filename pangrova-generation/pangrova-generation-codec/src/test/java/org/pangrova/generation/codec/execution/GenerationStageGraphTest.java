@@ -4,7 +4,6 @@ import org.pangrova.generation.api.enums.GenerationExchangeDistribution;
 
 import org.pangrova.generation.api.enums.GenerationGraphPurpose;
 import org.pangrova.generation.api.graph.GenerationStageGraph;
-import org.pangrova.generation.codec.execution.GenerationStageGraphCodec;
 import org.pangrova.generation.api.graph.template.GenerationStageTemplate;
 
 import org.junit.jupiter.api.Test;
@@ -80,7 +79,8 @@ class GenerationStageGraphTest {
         assertThat(GenerationStageGraphCodec.decode(GenerationStageGraphCodec.encode(graph), GenerationStageGraphCodec.sha256(graph))).isEqualTo(graph);
         assertThat(graph.stages()).extracting(GenerationStageGraph.StagePlan::stageId).containsExactly(0, 5);
         assertThat(graph.requireStage(5).sourceKeys()).containsExactly("lake.raw.events", "lake.raw.accounts");
-        byte[] corrupt = GenerationStageGraphCodec.encode(graph); corrupt[0] ^= 1;
+        byte[] corrupt = GenerationStageGraphCodec.encode(graph);
+        corrupt[0] ^= 1;
         assertThatThrownBy(() -> GenerationStageGraphCodec.decode(corrupt, GenerationStageGraphCodec.sha256(graph)))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("checksum");
         assertThatThrownBy(() -> graph.requireStage(99)).isInstanceOf(IllegalArgumentException.class);

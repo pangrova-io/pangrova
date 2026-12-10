@@ -9,6 +9,8 @@ import jakarta.ws.rs.POST;
 import jakarta.ws.rs.Path;
 import jakarta.ws.rs.PathParam;
 import jakarta.ws.rs.Produces;
+import jakarta.ws.rs.QueryParam;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import jakarta.ws.rs.WebApplicationException;
 import jakarta.ws.rs.container.AsyncResponse;
 import jakarta.ws.rs.container.ContainerRequestContext;
@@ -71,7 +73,8 @@ public final class TrainingDatasetsResource {
             String generation, String manifestSha256, String schemaSha256, List<String> columns,
             Map<String, Long> splitRowCounts, String orderVersion, Integer epoch, long retentionUntilEpochMs,
             String jobId, String readStrategy, String readCapability,
-            List<TrainingDatasetStatementService.SourceVersion> sourceVersions) {
+            List<TrainingDatasetStatementService.SourceVersion> sourceVersions,
+            @JsonInclude(JsonInclude.Include.NON_NULL) TrainingDatasetLifecycleStore.PublishedArrowSchema arrowSchema) {
         public VersionMetadata {
             columns = List.copyOf(columns);
             splitRowCounts = splitRowCounts == null ? null : Map.copyOf(splitRowCounts);
@@ -82,13 +85,16 @@ public final class TrainingDatasetsResource {
         }
     }
 
+    /** Default discovery preserves its original shape; wire schema is explicitly requested. */
     @GET
     @Path("/{catalog}/{schema}/{name}/versions/{version}")
     public Response version(@PathParam("catalog") String catalog, @PathParam("schema") String schema,
             @PathParam("name") String name, @PathParam("version") long version,
-            @Context ContainerRequestContext context) {
+            @QueryParam("includeArrowSchema") boolean includeArrowSchema, @Context ContainerRequestContext context) {
         var session = session(context);
-        var result = reads.describeVersion(key(session, catalog, schema, name, version), session);
+        var dataset = key(session, catalog, schema, name, version);
+        var result = includeArrowSchema ? reads.describeEmptyResult(dataset, session)
+                : reads.describeVersion(dataset, session);
         return noStore(Response.ok(metadata(result))).build();
     }
 
@@ -389,7 +395,7 @@ public final class TrainingDatasetsResource {
                 reference ? null : TrainingDatasetLifecycleStore.ORDER_VERSION, reference ? null : 0,
                 def.retentionUntil().toEpochMilli(), job == null ? null : job.jobId(),
                 def.strategy().name(), reference ? "SNAPSHOT_SQL" : "MATERIALIZED_RANGE",
-                description.sourceVersions());
+                description.sourceVersions(), description.arrowSchema().orElse(null));
     }
 
     private static Response.ResponseBuilder noStore(Response.ResponseBuilder builder) {

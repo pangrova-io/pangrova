@@ -108,7 +108,7 @@ class TrainingDatasetsResourceTest {
         var sources = new ArrayList<>(List.of(source));
         var metadata = new TrainingDatasetsResource.VersionMetadata("lake", "training", "samples", 1,
                 "PUBLISHED", "generation", "manifest", "schema", columns, counts,
-                "artifact-manifest-order-v1", 0, 1000, "job", "MATERIALIZED", "MATERIALIZED_RANGE", sources);
+                "artifact-manifest-order-v1", 0, 1000, "job", "MATERIALIZED", "MATERIALIZED_RANGE", sources, null);
         columns.clear();
         counts.clear();
         sources.clear();
@@ -129,6 +129,7 @@ class TrainingDatasetsResourceTest {
                  {"sourceId":"lance_schema.db.records","format":"LANCE","snapshot":"1"}]
                 """));
         assertThat(json.get("state").asText()).isEqualTo("DEFINED");
+        assertThat(json.has("arrowSchema")).isFalse();
         assertThat(json.get("manifestSha256").isNull()).isTrue();
         assertThat(json.get("splitRowCounts").isNull()).isTrue();
         assertThat(json.get("orderVersion").isNull()).isTrue();
@@ -138,11 +139,11 @@ class TrainingDatasetsResourceTest {
 
         assertThatThrownBy(() -> new TrainingDatasetsResource.VersionMetadata("lake", "training", "samples", 7,
                 "DEFINED", null, null, "a".repeat(64), List.of("id"), null,
-                null, null, 1893456000000L, null, "SNAPSHOT", "SNAPSHOT_SQL", null))
+                null, null, 1893456000000L, null, "SNAPSHOT", "SNAPSHOT_SQL", null, null))
                 .isInstanceOf(NullPointerException.class);
         assertThatThrownBy(() -> new TrainingDatasetsResource.VersionMetadata("lake", "training", "samples", 7,
                 "DEFINED", null, null, "a".repeat(64), List.of("id"), null,
-                null, null, 1893456000000L, null, "SNAPSHOT", "SNAPSHOT_SQL", List.of()))
+                null, null, 1893456000000L, null, "SNAPSHOT", "SNAPSHOT_SQL", List.of(), null))
                 .isInstanceOf(IllegalArgumentException.class);
     }
 

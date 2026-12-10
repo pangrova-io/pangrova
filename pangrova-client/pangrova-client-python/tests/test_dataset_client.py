@@ -139,7 +139,11 @@ class FixtureRest:
                                      **({} if terminal else {"result_endpoint": owner.range_endpoints[read_id]}),
                                      **({"error": {"code": "FIXTURE_FAILURE"}} if state == "FAILED" else {})})
                     return
-                if self.path != "/v1/training-datasets/lake/training/samples/versions/7":
+                version_path = "/v1/training-datasets/lake/training/samples/versions/7"
+                if self.path == version_path + "?includeArrowSchema=true":
+                    owner.authorizations.append((self.path, self.headers.get("Authorization")))
+                    self._send(200, owner.manifest | getattr(owner, "schema_response", {}))
+                elif self.path != version_path:
                     self._send(404, {"code": "NOT_FOUND"})
                 else:
                     self._send(200, owner.manifest)
