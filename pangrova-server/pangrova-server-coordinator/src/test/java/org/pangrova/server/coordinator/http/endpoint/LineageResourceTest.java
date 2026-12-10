@@ -79,6 +79,20 @@ class LineageResourceTest {
     }
 
     @Test
+    void missingLineageErrorBodyCannotBeBrokenByTheCallerSuppliedIdentifier() throws Exception {
+        audits.record(QUERY_ID, "alice", TENANT);
+        var hostile = "q\"},{\"error\":\"injected";
+
+        var response = resource.findByQueryId(hostile, caller("alice"));
+
+        assertThat(response.getStatus()).isEqualTo(404);
+        var body = new com.fasterxml.jackson.databind.ObjectMapper()
+                .readTree(String.valueOf(response.getEntity()));
+        assertThat(body.size()).isEqualTo(1);
+        assertThat(body.get("error").asText()).isEqualTo("No lineage found for query " + hostile);
+    }
+
+    @Test
     void unmappedCallerIsDenied() {
         audits.record(QUERY_ID, "mallory", TENANT);
 

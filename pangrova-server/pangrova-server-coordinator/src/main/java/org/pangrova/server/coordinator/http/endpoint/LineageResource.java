@@ -37,6 +37,9 @@ import java.util.Set;
 @Produces(MediaType.APPLICATION_JSON)
 public final class LineageResource {
 
+    private static final com.fasterxml.jackson.databind.ObjectMapper ERROR_JSON =
+            new com.fasterxml.jackson.databind.ObjectMapper();
+
     private final LineageQueryRepository repository;
     private final QueryAuditStore ownership;
     private final TenantResolver tenants;
@@ -49,6 +52,17 @@ public final class LineageResource {
         this.ownership = Objects.requireNonNull(ownership, "ownership");
         this.namespace = Objects.requireNonNull(namespace, "namespace");
         this.tenants = tenants;
+    }
+
+    /** Serializes the caller-supplied identifier so it cannot break out of the error body. */
+    private static Response jsonError(Response.Status status, String message) {
+        String body;
+        try {
+            body = ERROR_JSON.writeValueAsString(Map.of("error", message));
+        } catch (com.fasterxml.jackson.core.JsonProcessingException failure) {
+            throw new IllegalStateException("Lineage error body is not serializable", failure);
+        }
+        return Response.status(status).type(MediaType.APPLICATION_JSON).entity(body).build();
     }
 
     /** Looks up the lineage fact for a query. */
@@ -66,9 +80,7 @@ public final class LineageResource {
         var fact = repository.findByQueryId(namespace, queryId)
                 .filter(candidate -> ownedBy(candidate.queryId(), caller.orElseThrow()));
         if (fact.isEmpty()) {
-            return Response.status(Response.Status.NOT_FOUND)
-                    .entity("{\"error\":\"No lineage found for query \" + queryId + \"\"}")
-                    .build();
+            return jsonError(Response.Status.NOT_FOUND, "No lineage found for query " + queryId);
         }
         return Response.ok(LineageResponse.from(fact.orElseThrow())).build();
     }
