@@ -29,7 +29,8 @@ public sealed interface DatasetPhysicalLocator {
 
     Identity identity();
 
-    String memberId(String datasetManifest, GenerationSplit split);
+    /** Hashes the already canonical descriptor bytes from the current member verification. */
+    String memberId(String datasetManifest, byte[] canonicalSplit);
 
     /** Conservative retained descriptor and typed uniqueness-key cost. */
     default long retainedBytes(GenerationSplit split) {
@@ -51,9 +52,9 @@ public sealed interface DatasetPhysicalLocator {
         }
 
         @Override
-        public String memberId(String datasetManifest, GenerationSplit split) {
+        public String memberId(String datasetManifest, byte[] canonicalSplit) {
             // Whole-object commitments remain identical across locator-domain expansion.
-            return DatasetPhysicalManifest.memberId(datasetManifest, revision, split);
+            return DatasetPhysicalManifest.memberId(datasetManifest, revision, canonicalSplit);
         }
     }
 
@@ -76,7 +77,7 @@ public sealed interface DatasetPhysicalLocator {
         }
 
         @Override
-        public String memberId(String datasetManifest, GenerationSplit split) {
+        public String memberId(String datasetManifest, byte[] canonicalSplit) {
             var hash = Sha256Digests.sha256();
             var key = identity();
             for (String field : new String[] {"dataset-physical-partition-v1", datasetManifest,
@@ -84,9 +85,8 @@ public sealed interface DatasetPhysicalLocator {
                     Long.toString(physicalRows)}) {
                 Sha256Digests.updateUtf8Frame(hash, field);
             }
-            byte[] bytes = split.canonicalSplitBytes();
-            hash.update(ByteBuffer.allocate(Integer.BYTES).putInt(bytes.length).array());
-            hash.update(bytes);
+            hash.update(ByteBuffer.allocate(Integer.BYTES).putInt(canonicalSplit.length).array());
+            hash.update(canonicalSplit);
             return HexFormat.of().formatHex(hash.digest());
         }
     }

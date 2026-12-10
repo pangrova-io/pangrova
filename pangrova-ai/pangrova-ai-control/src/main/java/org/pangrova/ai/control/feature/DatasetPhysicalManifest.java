@@ -148,13 +148,17 @@ public final class DatasetPhysicalManifest {
 
     /** Derive the exact member identity from the shared canonical descriptor bytes and original receipt. */
     public static String memberId(String logicalManifestSha256, ExactObjectRevision revision, GenerationSplit split) {
+        return memberId(logicalManifestSha256, revision, split.canonicalSplitBytes());
+    }
+
+    /** Internal shared digest; callers already hold these exact canonical descriptor bytes. */
+    static String memberId(String logicalManifestSha256, ExactObjectRevision revision, byte[] canonicalSplit) {
         var hash = Sha256Digests.sha256();
         frame(hash, "dataset-physical-member-v2", logicalManifestSha256, revision.provider().name(),
                 revision.scopeSha256(), revision.objectKey(), revision.versionId(),
                 Long.toString(revision.sizeBytes()));
-        byte[] bytes = split.canonicalSplitBytes();
-        hash.update(java.nio.ByteBuffer.allocate(Integer.BYTES).putInt(bytes.length).array());
-        hash.update(bytes);
+        hash.update(java.nio.ByteBuffer.allocate(Integer.BYTES).putInt(canonicalSplit.length).array());
+        hash.update(canonicalSplit);
         return HexFormat.of().formatHex(hash.digest());
     }
 
@@ -180,8 +184,9 @@ public final class DatasetPhysicalManifest {
         public Member enroll(DataSplit split) {
             var locator = publication.require(split);
             requireSelectedSource(split);
-            var encoded = GenerationSplit.of(split.getDataObjectId(), canonical(split));
-            return new Member(locator.memberId(version.snapshot().orElseThrow().manifestSha256(), encoded), encoded);
+            byte[] descriptor = canonical(split);
+            var encoded = GenerationSplit.of(split.getDataObjectId(), descriptor);
+            return new Member(locator.memberId(version.snapshot().orElseThrow().manifestSha256(), descriptor), encoded);
         }
 
         /** Verifies the member descriptor and commitment, returning its typed physical identity. */
@@ -214,7 +219,7 @@ public final class DatasetPhysicalManifest {
                     throw new IllegalStateException("Physical manifest member differs from its enrolled source");
                 }
                 if (!Sha256Digests.equalSha256(member.memberId(),
-                        locator.memberId(version.snapshot().orElseThrow().manifestSha256(), member.split()))) {
+                        locator.memberId(version.snapshot().orElseThrow().manifestSha256(), descriptor))) {
                     throw new IllegalStateException("Physical manifest member commitment differs");
                 }
                 return new VerifiedMember(locator, split);
