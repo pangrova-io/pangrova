@@ -8,6 +8,7 @@
 #include <arrow/builder.h>
 #include <arrow/c/bridge.h>
 #include <arrow/io/file.h>
+#include <arrow/io/memory.h>
 #include <arrow/ipc/reader.h>
 #include <arrow/memory_pool.h>
 #include <arrow/util/key_value_metadata.h>
@@ -149,6 +150,50 @@ TEST(OrderedTabularChunkWriterTest, PacksOrdinaryVariableWidthBatchesIntoExistin
     }
     EXPECT_EQ(expected, rows);
   }
+}
+
+TEST(OrderedTabularChunkWriterTest, PacksSkewedMediaAtExactIpcBoundariesAcrossOneLargeInput) {
+  pangrova::test::TestTempDirectory directory;
+  const auto schema = arrow::schema({arrow::field("media", arrow::binary())});
+  constexpr int64_t count = 96;
+  constexpr int64_t limit = 8192;
+  arrow::BinaryBuilder media;
+  for (int64_t row = 0; row < count; ++row) {
+    const bool large = (row / 12) % 2 == 0;
+    if (row % 11 == 0) ASSERT_TRUE(media.AppendNull().ok());
+    else ASSERT_TRUE(media.Append(std::string(large ? 4100 : 29, static_cast<char>(row))).ok());
+  }
+  auto input = arrow::RecordBatch::Make(schema, count, {media.Finish().ValueOrDie()});
+  OrderedTabularChunkWriter writer(directory.path(), schema, arrow::default_memory_pool(),
+      limit, limit * count, count, [] { return false; });
+  writer.append(input);
+  int64_t position = 0;
+  // Independent counting sink: encode with the ordinary Arrow stream writer,
+  // trying every next row, without using the product's prefix-size algorithm.
+  for (const auto& chunk : writer.finish()) {
+    int64_t expected = 0, bytes = 0;
+    for (int64_t length = 1; position + length <= count; ++length) {
+      arrow::io::MockOutputStream sink;
+      auto stream = arrow::ipc::MakeStreamWriter(&sink, schema).ValueOrDie();
+      ASSERT_TRUE(stream->WriteRecordBatch(*input->Slice(position, length)).ok());
+      ASSERT_TRUE(stream->Close().ok());
+      const auto size = sink.GetExtentBytesWritten();
+      if (size > limit) break;
+      expected = length;
+      bytes = size;
+    }
+    ASSERT_GT(expected, 0);
+    EXPECT_EQ(chunk.row_count, static_cast<uint64_t>(expected));
+    EXPECT_EQ(chunk.size_bytes, static_cast<uint64_t>(bytes));
+    auto file = arrow::io::ReadableFile::Open(chunk.path).ValueOrDie();
+    auto reader = arrow::ipc::RecordBatchStreamReader::Open(file).ValueOrDie();
+    auto data = reader->Next().ValueOrDie();
+    ASSERT_NE(data, nullptr);
+    EXPECT_TRUE(data->Equals(*input->Slice(position, expected)));
+    EXPECT_EQ(reader->Next().ValueOrDie(), nullptr);
+    position += expected;
+  }
+  EXPECT_EQ(position, count);
 }
 
 void expectZeroArrowOffsets(const ArrowArray& array) {

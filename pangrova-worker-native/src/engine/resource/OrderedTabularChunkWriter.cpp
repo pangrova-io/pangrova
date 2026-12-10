@@ -144,31 +144,36 @@ void OrderedTabularChunkWriter::append(const std::shared_ptr<arrow::RecordBatch>
       }
     }
     int64_t position = 0;
+    // Attempt the whole batch once. After it spans an object, the previous
+    // fitting prefix is a better starting rank than the entire unread tail.
+    int64_t next_probe = batch->num_rows();
     while (position < batch->num_rows()) {
       requireLive();
       if (!sink_) openChunk();
       const auto remaining = batch->num_rows() - position;
       const auto available = availablePayloadBytes();
-      {
-        // Fast path: keep the ordinary full batch intact. Release its
-        // payload before probing smaller slices so only one trial is live.
-        arrow::ipc::IpcPayload payload;
-        check(arrow::ipc::GetRecordBatchPayload(*batch->Slice(position, remaining), options_, &payload));
-        if (payloadSize(payload, options_) <= available) {
-          writePayload(payload);
-          current_rows_ += static_cast<uint64_t>(remaining);
-          position += remaining;
-          continue;
-        }
-      }
-      // The uncompressed Arrow IPC payload includes exact framing, offsets,
-      // alignment and nested buffers. Probe contiguous row prefixes against
-      // the remaining grant, rather than discarding a partially filled
-      // object or repeatedly halving an oversized batch. Never retain a
-      // trial payload or estimate the final serialized byte extent.
-      int64_t low = 1;
-      int64_t high = remaining - 1;
       int64_t fitting = 0;
+      int64_t high;
+      // Bracket the new boundary before the exact binary search. Media rows
+      // vary in width, so the hint is never used as a byte estimate or a cut.
+      // Release each trial before constructing the next one.
+      for (int64_t probe = std::min(next_probe, remaining);;) {
+        requireLive();
+        arrow::ipc::IpcPayload trial;
+        check(arrow::ipc::GetRecordBatchPayload(*batch->Slice(position, probe), options_, &trial));
+        if (payloadSize(trial, options_) > available) {
+          high = probe - 1;
+          break;
+        }
+        if (probe == remaining) {
+          writePayload(trial);
+          current_rows_ += static_cast<uint64_t>(remaining);
+          return;
+        }
+        fitting = probe;
+        probe += std::min(probe, remaining - probe);
+      }
+      int64_t low = fitting + 1;
       while (low <= high) {
         requireLive();
         const auto count = low + (high - low) / 2;
@@ -196,6 +201,7 @@ void OrderedTabularChunkWriter::append(const std::shared_ptr<arrow::RecordBatch>
       writePayload(payload);
       current_rows_ += static_cast<uint64_t>(fitting);
       position += fitting;
+      next_probe = fitting;
     }
   } catch (...) {
     failed_ = true;
