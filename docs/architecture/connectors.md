@@ -265,6 +265,12 @@ checkpoint callbacks execute in their captured host context. Shutdown closes
 the service after the query, module and metadata drains and before the role
 inventory; failed drain remains retryable. The host remains responsible for the
 existing durable publication and retention decisions.
+The run-owned original planning lease follows the same rule in the opposite
+direction: its retirement is committed before the plugin join. A format traversal
+whose release fails, and one the host abandoned, still retires the counted service
+grant, so a broken SDK join cannot pin the connector artifact or leave the
+maintenance run unretirable. The ordering violation is reported to that host after
+the grant is retired, and an entry still in flight continues to reject close.
 
 Worker's bounded access-ordered catalog cache retires only idle connector owners.
 If an idle retirement returns a retryable runtime failure, a later cache miss

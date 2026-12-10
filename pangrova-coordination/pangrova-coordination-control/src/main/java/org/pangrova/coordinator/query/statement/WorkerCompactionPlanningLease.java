@@ -112,13 +112,18 @@ public final class WorkerCompactionPlanningLease implements CompactionMaintenanc
         }
         @Override public synchronized void close() {
             if (retired) return;
-            service.call(ignored -> {
-                cursor.close();
-                return null;
-            });
-            synchronized (WorkerCompactionPlanningLease.this) {
-                cursors--;
-                retired = true;
+            try {
+                service.call(ignored -> {
+                    cursor.close();
+                    return null;
+                });
+            } finally {
+                // Retirement is committed before the physical join: a plugin release failure must not
+                // leave the owning lease waiting for a cursor that can never report itself joined.
+                synchronized (WorkerCompactionPlanningLease.this) {
+                    cursors--;
+                    retired = true;
+                }
             }
         }
     }
@@ -151,15 +156,19 @@ public final class WorkerCompactionPlanningLease implements CompactionMaintenanc
     }
 
     @Override public void close() {
+        int unjoined;
         synchronized (this) {
             if (closed) return;
-            if (cursors != 0 || opening != 0 || retiring) {
-                throw new IllegalStateException("Original metadata cursors must join before plugin close");
+            if (opening != 0 || retiring) {
+                throw new IllegalStateException("Original planning lease has an entry in flight");
             }
+            unjoined = cursors;
             closing = true;
             retiring = true;
         }
         try {
+            // The plugin grant is retired even when the host abandoned a traversal. Refusing here would
+            // strand the connector service, pin its classloader and make the run permanently unretirable.
             service.closeAfter(physical::close);
             synchronized (this) {
                 closed = true;
@@ -168,6 +177,9 @@ public final class WorkerCompactionPlanningLease implements CompactionMaintenanc
             synchronized (this) {
                 retiring = false;
             }
+        }
+        if (unjoined != 0) {
+            throw new IllegalStateException("Original metadata cursors were abandoned: " + unjoined);
         }
     }
 }

@@ -24,7 +24,7 @@ final class IcebergRetainedCompactionPlanning implements RecordedCompactionPlann
     private final IcebergCompactionAdmission.PlanningSource source;
     private final IcebergRetainedFileIO io;
     private final IcebergCompactionMaintenance sdk;
-    private boolean cursorOpen;
+    private Cursor traversal;
     private boolean closed;
 
     private IcebergRetainedCompactionPlanning(IcebergCompactionAdmission.PlanningSource source,
@@ -73,7 +73,7 @@ final class IcebergRetainedCompactionPlanning implements RecordedCompactionPlann
     }
 
     private void requireNoCursor() {
-        if (cursorOpen) throw new IllegalStateException("Iceberg planner already owns an original traversal");
+        if (traversal != null) throw new IllegalStateException("Iceberg planner already owns an original traversal");
     }
 
     @Override
@@ -98,8 +98,9 @@ final class IcebergRetainedCompactionPlanning implements RecordedCompactionPlann
         requireNoCursor();
         requireOriginal(plan);
         var original = sdk.openPlanCursor(plan, requireAuthority).orElseThrow();
-        cursorOpen = true;
-        return Optional.of(new Cursor(original));
+        var cursor = new Cursor(original);
+        traversal = cursor;
+        return Optional.of(cursor);
     }
 
     private final class Cursor implements PlanPageCursor {
@@ -123,9 +124,14 @@ final class IcebergRetainedCompactionPlanning implements RecordedCompactionPlann
         public void close() {
             synchronized (IcebergRetainedCompactionPlanning.this) {
                 if (released) return;
-                original.close();
-                released = true;
-                cursorOpen = false;
+                try {
+                    original.close();
+                } finally {
+                    // The traversal is retired even when the SDK release fails: the lease owns the
+                    // physical FileIO, so a failed join must not strand the planning authority.
+                    released = true;
+                    if (traversal == this) traversal = null;
+                }
             }
         }
     }
@@ -138,8 +144,18 @@ final class IcebergRetainedCompactionPlanning implements RecordedCompactionPlann
     @Override
     public synchronized void close() {
         if (closed) return;
-        requireNoCursor();
-        io.close();
+        var pending = traversal;
         closed = true;
+        traversal = null;
+        if (pending == null) {
+            io.close();
+            return;
+        }
+        // Releasing the retained FileIO invalidates the traversal, so the physical authority is retired
+        // even when the host never joined it; the ordering violation is still reported to that host.
+        var violation = new IllegalStateException(
+                "Iceberg planner closed while its original traversal was unjoined");
+        ResourceCloser.closeAll(violation, pending::close, io::close);
+        throw violation;
     }
 }
