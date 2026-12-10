@@ -104,14 +104,20 @@ public final class IcebergCompactionGroupPlanner {
     /** One original SDK scan and canonical sort, followed by a resumable bounded group traversal. */
     static GroupCursor openCursor(Table table, long snapshot, IcebergCompactionDataStage.Limits limits,
             Window window, int maxGroupWireBytes, Runnable checkpoint) throws IOException {
+        return openCursor(table, snapshot, limits, window, maxGroupWireBytes, checkpoint,
+                IcebergCompactionOrder.UNSORTED);
+    }
+
+    static GroupCursor openCursor(Table table, long snapshot, IcebergCompactionDataStage.Limits limits,
+            Window window, int maxGroupWireBytes, Runnable checkpoint, IcebergCompactionOrder order)
+            throws IOException {
         Objects.requireNonNull(table, "table");
-        if (table.currentSnapshot() == null || table.currentSnapshot().snapshotId() != snapshot
-                || (table.sortOrder() != null && !table.sortOrder().isUnsorted())) {
-            throw new IllegalArgumentException(
-                    "Iceberg plain compaction planning requires its original unsorted snapshot");
+        order.requireTable(table);
+        if (table.currentSnapshot() == null || table.currentSnapshot().snapshotId() != snapshot) {
+            throw new IllegalArgumentException("Iceberg compaction planning requires its original snapshot");
         }
         var ready = new ArrayDeque<Group>();
-        var planner = new PartitionWindows(table, snapshot, limits, window, maxGroupWireBytes, ready::addLast);
+        var planner = new PartitionWindows(table, snapshot, limits, window, maxGroupWireBytes, ready::addLast, order);
         var ordered = new IcebergCompactionOrderedTasks(window, table.location());
         IcebergCompactionOrderedTasks.Cursor source = null;
         try {
@@ -206,7 +212,7 @@ public final class IcebergCompactionGroupPlanner {
         Objects.requireNonNull(window, "planning window");
         Objects.requireNonNull(receiver, "receiver");
         var planner = new PartitionWindows(table, snapshot, limits, window,
-                IcebergCompactionGroupCodec.MAX_WIRE_BYTES, receiver);
+                IcebergCompactionGroupCodec.MAX_WIRE_BYTES, receiver, IcebergCompactionOrder.UNSORTED);
         for (var task : tasks) {
             planner.add(task);
         }
@@ -219,6 +225,8 @@ public final class IcebergCompactionGroupPlanner {
         private final IcebergCompactionDataStage.Limits limits;
         private final Window window;
         private final int maxGroupWireBytes;
+        private final IcebergCompactionOrder order;
+        private final int headerBytes;
         private final Receiver receiver;
         private final IcebergCompactionGroupCodec.SourceSchema schema;
         private final long smallFileThreshold;
@@ -235,8 +243,10 @@ public final class IcebergCompactionGroupPlanner {
         private long peakMetadataBytes;
 
         PartitionWindows(Table table, long snapshot, IcebergCompactionDataStage.Limits limits,
-                Window window, int maxGroupWireBytes, Receiver receiver) {
-            if (maxGroupWireBytes <= IcebergCompactionGroupCodec.HEADER_BYTES + Integer.BYTES
+                Window window, int maxGroupWireBytes, Receiver receiver, IcebergCompactionOrder order) {
+            int header = IcebergCompactionGroupCodec.headerBytes(order);
+            if (maxGroupWireBytes <= header + Integer.BYTES
+                    || window.metadataBytes() <= header + Integer.BYTES
                     || maxGroupWireBytes > IcebergCompactionGroupCodec.MAX_WIRE_BYTES) {
                 throw new IllegalArgumentException("Invalid individual Iceberg compaction group wire budget");
             }
@@ -245,6 +255,8 @@ public final class IcebergCompactionGroupPlanner {
             this.limits = limits;
             this.window = window;
             this.maxGroupWireBytes = maxGroupWireBytes;
+            this.order = order;
+            this.headerBytes = header;
             this.receiver = receiver;
             this.schema = IcebergCompactionGroupCodec.SourceSchema.from(table);
             this.smallFileThreshold = (long) (limits.targetFileBytes()
@@ -268,7 +280,7 @@ public final class IcebergCompactionGroupPlanner {
             }
             byte[] wire = IcebergCompactionGroupCodec.orderedTaskWire(task);
             if (bytes > limits.maxInputBytes() || wire == null || limits.maxInputFiles() < 2
-                    || (long) wire.length + Integer.BYTES + IcebergCompactionGroupCodec.HEADER_BYTES
+                    || (long) wire.length + Integer.BYTES + headerBytes
                             > Math.min(window.metadataBytes(), maxGroupWireBytes)) {
                 deferred++;
                 return null;
@@ -299,18 +311,18 @@ public final class IcebergCompactionGroupPlanner {
                 emit(buffer);
                 buffer = null;
             }
-            long bytesToAdd = taskBytes + (buffer == null ? IcebergCompactionGroupCodec.HEADER_BYTES : 0L);
+            long bytesToAdd = taskBytes + (buffer == null ? headerBytes : 0L);
             while (files == window.files() || metadataBytes > window.metadataBytes() - bytesToAdd
                     || (buffer == null && pending.size() == window.partitions())) {
                 evict();
                 // In an access-ordered window, eviction can also remove the target partition.
                 buffer = pending.get(key);
-                bytesToAdd = taskBytes + (buffer == null ? IcebergCompactionGroupCodec.HEADER_BYTES : 0L);
+                bytesToAdd = taskBytes + (buffer == null ? headerBytes : 0L);
             }
             if (buffer == null) {
-                buffer = new Buffer();
+                buffer = new Buffer(headerBytes);
                 pending.put(key, buffer);
-                metadataBytes += IcebergCompactionGroupCodec.HEADER_BYTES;
+                metadataBytes += headerBytes;
             }
             return buffer;
         }
@@ -329,7 +341,7 @@ public final class IcebergCompactionGroupPlanner {
                 deferred += buffer.tasks.size();
                 return;
             }
-            var encoded = IcebergCompactionGroupCodec.encode(table, snapshot, buffer.tasks, limits);
+            var encoded = IcebergCompactionGroupCodec.encode(table, snapshot, buffer.tasks, limits, order);
             // The production cursor has already decoded these original SDK tasks
             // from the canonical ordering wire. Preserve that same partition scope
             // without decoding the finished group a second time.
@@ -362,7 +374,11 @@ public final class IcebergCompactionGroupPlanner {
         private final List<FileScanTask> tasks = new ArrayList<>();
         private long inputBytes;
         private long rows;
-        private int wireBytes = IcebergCompactionGroupCodec.HEADER_BYTES;
+        private int wireBytes;
+
+        Buffer(int headerBytes) {
+            this.wireBytes = headerBytes;
+        }
 
         boolean fits(long bytes, int taskBytes, IcebergCompactionDataStage.Limits limits, int maxGroupWireBytes) {
             return tasks.size() < limits.maxInputFiles() && inputBytes <= limits.maxInputBytes() - bytes

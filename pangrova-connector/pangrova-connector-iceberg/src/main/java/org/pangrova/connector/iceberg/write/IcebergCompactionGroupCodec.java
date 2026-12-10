@@ -28,6 +28,8 @@ import java.util.List;
 @Internal
 public final class IcebergCompactionGroupCodec {
     private static final int WIRE_VERSION = 1;
+    private static final int SORTED_WIRE_VERSION = 2;
+    private static final int SHA256_BYTES = 32;
     private static final int MAX_TASK_BYTES = 1024 * 1024;
     static final int MAX_WIRE_BYTES = 8 * 1024 * 1024;
     static final int HEADER_BYTES = Integer.BYTES + Long.BYTES + Integer.BYTES;
@@ -58,14 +60,25 @@ public final class IcebergCompactionGroupCodec {
      */
     public static Encoded encode(Table table, long sourceSnapshot, List<FileScanTask> tasks,
             IcebergCompactionDataStage.Limits limits) throws IOException {
-        IcebergCompactionDataStage.verifyInput(table, sourceSnapshot, tasks, limits);
+        return encode(table, sourceSnapshot, tasks, limits, IcebergCompactionOrder.UNSORTED);
+    }
+
+    static int headerBytes(IcebergCompactionOrder order) {
+        return HEADER_BYTES + (order.sorted() ? SHA256_BYTES : 0);
+    }
+
+    static Encoded encode(Table table, long sourceSnapshot, List<FileScanTask> tasks,
+            IcebergCompactionDataStage.Limits limits, IcebergCompactionOrder order) throws IOException {
+        order.requireTable(table);
+        IcebergCompactionDataStage.verifyPlainInput(table, sourceSnapshot, tasks, limits);
         var identity = SourceSchema.from(table);
         var sorted = tasks.stream().sorted(Comparator.comparing(task -> task.file().location(),
                 Utf8Order::compareUnsigned)).toList();
         var bytes = new ByteArrayOutputStream();
         try (var out = new DataOutputStream(bytes)) {
-            out.writeInt(WIRE_VERSION);
+            out.writeInt(order.sorted() ? SORTED_WIRE_VERSION : WIRE_VERSION);
             out.writeLong(sourceSnapshot);
+            if (order.sorted()) out.write(order.digest());
             out.writeInt(sorted.size());
             for (var task : sorted) {
                 identity.requireTask(task);
@@ -94,15 +107,19 @@ public final class IcebergCompactionGroupCodec {
      */
     public static List<FileScanTask> decode(Table table, long sourceSnapshot, byte[] wire,
             String expectedSha256, IcebergCompactionDataStage.Limits limits) throws IOException {
-        if (wire.length <= HEADER_BYTES || wire.length > MAX_WIRE_BYTES
+        return decode(table, sourceSnapshot, wire, expectedSha256, limits, IcebergCompactionOrder.UNSORTED);
+    }
+
+    static List<FileScanTask> decode(Table table, long sourceSnapshot, byte[] wire, String expectedSha256,
+            IcebergCompactionDataStage.Limits limits, IcebergCompactionOrder order) throws IOException {
+        order.requireTable(table);
+        if (wire.length <= headerBytes(order) || wire.length > MAX_WIRE_BYTES
                 || !Sha256Digests.equalSha256(expectedSha256, Sha256Digests.sha256Hex(wire))) {
             throw new IOException("Iceberg compaction group differs from its original immutable metadata");
         }
         var identity = SourceSchema.from(table);
         try (var in = new DataInputStream(new ByteArrayInputStream(wire))) {
-            if (in.readInt() != WIRE_VERSION || in.readLong() != sourceSnapshot) {
-                throw new IOException("Iceberg compaction metadata differs from its original snapshot");
-            }
+            requireHeader(in, sourceSnapshot, order);
             int count = in.readInt();
             if (count <= 0 || count > limits.maxInputFiles() || count > in.available() / (Integer.BYTES + 1)) {
                 throw new IOException("Iceberg compaction group metadata has an invalid file count");
@@ -120,8 +137,19 @@ public final class IcebergCompactionGroupCodec {
                 tasks.add(task);
             }
             if (in.available() != 0) throw new IOException("Iceberg compaction group has extra metadata");
-            IcebergCompactionDataStage.verifyInput(table, sourceSnapshot, tasks, limits);
+            IcebergCompactionDataStage.verifyPlainInput(table, sourceSnapshot, tasks, limits);
             return List.copyOf(tasks);
+        }
+    }
+
+    private static void requireHeader(DataInputStream in, long sourceSnapshot, IcebergCompactionOrder order)
+            throws IOException {
+        int version = order.sorted() ? SORTED_WIRE_VERSION : WIRE_VERSION;
+        if (in.readInt() != version || in.readLong() != sourceSnapshot) {
+            throw new IOException("Iceberg compaction metadata differs from its original snapshot");
+        }
+        if (order.sorted() && !java.security.MessageDigest.isEqual(in.readNBytes(SHA256_BYTES), order.digest())) {
+            throw new IOException("Iceberg compaction group differs from its original sort order");
         }
     }
 

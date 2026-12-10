@@ -1526,6 +1526,175 @@ mod tests {
 
     #[cfg(feature = "official-candidate")]
     #[test]
+    fn ordinary_private_compaction_stages_exact_data_and_reopens_one_rewrite() {
+        use crate::exact_object::ExactObject;
+        use crate::modern_read::{ReadMembership, SnapshotReadInput, SnapshotReadSession};
+        use crate::modern_snapshot_change::FrozenSnapshotCandidate;
+        use lance::dataset::optimize::{CompactionMode, CompactionOptions, CompactionScope};
+        use lance_file::version::LanceFileVersion;
+        use object_store::{PutMode, PutOptions};
+        use std::collections::HashMap;
+
+        const BUDGET: usize = 8 * 1024 * 1024;
+        let fixture = OrdinaryWriterFixture::new();
+        let first = fixture.prepare("compact-parent", LanceWriteOperation::Create, None,
+            &[&[10, 20], &[30, 40], &[50, 60], &[70, 80], &[90, 100], &[110, 120]]);
+        let original = fixture.snapshot(&first);
+        let parent = first.candidate.as_ref().unwrap();
+        let parent_rows = fixture.rows_at(parent);
+        let runtime = crate::modern_read_ffi::runtime().unwrap();
+        let (deleted, compacted) = runtime.block_on(async {
+            let (store, root) = fixture.storage.ordinary_object_store(&fixture.uri).await.unwrap();
+            let exact = |relative: String| {
+                let store = store.clone();
+                let path = object_path(&root, &relative).unwrap();
+                async move {
+                    let meta = control_metadata::observe(store.as_ref(), &path, None).await.unwrap();
+                    ExactObject::new(store, meta, BUDGET).unwrap()
+                }
+            };
+            async fn opened(
+                fixture: &OrdinaryWriterFixture, reference: &wire::AcceptedSourceSnapshotRef,
+                selected: &Manifest,
+            ) -> Arc<SnapshotReadSession> {
+                let (store, root) = fixture.storage.ordinary_object_store(&fixture.uri).await.unwrap();
+                let exact = |relative: String| {
+                    let store = store.clone();
+                    let path = object_path(&root, &relative).unwrap();
+                    async move {
+                        let meta = control_metadata::observe(store.as_ref(), &path, None).await.unwrap();
+                        ExactObject::new(store, meta, BUDGET).unwrap()
+                    }
+                };
+                let mut objects = HashMap::new();
+                for relative in managed_manifest_facts(selected).unwrap().data_objects {
+                    let file = exact(relative).await;
+                    objects.insert((None, file.location().clone()), file);
+                }
+                SnapshotReadSession::open(SnapshotReadInput {
+                    membership: ReadMembership::CatalogV1 {
+                        id: reference.membership_id.clone(), schema_sha256: fixture.fence,
+                    },
+                    version: reference.version,
+                    manifest_sha256: reference.manifest_sha256.as_ref().unwrap()
+                        .digest.as_slice().try_into().unwrap(),
+                    manifest: exact(reference.manifest_relative_path.clone()).await,
+                    dataset_root: root, bases: HashMap::new(), objects,
+                }, 64, BUDGET as u64, BUDGET).await.unwrap()
+            }
+            async fn persist(
+                fixture: &OrdinaryWriterFixture, base: &wire::AcceptedSourceSnapshotRef,
+                frozen: FrozenSnapshotCandidate,
+            ) -> wire::AcceptedSourceSnapshotRef {
+                // This is the independent local SDK fixture, not authority to
+                // publish a real table. Preserve the exact frozen bytes.
+                let (store, root) = fixture.storage.ordinary_object_store(&fixture.uri).await.unwrap();
+                let relative = format!("_pangrova/prepared/{}.manifest", frozen.publication_intent_id);
+                let child = wire::AcceptedSourceSnapshotRef {
+                    version: frozen.version, membership_id: frozen.publication_intent_id,
+                    manifest_relative_path: relative.clone(),
+                    manifest_sha256: Some(checksum(frozen.candidate_manifest_sha256.to_vec())),
+                    size_bytes: frozen.manifest_bytes.len() as u64, ..(*base).clone()
+                };
+                for (path, bytes) in [
+                    (format!("_transactions/{}", frozen.transaction_file), frozen.transaction_bytes),
+                    (relative, frozen.manifest_bytes),
+                ] {
+                    store.put_opts(&object_path(&root, &path).unwrap(), bytes.into(),
+                        PutOptions::from(PutMode::Create)).await.unwrap();
+                }
+                child
+            }
+            async fn hash_object(object: &ExactObject) -> [u8; 32] {
+                use futures::TryStreamExt;
+                let mut digest = Sha256::new();
+                let mut chunks = object.stream_range(0..object.size(), 64 * 1024).await.unwrap();
+                while let Some(bytes) = chunks.try_next().await.unwrap() { digest.update(bytes); }
+                digest.finalize().into()
+            }
+            let source = opened(&fixture, parent, &original).await;
+            let deletion = source.prepare_row_delete(
+                &[parent_rows[&20].0, parent_rows[&110].0, parent_rows[&120].0],
+                &"a".repeat(64), uuid::Uuid::new_v4(), original.timestamp_nanos + 1,
+            ).await.unwrap().freeze_in_memory(BUDGET as u64).await.unwrap();
+            let deleted = persist(&fixture, parent, deletion).await;
+            let actual = managed::open(&fixture.storage, &deleted).await.unwrap();
+            let base = actual.manifest().clone();
+            assert_eq!(base.fragments.len(), 5);
+            assert_eq!(base.max_fragment_id(), original.max_fragment_id());
+            assert!(base.fragments.iter().any(|fragment| fragment.deletion_file.as_ref().is_some_and(|file| file.is_inline())));
+            drop(actual);
+            let source = opened(&fixture, &deleted, &base).await;
+            let mut parent_files = BTreeMap::new();
+            for relative in managed_manifest_facts(&base).unwrap().data_objects {
+                parent_files.insert(relative.clone(), hash_object(&exact(relative).await).await);
+            }
+
+            let options = CompactionOptions {
+                scope: CompactionScope::RewriteFragments, compaction_mode: Some(CompactionMode::Reencode),
+                target_rows_per_fragment: 4, max_rows_per_group: 2, max_bytes_per_file: Some(1024 * 1024),
+                materialize_deletions: true, num_threads: Some(1), batch_size: Some(2),
+                io_buffer_size: Some(1024 * 1024), data_cache_bytes: Some(1024 * 1024),
+                max_source_fragments: Some(64), max_source_rows: Some(64), max_source_bytes: Some(BUDGET as u64),
+                data_storage_version: Some(LanceFileVersion::V2_0), ..Default::default()
+            };
+            let plan = source.plan_ordinary_compaction(&options).await.unwrap();
+            assert!(plan.task_count() > 1);
+            let mut stages = Vec::new();
+            for ordinal in 0..plan.task_count() {
+                stages.push(source.stage_ordinary_compaction(&plan, ordinal, uuid::Uuid::new_v4(),
+                    &fixture.root, 8, BUDGET as u64).await.unwrap());
+            }
+            let prepared = source.prepare_ordinary_compaction(&plan, &stages,
+                &"b".repeat(64), uuid::Uuid::new_v4(), base.timestamp_nanos + 1).unwrap();
+            assert!(matches!(&prepared.transaction.operation, Operation::Rewrite { .. }));
+            assert_eq!(prepared.manifest.version, deleted.version + 1);
+            assert_eq!(prepared.manifest.next_row_id, base.next_row_id);
+            let expected = managed_manifest_facts(&prepared.manifest).unwrap();
+            assert_eq!(expected.visible_rows, 9);
+            assert!(prepared.manifest.fragments.len() < base.fragments.len());
+            let mut uploaded = HashSet::new();
+            for stage in &stages {
+                for file in stage.outputs() {
+                    use futures::TryStreamExt;
+                    // Tiny synthetic fixture transfer only; method is the
+                    // bounded streaming source owned by this original stage.
+                    let mut bytes = Vec::new();
+                    let mut chunks = file.chunks().await.unwrap();
+                    while let Some(chunk) = chunks.try_next().await.unwrap() { bytes.extend_from_slice(&chunk); }
+                    assert_eq!(bytes.len() as u64, file.size());
+                    assert_eq!(<[u8; 32]>::from(Sha256::digest(&bytes)), file.sha256());
+                    assert!(uploaded.insert(file.relative().to_owned()));
+                    assert!(!parent_files.contains_key(file.relative()));
+                    let path = object_path(&root, file.relative()).unwrap();
+                    store.put_opts(&path, bytes.into(), PutOptions::from(PutMode::Create)).await.unwrap();
+                    assert_eq!(hash_object(&exact(file.relative().to_owned()).await).await, file.sha256());
+                }
+            }
+            assert!(uploaded.iter().all(|path| expected.data_objects.contains(path)));
+            let compacted = persist(&fixture, &deleted,
+                prepared.freeze_in_memory(BUDGET as u64).await.unwrap()).await;
+            let reopened = managed::open(&fixture.storage, &compacted).await.unwrap();
+            assert_eq!(reopened.version_id(), deleted.version + 1);
+            let transaction = reopened.read_transaction().await.unwrap().unwrap();
+            assert_eq!(transaction.read_version, deleted.version);
+            assert!(matches!(transaction.operation, Operation::Rewrite { .. }));
+            assert_eq!(managed_manifest_facts(reopened.manifest()).unwrap().data_objects, expected.data_objects);
+            for (path, digest) in parent_files {
+                assert_eq!(hash_object(&exact(path).await).await, digest);
+            }
+            for mut stage in stages { stage.retire().unwrap(); }
+            (deleted, compacted)
+        });
+        let survivors = parent_rows.iter().filter(|(key, _)| **key != 20 && **key != 110 && **key != 120)
+            .map(|(key, value)| (*key, *value)).collect::<BTreeMap<_, _>>();
+        assert_eq!(fixture.rows_at(&deleted), survivors);
+        assert_eq!(fixture.rows_at(&compacted), survivors);
+        assert_eq!(fixture.rows_at(parent), parent_rows);
+    }
+
+    #[cfg(feature = "official-candidate")]
+    #[test]
     fn ordinary_create_row_delete_reopens_survivors_and_unchanged_parent() {
         use crate::exact_object::ExactObject;
         use crate::modern_read::{ReadMembership, SnapshotReadInput, SnapshotReadSession};

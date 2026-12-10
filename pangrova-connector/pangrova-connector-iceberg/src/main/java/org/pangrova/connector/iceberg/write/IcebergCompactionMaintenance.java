@@ -56,14 +56,29 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
     private final IcebergCompactionDataStage.Limits limits;
     private final IcebergCompactionGroupPlanner.Window window;
     private final Runnable discardUnsubmitted;
+    private final IcebergCompactionOrder order;
 
     /** Creates maintenance operations using the supplied table view and stage limits. */
     public IcebergCompactionMaintenance(Supplier<Table> table, IcebergCompactionDataStage.Limits limits,
             IcebergCompactionGroupPlanner.Window window, Runnable discardUnsubmitted) {
+        this(table, limits, window, discardUnsubmitted, IcebergCompactionOrder.UNSORTED);
+    }
+
+    // Independently verifies the actual SDK metadata layout before an installed,
+    // scoped Native sorting owner can qualify sorted physical execution.
+    static IcebergCompactionMaintenance sortedMetadataPreview(Supplier<Table> table,
+            IcebergCompactionDataStage.Limits limits, IcebergCompactionGroupPlanner.Window window) {
+        return new IcebergCompactionMaintenance(table, limits, window, () -> {},
+                IcebergCompactionOrder.sorted(Objects.requireNonNull(table.get())));
+    }
+
+    private IcebergCompactionMaintenance(Supplier<Table> table, IcebergCompactionDataStage.Limits limits,
+            IcebergCompactionGroupPlanner.Window window, Runnable discardUnsubmitted, IcebergCompactionOrder order) {
         this.tableSupplier = Objects.requireNonNull(table, "table supplier");
         this.limits = Objects.requireNonNull(limits, "stage limits");
         this.window = Objects.requireNonNull(window, "planning window");
         this.discardUnsubmitted = Objects.requireNonNull(discardUnsubmitted, "draft cleanup");
+        this.order = Objects.requireNonNull(order, "compaction order");
     }
 
     @Override
@@ -157,9 +172,9 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
                 }
                 ready.addLast(page);
                 return true;
-            }, admitted.targetFileBytes());
+            }, admitted.targetFileBytes(), order);
             groups = IcebergCompactionGroupPlanner.openCursor(table, snapshot, admitted, window,
-                    maxGroupWireBytes(plan.budget()), checkpoint);
+                    maxGroupWireBytes(plan.budget()), checkpoint, order);
         }
 
         @Override
@@ -201,6 +216,7 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
 
     @Override
     public CompactionStage.Receipt stage(CompactionStage.Attempt attempt, Runnable requireActive) {
+        requirePhysicalExecution();
         var plan = attempt.plan();
         var admitted = limits.forAdmission(plan.budget());
         var group = attempt.group();
@@ -225,6 +241,12 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
             return receiptFor(attempt, result, table.spec());
         } catch (IOException failure) {
             throw new UncheckedIOException("Iceberg compaction stage failed", failure);
+        }
+    }
+
+    private void requirePhysicalExecution() {
+        if (order.sorted()) {
+            throw new UnsupportedOperationException("Iceberg sorted compaction requires its scoped Native sorter");
         }
     }
 
@@ -282,12 +304,14 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
     }
 
     private String planFingerprint(Table table, TableIdentity identity, long snapshot, CompactionPlan.Budget budget) {
+        order.requireTable(table);
         var admitted = limits.forAdmission(budget);
         var format = IcebergCompactionOutputPolicy.configuredFormat(table);
         var digest = Sha256Digests.sha256();
         // This policy includes supported whole ORC input files as well as
         // Parquet. An older traversal cannot silently reinterpret its cohorts.
-        String planVersion = "pangrova-iceberg-compaction-plan-v4";
+        String planVersion = order.sorted()
+                ? "pangrova-iceberg-sorted-compaction-plan-v5" : "pangrova-iceberg-compaction-plan-v4";
         for (String part : new String[] {
             planVersion, identity.formatTableUuid(), identity.location(),
             identity.schemaFingerprint(), Long.toString(snapshot),
@@ -298,6 +322,9 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
             Long.toString(window.maxSortInputBytes())
         }) {
             Sha256Digests.updateUtf8Frame(digest, part);
+        }
+        if (order.sorted()) {
+            Sha256Digests.updateUtf8Frame(digest, order.canonicalSortOrder());
         }
         if (format != FileFormat.PARQUET) {
             IcebergCompactionOutputPolicy.appendDistributedFormat(digest, table, format, admitted.targetFileBytes());
@@ -337,9 +364,9 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
             Predicate<CompactionPlanPage> receiver, Runnable checkpoint) {
         var budget = cursor.plan().budget();
         var admitted = limits.forAdmission(budget);
-        var pages = new PageGroups(table, cursor, receiver, admitted.targetFileBytes());
+        var pages = new PageGroups(table, cursor, receiver, admitted.targetFileBytes(), order);
         try (var groups = IcebergCompactionGroupPlanner.openCursor(table, snapshot, admitted, window,
-                maxGroupWireBytes(budget), checkpoint)) {
+                maxGroupWireBytes(budget), checkpoint, order)) {
             // Point reads still validate the complete original ordered SDK
             // inventory, as before; only the requested page is returned.
             while (true) {
@@ -377,10 +404,10 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
         private boolean stopped;
 
         private PageGroups(Table table, CompactionPlanPage.Cursor cursor,
-                Predicate<CompactionPlanPage> receiver, long targetFileBytes) {
+                Predicate<CompactionPlanPage> receiver, long targetFileBytes, IcebergCompactionOrder order) {
             this.cursor = cursor;
             this.receiver = receiver;
-            this.layout = layoutFingerprint(table);
+            this.layout = layoutFingerprint(table, order);
             this.targetFileBytes = targetFileBytes;
             this.usedBytes = cursor.token().map(String::length).orElse(0);
         }
@@ -448,15 +475,18 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
         }
     }
 
-    private static String layoutFingerprint(Table table) {
+    private static String layoutFingerprint(Table table, IcebergCompactionOrder order) {
         var digest = Sha256Digests.sha256();
         for (String part : new String[] {
-            "pangrova-iceberg-compaction-layout-v1",
+            order.sorted() ? "pangrova-iceberg-sorted-compaction-layout-v2" : "pangrova-iceberg-compaction-layout-v1",
             Integer.toString(table.spec().specId()),
             table.spec().partitionType().toString(),
             Integer.toString(table.schema().schemaId())
         }) {
             Sha256Digests.updateUtf8Frame(digest, part);
+        }
+        if (order.sorted()) {
+            Sha256Digests.updateUtf8Frame(digest, order.canonicalSortOrder());
         }
         return HexFormat.of().formatHex(digest.digest());
     }
@@ -476,6 +506,7 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
     @Override
     public Publication publish(CompactionPlan plan,
             CompactionMaintenance.SettlementSource settlements, Runnable requireAuthority) {
+        requirePhysicalExecution();
         requireAuthority.run();
         var table = readTable();
         var metadata = metadata(table);

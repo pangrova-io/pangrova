@@ -141,8 +141,13 @@ public final class IcebergCompactionDataStage implements AutoCloseable {
 
     /** Metadata-only admission check shared by the immutable task codec and actual SDK owner. */
     static long verifyInput(Table table, long sourceSnapshot, List<FileScanTask> tasks, Limits limits) {
+        IcebergCompactionOrder.UNSORTED.requireTable(table);
+        return verifyPlainInput(table, sourceSnapshot, tasks, limits);
+    }
+
+    /** Metadata-only; physical stages independently retain the original execution qualification. */
+    static long verifyPlainInput(Table table, long sourceSnapshot, List<FileScanTask> tasks, Limits limits) {
         if (table.currentSnapshot() == null || table.currentSnapshot().snapshotId() != sourceSnapshot
-                || (table.sortOrder() != null && !table.sortOrder().isUnsorted())
                 || tasks.isEmpty() || tasks.size() > limits.maxInputFiles()) {
             throw new IllegalArgumentException("Iceberg data stage requires its admitted plain source group");
         }

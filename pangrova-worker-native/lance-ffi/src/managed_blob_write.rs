@@ -28,7 +28,8 @@ use uuid::Uuid;
 use crate::{
     blob_descriptor::BlobPlacement, control_metadata::observe,
     exact_object::{ExactObject, ExactReadOnlyStore},
-    managed_blob_stage_store::{ManagedBlobStageProvider, ManagedBlobStageStore, STAGE_URI},
+    managed_blob_stage_store::{ManagedBlobStageProvider, STAGE_URI},
+    private_generated_stage::GeneratedStageStore,
     modern_read::{ReadMembership, SnapshotReadInput, SnapshotReadSession},
     semantic_schema_v3::SemanticSchemaIdentityV3,
     storage_sdk::scoped_lance_store,
@@ -259,7 +260,7 @@ pub(crate) struct PreparedManagedBlob {
     pub(crate) members: Vec<ManagedBlobMember>,
     // The caller receives bounded reads only from this already sealed stage.
     objects: BTreeMap<String, ExactObject>,
-    stage: Arc<ManagedBlobStageStore>,
+    stage: Arc<GeneratedStageStore>,
 }
 impl PreparedManagedBlob {
     /// Stable field IDs in the immutable SDK manifest schema order.
@@ -344,7 +345,7 @@ async fn prepare_managed_blob_create_fields(
     let facts = Arc::new(Mutex::new(InputFacts {
         media: BTreeMap::new(), rows: 0, bytes: 0, complete: false,
     }));
-    let stage = ManagedBlobStageStore::new(parent, stage_budget).map_err(invalid)?;
+    let stage = GeneratedStageStore::new_blob(parent, stage_budget).map_err(invalid)?;
     let registry = Arc::new(ObjectStoreRegistry::empty());
     registry.insert("pangrova-blob-stage", Arc::new(ManagedBlobStageProvider(stage.clone())));
     let session = Arc::new(Session::new(0, metadata_budget as usize, registry)

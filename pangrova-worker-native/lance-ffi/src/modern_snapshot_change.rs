@@ -335,7 +335,7 @@ pub(crate) fn prepare_nullable_field(
             fragments: original.fragments.as_ref().clone(),
             schema: schema.clone(),
             preserves_nullability: true,
-        }, Some(allocated_field_id), intent_id, transaction_id, timestamp_nanos, metadata_budget)?;
+        }, Some(allocated_field_id), intent_id, transaction_id, timestamp_nanos, metadata_budget, false)?;
     if candidate.manifest.schema.fields != schema.fields
         || candidate.manifest.schema.metadata != schema.metadata
         || candidate.manifest.fragments != original.fragments
@@ -362,7 +362,7 @@ pub(crate) fn build_ordinary_change(
 ) -> Result<PreparedSnapshotChange> {
     build_ordinary_change_with_mark(
         original, source_manifest_sha256, operation, original.max_allocated_field_id,
-        intent_id, transaction_id, timestamp_nanos, metadata_budget,
+        intent_id, transaction_id, timestamp_nanos, metadata_budget, false,
     )
 }
 
@@ -387,7 +387,24 @@ pub(crate) fn build_ordinary_replacement(
     }
     build_ordinary_change_with_mark(
         original, source_manifest_sha256, operation, Some(expected_field_mark),
-        intent_id, transaction_id, timestamp_nanos, metadata_budget,
+        intent_id, transaction_id, timestamp_nanos, metadata_budget, false,
+    )
+}
+
+/// Only the original ordinary compaction owner calls this after verifying
+/// the complete selected SDK rewrite cohort and its exact output receipts.
+#[cfg(feature = "official-candidate")]
+pub(crate) fn build_ordinary_rewrite(
+    original: &Manifest, source_manifest_sha256: [u8; 32],
+    groups: Vec<lance_table::transaction::RewriteGroup>, intent_id: &str,
+    transaction_id: Uuid, timestamp_nanos: u128, metadata_budget: u64,
+) -> Result<PreparedSnapshotChange> {
+    if groups.is_empty() { return Err(invalid("Ordinary rewrite has no original staged group")); }
+    build_ordinary_change_with_mark(
+        original, source_manifest_sha256, Operation::Rewrite {
+            groups, rewritten_indices: vec![], frag_reuse_index: None,
+        }, original.max_allocated_field_id, intent_id, transaction_id, timestamp_nanos,
+        metadata_budget, true,
     )
 }
 
@@ -400,6 +417,7 @@ fn build_ordinary_change_with_mark(
     transaction_id: Uuid,
     timestamp_nanos: u128,
     metadata_budget: u64,
+    ordinary_rewrite: bool,
 ) -> Result<PreparedSnapshotChange> {
     let next_version = original
         .version
@@ -419,11 +437,14 @@ fn build_ordinary_change_with_mark(
     {
         return Err(invalid("Unqualified ordinary stable snapshot change"));
     }
-    // The official Delete builder alone adds or removes visibility bits
-    // as the first/last deletion vectors appear. Verify them against the
-    // candidate's fragments rather than admitting arbitrary feature drift.
+    // Delete and the dedicated ordinary rewrite owner can materialize
+    // inline visibility. Verify the SDK's derived bits against the actual
+    // candidate fragments rather than admitting arbitrary feature drift.
     use lance_table::feature_flags::{FLAG_DELETION_FILES, FLAG_INLINE_DELETIONS};
-    let visibility_bits = if matches!(&operation, Operation::Delete { .. }) {
+    if matches!(&operation, Operation::Rewrite { .. }) && !ordinary_rewrite {
+        return Err(invalid("Rewrite requires its dedicated original compaction owner"));
+    }
+    let visibility_bits = if matches!(&operation, Operation::Delete { .. }) || ordinary_rewrite {
         FLAG_DELETION_FILES | FLAG_INLINE_DELETIONS
     } else { 0 };
     validate_operation(Some(original), &operation)?;
