@@ -262,7 +262,10 @@ pub(crate) struct PreparedManagedBlob {
     stage: Arc<ManagedBlobStageStore>,
 }
 impl PreparedManagedBlob {
-    // No changes to the external singleton inventory or its eligibility.
+    /// Stable field IDs in the immutable SDK manifest schema order.
+    pub(crate) fn blob_field_ids(&self) -> &[i32] { &self.blob_field_ids }
+
+    // No changes to the existing singleton producer or its eligibility.
     pub(crate) fn qualified_blob_field_id(&self) -> std::result::Result<i32, String> {
         match self.blob_field_ids.as_slice() {
             [field] => Ok(*field),

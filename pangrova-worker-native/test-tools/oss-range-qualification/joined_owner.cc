@@ -15,7 +15,7 @@ namespace {
 using namespace pangrova::resource;
 using Clock = StorageReadLease::Clock;
 using namespace std::chrono_literals;
-static_assert(PANGROVA_LANCE_C_FFI_ABI_VERSION == 20u);
+static_assert(PANGROVA_LANCE_C_FFI_ABI_VERSION == 21u);
 static_assert(sizeof(LanceCObjectStat) == 5144);
 static_assert(offsetof(LanceCObjectStat, version) == 24);
 static_assert(offsetof(LanceCObjectStat, etag) == 1048);

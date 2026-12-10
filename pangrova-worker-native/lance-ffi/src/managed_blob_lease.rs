@@ -87,6 +87,12 @@ impl LanceCBlobStage {
         Ok(Self { runtime, prepared, members, total_bytes, inventory: digest.finalize().into(), retiring: false })
     }
 
+    pub(crate) fn field_id(&self, ordinal: usize) -> Result<i32, String> {
+        if self.retiring { return Err("Managed Blob stage is retiring".into()); }
+        self.prepared.blob_field_ids().get(ordinal).copied()
+            .ok_or_else(|| "Unknown managed Blob stage field ordinal".into())
+    }
+
     pub(crate) fn member(&self, ordinal: usize) -> Result<&Member, String> {
         if self.retiring { return Err("Managed Blob stage is retiring".into()); }
         self.members.get(ordinal).ok_or_else(|| "Unknown managed Blob stage ordinal".into())

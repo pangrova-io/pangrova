@@ -56,7 +56,7 @@ typedef struct LanceCBlobStageInfo {
   uint8_t inventory_sha256[32];
   uint8_t physical_schema_sha256[32];
   uint8_t semantic_schema_sha256[32];
-  int32_t blob_field_id;
+  uint32_t blob_field_count; /* stable SDK IDs via ordinal below */
   uint32_t member_count;
   uint64_t total_bytes;
   uint64_t version;
@@ -73,6 +73,9 @@ typedef struct LanceCBlobStageMember {
  * slot, not its release callback after return. Returns NULL on failure. */
 LanceCBlobStage* lance_ffi_blob_stage_create(struct ArrowArrayStream* stream,
     const LanceCBlobStageOptions* options, LanceCBlobStageInfo* info);
+/* Read one stable SDK field ID from sealed schema order. No borrowed
+ * array or caller-supplied field name crosses the ABI. */
+int32_t lance_ffi_blob_stage_field_id(const LanceCBlobStage* stage, uint32_t ordinal, int32_t* field_id);
 int32_t lance_ffi_blob_stage_member(const LanceCBlobStage* stage, uint32_t ordinal,
     LanceCBlobStageMember* member);
 /* Reads exactly 1..65536 bytes. No caller-supplied path is opened. */
@@ -85,7 +88,8 @@ int32_t lance_ffi_blob_stage_retire(LanceCBlobStage* stage);
 void lance_ffi_blob_stage_close(LanceCBlobStage* stage);
 
 /** ABI implemented by the pinned Rust crate and required by Native. */
-#define PANGROVA_LANCE_C_FFI_ABI_VERSION 20u
+#define PANGROVA_LANCE_C_FFI_ABI_VERSION 21u
+#define PANGROVA_LANCE_C_FFI_MAX_BLOB_FACTS 4096u
 #define PANGROVA_LANCE_C_FFI_MAX_BATCH_ROWS 1048576u
 
 typedef enum LanceWriteOperation {

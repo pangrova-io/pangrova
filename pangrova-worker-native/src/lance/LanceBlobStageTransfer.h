@@ -118,6 +118,7 @@ class LanceBlobStageTransfer final {
     std::unique_ptr<resource::ArtifactObjectRevision> receipt;
   };
   LanceCBlobStageInfo info_{};
+  std::vector<int32_t> blobFieldIds_;
   std::vector<SealedBlobMember> members_;
   std::vector<Upload> uploads_;
   std::array<uint8_t, 32> intent_{};

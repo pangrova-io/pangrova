@@ -1,6 +1,7 @@
 // Copyright (c) Pangrova contributors. Licensed under the Apache License, Version 2.0.
 #include "lance/LanceBlobStageTransfer.h"
 #include "lance/LanceBlobStageAdmission.h"
+#include "lance/LanceBlobStageFields.h"
 #include "lance/LanceBlobInputReader.h"
 #include "lance/LanceBlobInputLimits.h"
 #include "lance/LanceBlobInputSchema.h"
@@ -188,8 +189,22 @@ LanceBlobStageTransfer::LanceBlobStageTransfer(ArrowArrayStream& input, const La
   std::copy_n(options.intent_sha256, intent_.size(), intent_.begin());
   std::copy_n(options.transaction_uuid, transaction_.size(), transaction_.begin());
   timestampNanos_ = options.timestamp_nanos;
+  if (lance_ffi_abi_version() != PANGROVA_LANCE_C_FFI_ABI_VERSION) {
+    throw std::runtime_error("Managed Blob stage requires the matching Lance C ABI");
+  }
   stage_.reset(lance_ffi_blob_stage_create(&input, &options, &info_));
   if (!stage_) throw sdkFailure("Preparing original managed Blob stage");
+  // The qualified original source publisher remains singleton.
+  if (info_.blob_field_count != 1) {
+    throw std::runtime_error("Managed Blob publication requires one qualified SDK field");
+  }
+  blobFieldIds_ = detail::freezeBlobStageFieldIds(info_, [&](uint32_t ordinal) {
+    int32_t fieldId = -1;
+    if (lance_ffi_blob_stage_field_id(stage_.get(), ordinal, &fieldId) != 0) {
+      throw sdkFailure("Getting stable managed Blob field ID");
+    }
+    return fieldId;
+  });
   // Admit the entire sealed closure before its first member can consume START.
   // Neither issuing a partial inventory nor discovering an oversized later
   // member after an earlier provider PUT is safe. Only metadata is retained.
@@ -402,9 +417,8 @@ std::string LanceBlobStageTransfer::describeSealedInventory() const {
   result.set_inventory_sha256(info_.inventory_sha256, sizeof(info_.inventory_sha256));
   result.set_physical_schema_sha256(info_.physical_schema_sha256, sizeof(info_.physical_schema_sha256));
   result.set_semantic_schema_sha256(info_.semantic_schema_sha256, sizeof(info_.semantic_schema_sha256));
-  // The qualified C stage remains singleton. The private wire inventory
-  // distinguishes the stable SDK field ID from any logical column ordinal.
-  result.add_blob_field_ids(info_.blob_field_id);
+  // IDs were frozen from the actual SDK stage before the first member.
+  for (int32_t fieldId : blobFieldIds_) result.add_blob_field_ids(fieldId);
   result.set_version(info_.version);
   result.set_rows(info_.row_count);
   result.set_total_bytes(info_.total_bytes);

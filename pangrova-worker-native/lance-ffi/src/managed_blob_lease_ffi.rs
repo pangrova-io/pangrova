@@ -29,7 +29,7 @@ pub struct LanceCBlobStageInfo {
     inventory_sha256: [u8; 32],
     physical_schema_sha256: [u8; 32],
     semantic_schema_sha256: [u8; 32],
-    blob_field_id: i32,
+    blob_field_count: u32,
     member_count: u32,
     total_bytes: u64,
     version: u64,
@@ -94,17 +94,34 @@ pub unsafe extern "C" fn lance_ffi_blob_stage_create(
             options.stage_bytes, options.metadata_bytes, &hex_digest(&options.intent_sha256),
             Uuid::from_bytes(options.transaction_uuid), u128::from(options.timestamp_nanos),
         )).map_err(|e| e.to_string())?;
+        // Only the existing singleton producer qualifies; the new
+        // representation does not make other field cohorts admissible.
+        prepared.qualified_blob_field_id()?;
         let stage = LanceCBlobStage::new(runtime, prepared)?;
         let result = LanceCBlobStageInfo {
             inventory_sha256: stage.inventory, physical_schema_sha256: stage.prepared.physical_schema_sha256,
             semantic_schema_sha256: stage.prepared.semantic_schema_sha256,
-            blob_field_id: stage.prepared.qualified_blob_field_id()?,
+            blob_field_count: u32::try_from(stage.prepared.blob_field_ids().len())
+                .map_err(|e| e.to_string())?,
             member_count: u32::try_from(stage.members.len()).map_err(|e| e.to_string())?,
             total_bytes: stage.total_bytes, version: stage.prepared.manifest.version,
             row_count: stage.prepared.manifest.next_row_id,
         };
         unsafe { info.write(result); }
         Ok(Box::into_raw(Box::new(stage)))
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lance_ffi_blob_stage_field_id(
+    stage: *const LanceCBlobStage, ordinal: u32, out: *mut i32,
+) -> i32 {
+    ffi(-1, || {
+        let stage = unsafe { stage.as_ref() }.ok_or("Missing managed Blob stage")?;
+        if out.is_null() { return Err("Missing field ID output".into()); }
+        let id = stage.field_id(ordinal as usize)?;
+        unsafe { out.write(id); }
+        Ok(0)
     })
 }
 
@@ -192,7 +209,14 @@ mod tests {
         drop(stream);
         let info = unsafe { info.assume_init() };
         assert_eq!((info.version, info.row_count), (1, 4));
-        assert!(info.blob_field_id >= 0);
+        assert_eq!(info.blob_field_count, 1);
+        let mut id = -1;
+        assert_eq!(unsafe { lance_ffi_blob_stage_field_id(stage.0, 0, &mut id) }, 0);
+        assert!(id >= 0);
+        let expected_id = id;
+        id = -1;
+        assert_eq!(unsafe { lance_ffi_blob_stage_field_id(stage.0, 0, &mut id) }, 0);
+        assert_eq!(id, expected_id);
         assert_ne!(info.physical_schema_sha256, info.semantic_schema_sha256);
 
         let mut inventory = Sha256::new();
@@ -238,6 +262,7 @@ mod tests {
         assert_eq!(total, info.total_bytes);
         assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 1);
         assert_eq!(unsafe { lance_ffi_blob_stage_retire(stage.0) }, 0);
+        assert_ne!(unsafe { lance_ffi_blob_stage_field_id(stage.0, 0, &mut id) }, 0);
         assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 0);
         assert_eq!(unsafe { lance_ffi_blob_stage_retire(stage.0) }, 0);
         drop(stage);
