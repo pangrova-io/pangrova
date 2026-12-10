@@ -20,7 +20,15 @@
         <dependency><groupId>com.fasterxml.jackson.core</groupId><artifactId>jackson-databind</artifactId></dependency>
         <dependency><groupId>org.junit.jupiter</groupId><artifactId>junit-jupiter</artifactId><scope>test</scope></dependency>
         <dependency><groupId>org.assertj</groupId><artifactId>assertj-core</artifactId><scope>test</scope></dependency>
-        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-testing-kit</artifactId><scope>test</scope></dependency>
+        <dependency>
+            <groupId>org.pangrova</groupId><artifactId>pangrova-testing-kit</artifactId><scope>test</scope>
+            <!-- The provider fixture is JDBC-only. The kit's workflow fixtures would otherwise
+                 put the query runtime on this module's test classpath and break the
+                 provider-isolation contract. -->
+            <exclusions>
+                <exclusion><groupId>org.pangrova</groupId><artifactId>pangrova-query</artifactId></exclusion>
+            </exclusions>
+        </dependency>
         <dependency><groupId>org.postgresql</groupId><artifactId>postgresql</artifactId><scope>test</scope></dependency>
         <dependency><groupId>org.awaitility</groupId><artifactId>awaitility</artifactId><scope>test</scope></dependency>
         <dependency><groupId>org.testcontainers</groupId><artifactId>testcontainers-junit-jupiter</artifactId><scope>test</scope></dependency>
