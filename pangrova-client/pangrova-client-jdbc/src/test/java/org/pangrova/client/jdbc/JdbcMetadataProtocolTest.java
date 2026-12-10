@@ -240,6 +240,39 @@ class JdbcMetadataProtocolTest {
         }
     }
 
+    /**
+     * The type list a BI tool reads from {@code getTypeInfo()} must be the types this engine publishes, and
+     * each row must agree with the JDBC code the same driver reports for a result column of that name. Before
+     * this, {@code getTypeInfo()} listed five hand-kept types while {@code getColumns()} guessed from aliases,
+     * so a tool could be told a 32-bit float is {@code Types.FLOAT} in one view and {@code Types.REAL} in the
+     * other.
+     */
+    @Test
+    void publishedTypeInfoAgreesWithTheResultTypeAuthority() throws Exception {
+        try (var peer = new NativeMetadataProtocolPeer(); var connection = peer.connect();
+             var types = connection.getMetaData().getTypeInfo()) {
+            var listed = new java.util.LinkedHashMap<String, Integer>();
+            while (types.next()) {
+                listed.put(types.getString("TYPE_NAME"), types.getInt("DATA_TYPE"));
+            }
+            assertThat(listed.keySet()).contains("FLOAT", "DECIMAL(38,0)", "DATE", "TIME(6)", "TIMESTAMP(6)",
+                    "TIMESTAMP_TZ(6)", "VARBINARY", "ARRAY(INTEGER)", "ROW(a INTEGER)", "MAP(VARCHAR,INTEGER)",
+                    "VECTOR(1)", "UUID", "NULL_ONLY");
+            assertThat(listed.get("FLOAT")).isEqualTo(Types.REAL);
+            assertThat(listed.get("UUID")).isEqualTo(Types.OTHER);
+            try (var columns = connection.getMetaData().getColumns("lakehouse", "public", "orders", null)) {
+                while (columns.next()) {
+                    Integer reported = listed.get(columns.getString("TYPE_NAME"));
+                    if (reported != null) {
+                        assertThat(columns.getInt("DATA_TYPE"))
+                                .as(columns.getString("TYPE_NAME"))
+                                .isEqualTo(reported);
+                    }
+                }
+            }
+        }
+    }
+
     @Test
     void nativeTemporalAndBinaryTypeNamesKeepTheirJdbcTypes() throws Exception {
         try (var peer = new NativeMetadataProtocolPeer(); var connection = peer.connect()) {
@@ -247,12 +280,19 @@ class JdbcMetadataProtocolTest {
                     List.of("precise", "TIMESTAMP_NS"), List.of("payload", "VARBINARY"), List.of("hash", "FIXED")));
             try (var columns = connection.getMetaData().getColumns("lakehouse", "public", "orders", null)) {
                 var types = new ArrayList<Integer>();
+                var sizes = new ArrayList<Integer>();
+                var digits = new ArrayList<Object>();
                 while (columns.next()) {
                     types.add(columns.getInt("DATA_TYPE"));
-                    assertThat(columns.getObject("COLUMN_SIZE")).isNull();
+                    sizes.add(columns.getInt("COLUMN_SIZE"));
+                    digits.add(columns.getObject("DECIMAL_DIGITS"));
                 }
                 assertThat(types).containsExactly(Types.TIMESTAMP_WITH_TIMEZONE, Types.TIMESTAMP,
                         Types.VARBINARY, Types.BINARY);
+                // A declared temporal scale is now reported instead of withheld; a type whose width the
+                // connector never declared still reports none.
+                assertThat(sizes).containsExactly(6, 9, 0, 0);
+                assertThat(digits).containsExactly(6, 9, null, null);
             }
             peer.assertSequentialDrain();
         }

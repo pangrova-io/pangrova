@@ -163,6 +163,14 @@ narrow the catalog, schema, table or column selection.
 contract supplies column names and types, not nullability, defaults or all
 precision information. JDBC reports unknown fields as specified (including
 `columnNullableUnknown` and empty `IS_NULLABLE`) rather than inventing facts.
+`getColumns` reports a column through the same canonical type declaration the result
+schema uses, so `TYPE_NAME` carries the declared parameters (`DECIMAL(16,4)`,
+`TIMESTAMP WITH TIME ZONE`, `VECTOR(384)`) and `COLUMN_SIZE` and `DECIMAL_DIGITS`
+are read from that declaration instead of a second name table; a declaration the
+engine does not author is reported as `Types.OTHER` with its text rather than mapped
+onto a similar-looking type. `getTypeInfo` enumerates that published vocabulary, and
+every type it lists agrees with the `DATA_TYPE` `getColumns` reports for a column of
+that name. A 32-bit float is reported as `Types.REAL` under the name `FLOAT`.
 The original column ordinal is preserved before applying the JDBC column pattern.
 
 ### Prepared Parameter Admission

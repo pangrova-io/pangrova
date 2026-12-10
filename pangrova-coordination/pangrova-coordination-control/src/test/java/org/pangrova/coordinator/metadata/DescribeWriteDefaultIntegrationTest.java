@@ -127,8 +127,9 @@ class DescribeWriteDefaultIntegrationTest {
                                 .to(org.apache.iceberg.types.Types.TimestampType.withZone())).commit();
                 var task = new DescribeTableTask(new ShowDescribeExecutor(registry));
                 var access = authorizedReader();
+                // Plain DESCRIBE publishes the same declared domain as EXTENDED, not the enum family name.
                 results.assertRows(task, access, "DESCRIBE ice.db.defaults", BASIC,
-                        COLUMNS.stream().map(column -> List.of(column.name(), column.type().name())).toList());
+                        expected("42").stream().map(cells -> List.of(cells.get(0), cells.get(1))).toList());
                 results.assertRows(task, access, "DESCRIBE ice.db.defaults EXTENDED", EXTENDED, expected("42"));
                 var table = sdk.loadTable(TableIdentifier.of("db", "defaults"));
                 table.updateSchema().updateColumnDefault("priority", Literal.of(99L)).commit();
@@ -141,10 +142,12 @@ class DescribeWriteDefaultIntegrationTest {
     }
 
     private static List<List<String>> expected(String priority) {
+        // DESCRIBE publishes the declared domain: a decimal keeps the precision and scale the table declares,
+        // and a zoned instant keeps the SQL-standard spelling the type model authors.
         return List.of(row("id", "BIGINT", null), row("priority", "BIGINT", priority),
-                row("status", "VARCHAR", ""), row("amount", "DECIMAL", "12.3400"),
+                row("status", "VARCHAR", ""), row("amount", "DECIMAL(16,4)", "12.3400"),
                 row("clock", "TIME", "23:59:59.123456"),
-                row("zoned", "TIMESTAMP_TZ", "2026-12-09T04:05:06.123456Z"),
+                row("zoned", "TIMESTAMP WITH TIME ZONE", "2026-12-09T04:05:06.123456Z"),
                 row("payload", "VARBINARY", "0x00010203"));
     }
 

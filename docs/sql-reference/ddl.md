@@ -301,7 +301,14 @@ DESCRIBE TABLE prod.analytics.events EXTENDED;
 ```
 
 The original `DESCRIBE` returns the same two columns, `column_name` and
-`data_type`. Add trailing `EXTENDED` to request those columns plus nullable
+`data_type`. `data_type` is the declared SQL type of the column including the
+parameters the table declares: `DECIMAL(16,4)`, `CHAR(8)`, `VARCHAR(64)`,
+`TIMESTAMP WITH TIME ZONE`, `UUID`, `VECTOR(384)`, `REAL` for a 32-bit float, and
+nested forms such as `ARRAY(VARCHAR)` or `ROW(amount DECIMAL(10,2))`. A `FILE`
+column shows the row shape that domain declares. A connector that supplies only a
+type family reports the bare family name (`VARCHAR`, `TIME`, `STRUCT`), and a client
+reads either form with the same grammar it uses for a result schema, so the two never
+disagree about a column's domain. Add trailing `EXTENDED` to request those columns plus nullable
 VARCHAR fields `file_storage` and `write_default`. FILE storage is `MANAGED` or
 `EXTERNAL` only for an explicitly declared FILE column; ordinary columns, including an identical but unmarked
 STRUCT, return SQL NULL. A missing legacy FILE storage option means EXTERNAL.

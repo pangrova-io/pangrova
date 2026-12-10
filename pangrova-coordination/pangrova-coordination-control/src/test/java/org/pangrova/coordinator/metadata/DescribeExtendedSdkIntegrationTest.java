@@ -102,6 +102,13 @@ class DescribeExtendedSdkIntegrationTest {
     private static final SchemaTableName CORPUS = new SchemaTableName("db", "corpus");
     private static final List<String> LEGACY = List.of("column_name", "data_type");
     private static final List<String> EXTENDED = List.of("column_name", "data_type", "file_storage", "write_default");
+
+    /**
+     * DESCRIBE publishes a FILE column as the row shape the engine declares for that domain, which is the same
+     * declaration a result schema gives the column; derived from the authority rather than restated here.
+     */
+    private static final String FILE_ROW =
+            org.pangrova.types.mapping.PangrovaTypeConverter.fromSqlTypeName("FILE").getDisplayName();
     @TempDir Path warehouse;
 
     @Test
@@ -141,11 +148,12 @@ class DescribeExtendedSdkIntegrationTest {
                 verifyIceberg(ice, registry, task, access, results);
                 verifyPaimon(pai, registry, task, access, results);
                 results.assertRows(task, access, "DESCRIBE TABLE " + lance.catalog() + ".db.records", LEGACY,
-                        List.of(List.of("id", "INTEGER"), List.of("attachment", "STRUCT"), List.of("ordinary", "STRUCT")));
+                        List.of(List.of("id", "INTEGER"), List.of("attachment", FILE_ROW),
+                                List.of("ordinary", FILE_ROW)));
                 adopt(registry, lance.catalog(), lance.table());
                 results.assertRows(task, access, "DESCRIBE TABLE " + lance.catalog() + ".db.records EXTENDED", EXTENDED,
-                        List.of(row("id", "INTEGER", null), row("attachment", "STRUCT", "MANAGED"),
-                                row("ordinary", "STRUCT", null)));
+                        List.of(row("id", "INTEGER", null), row("attachment", FILE_ROW, "MANAGED"),
+                                row("ordinary", FILE_ROW, null)));
                 assertThatThrownBy(() -> results.read(task, authority(List.of()), "DESCRIBE ice.db.corpus EXTENDED",
                         EXTENDED)).isInstanceOf(AccessDeniedException.class);
                 assertThatThrownBy(() -> results.read(task, null, "DESCRIBE ice.db.corpus EXTENDED",
@@ -257,18 +265,18 @@ class DescribeExtendedSdkIntegrationTest {
     }
 
     private static List<List<String>> changedRows() {
-        return List.of(row("id", "BIGINT", null), row("managed", "STRUCT", "EXTERNAL"),
-                row("external", "STRUCT", "EXTERNAL"), row("ordinary", "STRUCT", null));
+        return List.of(row("id", "BIGINT", null), row("managed", FILE_ROW, "EXTERNAL"),
+                row("external", FILE_ROW, "EXTERNAL"), row("ordinary", FILE_ROW, null));
     }
 
     private static void verifyRows(DescribeTableTask task, AccessControl access, Results results, String catalog)
             throws Exception {
         String sql = "DESCRIBE " + catalog + ".db.corpus";
         results.assertRows(task, access, sql, LEGACY, List.of(List.of("id", "BIGINT"),
-                List.of("managed", "STRUCT"), List.of("external", "STRUCT"), List.of("ordinary", "STRUCT")));
+                List.of("managed", FILE_ROW), List.of("external", FILE_ROW), List.of("ordinary", FILE_ROW)));
         results.assertRows(task, access, sql + " EXTENDED", EXTENDED, List.of(row("id", "BIGINT", null),
-                row("managed", "STRUCT", "MANAGED"), row("external", "STRUCT", "EXTERNAL"),
-                row("ordinary", "STRUCT", null)));
+                row("managed", FILE_ROW, "MANAGED"), row("external", FILE_ROW, "EXTERNAL"),
+                row("ordinary", FILE_ROW, null)));
         results.assertRows(task, access, "DESCRIBE " + catalog + ".db.plain EXTENDED", EXTENDED,
                 List.of(row("id", "BIGINT", null)));
     }
