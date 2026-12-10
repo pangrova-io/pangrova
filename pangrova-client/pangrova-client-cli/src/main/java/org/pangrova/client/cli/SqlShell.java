@@ -246,7 +246,7 @@ final class SqlShell {
             throw queryFailure(status, null);
         }
         if (result != null) {
-            result.finish();
+            result.finish(out);
         } else if (status.resultDisposition() == ResultDisposition.NONE) {
             out.println(style.success("OK (no result set)"));
         } else if (status.resultDisposition() == ResultDisposition.UNAVAILABLE) {
@@ -259,9 +259,9 @@ final class SqlShell {
 
     private ResultDisplay consumeResult(QueryExecution query, QueryStatusResponse ready, QueryObservation observation) {
         try (ResultCursor cursor = client.openResult(ready.resultEndpoint(), observation.deadlineEpochMillis())) {
-            var display = new ResultDisplay(cursor.columns().stream().map(ColumnDescriptor::name).toList(), out, style);
+            var display = new ResultDisplay(cursor.columns().stream().map(ColumnDescriptor::name).toList(), style);
             while (cursor.next()) {
-                display.add(cursor);
+                display.add(cursor, out);
             }
             return display;
         } catch (TransportException failure) {

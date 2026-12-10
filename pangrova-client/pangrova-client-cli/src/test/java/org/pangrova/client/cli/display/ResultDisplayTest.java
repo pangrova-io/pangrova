@@ -31,6 +31,7 @@ import java.io.PrintStream;
 import java.nio.channels.Channels;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
@@ -281,16 +282,41 @@ class ResultDisplayTest {
                  public Object value(int column) { return column == 0 ? row : "value-" + row; }
                  public void close() {}
              }) {
-            var display = new ResultDisplay(batch.columnNames(), print);
+            var display = new ResultDisplay(batch.columnNames());
             for (int index = 0; index < 129; index++) {
                 assertThat(cursor.next()).isTrue();
-                display.add(cursor);
+                display.add(cursor, print);
             }
             assertThat(output.toString(StandardCharsets.UTF_8)).contains("value-128").doesNotContain("value-129");
-            while (cursor.next()) display.add(cursor);
-            display.finish();
+            while (cursor.next()) display.add(cursor, print);
+            display.finish(print);
         }
         assertThat(output.toString(StandardCharsets.UTF_8)).contains("value-300").endsWith("300 rows" + System.lineSeparator());
+    }
+
+    @Test
+    void usesStableHeaderAndLeavesOutputLifetimeWithCaller() throws Exception {
+        var batch = ArrowBatchDecoder.decode(buildIpcWithIntAndString());
+        var header = new ArrayList<>(batch.columnNames());
+        var bytes = new ByteArrayOutputStream();
+        try (var print = new PrintStream(bytes, true, StandardCharsets.UTF_8);
+             var cursor = new ResultCursor() {
+                 private int row = -1;
+                 public List<ColumnDescriptor> columns() { return batch.columns(); }
+                 public boolean next() { return ++row < batch.rows().size(); }
+                 public Object value(int column) { return batch.rows().get(row)[column]; }
+                 public void close() {}
+             }) {
+            var display = new ResultDisplay(header);
+            header.clear();
+            while (cursor.next()) display.add(cursor, print);
+            display.finish(print);
+            assertThat(bytes.toString(StandardCharsets.UTF_8)).isEqualTo(render(buildIpcWithIntAndString()));
+
+            print.println("next command");
+            assertThat(print.checkError()).isFalse();
+            assertThat(bytes.toString(StandardCharsets.UTF_8)).endsWith("next command" + System.lineSeparator());
+        }
     }
 
     private record DisplayValues(List<String> columnNames, List<List<String>> rows) {}
@@ -313,9 +339,9 @@ class ResultDisplayTest {
                  public Object value(int column) { return rows.get(row)[column]; }
                  public void close() {}
              }) {
-            var display = new ResultDisplay(batch.columnNames(), print);
-            while (cursor.next()) display.add(cursor);
-            display.finish();
+            var display = new ResultDisplay(batch.columnNames());
+            while (cursor.next()) display.add(cursor, print);
+            display.finish(print);
         }
         return output.toString(StandardCharsets.UTF_8);
     }
