@@ -234,8 +234,13 @@ accepted read-close intent. Checkpoint advancement and publication remain the
 external application's responsibility. The snapshot variant returns only the
 observed row count, never a stable ordinal or cardinality guarantee, and even
 an empty snapshot exports its exact schema. Neither function closes the
-caller-owned output. If the read, output or final close fails, discard the
-unpublished draft rather than using its potentially incomplete content.
+caller-owned output. Pass a writable Python binary sink directly (including
+a synchronous sink whose writes can accept a prefix), or a native Arrow output
+such as `pyarrow.OSFile` or `pyarrow.BufferOutputStream`. Do not pre-wrap it in
+`pyarrow.PythonFile`, `BufferedOutputStream` or `CompressedOutputStream`:
+these wrappers may hide a short underlying write. If the read, output or final
+close fails, discard the unpublished draft rather than using its potentially
+incomplete content.
 
 To supply a complete nonempty logical range as a single Arrow IPC stream,
 use `export_logical_dataset_range_arrow_ipc(connect, request, draft)`. It

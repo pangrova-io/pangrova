@@ -457,6 +457,15 @@ def _open_dataset_range(client: Client, request: DatasetRangeRequest,
 
 
 def _require_ipc_output(output: BinaryIO) -> None:
+    from pyarrow import BufferedOutputStream, CompressedOutputStream, PythonFile
+
+    # These bridges can hide a Python sink that legitimately reports a short
+    # synchronous write. The Arrow wrapper then reports a complete write even
+    # though the underlying draft is incomplete, and exposes no reliable
+    # underlying byte count. Borrow the Python sink directly instead.
+    if isinstance(output, (PythonFile, BufferedOutputStream, CompressedOutputStream)):
+        raise ValueError("Arrow IPC export requires the direct Python binary sink or a native "
+                         "Arrow output such as OSFile or BufferOutputStream, not an opaque Arrow wrapper")
     if output.closed or not output.writable():
         raise ValueError("Arrow IPC output must be an open writable binary stream")
 

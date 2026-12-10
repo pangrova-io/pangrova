@@ -36,6 +36,7 @@ final class IcebergRollingDataFiles implements AutoCloseable {
     private final Runnable beforeIo;
     private final Runnable reserveOutput;
     private final boolean bounded;
+    private final IcebergCompactionSortKeys sortedOutput;
     private final List<DataFile> files = new ArrayList<>();
     private long completedBytes;
     private DataWriter<Record> current;
@@ -81,9 +82,12 @@ final class IcebergRollingDataFiles implements AutoCloseable {
         this.beforeIo = budget.beforeIo();
         this.reserveOutput = java.util.Objects.requireNonNull(reserveOutput);
         this.bounded = budget.bounded();
+        this.sortedOutput = order == null || order.isUnsorted() ? null : new IcebergCompactionSortKeys(schema, order);
     }
 
     void write(Record row) {
+        // Preserve order across rolling file boundaries, including equal transformed keys.
+        if (sortedOutput != null) sortedOutput.requireNext(row);
         try {
             if (current == null) {
                 if (files.size() >= maxFiles || completedBytes >= maxBytes) {

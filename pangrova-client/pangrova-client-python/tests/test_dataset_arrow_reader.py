@@ -2,8 +2,10 @@
 
 from base64 import b64encode
 from hashlib import sha256
+from io import BytesIO, RawIOBase
 from pathlib import Path
 from threading import Thread
+from tempfile import TemporaryDirectory
 import unittest
 
 import pyarrow as pa
@@ -12,8 +14,12 @@ import pyarrow.dataset as ds
 from pangrova import ProtocolError
 from pangrova.dataset import DatasetRangeRequest
 from pangrova.dataset_client import (
+    export_dataset_range_arrow_ipc,
+    export_logical_dataset_range_arrow_ipc,
+    export_snapshot_dataset_arrow_ipc,
     get_materialized_dataset_manifest,
     get_snapshot_dataset_manifest,
+    next_dataset_page,
     open_dataset_record_batch_reader,
 )
 from test_dataset_client import FixtureFlight, FixtureRest
@@ -197,6 +203,87 @@ class DatasetArrowReaderTest(unittest.TestCase):
         self.assertEqual(self.rest.events[-1], ("DELETE", "/v1/training-datasets/reads/fixture-read-1"))
         self.assertEqual([event[1] for event in self.rest.events if event[0] == "POST"], [
             "/v1/training-datasets/next-page", "/v1/training-datasets/open-range"])
+
+    def test_ipc_output_rejects_opaque_arrow_wrappers_before_admission(self):
+        class ShortSink(RawIOBase):
+            def __init__(self):
+                super().__init__()
+                self.target = BytesIO()
+                self.short_writes = 0
+
+            def writable(self):
+                return True
+
+            def tell(self):
+                return self.target.tell()
+
+            def write(self, data):
+                count = self.target.write(memoryview(data)[:1024])
+                if count < len(data):
+                    self.short_writes += 1
+                return count
+
+        def reject(export):
+            for number in range(3):
+                raw = ShortSink()
+                with pa.PythonFile(raw, mode="w") as bridge:
+                    # Create only the wrapper currently under test.
+                    if number == 0:
+                        wrapper = bridge
+                    elif number == 1:
+                        wrapper = pa.BufferedOutputStream(bridge, buffer_size=4096)
+                    else:
+                        wrapper = pa.CompressedOutputStream(bridge, compression="gzip")
+                    with wrapper:
+                        before = list(self.rest.events)
+                        calls, length = self.flight.calls, raw.tell()
+                        with self.assertRaisesRegex(ValueError, "direct Python binary sink"):
+                            export(wrapper)
+                        self.assertFalse(wrapper.closed)
+                        self.assertEqual(raw.tell(), length)
+                        self.assertEqual(self.rest.events, before)
+                        self.assertEqual(self.flight.calls, calls)
+
+        def exercise(export, expected):
+            reject(export)
+            raw = ShortSink()
+            self.assertEqual(export(raw), len(expected))
+            self.assertFalse(raw.closed)
+            self.assertGreater(raw.short_writes, 0)
+            with pa.ipc.open_stream(raw.target.getvalue()) as reader:
+                self.assertEqual(reader.schema.field("label").metadata, {b"role": b"media"})
+                self.assertEqual(reader.schema.metadata, {b"dataset": b"supply"})
+                self.assertEqual(reader.read_all().to_pydict(),
+                                 {"id": expected, "label": [bytes([i]) * 4096 for i in expected]})
+
+        self.flight.label_bytes = 4096
+        self.flight.label_metadata = {b"role": b"media"}
+        self.flight.schema_metadata = {b"dataset": b"supply"}
+        self.rest.manifest["columns"] = ["id", "label"]
+        request = self.range()
+        with self.rest.client() as client:
+            page = next_dataset_page(client, request)
+            exercise(lambda output: export_dataset_range_arrow_ipc(client, page.request, output),
+                     [0, 1, 2, 3])
+        exercise(lambda output: export_logical_dataset_range_arrow_ipc(self.rest.client, request, output),
+                 list(range(7)))
+        # A real native file path retains the existing direct output behavior.
+        with TemporaryDirectory() as directory:
+            path = str(Path(directory) / "native.arrow")
+            with pa.OSFile(path, "wb") as output:
+                self.assertEqual(export_logical_dataset_range_arrow_ipc(self.rest.client, request, output), 7)
+                self.assertFalse(output.closed)
+            with pa.memory_map(path, "r") as source, pa.ipc.open_stream(source) as reader:
+                self.assertEqual(reader.read_all().column("id").to_pylist(), list(range(7)))
+        snapshot = self.snapshot()
+        self.flight.rows = [0, 1, 2]
+        with self.rest.client() as client:
+            exercise(lambda output: export_snapshot_dataset_arrow_ipc(client, snapshot, output),
+                     [0, 1, 2])
+        self.assertEqual(self.flight.calls, 6)
+        self.assertEqual(self.rest.range_observations,
+                         [(f"fixture-read-{i}", "FINISHED") for i in range(1, 6)])
+        self.assertEqual(self.rest.events[-1], ("DELETE", "/v1/training-datasets/reads/fixture-snapshot"))
 
     def test_snapshot_nonempty_arrow_reader_keeps_ordinary_query_terminal(self):
         snapshot = self.snapshot()
