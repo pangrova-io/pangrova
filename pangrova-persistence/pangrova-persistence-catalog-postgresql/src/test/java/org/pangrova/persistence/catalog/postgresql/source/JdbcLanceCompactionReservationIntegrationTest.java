@@ -2,7 +2,10 @@ package org.pangrova.persistence.catalog.postgresql.source;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
+import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.connector.api.compaction.CompactionPlan;
@@ -16,6 +19,38 @@ import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.filesystem.api.object.ReservedObjectTransfer;
+import org.pangrova.filesystem.s3.object.S3ObjectStoreAccessorProvider;
+import org.pangrova.persistence.query.api.state.StateJournalConfig;
+import org.pangrova.persistence.query.postgresql.state.JdbcQueryStateJournal;
+import org.pangrova.persistence.query.postgresql.state.JdbcTaskIssuanceTransaction;
+import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
+import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.protocol.catalog.CompactionStageRequest;
+import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority;
+import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
+import org.pangrova.protocol.maintenance.CompactionStageCodec;
+import org.pangrova.protocol.task.CanonicalExecutionDrainReports;
+import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.v2.CatalogExecutionBinding;
+import org.pangrova.protocol.v2.ExecutionDrainState;
+import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
+import org.pangrova.protocol.v2.SecurityContext;
+import org.pangrova.protocol.v2.StageResourceGrant;
+import org.pangrova.protocol.v2.TaskAttemptId;
+import org.pangrova.protocol.v2.TaskKind;
+import org.pangrova.protocol.v2.TaskReport;
+import org.pangrova.protocol.v2.TaskReportOrigin;
+import org.pangrova.protocol.v2.TaskRequest;
+import org.pangrova.protocol.v2.TaskState;
+import org.pangrova.protocol.v2.WorkerExecutionIdentity;
+import org.pangrova.query.api.journal.JournalEventContext;
+import org.pangrova.query.api.journal.TaskIssuance;
+import org.pangrova.query.api.journal.TaskStateEvent;
+import org.pangrova.testing.testkit.file.S3VersionedMultipartFixture;
+import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
@@ -25,10 +60,16 @@ import org.pangrova.security.api.authorization.DeferredAuthorizationScope.ModelS
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 
 import javax.sql.DataSource;
+import java.io.InputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.HexFormat;
+import java.util.Map;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalInt;
@@ -49,6 +90,11 @@ class JdbcLanceCompactionReservationIntegrationTest {
     private static final long BYTE_BUDGET = 1048576;
     private static final long WORKING_BYTES = 4096;
     private static final long SECOND_INPUT_BYTES = 1536;
+    // Existing registry-only test identity, not a Native capability advertisement.
+    private static final String REGISTRY_ONLY_INVENTORY =
+            "CjIIAhogRdVbleB2e7KyN0ENsyhXMAxZ2xaezSU0lUC4Od3Gd8giDGFpLW5hdGl2ZS1y"
+                    + "MigBMhZtZXRhZGF0YS1yZWdpc3RyeS10ZXN0";
+    @TempDir Path directory;
 
     @Test
     void settledLanceMaintenanceReservesOneVersionUnderOriginalRun() throws Exception {
@@ -66,24 +112,12 @@ class JdbcLanceCompactionReservationIntegrationTest {
         var budget = new CompactionPlan.Budget(2, REFERENCE_BUDGET, 4, BYTE_BUDGET, BYTE_BUDGET, 4, BYTE_BUDGET);
         var plan = new CompactionPlan(run, new TableIdentity("LANCE", "table-id", ROOT,
                 HexFormat.of().formatHex(SHA)), version, Sha256Digests.sha256Hex("fixture ordinary plan"), budget);
-        var original = createOrdinarySource(source);
+        var original = createOrdinarySource(source, "https://fixture.invalid");
         var owner = new JdbcExecutionAnchorStore(source)
                 .tryAcquire(runId.toString(), "coordinator", "process", Duration.ofMinutes(5)).orElseThrow();
         admitCompaction(source, plan, owner, principal);
         var settlement = settleOriginalPages(source, plan);
-        var catalog = new JdbcManagedSourceCatalog(source, DEPLOYMENT, ignored -> owner,
-                new JdbcExecutionTransactionFence(), new CurrentModelAuthority() {
-                    @Override public List<ModelSnapshot>
-                            observe(Connection c, String actor, Set<String> names) {
-                        throw new AssertionError("Ordinary query authority is not the original maintenance run");
-                    }
-                    @Override public void requireCurrent(Connection c, String actor,
-                            List<ModelSnapshot> models) {
-                        throw new AssertionError("Unexpected ordinary query authority");
-                    }
-                }, (connection, actor, writeScope) -> {
-                    throw new AssertionError("Unexpected ordinary write authority");
-                });
+        var catalog = catalog(source, owner);
         var base = catalog.snapshot(catalog.load(KEY).orElseThrow());
         assertThat(base.reference().membershipId()).isEqualTo(original.membershipId());
         var admission = new LanceCompactionAuthority.Admission(principal, plan, base);
@@ -98,7 +132,312 @@ class JdbcLanceCompactionReservationIntegrationTest {
         verifyReservation(source, original, owner, reservation);
     }
 
-    private static AcceptedSourceSnapshot createOrdinarySource(DataSource source) throws Exception {
+    @Test
+    void maintenanceWorkerOwnsCompleteVerifiedPhysicalInventoryUnderExistingJournal() throws Exception {
+        var first = directory.resolve("ordinary-1.lance");
+        var second = directory.resolve("ordinary-2.lance");
+        Files.writeString(first, "ordinary data file");
+        Files.writeString(second, "ordinary second data file");
+        verifyPhysicalSlots(MigratedPostgres.create(), directory, List.of(first, second),
+                JdbcLanceCompactionReservationIntegrationTest::enrollFixture);
+    }
+
+    @FunctionalInterface
+    interface Enroller {
+        void enroll(DataSource source, TaskStateEvent event, TaskRequest request) throws Exception;
+    }
+
+    /** Actual provider transfers and original V249 journal, with ordinary local SDK files or test data. */
+    static void verifyPhysicalSlots(DataSource source, Path directory, List<Path> physicalData,
+            Enroller enroller) throws Exception {
+        var providerDirectory = Files.createDirectory(directory.resolve("stage-provider"));
+        try (var fixture = new S3VersionedMultipartFixture(providerDirectory, "bucket", "");
+                var ignored = fixture.trustInIsolatedJvm();
+                var stores = new S3ObjectStoreAccessorProvider(
+                        StaticCredentialsProvider.create(AwsBasicCredentials.create("fixture", "fixture")))) {
+            var original = createOrdinarySource(source, fixture.endpoint());
+            var location = ObjectLocation.forRoot(AcceptedSourceSnapshot.REVISION_PROFILE, StorageType.S3, ROOT,
+                    fixture.endpoint(), "us-east-1", Map.of(), Map.of("path-style-access", "true"));
+            assertThat(original.exactRevisionScopeSha256()).isEqualTo(location.revisionScopeSha256());
+            var runId = UUID.randomUUID();
+            var version = LanceCompactionAuthority.version("table-id", 2, 3);
+            var run = new ConnectorMaintenanceRun(UUID.randomUUID(), runId, "compaction-lease", 1, version.token());
+            var plan = new CompactionPlan(run, new TableIdentity("LANCE", "table-id", ROOT,
+                    HexFormat.of().formatHex(SHA)), version, Sha256Digests.sha256Hex("original stage"),
+                    new CompactionPlan.Budget(2, REFERENCE_BUDGET, 4, BYTE_BUDGET, BYTE_BUDGET, 4, BYTE_BUDGET));
+            var owner = new JdbcExecutionAnchorStore(source)
+                    .tryAcquire(runId.toString(), "coordinator", "process", Duration.ofMinutes(5)).orElseThrow();
+            var principal = "compaction-user";
+            admitCompaction(source, plan, owner, principal);
+            var group = new CompactionPlan.Group(0, new CompactionPlan.Scope(Sha256Digests.sha256Hex("layout"),
+                    Sha256Digests.sha256Hex("partition"), OptionalInt.empty()), Sha256Digests.sha256Hex("inputs"),
+                    "ordinary exact inputs", 2, 1024, WORKING_BYTES);
+            var page = new CompactionPlanPage(CompactionPlanPage.Cursor.start(plan), List.of(group), Optional.empty());
+            var pages = new JdbcCompactionPageAuthority(source);
+            var issued = pages.issue(page).issued();
+            var stage = issueWorker(source, owner, issued.attempts().get(0), principal, enroller);
+            var catalog = catalog(source, owner);
+            var base = catalog.snapshot(catalog.load(KEY).orElseThrow());
+            var admission = new LanceCompactionAuthority.Admission(principal, plan, base);
+            var session = catalog.openStageObjects(admission, CompactionStageRequest.admitted(stage.request()));
+            var inventory = physicalInventory(directory, physicalData);
+            var slots = session.reserveAll(inventory.stream().map(PhysicalOutput::output).toList());
+            var replay = session.reserveAll(inventory.stream().map(PhysicalOutput::output).toList());
+            assertThat(replay).isEqualTo(slots);
+            var accessor = stores.accessor(location.profile());
+            for (var row : slots) {
+                var file = inventory.stream().filter(value -> value.output().equals(row.slot().output()))
+                        .findFirst().orElseThrow();
+                var relative = row.slot().output().uri().substring(ROOT.length() + 1);
+                try (var input = java.nio.channels.FileChannel.open(file.path(), StandardOpenOption.READ)) {
+                    var verified = ReservedObjectTransfer.submitPrepared(accessor, location, relative,
+                            new StageTransfer(session, row.slot()), input, "application/octet-stream");
+                    assertThat(verified.sha256()).isEqualTo(file.output().sha256());
+                    assertThat(verified.revision()).isEqualTo(session.acknowledged(row.slot()));
+                }
+            }
+            var verified = session.verifiedOutputs();
+            assertThat(verified).hasSize(inventory.size());
+            assertThat(session.reserveAll(inventory.stream().map(PhysicalOutput::output).toList()))
+                    .allSatisfy(row -> assertThat(row.state().name()).isEqualTo("VERIFIED"));
+            var scope = new CatalogObjectMembership.Scope(location.revisionScopeSha256(), ROOT);
+            var membership = CatalogObjectMembership.verifyExact(scope, verified.stream()
+                    .map(v -> new CatalogObjectMembership.Required(v.uri(), v.revision().sizeBytes())).iterator(),
+                    verified.iterator());
+            var manifest = verified.stream().filter(v -> v.uri().endsWith("/original-stage.json"))
+                    .findFirst().orElseThrow();
+            String reference = CanonicalJsonMapper.writeValueAsStringUnchecked(Map.of("uri", manifest.uri(),
+                    "version", manifest.revision().versionId(), "sha256", manifest.sha256()));
+            var receipt = new CompactionStage.Receipt(issued.attempts().get(0).identity(), membership.digest(scope),
+                    reference, verified.size(), verified.stream().mapToLong(v -> v.revision().sizeBytes()).sum());
+            retainOriginalResultAndDrain(source, stage, owner, receipt);
+            var settled = pages.settleAfterDrains(issued, List.of(receipt));
+            assertThat(settled.settled()).contains(List.of(receipt));
+            var reservation = catalog.reservePublication(admission, visitor ->
+                    visitor.accept(new CompactionMaintenance.Settlement(page, settled.settled().orElseThrow())));
+            assertThat(reservation.base().version()).isEqualTo(2);
+            assertThat(catalog.load(KEY).orElseThrow().version()).isEqualTo(2);
+            verifyPhysicalRows(source, stage, verified, reservation);
+        }
+    }
+
+    private record PhysicalOutput(Path path, MaintenanceStageObjectAuthority.Output output) {}
+
+    private static List<PhysicalOutput> physicalInventory(Path directory, List<Path> files) throws Exception {
+        var results = new ArrayList<PhysicalOutput>();
+        for (var file : files) {
+            String uri = ROOT + "/data/" + file.getFileName();
+            results.add(new PhysicalOutput(file,
+                    new MaintenanceStageObjectAuthority.Output(uri, Files.size(file), contentDigest(file))));
+        }
+        // SDK-specific metadata references are a physical immutable object, not a growing PG task JSON.
+        Path manifest = directory.resolve("original-stage.json");
+        Files.writeString(manifest, CanonicalJsonMapper.writeValueAsStringUnchecked(results.stream()
+                .map(PhysicalOutput::output).toList()));
+        results.add(new PhysicalOutput(manifest, new MaintenanceStageObjectAuthority.Output(
+                ROOT + "/_pangrova/prepared/original-stage.json", Files.size(manifest), contentDigest(manifest))));
+        return List.copyOf(results);
+    }
+
+    private static String contentDigest(Path file) throws Exception {
+        var digest = Sha256Digests.sha256();
+        try (InputStream input = Files.newInputStream(file)) {
+            byte[] window = new byte[REFERENCE_BUDGET];
+            for (int n; (n = input.read(window)) != -1;) digest.update(window, 0, n);
+        }
+        return HexFormat.of().formatHex(digest.digest());
+    }
+
+    private record StageTransfer(MaintenanceStageObjectAuthority.Session session,
+            MaintenanceStageObjectAuthority.Slot slot) implements ReservedObjectTransfer.OriginalReservation {
+        @Override public ReservedObjectTransfer.Intent intent() {
+            return new ReservedObjectTransfer.Intent(slot.target(), slot.output().sha256());
+        }
+        @Override public void requireCurrent() { session.requireActive(); }
+        @Override public void start() { session.start(slot); }
+        @Override public void acknowledge(ExactObjectRevision original) { session.acknowledge(slot, original); }
+        @Override public ExactObjectRevision acknowledged() { return session.acknowledged(slot); }
+        @Override public ReservedObjectTransfer.Verified confirm(ExactObjectRevision original, String digest) {
+            var receipt = session.confirm(slot, original, digest);
+            return new ReservedObjectTransfer.Verified(receipt.revision(), receipt.sha256());
+        }
+    }
+
+    private record IssuedStage(TaskStateEvent event, TaskRequest request) {}
+
+    private static IssuedStage issueWorker(DataSource source, ExecutionAnchor owner, CompactionStage.Attempt attempt,
+            String principal, Enroller enroller) throws Exception {
+        var worker = WorkerExecutionIdentity.newBuilder().setAdmissionDomainId(UUID.randomUUID().toString())
+                .setIncarnationId(UUID.randomUUID().toString()).build();
+        String workerId = UUID.randomUUID().toString();
+        CatalogExecutionBinding binding;
+        try (var c = source.getConnection();
+                var insert = c.prepareStatement("""
+                        INSERT INTO worker_registry(worker_id,host,http_port,transport_port,last_heartbeat_ms,
+                            registered_at_ms,admission_domain_id,incarnation_id,capability_inventory_proto)
+                        VALUES (?,'worker',8081,8082,?,?,?,?,?)
+                        """)) {
+            insert.setString(1, workerId);
+            insert.setLong(2, System.currentTimeMillis());
+            insert.setLong(3, System.currentTimeMillis());
+            insert.setString(4, worker.getAdmissionDomainId());
+            insert.setString(5, worker.getIncarnationId());
+            insert.setString(6, REGISTRY_ONLY_INVENTORY);
+            insert.executeUpdate();
+            var declaration = JdbcCatalogWriteGuard.currentDeclaration(c, DEPLOYMENT);
+            binding = CatalogExecutionBinding.newBuilder().setCatalogName(DEPLOYMENT.catalog())
+                    .setCatalogIncarnationId(DEPLOYMENT.incarnation()).setCatalogRevision(DEPLOYMENT.revision())
+                    .setConnectorProvider(declaration.provider())
+                    .setConfigurationFingerprint(CatalogDeploymentFingerprint.checksum(declaration)).build();
+        }
+        var work = new CompactionStageCodec.Work(binding, KEY.table().schema(), KEY.table().table(), 0, attempt);
+        var id = TaskAttemptId.newBuilder().setQueryOrJobId(owner.executionId())
+                .setTaskId("compact-" + attempt.attemptId()).setPlanEpoch(1)
+                .setFencingToken(owner.fencingToken()).setControlEpoch(1)
+                .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId(owner.ownerId())
+                        .setOwnerIncarnation(owner.ownerIncarnation()).setFencingToken(owner.fencingToken()))
+                .setWorkerExecutionIdentity(worker);
+        var request = TaskRequest.newBuilder().setProtocol(CanonicalProtocolIdentity.current()).setAttempt(id)
+                .setTaskKind(TaskKind.TASK_KIND_COMPACT_STAGE)
+                .setSecurity(SecurityContext.newBuilder().setTenantId(KEY.tenant()).setPrincipal(principal))
+                .setResourceGrant(StageResourceGrant.newBuilder().setGrantId("ordinary-grant").setCpuSlots(1)
+                        .setJvmHeapBytes(BYTE_BUDGET).setObjectStoreReadBytes(BYTE_BUDGET)
+                        .setObjectStoreWriteBytes(BYTE_BUDGET))
+                .setDeadlineEpochMs(owner.expiresAt().minusSeconds(1).toEpochMilli())
+                .setCompactionStage(CompactionStageCodec.encode(work)).build();
+        var seal = CanonicalTaskAdmissionSeals.create(request);
+        String attemptSha = Sha256Digests.sha256Hex(seal.getAttempt().toByteArray());
+        var event = new TaskStateEvent(new JournalEventContext(attempt.attemptId(), System.currentTimeMillis(),
+                owner.ownerId()), owner.executionId(), request.getAttempt().getTaskId(), workerId, "SCHEDULED", 0, 0,
+                new TaskIssuance("worker", 8081, owner.ownerIncarnation(), owner.fencingToken(), seal.toByteArray(),
+                        null, null, new TaskIssuance.DrainIdentity(attemptSha, false)));
+        enroller.enroll(source, event, request);
+        return new IssuedStage(event, request);
+    }
+
+    /** Uses the existing exact task-issuance transaction and actual V249 constraints in this DB fixture. */
+    private static void enrollFixture(DataSource source, TaskStateEvent event, TaskRequest request) throws Exception {
+        var work = CompactionStageCodec.decodeTask(request);
+        var seal = CanonicalTaskAdmissionSeals.create(request);
+        var owner = seal.getAttempt().getExecutionOwner();
+        var worker = seal.getAttempt().getWorkerExecutionIdentity();
+        try (var c = source.getConnection()) {
+            c.setAutoCommit(false);
+            JdbcTaskIssuanceTransaction.append(c, event);
+            try (var insert = c.prepareStatement("""
+                    INSERT INTO compaction_group_worker_issuances
+                        (run_id,page_ordinal,group_ordinal,issuance_event_id,task_id,worker_id,
+                         worker_admission_domain,worker_incarnation,coordinator_id,coordinator_incarnation,
+                         coordinator_fencing_token,seal_sha256,attempt_sha256,canonical_request)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    """)) {
+                int p = 1;
+                insert.setObject(p++, work.attempt().plan().run().runId());
+                insert.setLong(p++, work.pageOrdinal());
+                insert.setLong(p++, work.attempt().group().ordinal());
+                insert.setObject(p++, event.context().eventId());
+                insert.setString(p++, request.getAttempt().getTaskId());
+                insert.setString(p++, event.workerId());
+                insert.setString(p++, worker.getAdmissionDomainId());
+                insert.setString(p++, worker.getIncarnationId());
+                insert.setString(p++, owner.getOwnerId());
+                insert.setString(p++, owner.getOwnerIncarnation());
+                insert.setLong(p++, owner.getFencingToken());
+                insert.setString(p++, Sha256Digests.sha256Hex(seal.toByteArray()));
+                insert.setString(p++, Sha256Digests.sha256Hex(seal.getAttempt().toByteArray()));
+                insert.setBytes(p, request.toByteArray());
+                assertThat(insert.executeUpdate()).isOne();
+            }
+            c.commit();
+        }
+    }
+
+    private static void retainOriginalResultAndDrain(DataSource source, IssuedStage stage, ExecutionAnchor owner,
+            CompactionStage.Receipt receipt) throws Exception {
+        var request = stage.request();
+        var seal = CanonicalTaskAdmissionSeals.create(request);
+        try (var journal = new JdbcQueryStateJournal(source,
+                new StateJournalConfig("JDBC", null, 50, 20, 24, 50_000))) {
+            var report = CompactionStageCodec.stageReport(request, receipt);
+            var output = new TaskStateEvent.CompactionOutput(stage.event().context().eventId(),
+                    receipt.outputInventorySha256(), receipt.receiptReference(), receipt.outputFiles(),
+                    receipt.outputBytes(), report.toByteArray());
+            var terminal = new TaskStateEvent(new JournalEventContext(UUID.randomUUID(), System.currentTimeMillis(),
+                    owner.ownerId()), owner.executionId(), request.getAttempt().getTaskId(), stage.event().workerId(),
+                    "FINISHED", 0, 1, null, new TaskStateEvent.ReportAuthority(owner.ownerIncarnation(),
+                            owner.fencingToken(), output));
+            journal.appendTaskEventSync(terminal);
+            // Normal fixture-only canonical independent drain; not a production Worker execution claim.
+            var finished = TaskReport.newBuilder().setAttempt(seal.getAttempt())
+                    .setState(TaskState.TASK_STATE_FINISHED)
+                    .setReportOrigin(TaskReportOrigin.TASK_REPORT_ORIGIN_WORKER_EXECUTED)
+                    .setExecutionDrainState(ExecutionDrainState.EXECUTION_DRAIN_STATE_WORKER_TASK_COMPLETED).build();
+            var drain = CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(finished).toByteArray();
+            CanonicalExecutionDrainReports.decode(drain, seal.getAttempt());
+            journal.retainJoinedTaskDrain(owner.executionId(), request.getAttempt().getTaskId(),
+                    owner.ownerIncarnation(), owner.fencingToken(),
+                    Sha256Digests.sha256Hex(seal.getAttempt().toByteArray()), drain);
+        }
+    }
+
+    private static void verifyPhysicalRows(DataSource source, IssuedStage stage,
+            List<CatalogObjectMembership.ExactReceipt> verified, SourcePublicationReservation reservation)
+            throws SQLException {
+        try (var c = source.getConnection(); var statement = c.prepareStatement("""
+                SELECT o.maintenance_issuance_event,o.maintenance_scope_sha256,
+                    s.uri,s.object_version,encode(s.sha256,'hex'),s.bytes,s.state,
+                    s.format_table_uuid,s.base_snapshot,i.drained_at
+                FROM iceberg_object_owners o JOIN write_commit_reserved_objects s USING(fingerprint)
+                JOIN compaction_group_worker_issuances i ON i.issuance_event_id=o.maintenance_issuance_event
+                WHERE o.maintenance_issuance_event=? ORDER BY s.uri COLLATE "C"
+                """)) {
+            statement.setObject(1, stage.event().context().eventId());
+            try (var rows = statement.executeQuery()) {
+                for (var member : verified) {
+                    assertThat(rows.next()).isTrue();
+                    assertThat(rows.getObject(1, UUID.class)).isEqualTo(stage.event().context().eventId());
+                    assertThat(rows.getString(2)).isEqualTo(member.revision().scopeSha256());
+                    assertThat(rows.getString(3)).isEqualTo(member.uri());
+                    assertThat(rows.getString(4)).isEqualTo(member.revision().versionId());
+                    assertThat(rows.getString(5)).isEqualTo(member.sha256());
+                    assertThat(rows.getLong(6)).isEqualTo(member.revision().sizeBytes());
+                    assertThat(rows.getString(7)).isEqualTo("VERIFIED");
+                    assertThat(rows.getObject(8)).isNull();
+                    assertThat(rows.getObject(9)).isNull();
+                    assertThat(rows.getObject(10)).isNotNull();
+                }
+                assertThat(rows.next()).isFalse();
+            }
+            assertThat(count(c, "SELECT count(*) FROM write_commit_receipts")).isZero();
+            try (var proposal = c.prepareStatement(
+                    "SELECT state,published_version FROM managed_source_publications WHERE fingerprint=?")) {
+                proposal.setString(1, reservation.fingerprint());
+                try (var row = proposal.executeQuery()) {
+                    assertThat(row.next()).isTrue();
+                    assertThat(row.getString(1)).isEqualTo("PREPARING");
+                    assertThat(row.getLong(2)).isEqualTo(3);
+                }
+            }
+        }
+    }
+
+    private static JdbcManagedSourceCatalog catalog(DataSource source, ExecutionAnchor owner) {
+        return new JdbcManagedSourceCatalog(source, DEPLOYMENT, ignored -> owner,
+                new JdbcExecutionTransactionFence(), new CurrentModelAuthority() {
+                    @Override public List<ModelSnapshot>
+                            observe(Connection c, String actor, Set<String> names) {
+                        throw new AssertionError("Ordinary query authority is not the original maintenance run");
+                    }
+                    @Override public void requireCurrent(Connection c, String actor,
+                            List<ModelSnapshot> models) {
+                        throw new AssertionError("Unexpected ordinary query authority");
+                    }
+                }, (connection, actor, writeScope) -> {
+                    throw new AssertionError("Unexpected ordinary write authority");
+                });
+    }
+
+    private static AcceptedSourceSnapshot createOrdinarySource(DataSource source, String endpoint) throws Exception {
         AcceptedSourceSnapshot original;
         try (var connection = source.getConnection()) {
             connection.setAutoCommit(false);
@@ -107,10 +446,10 @@ class JdbcLanceCompactionReservationIntegrationTest {
                         INSERT INTO catalog_definitions(name,type,provider,state,properties,incarnation_id,revision)
                         VALUES('scope','CONNECTOR','lance','ACTIVE',
                         '{"warehouse":"s3://bucket/warehouse",
-                          "native.storage.s3.endpoint":"https://fixture.invalid",
+                          "native.storage.s3.endpoint":"%s",
                           "native.storage.s3.region":"us-east-1","native.storage.s3.path-style-access":"true",
                           "native.storage.s3.tls-enabled":"true"}','instance',1)
-                        """);
+                        """.formatted(endpoint));
                 statement.execute("INSERT INTO managed_source_schemas VALUES ('scope','instance','tenant','db')");
                 statement.execute("""
                         INSERT INTO managed_source_heads VALUES('scope','instance','tenant','db','records',

@@ -43,6 +43,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.pangrova.generation.api.publication.GenerationManifest;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
+import org.pangrova.file.api.profile.CurrentStorageProfile;
 import org.pangrova.metadata.api.enums.CatalogDeploymentUse;
 import org.pangrova.parser.api.ast.Identifier;
 import org.pangrova.parser.api.ast.statement.CreateTrainingDatasetStatement;
@@ -114,13 +115,23 @@ public final class TrainingDatasetStatementService {
         void revoke(String tenant, DatasetSourceHold hold);
     }
 
+    /** Existing storage configuration with the metadata-only current profile lookup, never provider credentials. */
+    public record ExportStorage(String artifactUri, CatalogRegistry catalogs, CurrentStorageProfile profiles) {
+        public ExportStorage {
+            Objects.requireNonNull(artifactUri);
+            Objects.requireNonNull(catalogs);
+            Objects.requireNonNull(profiles);
+        }
+    }
+
     /** Wires the exact catalog, durable job, policy, connector and storage owners. */
     public TrainingDatasetStatementService(FeatureCatalogStore catalog, TrainingDatasetLifecycleStore lifecycle,
             GenerationJobStore jobs, AccessControl access, FeatureSourceCompiler compiler,
             SnapshotGenerationSplitPlanner splitPlanner, String artifactUri, CatalogRegistry catalogs,
             org.pangrova.security.api.secret.SecretResolver secrets,
             java.util.Optional<PaimonSourceAuthority> paimonSourceAuthority) {
-        this(catalog, lifecycle, jobs, access, compiler, splitPlanner, artifactUri, catalogs, secrets,
+        this(catalog, lifecycle, jobs, access, compiler, splitPlanner,
+                new ExportStorage(artifactUri, catalogs, name -> java.util.Optional.empty()), secrets,
                 paimonSourceAuthority, Clock.systemUTC());
     }
 
@@ -130,12 +141,33 @@ public final class TrainingDatasetStatementService {
             SnapshotGenerationSplitPlanner splitPlanner, String artifactUri, CatalogRegistry catalogs,
             org.pangrova.security.api.secret.SecretResolver secrets,
             java.util.Optional<PaimonSourceAuthority> paimonSourceAuthority, Clock clock) {
+        this(catalog, lifecycle, jobs, access, compiler, splitPlanner,
+                new ExportStorage(artifactUri, catalogs, name -> java.util.Optional.empty()), secrets,
+                paimonSourceAuthority, clock);
+    }
+
+    /** Production assembly borrows the existing current profile authority for new exports. */
+    public TrainingDatasetStatementService(FeatureCatalogStore catalog, TrainingDatasetLifecycleStore lifecycle,
+            GenerationJobStore jobs, AccessControl access, FeatureSourceCompiler compiler,
+            SnapshotGenerationSplitPlanner splitPlanner, ExportStorage storage,
+            org.pangrova.security.api.secret.SecretResolver secrets,
+            java.util.Optional<PaimonSourceAuthority> paimonSourceAuthority) {
+        this(catalog, lifecycle, jobs, access, compiler, splitPlanner, storage, secrets, paimonSourceAuthority,
+                Clock.systemUTC());
+    }
+
+    private TrainingDatasetStatementService(FeatureCatalogStore catalog, TrainingDatasetLifecycleStore lifecycle,
+            GenerationJobStore jobs, AccessControl access, FeatureSourceCompiler compiler,
+            SnapshotGenerationSplitPlanner splitPlanner, ExportStorage storage,
+            org.pangrova.security.api.secret.SecretResolver secrets,
+            java.util.Optional<PaimonSourceAuthority> paimonSourceAuthority, Clock clock) {
+        var catalogs = storage.catalogs();
         this.catalog = Objects.requireNonNull(catalog);
         this.lifecycle = Objects.requireNonNull(lifecycle);
         this.jobs = Objects.requireNonNull(jobs);
         this.access = Objects.requireNonNull(access);
         this.compiler = Objects.requireNonNull(compiler);
-        planner = new DurableTabularExportPlanner(splitPlanner, artifactUri, catalogs);
+        planner = new DurableTabularExportPlanner(splitPlanner, storage.artifactUri(), catalogs, storage.profiles());
         retention = new TrainingDatasetSourceRetention(catalogs, paimonSourceAuthority);
         qualification = DatasetRetainedSourceAuthority.qualificationPlanner(catalogs, retention);
         storageAuthority = version -> TrainingDatasetStorageAuthority.requireCurrent(catalogs, version,
@@ -335,6 +367,10 @@ public final class TrainingDatasetStatementService {
                 publication.exportDefinition(), principal, publication.relation(), inputs,
                 version.definition().privateMaterializedVector(statuses.size()));
         statuses.forEach(member -> retention.validate(version, member));
+        if (prepared.declaredProfile().isPresent()) {
+            checkOwner.run();
+            planner.verifyPreparedStorageProfile(prepared, key.id().tenantId());
+        }
         checkOwner.run();
         return lifecycle.bindExport(key, prepared.request(), prepared.job(), prepared.dispatch(), prepared.pages(),
                 java.util.Base64.getEncoder().encodeToString(prepared.storageAuthority().toByteArray()),

@@ -67,8 +67,37 @@ class CdcDeclaredFloatingPublicationIntegrationTest {
         verifyIceberg((PGSimpleDataSource) MigratedPostgres.create(), warehouse, Optional.empty(), reject);
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void officialCanalFloatingValuesReachPaimonWithoutImplicitDecimalRounding(boolean reject, @TempDir Path warehouse)
+            throws Exception {
+        verifyCanalPaimon((PGSimpleDataSource) MigratedPostgres.create(), warehouse, Optional.empty(), reject);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void officialCanalFloatingValuesReachIcebergWithoutImplicitDecimalRounding(boolean reject, @TempDir Path warehouse)
+            throws Exception {
+        verifyCanalIceberg((PGSimpleDataSource) MigratedPostgres.create(), warehouse, Optional.empty(), reject);
+    }
+
+    static void verifyCanalPaimon(PGSimpleDataSource db, Path warehouse, Optional<String> bootstrap, boolean reject)
+            throws Exception {
+        verifyPaimon(db, warehouse, bootstrap, reject, true);
+    }
+
+    static void verifyCanalIceberg(PGSimpleDataSource db, Path warehouse, Optional<String> bootstrap, boolean reject)
+            throws Exception {
+        verifyIceberg(db, warehouse, bootstrap, reject, true);
+    }
+
     static void verifyPaimon(PGSimpleDataSource db, Path warehouse, Optional<String> bootstrap, boolean reject)
             throws Exception {
+        verifyPaimon(db, warehouse, bootstrap, reject, false);
+    }
+
+    private static void verifyPaimon(PGSimpleDataSource db, Path warehouse, Optional<String> bootstrap,
+            boolean reject, boolean canal) throws Exception {
         var options = new org.apache.paimon.options.Options();
         options.setString("warehouse", warehouse.toUri().toString());
         options.setString("metastore", "jdbc");
@@ -96,7 +125,7 @@ class CdcDeclaredFloatingPublicationIntegrationTest {
                 commit.commit(write.prepareCommit());
             }
             long original = currentPaimonTable(catalog, id).latestSnapshot().orElseThrow().id();
-            var batch = batch(reject);
+            var batch = batch(reject, canal);
             long published = verifyPublication(db, new PaimonMetadata(catalog, CATALOG, new PaimonSplitRegistry()),
                     new PaimonMetadata(peer, CATALOG, new PaimonSplitRegistry()),
                     new PaimonPageSinkProvider(peer, warehouse.resolve("spill").toString()),
@@ -105,14 +134,14 @@ class CdcDeclaredFloatingPublicationIntegrationTest {
                     broker(bootstrap, batch), reject);
             try (var observer = org.apache.paimon.catalog.CatalogFactory.createCatalog(context)) {
                 var table = currentPaimonTable(observer, id);
-                assertPaimonRows(table, original, Set.of(1L));
-                assertPaimonRows(table, published, reject ? Set.of(1L) : Set.of(1L, 2L, 3L));
+                assertPaimonRows(table, original, Set.of(1L), canal);
+                assertPaimonRows(table, published, reject ? Set.of(1L) : Set.of(1L, 2L, 3L), canal);
             }
         }
     }
 
     private static void assertPaimonRows(org.apache.paimon.table.FileStoreTable table, long snapshot,
-            Set<Long> expectedIds) throws Exception {
+            Set<Long> expectedIds, boolean canal) throws Exception {
         var read = table.copy(java.util.Map.of("scan.snapshot-id", Long.toString(snapshot))).newReadBuilder();
         Set<Long> ids = new HashSet<>();
         try (var rows = read.newRead().createReader(read.newScan().plan()).toCloseableIterator()) {
@@ -128,19 +157,32 @@ class CdcDeclaredFloatingPublicationIntegrationTest {
                     assertValues(id, row.getLong(1), row.getDecimal(2, 30, 2).toBigDecimal(),
                             row.getDecimal(3, 10, 2).toBigDecimal(), row.getDouble(4),
                             row.getDecimal(5, 10, 6).toBigDecimal(), row.getDouble(6));
-                    var nested = row.getArray(7);
-                    assertThat(nested.size()).isEqualTo(3);
-                    assertThat(nested.getDouble(0)).isEqualTo((double) 0.1f);
-                    assertThat(Double.doubleToRawLongBits(nested.getDouble(1))).isEqualTo(Long.MIN_VALUE);
-                    assertThat(nested.isNullAt(2)).isTrue();
+                    assertPaimonNested(row, canal);
                 }
             }
         }
         assertThat(ids).containsExactlyInAnyOrderElementsOf(expectedIds);
     }
 
+    private static void assertPaimonNested(org.apache.paimon.data.InternalRow row, boolean canal) {
+        if (canal) {
+            assertThat(row.isNullAt(7)).isTrue();
+        } else {
+            var nested = row.getArray(7);
+            assertThat(nested.size()).isEqualTo(3);
+            assertThat(nested.getDouble(0)).isEqualTo((double) 0.1f);
+            assertThat(Double.doubleToRawLongBits(nested.getDouble(1))).isEqualTo(Long.MIN_VALUE);
+            assertThat(nested.isNullAt(2)).isTrue();
+        }
+    }
+
     static void verifyIceberg(PGSimpleDataSource db, Path warehouse, Optional<String> bootstrap, boolean reject)
             throws Exception {
+        verifyIceberg(db, warehouse, bootstrap, reject, false);
+    }
+
+    private static void verifyIceberg(PGSimpleDataSource db, Path warehouse, Optional<String> bootstrap,
+            boolean reject, boolean canal) throws Exception {
         String name = "cdc-declared-floating-" + UUID.randomUUID();
         try (var catalog = openCatalog(db, warehouse, name); var peer = openCatalog(db, warehouse, name)) {
             catalog.createNamespace(Namespace.of("raw"));
@@ -156,15 +198,15 @@ class CdcDeclaredFloatingPublicationIntegrationTest {
             var table = catalog.createTable(id, schema, PartitionSpec.unpartitioned(), java.util.Map.of("format-version", "2"));
             seedIceberg(table);
             long original = catalog.loadTable(id).currentSnapshot().snapshotId();
-            var batch = batch(reject);
+            var batch = batch(reject, canal);
             long published = verifyPublication(db, new IcebergMetadata(catalog, CATALOG),
                     new IcebergMetadata(peer, CATALOG), new IcebergPageSinkProvider(peer),
                     new IcebergOutputHandleCodec(), batch, () -> catalog.loadTable(id).currentSnapshot().snapshotId(),
                     broker(bootstrap, batch), reject);
             try (var observer = openCatalog(db, warehouse, name)) {
                 var independent = observer.loadTable(id);
-                assertIcebergRows(independent, original, Set.of(1L));
-                assertIcebergRows(independent, published, reject ? Set.of(1L) : Set.of(1L, 2L, 3L));
+                assertIcebergRows(independent, original, Set.of(1L), canal);
+                assertIcebergRows(independent, published, reject ? Set.of(1L) : Set.of(1L, 2L, 3L), canal);
             }
         }
     }
@@ -181,7 +223,8 @@ class CdcDeclaredFloatingPublicationIntegrationTest {
         table.newAppend().appendFile(writer.toDataFile()).commit();
     }
 
-    private static void assertIcebergRows(Table table, long snapshot, Set<Long> expectedIds) throws IOException {
+    private static void assertIcebergRows(Table table, long snapshot, Set<Long> expectedIds, boolean canal)
+            throws IOException {
         Set<Long> ids = new HashSet<>();
         try (var rows = IcebergGenerics.read(table).useSnapshot(snapshot).build()) {
             for (var row : rows) {
@@ -196,15 +239,23 @@ class CdcDeclaredFloatingPublicationIntegrationTest {
                             (BigDecimal) row.getField("floating_decimal"), (BigDecimal) row.getField("fraction"),
                             (Double) row.getField("float_widen"), (BigDecimal) row.getField("exact_decimal"),
                             (Double) row.getField("signed_zero"));
-                    var nested = (List<?>) row.getField("nested");
-                    assertThat(nested).hasSize(3);
-                    assertThat(nested.get(0)).isEqualTo((double) 0.1f);
-                    assertThat(Double.doubleToRawLongBits((Double) nested.get(1))).isEqualTo(Long.MIN_VALUE);
-                    assertThat(nested.get(2)).isNull();
+                    assertIcebergNested(row.getField("nested"), canal);
                 }
             }
         }
         assertThat(ids).containsExactlyInAnyOrderElementsOf(expectedIds);
+    }
+
+    private static void assertIcebergNested(Object value, boolean canal) {
+        if (canal) {
+            assertThat(value).isNull();
+        } else {
+            var nested = (List<?>) value;
+            assertThat(nested).hasSize(3);
+            assertThat(nested.get(0)).isEqualTo((double) 0.1f);
+            assertThat(Double.doubleToRawLongBits((Double) nested.get(1))).isEqualTo(Long.MIN_VALUE);
+            assertThat(nested.get(2)).isNull();
+        }
     }
 
     private static void assertValues(long id, long integral, BigDecimal wide, BigDecimal fraction,
@@ -253,16 +304,17 @@ class CdcDeclaredFloatingPublicationIntegrationTest {
                 bootstrap.orElseThrow(), batch.payloads())) : Optional.empty();
     }
 
-    private static CdcCheckpointPublicationIntegrationTest.RangeFixture batch(boolean reject) throws IOException {
+    private static CdcCheckpointPublicationIntegrationTest.RangeFixture batch(boolean reject, boolean canal) throws IOException {
         var time = Optional.of(Instant.ofEpochMilli(1700000000000L));
         return new CdcCheckpointPublicationIntegrationTest.RangeFixture(List.of(
-                resource(2, reject), resource(3, reject)), List.of(), 2, time, time,
-                Integer.MAX_VALUE, "debezium-json");
+                resource(2, reject, canal), resource(3, reject, canal)), List.of(), 2, time, time,
+                Integer.MAX_VALUE, canal ? "canal-json" : "debezium-json");
     }
 
     // The fixtures are generated by DebeziumConnectFloatingTest with the official Connect3.7 producer.
-    private static String resource(long id, boolean reject) throws IOException {
-        String path = "/cdc/debezium-declared-floating-" + id + "-" + reject + ".json";
+    private static String resource(long id, boolean reject, boolean canal) throws IOException {
+        String prefix = canal ? "/cdc/canal-declared-floating-" : "/cdc/debezium-declared-floating-";
+        String path = prefix + id + "-" + reject + ".json";
         try (var input = Objects.requireNonNull(CdcDeclaredFloatingPublicationIntegrationTest.class
                 .getResourceAsStream(path))) {
             return new String(input.readAllBytes(), StandardCharsets.UTF_8);

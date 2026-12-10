@@ -7,12 +7,15 @@ import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
+import org.pangrova.metadata.api.catalog.CatalogArtifactProfileReference;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.enums.StorageAddressingMode;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.generation.api.output.GenerationOutput;
 import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.file.api.profile.CurrentStorageProfile;
+import org.pangrova.file.api.profile.StorageProfileRevision;
 import org.pangrova.protocol.storage.ArtifactStorageAuthorityContract;
 import com.google.protobuf.ByteString;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
@@ -25,6 +28,7 @@ import java.net.URI;
 import java.util.Base64;
 import java.util.HexFormat;
 import java.util.Map;
+import java.util.Optional;
 
 /** Explicit first-cohort storage scope: exact catalog deployment and immutable generation prefix. */
 final class TrainingDatasetStorageAuthority {
@@ -125,6 +129,41 @@ final class TrainingDatasetStorageAuthority {
             throw new IllegalStateException("Invalid persisted Training Dataset storage authority", invalid);
         }
     }
+
+    /** Checks an explicit current profile reference for a new export, without changing the receipt or write route. */
+    static Optional<DeclaredProfile> requireDeclaredProfile(ArtifactStorageAuthority authority,
+            CatalogDescriptor descriptor, CurrentStorageProfile profiles) {
+        var declaration = descriptor.artifactProfileReference();
+        if (declaration.isEmpty()) return Optional.empty();
+        var reference = declaration.orElseThrow();
+        if (authority.getExactRevisionScopeSha256().size() != 32) {
+            throw new IllegalStateException("Declared artifact storage profile requires an exact versioned output");
+        }
+        var location = exactLocation(authority, descriptor, Map.of());
+        var revision = profiles.getCurrentRevision(reference.name())
+                .filter(candidate -> reference.name().equals(candidate.profile().name())
+                        && reference.incarnation().toString().equals(candidate.incarnationId())
+                        && reference.revision() == candidate.revision())
+                .orElseThrow(() -> new IllegalStateException(
+                        "Declared artifact storage profile revision is unavailable or changed"));
+        var profile = revision.profile();
+        var expected = location.profile();
+        String root = location.baseKey();
+        // The declaration may own exactly this directory or a wider ancestor. A trailing slash
+        // denotes a directory; the strict descendant objects still belong to its admitted prefix.
+        if (profile.type() != expected.type() || !profile.bucket().equals(expected.bucket())
+                || !profile.endpoint().equals(expected.endpoint()) || !profile.region().equals(expected.region())
+                || profile.addressingMode() != expected.addressingMode()
+                || !(profile.isKeyWithinPrefix(root) || profile.prefix().equals(root + "/"))) {
+            throw new IllegalStateException(
+                    "Declared artifact storage profile differs from the original catalog route");
+        }
+        // This is a non-secret immutable definition only, never a storage permission or task admission.
+        return Optional.of(new DeclaredProfile(reference, revision.multipartWrite()));
+    }
+
+    record DeclaredProfile(CatalogArtifactProfileReference reference,
+                           Optional<StorageProfileRevision.MultipartWrite> multipartWrite) {}
 
     /** One literal filesystem route for submission and eventual historical reclamation. */
     static ObjectLocation exactLocation(ArtifactStorageAuthority authority, CatalogDescriptor descriptor,

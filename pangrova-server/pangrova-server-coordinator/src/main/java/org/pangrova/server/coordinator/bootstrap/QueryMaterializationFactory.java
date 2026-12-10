@@ -3,6 +3,7 @@ package org.pangrova.server.coordinator.bootstrap;
 import org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory;
 
 import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
+import org.pangrova.persistence.file.postgresql.profile.JdbcStorageProfileRegistry;
 
 import org.pangrova.persistence.workflow.postgresql.generation.PostgresGenerationStores;
 import org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority;
@@ -107,10 +108,12 @@ final class QueryMaterializationFactory {
         var lifecycle = DataCatalogStores.trainingDatasets(database, artifactStores.builds(database),
                 artifactStores.authority(),
                 new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence());
+        var storage = new TrainingDatasetStatementService.ExportStorage(dependencies.config().baseIndexPath(),
+                catalog, new JdbcStorageProfileRegistry(database));
         return compiler -> new TrainingDatasetStatementService(dependencies.dataCatalogStores().features(),
                 lifecycle, dependencies.artifactBuildStore(), dependencies.accessControl(), compiler,
-                new SnapshotGenerationSplitPlanner(catalog), dependencies.config().baseIndexPath(), catalog,
-                dependencies.secretResolver(), dependencies.paimonSourceAuthority());
+                new SnapshotGenerationSplitPlanner(catalog), storage, dependencies.secretResolver(),
+                dependencies.paimonSourceAuthority());
     }
 
     private DefaultWorkerSelector workerSelector() {

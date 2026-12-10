@@ -70,6 +70,18 @@ class CdcKafkaPreparedSdkRecoveryIntegrationTest extends ContainerTestBase {
                 (PGSimpleDataSource) MigratedPostgres.create(), directory, KAFKA.getBootstrapServers());
     }
 
+    @Test
+    void realPaimonWorkersPublishTheOriginalCanalBinaryIntegerValue(@TempDir Path directory) throws Exception {
+        CdcMultiPartitionSdkPublicationFixture.verifyPaimonCanalFloating(
+                (PGSimpleDataSource) MigratedPostgres.create(), directory, KAFKA.getBootstrapServers());
+    }
+
+    @Test
+    void realIcebergWorkersPublishTheOriginalCanalBinaryIntegerValue(@TempDir Path directory) throws Exception {
+        CdcMultiPartitionSdkPublicationFixture.verifyIcebergCanalFloating(
+                (PGSimpleDataSource) MigratedPostgres.create(), directory, KAFKA.getBootstrapServers());
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void recoverIcebergCommittedKafkaMergeAfterOriginalWorkerReleasesCatalog(boolean published, @TempDir Path directory)

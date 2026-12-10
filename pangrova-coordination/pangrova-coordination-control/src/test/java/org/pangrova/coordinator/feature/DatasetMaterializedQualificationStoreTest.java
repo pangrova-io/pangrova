@@ -74,6 +74,14 @@ import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 import org.pangrova.types.enums.PangrovaType;
+import org.pangrova.persistence.file.postgresql.profile.JdbcStorageProfileRegistry;
+import org.pangrova.filesystem.api.profile.StorageProfile;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.metadata.api.catalog.CatalogArtifactProfileReference;
+import org.pangrova.file.api.profile.CurrentStorageProfile;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Version;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import javax.sql.DataSource;
 import java.lang.reflect.Proxy;
@@ -113,6 +121,11 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
     @Test
     void materializedDestinationOwnsItsExactScopeIndependentlyOfRetainedSourceCatalog() throws Exception {
         verifyDestination(MigratedPostgres.create());
+    }
+
+    @Test
+    void exactDeclaredProfileIsCheckedForNewExportAndOriginalBindingStillReopens() throws Exception {
+        verifyDeclaredProfileDestination(MigratedPostgres.create());
     }
 
     @Test
@@ -251,6 +264,10 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
         verify(db, UNION, ROOT, false, "training", "oss://warehouse/training");
     }
 
+    static void verifyDeclaredProfileDestination(DataSource db) throws Exception {
+        verify(db, UNION, ROOT, false, "training", "oss://warehouse/training", false, true);
+    }
+
     static void verify(DataSource db) throws Exception {
         verify(db, QUERY, ROOT, false);
     }
@@ -270,6 +287,11 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
 
     private static void verify(DataSource db, String query, String root, boolean publish,
             String destination, String destinationRoot, boolean sharedObject) throws Exception {
+        verify(db, query, root, publish, destination, destinationRoot, sharedObject, false);
+    }
+
+    private static void verify(DataSource db, String query, String root, boolean publish,
+            String destination, String destinationRoot, boolean sharedObject, boolean declaredProfile) throws Exception {
         var first = selection("a", 42, root);
         var second = selection("b", 17, root);
         var selections = List.of(first, second);
@@ -280,14 +302,15 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
         repository.saveCatalogDescriptor(new CatalogDescriptor("lake", CatalogType.CONNECTOR, "iceberg",
                 CatalogState.ACTIVE, Map.of("warehouse", root), "", Set.of(TENANT)));
         if (!destination.equals("lake")) {
+            var properties = new HashMap<>(Map.of("warehouse", destinationRoot,
+                    "native.storage.oss.endpoint", "https://localhost:9000",
+                    "native.storage.oss.region", "cn-hangzhou",
+                    "native.storage.oss.path-style-access", "true",
+                    "native.storage.oss.tls-enabled", "true",
+                    "native.storage.oss.access-key", "fixture", "native.storage.oss.secret-key", "fixture"));
+            if (declaredProfile) declareArtifactProfile(db, properties);
             repository.saveCatalogDescriptor(new CatalogDescriptor(destination, CatalogType.CONNECTOR, "lance",
-                    CatalogState.ACTIVE, Map.of("warehouse", destinationRoot,
-                            "native.storage.oss.endpoint", "https://localhost:9000",
-                            "native.storage.oss.region", "cn-hangzhou",
-                            "native.storage.oss.path-style-access", "true",
-                            "native.storage.oss.tls-enabled", "true",
-                            "native.storage.oss.access-key", "fixture",
-                            "native.storage.oss.secret-key", "fixture"), "", Set.of(TENANT)));
+                    CatalogState.ACTIVE, properties, "", Set.of(TENANT)));
         }
         var catalogs = new CatalogRegistry(new PostgresTableStoreFactory().create(Optional.of(db)), repository,
                 descriptor -> new LocalCatalog(descriptor, metadata, sharedObject), null, null);
@@ -300,9 +323,29 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
         }
     }
 
+    private static final String DECLARED_PROFILE = "materialized-export-oss";
+
+    private static void declareArtifactProfile(DataSource db, Map<String, String> properties) {
+        var registry = new JdbcStorageProfileRegistry(db);
+        var profile = new StorageProfile(DECLARED_PROFILE,
+                StorageType.OSS, "warehouse", "training/exports/",
+                "https://localhost:9000", "cn-hangzhou", Map.of(), Map.of("path-style-access", "true",
+                        StorageProfile.ARTIFACT_WRITE_MODE, StorageProfile.VERIFIED_MULTIPART,
+                        StorageProfile.SSE_TYPE, "AES256"));
+        assertThat(registry.createIfAbsent(profile)).isTrue();
+        var revision = registry.getCurrentRevision(profile.name()).orElseThrow();
+        properties.put(CatalogArtifactProfileReference.NAME, profile.name());
+        properties.put(CatalogArtifactProfileReference.INCARNATION,
+                revision.incarnationId());
+        properties.put(CatalogArtifactProfileReference.REVISION,
+                Long.toString(revision.revision()));
+    }
+
     private static void verifyPublication(DataSource db, CatalogRegistry catalogs,
             List<ConnectorReadSelection> selections, Set<SnapshotPinOwner> pins, List<String> observed,
-            String query, String destination, String destinationRoot, boolean publish, boolean sharedObject) throws Exception {
+            String query, String destination, String destinationRoot, boolean publish, boolean sharedObject)
+            throws Exception {
+        var profileReads = new AtomicInteger();
         var relation = relation(selections, query);
         var name = Identifier.of(destination, "ml", "materialized_qualification");
         var snapshots = Map.of("lake.raw.a", "42", "lake.raw.b", "17");
@@ -329,7 +372,9 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
                                     PlanningSnapshotSelectors.tableKey("lake", "raw", "a"), 42L,
                                     PlanningSnapshotSelectors.tableKey("lake", "raw", "b"), 17L));
                             return relation;
-                        }, new SnapshotGenerationSplitPlanner(catalogs), destinationRoot + "/exports", catalogs,
+                        }, new SnapshotGenerationSplitPlanner(catalogs),
+                        new TrainingDatasetStatementService.ExportStorage(destinationRoot + "/exports", catalogs,
+                                countedProfiles(db, profileReads)),
                         reference -> { throw new AssertionError("Local fixture requires no credentials"); },
                         Optional.empty());
         var store = new JdbcTrainingDatasetLifecycleStore(db, jobs, artifacts.authority(),
@@ -377,14 +422,14 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
             if (sharedObject) {
                 verifySharedInputs(db, job, snapshots);
             }
+            verifyProfileRetirement(db, catalogs, pending, destination, output, profileReads);
             var reopened = new JdbcTrainingDatasetLifecycleStore(db, jobs, artifacts.authority(),
                     new JdbcExecutionTransactionFence());
             var restarted = services.apply(reopened);
             observed.clear();
             restarted.validateExportSnapshot(job);
-            assertThat(observed).containsExactly("a", "b");
-            assertThat(restarted.publishMaterializedQualificationCandidate(key, session)).isEqualTo(pending);
-            assertThat(reopened.find(key)).contains(pending);
+            verifyReopenedBinding(restarted, reopened, key, session, pending, observed, profileReads,
+                    expectedProfileReads(catalogs, destination));
             assertThatThrownBy(() -> restarted.publish(new PublishTrainingDatasetStatement(name, 1), session))
                     .hasMessageContaining("not yet qualified");
             assertThatThrownBy(() -> restarted.describeVersion(key, session))
@@ -398,6 +443,40 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
             tracker.sealQueryIssuance(queryId);
             authority.cleanupMetadata().requireSuccess();
             tracker.retireQueryIssuance(queryId);
+        }
+    }
+
+    private static void verifyReopenedBinding(TrainingDatasetStatementService restarted,
+            JdbcTrainingDatasetLifecycleStore reopened, Key key,
+            QuerySession session, Version pending,
+            List<String> observed, AtomicInteger profileReads, int expectedProfileReads) {
+        assertThat(observed).containsExactly("a", "b");
+        assertThat(restarted.publishMaterializedQualificationCandidate(key, session)).isEqualTo(pending);
+        assertThat(reopened.find(key)).contains(pending);
+        assertThat(profileReads).hasValue(expectedProfileReads);
+    }
+
+    private static CurrentStorageProfile countedProfiles(DataSource db, AtomicInteger reads) {
+        var registry = new JdbcStorageProfileRegistry(db);
+        return name -> {
+            reads.incrementAndGet();
+            return registry.getCurrentRevision(name);
+        };
+    }
+
+    private static int expectedProfileReads(CatalogRegistry catalogs, String destination) {
+        return catalogs.requireVisibleDescriptor(destination, TENANT).artifactProfileReference().isPresent() ? 2 : 0;
+    }
+
+    private static void verifyProfileRetirement(DataSource db, CatalogRegistry catalogs,
+            Version pending, String destination,
+            org.pangrova.protocol.v2.ArtifactStorageAuthority original, AtomicInteger profileReads) {
+        int expected = expectedProfileReads(catalogs, destination);
+        assertThat(profileReads).hasValue(expected);
+        if (expected > 0) {
+            var registry = new JdbcStorageProfileRegistry(db);
+            assertThat(registry.unregister(DECLARED_PROFILE)).isTrue();
+            assertThat(TrainingDatasetStorageAuthority.requireCurrent(catalogs, pending, 2)).isEqualTo(original);
         }
     }
 

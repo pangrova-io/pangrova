@@ -1,6 +1,7 @@
 package org.pangrova.coordinator.generation;
 
 import org.pangrova.coordinator.enums.ScheduledTaskState;
+import org.pangrova.coordinator.generation.runtime.GenerationDispatchFailure;
 import org.pangrova.observability.api.tracing.ExecutionTraceContextFactory;
 
 import org.pangrova.execution.task.DispatchResult;
@@ -217,10 +218,12 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
                     LOG.warn("event=artifact_dispatch_revoked jobId={} tenantId={} reason={}",
                             lease.jobId(), lease.tenantId(), revoked.getMessage());
                 } catch (RuntimeException failure) {
-                    if (isTerminalDispatchFailure(failure)) {
-                        store.cancelJob(lease.tenantId(), lease.jobId(), failure.getMessage(), now);
+                    var terminal = GenerationDispatchFailure.terminal(failure);
+                    if (terminal.isPresent()) {
+                        String reason = terminal.orElseThrow().getMessage();
+                        store.cancelJob(lease.tenantId(), lease.jobId(), reason, now);
                         LOG.warn("event=artifact_dispatch_terminal jobId={} pageId={} reason={}",
-                                lease.jobId(), lease.pageId(), failure.getMessage());
+                                lease.jobId(), lease.pageId(), reason);
                     } else {
                         retryLease(lease, failure.getMessage(), now);
                         LOG.warn("event=artifact_dispatch_prepare_failed jobId={} pageId={} reason={}",
@@ -562,18 +565,6 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
                     taskId, attempt.lease.expiresAt(), unavailable);
             return SchedulerCancelResult.failed(rootMessage(unavailable), true);
         }
-    }
-
-    /**
-     * True when re-claiming the page cannot change the outcome, so the job is cancelled instead of
-     * returning to the runnable set. Post-claim failures otherwise share one generic retry branch,
-     * which turns a structural reader gap or an expired snapshot into an endless lease cycle that
-     * keeps the anchor, the source holds and the client-visible job pending indefinitely.
-     */
-    static boolean isTerminalDispatchFailure(RuntimeException failure) {
-        return failure instanceof org.pangrova.generation.api.exception
-                .GenerationSourceUnsupportedException
-                || failure instanceof org.pangrova.connector.api.exception.SnapshotExpiredException;
     }
 
     private void retryLease(GenerationLease lease, String reason, Instant now) {

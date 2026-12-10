@@ -23,7 +23,8 @@ import java.util.function.Function;
 
 /**
  * Recovers declared scalar values in Canal FlatMessage's string-valued row images.
- * Numeric JDBC types retain exact values; binary JDBC types recover the original Latin-1 bytes.
+ * Exact numeric types retain decimal values; REAL/DOUBLE recover their binary source values.
+ * Binary JDBC types recover the original Latin-1 bytes.
  * Explicit DATE/DATETIME declarations become neutral calendar values. MySQL TIMESTAMP and TIME
  * remain text because their source time-zone or signed duration domain is not a neutral wall time.
  */
@@ -31,10 +32,13 @@ final class CanalDeclaredColumns {
 
     private static final Set<String> MYSQL_NUMERIC_TYPES = Set.of("tinyint", "smallint", "mediumint",
             "int", "integer", "bigint", "decimal", "numeric", "float", "double", "real");
+    private static final Set<String> MYSQL_FLOATING_TYPES = Set.of("float", "double", "real");
     private static final Set<String> MYSQL_BINARY_TYPES = Set.of(
             "binary", "varbinary", "tinyblob", "blob", "mediumblob", "longblob");
 
     private static final int DATE_TIME_SEPARATOR = 10;
+    private static final float NEGATIVE_FLOAT_ZERO = -0.0f;
+    private static final double NEGATIVE_DOUBLE_ZERO = -0.0d;
 
     private final JsonNode sqlTypes;
     private final JsonNode mysqlTypes;
@@ -79,8 +83,9 @@ final class CanalDeclaredColumns {
         return switch (jdbcType) {
             case Types.TINYINT, Types.SMALLINT, Types.INTEGER, Types.BIGINT ->
                 integral(text, jdbcType == Types.BIGINT, column);
-            case Types.DECIMAL, Types.NUMERIC, Types.REAL, Types.FLOAT, Types.DOUBLE ->
-                decimal(text, column);
+            case Types.REAL -> floatingDeclaration(sourceType) ? real(text, column) : decimal(text, column);
+            case Types.DOUBLE -> floatingDeclaration(sourceType) ? binaryDouble(text, column) : decimal(text, column);
+            case Types.DECIMAL, Types.NUMERIC, Types.FLOAT -> decimal(text, column);
             default -> CdcRowParser.decodeValue(value);
         };
     }
@@ -135,6 +140,29 @@ final class CanalDeclaredColumns {
             return number.longValueExact();
         }
         return new BigDecimal(number);
+    }
+
+    private static boolean floatingDeclaration(String sourceType) {
+        return sourceType.isEmpty() || MYSQL_FLOATING_TYPES.contains(sourceType);
+    }
+
+    // Canal 1.1.8 RowsLogBuffer emits REAL for its 32-bit binary FLOAT and
+    // DOUBLE for its 64-bit binary DOUBLE. LogEventConvert writes each number's
+    // round-trippable string. JDBC FLOAT alone does not declare a physical width.
+    private static Float real(String text, String column) {
+        float value = decimal(text, column).floatValue();
+        if (!Float.isFinite(value)) {
+            throw new CdcRecordConversionException("Canal REAL is not finite in " + column, null);
+        }
+        return value == 0 && text.startsWith("-") ? NEGATIVE_FLOAT_ZERO : value;
+    }
+
+    private static Double binaryDouble(String text, String column) {
+        double value = decimal(text, column).doubleValue();
+        if (!Double.isFinite(value)) {
+            throw new CdcRecordConversionException("Canal DOUBLE is not finite in " + column, null);
+        }
+        return value == 0 && text.startsWith("-") ? NEGATIVE_DOUBLE_ZERO : value;
     }
 
     private static BigDecimal decimal(String text, String column) {

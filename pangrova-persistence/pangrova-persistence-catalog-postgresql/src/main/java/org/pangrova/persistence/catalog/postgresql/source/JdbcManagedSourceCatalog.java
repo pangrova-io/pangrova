@@ -81,6 +81,8 @@ import java.util.function.Function;
 import org.pangrova.protocol.catalog.enums.SourceMutationOutputKind;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
+import org.pangrova.protocol.catalog.CompactionStageRequest;
+import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority;
 
 /** Sole metadata authority for managed immutable source manifests and their durable write intents. */
 public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, SourceExactClosureAuthority,
@@ -138,6 +140,62 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     }
 
     @Override
+    public MaintenanceStageObjectAuthority.Session openStageObjects(LanceCompactionAuthority.Admission admission,
+            CompactionStageRequest request) {
+        Objects.requireNonNull(admission);
+        Objects.requireNonNull(request);
+        if (!request.key().equals(admission.source().table().key())
+                || !request.principal().equals(admission.principal())
+                || !request.attempt().plan().equals(admission.plan()) || !request.deployment().equals(deployment)) {
+            throw new IllegalArgumentException("Lance stage differs from the original maintenance admission");
+        }
+        var expected = currentOwner.apply(admission.plan().run().runId().toString());
+        var scope = new CatalogObjectMembership.Scope(admission.source().reference().exactRevisionScopeSha256(),
+                admission.source().table().datasetUri());
+        var session = new JdbcMaintenanceStageObjectSlots(request, scope,
+                new JdbcMaintenanceStageObjectSlots.Transactions() {
+                    @Override
+                    public <T> T run(JdbcMaintenanceStageObjectSlots.Operation<T> operation) {
+                        return transaction(c -> {
+                            var original = requireOriginalCompactionSource(c, admission, expected);
+                            request.requireDeployment(guard.currentDeclaration(c));
+                            if (!scope.namespaceId().equals(original.reference().exactRevisionScopeSha256())
+                                    || !scope.namespaceId().equals(JdbcSourceNamespace.exactRevisionScope(
+                                            c, deployment, original.table().datasetUri()))) {
+                                throw new IllegalStateException("Original Lance maintenance storage scope differs");
+                            }
+                            JdbcMaintenanceStageObjectSlots.requireOriginalIssuance(c, request);
+                            return operation.run(c);
+                        });
+                    }
+                });
+        session.requireActive();
+        return session;
+    }
+
+    private SourceSnapshot requireOriginalCompactionSource(Connection c, LanceCompactionAuthority.Admission admission,
+            ExecutionAnchor expected) throws SQLException {
+        var key = admission.source().table().key();
+        requireExecutionOwner(c, expected);
+        guard.requireCatalog(c, key.tenant());
+        if (!"lance".equals(guard.currentDeclaration(c).provider())) {
+            throw new SecurityException("Expected the original enrolled Lance catalog");
+        }
+        JdbcCatalogMaintenanceFence.requireWorkerCurrent(c, deployment, key, admission.principal(),
+                admission.plan(), expected);
+        var base = head(c, key, true);
+        requireBase(base, admission.source().table());
+        JdbcSourceNamespace.requireCurrent(c, deployment, base.datasetUri());
+        var original = exactSnapshot(c, base);
+        if (!sameReference(original.reference(), admission.source().reference())) {
+            throw new IllegalStateException("Lance compaction lost its exact accepted source");
+        }
+        JdbcSourceExactClosures.accepted(c, original.reference()).orElseThrow(
+                () -> new IllegalStateException("Lance compaction requires original exact closure"));
+        return original;
+    }
+
+    @Override
     public SourcePublicationReservation reservePublication(LanceCompactionAuthority.Admission admission,
             CompactionMaintenance.SettlementSource settlements) {
         Objects.requireNonNull(admission);
@@ -147,22 +205,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         ExecutionAnchor expected = currentOwner.apply(executionId);
         return transaction(connection -> {
             AuthorizationTransactionGate.lockPublication(connection);
-            requireExecutionOwner(connection, expected);
-            guard.requireCatalog(connection, key.tenant());
-            if (!"lance".equals(guard.currentDeclaration(connection).provider())) {
-                throw new SecurityException("Expected the original enrolled Lance catalog");
-            }
-            JdbcCatalogMaintenanceFence.requireWorkerCurrent(connection, deployment, key,
-                    admission.principal(), plan, expected);
-            var base = head(connection, key, true);
-            requireBase(base, admission.source().table());
-            JdbcSourceNamespace.requireCurrent(connection, deployment, base.datasetUri());
-            var original = exactSnapshot(connection, base);
-            if (!sameReference(original.reference(), admission.source().reference())) {
-                throw new IllegalStateException("Lance compaction lost its exact accepted source");
-            }
-            JdbcSourceExactClosures.accepted(connection, original.reference()).orElseThrow(
-                    () -> new IllegalStateException("Lance compaction requires original exact closure"));
+            var original = requireOriginalCompactionSource(connection, admission, expected);
             String settled = JdbcLanceCompactionSettlement.requireComplete(connection, plan, settlements);
             var reservation = mutationReservation(executionId, original, admission.fingerprint(settled));
             if (!requireExistingCompactionReservation(connection, reservation, expected)) {

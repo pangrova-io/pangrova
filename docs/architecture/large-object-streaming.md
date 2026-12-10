@@ -191,9 +191,11 @@ Durable dispatch of such a generation separates an evidence gap from a
 structural gap. A cohort whose frozen scope cannot be read yet is deferred so a
 later bounded pass can re-observe it. A cohort that is intact but needs an
 exact-read Native materialized reader that an export attempt cannot admit ends
-the job instead: the dispatcher cancels it with that reason, which releases the
-lease, execution anchor and retained source holds, so the client observes a
-terminal failure rather than a generation that stays pending forever.
+the job instead: both a single-page dispatcher and the shared multi-stage DAG
+record the terminal reason. The existing cancellation transition retires the
+unissued page leases; actual Worker attempts must first drain before the
+execution anchor and retained source holds can be released. The client observes
+a terminal job rather than a generation that stays pending forever.
 
 ### Managed source revision scope and receipt proof
 

@@ -20,6 +20,9 @@ public interface LanceCompactionAuthority {
         LanceCompactionAuthority lanceCompactionAuthority();
     }
 
+    /** Host-only physical output session of the exact original Worker; no public qualification. */
+    MaintenanceStageObjectAuthority.Session openStageObjects(Admission admission, CompactionStageRequest request);
+
     /** The actual catalog independently reopens every original settled page and source receipt. */
     SourcePublicationReservation reservePublication(Admission admission,
             CompactionMaintenance.SettlementSource settlements);

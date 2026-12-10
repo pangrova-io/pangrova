@@ -54,6 +54,7 @@ import org.pangrova.planner.generation.GenerationPlan;
 import org.pangrova.planner.generation.TabularExportPlanBuilder;
 import org.pangrova.protocol.v2.ArtifactWriteBinding;
 import org.pangrova.protocol.v2.ArtifactStorageAuthority;
+import org.pangrova.file.api.profile.CurrentStorageProfile;
 import org.pangrova.protocol.v2.TabularOutputCohort;
 import org.pangrova.protocol.v2.OperatorResourceRequirement;
 import org.pangrova.generation.codec.format.TabularOutputCohortContract;
@@ -71,6 +72,7 @@ import java.time.Instant;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 
 import static org.pangrova.common.validation.Preconditions.requireText;
@@ -87,10 +89,17 @@ final class DurableTabularExportPlanner {
     private final String baseArtifactUri;
     private final ProtectedSourceSchemaVerifier sourceSchemaVerifier;
     private final CatalogRegistry catalogs;
+    private final CurrentStorageProfile profiles;
 
     /** Uses actual pinned connector splits and the sole durable artifact store. */
     DurableTabularExportPlanner(SnapshotGenerationSplitPlanner splitPlanner,
             String baseArtifactUri, CatalogRegistry catalogRegistry) {
+        this(splitPlanner, baseArtifactUri, catalogRegistry, name -> Optional.empty());
+    }
+
+    /** The new export planner borrows only its existing current profile metadata authority. */
+    DurableTabularExportPlanner(SnapshotGenerationSplitPlanner splitPlanner,
+            String baseArtifactUri, CatalogRegistry catalogRegistry, CurrentStorageProfile profiles) {
         this.splitPlanner = Objects.requireNonNull(splitPlanner, "splitPlanner must not be null");
         if (baseArtifactUri == null || baseArtifactUri.isBlank()) {
             throw new IllegalArgumentException("baseArtifactUri must not be blank");
@@ -98,6 +107,7 @@ final class DurableTabularExportPlanner {
         this.baseArtifactUri = baseArtifactUri.replaceAll("/+$", "");
         this.sourceSchemaVerifier = new ProtectedSourceSchemaVerifier(catalogRegistry);
         this.catalogs = Objects.requireNonNull(catalogRegistry);
+        this.profiles = Objects.requireNonNull(profiles);
     }
 
     /** Validate configured storage scope before creating a durable connector hold. */
@@ -196,6 +206,7 @@ final class DurableTabularExportPlanner {
                 plan, identity.artifactId(), identity.generation(), identity.sourceId(),
                 sourceSnapshot, identity.stagingUri(), identity.dependencies());
         ArtifactStorageAuthority storage = null;
+        Optional<TrainingDatasetStorageAuthority.DeclaredProfile> declaredProfile = Optional.empty();
         if (storageScope != null) {
             storage = TrainingDatasetStorageAuthority.bindDeployment(destination, identity.stagingUri(),
                     privateMaterialized);
@@ -204,6 +215,8 @@ final class DurableTabularExportPlanner {
                     || storage.getExactRevisionProvider() != storageScope.getExactRevisionProvider()) {
                 throw validation("Training Dataset storage deployment changed during export preparation");
             }
+            declaredProfile = TrainingDatasetStorageAuthority.requireDeclaredProfile(
+                    storage, destination.descriptor(), profiles);
             output = output.toBuilder().setStorageAuthority(storage)
                     .setTabularOutputCohort(TabularOutputCohort.TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1)
                     .setTabularOutputSchema(physicalSchema)
@@ -232,7 +245,19 @@ final class DurableTabularExportPlanner {
         CatalogExportRequest request = exportRequest(feature, identity, requestedBy, now);
         if (destination != null) destination.verifyCurrent();
         members.forEach(member -> member.deployment().verifyCurrent());
-        return new Prepared(request, job, dispatch, pages, storage);
+        return new Prepared(request, job, dispatch, pages, storage, declaredProfile);
+    }
+
+    /** Rechecks the exact declared non-secret profile immediately before the first durable export binding. */
+    void verifyPreparedStorageProfile(Prepared prepared, String tenant) {
+        if (prepared.declaredProfile().isEmpty()) return;
+        var storage = Objects.requireNonNull(prepared.storageAuthority());
+        var deployment = RetainedCatalogDeployment.open(catalogs, storage.getCatalog().getCatalogName(), tenant);
+        var policy = TrainingDatasetStorageAuthority.requireDeclaredProfile(storage, deployment.descriptor(), profiles);
+        if (!policy.equals(prepared.declaredProfile())) {
+            throw validation("Declared artifact storage profile changed during export preparation");
+        }
+        deployment.verifyCurrent();
     }
 
     private RetainedTrainingExportSources.Selection planFeatureSource(QualifiedTableName source, String snapshot,
@@ -397,7 +422,8 @@ final class DurableTabularExportPlanner {
                             String definitionSha256, String artifactId) {}
 
     record Prepared(CatalogExportRequest request, GenerationJob job, GenerationDispatchSpec dispatch,
-                    List<GenerationPage> pages, ArtifactStorageAuthority storageAuthority) {}
+                    List<GenerationPage> pages, ArtifactStorageAuthority storageAuthority,
+                    Optional<TrainingDatasetStorageAuthority.DeclaredProfile> declaredProfile) {}
 
     private record ExportIdentity(
             String tenantId,

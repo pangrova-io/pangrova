@@ -125,16 +125,36 @@ final class CdcMultiPartitionSdkPublicationFixture {
         verify(db, kafka, table, new BatchProfile(10, 4, true, true));
     }
 
+    static void verifyPaimonCanalFloating(PGSimpleDataSource db, Path directory, String kafka) throws Exception {
+        verify(db, kafka, paimon(db, directory), new BatchProfile(10, 4, true, false, true));
+    }
+
+    static void verifyIcebergCanalFloating(PGSimpleDataSource db, Path directory, String kafka) throws Exception {
+        var table = new IcebergCdcSdkTestTable(CATALOG, directory, db.getURL(), db.getUser(),
+                db.getPassword() == null ? "" : db.getPassword());
+        verify(db, kafka, table, new BatchProfile(10, 4, true, false, true));
+    }
+
     private static CdcSdkTestTable paimon(PGSimpleDataSource db, Path directory) {
         return new PaimonCdcSdkTestTable(directory, db.getURL(), db.getUser(),
                 db.getPassword() == null ? "" : db.getPassword());
     }
 
-    private record BatchProfile(int workerRecords, int expectedFragments, boolean shortSourcePolls, boolean local) { }
+    private record BatchProfile(int workerRecords, int expectedFragments, boolean shortSourcePolls, boolean local,
+            boolean binaryNumerics) {
+        private BatchProfile(int workerRecords, int expectedFragments, boolean shortSourcePolls, boolean local) {
+            this(workerRecords, expectedFragments, shortSourcePolls, local, false);
+        }
+
+        private List<String> expectedRows() {
+            return List.of("1:x:4", "2:x:8", "3:q:3", "4:q:4",
+                    binaryNumerics ? "4611686018427387904:q:5" : "5:q:5", "6:q:6");
+        }
+    }
 
     private static void verify(PGSimpleDataSource db, String kafka, CdcSdkTestTable table, BatchProfile profile)
             throws Exception {
-        var properties = produce(kafka, profile.shortSourcePolls());
+        var properties = produce(kafka, profile);
         long base = table.initialize();
         var descriptor = new CatalogDescriptor(CATALOG, CatalogType.CONNECTOR, table.storageContract().provider(),
                 CatalogState.ACTIVE,
@@ -277,8 +297,8 @@ final class CdcMultiPartitionSdkPublicationFixture {
                     recovered.commitFingerprint())).isEqualTo(planned.expectedEnds());
             long selected = context.table().publishedSnapshot(committed.commitFingerprint()).orElseThrow();
             assertThat(context.table().rows(context.base())).containsExactlyInAnyOrder("1:x:4", "2:x:8");
-            assertThat(context.table().rows(selected)).containsExactlyInAnyOrder(
-                    "1:x:4", "2:x:8", "3:q:3", "4:q:4", "5:q:5", "6:q:6");
+            assertThat(context.table().rows(selected))
+                    .containsExactlyInAnyOrderElementsOf(context.profile().expectedRows());
             stores.writes().acknowledgeNoDeferredWork(committed.commitFingerprint());
             JournaledCdcRuntime.retireLocalCompletion(anchor, authority);
             assertThat(stores.anchors().isQueryRetired(anchor.executionId())).isTrue();
@@ -308,8 +328,8 @@ final class CdcMultiPartitionSdkPublicationFixture {
                     .isEqualTo(planned.expectedEnds());
             long selected = context.table().publishedSnapshot(committed.commitFingerprint()).orElseThrow();
             assertThat(context.table().rows(context.base())).containsExactlyInAnyOrder("1:x:4", "2:x:8");
-            assertThat(context.table().rows(selected)).containsExactlyInAnyOrder(
-                    "1:x:4", "2:x:8", "3:q:3", "4:q:4", "5:q:5", "6:q:6");
+            assertThat(context.table().rows(selected))
+                    .containsExactlyInAnyOrderElementsOf(context.profile().expectedRows());
             stores.writes().acknowledgeNoDeferredWork(committed.commitFingerprint());
             assertThat(journal.durableRetirement().orElseThrow().test(anchor)).isTrue();
             assertThat(stores.anchors().isQueryRetired(anchor.executionId())).isTrue();
@@ -440,7 +460,7 @@ final class CdcMultiPartitionSdkPublicationFixture {
         }, new CdcWorkerTaskOptions(workerRecords, Duration.ofMillis(250), Duration.ofSeconds(30)));
     }
 
-    private static Map<String, String> produce(String bootstrap, boolean shortSourcePolls) throws Exception {
+    private static Map<String, String> produce(String bootstrap, BatchProfile profile) throws Exception {
         String topic = "cdc-multi-worker-" + UUID.randomUUID();
         try (var admin = AdminClient.create(Map.of("bootstrap.servers", bootstrap))) {
             admin.createTopics(List.of(new NewTopic(topic, 3, (short) 1))).all().get(30, TimeUnit.SECONDS);
@@ -453,7 +473,7 @@ final class CdcMultiPartitionSdkPublicationFixture {
             producer.beginTransaction();
             for (int id = 3; id <= 6; id++) {
                 int partition = id <= 4 ? 0 : id - 4;
-                String payload = """
+                String payload = profile.binaryNumerics() ? floatingFixture(id) : """
                         {"type":"INSERT","database":"raw","table":"events","es":1700000000000,
                          "data":[{"id":%d,"region":"q","value":%d}]}
                         """.formatted(id, id);
@@ -462,9 +482,15 @@ final class CdcMultiPartitionSdkPublicationFixture {
             }
             producer.commitTransaction();
         }
-        return shortSourcePolls
+        return profile.shortSourcePolls()
                 ? Map.of("bootstrap.servers", bootstrap, "topic", topic, "auto.offset.reset", "earliest",
                         "max.poll.records", "1")
                 : Map.of("bootstrap.servers", bootstrap, "topic", topic, "auto.offset.reset", "earliest");
+    }
+    private static String floatingFixture(int id) throws java.io.IOException {
+        String path = "/cdc/canal-worker-floating-" + id + ".json";
+        try (var bytes = Objects.requireNonNull(CdcMultiPartitionSdkPublicationFixture.class.getResourceAsStream(path))) {
+            return new String(bytes.readAllBytes(), StandardCharsets.UTF_8);
+        }
     }
 }

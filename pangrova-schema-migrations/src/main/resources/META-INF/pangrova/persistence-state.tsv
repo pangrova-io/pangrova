@@ -94,7 +94,7 @@ public	governance_audit_trail	table	governance	history-export
 public	iceberg_catalog_publication_members	table	catalog	format-authority
 public	iceberg_catalog_publications	table	catalog	format-authority
 public	iceberg_compaction_admissions	table	catalog	format-authority
-public	iceberg_object_owners	table	catalog	format-authority
+public	iceberg_object_owners	table	catalog	control
 public	iceberg_retained_publication_owners	table	catalog	format-authority
 public	index_build_claims	table	indexing	control
 public	index_cache_events	table	indexing	rebuildable
@@ -260,7 +260,7 @@ public	worker_registry	table	coordination	control
 public	write_commit_journal	table	query-execution	control
 public	write_commit_quarantine	table	query-execution	control
 public	write_commit_receipts	table	query-execution	control
-public	write_commit_reserved_objects	table	query-execution	control
+public	write_commit_reserved_objects	table	catalog	shared-transfer
 shuffle	shuffle_allocation	table	shuffle	shuffle-control-payload
 shuffle	shuffle_attempt_fence	table	shuffle	shuffle-control-payload
 shuffle	shuffle_batch	table	shuffle	shuffle-control-payload

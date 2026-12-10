@@ -31,8 +31,8 @@ class CanalFlatMessageTest {
         assertThat(event.after().get("amount").equals(new BigDecimal("12345678901234567890.123400"))).isTrue();
         assertThat(event.before().get("amount").equals(new BigDecimal("12345678901234567890.120000"))).isTrue();
         assertThat(event.after().get("unsigned_id")).isEqualTo(new BigDecimal("18446744073709551615"));
-        assertThat(event.after().get("reading")).isEqualTo(new BigDecimal("12.125"));
-        assertThat(event.before().get("reading")).isEqualTo(new BigDecimal("11.125"));
+        assertThat(event.after().get("reading")).isEqualTo(12.125d);
+        assertThat(event.before().get("reading")).isEqualTo(11.125d);
         assertThat(event.after().get("code")).isEqualTo("000123");
         assertThat(event.before().get("code")).isEqualTo("000123");
         assertThat(event.after().get("status")).isEqualTo("1");

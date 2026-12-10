@@ -4,6 +4,19 @@ import org.junit.jupiter.api.Test;
 import org.pangrova.generation.api.enums.GenerationOutputScope;
 import org.pangrova.generation.api.output.GenerationOutput;
 import org.pangrova.protocol.v2.ArtifactStorageAuthority;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.filesystem.api.profile.StorageProfile;
+import org.pangrova.file.api.profile.StorageProfileRevision;
+import org.pangrova.metadata.api.catalog.CatalogArtifactProfileReference;
+import org.pangrova.metadata.api.catalog.CatalogDescriptor;
+import org.pangrova.metadata.api.enums.CatalogState;
+import org.pangrova.metadata.api.enums.CatalogType;
+import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
+import org.pangrova.protocol.v2.ExactObjectRevisionRef;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -104,5 +117,109 @@ class TrainingDatasetStorageAuthorityTest {
         assertThat(TrainingDatasetStorageAuthority.ownsObject(authority, output.opaqueUri())).isTrue();
     }
 
+    @Test
+    void newOssExportChecksDeclaredProfileAndLeavesOriginalReceiptScopeUnchanged() {
+        var reference = UUID.randomUUID();
+        var descriptor = declaredOssCatalog(reference);
+        var authority = ossOutput(descriptor);
+        var location = TrainingDatasetStorageAuthority.exactLocation(authority, descriptor, Map.of());
+        var original = location.exactRevision("chunk.arrow", "original", 17);
+        var profile = new StorageProfile("export-profile", StorageType.OSS, "bucket", "warehouse/exports/v2/",
+                "https://localhost:9000", "cn-hangzhou", Map.of(),
+                Map.of("path-style-access", "true", StorageProfile.ARTIFACT_WRITE_MODE,
+                        StorageProfile.VERIFIED_MULTIPART, StorageProfile.SSE_TYPE, "AES256"));
+        var current = new StorageProfileRevision(profile, reference.toString(), 1);
+        var policy = TrainingDatasetStorageAuthority.requireDeclaredProfile(authority, descriptor,
+                name -> name.equals(profile.name()) ? Optional.of(current) : Optional.empty());
+        assertThat(policy.orElseThrow().reference()).isEqualTo(descriptor.artifactProfileReference().orElseThrow());
+        assertThat(policy.orElseThrow().multipartWrite()).isEqualTo(current.multipartWrite());
+        assertThat(TrainingDatasetStorageAuthority.exactLocation(authority, descriptor, Map.of())
+                .exactRevision("chunk.arrow", "original", 17)).isEqualTo(original);
+        // The historical receipt still reopens without any current profile lookup.
+        assertThat(TrainingDatasetStorageAuthority.ownsObject(authority,
+                authority.getRootUri() + "/chunk.arrow")).isTrue();
+    }
+
+    @Test
+    void aNewExportRequiresItsCurrentExactDefinitionButDoesNotInferAReplacement() {
+        var reference = UUID.randomUUID();
+        var descriptor = declaredOssCatalog(reference);
+        var authority = ossOutput(descriptor);
+        var profile = new StorageProfile("export-profile", StorageType.OSS, "bucket", "warehouse/exports",
+                "https://localhost:9000", "cn-hangzhou", Map.of(), Map.of("path-style-access", "true"));
+        var replacement = new StorageProfileRevision(profile, UUID.randomUUID().toString(), 1);
+        assertThatThrownBy(() -> TrainingDatasetStorageAuthority.requireDeclaredProfile(authority, descriptor,
+                name -> Optional.of(replacement))).hasMessageContaining("revision is unavailable or changed");
+        var otherRoute = new StorageProfileRevision(new StorageProfile("export-profile", StorageType.OSS,
+                "bucket", "warehouse/other", "https://localhost:9000", "cn-hangzhou", Map.of(),
+                Map.of("path-style-access", "true")), reference.toString(), 1);
+        assertThatThrownBy(() -> TrainingDatasetStorageAuthority.requireDeclaredProfile(authority, descriptor,
+                name -> Optional.of(otherRoute))).hasMessageContaining("differs from the original catalog route");
+    }
+
+    @Test
+    void newS3ExportUsesItsOwnExactDeclaredProfileAndOriginalPolicy() {
+        var id = UUID.randomUUID();
+        var descriptor = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "iceberg", CatalogState.ACTIVE,
+                Map.of("warehouse", "s3://bucket/warehouse",
+                        "native.storage.s3.endpoint", "https://localhost:9000",
+                        "native.storage.s3.region", "us-east-1",
+                        "native.storage.s3.path-style-access", "true",
+                        "native.storage.s3.tls-enabled", "true",
+                        CatalogArtifactProfileReference.NAME, "export-profile",
+                        CatalogArtifactProfileReference.INCARNATION, id.toString(),
+                        CatalogArtifactProfileReference.REVISION, "1"), "", Set.of("tenant"), "instance", 1);
+        var authority = ArtifactStorageAuthority.newBuilder().setCatalog(CatalogExecutionBindingFactory.from(descriptor))
+                .setRootUri("s3://bucket/warehouse/exports/v2").setRequireS3Version(true).build();
+        var location = TrainingDatasetStorageAuthority.exactLocation(authority, descriptor, Map.of());
+        var scoped = authority.toBuilder().setExactRevisionScopeSha256(com.google.protobuf.ByteString.copyFrom(
+                java.util.HexFormat.of().parseHex(location.revisionScopeSha256()))).build();
+        var profile = new StorageProfile("export-profile", StorageType.S3, "bucket", "warehouse/exports/",
+                "https://localhost:9000", "us-east-1", Map.of(),
+                Map.of("path-style-access", "true", StorageProfile.ARTIFACT_WRITE_MODE,
+                        StorageProfile.VERIFIED_MULTIPART, StorageProfile.SSE_TYPE, "AES256",
+                        StorageProfile.EXPECTED_BUCKET_OWNER, "123456789012"));
+        var current = new StorageProfileRevision(profile, id.toString(), 1);
+        var declared = TrainingDatasetStorageAuthority.requireDeclaredProfile(scoped, descriptor,
+                name -> Optional.of(current)).orElseThrow();
+        assertThat(declared.multipartWrite()).isEqualTo(current.multipartWrite());
+        assertThat(TrainingDatasetStorageAuthority.exactLocation(scoped, descriptor, Map.of()).revisionScopeSha256())
+                .isEqualTo(location.revisionScopeSha256());
+    }
+
+    @Test
+    void ordinaryUndeclaredOutputDoesNotConsultStorageProfiles() {
+        var descriptor = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "iceberg", CatalogState.ACTIVE,
+                Map.of("warehouse", "file:/warehouse"), "", Set.of("tenant"), "instance", 1);
+        var authority = ArtifactStorageAuthority.newBuilder().setCatalog(CatalogExecutionBindingFactory.from(descriptor))
+                .setRootUri("file:/warehouse/exports/v2").build();
+        assertThat(TrainingDatasetStorageAuthority.requireDeclaredProfile(authority, descriptor,
+                name -> { throw new AssertionError("Undeclared ordinary storage must not query profiles"); })).isEmpty();
+    }
+
+    private static CatalogDescriptor declaredOssCatalog(UUID reference) {
+        return new CatalogDescriptor("lake", CatalogType.CONNECTOR, "iceberg", CatalogState.ACTIVE,
+                Map.of("warehouse", "oss://bucket/warehouse",
+                        "native.storage.oss.endpoint", "https://localhost:9000",
+                        "native.storage.oss.region", "cn-hangzhou",
+                        "native.storage.oss.path-style-access", "true",
+                        "native.storage.oss.tls-enabled", "true",
+                        CatalogArtifactProfileReference.NAME, "export-profile",
+                        CatalogArtifactProfileReference.INCARNATION, reference.toString(),
+                        CatalogArtifactProfileReference.REVISION, "1"), "", Set.of("tenant"), "instance", 1);
+    }
+
+    private static ArtifactStorageAuthority ossOutput(CatalogDescriptor descriptor) {
+        var initial = ArtifactStorageAuthority.newBuilder().setCatalog(CatalogExecutionBindingFactory.from(descriptor))
+                .setRootUri("oss://bucket/warehouse/exports/v2")
+                .setExactRevisionProvider(ExactObjectRevisionRef.Provider.PROVIDER_OSS);
+        // Existing qualified OSS authority requires a scope; derive it from the same original route.
+        var location = org.pangrova.filesystem.api.object.ObjectLocation.forRoot(
+                org.pangrova.protocol.storage.ArtifactStorageAuthorityContract.REVISION_PROFILE,
+                StorageType.OSS, "oss://bucket/warehouse/exports/v2", "https://localhost:9000", "cn-hangzhou",
+                Map.of(), Map.of("path-style-access", "true"));
+        return initial.setExactRevisionScopeSha256(com.google.protobuf.ByteString.copyFrom(
+                java.util.HexFormat.of().parseHex(location.revisionScopeSha256()))).build();
+    }
 
 }

@@ -2,6 +2,7 @@ package org.pangrova.coordinator.generation;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.connector.api.exception.SnapshotExpiredException;
+import org.pangrova.coordinator.generation.runtime.GenerationDispatchFailure;
 import org.pangrova.generation.api.exception.GenerationSourceUnqualifiedException;
 import org.pangrova.generation.api.exception.GenerationSourceUnsupportedException;
 
@@ -14,18 +15,25 @@ class GenerationDispatchFailureClassificationTest {
 
     @Test
     void structuralReaderGapAndExpiredSnapshotEndTheJob() {
-        assertThat(DurableGenerationDispatcher.isTerminalDispatchFailure(
-                new GenerationSourceUnsupportedException("no qualified materialized reader"))).isTrue();
-        assertThat(DurableGenerationDispatcher.isTerminalDispatchFailure(
-                new SnapshotExpiredException("snapshot-1", "retained snapshot expired"))).isTrue();
+        assertThat(GenerationDispatchFailure.terminal(
+                new GenerationSourceUnsupportedException("no qualified materialized reader"))).isPresent();
+        assertThat(GenerationDispatchFailure.terminal(
+                new SnapshotExpiredException("snapshot-1", "retained snapshot expired"))).isPresent();
+    }
+
+    @Test
+    void normalAsyncCompletionPreservesTheOriginalTerminalCause() {
+        var terminal = new GenerationSourceUnsupportedException("no qualified materialized reader");
+        var wrapped = new java.util.concurrent.CompletionException(new java.util.concurrent.ExecutionException(terminal));
+        assertThat(GenerationDispatchFailure.terminal(wrapped)).contains(terminal);
     }
 
     @Test
     void absentEvidenceStillReturnsForTheNextBoundedAttempt() {
-        assertThat(DurableGenerationDispatcher.isTerminalDispatchFailure(
-                new GenerationSourceUnqualifiedException("source authority not yet promoted"))).isFalse();
-        assertThat(DurableGenerationDispatcher.isTerminalDispatchFailure(
-                new IllegalStateException("worker transport unavailable"))).isFalse();
+        assertThat(GenerationDispatchFailure.terminal(
+                new GenerationSourceUnqualifiedException("source authority not yet promoted"))).isEmpty();
+        assertThat(GenerationDispatchFailure.terminal(
+                new IllegalStateException("worker transport unavailable"))).isEmpty();
     }
 
     @Test
