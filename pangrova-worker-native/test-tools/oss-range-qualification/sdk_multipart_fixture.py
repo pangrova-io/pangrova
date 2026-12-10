@@ -11,6 +11,7 @@ import pathlib
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 
@@ -70,6 +71,27 @@ def run(probe, range_readback=False):
                 first, last = map(int, self.headers["Range"].removeprefix("bytes=").split("-"))
                 total = len(completed[0])
                 assert (first, last) in ((0, len(expected[0]) - 1), (len(expected[0]), total - 1))
+                if "exact-range-0" in operations and first == 0:
+                    operations.append("cancel-in-flight")
+                    self.send_response(206)
+                    self.send_header("Content-Length", str(last + 1))
+                    self.send_header("Content-Range", f"bytes 0-{last}/{total}")
+                    self.send_header("x-oss-version-id", version)
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    # A slow but valid response. The real provider must observe
+                    # cancellation without waiting for the complete 8 MiB body.
+                    block = 16 * 1024
+                    self.wfile.write(completed[0][:block])
+                    self.wfile.flush()
+                    pathlib.Path(str(receipt) + ".reading").touch()
+                    for offset in range(block, last + 1, block):
+                        time.sleep(0.01)
+                        try:
+                            self.wfile.write(completed[0][offset:min(offset + block, last + 1)])
+                        except (BrokenPipeError, ConnectionResetError):
+                            return
+                    return
                 operations.append(f"exact-range-{first}")
                 self.reply(completed[0][first:last + 1], status=206,
                            Content_Range=f"bytes {first}-{last}/{total}", x_oss_version_id=version)
@@ -147,7 +169,7 @@ def run(probe, range_readback=False):
         result = subprocess.run([probe, f"https://127.0.0.1:{port}", ca, str(receipt)],
                                 check=True, capture_output=True, text=True, timeout=90)
         assert receipt.read_text().splitlines() == [upload_id, parts[1][1]]
-    reads = ["exact-range-0", f"exact-range-{len(expected[0])}"] if range_readback else ["exact-get"]
+    reads = ["exact-range-0", f"exact-range-{len(expected[0])}", "cancel-in-flight"] if range_readback else ["exact-get"]
     assert operations == ["versioning", "initiate", "part-1", "part-2", "complete", *reads,
                           "versioning", "initiate-abort", "abort"]
     assert completed == [b"".join(expected)]

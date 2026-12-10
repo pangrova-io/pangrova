@@ -4,10 +4,14 @@
 #include "engine/resource/oss/OssProviderSession.h"
 #include "engine/resource/oss/OssSdkMultipartClient.h"
 
+#include <chrono>
+#include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
 
 using namespace pangrova::resource;
 namespace {
@@ -92,6 +96,34 @@ class ReadbackStorage final : public ScopedArtifactStorage {
   std::shared_ptr<const OssProviderSession> session_;
 };
 
+// Request cancellation only after the TLS fixture has started sending the
+// original version. A range completing first is not evidence of joined cancel.
+void cancelInFlightReadback(ScopedArtifactStorage& storage, const ArtifactObjectRevision& revision,
+    std::span<char> buffer, const std::filesystem::path& issued) {
+  using namespace std::chrono_literals;
+  auto budget = std::make_shared<TaskObjectReadBudget>(revision.size());
+  size_t delivered = 0;
+  auto read = std::async(std::launch::async, [&] {
+    try {
+      storage.copyVersionedFile(revision, buffer, *budget,
+          [&](std::string_view part) { delivered += part.size(); }, [] {});
+      return false;
+    } catch (const ScopedRangeReadError& error) {
+      return error.status() == RangeStatus::REVOKED;
+    }
+  });
+  const auto limit = std::chrono::steady_clock::now() + 20s;
+  while (!std::filesystem::exists(issued) && std::chrono::steady_clock::now() < limit
+      && read.wait_for(10ms) != std::future_status::ready) {}
+  budget->stopAndDrain();
+  const auto counts = budget->snapshot();
+  if (!read.get() || !std::filesystem::exists(issued) || delivered || budget->activeReads()
+      || counts.requested_bytes != revision.size() || counts.payload_calls != 1
+      || counts.returned_bytes || counts.failed_calls != 1) {
+    throw std::runtime_error("In-flight versioned readback did not cancel and drain its original task");
+  }
+}
+
 struct StopAfterPart {};
 
 }  // namespace
@@ -166,6 +198,9 @@ int main(int argc, char** argv) {
       if (observed != replay || observed.versionId != version || observed.sha256 != identity.sha256
           || counters.payload_calls != 2 || counters.requested_bytes != identity.size
           || counters.returned_bytes != identity.size) return 8;
+      cancelInFlightReadback(independent,
+          ArtifactObjectRevision(independent.provider(), draft.uri(), version, identity.size, identity.sha256),
+          partBuffer, std::string(argv[3]) + ".reading");
       std::cout << "OSS_MULTIPART_COMPONENT " << version << " " << identity.size << "\n";
     }
 

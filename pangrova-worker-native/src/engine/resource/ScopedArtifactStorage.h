@@ -102,10 +102,15 @@ class ScopedArtifactStorage {
     // Open lazily after whole-file budget admission and its first entered
     // operation. One immutable provider reader survives every joined window.
     std::unique_ptr<ScopedObjectVersionReader> reader;
+    // Keep the original task cancellation visible while a synchronous provider
+    // range is in flight, not only between ranges. The attempt already owns
+    // the call and byte accounting; do not enter or charge it a second time.
+    ScopedRangeReadContext context;
+    context.stopped = [&budget] { return budget.stopped(); };
     const auto read = [&](uint64_t offset, std::span<char> window) -> std::string_view {
       requireExactReadRange(original.size(), offset, window.size());
       if (!reader) reader = requireOriginalReader(original);
-      reader->readRange(offset, window.size(), window.data());
+      reader->readRange(offset, window.size(), window.data(), context);
       return {window.data(), window.size()};
     };
     if (reserved) {
