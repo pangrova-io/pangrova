@@ -384,13 +384,36 @@ The example opens one process-local Client and a managed Query per DataLoader
 iterator. A graceful iterator close before terminal success closes the Flight
 reader and requests logical query cancellation; abrupt worker termination is
 not a synchronous cancellation or physical drain guarantee. It pulls one
-Arrow RecordBatch, validates nonnull numeric projection and converts only
-that batch to float32 tensors; a real application chooses its own numeric
-dtypes, especially for categorical labels. PyTorch's DataLoader uses `batch_size=None` because a
+Arrow RecordBatch at a time. The example converts non-null numeric scalars
+without casting BIGINT IDs or DOUBLE features to float32. A column declared
+as Pangrova VECTOR becomes a row-by-dimension tensor retaining its float32
+or float64 coordinates. Ragged, null and untyped list inputs are not silently
+padded, flattened or imputed. Tensor data belongs to the consumer.
+PyTorch's DataLoader uses `batch_size=None` because a
 RecordBatch is already a batch, with external-worker prefetch limited in the
 example. Increasing worker count requires explicitly disjoint caller queries
 and appropriate cluster memory/concurrency allocation; the SDK does not
 infer sharding or create identical readers on every worker.
+
+Other external consumers can use the same read-only NumPy minibatch view.
+For example, run the following application loop from the repository's
+`examples/python` directory with scikit-learn installed separately. Open the
+published Dataset `selection` as above; it must include a non-null VECTOR
+column named `embedding`:
+
+```python
+from sklearn.preprocessing import StandardScaler
+from arrow_numeric import dense_column
+from pangrova.dataset_client import open_dataset_record_batch_reader
+
+scaler = StandardScaler()
+with open_dataset_record_batch_reader(connect, selection) as reader:
+    for batch in reader:
+        scaler.partial_fit(dense_column(batch, "embedding"))
+```
+
+The application owns the estimator and its state. This example does not
+persist checkpoints, train a model in Pangrova or change the storage contract.
 
 For deterministic materialized data, the same external example accepts
 `--dataset`, an exact published `--version` and a JSON array of explicitly

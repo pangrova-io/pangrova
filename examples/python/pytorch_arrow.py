@@ -9,13 +9,13 @@ import json
 import os
 from pathlib import Path
 
-import pyarrow as pa
 import torch
 from torch.utils.data import DataLoader, IterableDataset, get_worker_info
 
 from pangrova import Client
 from pangrova.dataset import DatasetRangeRequest
 from pangrova.dataset_client import get_materialized_dataset_manifest, iter_dataset_range
+from arrow_numeric import dense_column
 from trainer_rank import RankAssignment, RankCursors, RankLayout
 
 
@@ -36,15 +36,10 @@ def _worker_index(layout):
     return layout.global_slot(0, 1) if worker is None else layout.global_slot(worker.id, worker.num_workers)
 
 
-def _numeric_tensors(batch, columns, *, preserve_int64=False):
-    # One bounded batch converts at a time; arbitrary media uses the FILE reader.
-    arrays = [batch.column(column) for column in columns]
-    if any(array.null_count or not (pa.types.is_integer(array.type) or pa.types.is_floating(array.type))
-           for array in arrays):
-        raise ValueError("Example requires non-null integer or floating-point projection")
-    return tuple(torch.tensor(array.to_numpy(zero_copy_only=False),
-                              dtype=torch.int64 if preserve_int64 and pa.types.is_int64(array.type)
-                              else torch.float32) for array in arrays)
+def _numeric_tensors(batch, columns):
+    # The Arrow view is read-only. Give PyTorch owned, writable tensors,
+    # preserving feature precision and large integral identifiers as supplied.
+    return tuple(torch.tensor(dense_column(batch, column)) for column in columns)
 
 
 class NumericArrowBatches(IterableDataset):
@@ -92,8 +87,7 @@ class DatasetOrdinalBatches(IterableDataset):
         # The external application, not this iterator, owns durable progress.
         with iter_dataset_range(lambda: _connect(self.max_batch_rows, self.max_batch_bytes), request) as batches:
             for start, stop, batch in batches:
-                # Keep BIGINT identifiers exact, unlike the small float32 SQL example.
-                values = (start, stop, *_numeric_tensors(batch, request.columns, preserve_int64=True))
+                values = (start, stop, *_numeric_tensors(batch, request.columns))
                 yield (slot, *values) if self.with_slot else values
 
 
