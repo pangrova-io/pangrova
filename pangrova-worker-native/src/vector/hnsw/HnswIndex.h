@@ -67,7 +67,11 @@ class HnswIndex final {
     double distance{0};
   };
 
+  // Preserve construction's existing graph topology independently of the
+  // query result's canonical tie order. The frontier remains distance-only.
+  enum class CandidateTieOrder { kConstruction, kCanonicalQuery };
   int32_t deterministicLevel(int64_t node_id) const;
+  template <CandidateTieOrder TieOrder>
   resource::OwnerVector<Neighbor> searchLayer(
       const float* query, int64_t entry, int32_t level, int64_t ef,
       int64_t visible_count, resource::OwnerMemoryResource& owner,

@@ -18,6 +18,7 @@
 #include "TestTempDirectory.h"
 #include "engine/velox/plan/ArtifactInputMemory.h"
 #include "vector/hnsw/HnswConnectivity.h"
+#include "vector/ann/BinaryIndexIo.h"
 #include "vector/hnsw/HnswIndex.h"
 
 namespace pangrova::vector::hnsw::test {
@@ -177,6 +178,69 @@ TEST(HnswConnectivityTest, PersistedEqualDistanceGraphReachesAllOrdinalsAndRebui
     EXPECT_EQ(found[node].node_id, node);
     EXPECT_EQ(found[node].distance, 0.0);
   }
+}
+
+TEST(HnswConnectivityTest, WidthOneBreaksResultTiesWithoutExpandingMoreGraphNodes) {
+  pangrova::test::TestTempDirectory directory;
+  constexpr int64_t count = 512, dimension = 8, connections = 8, construction = 32;
+  std::vector<float> tied(count * dimension);
+  for (int64_t row = 0; row < count; ++row) {
+    for (int64_t column = 0; column < dimension; ++column) {
+      tied[row * dimension + column] = static_cast<float>(column) * 0.125F;
+    }
+  }
+  HnswConfig config{dimension, connections, construction, DistanceMetric::L2};
+  HnswIndex built(config);
+  const auto grant = HnswIndex::estimatePeakBuildBytes(count, dimension, connections, construction);
+  built.build(tied.data(), count, dimension, grant);
+  const auto path = (directory.path() / "tied.graph").string();
+  ASSERT_TRUE(built.save(path));
+  HnswIndex reopened(config);
+  ASSERT_TRUE(reopened.load(path, grant));
+
+  // Independently inspect this normally produced artifact. At ef=1 every
+  // distance ties so the strict original frontier expands only its entry.
+  // The exact observed cohort consists of the entry and its level-0 edges.
+  std::ifstream input(path, std::ios::binary);
+  uint64_t magic, persistedCount, persistedDimension, persistedConnections, metric, entry;
+  uint32_t maximumLevel;
+  ASSERT_TRUE(ann::readUint64(input, magic) && ann::readUint64(input, persistedCount) &&
+      ann::readUint64(input, persistedDimension) && ann::readUint64(input, persistedConnections) &&
+      ann::readUint64(input, metric) && ann::readUint64(input, entry) && ann::readUint32(input, maximumLevel));
+  ASSERT_EQ(persistedCount, count);
+  ASSERT_EQ(persistedDimension, dimension);
+  ASSERT_EQ(persistedConnections, connections);
+  ASSERT_EQ(metric, static_cast<uint64_t>(DistanceMetric::L2));
+  input.seekg(static_cast<std::streamoff>(count * dimension * sizeof(float)), std::ios::cur);
+  int64_t expected = static_cast<int64_t>(entry);
+  size_t expectedCheckpoints = 3; // search opening, one layer-0 expansion, closing
+  for (uint64_t node = 0; node < persistedCount; ++node) {
+    uint32_t levels;
+    ASSERT_TRUE(ann::readUint32(input, levels));
+    for (uint32_t level = 0; level <= levels; ++level) {
+      uint32_t degree;
+      ASSERT_TRUE(ann::readUint32(input, degree));
+      std::vector<int64_t> neighbors(degree);
+      ASSERT_TRUE(ann::readLittleEndianArray<int64_t>(input, neighbors));
+      if (node != entry) continue;
+      expectedCheckpoints += degree + (level > 0 ? 1 : 0);
+      if (level == 0) {
+        for (const auto neighbor : neighbors) expected = std::min(expected, neighbor);
+      }
+    }
+  }
+  ASSERT_LT(expected, static_cast<int64_t>(entry));
+  ASSERT_GT(maximumLevel, 0);
+  pangrova::velox::ArtifactInputMemory owner(resource::standaloneHeapResource(), 1 << 20);
+  size_t observed = 0;
+  {
+    const auto result = reopened.search(tied.data(), 1, 1, owner, [&] { ++observed; });
+    ASSERT_EQ(result.size(), 1);
+    EXPECT_EQ(result.front().node_id, expected);
+    EXPECT_DOUBLE_EQ(result.front().distance, 0.0);
+  }
+  EXPECT_EQ(observed, expectedCheckpoints);
+  EXPECT_EQ(owner.liveBytes(), 0);
 }
 
 TEST(HnswConnectivityTest, TaskOwnedBuildConnectivityAndReopenKeepExactGraphAndRank) {

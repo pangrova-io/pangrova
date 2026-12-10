@@ -103,6 +103,7 @@ int64_t HnswIndex::greedySearch(
   return current;
 }
 
+template <HnswIndex::CandidateTieOrder TieOrder>
 resource::OwnerVector<HnswIndex::Neighbor> HnswIndex::searchLayer(
     const float* query, int64_t entry, int32_t level, int64_t ef,
     int64_t visible_count, resource::OwnerMemoryResource& owner,
@@ -114,6 +115,10 @@ resource::OwnerVector<HnswIndex::Neighbor> HnswIndex::searchLayer(
   };
   struct Descending {
     bool operator()(const Neighbor& left, const Neighbor& right) const {
+      if constexpr (TieOrder == CandidateTieOrder::kCanonicalQuery) {
+        return left.distance < right.distance ||
+            (left.distance == right.distance && left.node_id < right.node_id);
+      }
       return left.distance < right.distance;
     }
   };
@@ -152,6 +157,14 @@ resource::OwnerVector<HnswIndex::Neighbor> HnswIndex::searchLayer(
         best.push({neighbor, distance});
         if (best.size() > static_cast<size_t>(ef)) {
           best.pop();
+        }
+      } else if constexpr (TieOrder == CandidateTieOrder::kCanonicalQuery) {
+        // This node's distance was already evaluated. Make the bounded
+        // result canonical without admitting an extra frontier node or
+        // changing the distance threshold and graph exploration order.
+        if (distance == best.top().distance && neighbor < best.top().node_id) {
+          best.pop();
+          best.push({neighbor, distance});
         }
       }
     }
@@ -299,7 +312,7 @@ void HnswIndex::build(
     }
     for (int32_t level = std::min(node_level, maximum_level_);
          level >= 0; --level) {
-      auto candidates = searchLayer(
+      auto candidates = searchLayer<CandidateTieOrder::kConstruction>(
           vectorAt(node), entry, level, config_.ef_construction, node, allocationOwner(), &traversal_checkpoint);
       const size_t selected = std::min(
           candidates.size(), static_cast<size_t>(config_.max_connections));
@@ -358,7 +371,8 @@ resource::OwnerVector<HnswCandidate> HnswIndex::search(
   for (int32_t level = maximum_level_; level > 0; --level) {
     entry = greedySearch(query, entry, level, &checkpoint);
   }
-  auto neighbors = searchLayer(query, entry, 0, ef_search, size(), owner, &checkpoint);
+  auto neighbors = searchLayer<CandidateTieOrder::kCanonicalQuery>(
+      query, entry, 0, ef_search, size(), owner, &checkpoint);
   if (neighbors.size() > static_cast<size_t>(limit)) {
     neighbors.resize(static_cast<size_t>(limit));
   }
