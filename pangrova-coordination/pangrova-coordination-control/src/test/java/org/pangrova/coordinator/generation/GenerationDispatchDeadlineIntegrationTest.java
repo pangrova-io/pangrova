@@ -111,8 +111,14 @@ class GenerationDispatchDeadlineIntegrationTest extends ContainerTestBase {
                 .isEqualTo(lease.executionAnchor().ownerIncarnation());
         assertThat(request.getAttempt().getExecutionOwner().getFencingToken())
                 .isEqualTo(lease.executionAnchor().fencingToken());
-        assertThat(builds.renewPage(lease, Duration.ofMinutes(10), NOW.plusSeconds(10))).isTrue();
-        var rebound = factory.prepare(lease, NOW.plusSeconds(10)).request().taskRequest();
+        var renewedAt = NOW.plusSeconds(10).plusNanos(123);
+        var confirmedExpiry = builds.renewPage(lease, Duration.ofMinutes(10), renewedAt).orElseThrow();
+        assertThat(confirmedExpiry).isEqualTo(NOW.plusSeconds(10).plus(Duration.ofMinutes(10)));
+        var confirmedLease = lease.withConfirmedExpiry(confirmedExpiry);
+        var preparedLease = ModelAuthorityFixtures.artifacts().stages(dataSource)
+                .prepareLeasedPartition(confirmedLease, renewedAt, prepared -> prepared.lease());
+        assertThat(preparedLease).isEqualTo(confirmedLease);
+        var rebound = factory.prepare(lease, renewedAt).request().taskRequest();
         assertThat(rebound.getDeadlineEpochMs()).isLessThanOrEqualTo(lease.expiresAt().toEpochMilli());
         assertThat(request.getDeadlineEpochMs()).isEqualTo(expected);
         assertThatThrownBy(() -> factory.prepare(lease, lease.expiresAt()))

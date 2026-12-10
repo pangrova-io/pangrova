@@ -4,9 +4,13 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.file.StorageObjectScope;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.metadata.SourcePublicationReservation;
+import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CompactionStageRequest;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority;
+import org.pangrova.protocol.catalog.LanceCompactionAuthority;
 import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority.Output;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority.Recorded;
@@ -26,11 +30,37 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 /** Format-neutral existing physical receipt rows, opened only by the original catalog host. */
-final class JdbcMaintenanceStageObjectSlots implements MaintenanceStageObjectAuthority.Session {
-    private final CompactionStageRequest request;
+final class JdbcMaintenanceObjectSlots implements MaintenanceStageObjectAuthority.Session {
+    private final Owner owner;
+
+    private record Owner(String fingerprint, UUID runId, SourceTableKey key, SourceCatalogDeployment deployment,
+            UUID controlTable, UUID workerIssuance, String publication, int fileLimit, long byteLimit,
+            Set<String> exactUris, long fileBytes) {
+        static Owner stage(CompactionStageRequest request) {
+            var plan = request.attempt().plan();
+            return new Owner(request.attemptSha256(), plan.run().runId(), request.key(), request.deployment(),
+                    plan.run().tableId(), request.attempt().attemptId(), null, plan.budget().maxOutputFilesPerGroup(),
+                    plan.budget().maxOutputBytesPerGroup(), Set.of(), Long.MAX_VALUE);
+        }
+
+        static Owner publication(LanceCompactionAuthority.Admission admission,
+                SourcePublicationReservation reservation) {
+            var plan = admission.plan();
+            var base = reservation.base();
+            long bound = LanceCompactionAuthority.MAX_FINAL_METADATA_BYTES;
+            return new Owner(reservation.fingerprint(), plan.run().runId(), base.key(),
+                    admission.source().reference().deployment(), plan.run().tableId(), null, reservation.fingerprint(),
+                    2, Math.min(Math.multiplyExact(2, bound), plan.budget().maxWorkingSetBytesPerGroup()),
+                    Set.of(base.datasetUri() + "/" + reservation.manifestRelativePath(),
+                            base.datasetUri() + "/" + LanceCompactionAuthority.transactionRelativePath(reservation)),
+                    bound);
+        }
+    }
+
     private final CatalogObjectMembership.Scope scope;
     private final StorageType provider;
     private final Transactions transactions;
@@ -44,14 +74,23 @@ final class JdbcMaintenanceStageObjectSlots implements MaintenanceStageObjectAut
         T run(Connection connection) throws SQLException;
     }
 
-    JdbcMaintenanceStageObjectSlots(CompactionStageRequest request, CatalogObjectMembership.Scope scope,
+    JdbcMaintenanceObjectSlots(CompactionStageRequest request, CatalogObjectMembership.Scope scope,
             Transactions transactions) {
-        this.request = Objects.requireNonNull(request);
+        this(Owner.stage(request), request.attempt().plan().table().location(), scope, transactions);
+    }
+
+    JdbcMaintenanceObjectSlots(LanceCompactionAuthority.Admission admission, SourcePublicationReservation reservation,
+            CatalogObjectMembership.Scope scope, Transactions transactions) {
+        this(Owner.publication(admission, reservation), admission.plan().table().location(), scope, transactions);
+    }
+
+    private JdbcMaintenanceObjectSlots(Owner owner, String root, CatalogObjectMembership.Scope scope,
+            Transactions transactions) {
+        this.owner = Objects.requireNonNull(owner);
         this.scope = Objects.requireNonNull(scope);
         this.transactions = Objects.requireNonNull(transactions);
         provider = StorageType.valueOf(URI.create(scope.tableRoot()).getScheme().toUpperCase(Locale.ROOT));
-        if (!scope.tableRoot().equals(request.attempt().plan().table().location())
-                || !Sha256Digests.isSha256Hex(scope.namespaceId())) {
+        if (!scope.tableRoot().equals(root) || !Sha256Digests.isSha256Hex(scope.namespaceId())) {
             throw new IllegalArgumentException("Maintenance object slots require the original exact scope");
         }
     }
@@ -105,18 +144,24 @@ final class JdbcMaintenanceStageObjectSlots implements MaintenanceStageObjectAut
 
     private List<Output> requireInventory(List<Output> outputs) {
         outputs = List.copyOf(outputs);
-        var budget = request.attempt().plan().budget();
-        if (outputs.isEmpty() || outputs.size() > budget.maxOutputFilesPerGroup()) {
+        if (outputs.isEmpty() || outputs.size() > owner.fileLimit()) {
             throw new IllegalArgumentException("Maintenance output requires a bounded nonempty inventory");
         }
         var distinct = new HashSet<String>();
         long bytes = 0;
         for (var out : outputs) {
             target(out);
+            if (!owner.exactUris().isEmpty() && (out.bytes() == 0 || out.bytes() > owner.fileBytes())) {
+                throw new IllegalArgumentException("Final metadata exceeds its original bounded file grant");
+            }
             if (!distinct.add(out.uri())) throw new IllegalArgumentException("Duplicate maintenance output object");
             bytes = Math.addExact(bytes, out.bytes());
         }
-        if (bytes > budget.maxOutputBytesPerGroup()) {
+        if (!owner.exactUris().isEmpty() && !distinct.equals(owner.exactUris())) {
+            throw new IllegalArgumentException(
+                    "Final metadata inventory differs from its original manifest and transaction");
+        }
+        if (bytes > owner.byteLimit()) {
             throw new IllegalArgumentException("Maintenance output exceeds its original grant");
         }
         return outputs.stream().sorted(Comparator.comparing(Output::uri,
@@ -131,27 +176,29 @@ final class JdbcMaintenanceStageObjectSlots implements MaintenanceStageObjectAut
     }
 
     private Slot slot(UUID id, Output output) {
-        return new Slot(id, request.attemptSha256(), output, target(output));
+        return new Slot(id, owner.fingerprint(), output, target(output));
     }
 
     private void enrollOwner(Connection c) throws SQLException {
         try (var insert = c.prepareStatement("""
-                INSERT INTO iceberg_object_owners(fingerprint,maintenance_issuance_event,maintenance_scope_sha256)
-                VALUES(?,?,?) ON CONFLICT(fingerprint) DO NOTHING
+                INSERT INTO iceberg_object_owners(fingerprint,maintenance_issuance_event,maintenance_scope_sha256,
+                    maintenance_publication_fingerprint) VALUES(?,?,?,?) ON CONFLICT(fingerprint) DO NOTHING
                 """)) {
-            insert.setString(1, request.attemptSha256());
-            insert.setObject(2, request.attempt().attemptId());
+            insert.setString(1, owner.fingerprint());
+            insert.setObject(2, owner.workerIssuance());
             insert.setString(3, scope.namespaceId());
+            insert.setString(4, owner.publication());
             insert.executeUpdate();
         }
         try (var query = c.prepareStatement("""
-                SELECT maintenance_issuance_event,maintenance_scope_sha256
+                SELECT maintenance_issuance_event,maintenance_scope_sha256,maintenance_publication_fingerprint
                 FROM iceberg_object_owners WHERE fingerprint=? FOR UPDATE
                 """)) {
-            query.setString(1, request.attemptSha256());
+            query.setString(1, owner.fingerprint());
             try (var row = query.executeQuery()) {
-                if (!row.next() || !request.attempt().attemptId().equals(row.getObject(1, UUID.class))
-                        || !scope.namespaceId().equals(row.getString(2))) {
+                if (!row.next() || !Objects.equals(owner.workerIssuance(), row.getObject(1, UUID.class))
+                        || !scope.namespaceId().equals(row.getString(2))
+                        || !Objects.equals(owner.publication(), row.getString(3))) {
                     throw new IllegalStateException("Original maintenance physical owner differs");
                 }
             }
@@ -168,18 +215,18 @@ final class JdbcMaintenanceStageObjectSlots implements MaintenanceStageObjectAut
                 SELECT o.id,?,?,?,?,?,?,?,?,?,NULL,NULL,?,?,?,o.uri,o.key,o.bytes,decode(o.sha256,'hex')
                 FROM unnest(?::uuid[],?::text[],?::text[],?::bigint[],?::text[]) AS o(id,uri,key,bytes,sha256)
                 """)) {
-            var d = request.deployment();
-            var key = request.key();
+            var d = owner.deployment();
+            var key = owner.key();
             int p = 1;
-            insert.setString(p++, request.attemptSha256());
-            insert.setString(p++, request.attempt().plan().run().runId().toString());
+            insert.setString(p++, owner.fingerprint());
+            insert.setString(p++, owner.runId().toString());
             insert.setString(p++, key.tenant());
             insert.setString(p++, d.catalog());
             insert.setString(p++, d.incarnation());
             insert.setLong(p++, d.revision());
             insert.setString(p++, key.table().schema());
             insert.setString(p++, key.table().table());
-            insert.setObject(p++, request.attempt().plan().run().tableId());
+            insert.setObject(p++, owner.controlTable());
             insert.setString(p++, provider.name());
             insert.setString(p++, scope.namespaceId());
             insert.setString(p++, scope.tableRoot());
@@ -217,7 +264,7 @@ final class JdbcMaintenanceStageObjectSlots implements MaintenanceStageObjectAut
                 SELECT reservation,uri,object_key,bytes,sha256,state,object_version
                 FROM write_commit_reserved_objects WHERE fingerprint=? ORDER BY uri COLLATE "C"
                 """)) {
-            query.setString(1, request.attemptSha256());
+            query.setString(1, owner.fingerprint());
             try (var rows = query.executeQuery()) {
                 var original = new ArrayList<Recorded>();
                 while (rows.next()) original.add(row(rows));
@@ -231,7 +278,7 @@ final class JdbcMaintenanceStageObjectSlots implements MaintenanceStageObjectAut
                 SELECT reservation,uri,object_key,bytes,sha256,state,object_version
                 FROM write_commit_reserved_objects WHERE fingerprint=? AND reservation=? FOR UPDATE
                 """)) {
-            query.setString(1, request.attemptSha256());
+            query.setString(1, owner.fingerprint());
             query.setObject(2, expected.id());
             try (var rows = query.executeQuery()) {
                 if (!rows.next()) throw new IllegalStateException("Original maintenance slot is absent");

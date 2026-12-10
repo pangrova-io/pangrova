@@ -153,17 +153,17 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         var expected = currentOwner.apply(admission.plan().run().runId().toString());
         var scope = new CatalogObjectMembership.Scope(admission.source().reference().exactRevisionScopeSha256(),
                 admission.source().table().datasetUri());
-        var session = new JdbcMaintenanceStageObjectSlots(request, scope,
-                new JdbcMaintenanceStageObjectSlots.Transactions() {
+        var session = new JdbcMaintenanceObjectSlots(request, scope,
+                new JdbcMaintenanceObjectSlots.Transactions() {
                     @Override
-                    public <T> T run(JdbcMaintenanceStageObjectSlots.Operation<T> operation) {
+                    public <T> T run(JdbcMaintenanceObjectSlots.Operation<T> operation) {
                         return transaction(c -> {
                             var original = requireOriginalCompactionSource(c, admission, expected);
                             request.requireDeployment(guard.currentDeclaration(c));
                             if (!scope.equals(originalCompactionScope(c, original))) {
                                 throw new IllegalStateException("Original Lance maintenance storage scope differs");
                             }
-                            JdbcMaintenanceStageObjectSlots.requireOriginalIssuance(c, request);
+                            JdbcMaintenanceObjectSlots.requireOriginalIssuance(c, request);
                             return operation.run(c);
                         });
                     }
@@ -228,6 +228,55 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     public SourcePublicationReservation reserveVerifiedPublication(LanceCompactionAuthority.Admission admission,
             CompactionMaintenance.SettlementSource settlements) {
         return reserveCompactionPublication(admission, settlements, true);
+    }
+
+    @Override
+    public LanceCompactionAuthority.FinalPublication openPublicationObjects(
+            LanceCompactionAuthority.Admission admission, CompactionMaintenance.SettlementSource settlements) {
+        var reservation = reserveVerifiedPublication(admission, settlements);
+        var expected = currentOwner.apply(reservation.executionId());
+        var startedAt = transaction(connection -> {
+            var original = requireOriginalCompactionSource(connection, admission, expected);
+            requireFinalCompactionReservation(connection, reservation, expected, original);
+            try (var query = connection.prepareStatement(
+                    "SELECT started_at FROM table_control_maintenance_run WHERE run_id=?")) {
+                query.setObject(1, admission.plan().run().runId());
+                try (var row = query.executeQuery()) {
+                    if (!row.next()) throw new IllegalStateException("Original maintenance run is absent");
+                    return row.getObject(1, java.time.OffsetDateTime.class).toInstant();
+                }
+            }
+        });
+        var scope = new CatalogObjectMembership.Scope(reservation.exactRevisionScopeSha256(),
+                reservation.base().datasetUri());
+        var objects = new JdbcMaintenanceObjectSlots(admission, reservation, scope,
+                new JdbcMaintenanceObjectSlots.Transactions() {
+                    @Override
+                    public <T> T run(JdbcMaintenanceObjectSlots.Operation<T> operation) {
+                        return transaction(connection -> {
+                            var original = requireOriginalCompactionSource(connection, admission, expected);
+                            requireFinalCompactionReservation(connection, reservation, expected, original);
+                            return operation.run(connection);
+                        });
+                    }
+                });
+        objects.requireActive();
+        return new LanceCompactionAuthority.FinalPublication(reservation, startedAt, objects);
+    }
+
+    private void requireFinalCompactionReservation(Connection connection, SourcePublicationReservation reservation,
+            ExecutionAnchor expected, SourceSnapshot original) throws SQLException {
+        if (!requireExistingCompactionReservation(connection, reservation, expected)
+                || !sameReference(original.reference(), reservation.baseSnapshot().orElseThrow())
+                || !originalCompactionScope(connection, original).namespaceId()
+                        .equals(reservation.exactRevisionScopeSha256())) {
+            throw new IllegalStateException("Final metadata must retain its original complete maintenance reservation");
+        }
+        String state = requireReservation(connection, reservation, false);
+        if (!"PREPARING".equals(state) && !"PREPARED".equals(state)) {
+            throw new IllegalStateException("Final metadata crossed its original publication barrier");
+        }
+        requireScopedReservation(connection, reservation);
     }
 
     private SourcePublicationReservation reserveCompactionPublication(LanceCompactionAuthority.Admission admission,

@@ -387,6 +387,7 @@ jobs:
                        IndependentLancePartitionDatasetE2ETest IndependentMaterializedDatasetE2ETest \
                        IndependentManagedBlobPublicationE2ETest \
                        IndependentStageStoragePilotE2ETest \
+                       NativeIcebergSortedCompactionIntegrationTest \
                        LocalGovernedFileSqlE2ETest; do
             file_backend=s3
             if [[ "$suite" == LocalGovernedFileSqlE2ETest ]]; then file_backend=local; fi

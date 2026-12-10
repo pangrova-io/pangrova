@@ -96,7 +96,8 @@ public interface GenerationJobStore {
             org.pangrova.execution.api.ownership.ExecutionAnchor executionAnchor, long ownerEpoch,
             Duration leaseDuration, Instant now);
 
-    boolean renewPage(GenerationLease lease, Duration leaseDuration, Instant now);
+    /** Returns the original persisted expiry, or empty when the exact lease was not renewed. */
+    Optional<Instant> renewPage(GenerationLease lease, Duration leaseDuration, Instant now);
 
     /** Commits one validated Native report and atomically advances the all-pages barrier. */
     boolean completePage(GenerationPageCompletion completion);

@@ -156,6 +156,11 @@ class JdbcLanceCompactionReservationIntegrationTest {
 
     static void verifyPhysicalSlots(DataSource source, Path directory, List<Path> physicalData, Path sdkResult,
             Enroller enroller) throws Exception {
+        verifyPhysicalSlots(source, directory, physicalData, sdkResult, null, null, enroller);
+    }
+
+    static void verifyPhysicalSlots(DataSource source, Path directory, List<Path> physicalData, Path sdkResult,
+            Path finalManifest, Path finalTransaction, Enroller enroller) throws Exception {
         var providerDirectory = Files.createDirectory(directory.resolve("stage-provider"));
         try (var fixture = new S3VersionedMultipartFixture(providerDirectory, "bucket", "");
                 var ignored = fixture.trustInIsolatedJvm();
@@ -242,7 +247,71 @@ class JdbcLanceCompactionReservationIntegrationTest {
             assertThat(reservation.base().version()).isEqualTo(2);
             assertThat(catalog.load(KEY).orElseThrow().version()).isEqualTo(2);
             verifyPhysicalRows(source, stage, verified, reservation);
+            verifyFinalMetadata(source, owner, admission, results, reservation, accessor, location, directory,
+                    finalManifest, finalTransaction);
         }
+    }
+
+    private static void verifyFinalMetadata(DataSource source, ExecutionAnchor owner,
+            LanceCompactionAuthority.Admission admission, CompactionMaintenance.SettlementSource results,
+            SourcePublicationReservation reservation, ObjectStoreAccessor accessor, ObjectLocation location,
+            Path directory, Path manifest, Path transaction) throws Exception {
+        var publication = catalog(source, owner).openPublicationObjects(admission, results);
+        assertThat(publication.reservation().fingerprint()).isEqualTo(reservation.fingerprint());
+        assertThat(publication.transactionId()).isEqualTo(admission.plan().run().runId());
+        if (manifest == null) {
+            manifest = directory.resolve("final-manifest-fixture");
+            Files.writeString(manifest, "ordinary candidate metadata fixture");
+        }
+        if (transaction == null) {
+            transaction = directory.resolve("final-transaction-fixture");
+            Files.writeString(transaction, "ordinary candidate transaction fixture");
+        }
+        var inventory = List.of(finalOutput(manifest, reservation.manifestRelativePath()),
+                finalOutput(transaction, LanceCompactionAuthority.transactionRelativePath(reservation)));
+        var outputs = inventory.stream().map(PhysicalOutput::output).toList();
+        var slots = publication.objects().reserveAll(outputs);
+        assertThat(slots).hasSize(2);
+        for (var slot : slots) {
+            var file = inventory.stream().filter(value -> value.output().equals(slot.slot().output()))
+                    .findFirst().orElseThrow();
+            try (var input = java.nio.channels.FileChannel.open(file.path(), StandardOpenOption.READ)) {
+                var verified = ReservedObjectTransfer.submitPrepared(accessor, location,
+                        file.output().uri().substring(ROOT.length() + 1),
+                        new StageTransfer(publication.objects(), slot.slot()), input, "application/octet-stream");
+                assertThat(verified.sha256()).isEqualTo(file.output().sha256());
+            }
+        }
+        var exact = publication.objects().verifiedOutputs();
+        var replay = catalog(source, owner).openPublicationObjects(admission, results);
+        assertThat(replay.transactionId()).isEqualTo(publication.transactionId());
+        assertThat(replay.startedAt()).isEqualTo(publication.startedAt());
+        assertThat(replay.reservation().fingerprint()).isEqualTo(reservation.fingerprint());
+        assertThat(replay.objects().reserveAll(outputs)).allSatisfy(row ->
+                assertThat(row.state().name()).isEqualTo("VERIFIED"));
+        assertThat(replay.objects().verifiedOutputs()).containsExactlyElementsOf(exact);
+        try (var freshStores = new S3ObjectStoreAccessorProvider(
+                StaticCredentialsProvider.create(AwsBasicCredentials.create("fixture", "fixture")))) {
+            var fresh = freshStores.accessor(location.profile());
+            for (var object : exact) verifyReopenedBytes(fresh, location, object);
+        }
+        assertThat(catalog(source, owner).load(KEY).orElseThrow().version()).isEqualTo(2);
+        try (var c = source.getConnection(); var query = c.prepareStatement("""
+                SELECT count(*) FROM iceberg_object_owners o JOIN write_commit_reserved_objects s USING(fingerprint)
+                WHERE o.maintenance_publication_fingerprint=? AND o.maintenance_issuance_event IS NULL
+                    AND s.state='VERIFIED'
+                """)) {
+            query.setString(1, reservation.fingerprint());
+            try (var row = query.executeQuery()) {
+                assertThat(row.next()).isTrue();
+                assertThat(row.getInt(1)).isEqualTo(2);
+            }
+        }
+    }
+
+    private static PhysicalOutput finalOutput(Path file, String relative) throws Exception {
+        return new PhysicalOutput(file, new MaintenanceStageObjectAuthority.Output(
+                ROOT + "/" + relative, Files.size(file), contentDigest(file)));
     }
 
     private static void verifyReopenedBytes(ObjectStoreAccessor store, ObjectLocation location,

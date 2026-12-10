@@ -55,6 +55,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -72,7 +73,11 @@ class NativeIcebergSortedCompactionIntegrationTest {
     private static final int ROWS = 384;
     private static final Schema SCHEMA = new Schema(
             Types.NestedField.required(1, "id", Types.LongType.get()),
-            Types.NestedField.optional(2, "label", Types.StringType.get()));
+            Types.NestedField.optional(2, "label", Types.StringType.get()),
+            Types.NestedField.optional(3, "uuid_key", Types.UUIDType.get()),
+            Types.NestedField.optional(4, "nested", Types.StructType.of(
+                    Types.NestedField.required(5, "event_id", Types.LongType.get()),
+                    Types.NestedField.optional(6, "label", Types.StringType.get()))));
     private static final CompactionWorkerResources.NativeSortBudget NATIVE =
             new CompactionWorkerResources.NativeSortBudget(4 * MIB, 32 * MIB, 0, 64 * MIB, 1);
 
@@ -89,7 +94,7 @@ class NativeIcebergSortedCompactionIntegrationTest {
                     PartitionSpec.unpartitioned(), Map.of("format-version", "2",
                             TableProperties.DEFAULT_FILE_FORMAT, "parquet"));
             table.replaceSortOrder().asc(Expressions.truncate("label", 1), NullOrder.NULLS_FIRST)
-                    .desc("id", NullOrder.NULLS_LAST).commit();
+                    .asc("uuid_key", NullOrder.NULLS_LAST).desc("id", NullOrder.NULLS_LAST).commit();
             append(table, 0, ROWS / 2);
             append(table, ROWS / 2, ROWS);
             long snapshot = table.currentSnapshot().snapshotId();
@@ -137,7 +142,7 @@ class NativeIcebergSortedCompactionIntegrationTest {
             var table = catalog.createTable(TableIdentifier.of("native_iceberg_sort", "rows"), SCHEMA,
                     PartitionSpec.unpartitioned(), Map.of("format-version", "2"));
             table.replaceSortOrder().asc(Expressions.truncate("label", 1), NullOrder.NULLS_FIRST)
-                    .desc("id", NullOrder.NULLS_LAST).commit();
+                    .asc("uuid_key", NullOrder.NULLS_LAST).desc("id", NullOrder.NULLS_LAST).commit();
             append(table, 0, 3);
             append(table, 3, 6);
             long snapshot = table.currentSnapshot().snapshotId();
@@ -236,18 +241,22 @@ class NativeIcebergSortedCompactionIntegrationTest {
                     file.format(), table.schema(), 0, file.fileSizeInBytes())) {
                 rows.forEach(row -> {
                     long id = (Long) row.getField("id");
-                    assertThat(row.getField("label")).isEqualTo(label(Math.toIntExact(id - 9_007_199_254_740_993L)));
+                    int ordinal = Math.toIntExact(id - 9_007_199_254_740_993L);
+                    assertThat(row.getField("label")).isEqualTo(label(ordinal));
+                    assertThat(row.getField("uuid_key")).isEqualTo(uuid(ordinal));
+                    assertThat(row.getField("nested")).isEqualTo(nested(table.schema(), ordinal));
                     observed.add(id);
                 });
             }
         }
-        List<Long> expected = new ArrayList<>();
-        // Independent simple oracle: null, 'a', then Chinese prefix; descending exact INT64 within each group.
-        for (int group = 0; group < 3; group++) {
-            for (int i = ROWS - 1; i >= 0; i--) {
-                if (i % 3 == group) expected.add(9_007_199_254_740_993L + i);
-            }
-        }
+        // Independent simple oracle: null/'a'/Chinese prefix, signed UUID
+        // halves with NULLS LAST, then descending exact INT64 identity.
+        var cmp = Comparator.<Integer>comparingInt(i -> i % 3)
+                .thenComparing(NativeIcebergSortedCompactionIntegrationTest::uuid,
+                        Comparator.nullsLast(Comparator.naturalOrder()))
+                .thenComparing(Comparator.reverseOrder());
+        var expected = java.util.stream.IntStream.range(0, ROWS).boxed().sorted(cmp)
+                .map(i -> 9_007_199_254_740_993L + i).toList();
         assertThat(observed).containsExactlyElementsOf(expected);
         assertThat(table.currentSnapshot().snapshotId()).isEqualTo(snapshot);
     }
@@ -261,10 +270,26 @@ class NativeIcebergSortedCompactionIntegrationTest {
                 var row = GenericRecord.create(table.schema());
                 row.setField("id", 9_007_199_254_740_993L + i);
                 row.setField("label", label(i));
+                row.setField("uuid_key", uuid(i));
+                row.setField("nested", nested(table.schema(), i));
                 writer.write(row);
             }
         }
         table.newAppend().appendFile(writer.toDataFile()).commit();
+    }
+
+    private static GenericRecord nested(Schema schema, int ordinal) {
+        if (ordinal % 5 == 0) return null;
+        var row = GenericRecord.create(schema.findType("nested").asStructType());
+        row.setField("event_id", 9_007_199_254_740_993L + ordinal);
+        row.setField("label", label(ordinal));
+        return row;
+    }
+
+    private static UUID uuid(int ordinal) {
+        if (ordinal % 7 == 0) return null;
+        long[] halves = {Long.MIN_VALUE, -1L, 0L, Long.MAX_VALUE};
+        return new UUID(halves[ordinal % 4], halves[(ordinal / 4) % 4]);
     }
 
     private static String label(int ordinal) {

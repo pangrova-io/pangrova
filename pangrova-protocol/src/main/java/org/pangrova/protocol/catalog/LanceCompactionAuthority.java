@@ -9,6 +9,7 @@ import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.connector.api.metadata.table.TableVersionToken;
 
+import java.time.Instant;
 import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.Objects;
@@ -32,6 +33,30 @@ public interface LanceCompactionAuthority {
     /** Candidate reservation only after every original settled stage has its exact physical result and receipts. */
     SourcePublicationReservation reserveVerifiedPublication(Admission admission,
             CompactionMaintenance.SettlementSource settlements);
+
+    long MAX_FINAL_METADATA_BYTES = 8L * 1024 * 1024;
+
+    /** The same original complete maintenance run owns the two frozen final SDK metadata objects. */
+    FinalPublication openPublicationObjects(Admission admission, CompactionMaintenance.SettlementSource settlements);
+
+    /** No provider or SDK permission is conveyed; this is only the original bounded physical receipt session. */
+    record FinalPublication(SourcePublicationReservation reservation, Instant startedAt,
+            MaintenanceStageObjectAuthority.Session objects) {
+        public FinalPublication {
+            Objects.requireNonNull(reservation);
+            Objects.requireNonNull(startedAt);
+            Objects.requireNonNull(objects);
+            UUID.fromString(reservation.executionId());
+        }
+
+        /** One immutable publication per original run; the complete settlement fingerprint remains the SDK tag. */
+        public UUID transactionId() { return UUID.fromString(reservation.executionId()); }
+    }
+
+    static String transactionRelativePath(SourcePublicationReservation reservation) {
+        return "_transactions/" + reservation.base().version() + "-"
+                + UUID.fromString(reservation.executionId()) + ".txn";
+    }
 
     /** Private format metadata path, shared with the Native ordinary rewrite stage result. */
     static String stageResultUri(String tableRoot, UUID originalAttempt) {

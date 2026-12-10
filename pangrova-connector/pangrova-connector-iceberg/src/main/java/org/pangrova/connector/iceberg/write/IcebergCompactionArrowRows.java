@@ -9,6 +9,7 @@ import org.apache.iceberg.NullOrder;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.SortDirection;
 import org.apache.iceberg.SortKey;
+import org.apache.iceberg.StructLike;
 import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.data.GenericDataUtil;
@@ -17,7 +18,7 @@ import org.apache.iceberg.data.InternalRecordWrapper;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
-import org.pangrova.batch.arrow.ArrowScalarWriter;
+import org.pangrova.batch.arrow.ArrowValueWriter;
 import org.pangrova.batch.arrow.ColumnarBatch;
 import org.pangrova.protocol.maintenance.CompactionWorkerResources.NativeSortBudget;
 import org.pangrova.protocol.maintenance.CompactionWorkerResources.NativeSortKey;
@@ -28,6 +29,7 @@ import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.function.Consumer;
 
@@ -40,6 +42,7 @@ final class IcebergCompactionArrowRows implements AutoCloseable {
     private static final int MAX_BATCH_ROWS = 4_096;
     private static final long MAX_BATCH_BYTES = 8L * 1024 * 1024;
     private static final long CELL_OVERHEAD = 32;
+    private static final int MAX_FIELD_DEPTH = 64;
 
     private final Table table;
     private final Schema schema;
@@ -70,7 +73,7 @@ final class IcebergCompactionArrowRows implements AutoCloseable {
         var fields = new ArrayList<Field>();
         for (int i = 0; i < types.size(); i++) {
             var column = schema.columns().get(i);
-            fields.add(field("payload_" + i, column.isOptional(), wireType(column.type(), false)));
+            fields.add(wireField("payload_" + i, column.isOptional(), column.type()));
         }
         var keys = new ArrayList<NativeSortKey>();
         var projectedTypes = new ArrayList<Type>();
@@ -80,13 +83,14 @@ final class IcebergCompactionArrowRows implements AutoCloseable {
                     sort.nullOrder() == NullOrder.NULLS_FIRST));
             // Transforms operate on the SDK's own internal primitive values,
             // including null propagation and temporal/bucket/truncate semantics.
-            fields.add(field("key_" + projectedTypes.size(), true, wireType(type, true)));
+            fields.add(wireField("key_" + projectedTypes.size(), true, type));
             projectedTypes.add(type);
         }
         this.keyTypes = List.copyOf(projectedTypes);
         int ordinal = fields.size();
         fields.add(field("physical_ordinal", false, new ArrowType.Int(64, true)));
-        this.rowBytes = Math.multiplyExact(CELL_OVERHEAD, fields.size());
+        this.rowBytes = Math.multiplyExact(CELL_OVERHEAD,
+                fields.stream().mapToLong(IcebergCompactionArrowRows::cells).reduce(0L, Math::addExact));
         // Leave room in the original allowance for Arrow capacity rounding,
         // C Data structures and the Native owned copy; no second allocation owner.
         long bytes = Math.min(MAX_BATCH_BYTES, Math.min(budget.hostArrowBytes() / 2,
@@ -106,17 +110,36 @@ final class IcebergCompactionArrowRows implements AutoCloseable {
         return new Field(name, new FieldType(nullable, type, null), List.of());
     }
 
-    private static ArrowType wireType(Type type, boolean key) {
+    private static Field wireField(String name, boolean nullable, Type type) {
+        return wireField(name, nullable, type, 0);
+    }
+
+    private static Field wireField(String name, boolean nullable, Type type, int depth) {
+        if (depth > MAX_FIELD_DEPTH) {
+            throw new UnsupportedOperationException("Iceberg Native sort field exceeds the canonical Arrow depth");
+        }
+        if (type.isStructType()) {
+            var children = new ArrayList<Field>();
+            for (var child : type.asStructType().fields()) {
+                children.add(wireField("field_" + children.size(), child.isOptional(), child.type(), depth + 1));
+            }
+            return new Field(name, new FieldType(nullable, ArrowType.Struct.INSTANCE, null), children);
+        }
+        return field(name, nullable, wireType(type));
+    }
+
+    private static long cells(Field field) {
+        return Math.addExact(1L, field.getChildren().stream().mapToLong(IcebergCompactionArrowRows::cells)
+                .reduce(0L, Math::addExact));
+    }
+
+    private static ArrowType wireType(Type type) {
         return switch (type.typeId()) {
             case BOOLEAN -> new ArrowType.Bool();
             case INTEGER, DATE, FLOAT -> new ArrowType.Int(32, true);
             case LONG, TIME, TIMESTAMP, TIMESTAMP_NANO, DOUBLE -> new ArrowType.Int(64, true);
             case STRING -> new ArrowType.Utf8();
-            case BINARY, FIXED -> new ArrowType.Binary();
-            case UUID -> {
-                if (key) throw new UnsupportedOperationException("UUID sort keys require an exact comparator cohort");
-                yield new ArrowType.Binary();
-            }
+            case BINARY, FIXED, UUID -> new ArrowType.Binary();
             case DECIMAL -> {
                 var decimal = (Types.DecimalType) type;
                 yield new ArrowType.Decimal(decimal.precision(), decimal.scale(), 128);
@@ -130,7 +153,7 @@ final class IcebergCompactionArrowRows implements AutoCloseable {
     synchronized boolean next(VectorSchemaRoot batch) {
         requireLayout(batch);
         active.run();
-        var writers = batch.getFieldVectors().stream().map(ArrowScalarWriter::forVector).toList();
+        var writers = batch.getFieldVectors().stream().map(ArrowValueWriter::forVector).toList();
         int rows = 0;
         long bytes = 0;
         while (rows < layout.maxBatchRows()) {
@@ -217,6 +240,15 @@ final class IcebergCompactionArrowRows implements AutoCloseable {
                 long bits = key ? Double.doubleToLongBits((Double) value) : Double.doubleToRawLongBits((Double) value);
                 yield key && bits < 0 ? bits ^ Long.MAX_VALUE : bits;
             }
+            case STRUCT -> {
+                var struct = (StructLike) value;
+                var fields = type.asStructType().fields();
+                var result = new ArrayList<Object>(fields.size());
+                for (int i = 0; i < fields.size(); i++) {
+                    result.add(wireValue(fields.get(i).type(), struct.get(i, Object.class), false));
+                }
+                yield result;
+            }
             case STRING -> value.toString();
             case FIXED, BINARY -> {
                 var buffer = ((ByteBuffer) value).duplicate();
@@ -226,8 +258,13 @@ final class IcebergCompactionArrowRows implements AutoCloseable {
             }
             case UUID -> {
                 var uuid = (UUID) value;
-                yield ByteBuffer.allocate(16).putLong(uuid.getMostSignificantBits())
-                        .putLong(uuid.getLeastSignificantBits()).array();
+                // Iceberg 1.12 compares UUID with Java's signed high and low
+                // halves. The sorted wire uses unsigned byte order, so flip
+                // each key half's sign bit; the payload stays canonical.
+                long high = uuid.getMostSignificantBits();
+                long low = uuid.getLeastSignificantBits();
+                yield ByteBuffer.allocate(16).putLong(key ? high ^ Long.MIN_VALUE : high)
+                        .putLong(key ? low ^ Long.MIN_VALUE : low).array();
             }
             default -> value;
         };
@@ -235,11 +272,19 @@ final class IcebergCompactionArrowRows implements AutoCloseable {
 
     private long rowSize(Object[] row) {
         long bytes = rowBytes;
-        for (Object value : row) {
-            if (value instanceof byte[] binary) bytes = Math.addExact(bytes, binary.length);
-            if (value instanceof String string) bytes = Math.addExact(bytes, 4L * string.length());
-        }
+        for (Object value : row) bytes = Math.addExact(bytes, variableBytes(value));
         return bytes;
+    }
+
+    private static long variableBytes(Object value) {
+        if (value instanceof byte[] binary) return binary.length;
+        if (value instanceof String string) return 4L * string.length();
+        if (value instanceof List<?> fields) {
+            long bytes = 0;
+            for (Object field : fields) bytes = Math.addExact(bytes, variableBytes(field));
+            return bytes;
+        }
+        return 0;
     }
 
     /** Decodes sorted batches synchronously into the existing official rolling writer. */
@@ -273,6 +318,15 @@ final class IcebergCompactionArrowRows implements AutoCloseable {
     private static Object sdkValue(Type type, Object value) {
         if (value == null) return null;
         return switch (type.typeId()) {
+            case STRUCT -> {
+                var fields = type.asStructType().fields();
+                var values = (Map<?, ?>) value;
+                var result = GenericRecord.create(type.asStructType());
+                for (int i = 0; i < fields.size(); i++) {
+                    result.set(i, sdkValue(fields.get(i).type(), values.get("field_" + i)));
+                }
+                yield result;
+            }
             case FLOAT -> Float.intBitsToFloat((Integer) value);
             case DOUBLE -> Double.longBitsToDouble((Long) value);
             case UUID -> {

@@ -517,7 +517,7 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
         if (now.isBefore(renewAt)) {
             return;
         }
-        boolean renewed;
+        Optional<Instant> renewed;
         try {
             renewed = store.renewPage(attempt.lease, leaseDuration, now);
         } catch (RuntimeException unavailableOrRevoked) {
@@ -525,10 +525,10 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
                 cancelRevokedJob(attempt.lease, unavailableOrRevoked.getMessage(), now);
             }
             LOG.warn("event=artifact_renewal_denied taskId={} reason={}", taskId, unavailableOrRevoked.getMessage());
-            renewed = false;
+            renewed = Optional.empty();
         }
-        if (renewed) {
-            attempt.expiresAt = now.plus(leaseDuration);
+        if (renewed.isPresent()) {
+            attempt.expiresAt = renewed.orElseThrow();
         } else {
             attempt.cancelling = true;
             cancelActiveTask(taskId, attempt);

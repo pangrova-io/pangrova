@@ -36,6 +36,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 
+import static org.pangrova.persistence.jdbc.operation.JdbcOperations.getInstant;
 import static org.pangrova.persistence.jdbc.operation.JdbcOperations.setInstant;
 import static org.pangrova.persistence.generation.postgresql.job.PostgresGenerationPageSelection.findPage;
 import static org.pangrova.persistence.generation.postgresql.job.PostgresGenerationPageSelection.selectClaimablePage;
@@ -390,7 +391,7 @@ public final class PostgresGenerationJobStore extends PostgresGenerationJobStore
     }
 
     @Override
-    public boolean renewPage(
+    public Optional<Instant> renewPage(
             GenerationLease lease, Duration leaseDuration, Instant now) {
         Objects.requireNonNull(lease, "lease must not be null");
         requirePositiveDuration(leaseDuration);
@@ -402,12 +403,15 @@ public final class PostgresGenerationJobStore extends PostgresGenerationJobStore
                 "UPDATE artifact_build_pages SET lease_expires_at=?, updated_at=? "
                         + "WHERE tenant_id=? AND job_id=? AND page_id=? AND state='LEASED' "
                         + "AND fencing_token=? AND lease_owner=? AND owner_epoch=? "
-                        + "AND lease_expires_at>=?")) {
+                        + "AND lease_expires_at>=? RETURNING lease_expires_at")) {
                 setInstant(statement, 1, now.plus(leaseDuration));
                 setInstant(statement, 2, now);
                 bindLeaseIdentity(statement, 3, lease);
                 setInstant(statement, 9, now);
-                return statement.executeUpdate() == 1;
+                try (ResultSet result = statement.executeQuery()) {
+                    // Retain PostgreSQL's actual timestamp, not the JVM's requested nanosecond expiry.
+                    return result.next() ? Optional.of(getInstant(result, 1)) : Optional.empty();
+                }
             }
         });
     }

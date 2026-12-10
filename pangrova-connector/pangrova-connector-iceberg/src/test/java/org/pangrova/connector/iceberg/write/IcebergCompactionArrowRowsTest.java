@@ -26,8 +26,8 @@ import org.apache.iceberg.parquet.Parquet;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.EnumSource;
-import org.pangrova.batch.arrow.ArrowScalarWriter;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.pangrova.batch.arrow.ArrowValueWriter;
 import org.pangrova.batch.arrow.ColumnarBatch;
 import org.pangrova.connector.iceberg.HadoopTestGuard;
 import org.pangrova.connector.iceberg.read.IcebergDataFileReader;
@@ -60,8 +60,9 @@ class IcebergCompactionArrowRowsTest {
     @TempDir Path warehouse;
 
     @ParameterizedTest
-    @EnumSource(value = FileFormat.class, names = {"PARQUET", "ORC"})
-    void exactSdkSourceAndRollingSinkPreserveEveryScalarAndTransformedKey(FileFormat format) throws IOException {
+    @CsvSource({"PARQUET,false", "ORC,false", "PARQUET,true", "ORC,true"})
+    void exactSdkSourceAndRollingSinkPreserveEveryScalarAndTransformedKey(FileFormat format, boolean uuidOrder)
+            throws IOException {
         HadoopTestGuard.assumeHadoopCompatible();
         try (var catalog = new HadoopCatalog(new Configuration(), warehouse.toString());
                 var allocator = new RootAllocator(HOST_BYTES)) {
@@ -69,11 +70,15 @@ class IcebergCompactionArrowRowsTest {
             var table = catalog.createTable(TableIdentifier.of("native_sort", "rows"), schema(format),
                     PartitionSpec.unpartitioned(), Map.of("format-version", format == FileFormat.PARQUET ? "3" : "2",
                             TableProperties.DEFAULT_FILE_FORMAT, format.name()));
-            table.replaceSortOrder().asc(Expressions.truncate("name", 1), NullOrder.NULLS_FIRST)
-                    .desc(Expressions.bucket("id", 4), NullOrder.NULLS_LAST)
-                    .asc(Expressions.day("event_time"), NullOrder.NULLS_LAST)
-                    .desc("score", NullOrder.NULLS_FIRST).asc("amount", NullOrder.NULLS_LAST)
-                    .asc("binary_value", NullOrder.NULLS_LAST).commit();
+            if (uuidOrder) {
+                table.replaceSortOrder().asc("uuid_value", NullOrder.NULLS_FIRST).commit();
+            } else {
+                table.replaceSortOrder().asc(Expressions.truncate("name", 1), NullOrder.NULLS_FIRST)
+                        .desc(Expressions.bucket("id", 4), NullOrder.NULLS_LAST)
+                        .asc(Expressions.day("nested.event_time"), NullOrder.NULLS_LAST)
+                        .desc("score", NullOrder.NULLS_FIRST).asc("amount", NullOrder.NULLS_LAST)
+                        .asc("binary_value", NullOrder.NULLS_LAST).commit();
+            }
             append(table, format, 0, ROWS / 2);
             append(table, format, ROWS / 2, ROWS);
             long before = table.currentSnapshot().snapshotId();
@@ -173,19 +178,28 @@ class IcebergCompactionArrowRowsTest {
             List<List<Object>> source, IcebergRollingDataFiles sink) {
         for (int offset = 0; offset < source.size(); offset += 8) {
             try (var batch = VectorSchemaRoot.create(transfer.layout().schema(), allocator)) {
-                var writers = batch.getFieldVectors().stream().map(ArrowScalarWriter::forVector).toList();
+                var writers = batch.getFieldVectors().stream().map(ArrowValueWriter::forVector).toList();
                 batch.getFieldVectors().forEach(vector -> vector.setInitialCapacity(8));
                 batch.allocateNew();
                 int rows = Math.min(8, source.size() - offset);
                 for (int i = 0; i < rows; i++) {
                     var row = source.get(offset + i);
-                    for (int col = 0; col < writers.size(); col++) writers.get(col).write(i, row.get(col));
+                    for (int col = 0; col < writers.size(); col++) {
+                        writers.get(col).write(i, orderedWire(batch.getSchema().getFields().get(col), row.get(col)));
+                    }
                 }
                 batch.setRowCount(rows);
                 transfer.consume(batch, sink::write);
             }
             assertThat(allocator.getAllocatedMemory()).isZero();
         }
+    }
+
+    private static Object orderedWire(org.apache.arrow.vector.types.pojo.Field field, Object value) {
+        if (value instanceof Map<?, ?> values) {
+            return field.getChildren().stream().map(child -> orderedWire(child, values.get(child.getName()))).toList();
+        }
+        return value;
     }
 
     private static int compareWire(NativeSortLayout layout, List<Object> left, List<Object> right) {
@@ -237,7 +251,13 @@ class IcebergCompactionArrowRowsTest {
                 Types.NestedField.optional(10, "date_value", Types.DateType.get()),
                 Types.NestedField.optional(11, "float_value", Types.FloatType.get()),
                 Types.NestedField.optional(12, "flag", Types.BooleanType.get()),
-                Types.NestedField.optional(13, "small", Types.IntegerType.get())));
+                Types.NestedField.optional(13, "small", Types.IntegerType.get()),
+                Types.NestedField.optional(17, "nested", Types.StructType.of(
+                        Types.NestedField.required(18, "event_id", Types.LongType.get()),
+                        Types.NestedField.optional(19, "event_time", Types.TimestampType.withoutZone()),
+                        Types.NestedField.optional(20, "detail", Types.StructType.of(
+                                Types.NestedField.required(21, "description", Types.StringType.get())))))));
+
         if (format == FileFormat.PARQUET) {
             columns.add(Types.NestedField.optional(14, "time_value", Types.TimeType.get()));
             columns.add(Types.NestedField.optional(15, "nano", Types.TimestampNanoType.withoutZone()));
@@ -274,11 +294,23 @@ class IcebergCompactionArrowRowsTest {
             row.setField("zoned", PRE_EPOCH.plusSeconds(i).atOffset(ZoneOffset.ofHours(8)));
             row.setField("binary_value", ByteBuffer.wrap(new byte[] {(byte) (i % 4 * 64), 0, 3}));
             row.setField("fixed_value", new byte[] {(byte) i, (byte) 0x80, 0});
-            row.setField("uuid_value", new UUID(-12345L, i));
+            long[] uuidHalves = {Long.MIN_VALUE, -1L, 0L, Long.MAX_VALUE};
+            row.setField("uuid_value", new UUID(uuidHalves[i % 4], uuidHalves[(i / 4) % 4]));
             row.setField("date_value", LocalDate.of(1900, 2, 3).plusDays(i));
             row.setField("float_value", i % 2 == 0 ? -0.0f : Float.NaN);
             row.setField("flag", i % 2 == 0);
             row.setField("small", Integer.MIN_VALUE + i);
+            if (i % 3 != 0) {
+                var nested = GenericRecord.create(schema.findType("nested").asStructType());
+                nested.setField("event_id", 9_007_199_254_740_993L + i);
+                if (i % 5 != 0) nested.setField("event_time", PRE_EPOCH.plusDays(i % 3));
+                if (i % 4 != 0) {
+                    var detail = GenericRecord.create(schema.findType("nested.detail").asStructType());
+                    detail.setField("description", "嵌套😀" + i);
+                    nested.setField("detail", detail);
+                }
+                row.setField("nested", nested);
+            }
             if (format == FileFormat.PARQUET) {
                 row.setField("time_value", LocalTime.of(23, 59, 59, 999_999_000));
                 row.setField("nano", PRE_EPOCH.withNano(999_999_999));

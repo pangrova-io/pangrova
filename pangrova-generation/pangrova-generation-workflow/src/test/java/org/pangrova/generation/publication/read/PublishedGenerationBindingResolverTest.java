@@ -417,7 +417,7 @@ class PublishedGenerationBindingResolverTest {
         @Override public Optional<GenerationLease> claimNextPage(
                 String tenantId, String jobId, org.pangrova.execution.api.ownership.ExecutionAnchor owner,
                 long epoch, Duration duration, Instant now) { throw unsupported(); }
-        @Override public boolean renewPage(GenerationLease lease, Duration duration,
+        @Override public Optional<Instant> renewPage(GenerationLease lease, Duration duration,
                 Instant now) { throw unsupported(); }
         @Override public boolean completePage(
                 org.pangrova.generation.api.page.GenerationPageCompletion completion) {
