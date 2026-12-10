@@ -3,6 +3,8 @@ package org.pangrova.persistence.catalog.postgresql.source;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.compaction.CompactionPlan;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
 
 import java.sql.Connection;
 import java.sql.SQLException;
@@ -52,4 +54,46 @@ final class JdbcCatalogMaintenanceFence {
             }
         }
     }
+    /** Rechecks the original distributed Worker execution owner and finite grant on the same run. */
+    static void requireWorkerCurrent(Connection connection, SourceCatalogDeployment deployment, SourceTableKey key,
+            String principal, CompactionPlan plan, ExecutionAnchor owner) throws SQLException {
+        var run = plan.run();
+        if (!run.runId().toString().equals(owner.executionId())) {
+            throw new SecurityException("Maintenance execution differs from its original Worker run");
+        }
+        requireCurrent(connection, deployment, key, principal, run, true);
+        var budget = plan.budget();
+        try (var query = connection.prepareStatement("""
+                SELECT 1 FROM table_control_maintenance_run WHERE run_id=?
+                  AND details->>'compaction_execution'='WORKER'
+                  AND details->>'compaction_owner_id'=?
+                  AND details->>'compaction_owner_incarnation'=?
+                  AND details->>'compaction_execution_fence'=?
+                  AND details->>'compaction_groups'=?
+                  AND details->>'compaction_references'=?
+                  AND details->>'compaction_input_files'=?
+                  AND details->>'compaction_input_bytes'=?
+                  AND details->>'compaction_working_bytes'=?
+                  AND details->>'compaction_output_files'=?
+                  AND details->>'compaction_output_bytes'=?
+                  AND to_timestamp((details->>'compaction_deadline_ms')::bigint / 1000.0) > clock_timestamp()
+                """)) {
+            int p = 1;
+            query.setObject(p++, run.runId());
+            query.setString(p++, owner.ownerId());
+            query.setString(p++, owner.ownerIncarnation());
+            query.setString(p++, Long.toString(owner.fencingToken()));
+            query.setString(p++, Integer.toString(budget.maxGroupsPerPage()));
+            query.setString(p++, Integer.toString(budget.maxReferenceBytesPerPage()));
+            query.setString(p++, Integer.toString(budget.maxInputFilesPerGroup()));
+            query.setString(p++, Long.toString(budget.maxInputBytesPerGroup()));
+            query.setString(p++, Long.toString(budget.maxWorkingSetBytesPerGroup()));
+            query.setString(p++, Integer.toString(budget.maxOutputFilesPerGroup()));
+            query.setString(p, Long.toString(budget.maxOutputBytesPerGroup()));
+            try (var row = query.executeQuery()) {
+                if (!row.next()) throw new SecurityException("Original maintenance Worker owner or grant differs");
+            }
+        }
+    }
+
 }

@@ -13,6 +13,7 @@ import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.sink.TableWriteImpl;
+import org.pangrova.connector.paimon.enums.PaimonCompactionPlanAlgorithm;
 
 import java.io.IOException;
 import java.nio.file.Path;

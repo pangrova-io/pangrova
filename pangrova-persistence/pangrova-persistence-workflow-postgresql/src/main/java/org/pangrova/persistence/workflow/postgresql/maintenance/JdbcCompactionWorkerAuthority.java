@@ -6,7 +6,7 @@ import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.protocol.v2.TaskReport;
 import org.pangrova.persistence.jdbc.operation.JdbcOperations;
 import org.pangrova.persistence.query.postgresql.state.JdbcTaskIssuanceTransaction;
-import org.pangrova.persistence.table.postgresql.maintenance.CompactionPlanPageCodec;
+import org.pangrova.connector.api.compaction.codec.CompactionPlanPageCodec;
 import org.pangrova.persistence.workflow.api.maintenance.CompactionWorkerTaskAuthority;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
 import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;

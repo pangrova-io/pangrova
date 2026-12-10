@@ -8,6 +8,7 @@ import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.ScanMode;
 import org.pangrova.connector.api.compaction.CompactionPlan;
+import org.pangrova.connector.paimon.enums.PaimonCompactionPlanAlgorithm;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;

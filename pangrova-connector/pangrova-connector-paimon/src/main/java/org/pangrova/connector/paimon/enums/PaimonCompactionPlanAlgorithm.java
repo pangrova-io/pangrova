@@ -1,7 +1,10 @@
-package org.pangrova.connector.paimon;
+package org.pangrova.connector.paimon.enums;
+
+import org.pangrova.common.api.annotation.Internal;
 
 /** Private format plan identity. Only the complete-group algorithm is selected by production factories. */
-enum PaimonCompactionPlanAlgorithm {
+@Internal
+public enum PaimonCompactionPlanAlgorithm {
     COMPLETE_GROUP("pangrova-paimon-compaction-plan-v2"),
     FIXED_SEQUENCE("pangrova-paimon-compaction-plan-v3-fixed-sequence");
 
@@ -11,7 +14,7 @@ enum PaimonCompactionPlanAlgorithm {
         this.domain = domain;
     }
 
-    String domain() {
+    public String domain() {
         return domain;
     }
 }

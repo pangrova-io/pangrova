@@ -538,6 +538,7 @@ artifacts:
       - org.pangrova.connector.api.clustering
       - org.pangrova.connector.api.commit
       - org.pangrova.connector.api.compaction
+      - org.pangrova.connector.api.compaction.codec
       - org.pangrova.connector.api.constants
       - org.pangrova.connector.api.data
       - org.pangrova.connector.api.enums
@@ -573,6 +574,7 @@ artifacts:
       - org.pangrova.connector.api.clustering
       - org.pangrova.connector.api.commit
       - org.pangrova.connector.api.compaction
+      - org.pangrova.connector.api.compaction.codec
       - org.pangrova.connector.api.constants
       - org.pangrova.connector.api.data
       - org.pangrova.connector.api.enums
@@ -2583,6 +2585,7 @@ artifacts:
       pangrova-persistence-query-api: compile
       pangrova-persistence-query-postgresql: compile
       pangrova-persistence-security-postgresql: compile
+      pangrova-persistence-table-postgresql: test
       pangrova-persistence-workflow-api: compile
       pangrova-protocol: compile
       pangrova-query: test
@@ -2619,6 +2622,7 @@ artifacts:
         - pangrova-persistence-query-api
         - pangrova-persistence-query-postgresql
         - pangrova-persistence-security-postgresql
+        - pangrova-persistence-table-postgresql
         - pangrova-protocol
         - pangrova-query
         - pangrova-security-api

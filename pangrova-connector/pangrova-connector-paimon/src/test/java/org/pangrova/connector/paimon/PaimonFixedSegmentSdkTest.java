@@ -25,6 +25,7 @@ import org.pangrova.connector.api.compaction.CompactionPlanPage;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
+import org.pangrova.connector.paimon.enums.PaimonCompactionPlanAlgorithm;
 import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
 
 import java.util.ArrayList;

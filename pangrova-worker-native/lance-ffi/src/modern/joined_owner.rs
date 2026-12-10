@@ -93,6 +93,17 @@ impl Drop for PendingCall<'_> {
 }
 
 impl JoinedReadTask {
+    /// A cursor exporting cached schema/output is still part of this owner.
+    /// A closed or failed task cannot continue merely because no callback is
+    /// required to return the next already-decoded page.
+    #[cfg(all(feature = "official-candidate", feature = "qualification"))]
+    pub(crate) fn require_active(&self) -> object_store::Result<()> {
+        if self.terminal.load(Ordering::Acquire) {
+            return Err(denied("Exact read task is terminal"));
+        }
+        Ok(())
+    }
+
     async fn call<T>(
         &self,
         operation: impl Future<Output = object_store::Result<T>> + Send,

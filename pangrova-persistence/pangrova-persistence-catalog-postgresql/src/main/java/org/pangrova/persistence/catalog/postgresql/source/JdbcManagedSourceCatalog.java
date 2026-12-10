@@ -79,12 +79,15 @@ import java.util.Optional;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import org.pangrova.protocol.catalog.enums.SourceMutationOutputKind;
+import org.pangrova.connector.api.compaction.CompactionMaintenance;
+import org.pangrova.protocol.catalog.LanceCompactionAuthority;
 
 /** Sole metadata authority for managed immutable source manifests and their durable write intents. */
 public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, SourceExactClosureAuthority,
         HostSourceMutationAuthority, LanceBlobStageAuthority,
         org.pangrova.protocol.catalog.PaimonServingCatalog.Provider,
-        org.pangrova.protocol.catalog.PaimonCompactionAuthority.Provider, IcebergCompactionAdmission.Provider {
+        org.pangrova.protocol.catalog.PaimonCompactionAuthority.Provider, IcebergCompactionAdmission.Provider,
+        LanceCompactionAuthority, LanceCompactionAuthority.Provider {
     private static final String HEAD_KEY = "catalog_name=? AND catalog_incarnation=? AND tenant_id=? "
         + "AND schema_name=? AND table_name=?";
     private static final int RESERVATION_GENERATION_PARAMETER = 11;
@@ -127,6 +130,77 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     @Override
     public org.pangrova.protocol.catalog.PaimonCompactionAuthority paimonCompactionAuthority() {
         return new JdbcPaimonCompactionAuthority(dataSource, deployment);
+    }
+
+    @Override
+    public LanceCompactionAuthority lanceCompactionAuthority() {
+        return this;
+    }
+
+    @Override
+    public SourcePublicationReservation reservePublication(LanceCompactionAuthority.Admission admission,
+            CompactionMaintenance.SettlementSource settlements) {
+        Objects.requireNonNull(admission);
+        var plan = admission.plan();
+        var key = admission.source().table().key();
+        String executionId = plan.run().runId().toString();
+        ExecutionAnchor expected = currentOwner.apply(executionId);
+        return transaction(connection -> {
+            AuthorizationTransactionGate.lockPublication(connection);
+            requireExecutionOwner(connection, expected);
+            guard.requireCatalog(connection, key.tenant());
+            if (!"lance".equals(guard.currentDeclaration(connection).provider())) {
+                throw new SecurityException("Expected the original enrolled Lance catalog");
+            }
+            JdbcCatalogMaintenanceFence.requireWorkerCurrent(connection, deployment, key,
+                    admission.principal(), plan, expected);
+            var base = head(connection, key, true);
+            requireBase(base, admission.source().table());
+            JdbcSourceNamespace.requireCurrent(connection, deployment, base.datasetUri());
+            var original = exactSnapshot(connection, base);
+            if (!sameReference(original.reference(), admission.source().reference())) {
+                throw new IllegalStateException("Lance compaction lost its exact accepted source");
+            }
+            JdbcSourceExactClosures.accepted(connection, original.reference()).orElseThrow(
+                    () -> new IllegalStateException("Lance compaction requires original exact closure"));
+            String settled = JdbcLanceCompactionSettlement.requireComplete(connection, plan, settlements);
+            var reservation = mutationReservation(executionId, original, admission.fingerprint(settled));
+            if (!requireExistingCompactionReservation(connection, reservation, expected)) {
+                // Common existing single-version source candidate storage, not the
+                // ordinary write/schema/Blob admission or publication authority.
+                insertMutationReservation(connection, reservation, expected);
+            }
+            String state = requireReservation(connection, reservation, false);
+            if (!"PREPARING".equals(state) && !"PREPARED".equals(state)) {
+                throw new IllegalStateException("Rewrite reservation crossed its source publication barrier");
+            }
+            requireScopedReservation(connection, reservation);
+            JdbcSourceExactClosures.enroll(connection, deployment, reservation);
+            requireExecutionOwner(connection, expected);
+            JdbcCatalogMaintenanceFence.requireWorkerCurrent(connection, deployment, key,
+                    admission.principal(), plan, expected);
+            return reservation;
+        });
+    }
+
+    private static boolean requireExistingCompactionReservation(Connection connection,
+            SourcePublicationReservation reservation, ExecutionAnchor owner) throws SQLException {
+        try (var statement = connection.prepareStatement("""
+                SELECT fingerprint,intent_owner_id,intent_owner_incarnation,intent_owner_token
+                FROM managed_source_publications WHERE execution_id=? FOR UPDATE
+                """)) {
+            statement.setString(1, reservation.executionId());
+            try (var row = statement.executeQuery()) {
+                if (!row.next()) return false;
+                if (!reservation.fingerprint().equals(row.getString(1))
+                        || !owner.ownerId().equals(row.getString(2))
+                        || !owner.ownerIncarnation().equals(row.getString(3))
+                        || owner.fencingToken() != row.getLong(4)) {
+                    throw new IllegalStateException("Original durable Lance compaction reservation differs");
+                }
+                return true;
+            }
+        }
     }
 
     private void requireExecutionOwner(Connection connection, ExecutionAnchor expected) throws SQLException {

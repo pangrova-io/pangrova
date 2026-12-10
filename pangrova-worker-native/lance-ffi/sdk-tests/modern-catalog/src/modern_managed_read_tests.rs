@@ -22,6 +22,8 @@ impl Drop for Isolated {
 fn ordinary_catalog_dataset_reads_original_sdk_partition_and_row_addresses() {
     verify_original_dataset("legacy-dataset", 1, false);
     verify_original_dataset("legacy-deleted-dataset", 2, true);
+    #[cfg(all(feature = "official-candidate", feature = "qualification"))]
+    crate::modern_selected_read_ffi::tests::actual_host_selected_partition_reads_original_values_and_retains_arrow_after_close();
 }
 
 fn verify_original_dataset(name: &str, expected_version: u64, positions_only: bool) {

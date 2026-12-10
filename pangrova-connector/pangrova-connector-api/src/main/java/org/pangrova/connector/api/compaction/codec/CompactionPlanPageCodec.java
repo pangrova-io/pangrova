@@ -1,5 +1,6 @@
-package org.pangrova.persistence.table.postgresql.maintenance;
+package org.pangrova.connector.api.compaction.codec;
 
+import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
@@ -20,6 +21,7 @@ import java.util.UUID;
  * Canonical JSON serialization for compaction plan pages and their components.
  * The codec preserves exact field values for durable persistence and replay.
  */
+@Internal
 public final class CompactionPlanPageCodec {
 
     private CompactionPlanPageCodec() {}

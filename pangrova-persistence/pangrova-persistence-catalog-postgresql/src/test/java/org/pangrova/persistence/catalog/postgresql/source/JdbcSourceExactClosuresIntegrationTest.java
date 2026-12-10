@@ -545,6 +545,10 @@ class JdbcSourceExactClosuresIntegrationTest {
         return createAppend(connection, SCOPE);
     }
 
+    static AcceptedSourceSnapshot createOrdinaryAcceptedAppend(Connection connection, String scope) throws Exception {
+        return createAppend(connection, scope).appended();
+    }
+
     private static Chain createAppend(Connection connection, String scope) throws Exception {
         var firstData = receipt("data/a-initial.lance", "fixture-data-initial", 13, scope);
         var addedData = receipt("data/b-appended.lance", "fixture-data-appended", 17, scope);
