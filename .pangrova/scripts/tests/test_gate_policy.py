@@ -541,9 +541,10 @@ class StructuralPolicyTest(unittest.TestCase):
         self.assertIn('pangrova-shuffle/pangrova-shuffle-service,', dockerfile)
         self.assertIn('shuffle_exec=(pangrova-shuffle/pangrova-shuffle-service/target/'
                       'pangrova-shuffle-service-*-exec.jar)', dockerfile)
-        self.assertIn('cp "${shuffle_exec[0]}" /dist/shuffle/', dockerfile)
+        self.assertIn('cp "${shuffle_exec[0]}" /dist/lib/shuffle/', dockerfile)
         stage = (ROOT / '.pangrova/scripts/stage-production-regression-native.sh').read_text()
-        self.assertIn('docker cp "$native_container:/opt/pangrova/shuffle" "$native_stage/shuffle"', stage)
+        self.assertIn('RUN bin/pangrova-shuffle.sh --help', dockerfile.split('USER pangrova', 1)[1])
+        self.assertIn('mv -- "$native_stage/lib/shuffle" "$native_stage/shuffle"', stage)
         self.assertIn('${#shuffle_jars[@]} -eq 1', stage)
         self.assertIn('lib/worker/classpath.list lib/worker/*.jar shuffle/*.jar', stage)
 
