@@ -38,7 +38,11 @@ final class DebeziumLogicalRows {
         if (temporal != null) {
             return temporal;
         }
-        if (name.isEmpty() && "bytes".equals(schema.path("type").asText())) {
+        // Debezium Bits explicitly declares a bytes schema and a bit-set length.
+        // Retain its encoded bytes, including an empty set; unknown named logical
+        // byte representations must not be interpreted as ordinary binary.
+        if ("bytes".equals(schema.path("type").asText())
+                && (name.isEmpty() || "io.debezium.data.Bits".equals(name))) {
             return binary(value);
         }
         return switch (schema.path("type").asText("")) {

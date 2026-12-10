@@ -42,7 +42,7 @@ import static org.pangrova.coordinator.streaming.CdcCheckpointPublicationIntegra
 import static org.pangrova.coordinator.streaming.CdcCheckpointPublicationIntegrationTest.openCatalog;
 import static org.pangrova.coordinator.streaming.CdcCheckpointPublicationIntegrationTest.verifyRangeMode;
 
-/** Official Canal FlatMessage binary source bytes through the existing durable CDC write chain. */
+/** Official Canal and Debezium binary source bytes through the existing durable CDC write chain. */
 class CdcCanalBinaryPublicationIntegrationTest {
 
     private static final byte[] BINARY = {0, 0x7f, (byte) 0x80, (byte) 0xe9, (byte) 0xff};
@@ -57,7 +57,22 @@ class CdcCanalBinaryPublicationIntegrationTest {
         verifyIceberg((PGSimpleDataSource) MigratedPostgres.create(), warehouse, Optional.empty());
     }
 
+    @Test
+    void officialDebeziumBitsReachPaimonWithExactBytes(@TempDir Path warehouse) throws Exception {
+        verifyPaimon((PGSimpleDataSource) MigratedPostgres.create(), warehouse, Optional.empty(), bitsBatch());
+    }
+
+    @Test
+    void officialDebeziumBitsReachIcebergWithExactBytes(@TempDir Path warehouse) throws Exception {
+        verifyIceberg((PGSimpleDataSource) MigratedPostgres.create(), warehouse, Optional.empty(), bitsBatch());
+    }
+
     static void verifyPaimon(PGSimpleDataSource db, Path warehouse, Optional<String> bootstrap) throws Exception {
+        verifyPaimon(db, warehouse, bootstrap, batch());
+    }
+
+    static void verifyPaimon(PGSimpleDataSource db, Path warehouse, Optional<String> bootstrap,
+            CdcCheckpointPublicationIntegrationTest.RangeFixture batch) throws Exception {
         var options = new org.apache.paimon.options.Options();
         options.setString("warehouse", warehouse.toUri().toString());
         options.setString("metastore", "jdbc");
@@ -83,7 +98,6 @@ class CdcCanalBinaryPublicationIntegrationTest {
                 commit.commit(write.prepareCommit());
             }
             long original = currentPaimonTable(catalog, id).latestSnapshot().orElseThrow().id();
-            var batch = batch();
             var publication = verifyRangeMode(db,
                     new PaimonMetadata(catalog, CATALOG, new PaimonSplitRegistry()),
                     new PaimonMetadata(peer, CATALOG, new PaimonSplitRegistry()),
@@ -127,6 +141,11 @@ class CdcCanalBinaryPublicationIntegrationTest {
     }
 
     static void verifyIceberg(PGSimpleDataSource db, Path warehouse, Optional<String> bootstrap) throws Exception {
+        verifyIceberg(db, warehouse, bootstrap, batch());
+    }
+
+    static void verifyIceberg(PGSimpleDataSource db, Path warehouse, Optional<String> bootstrap,
+            CdcCheckpointPublicationIntegrationTest.RangeFixture batch) throws Exception {
         String name = "cdc-canal-binary-" + UUID.randomUUID();
         try (var catalog = openCatalog(db, warehouse, name); var peer = openCatalog(db, warehouse, name)) {
             catalog.createNamespace(Namespace.of("raw"));
@@ -146,7 +165,6 @@ class CdcCanalBinaryPublicationIntegrationTest {
             }
             table.newAppend().appendFile(writer.toDataFile()).commit();
             long original = catalog.loadTable(id).currentSnapshot().snapshotId();
-            var batch = batch();
             var publication = verifyRangeMode(db, new IcebergMetadata(catalog, CATALOG),
                     new IcebergMetadata(peer, CATALOG), new IcebergPageSinkProvider(peer),
                     new IcebergOutputHandleCodec(), "INSERT", batch,
@@ -197,6 +215,14 @@ class CdcCanalBinaryPublicationIntegrationTest {
         return new CdcCheckpointPublicationIntegrationTest.RangeFixture(List.of(
                 resource("/cdc/canal-binary-2.json"), resource("/cdc/canal-binary-3.json")),
                 List.of(), 2, time, time, Integer.MAX_VALUE, "canal-json");
+    }
+
+    // Generated with released Connect JsonConverter from the declared Debezium Bits schema.
+    static CdcCheckpointPublicationIntegrationTest.RangeFixture bitsBatch() throws IOException {
+        var time = Optional.of(Instant.ofEpochMilli(1700000000000L));
+        return new CdcCheckpointPublicationIntegrationTest.RangeFixture(List.of(
+                resource("/cdc/debezium-bits-2.json"), resource("/cdc/debezium-bits-3.json")),
+                List.of(), 2, time, time, Integer.MAX_VALUE, "debezium-json");
     }
 
     private static String resource(String path) throws IOException {
