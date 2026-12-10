@@ -17,12 +17,11 @@ import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.types.pojo.Schema;
+import org.pangrova.batch.arrow.ArrowScalarWriter;
 import org.pangrova.types.enums.PangrovaType;
 import org.pangrova.types.value.ColumnValue;
 import org.pangrova.types.value.TypedRow;
 
-import java.nio.charset.StandardCharsets;
-import java.time.LocalTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -121,35 +120,34 @@ public final class CoordinatorResultWriter {
         void set(org.apache.arrow.vector.FieldVector vector, int row, Object raw);
     }
 
-    private static final Map<Class<?>, VectorSetter> VECTOR_SETTERS = Map.of(
-            IntVector.class, (v, r, raw) -> ((IntVector) v).setSafe(r, ((Number) raw).intValue()),
-            BigIntVector.class, (v, r, raw) -> ((BigIntVector) v).setSafe(r, ((Number) raw).longValue()),
-            Float8Vector.class, (v, r, raw) -> ((Float8Vector) v).setSafe(r, ((Number) raw).doubleValue()),
-            Float4Vector.class, (v, r, raw) -> ((Float4Vector) v).setSafe(r, ((Number) raw).floatValue()),
-            TimeMicroVector.class, (v, r, raw) -> ((TimeMicroVector) v).setSafe(r, timeMicros((LocalTime) raw)),
-            BitVector.class, (v, r, raw) -> ((BitVector) v).setSafe(r, ((Boolean) raw) ? 1 : 0),
-            VarBinaryVector.class, (v, r, raw) -> ((VarBinaryVector) v).setSafe(r, (byte[]) raw),
-            VarCharVector.class, (v, r, raw) -> ((VarCharVector) v)
-                    .setSafe(r, raw.toString().getBytes(StandardCharsets.UTF_8))
+    // The control-plane result schema retains its currently supported scalar
+    // coercions. Share the physical vector writes, not this inference policy.
+    private static final Map<Class<?>, java.util.function.Function<Object, Object>> RESULT_VALUES = Map.of(
+            IntVector.class, raw -> ((Number) raw).intValue(),
+            BigIntVector.class, raw -> ((Number) raw).longValue(),
+            Float8Vector.class, raw -> ((Number) raw).doubleValue(),
+            Float4Vector.class, raw -> ((Number) raw).floatValue(),
+            TimeMicroVector.class, raw -> raw,
+            BitVector.class, raw -> raw,
+            VarBinaryVector.class, raw -> raw,
+            VarCharVector.class, Object::toString
     );
 
-    private static final VectorSetter FALLBACK_VARCHAR_SETTER =
-            (v, r, raw) -> ((VarCharVector) v).setSafe(r, raw.toString().getBytes(StandardCharsets.UTF_8));
-
-    private static final VectorSetter NULL_SETTER =
-            (v, r, raw) -> v.setNull(r);
+    private static final VectorSetter NULL_SETTER = (v, r, raw) -> v.setNull(r);
 
     private VectorSetter resolveVectorSetter(org.apache.arrow.vector.FieldVector vector) {
-        VectorSetter setter = VECTOR_SETTERS.get(vector.getClass());
-        if (setter != null) {
-            return setter;
+        var mapper = RESULT_VALUES.get(vector.getClass());
+        if (mapper == null && vector instanceof VarCharVector) {
+            mapper = Object::toString;
         }
-        if (vector instanceof VarCharVector) {
-            return FALLBACK_VARCHAR_SETTER;
+        if (mapper == null) {
+            LOG.warn("event=unsupported_vector_type vectorClass={} fallback=null",
+                    vector.getClass().getSimpleName());
+            return NULL_SETTER;
         }
-        LOG.warn("event=unsupported_vector_type vectorClass={} fallback=null",
-                vector.getClass().getSimpleName());
-        return NULL_SETTER;
+        var value = mapper;
+        var writer = ArrowScalarWriter.forVector(vector);
+        return (v, row, raw) -> writer.write(row, value.apply(raw));
     }
 
     // ── Type mapping ──
@@ -183,16 +181,6 @@ public final class CoordinatorResultWriter {
                 return new ArrowType.FixedSizeList(dim);
             })
     );
-
-    private static long timeMicros(LocalTime time) {
-        // The SQL type system supports TIME through precision six. Do not
-        // silently round a neutral value if a caller supplied finer data.
-        long nanos = time.toNanoOfDay();
-        if (nanos % 1_000 != 0) {
-            throw new IllegalArgumentException("TIME exceeds microsecond result precision");
-        }
-        return nanos / 1_000;
-    }
 
     private static ArrowType declaredArrowType(PangrovaType type) {
         ArrowType arrowType = SCALAR_ARROW_TYPES.get(type);
