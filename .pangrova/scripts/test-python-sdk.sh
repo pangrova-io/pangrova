@@ -48,15 +48,19 @@ from pangrova import Client
 
 assert importlib.util.find_spec("torch") is None
 assert importlib.util.find_spec("pyarrow") is None
+assert importlib.util.find_spec("numpy") is None
 with Client("https://localhost:1"):
     pass
-assert "torch" not in sys.modules and "pyarrow" not in sys.modules
+assert "torch" not in sys.modules and "pyarrow" not in sys.modules and "numpy" not in sys.modules
 print("Standard-library installed SDK verified without optional packages")
 PY
 
 create_venv "$work/flight"
 flight="$work/flight/bin/python"
-run_pip "$flight" install --index-url "$pypi" 'pyarrow==20.0.0'
+# Dense numeric training examples exercise NumPy as an application-side test
+# dependency; PyArrow's wheel does not require it. Let pip resolve a compatible
+# NumPy 2.x release for each interpreter without changing the SDK's dependencies.
+run_pip "$flight" install --index-url "$pypi" 'pyarrow==20.0.0' 'numpy>=2,<3'
 # No SDK is installed yet: test the exact source.
 PYTHONPATH="$sdk/src" run_contract_tests "$flight"
 
