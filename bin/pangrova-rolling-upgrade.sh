@@ -267,6 +267,11 @@ rollback_node() {
         log "  ERROR: Previous libraries restored, but restart failed on ${host}. Manual intervention required."
         return 1
     fi
+    log "  Waiting for restored ${role} at ${host_port} to become healthy..."
+    if ! wait_for_healthy "$host_port"; then
+        log "  ERROR: Previous libraries restored, but health check failed on ${host}. Manual intervention required."
+        return 1
+    fi
     log "  Rollback complete for ${role} at ${host_port}."
 }
 
