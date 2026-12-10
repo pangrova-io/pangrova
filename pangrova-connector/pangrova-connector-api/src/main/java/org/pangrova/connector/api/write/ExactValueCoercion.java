@@ -5,6 +5,7 @@ import org.pangrova.common.enums.PangrovaErrorCode;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.math.RoundingMode;
 import java.util.Map;
 
 /**
@@ -85,6 +86,28 @@ public final class ExactValueCoercion {
             throw refused(column, "DOUBLE", value);
         }
         return narrowed;
+    }
+
+    /**
+     * Converts an already typed binary floating-point value into its exact decimal domain.
+     * The shortest decimal representation of a binary float is not its mathematical value.
+     * DECIMAL stores finite, fixed-scale values, so scale or precision loss is refused.
+     */
+    public static BigDecimal binaryToDecimal(Number value, int precision, int scale, String column) {
+        String domain = "DECIMAL(" + precision + "," + scale + ")";
+        if (!(value instanceof Float || value instanceof Double) || !Double.isFinite(value.doubleValue())) {
+            throw refused(column, domain, value);
+        }
+        BigDecimal decimal;
+        try {
+            decimal = new BigDecimal(value.doubleValue()).setScale(scale, RoundingMode.UNNECESSARY);
+        } catch (ArithmeticException lossy) {
+            throw refused(column, domain, value);
+        }
+        if (decimal.precision() > precision) {
+            throw refused(column, domain, value);
+        }
+        return decimal;
     }
 
     /**

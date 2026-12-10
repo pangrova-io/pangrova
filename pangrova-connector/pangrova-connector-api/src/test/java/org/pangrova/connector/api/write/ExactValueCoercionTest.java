@@ -86,6 +86,25 @@ class ExactValueCoercionTest {
     }
 
     @Test
+    void binaryDecimalUsesTheExactBinaryValueAndRefusesUnrepresentableScaleOrPrecision() {
+        assertThat(ExactValueCoercion.binaryToDecimal(0x1.0p62, 30, 2, "amount"))
+                .isEqualTo(new BigDecimal("4611686018427387904.00"));
+        assertThat(ExactValueCoercion.binaryToDecimal(-0x1.0p63, 30, 2, "amount"))
+                .isEqualTo(new BigDecimal("-9223372036854775808.00"));
+        assertThat(ExactValueCoercion.binaryToDecimal(0.5f, 10, 2, "amount"))
+                .isEqualTo(new BigDecimal("0.50"));
+        assertThat(ExactValueCoercion.binaryToDecimal(0.1f, 30, 27, "amount"))
+                .isEqualTo(new BigDecimal("0.100000001490116119384765625"));
+        assertThat(ExactValueCoercion.binaryToDecimal(-0.0d, 10, 2, "amount"))
+                .isEqualTo(new BigDecimal("0.00"));
+        for (double value : new double[]{0.1d, 0.1f, Double.NaN, Double.POSITIVE_INFINITY, 1000}) {
+            assertThatThrownBy(() -> ExactValueCoercion.binaryToDecimal(value, 3, 2, "amount"))
+                    .isInstanceOf(ConnectorException.class).hasMessageContaining("amount")
+                    .hasMessageContaining("DECIMAL(3,2)");
+        }
+    }
+
+    @Test
     void aNonNumericValueIsNamedInTheFailure() {
         assertThatThrownBy(() -> ExactValueCoercion.toInt("seven", "count"))
                 .isInstanceOf(ConnectorException.class)

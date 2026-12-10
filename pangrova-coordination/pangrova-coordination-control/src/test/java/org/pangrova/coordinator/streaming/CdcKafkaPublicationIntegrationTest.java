@@ -123,4 +123,19 @@ class CdcKafkaPublicationIntegrationTest extends ContainerTestBase {
         CdcNestedDefaultPublicationIntegrationTest.verifyIceberg((PGSimpleDataSource) MigratedPostgres.create(),
                 warehouse, Optional.of(KAFKA.getBootstrapServers()));
     }
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void officialDeclaredFloatingKafkaPublishesPaimonOnlyWithoutImplicitDecimalRounding(boolean reject)
+            throws Exception {
+        CdcDeclaredFloatingPublicationIntegrationTest.verifyPaimon((PGSimpleDataSource) MigratedPostgres.create(),
+                warehouse, Optional.of(KAFKA.getBootstrapServers()), reject);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void officialDeclaredFloatingKafkaPublishesIcebergOnlyWithoutImplicitDecimalRounding(boolean reject)
+            throws Exception {
+        CdcDeclaredFloatingPublicationIntegrationTest.verifyIceberg((PGSimpleDataSource) MigratedPostgres.create(),
+                warehouse, Optional.of(KAFKA.getBootstrapServers()), reject);
+    }
 }

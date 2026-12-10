@@ -51,7 +51,7 @@ final class IcebergValueCoercion {
             case TIMESTAMP_NANO -> coerceTimestamp(value,
                     ((Types.TimestampNanoType) icebergType).shouldAdjustToUTC(), false, column);
             case DATE -> coerceDate(value);
-            case DECIMAL -> coerceDecimal(value, (Types.DecimalType) icebergType);
+            case DECIMAL -> coerceDecimal(value, (Types.DecimalType) icebergType, column);
             case LIST -> coerceList(value, (Types.ListType) icebergType.asNestedType(), column);
             case MAP -> coerceMap(value, (Types.MapType) icebergType.asNestedType(), column);
             case STRUCT -> coerceStruct(value, icebergType.asStructType(), column);
@@ -71,9 +71,12 @@ final class IcebergValueCoercion {
      * Values that would require rounding are passed through unchanged and
      * fail loud in the writer — silent precision loss is never acceptable.
      */
-    private static Object coerceDecimal(Object value, Types.DecimalType type) {
+    private static Object coerceDecimal(Object value, Types.DecimalType type, String column) {
+        if (value instanceof Float || value instanceof Double) {
+            return ExactValueCoercion.binaryToDecimal((Number) value, type.precision(), type.scale(), column);
+        }
         // An exact integral source can be represented in the SDK decimal domain
-        // without rewriting its value. Do not apply a new policy to floating inputs.
+        // without rewriting its value.
         if (value instanceof BigInteger integer) {
             value = new BigDecimal(integer);
         } else if (value instanceof Byte || value instanceof Short

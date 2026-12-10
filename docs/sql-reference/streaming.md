@@ -164,6 +164,17 @@ before constructing any decoder. A factory returns one thread-safe decoder
 whose `formatId()` matches its identifier. Duplicate IDs, incompatible versions,
 and mismatched decoder identifiers fail startup.
 
+For schema-bearing Debezium JSON, source-declared primitive `float` and `double`
+use the original binary floating-point domain (32-bit and 64-bit respectively).
+Logical Decimal and schema-less JSON numbers retain their decimal values and
+scale. When appending to Iceberg or Paimon, a binary floating-point input to
+`DECIMAL(p,s)` is accepted only when its exact value fits both the declared
+precision and scale. For example, binary `0.5` fits `DECIMAL(10,2)`;
+binary `0.1` does not. If rounding is intended, provide an explicitly
+converted decimal value from the source. Distinct map keys must remain
+distinct after destination conversion. A rejected value fails its staged
+range without publishing the target or acknowledging its offsets.
+
 DDL persists the requested state on the accepting coordinator. Only the elected
 maintenance coordinator starts pipelines; it reconciles changes accepted by other
 coordinators every five seconds. This interval is not a stop/publication guarantee

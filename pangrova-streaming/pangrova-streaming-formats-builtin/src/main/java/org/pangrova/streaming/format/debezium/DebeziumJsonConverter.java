@@ -1,5 +1,6 @@
 package org.pangrova.streaming.format.debezium;
 
+import com.fasterxml.jackson.core.JsonPointer;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
@@ -62,7 +63,10 @@ public final class DebeziumJsonConverter implements CdcRecordConverter {
             JsonNode root = objectMapper.readTree(record.value());
             boolean wrapped = root.has("payload");
             JsonNode body = wrapped ? root.get("payload") : root;
-            return CdcDecodedRecord.data(List.of(buildEnvelope(body, wrapped ? root.get("schema") : null)));
+            var floating = new DebeziumFloatingValues(objectMapper.getFactory(), record.value());
+            var path = wrapped ? JsonPointer.compile("/payload") : JsonPointer.empty();
+            return CdcDecodedRecord.data(List.of(buildEnvelope(body, wrapped ? root.get("schema") : null,
+                    floating, path)));
         } catch (CdcRecordConversionException e) {
             throw e;
         } catch (Exception e) {
@@ -71,16 +75,19 @@ public final class DebeziumJsonConverter implements CdcRecordConverter {
         }
     }
 
-    private CdcEnvelope buildEnvelope(JsonNode body, JsonNode schema) throws IOException {
+    private CdcEnvelope buildEnvelope(JsonNode body, JsonNode schema,
+            DebeziumFloatingValues floating, JsonPointer path) throws IOException {
         JsonNode opNode = body.get("op");
         if (opNode == null || opNode.isNull()) {
             throw new CdcRecordConversionException(
                     "Debezium JSON missing required 'op' field", null);
         }
         CdcOperation op = mapOp(opNode.asText());
-        DebeziumLogicalRows rows = new DebeziumLogicalRows();
-        CdcRow before = rows.decode(body.get("before"), schema, "before", op != CdcOperation.INSERT);
-        CdcRow after = rows.decode(body.get("after"), schema, "after", op != CdcOperation.DELETE);
+        DebeziumLogicalRows rows = new DebeziumLogicalRows(floating);
+        CdcRow before = rows.decode(body.get("before"), schema, "before", op != CdcOperation.INSERT,
+                path.appendProperty("before"));
+        CdcRow after = rows.decode(body.get("after"), schema, "after", op != CdcOperation.DELETE,
+                path.appendProperty("after"));
 
         // The envelope's own timestamp is connector processing time, not database event time.
         Optional<Instant> eventTime = "r".equals(opNode.asText()) ? Optional.empty()

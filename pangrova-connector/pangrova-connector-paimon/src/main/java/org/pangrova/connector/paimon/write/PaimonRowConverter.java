@@ -174,6 +174,8 @@ public final class PaimonRowConverter {
         java.math.BigDecimal bd;
         if (value instanceof java.math.BigDecimal bigDec) {
             bd = bigDec;
+        } else if (value instanceof Float || value instanceof Double) {
+            bd = ExactValueCoercion.binaryToDecimal((Number) value, type.getPrecision(), type.getScale(), column);
         } else if (value instanceof Number n) {
             bd = new java.math.BigDecimal(n.toString());
         } else {

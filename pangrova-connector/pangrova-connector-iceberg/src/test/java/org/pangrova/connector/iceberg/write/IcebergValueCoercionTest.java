@@ -84,7 +84,7 @@ class IcebergValueCoercionTest {
     }
 
     @Test
-    void exactIntegersBecomeSdkDecimalsWithoutChangingFloatingOrFractionalPolicy() {
+    void exactIntegersBecomeSdkDecimalsWithoutChangingDeclaredDecimalPolicy() {
         var type = Types.DecimalType.of(24, 2);
         for (Object integral : List.of((byte) 42, (short) 42, 42, 42L, java.math.BigInteger.valueOf(42))) {
             assertThat(IcebergValueCoercion.coerceValue(integral, type, "amount"))
@@ -94,7 +94,12 @@ class IcebergValueCoercionTest {
                 .isEqualTo(new BigDecimal("-9223372036854775808.00"));
         assertThat(IcebergValueCoercion.coerceValue(new java.math.BigInteger("18446744073709551615"), type, "amount"))
                 .isEqualTo(new BigDecimal("18446744073709551615.00"));
-        assertThat(IcebergValueCoercion.coerceValue(0.1d, type, "amount")).isEqualTo(0.1d);
+        assertThat(IcebergValueCoercion.coerceValue(0.5d, type, "amount")).isEqualTo(new BigDecimal("0.50"));
+        assertThat(IcebergValueCoercion.coerceValue(0x1.0p62, type, "amount"))
+                .isEqualTo(new BigDecimal("4611686018427387904.00"));
+        assertThatThrownBy(() -> IcebergValueCoercion.coerceValue(0.1d, type, "amount"))
+                .isInstanceOf(org.pangrova.connector.api.exception.ConnectorException.class)
+                .hasMessageContaining("amount");
         var fraction = new BigDecimal("0.125");
         assertThat(IcebergValueCoercion.coerceValue(fraction, type, "amount")).isSameAs(fraction);
     }
