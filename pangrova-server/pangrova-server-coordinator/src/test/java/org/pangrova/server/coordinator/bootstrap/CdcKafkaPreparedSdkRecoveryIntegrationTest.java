@@ -82,6 +82,18 @@ class CdcKafkaPreparedSdkRecoveryIntegrationTest extends ContainerTestBase {
                 (PGSimpleDataSource) MigratedPostgres.create(), directory, KAFKA.getBootstrapServers());
     }
 
+    @Test
+    void localPaimonMergeStagesOneOrderedSessionAcrossRealKafkaPolls(@TempDir Path directory) throws Exception {
+        CdcPreparedSdkRecoveryIntegrationTest.verifyLocalMerge((PGSimpleDataSource) MigratedPostgres.create(),
+                directory, produceMerge(KAFKA.getBootstrapServers()));
+    }
+
+    @Test
+    void localIcebergMergeStagesOneOrderedSessionAcrossRealKafkaPolls(@TempDir Path directory) throws Exception {
+        CdcPreparedSdkRecoveryIntegrationTest.verifyLocalIcebergMerge(
+                (PGSimpleDataSource) MigratedPostgres.create(), directory, produceMerge(KAFKA.getBootstrapServers()));
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void recoverIcebergCommittedKafkaMergeAfterOriginalWorkerReleasesCatalog(boolean published, @TempDir Path directory)

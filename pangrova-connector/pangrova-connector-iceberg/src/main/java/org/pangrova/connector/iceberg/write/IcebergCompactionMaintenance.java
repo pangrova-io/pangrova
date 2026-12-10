@@ -19,6 +19,10 @@ import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.metadata.table.TableVersionToken;
 import org.pangrova.connector.iceberg.handle.IcebergTableIdentity;
+import org.pangrova.protocol.maintenance.CompactionStageCodec;
+import org.pangrova.protocol.maintenance.CompactionWorkerResources.NativeSortResources;
+import org.pangrova.protocol.task.CanonicalTaskRequests;
+import org.pangrova.protocol.v2.TaskRequest;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -68,7 +72,18 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
     // scoped Native sorting owner can qualify sorted physical execution.
     static IcebergCompactionMaintenance sortedMetadataPreview(Supplier<Table> table,
             IcebergCompactionDataStage.Limits limits, IcebergCompactionGroupPlanner.Window window) {
-        return new IcebergCompactionMaintenance(table, limits, window, () -> {},
+        return forSortedWorker(table, limits, window, () -> {});
+    }
+
+    /**
+     * Internal format owner for the original sorted planning and physical stage
+     * contract. It does not install a provider or qualify any catalog deployment.
+     * The trusted Worker retains the exact FileIO and actual stage ownership.
+     */
+    public static IcebergCompactionMaintenance forSortedWorker(Supplier<Table> table,
+            IcebergCompactionDataStage.Limits limits, IcebergCompactionGroupPlanner.Window window,
+            Runnable discardUnsubmitted) {
+        return new IcebergCompactionMaintenance(table, limits, window, discardUnsubmitted,
                 IcebergCompactionOrder.sorted(Objects.requireNonNull(table.get())));
     }
 
@@ -217,6 +232,36 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
     @Override
     public CompactionStage.Receipt stage(CompactionStage.Attempt attempt, Runnable requireActive) {
         requirePhysicalExecution();
+        var prepared = prepareStage(attempt);
+        try (var stage = prepared.stage()) {
+            var result = stage.execute(requireActive);
+            return receiptFor(attempt, result, prepared.spec());
+        } catch (IOException failure) {
+            throw new UncheckedIOException("Iceberg compaction stage failed", failure);
+        }
+    }
+
+    /**
+     * Opens the sorted format stage for the canonical, already host-admitted request.
+     * The original Worker lease must retain the returned owner until its actual Native
+     * child has joined, including after failures. This operation does not install a
+     * Worker provider, confer physical storage authority, or change the ordinary
+     * unsorted SPI stage/publication qualification.
+     */
+    public SortedStage openSortedStage(TaskRequest request, CompactionStageCodec.Work work, Runnable requireActive) {
+        if (!order.sorted()) throw new IllegalStateException("Iceberg stage requires its original sorted policy");
+        CanonicalTaskRequests.validateForAdmission(request);
+        if (!CompactionStageCodec.decodeTask(request).equals(work)) {
+            throw new IllegalArgumentException("Iceberg sorted stage requires the exact original task");
+        }
+        requireActive.run();
+        var prepared = prepareStage(work.attempt());
+        return new SortedStage(request, work.attempt(), prepared, order);
+    }
+
+    private record PreparedStage(IcebergCompactionDataStage stage, PartitionSpec spec) {}
+
+    private PreparedStage prepareStage(CompactionStage.Attempt attempt) {
         var plan = attempt.plan();
         var admitted = limits.forAdmission(plan.budget());
         var group = attempt.group();
@@ -230,17 +275,56 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
         List<FileScanTask> tasks;
         try {
             tasks = IcebergCompactionGroupCodec.decode(table, snapshot, wire,
-                    group.inputInventorySha256(), admitted);
+                    group.inputInventorySha256(), admitted, order);
         } catch (IOException failure) {
             throw new UncheckedIOException("Iceberg compaction group metadata decode failed", failure);
         }
-        IcebergCompactionDataStage.verifyInput(table, snapshot, tasks, admitted);
-        try (var stage = new IcebergCompactionDataStage(table, snapshot, tasks, attempt.attemptId(),
-                admitted, discardUnsubmitted)) {
-            var result = stage.execute(requireActive);
-            return receiptFor(attempt, result, table.spec());
-        } catch (IOException failure) {
-            throw new UncheckedIOException("Iceberg compaction stage failed", failure);
+        if (order.sorted()) {
+            IcebergCompactionDataStage.verifyPlainInput(table, snapshot, tasks, admitted);
+        } else {
+            IcebergCompactionDataStage.verifyInput(table, snapshot, tasks, admitted);
+        }
+        return new PreparedStage(new IcebergCompactionDataStage(table, snapshot, tasks, attempt.attemptId(),
+                admitted, discardUnsubmitted), table.spec());
+    }
+
+    /**
+     * Original format stage owner; its scope cannot release SDK input/writer
+     * until the outer Worker confirms actual Native child exit.
+     */
+    @Internal
+    public static final class SortedStage implements AutoCloseable {
+        private final TaskRequest original;
+        private final CompactionStage.Attempt attempt;
+        private final PreparedStage prepared;
+        private final IcebergCompactionOrder order;
+
+        private SortedStage(TaskRequest original, CompactionStage.Attempt attempt, PreparedStage prepared,
+                IcebergCompactionOrder order) {
+            this.original = original;
+            this.attempt = attempt;
+            this.prepared = prepared;
+            this.order = order;
+        }
+
+        /** Executes through the already reserved Native child resources and returns only staged SDK receipts. */
+        public CompactionStage.Receipt execute(NativeSortResources resources, Runnable requireActive) {
+            resources.budget().requireWithin(original.getResourceGrant());
+            try {
+                var result = prepared.stage().executeSorted(order, resources, requireActive);
+                return receiptFor(attempt, result, prepared.spec());
+            } catch (IOException failure) {
+                throw new UncheckedIOException("Iceberg Native compaction stage failed", failure);
+            }
+        }
+
+        @Override
+        public void close() {
+            try {
+                prepared.stage().close();
+            } catch (IOException failure) {
+                throw new UncheckedIOException("Iceberg sorted SDK stage has not joined", failure);
+            }
         }
     }
 

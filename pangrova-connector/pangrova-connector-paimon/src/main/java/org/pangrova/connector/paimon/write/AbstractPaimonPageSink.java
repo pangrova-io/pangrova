@@ -112,10 +112,11 @@ abstract class AbstractPaimonPageSink implements ColumnarPageSink {
 
     @Override
     public void abort() {
-        if (finished || aborted) {
+        if (finished) {
             return;
         }
         stopped = true;
+        // Logical abort prevents prepareCommit even if physical owner release remains pending.
         aborted = true;
         releaseOwners();
     }
@@ -127,50 +128,35 @@ abstract class AbstractPaimonPageSink implements ColumnarPageSink {
     }
 
     /**
-     * Attempts every sink owner exactly once, in the order their dependencies release.
+     * Releases the actual dependencies in order and records only completed SDK closes.
      *
-     * <p>The writer must go before the spill manager because it may still be joining SDK compaction
-     * that writes through that manager. A failing writer close must not stop the later releases: the
-     * commit and the {@link IOManager} hold the worker's spill space, and skipping them leaves that
-     * space allocated for the rest of the process. Reported failure is the first one; the rest are
-     * attached as suppressed so no close failure is lost.</p>
+     * <p>The writer borrows the spill manager until its owner closes. If any step fails, retain
+     * that owner and all later dependencies for the next abort or close. A logical abort remains
+     * terminal for writes, but does not make an unresolved physical close successful.</p>
      */
     private void releaseOwners() {
-        ConnectorException primary = null;
         if (!writeClosed) {
-            primary = report(primary, closeFailure(tableWrite, "writer"));
+            closeResource(tableWrite, "writer");
             writeClosed = true;
         }
         if (!commitClosed) {
-            primary = report(primary, closeFailure(tableCommit, "commit"));
+            closeResource(tableCommit, "commit");
             commitClosed = true;
         }
         if (!ioClosed) {
-            primary = report(primary, closeFailure(ioManager, "spill manager"));
+            closeResource(ioManager, "spill manager");
             ioClosed = true;
         }
-        if (primary != null) {
-            throw primary;
-        }
     }
 
-    private static ConnectorException report(ConnectorException primary, ConnectorException failure) {
-        if (failure == null) {
-            return primary;
-        }
-        if (primary == null) {
-            return failure;
-        }
-        primary.addSuppressed(failure);
-        return primary;
-    }
-
-    private ConnectorException closeFailure(AutoCloseable resource, String name) {
+    private void closeResource(AutoCloseable resource, String name) {
         try {
             resource.close();
-            return null;
         } catch (Exception failure) {
-            return new ConnectorException(PangrovaErrorCode.CONNECTOR_WRITE_ERROR,
+            if (failure instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            throw new ConnectorException(PangrovaErrorCode.CONNECTOR_WRITE_ERROR,
                     "Failed to close Paimon " + name + " for " + output.schemaName() + "." + output.tableName(),
                     failure);
         }

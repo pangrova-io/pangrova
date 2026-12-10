@@ -8,6 +8,7 @@ import org.pangrova.generation.api.execution.GenerationMultipart.Part;
 import org.pangrova.generation.api.execution.GenerationMultipart.State;
 
 import java.util.List;
+import java.util.Objects;
 
 /**
  * Synchronous control port bound by the caller to one already issued task.
@@ -15,7 +16,13 @@ import java.util.List;
  * receives a database lease or a replacement provider authority.
  */
 @Internal
-public interface GenerationMultipartControl {
+public interface GenerationMultipartControl extends GenerationMultipartExchange {
+    /** The local exchange joins exactly the existing owner operation before returning. */
+    @Override
+    default <R> R exchange(GenerationMultipartRequest<R> request) {
+        return Objects.requireNonNull(request).dispatch(this);
+    }
+
     State reserve(Draft draft, String preparedTarget);
 
     State load(int ordinal);

@@ -33,6 +33,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.BooleanSupplier;
 
 /** Stages exact CDC ranges in a maintenance-only process and publishes through the durable write journal. */
@@ -66,25 +67,9 @@ final class LocalCdcBatchExecutor {
         var converter = converters.get(stream.sourceFormat());
         var writer = new BoundCdcPageSinkWriter(catalog.getPageSinkProvider(), session, writePlan.outputHandle());
         var allowed = CdcWriteAuthority.privileges(stream);
-        // Preserve the ordinary append sink's bounded short-poll grouping while keeping
-        // the same operation validation before staging every decoded batch.
-        var validatedWriter = new CdcRangeBatchWriter() {
-            @Override
-            public List<byte[]> writeBatch(List<CdcEnvelope> envelopes) {
-                envelopes.forEach(envelope -> {
-                    Privilege operation = Privilege.valueOf(envelope.operation().name());
-                    if (!allowed.contains(operation)) {
-                        throw new AccessDeniedException("CDC stream is not authorized for " + operation);
-                    }
-                });
-                return writer.writeBatch(envelopes);
-            }
-
-            @Override
-            public boolean coalescesShortPolls() {
-                return writer.coalescesShortPolls();
-            }
-        };
+        // Keep the exact operation check for both independent append batches and the
+        // connector's existing bounded ordered MERGE session across source polls.
+        var validatedWriter = new ValidatedRangeWriter(writer, allowed);
         var fragments = new ArrayList<byte[]>();
         var evidence = new ArrayList<RangeEvidence>();
         for (var task : plan.tasks()) {
@@ -99,7 +84,7 @@ final class LocalCdcBatchExecutor {
             var ingested = new CdcRangeIngestor(spec, reader, converter, validatedWriter,
                     () -> Thread.currentThread().isInterrupted() || stagingCancelled.getAsBoolean()
                     || System.currentTimeMillis() >= task.getDeadlineEpochMs())
-                    .ingest(writer.requiresSingleRange());
+                    .ingest();
             fragments.addAll(ingested.commitFragments());
             evidence.addAll(ingested.eventTimeEvidence().ranges());
         }
@@ -117,6 +102,55 @@ final class LocalCdcBatchExecutor {
                     acknowledge.acknowledge(actual, fingerprint);
                 })
                 .commit(intent);
+    }
+
+    private record ValidatedRangeWriter(CdcRangeBatchWriter delegate, Set<Privilege> allowed)
+            implements CdcRangeBatchWriter {
+        @Override
+        public List<byte[]> writeBatch(List<CdcEnvelope> envelopes) {
+            requireAllowedOperations(envelopes);
+            return delegate.writeBatch(envelopes);
+        }
+
+        @Override
+        public boolean coalescesShortPolls() {
+            return delegate.coalescesShortPolls();
+        }
+
+        @Override
+        public boolean requiresSingleRange() {
+            return delegate.requiresSingleRange();
+        }
+
+        @Override
+        public Optional<OrderedRange> openOrderedRange() {
+            return delegate.openOrderedRange().map(range -> new OrderedRange() {
+                @Override
+                public void append(List<CdcEnvelope> envelopes) {
+                    requireAllowedOperations(envelopes);
+                    range.append(envelopes);
+                }
+
+                @Override
+                public List<byte[]> finish() {
+                    return range.finish();
+                }
+
+                @Override
+                public void close() {
+                    range.close();
+                }
+            });
+        }
+
+        private void requireAllowedOperations(List<CdcEnvelope> envelopes) {
+            envelopes.forEach(envelope -> {
+                Privilege operation = Privilege.valueOf(envelope.operation().name());
+                if (!allowed.contains(operation)) {
+                    throw new AccessDeniedException("CDC stream is not authorized for " + operation);
+                }
+            });
+        }
     }
 
     void recover(CdcWriteCheckpoint checkpoint, Runnable fence) {

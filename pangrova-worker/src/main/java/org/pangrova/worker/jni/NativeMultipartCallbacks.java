@@ -7,7 +7,8 @@ import org.pangrova.generation.api.execution.GenerationMultipart.Draft;
 import org.pangrova.generation.api.execution.GenerationMultipart.MeasuredReadback;
 import org.pangrova.generation.api.execution.GenerationMultipart.Part;
 import org.pangrova.generation.api.execution.GenerationMultipart.State;
-import org.pangrova.generation.api.execution.GenerationMultipartControl;
+import org.pangrova.generation.api.execution.GenerationMultipartExchange;
+import org.pangrova.generation.api.execution.GenerationMultipartRequest;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
@@ -20,59 +21,71 @@ import java.util.Objects;
 public final class NativeMultipartCallbacks {
     private static final int MAX_TARGET_BYTES = 8192;
     private static final int MAX_RECEIPT_BYTES = 1024;
-    private final GenerationMultipartControl control;
+    private final GenerationMultipartExchange control;
 
-    public NativeMultipartCallbacks(GenerationMultipartControl control) {
+    public NativeMultipartCallbacks(GenerationMultipartExchange control) {
         this.control = Objects.requireNonNull(control);
     }
 
     /** Retains the exact prepared Native draft before any provider operation. */
     public Snapshot reserve(int ordinal, byte[] target, byte[] sha256, long sizeBytes) {
         String prepared = text(target, MAX_TARGET_BYTES);
-        var original = control.reserve(new Draft(ordinal, digest(sha256), sizeBytes), prepared);
+        var original = control.exchange(new GenerationMultipartRequest.Reserve(
+                new Draft(ordinal, digest(sha256), sizeBytes), prepared));
         if (!original.targetUri().equals(prepared)) {
             throw new IllegalStateException("Native multipart target differs from its original allocation");
         }
         return snapshot(original);
     }
 
-    public Snapshot load(int ordinal) { return snapshot(control.load(ordinal)); }
-
-    public void beginInitiation(int ordinal) { control.beginInitiation(ordinal); }
-
-    public void recordUpload(int ordinal, byte[] upload) {
-        control.recordUpload(ordinal, text(upload, MAX_RECEIPT_BYTES));
+    public Snapshot load(int ordinal) {
+        return snapshot(control.exchange(new GenerationMultipartRequest.Load(ordinal)));
     }
 
-    public void beginPart(int ordinal, int number) { control.beginPart(ordinal, number); }
+    public void beginInitiation(int ordinal) {
+        control.exchange(new GenerationMultipartRequest.BeginInitiation(ordinal));
+    }
+
+    public void recordUpload(int ordinal, byte[] upload) {
+        control.exchange(new GenerationMultipartRequest.RecordUpload(ordinal, text(upload, MAX_RECEIPT_BYTES)));
+    }
+
+    public void beginPart(int ordinal, int number) {
+        control.exchange(new GenerationMultipartRequest.BeginPart(ordinal, number));
+    }
 
     public void recordPart(int ordinal, byte[] upload, int number, long size, byte[] etag) {
-        control.recordPart(ordinal, text(upload, MAX_RECEIPT_BYTES),
-                new Part(number, size, text(etag, MAX_RECEIPT_BYTES)));
+        control.exchange(new GenerationMultipartRequest.RecordPart(ordinal, text(upload, MAX_RECEIPT_BYTES),
+                new Part(number, size, text(etag, MAX_RECEIPT_BYTES))));
     }
 
     public PartReceipt[] partsAfter(int ordinal, int afterPart) {
-        return control.partsAfter(ordinal, afterPart).stream()
+        return control.exchange(new GenerationMultipartRequest.PartsAfter(ordinal, afterPart)).stream()
                 .map(part -> new PartReceipt(part.number(), part.sizeBytes(), bytes(part.etag())))
                 .toArray(PartReceipt[]::new);
     }
 
-    public void beginCompletion(int ordinal) { control.beginCompletion(ordinal); }
+    public void beginCompletion(int ordinal) {
+        control.exchange(new GenerationMultipartRequest.BeginCompletion(ordinal));
+    }
 
     public void recordCompletion(int ordinal, byte[] upload, byte[] version, byte[] etag) {
-        control.recordCompletion(ordinal, text(upload, MAX_RECEIPT_BYTES),
-                new Completion(text(version, MAX_RECEIPT_BYTES), text(etag, MAX_RECEIPT_BYTES)));
+        control.exchange(new GenerationMultipartRequest.RecordCompletion(ordinal, text(upload, MAX_RECEIPT_BYTES),
+                new Completion(text(version, MAX_RECEIPT_BYTES), text(etag, MAX_RECEIPT_BYTES))));
     }
 
     public void recordVerified(int ordinal, byte[] provider, byte[] target, byte[] version, long size, byte[] sha256) {
-        control.recordVerified(ordinal, new MeasuredReadback(StorageType.valueOf(text(provider, MAX_RECEIPT_BYTES)),
-                text(target, MAX_TARGET_BYTES), text(version, MAX_RECEIPT_BYTES), size, digest(sha256)));
+        control.exchange(new GenerationMultipartRequest.RecordVerified(ordinal,
+                new MeasuredReadback(StorageType.valueOf(text(provider, MAX_RECEIPT_BYTES)),
+                        text(target, MAX_TARGET_BYTES), text(version, MAX_RECEIPT_BYTES), size, digest(sha256))));
     }
 
-    public void beginAbort(int ordinal) { control.beginAbort(ordinal); }
+    public void beginAbort(int ordinal) {
+        control.exchange(new GenerationMultipartRequest.BeginAbort(ordinal));
+    }
 
     public void recordAbort(int ordinal, byte[] upload) {
-        control.recordAbort(ordinal, text(upload, MAX_RECEIPT_BYTES));
+        control.exchange(new GenerationMultipartRequest.RecordAbort(ordinal, text(upload, MAX_RECEIPT_BYTES)));
     }
 
     /** Internal JNI immutable snapshot. Empty fields explicitly mean unavailable original evidence. */

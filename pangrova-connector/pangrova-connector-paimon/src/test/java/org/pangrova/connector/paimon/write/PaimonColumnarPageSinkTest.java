@@ -291,6 +291,26 @@ class PaimonColumnarPageSinkTest {
     }
 
     @Test
+    void ordinaryAbortAndRepeatedCloseRetireActualUnpublishedOwners() throws Exception {
+        Table table = createTable(1);
+        var output = output(table, "APPEND");
+        try (ColumnarPageSink sink = sink(table, output); RootAllocator allocator = new RootAllocator()) {
+            try (ColumnarBatch batch = PaimonColumnarTestBatch.open(allocator, false)) {
+                sink.appendColumnarBatch(batch);
+            }
+            assertThat(allocator.getAllocatedMemory()).isZero();
+            sink.abort();
+            sink.abort();
+            assertThat(sink.finishWithMetadata()).isEmpty();
+            sink.close();
+        }
+        assertThat(readRows(table)).isEmpty();
+        try (var files = Files.walk(warehouse.resolve("spill"))) {
+            assertThat(files.filter(Files::isRegularFile)).isEmpty();
+        }
+    }
+
+    @Test
     void conversionFailureCanBeAbortedWithoutRetainingBatchOrCommittingRows() throws Exception {
         Table table = createTable(1);
         var output = output(table, "APPEND");

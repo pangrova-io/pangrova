@@ -5733,6 +5733,7 @@ artifacts:
         - pangrova-filesystem-oss
         - pangrova-filesystem-s3
         - pangrova-function-api
+        - pangrova-generation-api
         - pangrova-observability-api
         - pangrova-observability-noop
         - pangrova-observability-sdk

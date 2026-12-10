@@ -176,40 +176,17 @@ final class PaimonAppendCompactionStage implements AutoCloseable {
     /**
      * Retry the same resources after an incomplete close; never discard an unresolved owner.
      *
-     * <p>Every owned resource is released even when an earlier release fails: a writer that refuses to
-     * close must not strand the SDK spill directory or the executor, because the Worker lease keeps this
-     * stage for a later retry and the first failure would otherwise repeat forever.</p>
+     * <p>The writer borrows the executor and spill owner. Shutdown is only a request, not proof
+     * that the executor has exited. Keep every still-borrowed resource until its owner is closed
+     * and the actual executor termination is observed. A later close retries the remaining owners.
+     * The bounded executor shutdown fallback is retained without treating it as a completed join.</p>
      */
     @Override
     public synchronized void close() throws IOException {
         closing = true;
-        IOException primary = null;
-        try {
-            closeWriter();
-        } catch (IOException failure) {
-            primary = failure;
-        }
-        try {
-            joinExecutor();
-        } catch (IOException failure) {
-            primary = defer(primary, failure);
-        }
-        try {
-            closeSpill();
-        } catch (IOException failure) {
-            primary = defer(primary, failure);
-        }
-        if (primary != null) {
-            throw primary;
-        }
-    }
-
-    private static IOException defer(IOException primary, IOException failure) {
-        if (primary == null) {
-            return failure;
-        }
-        primary.addSuppressed(failure);
-        return primary;
+        closeWriter();
+        joinExecutor();
+        closeSpill();
     }
 
     private void closeWriter() throws IOException {
