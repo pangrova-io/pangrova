@@ -118,7 +118,7 @@ public final class PluginConnectorHandleFactory implements ConnectorHandleFactor
     private Connector createConnector(ConnectorFactory factory, CatalogDescriptor descriptor,
             ConnectorStorageContract storage) {
         CatalogStorageRoutingContract.validateRaw(storage, descriptor.properties());
-        Map<String, String> resolvedProps = resolveProperties(descriptor.properties());
+        Map<String, String> resolvedProps = resolveProperties(descriptor.providerProperties());
         CatalogStorageRoutingContract.validateResolved(storage, descriptor.properties(), resolvedProps);
         Optional<NativeDatasetControlPlane> port = java.util.Objects.requireNonNull(nativeControl.apply(descriptor));
         var source = java.util.Objects.requireNonNull(sourceCatalog.apply(descriptor));

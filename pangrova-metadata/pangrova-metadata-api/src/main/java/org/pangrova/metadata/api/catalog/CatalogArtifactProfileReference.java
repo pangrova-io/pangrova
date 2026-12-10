@@ -1,5 +1,7 @@
 package org.pangrova.metadata.api.catalog;
 
+import org.pangrova.connector.api.metadata.ConnectorCatalogProperties;
+
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -10,10 +12,9 @@ import java.util.UUID;
  * The catalog declaration's existing fingerprint commits these three non-secret properties.
  */
 public record CatalogArtifactProfileReference(String name, UUID incarnation, long revision) {
-    private static final String PREFIX = "pangrova.artifact.storage-profile.";
-    public static final String NAME = PREFIX + "name";
-    public static final String INCARNATION = PREFIX + "incarnation-id";
-    public static final String REVISION = PREFIX + "revision";
+    public static final String NAME = ConnectorCatalogProperties.ARTIFACT_PROFILE_NAME;
+    public static final String INCARNATION = ConnectorCatalogProperties.ARTIFACT_PROFILE_INCARNATION;
+    public static final String REVISION = ConnectorCatalogProperties.ARTIFACT_PROFILE_REVISION;
 
     public CatalogArtifactProfileReference {
         if (name == null || name.isBlank() || incarnation == null || revision <= 0) {

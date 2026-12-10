@@ -4,6 +4,7 @@ import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogDeploymentUse;
 import org.pangrova.metadata.api.enums.CatalogType;
 import org.pangrova.connector.api.metadata.ConnectorStorageContract;
+import org.pangrova.connector.api.metadata.ConnectorCatalogProperties;
 
 import java.util.Map;
 import java.util.Optional;
@@ -90,6 +91,11 @@ public record CatalogDescriptor(
     /** A declared immutable artifact destination reference, never an admission or a serving route. */
     public Optional<CatalogArtifactProfileReference> artifactProfileReference() {
         return CatalogArtifactProfileReference.from(properties);
+    }
+
+    /** Configuration for provider initialization only. Keep properties() for the raw deployment fingerprint. */
+    public Map<String, String> providerProperties() {
+        return ConnectorCatalogProperties.forProvider(properties);
     }
 
     /** Seals a new revision from the actual installed role; never replaces an existing seal. */

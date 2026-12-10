@@ -301,7 +301,7 @@ public final class PaimonAuthoritativeCatalogFactory {
 
     private Map<String, String> resolved(CatalogDescriptor descriptor, String tenant) {
         var properties = new java.util.HashMap<String, String>();
-        descriptor.properties().forEach((key, value) ->
+        descriptor.providerProperties().forEach((key, value) ->
                 properties.put(key, SecretTemplates.resolve(secrets, value, tenant)));
         CatalogStorageRoutingContract.validateResolved(descriptor.provider(), descriptor.properties(), properties);
         return Map.copyOf(properties);

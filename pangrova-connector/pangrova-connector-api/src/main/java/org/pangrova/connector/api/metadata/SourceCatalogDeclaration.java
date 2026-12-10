@@ -11,6 +11,11 @@ import java.util.Set;
 public record SourceCatalogDeclaration(SourceCatalogDeployment deployment, String provider,
         Map<String, String> properties, Set<String> allowedTenants, ConnectorStorageContract storageContract) {
 
+    /** Provider initialization values, not the raw declaration used to verify the original deployment identity. */
+    public Map<String, String> providerProperties() {
+        return ConnectorCatalogProperties.forProvider(properties);
+    }
+
     /** Historical unsealed source declaration. */
     public SourceCatalogDeclaration(SourceCatalogDeployment deployment, String provider,
             Map<String, String> properties, Set<String> allowedTenants) {

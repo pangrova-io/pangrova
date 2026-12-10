@@ -5,6 +5,7 @@ import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.protocol.rest.catalog.CatalogDeploymentResponse;
 import org.pangrova.connector.api.metadata.ConnectorStorageContract;
+import org.pangrova.connector.api.metadata.ConnectorCatalogProperties;
 import org.pangrova.common.json.JsonMapperFactory;
 
 import java.util.HashMap;
@@ -38,6 +39,24 @@ class CatalogDeploymentFingerprintParityTest {
                         declaration.properties(), declaration.allowedTenants()))) {
             assertThat(CatalogDeploymentFingerprint.matches(digest, changed)).isFalse();
         }
+    }
+
+    @Test
+    void providerViewLeavesOrdinarySettingsIntactButCannotReplaceTheWireFingerprint() {
+        var deployment = new SourceCatalogDeployment("lake", "catalog-inc", 2);
+        var regular = Map.of("warehouse", "s3://models/warehouse", "native.storage.s3.region", "us-east-1",
+                "custom.provider.option", "keep-this-verbatim");
+        var raw = new HashMap<>(regular);
+        raw.put(ConnectorCatalogProperties.ARTIFACT_PROFILE_NAME, "媒体");
+        raw.put(ConnectorCatalogProperties.ARTIFACT_PROFILE_INCARNATION, "88b9c9e9-2231-490a-a300-c39027a728c7");
+        raw.put(ConnectorCatalogProperties.ARTIFACT_PROFILE_REVISION, "7");
+        var selected = new SourceCatalogDeclaration(deployment, "iceberg", raw, Set.of("tenant"));
+        var ordinary = new SourceCatalogDeclaration(deployment, "iceberg", regular, Set.of("tenant"));
+        assertThat(selected.providerProperties()).isEqualTo(ordinary.properties());
+        assertThat(ordinary.providerProperties()).isEqualTo(regular);
+        assertThat(selected.properties()).isEqualTo(raw);
+        assertThat(CatalogDeploymentFingerprint.checksum(selected))
+                .isNotEqualTo(CatalogDeploymentFingerprint.checksum(ordinary));
     }
 
     @Test

@@ -305,7 +305,7 @@ final class WorkerCatalogRegistry implements AutoCloseable {
 
     private ResolvedDeclaration resolveDeclaration(VerifiedDeclaration accepted, String tenantId) {
         var declaration = accepted.declaration();
-        var resolved = resolveSecrets(declaration.properties(), tenantId);
+        var resolved = resolveSecrets(declaration.providerProperties(), tenantId);
         CatalogStorageRoutingContract.validateResolved(accepted.storageContract(), declaration.properties(), resolved);
         return new ResolvedDeclaration(declaration, resolved, accepted.factory(), accepted.storageContract());
     }
