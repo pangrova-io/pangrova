@@ -334,7 +334,7 @@ async fn run_candidate(
             transaction_sha256: transaction_sha.ok_or("Missing observed transaction hash")?,
             physical_schema_sha256: sha(&inventory.physical_schema_sha256)?,
             semantic_schema_sha256: sha(&inventory.semantic_schema_sha256)?,
-            blob_field_id: inventory.blob_field_id.ok_or("Missing original Blob field identity")?,
+            blob_field_ids: vec![inventory.blob_field_id.ok_or("Missing original Blob field identity")?],
             metadata_budget: selection.metadata_budget_bytes,
         };
         let observation = observe_managed_blob_candidate(&source.root,
@@ -347,7 +347,7 @@ async fn run_candidate(
             physical_schema_sha256: crate::physical_file::physical_shape_digest(&schema)
                 .map_err(|error| error.to_string())?.to_vec(),
             semantic_schema_sha256: SemanticSchemaIdentityV3::from_arrow(&schema).digest().to_vec(),
-            media_rows_sha256: observation.media_rows_sha256().to_vec(),
+            media_rows_sha256: observation.media_rows_sha256().map_err(|error| error.to_string())?.to_vec(),
             rows: observation.manifest.next_row_id, sdk_joined: true,
         })
     }.await;

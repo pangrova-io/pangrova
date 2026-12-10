@@ -35,6 +35,9 @@ use crate::{
 };
 
 const MAX_ROWS: usize = 4096;
+// Share the original singleton fact capacity across all media fields. This
+// keeps the private proof bounded independently of empty/very small media.
+const MAX_MEDIA_FACTS: usize = MAX_ROWS;
 const MAX_BATCH_BYTES: usize = 16 * 1024 * 1024;
 const MAX_STAGE_BYTES: u64 = 256 * 1024 * 1024;
 const CHUNK: usize = 64 * 1024;
@@ -133,14 +136,61 @@ pub(crate) fn managed_blob_input_schema(input: &Schema, columns: &[String])
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MediaFact { size: u64, digest: [u8; 32] }
-struct InputFacts { rows: Vec<Option<MediaFact>>, bytes: usize, complete: bool }
+type MediaRows = Vec<Option<MediaFact>>;
+type FieldMedia<T> = BTreeMap<T, MediaRows>;
+
+struct InputFacts {
+    media: FieldMedia<usize>,
+    rows: usize,
+    bytes: usize,
+    complete: bool,
+}
+
+fn media_fact_capacity(rows: usize, fields: usize) -> bool {
+    rows <= MAX_ROWS && fields > 0 && rows.checked_mul(fields)
+        .is_some_and(|cells| cells <= MAX_MEDIA_FACTS)
+}
+
+fn field_facts(column: &dyn Array, rows: usize) -> std::result::Result<MediaRows, ArrowError> {
+    let bad = |message: &str| ArrowError::InvalidArgumentError(message.to_owned());
+    let values = column.as_any().downcast_ref::<StructArray>()
+        .ok_or_else(|| bad("Managed Blob input is not its logical struct"))?;
+    let data = values.column(0).as_any().downcast_ref::<LargeBinaryArray>()
+        .ok_or_else(|| bad("Managed Blob input does not contain logical bytes"))?;
+    let uri = values.column(1).as_any().downcast_ref::<StringArray>()
+        .ok_or_else(|| bad("Managed Blob input does not contain its logical URI child"))?;
+    let range = if values.num_columns() == 4 {
+        Some((values.column(2).as_any().downcast_ref::<UInt64Array>()
+            .ok_or_else(|| bad("Managed Blob position is not UInt64"))?,
+            values.column(3).as_any().downcast_ref::<UInt64Array>()
+            .ok_or_else(|| bad("Managed Blob size is not UInt64"))?))
+    } else { None };
+    let mut facts = Vec::new();
+    facts.try_reserve_exact(rows).map_err(|_| bad("Managed Blob field fact allocation"))?;
+    for row in 0..rows {
+        if values.is_null(row) {
+            facts.push(None);
+        } else {
+            if data.is_null(row) || !uri.is_null(row) {
+                return Err(bad("Managed Blob byte input cannot reference external objects"));
+            }
+            if range.is_some_and(|(position, size)|
+                !position.is_null(row) || !size.is_null(row)) {
+                return Err(bad("Lance Blob logical byte values cannot specify an external URI range"));
+            }
+            let value = data.value(row);
+            facts.push(Some(MediaFact { size: value.len() as u64, digest: Sha256::digest(value).into() }));
+        }
+    }
+    Ok(facts)
+}
 
 /// Existing RecordBatchReader contract, bounded per batch and aggregate
 /// input. Arrow payload memory is not used as the dataset staging store.
 struct CheckedInput {
     input: Box<dyn RecordBatchReader + Send>,
     schema: SchemaRef,
-    blob: usize,
+    blobs: Vec<usize>,
     facts: Arc<Mutex<InputFacts>>,
     input_budget: usize,
 }
@@ -158,40 +208,25 @@ impl Iterator for CheckedInput {
             if batch.schema() != self.schema || batch.get_array_memory_size() > MAX_BATCH_BYTES {
                 return Err(bad("Managed Blob input batch differs from its bounded original schema"));
             }
-            let values = batch.column(self.blob).as_any().downcast_ref::<StructArray>()
-                .ok_or_else(|| bad("Managed Blob input is not its logical struct"))?;
-            let data = values.column(0).as_any().downcast_ref::<LargeBinaryArray>()
-                .ok_or_else(|| bad("Managed Blob input does not contain logical bytes"))?;
-            let uri = values.column(1).as_any().downcast_ref::<StringArray>()
-                .ok_or_else(|| bad("Managed Blob input does not contain its logical URI child"))?;
-            let range = if values.num_columns() == 4 {
-                Some((values.column(2).as_any().downcast_ref::<UInt64Array>()
-                    .ok_or_else(|| bad("Managed Blob position is not UInt64"))?,
-                    values.column(3).as_any().downcast_ref::<UInt64Array>()
-                    .ok_or_else(|| bad("Managed Blob size is not UInt64"))?))
-            } else { None };
             let mut facts = self.facts.lock().map_err(|_| bad("Managed Blob input facts unavailable"))?;
             let bytes = facts.bytes.checked_add(batch.get_array_memory_size())
                 .filter(|bytes| *bytes <= self.input_budget)
                 .ok_or_else(|| bad("Managed Blob input byte grant exhausted"))?;
-            if facts.rows.len().checked_add(batch.num_rows()).is_none_or(|rows| rows > MAX_ROWS) {
-                return Err(bad("Managed Blob input row grant exhausted"));
+            let rows = facts.rows.checked_add(batch.num_rows())
+                .filter(|rows| media_fact_capacity(*rows, self.blobs.len()))
+                .ok_or_else(|| bad("Managed Blob input row/field fact grant exhausted"))?;
+            // Accumulate each batch only after every declared column has
+            // supplied its ordinary NULL/empty/bytes witnesses.
+            let batch_facts = self.blobs.iter().map(|&index| {
+                Ok((index, field_facts(batch.column(index).as_ref(), batch.num_rows())?))
+            }).collect::<std::result::Result<FieldMedia<usize>, ArrowError>>()?;
+            for (index, values) in batch_facts {
+                let accumulated = facts.media.entry(index).or_default();
+                accumulated.try_reserve_exact(values.len())
+                    .map_err(|_| bad("Managed Blob aggregate field fact allocation"))?;
+                accumulated.extend(values);
             }
-            for row in 0..batch.num_rows() {
-                if values.is_null(row) {
-                    facts.rows.push(None);
-                } else {
-                    if data.is_null(row) || !uri.is_null(row) {
-                        return Err(bad("Managed Blob byte input cannot reference external objects"));
-                    }
-                    let value = data.value(row);
-                    if range.is_some_and(|(position, size)|
-                        !position.is_null(row) || !size.is_null(row)) {
-                        return Err(bad("Lance Blob logical byte values cannot specify an external URI range"));
-                    }
-                    facts.rows.push(Some(MediaFact { size: value.len() as u64, digest: Sha256::digest(value).into() }));
-                }
-            }
+            facts.rows = rows;
             facts.bytes = bytes;
             Ok(batch)
         });
@@ -217,7 +252,7 @@ pub(crate) struct PreparedManagedBlob {
     // authenticate different facts. They are never interchangeable.
     pub(crate) physical_schema_sha256: [u8; 32],
     pub(crate) semantic_schema_sha256: [u8; 32],
-    pub(crate) blob_field_id: i32,
+    blob_field_ids: Vec<i32>,
     pub(crate) transaction_relative_path: String,
     pub(crate) transaction_bytes: Vec<u8>,
     pub(crate) transaction_sha256: [u8; 32],
@@ -227,6 +262,14 @@ pub(crate) struct PreparedManagedBlob {
     stage: Arc<ManagedBlobStageStore>,
 }
 impl PreparedManagedBlob {
+    // No changes to the external singleton inventory or its eligibility.
+    pub(crate) fn qualified_blob_field_id(&self) -> std::result::Result<i32, String> {
+        match self.blob_field_ids.as_slice() {
+            [field] => Ok(*field),
+            _ => Err("Managed Blob publication requires one qualified field".into()),
+        }
+    }
+
     pub(crate) fn retire_stage(&self) -> std::result::Result<(), String> { self.stage.retire() }
 
     pub(crate) async fn read_member_range(
@@ -265,6 +308,20 @@ pub(crate) async fn prepare_managed_blob_create(
     input_budget: usize, stage_budget: u64, metadata_budget: u64,
     intent_id: &str, transaction_id: Uuid, timestamp_nanos: u128,
 ) -> Result<PreparedManagedBlob> {
+    // The externally called producer remains strictly singleton, before
+    // creation of any private stage object.
+    if managed_schema_fields(&input.schema())?.len() != 1 {
+        return Err(invalid("Managed Blob CREATE requires one qualified logical whole-object field"));
+    }
+    prepare_managed_blob_create_fields(parent, input, input_budget, stage_budget,
+        metadata_budget, intent_id, transaction_id, timestamp_nanos).await
+}
+
+async fn prepare_managed_blob_create_fields(
+    parent: &FsPath, input: Box<dyn RecordBatchReader + Send>,
+    input_budget: usize, stage_budget: u64, metadata_budget: u64,
+    intent_id: &str, transaction_id: Uuid, timestamp_nanos: u128,
+) -> Result<PreparedManagedBlob> {
     if transaction_id.is_nil() || timestamp_nanos == 0 || intent_id.len() != 64
         || !intent_id.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
         || input_budget == 0 || input_budget > MAX_STAGE_BYTES as usize
@@ -274,14 +331,16 @@ pub(crate) async fn prepare_managed_blob_create(
         return Err(invalid("Managed Blob CREATE requires bounded original write authority and intent"));
     }
     let schema = input.schema();
-    // Stage facts and the publication inventory still describe exactly one field.
     let fields = managed_schema_fields(&schema)?;
-    let [blob_index] = fields.as_slice() else {
-        return Err(invalid("Managed Blob CREATE requires one qualified logical whole-object field"));
-    };
-    let blob_index = *blob_index;
-    let blob_name = schema.fields()[blob_index].name().clone();
-    let facts = Arc::new(Mutex::new(InputFacts { rows: Vec::new(), bytes: 0, complete: false }));
+    if !media_fact_capacity(1, fields.len()) {
+        return Err(invalid("Managed Blob field count exceeds the shared fact capacity"));
+    }
+    // Retain the exact logical selection, never infer semantic roles from
+    // ordinary Arrow shape or use SDK-generated field IDs before writing.
+    let blob_names: Vec<_> = fields.iter().map(|&index| schema.fields()[index].name().clone()).collect();
+    let facts = Arc::new(Mutex::new(InputFacts {
+        media: BTreeMap::new(), rows: 0, bytes: 0, complete: false,
+    }));
     let stage = ManagedBlobStageStore::new(parent, stage_budget).map_err(invalid)?;
     let registry = Arc::new(ObjectStoreRegistry::empty());
     registry.insert("pangrova-blob-stage", Arc::new(ManagedBlobStageProvider(stage.clone())));
@@ -298,14 +357,17 @@ pub(crate) async fn prepare_managed_blob_create(
         max_rows_per_group: 64,
         ..Default::default()
     };
-    let checked = CheckedInput { input, schema: schema.clone(), blob: blob_index,
+    let checked = CheckedInput { input, schema: schema.clone(), blobs: fields.clone(),
         facts: facts.clone(), input_budget };
     let sdk = InsertBuilder::new(STAGE_URI).with_params(&params)
         .execute_uncommitted_stream(RecordBatchIterator::new(checked, schema)).await?;
-    let expected = {
+    let (rows, expected) = {
         let mut facts = facts.lock().map_err(|_| invalid("Managed Blob input facts unavailable"))?;
-        if !facts.complete || facts.rows.is_empty() { return Err(invalid("Managed Blob input is incomplete or empty")); }
-        std::mem::take(&mut facts.rows)
+        if !facts.complete || facts.rows == 0 || facts.media.len() != fields.len()
+            || facts.media.values().any(|media| media.len() != facts.rows) {
+            return Err(invalid("Managed Blob input is incomplete or empty"));
+        }
+        (facts.rows, std::mem::take(&mut facts.media))
     };
     if sdk.read_version != 0 { return Err(invalid("Managed Blob CREATE returned a nonzero source version")); }
     let operation = sdk.operation;
@@ -317,16 +379,27 @@ pub(crate) async fn prepare_managed_blob_create(
     let expected_rows = fragments.iter().try_fold(0usize, |sum, fragment|
         fragment.physical_rows.and_then(|rows| sum.checked_add(rows)))
         .ok_or_else(|| invalid("Managed Blob SDK fragments lack exact row counts"))?;
-    let blob_field = schema.fields.iter().find(|field| field.name == blob_name && field.is_blob_v2())
-        .filter(|field| field.id >= 0)
-        .ok_or_else(|| invalid("Official managed Blob source event lacks its stable field ID"))?.id;
+    let blob_field_ids: Vec<i32> = schema.fields.iter().filter(|field| field.is_blob_v2())
+        .map(|field| field.id).collect();
+    let sdk_names: Vec<&str> = schema.fields.iter().filter(|field| field.is_blob_v2())
+        .map(|field| field.name.as_str()).collect();
+    if sdk_names != blob_names.iter().map(String::as_str).collect::<Vec<_>>()
+        || blob_field_ids.iter().any(|id| *id < 0)
+        || blob_field_ids.iter().copied().collect::<HashSet<_>>().len() != fields.len() {
+        return Err(invalid("Official managed Blob fields differ from their declared logical selection"));
+    }
+    let mut pending = expected;
+    let expected = fields.iter().zip(&blob_field_ids).map(|(index, id)| {
+        pending.remove(index).map(|facts| (*id, facts))
+            .ok_or_else(|| invalid("Missing original managed Blob field facts"))
+    }).collect::<Result<FieldMedia<i32>>>()?;
     // Only the official operation has the actual descriptor schema. Do not
     // fingerprint the incoming client logical bytes/URI Arrow struct.
     let operation_schema: &lance_core::datatypes::Schema = schema;
     let operation_schema = Schema::from(operation_schema);
     let physical_schema_sha256 = crate::physical_file::physical_shape_digest(&operation_schema)?;
     let semantic = SemanticSchemaIdentityV3::from_arrow(&operation_schema);
-    if expected_rows != expected.len() || staged_files.is_empty() {
+    if expected_rows != rows || staged_files.is_empty() {
         return Err(invalid("Managed Blob SDK transaction differs from original media schema or rows"));
     }
     validate_operation(None, &operation)?;
@@ -342,7 +415,7 @@ pub(crate) async fn prepare_managed_blob_create(
     let (mut manifest, indices) = transaction.build_manifest(None, vec![], &transaction_file, &config)?;
     if !indices.is_empty() || manifest.version != 1 || !manifest.has_managed_blobs()
         || !manifest.uses_stable_row_ids() || !manifest.uses_non_reusable_field_ids()
-        || manifest.next_row_id != expected.len() as u64 || !manifest.base_paths.is_empty()
+        || manifest.next_row_id != rows as u64 || !manifest.base_paths.is_empty()
         || manifest.data_storage_format.lance_file_format() != ConcreteFileVersion::V2_2
         || manifest.tag.as_deref() != Some(intent_id)
     {
@@ -403,9 +476,9 @@ pub(crate) async fn prepare_managed_blob_create(
     let transaction_object = ExactObject::new(transaction_store, transaction_stat, metadata_budget as usize)?;
     let semantic_schema_sha256 = semantic.digest();
     let original = ManagedBlobCandidateExpectation {
-        intent: intent_id, transaction_id, timestamp_nanos, rows: expected.len() as u64,
+        intent: intent_id, transaction_id, timestamp_nanos, rows: rows as u64,
         manifest_sha256, transaction_sha256, physical_schema_sha256, semantic_schema_sha256,
-        blob_field_id: blob_field, metadata_budget,
+        blob_field_ids: blob_field_ids.clone(), metadata_budget,
     };
     let actual = observe_managed_blob_candidate(stage.root(), manifest_object,
         transaction_object, receipts, &original).await?;
@@ -420,7 +493,7 @@ pub(crate) async fn prepare_managed_blob_create(
     }
     Ok(PreparedManagedBlob {
         manifest: reopened, manifest_bytes, manifest_sha256, physical_schema_sha256, semantic_schema_sha256,
-        blob_field_id: blob_field,
+        blob_field_ids,
         transaction_relative_path, transaction_bytes,
         transaction_sha256, members, objects, stage,
     })
@@ -437,22 +510,26 @@ pub(crate) struct ManagedBlobCandidateExpectation<'a> {
     pub(crate) transaction_sha256: [u8; 32],
     pub(crate) physical_schema_sha256: [u8; 32],
     pub(crate) semantic_schema_sha256: [u8; 32],
-    pub(crate) blob_field_id: i32,
+    pub(crate) blob_field_ids: Vec<i32>,
     pub(crate) metadata_budget: u64,
 }
 
 pub(crate) struct ObservedManagedBlobCandidate {
     pub(crate) manifest: Manifest,
-    /// Actual bytes per stable row (including an explicit null witness).
-    pub(crate) media: Vec<Option<MediaFact>>,
+    /// Actual bytes per stable field and row (including explicit null witnesses).
+    media: FieldMedia<i32>,
 }
 
 impl ObservedManagedBlobCandidate {
-    pub(crate) fn media_rows_sha256(&self) -> [u8; 32] {
+    pub(crate) fn media_rows_sha256(&self) -> Result<[u8; 32]> {
+        if self.media.len() != 1 {
+            return Err(invalid("Singleton publication seal cannot represent multiple managed Blob fields"));
+        }
+        let rows = self.media.values().next().ok_or_else(|| invalid("Missing observed managed Blob field"))?;
         let mut hash = Sha256::new();
         hash.update(b"pangrova.lance.managed-blob.rows.v1\0");
-        hash.update((self.media.len() as u64).to_be_bytes());
-        for fact in &self.media {
+        hash.update((rows.len() as u64).to_be_bytes());
+        for fact in rows {
             match fact {
                 None => hash.update([0_u8]),
                 Some(fact) => {
@@ -462,7 +539,7 @@ impl ObservedManagedBlobCandidate {
                 }
             }
         }
-        hash.finalize().into()
+        Ok(hash.finalize().into())
     }
 }
 
@@ -475,7 +552,10 @@ pub(crate) async fn observe_managed_blob_candidate(
 ) -> Result<ObservedManagedBlobCandidate> {
     let metadata_budget = original.metadata_budget;
     if original.rows == 0 || original.rows > MAX_ROWS as u64
-        || original.blob_field_id < 0 || original.transaction_id.is_nil()
+        || !media_fact_capacity(original.rows as usize, original.blob_field_ids.len())
+        || original.blob_field_ids.iter().any(|id| *id < 0)
+        || original.blob_field_ids.iter().copied().collect::<HashSet<_>>().len() != original.blob_field_ids.len()
+        || original.transaction_id.is_nil()
         || original.timestamp_nanos == 0 || metadata_budget < CHUNK as u64
         || metadata_budget > 8 * 1024 * 1024 || receipts.is_empty() || receipts.len() > 256
         || manifest_object.size().checked_add(transaction_object.size())
@@ -554,7 +634,8 @@ pub(crate) async fn observe_managed_blob_candidate(
     require_managed_blob_table_policy(actual_schema.metadata())?;
     if crate::physical_file::physical_shape_digest(&actual_schema)? != original.physical_schema_sha256
         || !SemanticSchemaIdentityV3::from_digest(original.semantic_schema_sha256).matches(&actual_schema)
-        || !actual.schema.fields.iter().any(|field| field.id == original.blob_field_id && field.is_blob_v2()) {
+        || actual.schema.fields.iter().filter(|field| field.is_blob_v2())
+            .map(|field| field.id).collect::<Vec<_>>() != original.blob_field_ids {
         return Err(invalid("Managed Blob observed schema differs from original physical/semantic identity"));
     }
     let first = actual.fragments.first().ok_or_else(|| invalid("Missing managed Blob fragment"))?;
@@ -565,7 +646,7 @@ pub(crate) async fn observe_managed_blob_candidate(
                 schema_sha256: original.physical_schema_sha256 },
             version: actual.version, manifest_sha256: original.manifest_sha256, manifest: manifest_object.clone(),
             dataset_root: root.clone(), bases: HashMap::new(), objects: HashMap::new(),
-        }, first.id, rows as u64, original.blob_field_id, metadata_budget,
+        }, first.id, rows as u64, original.blob_field_ids[0], metadata_budget,
     ).await?;
     if observed.digest() != original.semantic_schema_sha256 || needs.iter().any(|need| {
         receipts.get(&(None, need.path.clone())).is_none_or(|object|
@@ -586,7 +667,9 @@ pub(crate) async fn observe_managed_blob_candidate(
     }, original.rows, metadata_budget, MAX_BATCH_BYTES).await?;
     let mut selected = HashSet::new();
     let mut seen = HashSet::new();
-    let mut media = vec![None; original.rows as usize];
+    let mut media = original.blob_field_ids.iter().map(|&field| {
+        (field, vec![None; original.rows as usize])
+    }).collect::<FieldMedia<i32>>();
     for fragment in actual.fragments.iter() {
         for file in &fragment.files {
             if file.base_id.is_some() { return Err(invalid("Unexpected foreign managed Blob data carrier")); }
@@ -609,20 +692,24 @@ pub(crate) async fn observe_managed_blob_candidate(
             if id >= original.rows || !seen.insert(id) {
                 return Err(invalid("Managed Blob stable row ID differs from initial row domain"));
             }
-            let prepared = accepted.prepare_blob_at(original.manifest_sha256,
-                fragment.id, offset as u32, id, original.blob_field_id).await?;
-            if let Some(prepared) = prepared {
-                let required = prepared.requirement();
-                if !matches!(required.placement, BlobPlacement::Inline | BlobPlacement::Managed)
-                    || required.base_id.is_some() {
-                    return Err(invalid("Observed managed Blob actual descriptor differs from qualified CREATE"));
+            // Join the physical row with every declared stable SDK field;
+            // a NULL is a witness distinct from a valid zero-byte value.
+            for (&field, facts) in &mut media {
+                let prepared = accepted.prepare_blob_at(original.manifest_sha256,
+                    fragment.id, offset as u32, id, field).await?;
+                if let Some(prepared) = prepared {
+                    let required = prepared.requirement();
+                    if !matches!(required.placement, BlobPlacement::Inline | BlobPlacement::Managed)
+                        || required.base_id.is_some() {
+                        return Err(invalid("Observed managed Blob actual descriptor differs from qualified CREATE"));
+                    }
+                    selected.insert(required.object_path.clone());
+                    let blob = prepared.open().await?;
+                    let mut cursor = blob.cursor(0..blob.size(), CHUNK).await?;
+                    let mut digest = Sha256::new();
+                    while let Some(bytes) = cursor.next().await? { digest.update(bytes); }
+                    facts[id as usize] = Some(MediaFact { size: blob.size(), digest: digest.finalize().into() });
                 }
-                selected.insert(required.object_path.clone());
-                let blob = prepared.open().await?;
-                let mut cursor = blob.cursor(0..blob.size(), CHUNK).await?;
-                let mut digest = Sha256::new();
-                while let Some(bytes) = cursor.next().await? { digest.update(bytes); }
-                media[id as usize] = Some(MediaFact { size: blob.size(), digest: digest.finalize().into() });
             }
         }
     }
@@ -717,6 +804,65 @@ pub(crate) mod tests {
         assert!(managed_blob_input_schema(&ordinary, &["audio".into(), "audio".into()]).is_err());
     }
 
+    fn two_media_fields() -> Box<dyn RecordBatchReader + Send> {
+        let mut input = ordinary_media(false);
+        let schema = input.schema();
+        let original = input.next().unwrap().unwrap();
+        let second_data = LargeBinaryArray::from_iter([
+            Some(b"second".as_slice()), None, Some(b"".as_slice()), Some(b"other payload".as_slice()),
+        ]);
+        let DataType::Struct(children) = schema.field(1).data_type() else { panic!("Fixture must use Blob ROW"); };
+        let second = StructArray::new(children.clone(),
+            vec![Arc::new(second_data), Arc::new(StringArray::from(vec![None::<&str>; 4]))],
+            Some(NullBuffer::from(vec![true, false, true, true])));
+        // Preserve a same-shaped ordinary ROW without promoting it to Blob.
+        let ordinary = Field::new("ordinary", schema.field(1).data_type().clone(), true);
+        let second_field = Field::new("audio", schema.field(1).data_type().clone(), true)
+            .with_metadata(schema.field(1).metadata().clone());
+        let schema = Arc::new(Schema::new_with_metadata(
+            vec![schema.field(0).clone(), schema.field(1).clone(), ordinary, second_field],
+            schema.metadata().clone()));
+        let batch = RecordBatch::try_new(schema.clone(), vec![
+            original.column(0).clone(), original.column(1).clone(),
+            original.column(1).clone(), Arc::new(second),
+        ]).unwrap();
+        Box::new(RecordBatchIterator::new(vec![Ok(batch.slice(0, 2)), Ok(batch.slice(2, 2))], schema))
+    }
+
+    #[test]
+    fn fact_capacity_counts_cells_not_only_rows() {
+        assert!(media_fact_capacity(MAX_ROWS, 1));
+        assert!(media_fact_capacity(MAX_ROWS / 2, 2));
+        assert!(!media_fact_capacity(MAX_ROWS / 2 + 1, 2));
+        assert!(!media_fact_capacity(MAX_ROWS, usize::MAX));
+        assert!(!media_fact_capacity(1, 0));
+    }
+
+    #[test]
+    fn actual_sdk_private_stage_observes_each_declared_field_without_publication() {
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2)
+            .enable_all().build().unwrap();
+        runtime.block_on(async {
+            let singleton = prepare_managed_blob_create(&std::env::temp_dir(), two_media_fields(),
+                16 * 1024 * 1024, 32 * 1024 * 1024, 8 * 1024 * 1024,
+                &"9".repeat(64), Uuid::new_v4(), 123_987).await;
+            assert!(singleton.is_err());
+            let prepared = prepare_managed_blob_create_fields(&std::env::temp_dir(), two_media_fields(),
+                16 * 1024 * 1024, 32 * 1024 * 1024, 8 * 1024 * 1024,
+                &"9".repeat(64), Uuid::new_v4(), 123_988).await.unwrap();
+            // Preparation compares the reopened media facts to both original
+            // input columns before returning. The ordinary field is excluded.
+            assert_eq!(prepared.manifest.version, 1);
+            assert_eq!(prepared.manifest.next_row_id, 4);
+            let fields: Vec<_> = prepared.manifest.schema.fields.iter()
+                .filter(|field| field.is_blob_v2()).map(|field| (field.name.as_str(), field.id)).collect();
+            assert_eq!(fields.iter().map(|(name, _)| *name).collect::<Vec<_>>(), vec!["payload", "audio"]);
+            assert_eq!(fields.iter().map(|(_, id)| *id).collect::<Vec<_>>(), prepared.blob_field_ids);
+            assert!(prepared.qualified_blob_field_id().is_err());
+            prepared.retire_stage().unwrap();
+        });
+    }
+
     #[test]
     fn actual_sdk_managed_blob_create_closes_candidate_and_reads_only_original_members() {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2)
@@ -750,7 +896,7 @@ pub(crate) mod tests {
             assert_ne!(prepared.semantic_schema_sha256, SemanticSchemaIdentityV3::from_arrow(&fields_only).digest());
             assert_ne!(prepared.physical_schema_sha256, prepared.semantic_schema_sha256);
             assert!(prepared.manifest.schema.fields.iter().any(|field|
-                field.id == prepared.blob_field_id && field.name == "payload" && field.is_blob_v2()));
+                field.id == prepared.qualified_blob_field_id().unwrap() && field.name == "payload" && field.is_blob_v2()));
             assert_eq!(prepared.manifest_sha256, <[u8; 32]>::from(Sha256::digest(&prepared.manifest_bytes)));
             assert_eq!(prepared.transaction_sha256, <[u8; 32]>::from(Sha256::digest(&prepared.transaction_bytes)));
             assert!(prepared.transaction_relative_path.starts_with("_transactions/0-"));
@@ -785,7 +931,7 @@ pub(crate) mod tests {
                 intent: &intent, transaction_id, timestamp_nanos: 123_789, rows: 4,
                 manifest_sha256: prepared.manifest_sha256, transaction_sha256: prepared.transaction_sha256,
                 physical_schema_sha256: prepared.physical_schema_sha256,
-                semantic_schema_sha256: prepared.semantic_schema_sha256, blob_field_id: prepared.blob_field_id,
+                semantic_schema_sha256: prepared.semantic_schema_sha256, blob_field_ids: prepared.blob_field_ids.clone(),
                 metadata_budget: 8 * 1024 * 1024,
             };
             // Copy ordinary members into a distinct object owner and relative
@@ -822,7 +968,7 @@ pub(crate) mod tests {
             let observed = observe_managed_blob_candidate(&root, manifest, transaction, objects, &original)
                 .await.unwrap();
             assert_eq!(observed.manifest.next_row_id, 4);
-            assert_eq!(observed.media, vec![None,
+            assert_eq!(observed.media.values().next().unwrap(), &vec![None,
                 Some(MediaFact { size: 0, digest: Sha256::digest(b"").into() }),
                 Some(MediaFact { size: 3, digest: Sha256::digest(b"abc").into() }),
                 Some(MediaFact { size: 2 * 1024 * 1024, digest: Sha256::digest(vec![7; 2 * 1024 * 1024]).into() }),

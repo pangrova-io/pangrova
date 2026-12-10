@@ -98,7 +98,7 @@ pub unsafe extern "C" fn lance_ffi_blob_stage_create(
         let result = LanceCBlobStageInfo {
             inventory_sha256: stage.inventory, physical_schema_sha256: stage.prepared.physical_schema_sha256,
             semantic_schema_sha256: stage.prepared.semantic_schema_sha256,
-            blob_field_id: stage.prepared.blob_field_id,
+            blob_field_id: stage.prepared.qualified_blob_field_id()?,
             member_count: u32::try_from(stage.members.len()).map_err(|e| e.to_string())?,
             total_bytes: stage.total_bytes, version: stage.prepared.manifest.version,
             row_count: stage.prepared.manifest.next_row_id,
