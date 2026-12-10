@@ -41,7 +41,14 @@ public final class IcebergCompactionGroupCodec {
 
     /** Pure ordinary wire recognition before opening any SDK or source authority. */
     public static boolean isOrdinaryReference(CompactionPlan.Group group) {
-        byte[] wire = Base64.getDecoder().decode(group.inputReference());
+        byte[] wire;
+        try {
+            wire = Base64.getDecoder().decode(group.inputReference());
+        } catch (IllegalArgumentException malformed) {
+            // A group reference is bounded text that the plan record never proves to be Base64, so an
+            // undecodable reference is simply another format's group rather than a recognition failure.
+            return false;
+        }
         return wire.length > HEADER_BYTES && wire.length <= MAX_WIRE_BYTES
                 && ByteBuffer.wrap(wire).getInt() == WIRE_VERSION
                 && Sha256Digests.equalSha256(group.inputInventorySha256(), Sha256Digests.sha256Hex(wire));

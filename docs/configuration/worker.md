@@ -31,6 +31,12 @@ Worker deployment. The stage service has an independently provisioned credential
 and an explicit trust root; neither the normal cluster HTTP credential nor
 the JVM's global TLS trust store substitutes for them.
 
+One qualified deployment installs one stage provider per format service, and it
+installs the Paimon stage provider today. Enabling this option therefore does not
+route another format's rewrite to this Worker: a format needs its own stage
+authority endpoint and an installed provider before the Worker can accept its
+stage tasks, and an uninstalled format's maintenance simply is not offloaded.
+
 The admitted JVM working-set grant is reserved in full from the existing node,
 global memory and tenant budgets before the stage is visible to the Worker
 executor. The allowance stays reserved until the task's real resources have
