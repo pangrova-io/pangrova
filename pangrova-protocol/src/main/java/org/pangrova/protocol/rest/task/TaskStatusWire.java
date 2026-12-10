@@ -13,8 +13,6 @@ import org.pangrova.protocol.v2.TaskAttemptId;
 import org.pangrova.protocol.v2.TaskReport;
 import org.pangrova.protocol.v2.TaskState;
 
-import java.util.List;
-
 /** Binary Worker-to-Coordinator task status delivery. */
 public final class TaskStatusWire {
     public static final String MEDIA_TYPE = "application/x-protobuf";

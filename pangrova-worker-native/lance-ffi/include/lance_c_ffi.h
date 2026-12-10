@@ -37,6 +37,40 @@ typedef struct LanceCWriter LanceCWriter;
 typedef struct LanceCStorage LanceCStorage;
 typedef PangrovaFsVersionReader LanceCVersionReader;
 typedef struct LanceCPhysicalWriter LanceCPhysicalWriter;
+/** Private ordinary initial V2.0 stage, no provider write or publication.
+ * All operations are serialized by its original task owner. */
+typedef struct LanceCOrdinaryFileStage LanceCOrdinaryFileStage;
+typedef struct LanceCOrdinaryFileOptions {
+  const uint8_t* binding;
+  size_t binding_len;
+  const uint8_t* task_attempt;
+  size_t task_attempt_len;
+  const char* spill_directory;
+  uint64_t spill_bytes;
+  uint64_t native_memory_bytes;
+  uint64_t object_read_bytes;
+  uint64_t object_write_bytes;
+  uint64_t deadline_epoch_ms;
+} LanceCOrdinaryFileOptions;
+typedef struct LanceCOrdinaryFileFacts {
+  uint64_t rows;
+  uint64_t bytes;
+  uint8_t sha256[32];
+  uint64_t columnar_conversion_copied_bytes;
+} LanceCOrdinaryFileFacts;
+#define PANGROVA_LANCE_ORDINARY_FILE_CHUNK_BYTES 65536u
+LanceCOrdinaryFileStage* lance_ffi_ordinary_file_open(
+    const LanceCOrdinaryFileOptions* options, const struct ArrowSchema* schema);
+/** Consumes the Arrow array, borrows schema. */
+int32_t lance_ffi_ordinary_file_write(LanceCOrdinaryFileStage* stage,
+    struct ArrowArray* array, const struct ArrowSchema* schema);
+int32_t lance_ffi_ordinary_file_finish(LanceCOrdinaryFileStage* stage, LanceCOrdinaryFileFacts* facts);
+/** Same opened completed local file; at most one bounded synchronous window. */
+int32_t lance_ffi_ordinary_file_read(LanceCOrdinaryFileStage* stage,
+    uint64_t offset, uint8_t* output, size_t count);
+/** Successful local retirement consumes this pointer; failure retains it. */
+int32_t lance_ffi_ordinary_file_close(LanceCOrdinaryFileStage* stage);
+
 
 /* Private local stage of an already issued managed Blob CREATE. No storage
  * write or publish is performed by these operations. All operations on a

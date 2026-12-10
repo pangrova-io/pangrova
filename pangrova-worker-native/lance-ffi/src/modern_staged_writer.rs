@@ -203,6 +203,16 @@ pub(crate) struct ModernStagedWriter {
 }
 
 impl ModernStagedWriter {
+    /// The official initial Dataset field identity is shared by every
+    /// ordinary initial encoder, regardless of the admitted file version.
+    #[cfg(any(feature = "qualification", feature = "official-candidate"))]
+    pub(crate) fn initial_dataset_schema(schema: &arrow_schema::Schema) -> Result<Schema> {
+        crate::blob_contract::require_managed_dataset_schema(schema).map_err(Error::invalid_input)?;
+        let mut lance = Schema::try_from(schema)?;
+        lance.try_assign_new_table_field_ids()?;
+        Ok(lance)
+    }
+
     pub(crate) fn open(
         parent: &Path,
         spill_bytes: u64,
@@ -757,6 +767,8 @@ mod tests {
         use crate::canonical::pangrova::protocol::v2::PhysicalFileWriteFragment;
         use crate::modern_storage_ffi::{lance_ffi_buffer_free, lance_ffi_storage_open, lance_ffi_storage_close, LanceCBuffer};
         use crate::physical_write_ffi::*;
+        use crate::physical_write_plan::checksum;
+        use crate::write_identity::hex_digest;
         use crate::write_drain::LanceCWriteDrainEvidence;
         use prost::Message;
         use sha2::{Digest, Sha256};
@@ -825,6 +837,36 @@ mod tests {
             std::fs::write(root.join("write.pb"), binding.encode_to_vec()).unwrap();
             std::fs::write(root.join("attempt.pb"), attempt_bytes).unwrap();
             std::fs::write(root.join("object-path.txt"), &binding.files[0].opaque_location).unwrap();
+            // The linked C++ probe additionally exercises the ordinary local
+            // managed Dataset encoder. This is an isolated positive encoder
+            // fixture, not a provider authorization or durable host receipt.
+            use crate::canonical::pangrova::protocol::v2::{LanceWriteBinding, LanceWriteOperation,
+                OrdinaryDatasetFileIssuance};
+            let ordinary_schema = ArrowSchema::new(vec![Field::new("id", DataType::Int64, false)]);
+            let schema_fence = crate::physical_schema_identity::try_fingerprint(&ordinary_schema).unwrap();
+            let suffix = format!("attempt-{}", hex_digest(&Sha256::digest(attempt.encode_to_vec())));
+            let dataset = "oss://fixture-bucket/ordinary/data-table.lance";
+            let ordinary = LanceWriteBinding {
+                dataset_uri: dataset.into(),
+                operation: LanceWriteOperation::Create as i32,
+                expected_read_version: 0,
+                schema_fence_sha256: Some(checksum(&schema_fence)),
+                write_id: "ordinary-encoder-fixture".into(),
+                generation: "ordinary-generation".into(),
+                allocation_staging_prefix: "_pangrova/transactions/ordinary-encoder-fixture".into(),
+                transaction_staging_prefix: format!("_pangrova/transactions/ordinary-encoder-fixture/{suffix}"),
+                catalog: original.catalog.clone(),
+                write_column_names: vec!["id".into()],
+                ordinary_file: Some(OrdinaryDatasetFileIssuance {
+                    maximum_file_bytes: 1 << 20,
+                    maximum_transaction_bytes: 1 << 20,
+                    writer_cache_bytes: 1 << 19,
+                    task_attempt: Some(attempt.clone()),
+                    data_uri: format!("{dataset}/data/{suffix}.lance"),
+                }),
+                ..Default::default()
+            };
+            std::fs::write(root.join("ordinary-file.pb"), ordinary.encode_to_vec()).unwrap();
         }
     }
 
@@ -842,6 +884,10 @@ mod tests {
         let actual = std::fs::read(&binding.files[0].opaque_location).unwrap();
         assert_eq!(receipt.size_bytes, actual.len() as u64);
         assert_eq!(receipt.object_checksum, Some(checksum(&Sha256::digest(&actual))));
+        let stage_path = root.join("ordinary-stage.lance");
+        let actual_stage = std::fs::read(&stage_path).unwrap();
+        assert_eq!(std::fs::read(root.join("ordinary-stage.sha256")).unwrap(),
+            Sha256::digest(&actual_stage).as_slice());
         let schema = arrow_ipc::reader::StreamReader::try_new(
             std::io::Cursor::new(&binding.physical_schema), None,
         ).unwrap().schema();
@@ -859,6 +905,23 @@ mod tests {
                 .await.unwrap().try_collect::<Vec<_>>().await.unwrap();
             let values = batches.iter().flat_map(|b| {
                 b.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().iter().copied()
+            }).collect::<Vec<_>>();
+            assert_eq!(values, [101, 202, 303]);
+
+            let stage_path = object_store::path::Path::from_absolute_path(&stage_path).unwrap();
+            let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
+            let observed = crate::control_metadata::observe(store.as_ref(), &stage_path, None).await.unwrap();
+            let object = crate::exact_object::ExactObject::new(store, observed, 1 << 20).unwrap();
+            let ordinary_schema = ArrowSchema::new(vec![Field::new("id", DataType::Int64, false)]);
+            let reader = crate::physical_file::open_exact_file(
+                object, ConcreteFileVersion::V2_0, 3,
+                Some(crate::physical_file::legacy_digest(&ordinary_schema).unwrap()),
+                crate::physical_file::METADATA_BUDGET,
+            ).await.unwrap();
+            let batches = crate::physical_file::read_projected(&reader, &["id"], 0..3, 2)
+                .await.unwrap().try_collect::<Vec<_>>().await.unwrap();
+            let values = batches.iter().flat_map(|batch| {
+                batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().iter().copied()
             }).collect::<Vec<_>>();
             assert_eq!(values, [101, 202, 303]);
         });

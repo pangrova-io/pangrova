@@ -63,11 +63,8 @@ impl DatasetOverwriteStage {
         writer_cache_bytes: u64,
         arrow_schema: SchemaRef,
     ) -> Result<Self> {
-        crate::blob_contract::require_managed_dataset_schema(arrow_schema.as_ref())
-            .map_err(Error::invalid_input)?;
-        let mut schema = Schema::try_from(arrow_schema.as_ref())?;
-        // New datasets use the SDK's own non-reusable field-ID allocation.
-        schema.try_assign_new_table_field_ids()?;
+        // Share the official non-reusable initial field-ID allocation.
+        let schema = ModernStagedWriter::initial_dataset_schema(arrow_schema.as_ref())?;
         Self::open_with_schema(
             DatasetOrigin::Initial, root, parent, spill_bytes, writer_cache_bytes, schema,
         )

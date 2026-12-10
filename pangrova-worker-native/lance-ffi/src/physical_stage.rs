@@ -120,6 +120,19 @@ impl FileStage {
         digest.ok_or_else(|| io::Error::other("Physical local stage has no closed content digest"))
     }
 
+    /// The original completed ordinary encoder retains this single opened
+    /// file throughout bounded provider transfer. Never expose its path.
+    #[cfg(feature = "official-candidate")]
+    pub(crate) fn open_completed_input(&self) -> std::result::Result<File, String> {
+        self.closed_local_digest().map_err(|error| error.to_string())?;
+        let size = self.size()?;
+        let input = File::open(&self.file).map_err(|error| error.to_string())?;
+        if input.metadata().map_err(|error| error.to_string())?.len() != size {
+            return Err("Original completed physical file extent differs".into());
+        }
+        Ok(input)
+    }
+
     /// Open one existing private file. Callers supply the actual transfer buffer;
     /// neither the reader nor checksum validation allocates a file-sized payload.
     fn transfer(&self) -> std::result::Result<StageTransfer, String> {
