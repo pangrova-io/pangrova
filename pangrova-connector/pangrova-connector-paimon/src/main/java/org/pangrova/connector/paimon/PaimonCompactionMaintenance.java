@@ -46,6 +46,12 @@ import java.util.function.Supplier;
  * <p>The input reference is the bounded encoded metadata from
  * {@link PaimonCompactionGroupCodec}; the receipt reference is the Base64-encoded
  * {@link PaimonCompactionStageMessage} wire owned by the Worker commit.</p>
+ *
+ * <p>Unlike the Iceberg bridge, this class takes no draft-discard hook. An Iceberg stage buffers
+ * created files in its reserved {@code FileIO} and can still submit them during encoder close, so
+ * it needs an explicit stop. A Paimon stage writes only through an SDK {@code BatchTableWrite}
+ * whose files become submittable at {@code prepareCommit}; closing the stage without that call
+ * leaves nothing to withdraw, and the uncommitted files are unreferenced by any snapshot.</p>
  */
 @Internal
 public final class PaimonCompactionMaintenance implements CompactionMaintenance {
@@ -55,7 +61,6 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
     private final Supplier<FileStoreTable> tableSupplier;
     private final PaimonCompactionGroupBudget budget;
     private final Supplier<Path> spillDirectory;
-    private final Runnable discardUnsubmitted;
     private final PaimonCompactionAuthority.Admission retained;
     private final PaimonCompactionPlanAlgorithm algorithm;
     // Only the serialized, invocation-owned retained planning session uses
@@ -67,14 +72,14 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
 
     /** Creates maintenance operations using the supplied table view and group budget. */
     public PaimonCompactionMaintenance(Supplier<FileStoreTable> table, PaimonCompactionGroupBudget budget,
-            Supplier<Path> spillDirectory, Runnable discardUnsubmitted) {
-        this(table, budget, spillDirectory, discardUnsubmitted, PaimonCompactionPlanAlgorithm.COMPLETE_GROUP);
+            Supplier<Path> spillDirectory) {
+        this(table, budget, spillDirectory, PaimonCompactionPlanAlgorithm.COMPLETE_GROUP);
     }
 
     /** Explicit ordinary SDK algorithm session; never selected by a retained production owner. */
     PaimonCompactionMaintenance(Supplier<FileStoreTable> table, PaimonCompactionGroupBudget budget,
-            Supplier<Path> spillDirectory, Runnable discardUnsubmitted, PaimonCompactionPlanAlgorithm algorithm) {
-        this(table, budget, spillDirectory, discardUnsubmitted, null, algorithm);
+            Supplier<Path> spillDirectory, PaimonCompactionPlanAlgorithm algorithm) {
+        this(table, budget, spillDirectory, null, algorithm);
     }
 
     /** Private, retained catalog planner. Physical stage admission is deliberately separate. */
@@ -82,16 +87,15 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
             PaimonCompactionAuthority.Admission retained) {
         this(() -> table, budget, () -> {
             throw new UnsupportedOperationException("Retained planning has no Worker spool authority");
-        }, () -> {}, Objects.requireNonNull(retained), PaimonCompactionPlanAlgorithm.COMPLETE_GROUP);
+        }, Objects.requireNonNull(retained), PaimonCompactionPlanAlgorithm.COMPLETE_GROUP);
     }
 
     private PaimonCompactionMaintenance(Supplier<FileStoreTable> table, PaimonCompactionGroupBudget budget,
-            Supplier<Path> spillDirectory, Runnable discardUnsubmitted, PaimonCompactionAuthority.Admission retained,
+            Supplier<Path> spillDirectory, PaimonCompactionAuthority.Admission retained,
             PaimonCompactionPlanAlgorithm algorithm) {
         this.tableSupplier = Objects.requireNonNull(table, "table supplier");
         this.budget = Objects.requireNonNull(budget, "group budget");
         this.spillDirectory = Objects.requireNonNull(spillDirectory, "spill directory supplier");
-        this.discardUnsubmitted = Objects.requireNonNull(discardUnsubmitted, "draft cleanup");
         this.retained = retained;
         this.algorithm = Objects.requireNonNull(algorithm);
         if (retained != null && algorithm != PaimonCompactionPlanAlgorithm.COMPLETE_GROUP) {

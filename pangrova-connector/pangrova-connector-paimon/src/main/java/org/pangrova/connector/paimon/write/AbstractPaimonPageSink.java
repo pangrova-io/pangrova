@@ -116,23 +116,63 @@ abstract class AbstractPaimonPageSink implements ColumnarPageSink {
             return;
         }
         stopped = true;
-        closeWrite();
         aborted = true;
+        releaseOwners();
     }
 
     @Override
     public void close() {
         stopped = true;
-        // The writer may still be joining compaction/IO. Its owner and spill
-        // manager must survive a failed close; never free them first.
-        closeWrite();
+        releaseOwners();
+    }
+
+    /**
+     * Attempts every sink owner exactly once, in the order their dependencies release.
+     *
+     * <p>The writer must go before the spill manager because it may still be joining SDK compaction
+     * that writes through that manager. A failing writer close must not stop the later releases: the
+     * commit and the {@link IOManager} hold the worker's spill space, and skipping them leaves that
+     * space allocated for the rest of the process. Reported failure is the first one; the rest are
+     * attached as suppressed so no close failure is lost.</p>
+     */
+    private void releaseOwners() {
+        ConnectorException primary = null;
+        if (!writeClosed) {
+            primary = report(primary, closeFailure(tableWrite, "writer"));
+            writeClosed = true;
+        }
         if (!commitClosed) {
-            closeResource(tableCommit, "commit");
+            primary = report(primary, closeFailure(tableCommit, "commit"));
             commitClosed = true;
         }
         if (!ioClosed) {
-            closeResource(ioManager, "spill manager");
+            primary = report(primary, closeFailure(ioManager, "spill manager"));
             ioClosed = true;
+        }
+        if (primary != null) {
+            throw primary;
+        }
+    }
+
+    private static ConnectorException report(ConnectorException primary, ConnectorException failure) {
+        if (failure == null) {
+            return primary;
+        }
+        if (primary == null) {
+            return failure;
+        }
+        primary.addSuppressed(failure);
+        return primary;
+    }
+
+    private ConnectorException closeFailure(AutoCloseable resource, String name) {
+        try {
+            resource.close();
+            return null;
+        } catch (Exception failure) {
+            return new ConnectorException(PangrovaErrorCode.CONNECTOR_WRITE_ERROR,
+                    "Failed to close Paimon " + name + " for " + output.schemaName() + "." + output.tableName(),
+                    failure);
         }
     }
 
@@ -157,23 +197,6 @@ abstract class AbstractPaimonPageSink implements ColumnarPageSink {
 
     private void requireWriting() {
         if (stopped) throw new IllegalStateException("Paimon write sink has stopped accepting rows");
-    }
-
-    private void closeWrite() {
-        if (!writeClosed) {
-            closeResource(tableWrite, "writer");
-            writeClosed = true;
-        }
-    }
-
-    private void closeResource(AutoCloseable resource, String name) {
-        try {
-            resource.close();
-        } catch (Exception failure) {
-            throw new ConnectorException(PangrovaErrorCode.CONNECTOR_WRITE_ERROR,
-                    "Failed to close Paimon " + name + " for " + output.schemaName() + "." + output.tableName(),
-                    failure);
-        }
     }
 
     /**

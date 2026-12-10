@@ -67,7 +67,7 @@ class PaimonCompactionManifestClosureTest {
             var stageBudget = new PaimonCompactionGroupBudget(16, 16_000_000, 8, 16_000_000);
             var planBudget = new CompactionPlan.Budget(4, 1_000_000, 16, 16_000_000, 16_000_000, 8, 16_000_000);
             var maintenance = new PaimonCompactionMaintenance(() -> table, stageBudget,
-                    () -> directory.resolve("spill"), () -> {});
+                    () -> directory.resolve("spill"));
             var plan = maintenance.plan(run, physical, planBudget, () -> {});
 
             assertThat(plan.run().tableId()).isEqualTo(logical);
@@ -554,7 +554,7 @@ class PaimonCompactionManifestClosureTest {
             var planBudget = new CompactionPlan.Budget(1, 1_000_000, 16, 16_000_000,
                     1_000_000_000L, 8, 16_000_000);
             var maintenance = new PaimonCompactionMaintenance(() -> table, physicalBudget,
-                    () -> directory.resolve("page-spill"), () -> {});
+                    () -> directory.resolve("page-spill"));
             var plan = maintenance.plan(run, identity, planBudget, () -> {});
             var cursor = CompactionPlanPage.Cursor.start(plan);
             var pages = new ArrayList<CompactionPlanPage>();
@@ -577,7 +577,7 @@ class PaimonCompactionManifestClosureTest {
             try (var reopened = new FileSystemCatalog(io, warehouse)) {
                 var fresh = (FileStoreTable) reopened.getTable(id);
                 var recovery = new PaimonCompactionMaintenance(() -> fresh, physicalBudget,
-                        () -> directory.resolve("no-recovery-spill"), () -> {});
+                        () -> directory.resolve("no-recovery-spill"));
                 var regions = new HashSet<String>();
                 for (int i = 0; i < pages.size(); i++) {
                     var restored = recovery.verifyStagedPage(pages.get(i), List.of(attempts.get(i)),

@@ -41,7 +41,7 @@ public final class PaimonFixedSequenceFixture implements AutoCloseable {
         this.catalog = catalog;
         this.table = (FileStoreTable) catalog.getTable(TABLE);
         maintenance = new PaimonCompactionMaintenance(() -> table, PHYSICAL,
-                () -> directory.resolve("spool-" + ProcessHandle.current().pid()), () -> {},
+                () -> directory.resolve("spool-" + ProcessHandle.current().pid()),
                 PaimonCompactionPlanAlgorithm.FIXED_SEQUENCE);
     }
 

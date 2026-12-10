@@ -135,7 +135,7 @@ class PaimonFixedSegmentSdkTest {
             var spi = new CompactionPlan.Budget(1, 64 * 1024, 2, 16_000_000,
                     1_000_000_000L, 2, 16_000_000);
             var complete = new PaimonCompactionMaintenance(() -> table, physical,
-                    () -> directory.resolve("complete-spill"), () -> {});
+                    () -> directory.resolve("complete-spill"));
             var completePlan = complete.plan(run, identity, spi, () -> {});
             assertThatThrownBy(() -> complete.nextPage(CompactionPlanPage.Cursor.start(completePlan), () -> {}))
                     .isInstanceOf(RuntimeException.class);
@@ -261,7 +261,7 @@ class PaimonFixedSegmentSdkTest {
 
     private PaimonCompactionMaintenance sequenceMaintenance(FileStoreTable table,
             PaimonCompactionGroupBudget physical, String spill) {
-        return new PaimonCompactionMaintenance(() -> table, physical, () -> directory.resolve(spill), () -> {},
+        return new PaimonCompactionMaintenance(() -> table, physical, () -> directory.resolve(spill),
                 PaimonCompactionPlanAlgorithm.FIXED_SEQUENCE);
     }
 

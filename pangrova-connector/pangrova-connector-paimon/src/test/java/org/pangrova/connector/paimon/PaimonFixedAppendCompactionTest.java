@@ -66,7 +66,7 @@ class PaimonFixedAppendCompactionTest {
                     1_000_000_000L, 8, 16_000_000);
             var physical = new PaimonCompactionGroupBudget(16, 16_000_000, 8, 16_000_000);
             var maintenance = new PaimonCompactionMaintenance(() -> table, physical,
-                    () -> directory.resolve("stage"), () -> {});
+                    () -> directory.resolve("stage"));
             var plan = maintenance.plan(run, identity, budget, () -> {});
             var scope = new HashSet<String>();
             var staged = stagePages(maintenance, plan, scope, filesPerBucket);
@@ -136,7 +136,7 @@ class PaimonFixedAppendCompactionTest {
                     PaimonReadBinder.version(table, parent).token());
             var physical = new PaimonCompactionGroupBudget(16, 16_000_000, 8, 16_000_000);
             var maintenance = new PaimonCompactionMaintenance(() -> table, physical,
-                    () -> directory.resolve("page-spill"), () -> {});
+                    () -> directory.resolve("page-spill"));
             var fullBudget = new CompactionPlan.Budget(4, 1_000_000, 16, 16_000_000,
                     1_000_000_000L, 8, 16_000_000);
             var full = maintenance.plan(run, identity, fullBudget, () -> {});
@@ -165,7 +165,7 @@ class PaimonFixedAppendCompactionTest {
             try (var reopened = new FileSystemCatalog(io, warehouse)) {
                 var fresh = (FileStoreTable) reopened.getTable(id);
                 var recovery = new PaimonCompactionMaintenance(() -> fresh, physical,
-                        () -> directory.resolve("recovery-spill"), () -> {});
+                        () -> directory.resolve("recovery-spill"));
                 while (true) {
                     var page = maintenance.nextPage(cursor, () -> {});
                     assertThat(recovery.nextPage(cursor, () -> {})).isEqualTo(page);

@@ -606,7 +606,7 @@ public class PaimonMetadata implements CompactionMaintenanceProvider, ConnectorM
         var budget = new PaimonCompactionGroupBudget(1024, Long.MAX_VALUE, 1024, Long.MAX_VALUE);
         var spillDir = java.util.Objects.requireNonNull(procedures.tempDirectory());
         return Optional.of(new PaimonCompactionMaintenance(() -> loadFileStore(handle), budget,
-                () -> java.nio.file.Path.of(spillDir), () -> {}));
+                () -> java.nio.file.Path.of(spillDir)));
     }
 
     private List<SchemaTableName> listTablesInSchema(String schema) {
