@@ -5,12 +5,14 @@ import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
 import org.pangrova.generation.api.job.GenerationJob;
 import org.pangrova.generation.api.exception.GenerationSourceUnqualifiedException;
 import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec;
+import org.pangrova.protocol.catalog.NativeDatasetReadReceiptCodec;
 import org.pangrova.protocol.substrait.SubstraitPlanCodec;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 
 import java.time.Clock;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.function.Consumer;
@@ -20,10 +22,31 @@ import java.util.function.Consumer;
 public final class DurableSourceReadPreparation {
     private final Consumer<GenerationJob> snapshotValidator;
     private final Clock clock;
+    private final CandidatePlanner receiptPlanner;
 
-    public DurableSourceReadPreparation(Consumer<GenerationJob> snapshotValidator, Clock clock) {
+    /** Exact metadata only, not the independent Native task admission. */
+    @FunctionalInterface
+    public interface CandidatePlanner {
+        List<DataSplit> plan(GenerationJob job, List<ReadCandidate> candidates);
+    }
+
+    /** A bound stage projection and the original immutable scan, within its actual attempt deadline. */
+    public record ReadCandidate(DataSplit split, NativeDatasetReadPlanCodec.PhysicalProjection projection,
+            long deadline) {
+        public ReadCandidate {
+            split = DataSplit.newBuilder(Objects.requireNonNull(split, "split")).build();
+            Objects.requireNonNull(projection, "projection");
+            if (deadline <= 0) throw new IllegalArgumentException("Missing original task deadline");
+        }
+
+        @Override public DataSplit split() { return DataSplit.newBuilder(split).build(); }
+    }
+
+    public DurableSourceReadPreparation(Consumer<GenerationJob> snapshotValidator, Clock clock,
+            CandidatePlanner receiptPlanner) {
         this.snapshotValidator = Objects.requireNonNull(snapshotValidator, "snapshotValidator");
         this.clock = Objects.requireNonNull(clock, "clock");
+        this.receiptPlanner = Objects.requireNonNull(receiptPlanner, "receiptPlanner");
     }
 
     /** The original bounded task deadline is not renewed during metadata preparation. */
@@ -39,7 +62,15 @@ public final class DurableSourceReadPreparation {
         // serves all newly claimed partitions in this same bounded window.
         snapshotValidator.accept(job);
         requireCurrentDeadlines(requests);
-        for (var request : requests) requireNativeReceiptQualification(request);
+        var candidates = new ArrayList<ReadCandidate>();
+        for (var request : requests) collectReceiptCandidates(request, candidates);
+        if (candidates.isEmpty()) return;
+        var selected = receiptPlanner.plan(job, List.copyOf(candidates));
+        requireOriginalSelections(candidates, selected);
+        requireCurrentDeadlines(requests);
+        // The existing ordinary gate remains unchanged. Metadata evidence alone
+        // cannot admit a Native materialized reader or replace its original task.
+        throw new GenerationSourceUnqualifiedException("Exact retained materialization Native reader is not qualified");
     }
 
     private static boolean needsExactManifest(DataSplit split) {
@@ -49,7 +80,7 @@ public final class DurableSourceReadPreparation {
                 && !partition.getAcceptedSnapshot().getExactRevisionScopeSha256().isEmpty();
     }
 
-    private static void requireNativeReceiptQualification(SubmitTaskRequest request) {
+    private static void collectReceiptCandidates(SubmitTaskRequest request, List<ReadCandidate> candidates) {
         var task = request.taskRequest();
         var retained = task.getSplitsList().stream().filter(DurableSourceReadPreparation::needsExactManifest).toList();
         if (retained.isEmpty()) return;
@@ -58,15 +89,34 @@ public final class DurableSourceReadPreparation {
             var projection = task.getTaskKind() == TaskKind.TASK_KIND_BACKGROUND_EXPORT
                     ? NativeDatasetReadPlanCodec.physicalExportProjection(plan, task.getOperatorBindingsList())
                     : NativeDatasetReadPlanCodec.physicalProjection(plan);
-            retained.forEach(projection::requireSplit);
+            for (var split : retained) {
+                projection.requireSplit(split);
+                candidates.add(new ReadCandidate(split, projection, task.getDeadlineEpochMs()));
+            }
         } catch (com.google.protobuf.InvalidProtocolBufferException | IllegalArgumentException invalid) {
             throw new GenerationSourceUnqualifiedException(
                     "Retained export lacks its exact source projection", invalid);
         }
-        // Exact selected receipts are currently qualified only by the independent ordinary READ
-        // contract. Keep that contract intact; no path-only fallback and no rejected Worker
-        // issuance while the materialized Native reader is not independently qualified.
-        throw new GenerationSourceUnqualifiedException("Exact retained materialization Native reader is not qualified");
+    }
+
+    static void requireOriginalSelections(List<ReadCandidate> candidates, List<DataSplit> selected) {
+        if (candidates.size() != selected.size()) {
+            throw new IllegalArgumentException("Retained materialization receipt cohort changed");
+        }
+        for (int i = 0; i < candidates.size(); i++) {
+            var original = candidates.get(i).split();
+            var actual = selected.get(i);
+            var detail = actual.getFileDetail();
+            var partition = detail.getScanPartition();
+            if (!partition.hasExactReadReceipts()
+                    || !actual.toBuilder().setFileDetail(detail.toBuilder().setScanPartition(
+                            partition.toBuilder().clearExactReadReceipts())).build().equals(original)
+                    || !candidates.get(i).projection().requireSplit(original)
+                            .equals(partition.getExactReadReceipts().getPhysicalProjectionList())) {
+                throw new IllegalArgumentException("Retained materialization receipt differs from its original scan");
+            }
+            NativeDatasetReadReceiptCodec.decodeOriginalSelection(partition);
+        }
     }
 
     private void requireCurrentDeadlines(List<SubmitTaskRequest> requests) {

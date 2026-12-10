@@ -113,20 +113,55 @@ public interface NativeDatasetReadReceiptPort {
         return NativeDatasetReadReceiptCodec.bind(partition, hydrateReadReceipts(session, snapshot, requirements));
     }
 
+    /** Caller deadline and reserved metadata grant; neither extends the ordinary Native limit. */
+    record ReadPlanningLimits(long deadlineEpochMs, long metadataBytes) {
+        private static final long DEFAULT_TIMEOUT_MS = 60_000;
+
+        public ReadPlanningLimits {
+            if (deadlineEpochMs <= 0 || metadataBytes <= 0
+                    || metadataBytes > NativeDatasetReadPlanCodec.MAX_METADATA_BYTES) {
+                throw new IllegalArgumentException("Invalid Native read planning limits");
+            }
+        }
+
+        public static ReadPlanningLimits standard() {
+            return new ReadPlanningLimits(Math.addExact(System.currentTimeMillis(), DEFAULT_TIMEOUT_MS),
+                    NativeDatasetReadPlanCodec.MAX_METADATA_BYTES);
+        }
+
+        public void requireCurrent() {
+            if (System.currentTimeMillis() >= deadlineEpochMs) {
+                throw new IllegalStateException("Retained partition planning deadline expired");
+            }
+        }
+    }
+
     /** The existing authenticated metadata control plans exact SDK requirements, then the same
      * original catalog authority hydrates those selected members. Not a public scan admission. */
     ScanPartitionDetail planPartitionReadReceipts(ConnectorSession session,
-            ScanPartitionDetail partition, AcceptedSourceSnapshot snapshot, List<String> physicalProjection);
+            ScanPartitionDetail partition, AcceptedSourceSnapshot snapshot, List<String> physicalProjection,
+            ReadPlanningLimits limits);
 
     /** Plan one actual physical split from the already bound ordinary stage.
      * This is the private exact receipt path; it does not select a Worker or
      * activate unqualified production admission. */
     default DataSplit planReadSplit(ConnectorSession session, DataSplit split, PhysicalProjection finalProjection) {
+        return planReadSplit(session, split, finalProjection, ReadPlanningLimits.standard());
+    }
+
+    /** Hydrates the same original physical scan within a caller-owned metadata reservation. */
+    default DataSplit planReadSplit(ConnectorSession session, DataSplit split, PhysicalProjection finalProjection,
+            ReadPlanningLimits limits) {
+        limits.requireCurrent();
         var projection = finalProjection.requireSplit(split);
         DataSplitProtoCodec.requireStableSplitId(split);
         var partition = split.getFileDetail().getScanPartition();
         var snapshot = SourceSnapshotCodec.decode(partition.getAcceptedSnapshot(), split.getCatalog());
-        var selected = planPartitionReadReceipts(session, partition, snapshot, projection);
+        if (snapshot.manifestSize() > limits.metadataBytes()) {
+            throw new IllegalArgumentException("Accepted manifest exceeds its reserved read planning grant");
+        }
+        var selected = planPartitionReadReceipts(session, partition, snapshot, projection, limits);
+        limits.requireCurrent();
         if (!selected.getExactReadReceipts().getPhysicalProjectionList().equals(projection)
                 || !selected.toBuilder().clearExactReadReceipts().build().equals(partition)) {
             throw new IllegalArgumentException("Selected receipts differ from the final physical scan");

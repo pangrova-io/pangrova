@@ -2502,7 +2502,10 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
                                     ModelAuthorityFixtures.artifacts().multipart(stateStoreDataSource),
                                     java.util.Objects.requireNonNull(sharedQueryDispatcher,
                                             "shared QueryDispatcher must be initialized").dagEngine(),
-                                    SqlE2ETestBase::validateArtifactSnapshot),
+                                    SqlE2ETestBase::validateArtifactSnapshot, (job, candidates) -> {
+                                        throw new IllegalStateException(
+                                                "This harness has no retained training receipt lifecycle");
+                                    }),
                             new org.pangrova.coordinator.generation.DurableGenerationDispatcher.Settings(
                                     Duration.ofMinutes(2), Duration.ofSeconds(5), 32),
                             new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory());

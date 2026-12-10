@@ -653,7 +653,8 @@ final class QueryBootstrap {
                                 metadataDataSource),
                         artifactStores.exchanges(metadataDataSource),
                         artifactStores.multipart(metadataDataSource),
-                        queryDispatcher.dagEngine(), this::validateArtifactSnapshot),
+                        queryDispatcher.dagEngine(), this::validateArtifactSnapshot,
+                        this::prepareArtifactReadReceipts),
                 new org.pangrova.coordinator.generation.DurableGenerationDispatcher.Settings(
                         config.artifactDispatchLease(), config.artifactDispatchRetryDelay(),
                         config.artifactDispatchMaxInFlight()),
@@ -681,6 +682,17 @@ final class QueryBootstrap {
         }
         LOG.info("event=artifact_dispatcher_started coordinatorId={} maxInFlight={}",
                 config.coordinatorId(), config.artifactDispatchMaxInFlight());
+    }
+
+    private java.util.List<org.pangrova.protocol.v2.DataSplit> prepareArtifactReadReceipts(
+            org.pangrova.generation.api.job.GenerationJob job,
+            java.util.List<org.pangrova.coordinator.query.execution.dispatch.dag.control.DurableSourceReadPreparation
+                    .ReadCandidate> candidates) {
+        var training = queryExecutionBootstrap.trainingDatasetService();
+        if (training == null) {
+            throw new IllegalStateException("Retained materialization has no existing Dataset lifecycle");
+        }
+        return training.prepareExportReadReceiptCandidates(job, candidates, nativeReadReceiptPorts);
     }
 
     private void validateArtifactSnapshot(org.pangrova.generation.api.job.GenerationJob job) {

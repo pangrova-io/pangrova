@@ -53,12 +53,7 @@ final class DatasetNativePartitionPlan {
                         fence.catalogSha256())) {
             throw new IllegalStateException("Partition inventory requires its original catalog deployment");
         }
-        var properties = descriptor.properties();
-        CatalogStorageRoutingContract.requireS3Routing(properties);
-        // Use the original managed-source namespace, not a new synthetic file-revision profile.
-        var route = ObjectLocation.forRoot(AcceptedSourceSnapshot.REVISION_PROFILE, StorageType.S3, source.location(),
-                properties.get("native.storage.s3.endpoint"), properties.get("native.storage.s3.region"),
-                Map.of(), Map.of("path-style-access", properties.get("native.storage.s3.path-style-access")));
+        var route = retainedSourceRoute(descriptor, source.location());
         var context = DatasetPhysicalSplitPlan.context(read.version(), fence, route, clock.instant());
         RetainedScanEvidence.requireComplete(fence, read.relation().sources());
         DatasetPhysicalSplitPlan.requireCompilation(context, read.relation());
@@ -83,6 +78,15 @@ final class DatasetNativePartitionPlan {
                     member -> decode(verifier, member));
             return new Stored(read, context, route, manifest, descriptor);
         });
+    }
+
+    /** Derive the original managed-source namespace independently of the serving split. */
+    static ObjectLocation retainedSourceRoute(CatalogDescriptor descriptor, String location) {
+        var properties = descriptor.properties();
+        CatalogStorageRoutingContract.requireS3Routing(properties);
+        return ObjectLocation.forRoot(AcceptedSourceSnapshot.REVISION_PROFILE, StorageType.S3, location,
+                properties.get("native.storage.s3.endpoint"), properties.get("native.storage.s3.region"),
+                Map.of(), Map.of("path-style-access", properties.get("native.storage.s3.path-style-access")));
     }
 
     private record Partition(DatasetPhysicalLocator.ManifestPartition locator, DataSplit split) {}

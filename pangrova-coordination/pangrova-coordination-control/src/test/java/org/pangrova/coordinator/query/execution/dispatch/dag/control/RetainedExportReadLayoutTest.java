@@ -68,7 +68,8 @@ class RetainedExportReadLayoutTest {
     @Test
     void oneCurrentLifecycleObservationServesAllOrdinarySourcesInTheClaimedWindow() {
         var observed = new ArrayList<GenerationJob>();
-        var preparation = new DurableSourceReadPreparation(observed::add, Clock.fixed(NOW, ZoneOffset.UTC));
+        var preparation = new DurableSourceReadPreparation(observed::add, Clock.fixed(NOW, ZoneOffset.UTC),
+                (job, candidates) -> { throw new AssertionError("Ordinary local source needs no receipts"); });
         var job = job();
         var first = request(split(1));
         var second = request(split(2));

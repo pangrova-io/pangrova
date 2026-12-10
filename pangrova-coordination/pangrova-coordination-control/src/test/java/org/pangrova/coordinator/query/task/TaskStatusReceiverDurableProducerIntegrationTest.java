@@ -779,7 +779,9 @@ class TaskStatusReceiverDurableProducerIntegrationTest {
                 ModelAuthorityFixtures.artifacts().exchanges(dataSource),
                 new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory(), tracker::placementLoad,
                 new org.pangrova.coordinator.query.execution.dispatch.dag.control.DurableSourceReadPreparation(
-                        ignored -> {}, java.time.Clock.systemUTC())));
+                        ignored -> {}, java.time.Clock.systemUTC(), (job, candidates) -> {
+                            throw new AssertionError("This fixture has no retained receipt candidates");
+                        })));
     }
 
     private void registerTask(SubmitTaskRequest submitted) {

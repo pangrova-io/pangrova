@@ -119,14 +119,31 @@ public sealed interface DatasetPhysicalLocator {
 
     private static ManifestPartition requirePartition(TrainingDatasetLifecycleStore.Version version,
             String scopeSha256, DataSplit split) {
-        var source = version.definition().source();
+        return requirePartition(version.definition().key().id().tenantId(), version.definition().source(),
+                version.snapshot().orElseThrow().sourceReadIdentity(), scopeSha256, split);
+    }
+
+    /** Verify one enrolled source of an immutable vector without replacing the original member identity. */
+    static ManifestPartition requireHeldPartition(String tenant, DatasetSourceHold hold,
+            String scopeSha256, DataSplit split) {
+        var source = hold.source();
+        if (!source.id().equals(split.getSourceId()) || !source.snapshot().equals(split.getSourceSnapshot())
+                || !split.hasCatalog() || !Sha256Digests.matchesSha256(
+                        split.getCatalog().toByteArray(), hold.catalogSha256())) {
+            throw new IllegalArgumentException("Partition differs from its enrolled retained source");
+        }
+        return requirePartition(tenant, source, hold.readIdentity(), scopeSha256, split);
+    }
+
+    private static ManifestPartition requirePartition(String tenant, TrainingDatasetLifecycleStore.Source source,
+            String readIdentity, String scopeSha256, DataSplit split) {
         var detail = split.getFileDetail();
         var partition = detail.getScanPartition();
         requirePartitionShape(split);
         DataSplitProtoCodec.requireStableSplitId(split);
         var ref = partition.getAcceptedSnapshot();
         var accepted = SourceSnapshotCodec.publication(ref, split.getCatalog());
-        requireAcceptedPublication(version, scopeSha256, accepted);
+        requireAcceptedPublication(tenant, source, readIdentity, scopeSha256, accepted);
         if (!accepted.datasetUri().equals(split.getOpaqueLocation())
                 || !partition.getManifestSha256().equals(ref.getManifestSha256())
                 || !partition.getPhysicalSchemaSha256().equals(ref.getPhysicalSchemaSha256())
@@ -161,15 +178,20 @@ public sealed interface DatasetPhysicalLocator {
     /** Verify the original accepted scope independently of a member, including a zero-partition publication. */
     static void requireAcceptedPublication(TrainingDatasetLifecycleStore.Version version,
             String scopeSha256, SourceSnapshotCodec.AcceptedPublication accepted) {
-        var source = version.definition().source();
+        requireAcceptedPublication(version.definition().key().id().tenantId(), version.definition().source(),
+                version.snapshot().orElseThrow().sourceReadIdentity(), scopeSha256, accepted);
+    }
+
+    private static void requireAcceptedPublication(String tenant, TrainingDatasetLifecycleStore.Source source,
+            String expectedIdentity, String scopeSha256, SourceSnapshotCodec.AcceptedPublication accepted) {
         var publication = accepted.identity();
         String readIdentity = "lance-v1:" + publication.membershipId() + ":" + publication.manifestSha256();
-        if (!accepted.tenant().equals(version.definition().key().id().tenantId())
+        if (!accepted.tenant().equals(tenant)
                 || !accepted.tableId().equals(source.uuid()) || !accepted.datasetUri().equals(source.location())
                 || !Long.toString(publication.version()).equals(source.snapshot())
                 || !Sha256Digests.equalSha256(publication.schemaSha256(), source.schemaFingerprint())
                 || !Sha256Digests.equalSha256(scopeSha256, accepted.exactRevisionScopeSha256())
-                || !readIdentity.equals(version.snapshot().orElseThrow().sourceReadIdentity())) {
+                || !readIdentity.equals(expectedIdentity)) {
             throw new IllegalArgumentException("Partition locator differs from selected retained publication");
         }
     }

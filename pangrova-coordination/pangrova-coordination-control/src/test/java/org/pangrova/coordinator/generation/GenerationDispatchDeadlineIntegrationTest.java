@@ -83,7 +83,9 @@ class GenerationDispatchDeadlineIntegrationTest extends ContainerTestBase {
                 new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory(),
                 new org.pangrova.coordinator.query.execution.dispatch.dag.control.DurableSourceReadPreparation(
                         ignored -> { throw new AssertionError("Index jobs have their existing pre-claim validator"); },
-                        java.time.Clock.fixed(NOW, java.time.ZoneOffset.UTC)));
+                        java.time.Clock.fixed(NOW, java.time.ZoneOffset.UTC), (job, candidates) -> {
+                            throw new AssertionError("Index fixture has no retained receipt candidates");
+                        }));
     }
 
     @ParameterizedTest

@@ -643,6 +643,10 @@ public final class TrainingDatasetStatementService {
 
     /** Invoked at each existing generic dispatcher admission, before claiming any source work. */
     public void validateExportSnapshot(GenerationJob job) {
+        requireExportVersion(job);
+    }
+
+    private Version requireExportVersion(GenerationJob job) {
         var version = lifecycle.findExport(job.tenantId(), job.jobId()).orElseThrow(
                 () -> new IllegalStateException("Training Dataset export has no durable lifecycle"));
         if (version.state() != TrainingDatasetState.PUBLISHING
@@ -660,6 +664,33 @@ public final class TrainingDatasetStatementService {
         jobs.loadAuthorizedDispatchSpec(job.tenantId(), job.jobId());
         storageAuthority.requireCurrent(version);
         validateRetainedSource(version);
+        return version;
+    }
+
+    /** Metadata only for the original private retained materialized job, after its committed claim. */
+    @org.pangrova.common.api.annotation.Internal
+    public List<org.pangrova.protocol.v2.DataSplit> prepareExportReadReceiptCandidates(GenerationJob job,
+            List<org.pangrova.coordinator.query.execution.dispatch.dag.control.DurableSourceReadPreparation
+                    .ReadCandidate> candidates,
+            org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts authorities) {
+        var version = requireExportVersion(job);
+        var key = version.definition().key();
+        var stored = lifecycle.sourceHolds(key);
+        if (!version.definition().privateMaterializedVector(stored.size())) {
+            throw new org.pangrova.generation.api.exception.GenerationSourceUnqualifiedException(
+                    "Exact materialized receipt planning requires its original private retained vector");
+        }
+        var logical = catalog.findTrainingDataset(key.id(), key.version()).orElseThrow();
+        var members = DatasetRetainedSourceAuthority.validate(version, logical, stored);
+        DatasetRetainedSourceAuthority.requirePinned(version, members);
+        var snapshots = job.dependencySet().tabularInputs().orElseThrow().snapshots();
+        if (!snapshots.equals(logical.sourceSnapshots())) {
+            throw invalid("Retained export job differs from its original source version vector");
+        }
+        var selected = RetainedExportReadReceiptPlanner.prepare(version, members, candidates, authorities, retention);
+        // The existing current source and authority gates still own this job.
+        requireExportVersion(job);
+        return selected;
     }
 
     /** Completes actual generic publications independently of client polling. */

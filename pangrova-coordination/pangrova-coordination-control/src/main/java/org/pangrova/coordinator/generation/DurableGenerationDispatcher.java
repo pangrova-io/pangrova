@@ -95,7 +95,9 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
             org.pangrova.persistence.generation.api.exchange.GenerationStageExchangeStore exchanges,
             GenerationMultipartJournal multipartJournal,
             org.pangrova.coordinator.query.execution.dispatch.dag.DAGDispatchEngine dagEngine,
-            Consumer<org.pangrova.generation.api.job.GenerationJob> snapshotValidator) {}
+            Consumer<org.pangrova.generation.api.job.GenerationJob> snapshotValidator,
+            org.pangrova.coordinator.query.execution.dispatch.dag.control.DurableSourceReadPreparation
+                    .CandidatePlanner receiptPlanner) {}
 
     /** Bounded lease and concurrency settings for durable artifact dispatch. */
     public record Settings(
@@ -151,7 +153,7 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
         this.maxInFlight = settings.maxInFlight();
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
         var sourceReads = new org.pangrova.coordinator.query.execution.dispatch.dag.control
-                .DurableSourceReadPreparation(snapshotValidator, clock);
+                .DurableSourceReadPreparation(snapshotValidator, clock, dependencies.receiptPlanner());
         this.requestFactory = new GenerationDispatchRequestFactory(dependencies.stages(), traceContexts, sourceReads);
         var runtime = new org.pangrova.coordinator.query.execution.dispatch.dag.control
                 .DurableStageRuntime.Dependencies(

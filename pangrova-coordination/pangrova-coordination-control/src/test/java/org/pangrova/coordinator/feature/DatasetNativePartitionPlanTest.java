@@ -81,6 +81,34 @@ class DatasetNativePartitionPlanTest {
     }
 
     @Test
+    void originalHeldPartitionAndCallerGrantSurviveTheReceiptPlanningRoundTrip() throws Exception {
+        var raw = split(7);
+        var source = new org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source(
+                SOURCE, "3", "LANCE", "table", ROOT, HexFormat.of().formatHex(accepted.schemaSha256()));
+        var hold = new org.pangrova.ai.control.feature.DatasetSourceHold(source,
+                Sha256Digests.sha256Hex(catalog.toByteArray()), "lance-v1:" + MEMBERSHIP + ":"
+                        + HexFormat.of().formatHex(accepted.manifestSha256()), "original-owner");
+        var located = org.pangrova.ai.control.feature.DatasetPhysicalLocator.requireHeldPartition(
+                "tenant", hold, route.revisionScopeSha256(), raw);
+        assertThat(located.partitionId()).isEqualTo(7);
+        assertThat(located.physicalRows()).isEqualTo(32);
+        var checkpoint = new DatasetPhysicalSplitPlan.Checkpoint("a".repeat(64), "b".repeat(64), 1);
+        byte[] page = new PhysicalLocatorPagePlan(protectedPlan(), List.of("lake", "db", "records"))
+                .page(checkpoint.confirmedPosition(), 64);
+        var projection = NativeDatasetReadPlanCodec.physicalProjection(Plan.parseFrom(page));
+        var limits = new NativeDatasetReadReceiptPort.ReadPlanningLimits(
+                System.currentTimeMillis() + 15_000, 4096);
+        var fixture = new ReceiptFixture(route, accepted);
+        var hydrated = fixture.planReadSplit(session(), raw, projection, limits);
+        assertThat(fixture.observedLimits).isEqualTo(limits);
+        assertThat(hydrated.getSplitId()).isEqualTo(raw.getSplitId());
+        assertThat(hydrated.getFileDetail().getScanPartition().getAcceptedSnapshot())
+                .isEqualTo(raw.getFileDetail().getScanPartition().getAcceptedSnapshot());
+        assertThat(NativeDatasetReadReceiptCodec.decodeOriginalSelection(
+                hydrated.getFileDetail().getScanPartition()).objects()).containsExactly(fixture.first, fixture.second);
+    }
+
+    @Test
     void selectedPageRemovesAnUnusedMediaColumnBeforeExactReceiptPlanning() throws Exception {
         var original = Plan.parseFrom(protectedPlan());
         var root = original.getRelations(0).getRoot();
@@ -188,6 +216,7 @@ class DatasetNativePartitionPlanTest {
         private final ExactReceipt first;
         private final ExactReceipt second;
         private final AcceptedSourceClosure closure;
+        private ReadPlanningLimits observedLimits;
 
         ReceiptFixture(ObjectLocation route, AcceptedSourceSnapshot accepted) {
             identity = SourceRetentionIdentity.from(accepted);
@@ -203,7 +232,10 @@ class DatasetNativePartitionPlanTest {
 
         @Override
         public ScanPartitionDetail planPartitionReadReceipts(ConnectorSession session, ScanPartitionDetail partition,
-                AcceptedSourceSnapshot snapshot, List<String> projection) {
+                AcceptedSourceSnapshot snapshot, List<String> projection, ReadPlanningLimits limits) {
+            limits.requireCurrent();
+            observedLimits = limits;
+            assertThat(limits.metadataBytes()).isGreaterThanOrEqualTo(snapshot.manifestSize());
             assertThat(projection).containsExactly("key", "$pangrova$row_position");
             var requirements = new Requirements(identity, partition.getPartitionId(), partition.getPhysicalRows(),
                     List.of(new ObjectRequirement("data/a.lance", 4), new ObjectRequirement("data/b.lance", 5)));

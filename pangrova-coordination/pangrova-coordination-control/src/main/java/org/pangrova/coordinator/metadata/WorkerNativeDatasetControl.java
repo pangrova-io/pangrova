@@ -380,20 +380,29 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
 
     /** Plan against the original manifest alone; hydrate only the actual SDK-selected members. */
     @Override public ScanPartitionDetail planPartitionReadReceipts(ConnectorSession session,
-            ScanPartitionDetail partition, AcceptedSourceSnapshot snapshot, List<String> physicalProjection) {
+            ScanPartitionDetail partition, AcceptedSourceSnapshot snapshot, List<String> physicalProjection,
+            ReadPlanningLimits limits) {
+        limits.requireCurrent();
+        if (snapshot.manifestSize() > limits.metadataBytes()) {
+            throw new IllegalArgumentException("Accepted manifest exceeds its reserved read planning grant");
+        }
+        long deadline = Math.min(deadline(), limits.deadlineEpochMs());
+        var bounded = new ReadPlanningLimits(deadline, limits.metadataBytes());
         var manifestOnly = new Requirements(SourceRetentionIdentity.from(snapshot), partition.getPartitionId(),
                 partition.getPhysicalRows(), List.of());
         var original = hydratePartitionReadReceipts(session, partition, snapshot, manifestOnly);
-        long deadline = deadline();
+        bounded.requireCurrent();
         var request = DatasetPlanPartitionReadRequest.newBuilder().setCatalog(catalogBinding())
                 .setSecurity(security(session)).setManifestPartition(original)
                 .addAllPhysicalProjection(physicalProjection).setDeadlineEpochMs(deadline)
-                .setMetadataBudgetBytes(NativeDatasetReadPlanCodec.MAX_METADATA_BYTES).build();
+                .setMetadataBudgetBytes(bounded.metadataBytes()).build();
         NativeDatasetReadPlanCodec.requireRequest(request);
         var planned = client.call(endpoint(), command(
                 RuntimeCommandType.RUNTIME_COMMAND_TYPE_DATASET_PLAN_PARTITION_READ, request), deadline);
         var selected = NativeDatasetReadPlanCodec.decode(request, planned);
+        bounded.requireCurrent();
         var hydrated = hydratePartitionReadReceipts(session, partition, snapshot, selected);
+        bounded.requireCurrent();
         NativeDatasetReadPlanCodec.requireSameCompleteSeal(original, hydrated);
         return NativeDatasetReadPlanCodec.freezeProjection(hydrated, request.getPhysicalProjectionList());
     }
