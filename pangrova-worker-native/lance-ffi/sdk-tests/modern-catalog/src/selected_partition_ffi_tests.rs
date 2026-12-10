@@ -7,7 +7,6 @@ use crate::{
         checksum::Algorithm, AcceptedSourceSnapshotRef, CatalogExecutionBinding, Checksum,
         ExactObjectRevisionRef, LancePartitionReadReceipts,
     },
-    joined_owner::native_owner::LanceCObjectStat,
     physical_file::legacy_digest,
     reader_output::ROW_POSITION,
 };
@@ -19,13 +18,18 @@ use lance_table::io::{
     manifest::read_manifest,
 };
 use std::{
-    collections::BTreeMap, ffi::c_void, fs, path::PathBuf,
-    sync::atomic::{AtomicUsize, Ordering}, time::{SystemTime, UNIX_EPOCH},
+    collections::BTreeMap, fs, path::PathBuf, time::{SystemTime, UNIX_EPOCH},
 };
 
-const ROOT: &str = "s3://fixture/warehouse/table";
+#[cfg(not(feature = "native-owner-fixtures"))]
+use crate::joined_owner::native_owner::LanceCObjectStat;
+#[cfg(not(feature = "native-owner-fixtures"))]
+use std::{ffi::c_void, sync::atomic::{AtomicUsize, Ordering}};
+
+const ROOT: &str = "s3://bucket/warehouse/table.lance";
 const VERSION: &str = "local-fixture-1";
-const SCOPE: [u8; 32] = [3; 32];
+// Original shared ManagedSource scope from ExactObjectRouteTest (S3).
+const SCOPE: [u8; 32] = [0x56, 0xaa, 0xf9, 0x5b, 0x68, 0x11, 0xe8, 0x3b, 0x88, 0xdb, 0xb1, 0xda, 0xd2, 0x73, 0xdc, 0xa2, 0x9b, 0x8f, 0x86, 0x58, 0x25, 0xea, 0x43, 0x3b, 0xe3, 0x04, 0x9c, 0x6b, 0x9a, 0x46, 0x80, 0x4c];
 
 fn checksum(bytes: &[u8]) -> Checksum {
     Checksum { algorithm: Algorithm::Sha256 as i32, digest: Sha256::digest(bytes).to_vec() }
@@ -37,7 +41,7 @@ fn receipt(relative: &str, bytes: &[u8]) -> LanceReadObjectReceipt {
         revision: Some(ExactObjectRevisionRef {
             provider: Provider::S3 as i32,
             scope_sha256: SCOPE.to_vec(),
-            object_key: format!("warehouse/table/{relative}"),
+            object_key: format!("warehouse/table.lance/{relative}"),
             version_id: VERSION.to_owned(),
             size_bytes: Some(bytes.len() as u64),
         }),
@@ -45,11 +49,13 @@ fn receipt(relative: &str, bytes: &[u8]) -> LanceReadObjectReceipt {
     }
 }
 
+#[cfg(not(feature = "native-owner-fixtures"))]
 struct HostObject {
     bytes: Arc<[u8]>,
     closed: Arc<AtomicUsize>,
 }
 
+#[cfg(not(feature = "native-owner-fixtures"))]
 unsafe extern "C" fn stat(owner: *mut c_void, output: *mut LanceCObjectStat) -> i32 {
     let (Some(owner), Some(output)) = (unsafe { owner.cast::<HostObject>().as_ref() },
         unsafe { output.as_mut() }) else { return -1; };
@@ -61,6 +67,7 @@ unsafe extern "C" fn stat(owner: *mut c_void, output: *mut LanceCObjectStat) -> 
     *output = value;
     0
 }
+#[cfg(not(feature = "native-owner-fixtures"))]
 unsafe extern "C" fn read(owner: *mut c_void, offset: u64, dst: *mut u8, count: usize) -> i32 {
     let Some(owner) = (unsafe { owner.cast::<HostObject>().as_ref() }) else { return -1; };
     let Ok(offset) = usize::try_from(offset) else { return -1; };
@@ -70,16 +77,93 @@ unsafe extern "C" fn read(owner: *mut c_void, offset: u64, dst: *mut u8, count: 
     unsafe { std::slice::from_raw_parts_mut(dst, count) }.copy_from_slice(bytes);
     0
 }
+#[cfg(not(feature = "native-owner-fixtures"))]
 unsafe extern "C" fn cancel(_: *mut c_void) {}
+#[cfg(not(feature = "native-owner-fixtures"))]
 unsafe extern "C" fn close(owner: *mut c_void) {
     let owner = unsafe { Box::from_raw(owner.cast::<HostObject>()) };
     owner.closed.fetch_add(1, Ordering::Relaxed);
 }
+#[cfg(not(feature = "native-owner-fixtures"))]
 fn callbacks(objects: &[Arc<[u8]>], closed: &Arc<AtomicUsize>) -> Vec<LanceCJoinedReadOwner> {
     objects.iter().map(|bytes| LanceCJoinedReadOwner {
         owner: Box::into_raw(Box::new(HostObject { bytes: bytes.clone(), closed: closed.clone() })).cast(),
         stat: Some(stat), read: Some(read), cancel: Some(cancel), close: Some(close),
     }).collect()
+}
+
+// The optional linked Native fixture uses the actual C++ Worker owner and
+// shared StorageReadLease instead of the transport-free Rust callbacks.
+// Both branches consume the exact same actual SDK fixture and C ABI cursor.
+#[cfg(feature = "native-owner-fixtures")]
+mod native_host {
+    use super::{Arc, LanceCJoinedReadOwner};
+    use std::{ffi::c_void, ptr};
+
+    #[repr(C)]
+    struct Bytes {
+        bytes: *const u8,
+        length: usize,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    pub(super) struct Facts {
+        pub(super) metadata_calls: u64,
+        pub(super) payload_calls: u64,
+        pub(super) requested_bytes: u64,
+        pub(super) returned_bytes: u64,
+        pub(super) active: u64,
+        pub(super) closed: u64,
+        pub(super) stopped: u64,
+    }
+    unsafe extern "C" {
+        fn pangrova_selected_owner_fixture_create(partition: *const u8, partition_len: usize,
+            data: *const Bytes, count: usize, deadline_epoch_ms: u64, out: *mut *mut c_void) -> i32;
+        fn pangrova_selected_owner_fixture_slots(task: *mut c_void, out: *mut LanceCJoinedReadOwner,
+            count: usize) -> i32;
+        fn pangrova_selected_owner_fixture_facts(task: *mut c_void, out: *mut Facts) -> i32;
+        fn pangrova_selected_owner_fixture_close(task: *mut c_void) -> i32;
+    }
+    pub(super) struct Task {
+        owner: *mut c_void,
+        count: usize,
+    }
+    impl Task {
+        pub(super) fn create(partition: &[u8], data: &[Arc<[u8]>], deadline: u64) -> Self {
+            let bytes = data.iter().map(|member| Bytes {
+                bytes: member.as_ptr(), length: member.len(),
+            }).collect::<Vec<_>>();
+            let mut owner = ptr::null_mut();
+            assert_eq!(unsafe { pangrova_selected_owner_fixture_create(partition.as_ptr(), partition.len(),
+                bytes.as_ptr(), bytes.len(), deadline, &mut owner) }, 0);
+            assert!(!owner.is_null());
+            Self { owner, count: data.len() }
+        }
+        pub(super) fn callbacks(&self) -> Vec<LanceCJoinedReadOwner> {
+            let mut slots = (0..self.count).map(|_| LanceCJoinedReadOwner {
+                owner: ptr::null_mut(), stat: None, read: None, cancel: None, close: None,
+            }).collect::<Vec<_>>();
+            assert_eq!(unsafe { pangrova_selected_owner_fixture_slots(self.owner,
+                slots.as_mut_ptr(), slots.len()) }, 0);
+            slots
+        }
+        pub(super) fn facts(&self) -> Facts {
+            let mut result = Facts::default();
+            assert_eq!(unsafe { pangrova_selected_owner_fixture_facts(self.owner, &mut result) }, 0);
+            result
+        }
+        pub(super) fn finish(&mut self) {
+            let owner = std::mem::replace(&mut self.owner, ptr::null_mut());
+            assert_eq!(unsafe { pangrova_selected_owner_fixture_close(owner) }, 0);
+        }
+    }
+    impl Drop for Task {
+        fn drop(&mut self) {
+            if !self.owner.is_null() {
+                let _ = unsafe { pangrova_selected_owner_fixture_close(self.owner) };
+            }
+        }
+    }
 }
 
 fn actual_fixture() -> (Vec<u8>, Vec<Arc<[u8]>>, Schema) {
@@ -121,7 +205,7 @@ fn actual_fixture() -> (Vec<u8>, Vec<Arc<[u8]>>, Schema) {
         let schema_hash = Checksum { algorithm: Algorithm::Sha256 as i32,
             digest: legacy_digest(&schema).unwrap().to_vec() };
         let relative = format!("_pangrova/prepared/{membership}.manifest");
-        let path = Path::parse(format!("warehouse/table/{relative}")).unwrap();
+        let path = Path::parse(format!("warehouse/table.lance/{relative}")).unwrap();
         let sdk = LanceStore::memory();
         write_manifest_file_to_path(&sdk, &mut manifest, None, &path, None).await.unwrap();
         let manifest_bytes: Arc<[u8]> = sdk.read_one_all(&path).await.unwrap().to_vec().into();
@@ -184,9 +268,15 @@ pub(crate) fn actual_host_selected_partition_reads_original_values_and_retains_a
     let task = lance_ffi_selected_read_task_open(now + 60_000, 1_048_576, METADATA_BUDGET,
         MAX_DECODED_BYTES as u64);
     assert!(!task.is_null());
+    #[cfg(not(feature = "native-owner-fixtures"))]
     let closed = Arc::new(AtomicUsize::new(0));
+    #[cfg(feature = "native-owner-fixtures")]
+    let mut native = native_host::Task::create(&partition, &data, now + 60_000);
     let open = || {
+        #[cfg(not(feature = "native-owner-fixtures"))]
         let mut owners = callbacks(&data, &closed);
+        #[cfg(feature = "native-owner-fixtures")]
+        let mut owners = native.callbacks();
         let cursor = unsafe { lance_ffi_selected_partition_open(task, partition.as_ptr(), partition.len(),
             owners.as_mut_ptr(), owners.len()) };
         assert!(!cursor.is_null(), "Official selected partition must open");
@@ -200,7 +290,15 @@ pub(crate) fn actual_host_selected_partition_reads_original_values_and_retains_a
     assert_eq!(Schema::try_from(&schema).unwrap(), original_schema);
     let retained = output(first).unwrap();
     unsafe { lance_ffi_selected_partition_close(first); }
+    #[cfg(not(feature = "native-owner-fixtures"))]
     assert_eq!(closed.load(Ordering::Relaxed), data.len());
+    #[cfg(feature = "native-owner-fixtures")]
+    {
+        let facts = native.facts();
+        assert_eq!(facts.closed, data.len() as u64);
+        assert_eq!(facts.stopped, 0);
+        assert_eq!(facts.active, 0);
+    }
     let first_row = output(second).unwrap();
     assert_eq!(retained, first_row);
     let second_row = output(second).unwrap();
@@ -216,6 +314,20 @@ pub(crate) fn actual_host_selected_partition_reads_original_values_and_retains_a
     assert_eq!([value(&first_row, 1), value(&second_row, 1)], [0, 2]);
     assert_eq!(unsafe { lance_ffi_selected_read_task_close(task) }, 0);
     unsafe { lance_ffi_selected_partition_close(second); }
+    #[cfg(not(feature = "native-owner-fixtures"))]
     assert_eq!(closed.load(Ordering::Relaxed), data.len() * 2);
+    #[cfg(feature = "native-owner-fixtures")]
+    {
+        let facts = native.facts();
+        assert_eq!(facts.closed, data.len() as u64 * 2);
+        assert_eq!(facts.active, 0);
+        assert_eq!(facts.stopped, 0);
+        assert!(facts.payload_calls > 0 && facts.metadata_calls > 0);
+        assert!(facts.requested_bytes > 0);
+        assert_eq!(facts.requested_bytes, facts.returned_bytes);
+        // Explicit host retirement only after the actual SDK task and both
+        // cursor owners have been joined/released.
+        native.finish();
+    }
     assert_eq!(value(&retained, 0), i64::MIN);
 }

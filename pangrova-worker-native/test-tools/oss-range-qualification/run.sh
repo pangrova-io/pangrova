@@ -110,8 +110,9 @@ python3 "$here/bench_fixture.py" "$cache/oss-range-probe"
 
 # Optional standalone callback proof in the existing modern Rust SDK test
 # graph. The private fixture uses the exact same admitted ordinary Iceberg
-# object/owner and SDK/protobuf objects, never a fabricated Lance receipt or
-# a production C ABI. Publish link arguments only after original gates pass.
+# object/owner and SDK/protobuf objects. The selected Lance fixture also
+# passes actual SDK-file bytes through that same private Worker task lease,
+# never a new provider grant or production C ABI. Publish link arguments only after original gates pass.
 if [[ -n "${PANGROVA_JOINED_OWNER_FIXTURE_LINK_ARGS:-}" ]]; then
     link_args="$PANGROVA_JOINED_OWNER_FIXTURE_LINK_ARGS"
     if [[ "$link_args" != /* ]]; then
@@ -120,9 +121,11 @@ if [[ -n "${PANGROVA_JOINED_OWNER_FIXTURE_LINK_ARGS:-}" ]]; then
     fi
     "${CXX:-c++}" "${cxx_flags[@]}" -I"$worker/lance-ffi/include" \
         -c "$here/joined_owner.cc" -o "$generated/joined_owner.o"
+    "${CXX:-c++}" "${cxx_flags[@]}" -I"$worker/lance-ffi/include" \
+        -c "$here/selected_owner.cc" -o "$generated/selected_owner.o"
     archive="$cache/libpangrova_joined_owner_fixture.a"
     "${AR:-ar}" rcs "$generated/libpangrova_joined_owner_fixture.a" \
-        "$generated/joined_owner.o" "${common_objects[@]}" "${objs[@]}"
+        "$generated/joined_owner.o" "$generated/selected_owner.o" "${common_objects[@]}" "${objs[@]}"
     mv "$generated/libpangrova_joined_owner_fixture.a" "$archive"
     printf '%s\n' '-Wl,--start-group' "$archive" "$sdk_archive" "${pb_libs[@]}" \
         '-Wl,--end-group' "-Wl,-rpath,$(pkg-config --variable=libdir protobuf)" \

@@ -1,0 +1,177 @@
+#include "SelectedLanceOwnerFixture.h"
+#include "lance/LanceSelectedReadOwners.h"
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <map>
+#include <memory>
+#include <span>
+#include <string>
+#include <vector>
+
+#include <openssl/evp.h>
+
+namespace {
+using namespace pangrova::protocol::v2;
+using namespace pangrova::resource;
+using pangrova::lance::LanceSelectedReadOwners;
+using Clock = StorageReadLease::Clock;
+using namespace std::chrono_literals;
+
+struct Original {
+  ExactObjectRevisionRef revision;
+  std::shared_ptr<const std::vector<uint8_t>> bytes;
+};
+using Inventory = std::map<std::string, Original>;
+
+class LocalOriginal final : public ScopedObjectVersionReader {
+ public:
+  LocalOriginal(Original original, std::shared_ptr<std::atomic_uint64_t> closed)
+      : original_(std::move(original)), closed_(std::move(closed)) {}
+  ~LocalOriginal() override { ++*closed_; }
+  void readRange(uint64_t offset, uint64_t count, char* destination,
+      const ScopedRangeReadContext& context) const override {
+    if (offset > original_.bytes->size() || count > original_.bytes->size() - offset) {
+      throw ScopedRangeReadError(RangeStatus::INVALID_RANGE);
+    }
+    context.beforeCall();
+    std::copy_n(original_.bytes->data() + offset, count, destination);
+  }
+  ObservedObjectStat statExact(const ScopedRangeReadContext& context) const override {
+    context.beforeCall();
+    return {original_.revision.version_id(), original_.bytes->size(),
+        std::chrono::sys_seconds{std::chrono::seconds{1700000000}}, std::nullopt};
+  }
+ private:
+  const Original original_;
+  const std::shared_ptr<std::atomic_uint64_t> closed_;
+};
+
+std::string hash(std::span<const uint8_t> bytes) {
+  std::array<uint8_t, 32> digest{};
+  unsigned length = 0;
+  if (EVP_Digest(bytes.data(), bytes.size(), digest.data(), &length, EVP_sha256(), nullptr) != 1 ||
+      length != digest.size()) throw std::runtime_error("Local SDK fixture digest unavailable");
+  return {reinterpret_cast<const char*>(digest.data()), digest.size()};
+}
+
+struct Fixture final {
+  Fixture(ScanPartitionDetail selected, std::span<const PangrovaSelectedFixtureBytes> data, uint64_t epoch)
+      : partition(std::move(selected)), epoch(epoch), until(Clock::now() + 1min),
+        budget(std::make_shared<TaskObjectReadBudget>(2 * 1024 * 1024)),
+        lease(std::make_shared<StorageReadLease>(budget, until, 1, kExactReadRangeBytes)),
+        closed(std::make_shared<std::atomic_uint64_t>(0)) {
+    const auto& snapshot = partition.accepted_snapshot();
+    const auto& receipts = partition.exact_read_receipts();
+    if (!partition.has_accepted_snapshot() || !partition.has_exact_read_receipts() ||
+        !receipts.has_manifest() || data.size() != static_cast<size_t>(receipts.objects_size()) + 1) {
+      throw std::invalid_argument("Missing actual fixture receipts");
+    }
+    *storage.mutable_catalog() = snapshot.catalog();
+    storage.set_tenant_id(snapshot.tenant_id());
+    storage.set_warehouse_uri("s3://bucket/warehouse");
+    auto* s3 = storage.mutable_s3();
+    s3->set_endpoint("https://localhost:9000");
+    s3->set_region("us-east-1");
+    s3->set_path_style_access(true);
+    s3->set_tls_enabled(true);
+    auto original = std::make_shared<Inventory>();
+    size_t index = 0;
+    auto add = [&](const LanceReadObjectReceipt& receipt) {
+      const auto& member = data[index++];
+      if (!receipt.has_revision() || !member.bytes || member.length == 0 ||
+          receipt.revision().size_bytes() != member.length || member.length > 64 * 1024 ||
+          receipt.content_sha256().algorithm() != Checksum::ALGORITHM_SHA256 ||
+          receipt.content_sha256().digest() != hash({member.bytes, member.length})) {
+        throw std::invalid_argument("Actual local SDK fixture bytes differ from their original receipt");
+      }
+      auto bytes = std::make_shared<const std::vector<uint8_t>>(member.bytes, member.bytes + member.length);
+      if (!original->emplace(receipt.revision().object_key(), Original{receipt.revision(), std::move(bytes)}).second) {
+        throw std::invalid_argument("Original fixture member repeated");
+      }
+    };
+    add(receipts.manifest());
+    for (const auto& member : receipts.objects()) add(member);
+    inventory = std::move(original);
+  }
+  void owners(std::span<LanceCJoinedReadOwner> output) {
+    LanceSelectedReadOwners cohort(partition, storage, storage.tenant_id(), lease, epoch, until,
+        [inventory = inventory, closed = closed](const auto& revision) {
+          const auto& original = inventory->at(revision.object_key());
+          if (original.revision.SerializeAsString() != revision.SerializeAsString()) {
+            throw std::invalid_argument("Fixture factory requires its original captured object");
+          }
+          return std::make_unique<LocalOriginal>(original, closed);
+        });
+    auto slots = cohort.slots();
+    if (slots.size() != output.size() ||
+        std::any_of(output.begin(), output.end(), [](const auto& owner) { return owner.owner != nullptr; })) {
+      throw std::invalid_argument("Fixture callback output differs from its original cohort");
+    }
+    // The actual Rust selected cursor receives precisely these one-shot
+    // contexts, just as a future qualified Worker cursor would.
+    for (size_t i = 0; i < slots.size(); ++i) {
+      output[i] = slots[i];
+      slots[i] = {};
+    }
+  }
+  void drain() {
+    // The actual outer host owner, never an individual object, retires.
+    budget->requestCancel();
+    lease->revokeAndDrain();
+    budget->stopAndDrain();
+  }
+
+  const ScanPartitionDetail partition;
+  const uint64_t epoch;
+  const Clock::time_point until;
+  const std::shared_ptr<TaskObjectReadBudget> budget;
+  const std::shared_ptr<StorageReadLease> lease;
+  const std::shared_ptr<std::atomic_uint64_t> closed;
+  ObjectStoreExecutionBinding storage;
+  std::shared_ptr<const Inventory> inventory;
+};
+}  // namespace
+
+extern "C" int32_t pangrova_selected_owner_fixture_create(const uint8_t* partition, size_t partition_len,
+    const PangrovaSelectedFixtureBytes* data, size_t count, uint64_t deadline_epoch_ms, void** out) {
+  if (!out) return -1;
+  *out = nullptr;
+  if (!partition || !partition_len || partition_len > 2 * 1024 * 1024 || !data || !count || count > 257) return -1;
+  try {
+    ScanPartitionDetail selected;
+    if (!selected.ParseFromArray(partition, static_cast<int>(partition_len))) return -1;
+    auto owner = std::make_unique<Fixture>(std::move(selected),
+        std::span<const PangrovaSelectedFixtureBytes>(data, count), deadline_epoch_ms);
+    *out = owner.release();
+    return 0;
+  } catch (...) { return -1; }
+}
+
+extern "C" int32_t pangrova_selected_owner_fixture_slots(void* task, LanceCJoinedReadOwner* out, size_t count) {
+  if (!task || !out || count == 0 || count > 257) return -1;
+  try {
+    static_cast<Fixture*>(task)->owners({out, count});
+    return 0;
+  } catch (...) { return -1; }
+}
+
+extern "C" int32_t pangrova_selected_owner_fixture_facts(void* task, PangrovaSelectedFixtureFacts* out) {
+  if (!task || !out) return -1;
+  const auto& fixture = *static_cast<Fixture*>(task);
+  const auto actual = fixture.budget->snapshot();
+  *out = {actual.metadata_calls, actual.payload_calls, actual.requested_bytes,
+      actual.returned_bytes, fixture.budget->activeReads(), fixture.closed->load(),
+      fixture.budget->stopped() ? uint64_t{1} : uint64_t{0}};
+  return 0;
+}
+
+extern "C" int32_t pangrova_selected_owner_fixture_close(void* task) {
+  if (!task) return -1;
+  try {
+    std::unique_ptr<Fixture> fixture(static_cast<Fixture*>(task));
+    fixture->drain();
+    return fixture->budget->activeReads() == 0 && fixture->budget->stopped() ? 0 : -1;
+  } catch (...) { return -1; }
+}
