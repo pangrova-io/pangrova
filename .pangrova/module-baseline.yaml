@@ -1192,6 +1192,7 @@ artifacts:
       - org.pangrova.coordinator.query.execution.dispatch
       - org.pangrova.coordinator.query.execution.dispatch.dag
       - org.pangrova.coordinator.query.execution.dispatch.dag.binding
+      - org.pangrova.coordinator.query.execution.dispatch.dag.control
       - org.pangrova.coordinator.query.execution.dispatch.dag.handler
       - org.pangrova.coordinator.query.execution.dispatch.dag.runtime
       - org.pangrova.coordinator.query.execution.dispatch.listener
