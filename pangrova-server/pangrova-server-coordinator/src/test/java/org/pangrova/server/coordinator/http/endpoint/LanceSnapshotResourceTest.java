@@ -144,7 +144,9 @@ class LanceSnapshotResourceTest {
         assertThat(post(first).statusCode()).isEqualTo(201);
         var replay = post(first);
         assertThat(replay.statusCode()).isEqualTo(201);
-        assertThat(post(second).statusCode()).isEqualTo(409);
+        var conflict = post(second);
+        assertThat(conflict.statusCode()).isEqualTo(409);
+        assertThat(flatError(conflict).get("error_code").textValue()).isEqualTo("REST_CONFLICT");
 
         var list = client.send(HttpRequest.newBuilder(
                 URI.create(base + "/v1/lance/snapshots?dataset=s3://bucket/conflict"))
@@ -168,6 +170,21 @@ class LanceSnapshotResourceTest {
                 .GET().build();
         var response = client.send(get, HttpResponse.BodyHandlers.ofString());
         assertThat(response.statusCode()).isEqualTo(400);
+        assertThat(flatError(response).get("message").textValue())
+                .isEqualTo("dataset query parameter is required");
+    }
+
+    /**
+     * Rejections must be the platform's single flat error body so a client can classify them
+     * without knowing this endpoint; a resource-local key such as "error" is not a contract.
+     */
+    private com.fasterxml.jackson.databind.JsonNode flatError(HttpResponse<String> response) throws Exception {
+        var node = JsonMapperFactory.create().readTree(response.body());
+        assertThat(node.has("error")).isFalse();
+        assertThat(node.get("error_code").textValue()).isNotBlank();
+        assertThat(node.get("error_type").textValue()).isNotBlank();
+        assertThat(node.get("message").textValue()).isNotBlank();
+        return node;
     }
 
     @Test

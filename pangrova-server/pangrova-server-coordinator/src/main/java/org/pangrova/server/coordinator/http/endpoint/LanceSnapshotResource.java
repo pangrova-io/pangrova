@@ -8,11 +8,9 @@ import jakarta.ws.rs.Produces;
 import jakarta.ws.rs.QueryParam;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
-import org.pangrova.persistence.catalog.api.exception.LanceSnapshotConflictException;
 import org.pangrova.persistence.catalog.api.source.LanceSnapshotRegistry;
 
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 
 /**
@@ -36,34 +34,28 @@ public final class LanceSnapshotResource {
     @GET
     public Response listSnapshots(@QueryParam("dataset") String dataset) {
         if (dataset == null || dataset.isBlank()) {
-            return Response.status(Response.Status.BAD_REQUEST)
-                    .entity("{\"error\":\"dataset is required\"}")
-                    .build();
+            throw new IllegalArgumentException("dataset query parameter is required");
         }
         var snapshots = registry.listByDataset(dataset);
         return Response.ok(SnapshotListResponse.from(snapshots)).build();
     }
 
-    /** Registers an external Lance snapshot. */
+    /**
+     * Registers an external Lance snapshot.
+     *
+     * <p>Invalid field values and a conflicting registration propagate: the exception mapper owns
+     * the status-to-error-code mapping, so a client receives the same flat error body here as on
+     * every other endpoint instead of a resource-local shape it has to special-case.</p>
+     */
     @POST
     public Response registerSnapshot(SnapshotRegistrationRequest request) {
         if (request == null) {
-            return Response.status(Response.Status.BAD_REQUEST).entity(Map.of("error", "request is required")).build();
+            throw new IllegalArgumentException("request body is required");
         }
-        LanceSnapshotRegistry.RegisteredSnapshot snapshot;
-        try {
-            snapshot = LanceSnapshotRegistry.RegisteredSnapshot.fromExternal(
-                    request.datasetUri(), request.version(), request.manifestPath(),
-                    request.manifestSha256(), request.schemaSha256());
-        } catch (IllegalArgumentException invalid) {
-            return Response.status(Response.Status.BAD_REQUEST).entity(Map.of("error", invalid.getMessage())).build();
-        }
-        LanceSnapshotRegistry.RegisteredSnapshot persisted;
-        try {
-            persisted = registry.register(snapshot);
-        } catch (LanceSnapshotConflictException conflict) {
-            return Response.status(Response.Status.CONFLICT).entity(Map.of("error", conflict.getMessage())).build();
-        }
+        LanceSnapshotRegistry.RegisteredSnapshot snapshot = LanceSnapshotRegistry.RegisteredSnapshot.fromExternal(
+                request.datasetUri(), request.version(), request.manifestPath(),
+                request.manifestSha256(), request.schemaSha256());
+        LanceSnapshotRegistry.RegisteredSnapshot persisted = registry.register(snapshot);
         return Response.status(Response.Status.CREATED)
                 .entity(SnapshotResponse.from(persisted)).build();
     }

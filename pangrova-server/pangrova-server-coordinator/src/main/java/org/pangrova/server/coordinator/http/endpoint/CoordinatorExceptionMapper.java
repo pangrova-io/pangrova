@@ -16,6 +16,7 @@ import org.pangrova.common.client.error.ErrorDetail;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.query.api.enums.SqlSessionFailureReason;
 import org.pangrova.query.api.exception.IdempotencyConflictException;
+import org.pangrova.persistence.catalog.api.exception.LanceSnapshotConflictException;
 import org.pangrova.query.api.exception.SqlSessionException;
 import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.security.api.exception.AuthenticationRequiredException;
@@ -116,6 +117,7 @@ public final class CoordinatorExceptionMapper implements ExceptionMapper<Excepti
                     jakarta.ws.rs.ForbiddenException.class, HTTP_STATUS_FORBIDDEN,
                     UnregisteredWorkerException.class, HTTP_STATUS_CONFLICT,
                     IdempotencyConflictException.class, HTTP_STATUS_CONFLICT,
+                    LanceSnapshotConflictException.class, HTTP_STATUS_CONFLICT,
                     NoAvailableWorkerException.class, HTTP_STATUS_SERVICE_UNAVAILABLE
             );
 

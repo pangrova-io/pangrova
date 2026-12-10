@@ -427,7 +427,10 @@ by itself register a governed table, change its head, or make it queryable.
 `GET /v1/lance/snapshots?dataset=...` lists declarations by version. Repeating
 an identical registration returns the original stored receipt. Reusing the same dataset
 URI and version with different manifest or schema digests returns `409` and leaves the
-stored registration unchanged. Registration is a deployment-scoped producer operation:
+stored registration unchanged. A missing `dataset` parameter or an invalid declaration returns
+`400`. Both rejections use the flat `error_code`/`error_type`/`message` body described above
+(`REST_BAD_REQUEST`, `REST_CONFLICT`), so a client classifies them like any other route.
+Registration is a deployment-scoped producer operation:
 it requires a trusted authenticated producer and is not yet bound to a governed table
 identity or tenant allowlist, so do not expose it to untrusted tenants.
 
