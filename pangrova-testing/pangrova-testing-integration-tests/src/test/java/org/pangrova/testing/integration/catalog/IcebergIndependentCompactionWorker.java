@@ -317,6 +317,11 @@ final class IcebergIndependentCompactionWorker implements AutoCloseable {
                         return maintenance.stage(attempt, active);
                     }
 
+                    @Override public void cancel() {
+                        // This SDK stage runs on the Worker's own runner thread, which the Worker interrupts.
+                        // The lease holds no provider-owned executor, so there is nothing else to stop.
+                    }
+
                     @Override public void close() {
                         if (closed) return;
                         owner.close();
