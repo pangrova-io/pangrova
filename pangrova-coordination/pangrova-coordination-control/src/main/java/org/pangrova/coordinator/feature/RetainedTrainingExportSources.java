@@ -30,7 +30,12 @@ import org.pangrova.generation.api.page.GenerationSplit;
 import org.pangrova.metadata.api.enums.CatalogDeploymentUse;
 import org.pangrova.planner.analysis.AuthorizedRelation;
 import org.pangrova.planner.analysis.SplitSourceDescriptor;
+import org.pangrova.planner.substrait.CompiledScanSchemas;
+import io.substrait.proto.NamedStruct;
+import com.google.protobuf.InvalidProtocolBufferException;
 
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -68,6 +73,7 @@ final class RetainedTrainingExportSources {
             }
             DatasetSelectedSourceEvidence.requireSelection(hold, scans.get(id), relation.requireSourceSchema(id));
         }
+        requireStageOccurrences(relation, scans.keySet());
         var splits = new LinkedHashMap<String, List<GenerationSplit>>();
         var snapshots = new LinkedHashMap<String, String>();
         var digest = Sha256Digests.sha256();
@@ -91,6 +97,42 @@ final class RetainedTrainingExportSources {
         }
         return new Selection(Map.copyOf(splits), Map.copyOf(snapshots),
                 members.size() == 1 ? "" : HexFormat.of().formatHex(digest.digest()));
+    }
+
+    /**
+     * Verifies actual named ReadRel occurrences rather than only the deduplicated connector descriptors.
+     * The already-frozen graph and allocation commit to these wire reads; repeated occurrences still
+     * share their original selected source inventory, not independent input privileges or row ranges.
+     */
+    static void requireStageOccurrences(AuthorizedRelation relation, Set<String> expectedSources) {
+        var schemas = new HashMap<String, NamedStruct>();
+        for (String source : expectedSources) {
+            try {
+                schemas.put(source, NamedStruct.parseFrom(relation.requireSourceSchema(source)));
+            } catch (InvalidProtocolBufferException failure) {
+                throw invalid("Retained export has an invalid compiled source schema");
+            }
+        }
+        var observedSources = new HashSet<String>();
+        for (var stage : relation.stageGraph().stages()) {
+            var declared = new HashSet<String>();
+            stage.sources().forEach(source -> declared.add(source.qualifiedName()));
+            var actual = new HashSet<String>();
+            for (var occurrence : CompiledScanSchemas.occurrences(stage.serializedPlan().planBytes())) {
+                String source = occurrence.sourceId();
+                if (!occurrence.read().getBaseSchema().equals(schemas.get(source))) {
+                    throw invalid("Retained export stage read differs from its selected source schema");
+                }
+                actual.add(source);
+            }
+            if (!actual.equals(declared)) {
+                throw invalid("Retained export stage reads differ from its declared source allocation");
+            }
+            observedSources.addAll(actual);
+        }
+        if (!observedSources.equals(expectedSources)) {
+            throw invalid("Retained export stage occurrences differ from the complete source vector");
+        }
     }
 
     record Selection(Map<String, List<GenerationSplit>> splits, Map<String, String> snapshots,

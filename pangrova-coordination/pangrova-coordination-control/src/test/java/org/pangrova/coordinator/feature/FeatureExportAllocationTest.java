@@ -12,11 +12,23 @@ import io.substrait.proto.Rel;
 import io.substrait.proto.RelRoot;
 import io.substrait.proto.Type;
 import org.junit.jupiter.api.Test;
+import org.apache.calcite.jdbc.CalciteSchema;
+import org.apache.calcite.rel.type.RelDataType;
+import org.apache.calcite.rel.type.RelDataTypeFactory;
+import org.apache.calcite.schema.impl.AbstractSchema;
+import org.apache.calcite.schema.impl.AbstractTable;
+import org.apache.calcite.sql.type.SqlTypeName;
 import org.pangrova.connector.api.metadata.Constraint;
 import org.pangrova.generation.api.page.GenerationSplit;
 import org.pangrova.generation.api.dependency.GenerationDependencySet;
+import org.pangrova.planner.analysis.AuthorizedRelation;
 import org.pangrova.planner.analysis.AuthorizedStageGraph;
+import org.pangrova.planner.substrait.CompiledScanSchemas;
 import org.pangrova.planner.analysis.SplitSourceDescriptor;
+import org.pangrova.planner.analysis.PangrovaPlanner;
+import org.pangrova.planner.analysis.SqlCompiler;
+import org.pangrova.planner.substrait.SubstraitConverter;
+import org.pangrova.planner.substrait.SubstraitPlanSerializer;
 import org.pangrova.planner.analysis.StageTransfer;
 import org.pangrova.planner.enums.ShuffleType;
 import org.pangrova.planner.api.fragment.SerializedPlanFragment;
@@ -34,8 +46,10 @@ import org.pangrova.protocol.v2.ScanPartitionDetail;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class FeatureExportAllocationTest {
     private static final String SOURCE = "lake.raw.source";
@@ -105,6 +119,85 @@ class FeatureExportAllocationTest {
         assertThat(prepared.pages().stream().filter(page -> page.stageId() == 1).flatMap(page -> page.splits().stream()))
                 .containsExactlyInAnyOrderElementsOf(left);
         assertThat(prepared.graph().exchanges()).hasSize(1);
+    }
+
+    @Test
+    void retainedOccurrenceEvidenceUsesActualCompiledStageReads() {
+        String right = "lake.raw.other";
+        var graph = vectorGraph(right);
+        var relation = new AuthorizedRelation(graph.stages().get(0).serializedPlan().planBytes(), List.of(),
+                List.of("label"), List.of("BIGINT"), "compiled", false,
+                Map.of(SOURCE, schema().toByteArray(), right, schema().toByteArray()), Map.of(), graph);
+        RetainedTrainingExportSources.requireStageOccurrences(relation, Set.of(SOURCE, right));
+        assertThat(CompiledScanSchemas.occurrences(graph.stages().get(0).serializedPlan().planBytes()))
+                .extracting(CompiledScanSchemas.ReadOccurrence::sourceId).containsExactly(right);
+        assertThat(CompiledScanSchemas.occurrences(graph.stages().get(1).serializedPlan().planBytes()))
+                .extracting(CompiledScanSchemas.ReadOccurrence::sourceId).containsExactly(SOURCE);
+        var differentSchema = new AuthorizedRelation(relation.planBytes(), relation.sources(), relation.outputNames(),
+                relation.outputTypeNames(), relation.effectivePlanDigest(), relation.splitIndependent(),
+                Map.of(SOURCE, schema().toByteArray(), right, schema().toBuilder().setNames(0, "other")
+                        .build().toByteArray()), relation.observedPolicies(), graph);
+        assertThatThrownBy(() -> RetainedTrainingExportSources.requireStageOccurrences(differentSchema,
+                Set.of(SOURCE, right))).hasMessageContaining("selected source schema");
+    }
+
+    @Test
+    void actualCompilerPreservesEveryNamedReadWithoutInventingIndependentInputAllocations() {
+        var root = CalciteSchema.createRootSchema(false);
+        var schema = root.plus().add("lake", new AbstractSchema()).add("raw", new AbstractSchema());
+        var table = new AbstractTable() {
+            @Override public RelDataType getRowType(RelDataTypeFactory factory) {
+                return factory.builder().add("id", SqlTypeName.BIGINT).add("value", SqlTypeName.VARCHAR).build();
+            }
+        };
+        schema.add("source", table);
+        schema.add("other", table);
+        var planner = new PangrovaPlanner(root, List.of("lake", "raw"));
+        var compiler = new SqlCompiler(planner, new SubstraitConverter(), new SubstraitPlanSerializer());
+        var queries = Map.of(
+                "SELECT id FROM lake.raw.source", List.of(SOURCE),
+                "SELECT a.id AS lhs,b.id AS rhs FROM lake.raw.source a JOIN lake.raw.other b ON a.id=b.id",
+                List.of(SOURCE, "lake.raw.other"),
+                "SELECT id FROM lake.raw.source UNION ALL SELECT id FROM lake.raw.other",
+                List.of(SOURCE, "lake.raw.other"),
+                "SELECT a.id AS lhs,b.id AS rhs FROM lake.raw.source a JOIN lake.raw.source b ON a.id=b.id",
+                List.of(SOURCE, SOURCE),
+                "SELECT id FROM lake.raw.source UNION ALL SELECT id FROM lake.raw.source", List.of(SOURCE, SOURCE),
+                "SELECT a.value,COUNT(b.id) AS n FROM lake.raw.source a JOIN lake.raw.other b ON a.id=b.id "
+                        + "GROUP BY a.value", List.of(SOURCE, "lake.raw.other"));
+        queries.forEach((query, expected) -> {
+            var plan = planner.plan(query).toPlannedQuery();
+            byte[] bytes = plan.serializeValidated(compiler);
+            var schemas = CompiledScanSchemas.extract(bytes);
+            for (int parallelism : List.of(0, 1)) {
+                var graph = plan.serializeAuthorizedStageGraph(compiler, parallelism);
+                var relation = new AuthorizedRelation(bytes, plan.splitSources(), plan.columnNames(),
+                        plan.queryOutputColumnTypeNames(), plan.effectivePlanDigest(), plan.isSplitIndependent(),
+                        schemas, Map.of(), graph);
+                RetainedTrainingExportSources.requireStageOccurrences(relation, Set.copyOf(expected));
+                assertThat(graph.stages().stream().flatMap(stage -> CompiledScanSchemas.occurrences(
+                        stage.serializedPlan().planBytes()).stream()).map(CompiledScanSchemas.ReadOccurrence::sourceId))
+                        .containsExactlyInAnyOrderElementsOf(expected);
+                assertThat(relation.sources()).hasSize(Set.copyOf(expected).size());
+                requireOriginalAllocation(graph, Set.copyOf(expected));
+            }
+        });
+    }
+
+    private static void requireOriginalAllocation(AuthorizedStageGraph graph, Set<String> sources) {
+        var splits = new java.util.HashMap<String, List<GenerationSplit>>();
+        sources.forEach(source -> splits.put(source, List.of(partition(source, source + "-object", 100))));
+        if (graph.stages().stream().anyMatch(stage -> stage.sources().size() > 1 && stage.parallelism() != 1)) {
+            assertThatThrownBy(() -> FeatureExportStageGraph.fixedAllocation(graph, splits))
+                    .hasMessageContaining("one proven partition");
+            return;
+        }
+        var allocation = FeatureExportStageGraph.fixedAllocation(graph, splits);
+        for (var stage : graph.stages()) {
+            assertThat(allocation.pages(stage.stageId()).stream().flatMap(List::stream))
+                    .containsExactlyInAnyOrderElementsOf(stage.sources().stream()
+                            .flatMap(source -> splits.get(source.qualifiedName()).stream()).toList());
+        }
     }
 
     @Test
