@@ -124,6 +124,7 @@ struct Transfer {
   std::string length, range;
   std::string_view version;
   StatHeaders* metadata = nullptr;
+  const OssEncryptionPolicy* encryption = nullptr;
   size_t headerBytes = 0, used = 0;
   RangeStatus failure = RangeStatus::TRANSPORT;
   unsigned matched = 0;
@@ -151,7 +152,11 @@ size_t responseHeader(char* data, size_t size, size_t count, void* context) noex
   }
   if (!transfer.status || transfer.admitted) return 0;
   if (header.empty()) {
-    const unsigned required = transfer.metadata ? 21U : 7U;  // length, version, actual modified; or range.
+    unsigned required = transfer.metadata ? 21U : 7U;  // length, version, actual modified; or range.
+    if (transfer.encryption) {
+      required |= 64U;  // actual encryption algorithm
+      if (!transfer.encryption->kmsKeyId().empty()) required |= 128U;  // actual KMS key
+    }
     transfer.admitted = (transfer.matched & required) == required;
     if (transfer.admitted) transfer.failure = RangeStatus::TRANSPORT;
     return transfer.admitted ? count : 0;
@@ -190,6 +195,14 @@ size_t responseHeader(char* data, size_t size, size_t count, void* context) noex
     std::copy(value.begin(), value.end(), metadata.etag.begin());
     metadata.etagLength = value.size();
     bit = 32;
+  } else if (transfer.metadata && transfer.encryption &&
+      equalHeader(name, "x-oss-server-side-encryption")) {
+    if (value != transfer.encryption->algorithm()) return 0;
+    bit = 64;
+  } else if (transfer.metadata && transfer.encryption &&
+      equalHeader(name, "x-oss-server-side-encryption-key-id")) {
+    if (value != transfer.encryption->kmsKeyId()) return 0;
+    bit = 128;
   } else if (equalHeader(name, "transfer-encoding")) {
     return 0;
   } else if (equalHeader(name, "content-encoding")) {
@@ -235,9 +248,10 @@ std::chrono::sys_seconds observedLastModified(const StatHeaders& metadata) {
 class OssScopedVersionReader final : public ScopedObjectVersionReader {
  public:
   OssScopedVersionReader(std::string objectKey, std::string version, uint64_t size,
-      std::shared_ptr<const OssProviderSession> session)
+      std::shared_ptr<const OssProviderSession> session,
+      std::optional<OssEncryptionPolicy> encryption = std::nullopt)
       : objectKey_(std::move(objectKey)), version_(std::move(version)), size_(size),
-        session_(std::move(session)) {
+        session_(std::move(session)), encryption_(std::move(encryption)) {
   }
 
   void readRange(uint64_t offset, uint64_t count, char* destination,
@@ -265,7 +279,8 @@ class OssScopedVersionReader final : public ScopedObjectVersionReader {
     context.deadline = std::min(context.deadline, Clock::now() + std::chrono::seconds(30));
     requireActive(context);
     StatHeaders metadata;
-    Transfer transfer{context, {}, std::to_string(size_), {}, version_, &metadata};
+    Transfer transfer{context, {}, std::to_string(size_), {}, version_, &metadata,
+        encryption_ ? &*encryption_ : nullptr};
     perform(transfer, {});
     std::optional<std::string> etag;
     if (metadata.etagLength) etag.emplace(metadata.etag.data(), metadata.etagLength);
@@ -357,6 +372,7 @@ class OssScopedVersionReader final : public ScopedObjectVersionReader {
   const std::string objectKey_, version_;
   const uint64_t size_;
   const std::shared_ptr<const OssProviderSession> session_;
+  const std::optional<OssEncryptionPolicy> encryption_;
 };
 
 namespace {
@@ -369,6 +385,15 @@ std::unique_ptr<ScopedObjectVersionReader> openOssReader(std::string objectKey,
 }
 
 }  // namespace
+
+OssEncryptionPolicy::OssEncryptionPolicy(std::string algorithm, std::string kmsKeyId)
+    : algorithm_(std::move(algorithm)), kmsKeyId_(std::move(kmsKeyId)) {
+  if ((algorithm_ != "AES256" && algorithm_ != "KMS")
+      || (algorithm_ == "AES256" && !kmsKeyId_.empty())
+      || (algorithm_ == "KMS" && (!clean(kmsKeyId_, 4096) || trim(kmsKeyId_) != kmsKeyId_))) {
+    throw std::invalid_argument("Native OSS requires its original explicit encryption policy");
+  }
+}
 
 OssProviderSession::OssProviderSession(ExactObjectRoute route,
     const pb::ObjectStoreExecutionBinding& storage, std::string workerCaBundle)
@@ -413,6 +438,13 @@ std::unique_ptr<ScopedObjectVersionReader> OssProviderSession::openVersion(
   return std::make_unique<OssScopedVersionReader>(requireObjectKey(uri), std::move(version), size, shared_from_this());
 }
 
+std::unique_ptr<ScopedObjectVersionReader> OssProviderSession::openVersion(
+    std::string_view uri, std::string version, uint64_t size, const OssEncryptionPolicy& encryption) const {
+  if (!boundedExactObjectField(version, 1024) || version == "null" || version.find(' ') != version.npos) invalidScope();
+  return std::make_unique<OssScopedVersionReader>(
+      requireObjectKey(uri), std::move(version), size, shared_from_this(), encryption);
+}
+
 std::shared_ptr<const OssProviderSession> openScopedOssProviderSession(
     const pb::ObjectStoreExecutionBinding& storage, const std::string& workerCaBundle) {
   if (!storage.has_oss() || storage.has_s3() || !storage.has_catalog() || storage.tenant_id().empty()) invalidScope();
@@ -455,6 +487,16 @@ std::unique_ptr<OssSdkMultipartClient> openScopedOssMultipartClient(
 }
 
 std::string OssProviderSession::putVersioned(std::string_view uri, OssVersionedPutBody& body) const {
+  return putVersionedImpl(uri, body, nullptr);
+}
+
+std::string OssProviderSession::putVersioned(
+    std::string_view uri, OssVersionedPutBody& body, const OssEncryptionPolicy& encryption) const {
+  return putVersionedImpl(uri, body, &encryption);
+}
+
+std::string OssProviderSession::putVersionedImpl(
+    std::string_view uri, OssVersionedPutBody& body, const OssEncryptionPolicy* encryption) const {
   if (body.started()) throw std::invalid_argument("Scoped OSS artifact PUT body already consumed");
   const auto size = body.size();
   const auto objectKey = requireObjectKey(uri);
@@ -467,6 +509,12 @@ std::string OssProviderSession::putVersioned(std::string_view uri, OssVersionedP
   request.setExpires(std::time(nullptr) + 30);
   request.HttpMetaData()["content-md5"] = contentMd5;
   request.HttpMetaData()["content-type"] = "application/octet-stream";
+  if (encryption) {
+    request.HttpMetaData()["x-oss-server-side-encryption"] = encryption->algorithm();
+    if (!encryption->kmsKeyId().empty()) {
+      request.HttpMetaData()["x-oss-server-side-encryption-key-id"] = encryption->kmsKeyId();
+    }
+  }
   const auto signedUrl = sign(request);
 
   // Execute the PUT via libcurl.
@@ -492,6 +540,18 @@ std::string OssProviderSession::putVersioned(std::string_view uri, OssVersionedP
   (void)headers.release();
   headers.reset(extended);
 
+  if (encryption) {
+    auto append = [&](const std::string& header) {
+      auto* next = curl_slist_append(headers.get(), header.c_str());
+      if (!next) throw std::bad_alloc();
+      (void)headers.release();
+      headers.reset(next);
+    };
+    append("x-oss-server-side-encryption: " + encryption->algorithm());
+    if (!encryption->kmsKeyId().empty()) {
+      append("x-oss-server-side-encryption-key-id: " + encryption->kmsKeyId());
+    }
+  }
   extended = curl_slist_append(headers.get(), "Expect:");
   if (!extended) throw std::bad_alloc();
   (void)headers.release();

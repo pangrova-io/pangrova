@@ -196,6 +196,44 @@ int main(int argc, char** argv) {
     std::cout << "OSS_ARTIFACT_WRITE_RESULT 2 8\n";
     return 0;
   }
+  if (operation == "encrypted-stage-write") {
+    const auto task = fixture(endpoint, true, "stage", "old", 4);
+    const auto& storage = task.worker_local_storage_bindings(0);
+    const std::array<OssEncryptionPolicy, 2> policies{
+        OssEncryptionPolicy("AES256"), OssEncryptionPolicy("KMS", "fixture-kms-key")};
+    const std::array<std::string, 2> paths{
+        "oss://fixture-bucket/warehouse/stage/aes.lance",
+        "oss://fixture-bucket/warehouse/stage/kms.lance"};
+    const std::array<std::string, 2> payloads{"aes!", "kms!"};
+    std::array<std::string, 2> versions;
+    {
+      auto session = openScopedOssProviderSession(storage, argv[2]);
+      for (size_t i = 0; i < policies.size(); ++i) {
+        std::istringstream source(payloads[i], std::ios::binary);
+        FileContentDigest digest;
+        digest.append(payloads[i]);
+        std::array<char, OssVersionedPutBody::kWindowBytes> scratch{};
+        OssVersionedPutBody body(source, digest.finish(), scratch, [] {});
+        versions[i] = session->putVersioned(paths[i], body, policies[i]);
+        if (versions[i] != "stage-ack-" + std::to_string(i) || !body.complete()) return 70;
+      }
+    }
+    // Independent exact readback of the original acknowledged versions only.
+    auto session = openScopedOssProviderSession(storage, argv[2]);
+    size_t calls = 0;
+    for (size_t i = 0; i < policies.size(); ++i) {
+      auto reader = session->openVersion(paths[i], versions[i], payloads[i].size(), policies[i]);
+      const ScopedRangeReadContext context{[] { return false; }, deadline(), [&] { ++calls; }};
+      const auto stat = reader->statExact(context);
+      if (stat.version != versions[i] || stat.size != payloads[i].size() || !stat.etag) return 71;
+      std::array<char, 4> observed{};
+      reader->readRange(0, observed.size(), observed.data(), context);
+      if (std::string_view(observed.data(), observed.size()) != payloads[i]) return 72;
+    }
+    if (calls != 4) return 73;
+    std::cout << "OSS_ENCRYPTED_STAGE_RESULT 2 8\n";
+    return 0;
+  }
   if (operation == "artifact-read") {
     constexpr uint64_t chunk = 4ULL * 1024 * 1024;
     constexpr uint64_t total = 2 * chunk + 17;

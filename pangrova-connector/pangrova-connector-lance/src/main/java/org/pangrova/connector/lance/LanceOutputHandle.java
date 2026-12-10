@@ -64,6 +64,11 @@ public record LanceOutputHandle(LanceTableHandle table, NativeWriteAllocation al
         return Optional.of(new NativeDatasetFileLimits(64L * 1024 * 1024, 1024 * 1024, 4L * 1024 * 1024));
     }
 
+    @Override
+    public Optional<org.pangrova.connector.api.metadata.SourceTableState> nativeDatasetFileSource() {
+        return nativeDatasetFileLimits().map(ignored -> LanceCatalogStore.state(table));
+    }
+
     @Override public Optional<SchemaTableName> targetTable() { return Optional.of(table.table()); }
     @Override public String writeMode() { return mode; }
     @Override public OptionalLong writeBaseSnapshotId() { return OptionalLong.of(table.version()); }

@@ -170,6 +170,16 @@ public class NativeWriteCommitTracker {
         return completedState(reservations.get(queryId));
     }
 
+    /** The ordinary file authority uses the original state associated with its issued execution. */
+    public org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority.Original originalOrdinaryFile(
+            org.pangrova.protocol.v2.TaskRequest task) {
+        var state = peekWriteState(task.getAttempt().getQueryOrJobId());
+        if (state == null) {
+            throw new IllegalStateException("No original ordinary file write is registered");
+        }
+        return state.ordinaryFileOriginal(task);
+    }
+
     /**
      * Removes write state without returning it (cleanup on query failure/cancellation).
      */
@@ -375,6 +385,18 @@ public class NativeWriteCommitTracker {
         public WriteAuthorizationReceipt authorizationReceipt() { return authorizationReceipt; }
 
         public WriteAllocationIntent allocationIntent() { return allocationIntent; }
+
+        /** Exact ordinary metadata from this original admitted host; the Catalog independently rechecks it. */
+        private org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority.Original ordinaryFileOriginal(
+                org.pangrova.protocol.v2.TaskRequest task) {
+            if (!"INSERT".equals(allocationIntent.sqlWriteMode()) || copyFile != null || cdcSource != null
+                    || !session.getUser().equals(task.getSecurity().getPrincipal())
+                    || !task.getSecurity().getTenantId().equals(session.getProperties().get("tenant_id"))) {
+                throw new IllegalArgumentException("Original ordinary file host differs from its admitted write");
+            }
+            return new org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority.Original(task.toByteArray(),
+                    writeOutputBinding, outputHandle.nativeDatasetFileSource().orElseThrow(), authorizationReceipt);
+        }
 
         public CopyFileCommitClaim copyFile() { return copyFile; }
 

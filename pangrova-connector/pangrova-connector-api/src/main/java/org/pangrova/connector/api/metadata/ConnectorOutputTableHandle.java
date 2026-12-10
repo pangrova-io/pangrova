@@ -68,6 +68,11 @@ public interface ConnectorOutputTableHandle {
         return Optional.empty();
     }
 
+    /** Exact format-owned source state captured by the original ordinary bounded file allocation. */
+    default Optional<SourceTableState> nativeDatasetFileSource() {
+        return Optional.empty();
+    }
+
     /** Exact catalog-accepted base required by a positive Native Dataset write allocation. */
     default Optional<AcceptedSourceSnapshot> acceptedWriteBaseSnapshot() {
         return Optional.empty();

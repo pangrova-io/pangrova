@@ -89,13 +89,14 @@ import org.pangrova.protocol.catalog.LanceCompactionAuthority;
 import org.pangrova.protocol.catalog.CompactionPlanningRequest;
 import org.pangrova.protocol.catalog.CompactionStageRequest;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority;
+import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority;
 
 /** Sole metadata authority for managed immutable source manifests and their durable write intents. */
 public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, SourceExactClosureAuthority,
         HostSourceMutationAuthority, LanceBlobStageAuthority,
         org.pangrova.protocol.catalog.PaimonServingCatalog.Provider,
         org.pangrova.protocol.catalog.PaimonCompactionAuthority.Provider, IcebergCompactionAdmission.Provider,
-        LanceCompactionAuthority, LanceCompactionAuthority.Provider {
+        LanceCompactionAuthority, LanceCompactionAuthority.Provider, LanceOrdinaryFileAuthority {
     private static final String HEAD_KEY = "catalog_name=? AND catalog_incarnation=? AND tenant_id=? "
         + "AND schema_name=? AND table_name=?";
     private static final int RESERVATION_GENERATION_PARAMETER = 11;
@@ -143,6 +144,49 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         this.currentOwner = Objects.requireNonNull(currentOwner);
         this.executionFence = Objects.requireNonNull(executionFence, "executionFence");
         this.guard = new JdbcCatalogWriteGuard(deployment, modelAuthority, writeAuthority);
+    }
+
+    @Override
+    public LanceOrdinaryFileAuthority.Session openOrdinaryFile(LanceOrdinaryFileAuthority.Original original) {
+        var issued = LanceOrdinaryFileAuthority.Issued.require(original);
+        var owner = currentOwner.apply(issued.executionId());
+        if (!deployment.equals(issued.deployment()) || owner == null
+                || !owner.executionId().equals(issued.executionId())
+                || !owner.ownerId().equals(issued.ownerId())
+                || !owner.ownerIncarnation().equals(issued.ownerIncarnation())
+                || owner.fencingToken() != issued.ownerToken()) {
+            throw new SecurityException("Ordinary file differs from the original execution owner");
+        }
+        var context = transaction(c -> ordinaryFileContext(c, issued, owner));
+        var transactions = new JdbcLanceOrdinaryFileSlots.Transactions() {
+            @Override public <T> T run(JdbcLanceOrdinaryFileSlots.Operation<T> operation) {
+                return transaction(c -> {
+                    if (!ordinaryFileContext(c, issued, owner).equals(context)) {
+                        throw new SecurityException("Ordinary file differs from its original durable scope");
+                    }
+                    return operation.run(c);
+                });
+            }
+        };
+        return new JdbcLanceOrdinaryFileSlots(issued, context, transactions);
+    }
+
+    private JdbcLanceOrdinaryFileSlots.Context ordinaryFileContext(Connection c,
+            LanceOrdinaryFileAuthority.Issued issued, ExecutionAnchor owner) throws SQLException {
+        AuthorizationTransactionGate.lockPublication(c);
+        requireExecutionOwner(c, owner);
+        var source = issued.source();
+        guard.requireCatalog(c, source.key().tenant());
+        if (!issued.matchesCatalog(guard.currentDeclaration(c))) {
+            throw new SecurityException("Ordinary file differs from the original catalog declaration");
+        }
+        guard.requireOrdinaryFileAuthority(c, issued);
+        requireBase(head(c, source.key(), false), source);
+        var location = JdbcSourceNamespace.projectManagedOssWriteLocation(c, deployment,
+                source.key().tenant(), source.datasetUri());
+        return JdbcLanceOrdinaryFileSlots.requireActive(c, issued,
+                new org.pangrova.protocol.catalog.CatalogObjectMembership.Scope(
+                        location.revisionScopeSha256(), source.datasetUri()));
     }
 
     @Override

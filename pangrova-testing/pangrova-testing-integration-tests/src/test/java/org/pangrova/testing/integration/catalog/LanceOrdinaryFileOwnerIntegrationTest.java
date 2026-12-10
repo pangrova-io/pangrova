@@ -1,0 +1,414 @@
+package org.pangrova.testing.integration.catalog;
+
+import com.aliyun.sdk.service.oss2.credentials.StaticCredentialsProvider;
+import com.aliyun.sdk.service.oss2.hash.CRC64;
+import com.lancedb.lance.Dataset;
+import com.lancedb.lance.WriteParams;
+import org.apache.arrow.c.ArrowArrayStream;
+import org.apache.arrow.c.Data;
+import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.IntVector;
+import org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.arrow.vector.ipc.ArrowStreamReader;
+import org.apache.arrow.vector.ipc.ArrowStreamWriter;
+import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.apache.arrow.vector.types.pojo.Field;
+import org.apache.arrow.vector.types.pojo.Schema;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
+import org.pangrova.connector.api.data.ConnectorPageSourceProvider;
+import org.pangrova.connector.api.enums.NativeWriteOperation;
+import org.pangrova.connector.api.metadata.ConnectorMetadata;
+import org.pangrova.connector.api.metadata.ConnectorOutputHandleCodec;
+import org.pangrova.connector.api.metadata.ConnectorSplitManager;
+import org.pangrova.connector.api.metadata.NativeWriteAllocation;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.connector.api.plugin.Connector;
+import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.connector.lance.LanceColumn;
+import org.pangrova.connector.lance.LanceOutputHandle;
+import org.pangrova.connector.lance.LanceOutputHandleCodec;
+import org.pangrova.connector.lance.LanceTableHandle;
+import org.pangrova.coordinator.metadata.ConnectorWriteBindingFactory;
+import org.pangrova.coordinator.query.task.write.NativeWriteCommitTracker;
+import org.pangrova.coordinator.query.task.write.WriteAllocationIntent;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider;
+import org.pangrova.metadata.api.catalog.CatalogDescriptor;
+import org.pangrova.metadata.api.enums.CatalogState;
+import org.pangrova.metadata.api.enums.CatalogType;
+import org.pangrova.metadata.api.session.MetadataSessionContext;
+import org.pangrova.metadata.connector.ConnectorCatalogHandle;
+import org.pangrova.metadata.connector.DefaultConnectorSession;
+import org.pangrova.metadata.security.MetadataTableControlPolicyProjections;
+import org.pangrova.persistence.ai.postgresql.embedding.JdbcCurrentModelAuthority;
+import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
+import org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog;
+import org.pangrova.persistence.query.api.state.StateJournalConfig;
+import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
+import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
+import org.pangrova.persistence.query.postgresql.state.JdbcQueryStateJournal;
+import org.pangrova.persistence.workflow.postgresql.security.PostgresTableControlWriteAuthority;
+import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority;
+import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
+import org.pangrova.protocol.checksum.ProtocolChecksums;
+import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
+import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
+import org.pangrova.protocol.v2.SecurityContext;
+import org.pangrova.protocol.v2.StageResourceGrant;
+import org.pangrova.protocol.v2.TaskAttemptId;
+import org.pangrova.protocol.v2.TaskExecutionOptions;
+import org.pangrova.protocol.v2.TaskKind;
+import org.pangrova.protocol.v2.TaskRequest;
+import org.pangrova.protocol.v2.WorkerExecutionIdentity;
+import org.pangrova.protocol.v2.WriteOutputBinding;
+import org.pangrova.protocol.v2.WriteTaskOptions;
+import org.pangrova.protocol.write.NativeWriteBinder;
+import org.pangrova.query.api.journal.JournalEventContext;
+import org.pangrova.query.api.journal.QueryAcceptance;
+import org.pangrova.query.api.journal.QueryAcceptanceRequest;
+import org.pangrova.query.api.journal.QueryStateEvent;
+import org.pangrova.query.api.journal.TaskIssuance;
+import org.pangrova.query.api.journal.TaskStateEvent;
+import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
+import org.pangrova.security.api.enums.AuthorizedReadMode;
+import org.pangrova.security.api.enums.Privilege;
+import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec;
+import org.pangrova.testing.testkit.file.OssVersionedObjectFixture;
+import org.pangrova.testing.testkit.postgres.MigratedPostgres;
+import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
+import org.pangrova.testing.testkit.security.TestTlsAuthority;
+import org.pangrova.types.enums.PangrovaType;
+import org.pangrova.types.primitive.IntegerType;
+
+import javax.sql.DataSource;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.OptionalInt;
+import java.util.Set;
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/** Actual PG original owner plus independent ordinary SDK encoding and original OSS version ACK. */
+public class LanceOrdinaryFileOwnerIntegrationTest {
+    private static final long MIB = 1024L * 1024;
+    private static final String WAREHOUSE = "oss://bucket/warehouse";
+    private static final SchemaTableName TABLE = new SchemaTableName("db", "docs");
+    private static final QualifiedTableName TARGET = new QualifiedTableName("lake", "db", "docs");
+    private static final String WORKER_INVENTORY =
+            "CjIIAhogRdVbleB2e7KyN0ENsyhXMAxZ2xaezSU0lUC4Od3Gd8giDGFpLW5hdGl2ZS1y"
+                    + "MigBMhZtZXRhZGF0YS1yZWdpc3RyeS10ZXN0";
+
+    @TempDir Path temporary;
+
+    @Test
+    void ordinarySdkFileUsesTheOriginalDurableSlotAndEncryptionPolicy() throws Exception {
+        exercise(MigratedPostgres.create(), temporary, localSdkFile(temporary));
+    }
+
+    /** Real official compatibility SDK encodes one closed ordinary V2.0 file; it does not publish Pangrova. */
+    public static Path localSdkFile(Path directory) throws Exception {
+        var schema = new Schema(List.of(Field.nullable("id", new ArrowType.Int(32, true))));
+        var buffer = new ByteArrayOutputStream();
+        Path uri = directory.resolve("sdk-local.lance");
+        try (var allocator = new RootAllocator(16 * MIB)) {
+            try (var root = VectorSchemaRoot.create(schema, allocator);
+                    var writer = new ArrowStreamWriter(root, null, buffer)) {
+                root.allocateNew();
+                for (int row = 0; row < 32; row++) ((IntVector) root.getVector("id")).setSafe(row, row);
+                root.setRowCount(32);
+                writer.start();
+                writer.writeBatch();
+                writer.end();
+            }
+            try (var reader = new ArrowStreamReader(new ByteArrayInputStream(buffer.toByteArray()), allocator);
+                    var stream = ArrowArrayStream.allocateNew(allocator)) {
+                Data.exportArrayStream(allocator, reader, stream);
+                try (var sdk = Dataset.create(allocator, stream, uri.toString(), new WriteParams.Builder()
+                        .withDataStorageVersion(WriteParams.LanceFileVersion.V2_0)
+                        .withEnableStableRowIds(true).withMaxRowsPerFile(32).build())) {
+                    assertThat(sdk.getFragments()).hasSize(1);
+                    var file = sdk.getFragments().get(0).metadata().getFiles().get(0);
+                    assertThat(file.getFileMajorVersion()).isEqualTo(2);
+                    assertThat(file.getFileMinorVersion()).isZero();
+                    return uri.resolve("data").resolve(file.getPath());
+                }
+            }
+        }
+    }
+
+    private record Original(JdbcManagedSourceCatalog catalog, LanceOrdinaryFileAuthority.Original task,
+            ObjectLocation location) {}
+
+    /** Reuse one actual closed SDK encoding on an isolated real provider fixture. */
+    public static void exercise(DataSource db, Path directory, Path sdkFile) throws Exception {
+        PaimonCatalogAuthorityIntegrationTest.installSecurity(db);
+        try (var ca = new TestTlsAuthority(directory);
+                var wire = new OssVersionedObjectFixture(TestHttpsEndpoint.serverContext(
+                        ca.root(), ca.issue("lance-ordinary-file", "localhost", false)), bytes -> {
+                    var crc = new CRC64();
+                    crc.update(bytes, 0, bytes.length);
+                    return crc.getValue();
+                })) {
+            var original = original(db, wire.endpoint());
+            var stage = original.catalog().openOrdinaryFile(original.task());
+            var digest = digest(sdkFile);
+            var output = new LanceOrdinaryFileAuthority.Output(Files.size(sdkFile), digest);
+            var reserved = stage.reserve(output);
+            assertThat(reserved.state()).isEqualTo(CatalogWriteObjectState.RESERVED);
+            var slot = reserved.slot();
+            assertThat(stage.reserve(output)).isEqualTo(reserved);
+            var path = slot.target().objectKey().substring(original.location().baseKey().length() + 1);
+            assertThat(slot.target()).isEqualTo(original.location().exactTarget(path, output.bytes()));
+            var trust = TestHttpsEndpoint.trustContext(ca.root());
+            stage.start(slot);
+            org.pangrova.common.file.ExactObjectRevision revision;
+            try (var provider = new OssObjectStoreAccessorProvider(new StaticCredentialsProvider("fixture", "fixture"),
+                         trust); var body = Files.newInputStream(sdkFile)) {
+                revision = provider.accessor(original.location().profile()).putReservedRevision(
+                        original.location(), path, body, output.bytes(), "application/octet-stream");
+            }
+            stage.acknowledge(slot, revision);
+            // Independently reopen the actual original host and the exact acknowledged object.
+            var reopened = original.catalog().openOrdinaryFile(original.task());
+            assertThat(reopened.reserve(output).state()).isEqualTo(CatalogWriteObjectState.ACKNOWLEDGED);
+            assertThat(reopened.acknowledged(slot)).isEqualTo(revision);
+            try (var provider = new OssObjectStoreAccessorProvider(new StaticCredentialsProvider("fixture", "fixture"),
+                    trust)) {
+                var accessor = provider.accessor(original.location().profile());
+                assertThat(accessor.statReservedRevision(original.location(), revision).immutableVersionId())
+                        .isEqualTo(revision.versionId());
+                var hash = Sha256Digests.sha256();
+                try (var body = accessor.openRevisionRange(original.location(), revision, 0, output.bytes());
+                        var copy = Files.newOutputStream(directory.resolve("exact-readback.lance"))) {
+                    byte[] window = new byte[4096];
+                    for (int count; (count = body.read(window)) != -1;) {
+                        hash.update(window, 0, count);
+                        copy.write(window, 0, count);
+                    }
+                }
+                var receipt = reopened.confirm(slot, revision, HexFormat.of().formatHex(hash.digest()));
+                assertThat(receipt.sha256()).isEqualTo(digest);
+                assertThat(reopened.confirm(slot, revision, digest)).isEqualTo(receipt);
+            }
+            assertThat(reopened.reserve(output).state()).isEqualTo(CatalogWriteObjectState.VERIFIED);
+            assertThat(wire.requests().stream().filter(request -> request.method().equals("PUT"))).hasSize(1);
+            assertThat(wire.historicalObject("/bucket/" + slot.target().objectKey(), revision.versionId()))
+                    .isPresent();
+            assertThat(digest(directory.resolve("exact-readback.lance"))).isEqualTo(digest);
+            verifyLedger(db, slot);
+        }
+    }
+
+    private static Original original(DataSource db, String endpoint) throws Exception {
+        var descriptor = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "lance", CatalogState.ACTIVE,
+                Map.of("warehouse", WAREHOUSE, "native.storage.oss.endpoint", endpoint,
+                        "native.storage.oss.region", "cn-hangzhou", "native.storage.oss.path-style-access", "true",
+                        "native.storage.oss.tls-enabled", "true", "native.storage.oss.sse-type", "AES256"),
+                "", Set.of("tenant"));
+        new PostgresCatalogDeploymentRepository(db).saveCatalogDescriptor(descriptor);
+        var deployment = new SourceCatalogDeployment(descriptor.name(), descriptor.incarnationId(), 1);
+        String execution = UUID.randomUUID().toString();
+        var owner = new JdbcExecutionAnchorStore(db).tryAcquire(execution, "coordinator", "instance",
+                Duration.ofMinutes(10)).orElseThrow();
+        var catalog = new JdbcManagedSourceCatalog(db, deployment, ignored -> owner,
+                new JdbcExecutionTransactionFence(), new JdbcCurrentModelAuthority(),
+                new PostgresTableControlWriteAuthority(new MetadataTableControlPolicyProjections()));
+        String tableId = UUID.randomUUID().toString();
+        String root = WAREHOUSE + "/" + tableId + ".lance";
+        var column = new LanceColumn("id", PangrovaType.INTEGER, IntegerType.INSTANCE.getTypeSignature());
+        var base = new LanceTableHandle("lake", "tenant", TABLE, tableId, root, List.of(column), Map.of(),
+                Sha256Digests.sha256().digest(new byte[] {1}), 0, 1, 0);
+        var output = new LanceOutputHandle(base, new NativeWriteAllocation(root, NativeWriteOperation.CREATE, 0,
+                base.schemaFence(), UUID.randomUUID().toString(), "_pangrova/write-staging/original",
+                UUID.randomUUID().toString(), List.of("id")), "INSERT", null);
+        catalog.createSchema("tenant", "db");
+        // Isolated original managed metadata fixture. Public OSS definition CREATE remains unqualified.
+        provisionDefinition(db, deployment, output.nativeDatasetFileSource().orElseThrow());
+        registerTable(db, deployment, tableId, root);
+        var logical = ConnectorWriteBindingFactory.create(new ConnectorCatalogHandle(descriptor, codecConnector()),
+                output);
+        var declaration = WriteDeclarationSnapshot.capture(TARGET, new ConnectorTableMetadata(TABLE, List.of("id"),
+                List.of(new ConnectorTableMetadata.Column("id", PangrovaType.INTEGER, OptionalInt.empty(),
+                        IntegerType.INSTANCE)), Map.of()), new byte[0], false);
+        var authorization = DeferredAuthorizationScopeCodec.encodeWriteReceipt(new DeferredAuthorizationScope(
+                List.of(new DeferredAuthorizationScope.TablePermission(TARGET, Set.of(), Privilege.INSERT,
+                        AuthorizedReadMode.NONE, DeferredAuthorizationScope.PolicySnapshot.empty())),
+                Optional.of(new DeferredAuthorizationScope.DefinitionSnapshot(declaration, List.of()))));
+        var tracker = new NativeWriteCommitTracker();
+        var session = DefaultConnectorSession.fromSessionContext(new MetadataSessionContext("alice", "lake", "db",
+                "UTC", null, Map.of(), "tenant", null, execution));
+        tracker.registerWriteContext(execution, "lake", output, session, logical.toByteArray(), authorization,
+                new WriteAllocationIntent("INSERT", Map.of()), null, null);
+        var worker = registerWorker(db);
+        var task = task(logical, owner, worker);
+        var original = tracker.originalOrdinaryFile(task);
+        issue(db, owner, worker, LanceOrdinaryFileAuthority.Issued.require(original));
+        var location = ObjectLocation.forRoot(org.pangrova.connector.api.metadata.AcceptedSourceSnapshot.REVISION_PROFILE,
+                StorageType.OSS, root, endpoint, "cn-hangzhou", Map.of("access-key-id", "fixture",
+                        "secret-access-key", "fixture"), Map.of("path-style-access", "true", "sse-type", "AES256"));
+        return new Original(catalog, original, location);
+    }
+
+    private static Connector codecConnector() {
+        return new Connector() {
+            @Override public ConnectorMetadata getMetadata(ConnectorSession session) {
+                throw new UnsupportedOperationException("Only actual output handle codec is used");
+            }
+            @Override public ConnectorSplitManager getSplitManager() { throw new UnsupportedOperationException(); }
+            @Override public ConnectorPageSourceProvider getPageSourceProvider() { throw new UnsupportedOperationException(); }
+            @Override public ConnectorOutputHandleCodec getOutputHandleCodec() { return new LanceOutputHandleCodec(); }
+        };
+    }
+
+    private static void provisionDefinition(DataSource db, SourceCatalogDeployment deployment,
+            org.pangrova.connector.api.metadata.SourceTableState source) throws Exception {
+        try (var c = db.getConnection(); var insert = c.prepareStatement("""
+                INSERT INTO managed_source_heads VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """)) {
+            int i = 1;
+            insert.setString(i++, deployment.catalog());
+            insert.setString(i++, deployment.incarnation());
+            insert.setString(i++, source.key().tenant());
+            insert.setString(i++, source.key().table().schema());
+            insert.setString(i++, source.key().table().table());
+            insert.setString(i++, source.tableId());
+            insert.setString(i++, source.datasetUri());
+            insert.setLong(i++, source.generation());
+            insert.setLong(i++, source.revision());
+            insert.setLong(i++, source.version());
+            insert.setLong(i++, source.rows());
+            insert.setBytes(i++, source.schemaSha256());
+            insert.setBytes(i, source.payload());
+            insert.executeUpdate();
+        }
+    }
+
+    private static void registerTable(DataSource db, SourceCatalogDeployment deployment, String table, String root)
+            throws Exception {
+        var control = UUID.randomUUID();
+        try (var c = db.getConnection()) {
+            c.setAutoCommit(false);
+            try (var insert = c.prepareStatement("""
+                    INSERT INTO table_control_registry(table_id,catalog_name,schema_name,table_name,format,
+                        format_table_uuid,format_location,ownership_mode,state,provenance,catalog_incarnation_id,catalog_revision)
+                    VALUES(?,'lake','db','docs','LANCE',?,?,'MANAGED','ACTIVE','CREATED',?,1)
+                    """)) {
+                insert.setObject(1, control);
+                insert.setString(2, table);
+                insert.setString(3, root);
+                insert.setString(4, deployment.incarnation());
+                insert.executeUpdate();
+            }
+            try (var insert = c.prepareStatement("""
+                    INSERT INTO table_control_name_reservation(catalog_name,schema_name,table_name,table_id)
+                    VALUES('lake','db','docs',?)
+                    """)) {
+                insert.setObject(1, control);
+                insert.executeUpdate();
+            }
+            c.commit();
+        }
+    }
+
+    private record Worker(String id, WorkerExecutionIdentity identity) {}
+
+    private static Worker registerWorker(DataSource db) throws Exception {
+        var identity = WorkerExecutionIdentity.newBuilder().setAdmissionDomainId(UUID.randomUUID().toString())
+                .setIncarnationId(UUID.randomUUID().toString()).build();
+        var worker = new Worker(UUID.randomUUID().toString(), identity);
+        try (var c = db.getConnection(); var insert = c.prepareStatement("""
+                INSERT INTO worker_registry(worker_id,host,http_port,transport_port,last_heartbeat_ms,
+                    registered_at_ms,admission_domain_id,incarnation_id,capability_inventory_proto)
+                VALUES (?,'worker',8081,8082,?,?,?,?,?)
+                """)) {
+            insert.setString(1, worker.id());
+            insert.setLong(2, System.currentTimeMillis());
+            insert.setLong(3, System.currentTimeMillis());
+            insert.setString(4, identity.getAdmissionDomainId());
+            insert.setString(5, identity.getIncarnationId());
+            insert.setString(6, WORKER_INVENTORY);
+            insert.executeUpdate();
+        }
+        return worker;
+    }
+
+    private static TaskRequest task(WriteOutputBinding original, ExecutionAnchor owner, Worker worker) {
+        var id = TaskAttemptId.newBuilder().setQueryOrJobId(owner.executionId()).setTaskId("ordinary-task")
+                .setPlanEpoch(1).setControlEpoch(1).setFencingToken(owner.fencingToken())
+                .setWorkerExecutionIdentity(worker.identity())
+                .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId(owner.ownerId())
+                        .setOwnerIncarnation(owner.ownerIncarnation()).setFencingToken(owner.fencingToken()));
+        var plan = io.substrait.proto.Plan.newBuilder().setVersion(io.substrait.proto.Version.newBuilder()
+                .setMajorNumber(1)).build().toByteString();
+        return NativeWriteBinder.bindAttempt(TaskRequest.newBuilder().setProtocol(CanonicalProtocolIdentity.current())
+                .setDeadlineEpochMs(owner.expiresAt().minusSeconds(1).toEpochMilli()).setAttempt(id)
+                .setTaskKind(TaskKind.TASK_KIND_WRITE).setSubstraitPlan(plan)
+                .setSubstraitPlanChecksum(ProtocolChecksums.sha256(plan))
+                .setSecurity(SecurityContext.newBuilder().setTenantId("tenant").setPrincipal("alice"))
+                .setResourceGrant(StageResourceGrant.newBuilder().setGrantId("original-ordinary").setCpuSlots(1)
+                        .setNativeMemoryBytes(4 * MIB).setSpillBytes(64 * MIB)
+                        .setObjectStoreReadBytes(65 * MIB).setObjectStoreWriteBytes(65 * MIB))
+                .setExecutionOptions(TaskExecutionOptions.newBuilder().setWrite(WriteTaskOptions.newBuilder()
+                        .setTargetTable(TARGET.toString()).setWriteMode("INSERT").setOutputBinding(original))).build());
+    }
+
+    private static void issue(DataSource db, ExecutionAnchor owner, Worker worker,
+            LanceOrdinaryFileAuthority.Issued issued) {
+        var config = new StateJournalConfig("JDBC", "", 50, 20, 24, 50000);
+        try (var journal = new JdbcQueryStateJournal(db, config)) {
+            var acceptance = QueryAcceptance.pending(new QueryAcceptanceRequest("alice", "a".repeat(64),
+                    "b".repeat(64)), owner.executionId(), QueryAcceptance.DEFAULT_RETENTION_MS);
+            journal.acceptFencedQuerySync(new QueryStateEvent(JournalEventContext.create(System.currentTimeMillis(),
+                    owner.ownerId()), owner.executionId(), "INSERT ordinary", "{}", "QUEUED", null, acceptance), owner);
+            var event = new TaskStateEvent(JournalEventContext.create(System.currentTimeMillis(), owner.ownerId()),
+                    owner.executionId(), issued.taskId(), worker.id(), "SCHEDULED", 1, 0,
+                    new TaskIssuance("worker", 8081, owner.ownerIncarnation(), owner.fencingToken(),
+                            issued.seal(), issued.inventory()));
+            journal.appendTaskIssuancesSync(List.of(event));
+        }
+    }
+
+    private static String digest(Path path) throws Exception {
+        var hash = Sha256Digests.sha256();
+        try (var body = Files.newInputStream(path)) {
+            byte[] window = new byte[4096];
+            for (int count; (count = body.read(window)) != -1;) hash.update(window, 0, count);
+        }
+        return HexFormat.of().formatHex(hash.digest());
+    }
+
+    private static void verifyLedger(DataSource db, LanceOrdinaryFileAuthority.Slot slot) throws Exception {
+        try (var c = db.getConnection(); var read = c.prepareStatement("""
+                SELECT s.state,s.object_version,o.worker_write_issuance_event,
+                    (SELECT count(*) FROM managed_source_publications) AS publications
+                FROM write_commit_reserved_objects s JOIN iceberg_object_owners o USING(fingerprint)
+                WHERE s.reservation=?
+                """)) {
+            read.setObject(1, slot.id());
+            try (var row = read.executeQuery()) {
+                assertThat(row.next()).isTrue();
+                assertThat(row.getString("state")).isEqualTo("VERIFIED");
+                assertThat(row.getString("object_version")).isNotBlank();
+                assertThat(row.getObject("worker_write_issuance_event")).isNotNull();
+                assertThat(row.getLong("publications")).isZero();
+                assertThat(row.next()).isFalse();
+            }
+        }
+    }
+}

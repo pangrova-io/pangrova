@@ -74,6 +74,31 @@ final class JdbcSourceNamespace {
         return ossRevisionLocation(AcceptedSourceSnapshot.REVISION_PROFILE, declaration.properties(), datasetUri);
     }
 
+    /** The ordinary immutable PUT must retain its explicitly declared encryption policy in the route digest. */
+    static ObjectLocation projectManagedOssWriteLocation(Connection connection, SourceCatalogDeployment deployment,
+            String tenant, String datasetUri) throws SQLException {
+        JdbcCatalogWriteGuard.requireCatalog(connection, tenant, deployment);
+        var declaration = JdbcCatalogWriteGuard.currentDeclaration(connection, deployment);
+        if (!"lance".equals(declaration.provider()) || !datasetUri.startsWith("oss://")) {
+            throw new IllegalArgumentException("Ordinary managed write requires its explicitly declared OSS route");
+        }
+        var properties = declaration.properties();
+        StorageObjectScope.object("oss", properties.get("warehouse"), datasetUri);
+        CatalogStorageRoutingContract.requireOssRouting(properties);
+        var mode = CatalogStorageRoutingContract.ossAddressing(properties);
+        var algorithm = literal(properties.get(NATIVE_OSS_PREFIX + "sse-type"));
+        var key = properties.getOrDefault(NATIVE_OSS_PREFIX + "sse-kms-key-id", "");
+        if (!java.util.Set.of("AES256", "KMS").contains(algorithm)
+                || ("KMS".equals(algorithm) && (key.isBlank() || !key.equals(literal(key))))
+                || ("AES256".equals(algorithm) && !key.isEmpty())) {
+            throw new SecurityException("Ordinary OSS data write requires the explicit immutable encryption policy");
+        }
+        return ObjectLocation.forRoot(AcceptedSourceSnapshot.REVISION_PROFILE, StorageType.OSS, datasetUri,
+                properties.get(NATIVE_OSS_PREFIX + "endpoint"), properties.get(NATIVE_OSS_PREFIX + "region"),
+                Map.of(), Map.of("path-style-access", Boolean.toString(mode.pathStyle()),
+                        StorageAddressingMode.OPTION, mode.literal(), "sse-type", algorithm, "sse-kms-key-id", key));
+    }
+
     static String externalRevisionScope(Connection connection, SourceCatalogDeployment deployment, String datasetUri)
             throws SQLException {
         requireCurrentExternal(connection, deployment, datasetUri);

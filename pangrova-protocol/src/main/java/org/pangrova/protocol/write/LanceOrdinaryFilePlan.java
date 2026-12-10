@@ -3,6 +3,7 @@ package org.pangrova.protocol.write;
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.connector.api.metadata.NativeDatasetFileLimits;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
+import org.pangrova.execution.api.ownership.PhysicalWriteIssuance;
 import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.LanceWriteBinding;
 import org.pangrova.protocol.v2.LanceWriteOperation;
@@ -11,6 +12,7 @@ import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.v2.TaskRequest;
 
 import java.util.Objects;
+import java.util.HexFormat;
 
 /** Original ordinary managed Dataset allocation. No storage or task admission authority. */
 public final class LanceOrdinaryFilePlan {
@@ -42,6 +44,21 @@ public final class LanceOrdinaryFilePlan {
                 .setWrite(write.toBuilder().setOutputBinding(output.toBuilder().setLance(bound)))).build();
         require(planned);
         return planned;
+    }
+
+    /** The same exact V156 fact is used at dispatch and by the original source owner. */
+    public static PhysicalWriteIssuance inventory(TaskRequest request) {
+        var issued = require(request);
+        var write = request.getExecutionOptions().getWrite();
+        var lance = write.getOutputBinding().getLance();
+        var catalog = lance.getCatalog();
+        var hex = HexFormat.of();
+        return new PhysicalWriteIssuance(request.getSecurity().getTenantId(), catalog.getConnectorProvider(),
+                catalog.getCatalogName(), catalog.getCatalogIncarnationId(), catalog.getCatalogRevision(),
+                write.getTargetTable(), hex.formatHex(lance.getOutputHandle().getPayloadChecksum()
+                        .getDigest().toByteArray()), lance.getExpectedReadVersion(), lance.getWriteId(),
+                lance.getGeneration(), issued.getDataUri(),
+                hex.formatHex(ProtocolChecksums.sha256(issued.toByteArray()).getDigest().toByteArray()));
     }
 
     /** Reopen only the original metadata; no provider lookup or authorization is performed. */

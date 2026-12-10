@@ -1,7 +1,6 @@
 package org.pangrova.connector.api.metadata;
 
 import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
-import org.pangrova.connector.api.commit.NativeWriteFinalization;
 import org.pangrova.connector.api.commit.NativeWritePublication;
 
 import org.pangrova.common.api.annotation.Experimental;

@@ -5,7 +5,7 @@ use super::*;
 use crate::{
     canonical::pangrova::protocol::v2::{
         checksum::Algorithm, exact_object_revision_ref::Provider, AcceptedSourceSnapshotRef, CatalogExecutionBinding, Checksum,
-        ExactObjectRevisionRef, LancePartitionReadReceipts,
+        ExactObjectRevisionRef, LancePartitionReadReceipts, LanceReadObjectReceipt,
     },
     physical_file::legacy_digest,
     reader_output::ROW_POSITION,

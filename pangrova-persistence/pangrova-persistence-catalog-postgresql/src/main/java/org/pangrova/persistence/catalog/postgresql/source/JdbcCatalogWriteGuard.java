@@ -3,6 +3,7 @@ package org.pangrova.persistence.catalog.postgresql.source;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.common.json.CanonicalJsonMapper;
+import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority;
 import org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore;
@@ -82,12 +83,7 @@ final class JdbcCatalogWriteGuard {
     }
 
     void requireWriteAuthority(Connection connection, WriteCommitEntry intent) throws SQLException {
-        DeferredAuthorizationScope scope =
-                DeferredAuthorizationScopeCodec.decode(intent.authorizationReceipt().authorizationScope());
-        if (!DeferredAuthorizationScopeCodec.decodeWriteReceipt(intent.authorizationReceipt().authorizationScope())
-            .equals(intent.authorizationReceipt())) {
-            throw new SecurityException("Noncanonical source write receipt");
-        }
+        var scope = requireCanonicalWriteReceipt(intent.authorizationReceipt());
         JdbcTenantStore.requireDeferredTenant(connection, intent.principal(), intent.tenantId(), scope);
         writeAuthority.requireCurrent(connection, intent.principal(), scope);
         scope.definitionSnapshot().ifPresent(definition -> {
@@ -101,6 +97,34 @@ final class JdbcCatalogWriteGuard {
             modelAuthority.requireCurrent(connection, intent.principal(),
                 scope.definitionSnapshot().orElseThrow().models());
         }
+    }
+
+    private static DeferredAuthorizationScope requireCanonicalWriteReceipt(
+            org.pangrova.connector.api.commit.WriteAuthorizationReceipt receipt) {
+        var scope = DeferredAuthorizationScopeCodec.decode(receipt.authorizationScope());
+        if (!DeferredAuthorizationScopeCodec.decodeWriteReceipt(receipt.authorizationScope()).equals(receipt)) {
+            throw new SecurityException("Noncanonical source write receipt");
+        }
+        return scope;
+    }
+
+    /** Revalidate the same original INSERT observation before one ordinary physical submission. */
+    void requireOrdinaryFileAuthority(Connection connection, LanceOrdinaryFileAuthority.Issued original)
+            throws SQLException {
+        var receipt = original.authority();
+        var scope = requireCanonicalWriteReceipt(receipt);
+        var definition = scope.definitionSnapshot().orElseThrow(() ->
+                new SecurityException("Ordinary file requires the original write definition"));
+        if (!definition.declaration().equals(receipt.declaration())
+                || scope.permissions().stream().noneMatch(permission ->
+                        permission.privilege() == org.pangrova.security.api.enums.Privilege.INSERT
+                        && permission.table().equals(receipt.declaration().table()))) {
+            throw new SecurityException("Ordinary file requires the exact original INSERT authority");
+        }
+        JdbcTenantStore.requireDeferredTenant(connection, original.principal(),
+                original.source().key().tenant(), scope);
+        writeAuthority.requireCurrent(connection, original.principal(), scope);
+        modelAuthority.requireCurrent(connection, original.principal(), definition.models());
     }
 
     /** Initial ordinary deletion cohort requires the canonical protected SELECT+DELETE write definition. */
