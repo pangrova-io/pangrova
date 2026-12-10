@@ -418,7 +418,8 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
 
         // Simulate a coordinator that stopped after committing an independent intake segment.
         var resumedAt = NOW.plusSeconds(301);
-        verifyAbandonedPhysicalIntake(db, store, key, definition, intent, storageScope, member, resumedAt);
+        String abandonedDigest = verifyAbandonedPhysicalIntake(
+                db, store, key, definition, intent, storageScope, member, resumedAt);
         var resumedClock = java.time.Clock.fixed(resumedAt, java.time.ZoneOffset.UTC);
 
         // Independent expectation retains only digests, not the canonical descriptor payloads.
@@ -491,6 +492,9 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
         assertThat(emitted.get()).isEqualTo(memberCount);
         assertThat(header.memberCount()).isEqualTo(memberCount);
         assertThat(header.planSha256()).isEqualTo(java.util.HexFormat.of().formatHex(plan.digest()));
+        if (memberCount == 513) {
+            assertThat(header.planSha256()).isEqualTo(abandonedDigest);
+        }
         // A second request uses the original immutable seal, not another connector enumeration.
         var reopened = store(db).physicalManifests();
         assertThat(reopened.sealMembers(key, intent, storageScope,
@@ -581,7 +585,7 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
         }
     }
 
-    private static void verifyAbandonedPhysicalIntake(DataSource db, JdbcTrainingDatasetLifecycleStore store,
+    private static String verifyAbandonedPhysicalIntake(DataSource db, JdbcTrainingDatasetLifecycleStore store,
             Key key, Definition definition, Intent intent, String scope,
             java.util.function.IntFunction<org.pangrova.ai.control.feature.DatasetPhysicalManifest.Member> member,
             Instant resumedAt) throws SQLException {
@@ -656,10 +660,19 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
         } catch (java.io.IOException failure) {
             throw new java.io.UncheckedIOException(failure);
         }
-        assertThatThrownBy(() -> store.physicalManifests().sealMembers(
-                key, intent, scope, visitor -> visitor.accept(member.apply(0)), clock))
+        java.util.concurrent.atomic.AtomicInteger redundantVisits = new java.util.concurrent.atomic.AtomicInteger();
+        org.pangrova.ai.control.feature.DatasetPhysicalManifest.Members repeat = visitor -> {
+            redundantVisits.incrementAndGet();
+            visitor.accept(member.apply(0));
+        };
+        assertThatThrownBy(() -> store.physicalManifests().sealMembers(key, intent, scope, repeat, clock))
                 .hasMessageContaining("already active");
+        assertThat(redundantVisits.get()).isZero();
         assertThat(store.reclaimExpiredPhysicalManifestIntakes(1, NOW)).isZero();
+        var recoveryClock = java.time.Clock.fixed(resumedAt, java.time.ZoneOffset.UTC);
+        assertThatThrownBy(() -> store.physicalManifests().sealMembers(key, intent, scope, repeat, recoveryClock))
+                .hasMessageContaining("awaiting cleanup");
+        assertThat(redundantVisits.get()).isZero();
         var beforeReclaim = privateInventory(db);
         assertThat(store.reclaimExpiredPhysicalManifestIntakes(1, resumedAt)).isOne();
         var afterReclaim = privateInventory(db);
@@ -668,6 +681,9 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
         assertThat(beforeReclaim.bytes() - afterReclaim.bytes()).isBetween(1L, 1024L * 1024);
         assertThat(beforeReclaim.pages() - afterReclaim.pages()).isOne();
         assertThat(afterReclaim.reclaiming()).isTrue();
+        assertThatThrownBy(() -> store.physicalManifests().sealMembers(key, intent, scope, repeat, recoveryClock))
+                .hasMessageContaining("awaiting cleanup");
+        assertThat(redundantVisits.get()).isZero();
         assertThat(store.physicalManifests().find(key, intent, NOW)).isEmpty();
         drainPrivateIntakes(store, resumedAt);
         assertEmptyPhysicalIntake(db);
@@ -698,6 +714,7 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
         assertEmptyPhysicalIntake(db);
         assertThat(store.find(key).orElseThrow().definition()).isEqualTo(definition);
         assertThat(store.find(key).orElseThrow().pinState()).isEqualTo(TrainingDatasetPinState.PINNED);
+        return preparation.header().planSha256();
     }
 
     static org.pangrova.ai.control.feature.DatasetPhysicalManifest.Member streamedMember(int index,

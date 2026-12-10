@@ -47,6 +47,7 @@ import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.v2.TaskReport;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.protocol.v2.WorkerExecutionIdentity;
+import org.pangrova.testing.integration.catalog.IcebergRetainedSortedCompactionFixture;
 import org.pangrova.testing.nativefixture.ActualNativeTaskFixture;
 import org.pangrova.worker.maintenance.WorkerCompactionTaskBackend;
 
@@ -87,6 +88,13 @@ class NativeIcebergSortedCompactionIntegrationTest {
             new CompactionWorkerResources.NativeSortBudget(4 * MIB, 32 * MIB, 0, 64 * MIB, 1);
 
     @TempDir Path root;
+
+    @Test
+    void retainedS3StageUsesItsOriginalNativeOwnerAndSealsJoinedReceipts() throws Exception {
+        try (var fixture = new ActualNativeTaskFixture()) {
+            IcebergRetainedSortedCompactionFixture.verify(root, fixture);
+        }
+    }
 
     @Test
     void originalWorkerStageSortsRealSdkRowsThenJoinsBeforeReturningItsReceipt() throws Exception {

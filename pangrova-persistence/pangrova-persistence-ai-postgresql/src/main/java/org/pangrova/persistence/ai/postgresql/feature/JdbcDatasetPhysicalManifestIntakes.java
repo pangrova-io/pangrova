@@ -50,6 +50,26 @@ final class JdbcDatasetPhysicalManifestIntakes {
         }
     }
 
+    /**
+     * Avoid connector enumeration while this exact owner's previous private
+     * build exists. The original reaper alone owns its expiry and reclamation.
+     * Caller holds the existing lifecycle row lock; open still arbitrates
+     * competing first seals after the connector enumeration.
+     */
+    static void requireAvailable(Connection connection, Key key) throws SQLException {
+        try (var select = connection.prepareStatement(
+                "SELECT 1 FROM dataset_physical_manifest_intakes" + WHERE_KEY)) {
+            bindKey(select, key, 1);
+            try (var rows = select.executeQuery()) {
+                if (rows.next()) throw pendingIntake();
+            }
+        }
+    }
+
+    private static IllegalStateException pendingIntake() {
+        return new IllegalStateException("Physical Dataset intake is already active or awaiting cleanup; retry later");
+    }
+
     /** Caller must lock and revalidate the exact published Dataset owner first. */
     static Claim open(Connection connection, Version version, String scope, Instant now) throws SQLException {
         var key = version.definition().key();
@@ -66,8 +86,7 @@ final class JdbcDatasetPhysicalManifestIntakes {
             insert.setString(index++, scope);
             setInstant(insert, index, now.plus(LEASE));
             if (insert.executeUpdate() != 1) {
-                throw new IllegalStateException(
-                        "Physical Dataset intake is already active or awaiting cleanup; retry later");
+                throw pendingIntake();
             }
         }
         return claim;

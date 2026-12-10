@@ -1,7 +1,6 @@
 package org.pangrova.worker.catalog;
 
 import org.pangrova.common.api.annotation.Internal;
-import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
 import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
@@ -17,6 +16,7 @@ import org.pangrova.worker.resource.memory.NodeMemoryPool;
 import java.util.List;
 import java.util.Objects;
 import java.util.function.BiFunction;
+import java.util.function.Supplier;
 
 /** Actual installed original Lance planner host; declaration credentials and Native resources stay in the Worker. */
 @Internal
@@ -83,7 +83,7 @@ public final class CatalogLancePlanningResources {
         private final LanceCompactionCatalogFormat.PlanningAccess access;
         private final LanceCompactionAuthority.StageSource original;
         private final CatalogLanceNativePlanner planner;
-        private boolean closed;
+        private final Lifetime lifetime;
 
         private Session(CompactionPlanningRequest request, WorkerCatalogRegistry.DeclarationLease declaration,
                 ConnectorServiceLease<LanceCompactionCatalogFormat> service,
@@ -95,10 +95,15 @@ public final class CatalogLancePlanningResources {
             this.access = access;
             this.original = original;
             this.planner = planner;
+            lifetime = new Lifetime(planner::cancel, planner::close, service::close, declaration::close);
         }
 
         /** Actual SDK plan pages, independently rechecked against the original current catalog before return. */
         public List<CompactionPlanPage> plan(Runnable requireOwned) {
+            return lifetime.run(() -> planOriginal(requireOwned));
+        }
+
+        private List<CompactionPlanPage> planOriginal(Runnable requireOwned) {
             requireOwned.run();
             var pages = planner.plan(requireOwned);
             planner.close();
@@ -115,16 +120,83 @@ public final class CatalogLancePlanningResources {
         }
 
         /** Cancel only the owned original metadata read, not any stage or publication. */
-        public void cancel() { planner.cancel(); }
+        public void cancel() { lifetime.cancel(); }
 
-        @Override public synchronized void close() {
-            if (closed) return;
-            // The Native planner refuses to join while its SDK read is still running. Releasing that
-            // owner first must not skip the counted plugin grant and declaration lease, or the Worker
-            // retains both pins for its whole process life. Retirement commits only once all three
-            // have joined, so an unjoined planner stays retryable for a later close.
-            ResourceCloser.closeAll(null, planner::close, service::close, declaration::close);
-            closed = true;
+        @Override public void close() { lifetime.close(); }
+    }
+
+    /** Orders the actual three dependent resources, including the independent post-plan catalog recheck. */
+    static final class Lifetime implements AutoCloseable {
+        private final Runnable cancelNative;
+        private final List<Runnable> release;
+        private int retired;
+        private boolean entered;
+        private boolean active;
+        private boolean retirementRequested;
+        private boolean retiring;
+
+        Lifetime(Runnable cancelNative, Runnable joinNative, Runnable closeService, Runnable closeDeclaration) {
+            this.cancelNative = Objects.requireNonNull(cancelNative);
+            release = List.of(joinNative, closeService, closeDeclaration);
+        }
+
+        <T> T run(Supplier<T> operation) {
+            synchronized (this) {
+                if (retirementRequested || entered) {
+                    throw new IllegalStateException("Original metadata plan owner is no longer available");
+                }
+                entered = true;
+                active = true;
+            }
+            try {
+                T result = operation.get();
+                synchronized (this) {
+                    active = false;
+                    if (retirementRequested) throw new IllegalStateException("Original metadata plan retired");
+                }
+                return result;
+            } finally {
+                synchronized (this) {
+                    active = false;
+                }
+            }
+        }
+
+        void cancel() {
+            synchronized (this) {
+                retirementRequested = true;
+            }
+            cancelNative.run();
+        }
+
+        @Override public void close() {
+            boolean stillRunning;
+            synchronized (this) {
+                if (retired == release.size()) return;
+                retirementRequested = true;
+                stillRunning = active;
+                if (!stillRunning) {
+                    if (retiring) throw new IllegalStateException("Original metadata owner is retiring");
+                    retiring = true;
+                }
+            }
+            if (stillRunning) {
+                cancelNative.run();
+                throw new IllegalStateException("Original metadata plan has not joined");
+            }
+            try {
+                // A failed earlier join prevents release of its real downstream dependencies.
+                while (retired < release.size()) {
+                    release.get(retired).run();
+                    synchronized (this) {
+                        retired++;
+                    }
+                }
+            } finally {
+                synchronized (this) {
+                    retiring = false;
+                }
+            }
         }
     }
 }

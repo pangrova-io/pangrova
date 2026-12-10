@@ -8,6 +8,7 @@ import org.apache.iceberg.PartitionSpecParser;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.HasTableOperations;
+import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.TableProperties;
@@ -35,6 +36,7 @@ import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.IcebergCatalogPublication;
+import org.pangrova.testing.nativefixture.ActualNativeTaskFixture;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 import org.pangrova.testing.testkit.postgres.SharedPostgres;
 
@@ -48,6 +50,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Supplier;
 
@@ -127,6 +130,11 @@ public class IcebergJdbcPublicationIntegrationTest {
 
     static void verifyRetainedBatches(DataSource db, Path spool, S3SdkWireFixture.Session wire,
             int fileCount) throws Exception {
+        verifyRetainedBatches(db, spool, wire, fileCount, Optional.empty());
+    }
+
+    static void verifyRetainedBatches(DataSource db, Path spool, S3SdkWireFixture.Session wire,
+            int fileCount, Optional<ActualNativeTaskFixture> nativeRuntime) throws Exception {
         PaimonCatalogAuthorityIntegrationTest.installSecurity(db);
         String root = "s3://fixture-bucket/warehouse/db/docs";
         var drafts = new ArrayList<Draft>(fileCount);
@@ -135,8 +143,11 @@ public class IcebergJdbcPublicationIntegrationTest {
             values[i] = 7L + i * 2;
             drafts.add(draft(root, spool, values[i]));
         }
+        var sortOrder = nativeRuntime.isPresent()
+                ? SortOrder.builderFor(IcebergWriteObjectAuthorityIntegrationTest.SCHEMA).desc("id").build()
+                : SortOrder.unsorted();
         var first = IcebergWriteObjectAuthorityIntegrationTest.prepareInitial(db, StorageType.S3,
-                wire.wire().endpoint(), wire::provider, "none")
+                wire.wire().endpoint(), wire::provider, "none", sortOrder)
                 .record(db, drafts.stream().map(Draft::fragment).toList());
         var base = initialize(db, first, wire::provider, spool);
         try (var io = fileIo(first, wire::provider, spool, base.inventory())) {
@@ -176,7 +187,7 @@ public class IcebergJdbcPublicationIntegrationTest {
         assertThat(reads).isNotEmpty().allSatisfy(r ->
                 assertThat(r.query()).startsWith("versionId=original-version"));
         historicalRows(first, retained.members(), wire::provider, spool, retained.snapshot(), values);
-        IcebergRetainedCompactionPlanningFixture.verify(db, first, retained, wire, fileCount);
+        IcebergRetainedCompactionPlanningFixture.verify(db, first, retained, wire, fileCount, nativeRuntime);
         assertThat(pointer(db)).isEqualTo(originalPointer);
         if (fileCount == 2) historicalRows(first, retained.members(), wire::provider, spool, retained.snapshot(), values);
         org.slf4j.LoggerFactory.getLogger(IcebergJdbcPublicationIntegrationTest.class)

@@ -1,4 +1,4 @@
-package org.pangrova.streaming.cdc;
+package org.pangrova.coordinator.streaming;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.cdc.CdcSourceInventory;
@@ -13,8 +13,10 @@ import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
 import org.pangrova.streaming.api.enums.CdcOperation;
 import org.pangrova.streaming.api.enums.CdcSourceScalarType;
 import org.pangrova.streaming.api.source.CdcBufferBudget;
-import org.pangrova.streaming.cdc.CdcFixedKeyCohort.ObservedChange;
-import org.pangrova.streaming.cdc.CdcFixedKeyCohort.Scope;
+import org.pangrova.streaming.cdc.CdcRangeIngestSpec;
+import org.pangrova.streaming.cdc.CdcTaskRange;
+import org.pangrova.coordinator.streaming.CdcFixedKeyCohort.ObservedChange;
+import org.pangrova.coordinator.streaming.CdcFixedKeyCohort.Scope;
 import org.pangrova.types.enums.PangrovaType;
 
 import java.time.Duration;

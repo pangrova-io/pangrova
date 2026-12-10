@@ -16,9 +16,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-/** Explicit original ordinary retained stage resources; never an implicit deployment or remote authority. */
+/** Explicit original retained stage resources; never an implicit deployment or remote authority. */
 @Internal
 public final class IcebergCompactionWorkerResources implements CompactionWorkerResources {
     private final SourceCatalogDeclaration declaration;
@@ -27,11 +28,23 @@ public final class IcebergCompactionWorkerResources implements CompactionWorkerR
     private final IcebergCompactionAdmission.Provider authority;
     private final Path drafts;
     private final IcebergReservedFileIO.Limits limits;
+    private final Optional<NativeSortBudget> nativeSort;
 
     /** The already qualified host supplies the same original catalog and bounded stage resources. */
     public IcebergCompactionWorkerResources(SourceCatalogDeclaration declaration, String tenant,
             Map<String, String> resolved, IcebergCompactionAdmission.Provider authority, Path drafts,
             IcebergReservedFileIO.Limits limits) {
+        this(declaration, tenant, resolved, authority, drafts, limits, Optional.empty());
+    }
+
+    /** Explicit same-host Native sorter; the original default remains SDK-only ordinary compaction. */
+    public IcebergCompactionWorkerResources(SourceCatalogDeclaration declaration, String tenant,
+            Map<String, String> resolved, IcebergCompactionAdmission.Provider authority, Path drafts,
+            IcebergReservedFileIO.Limits limits, Optional<NativeSortBudget> nativeSort) {
+        this.nativeSort = Objects.requireNonNull(nativeSort);
+        if (nativeSort.isPresent() && limits.spoolBytes() > nativeSort.orElseThrow().sdkSpoolBytes()) {
+            throw new IllegalArgumentException("Iceberg SDK drafts exceed the original Native sort spool allocation");
+        }
         this.declaration = Objects.requireNonNull(declaration);
         this.tenant = Objects.requireNonNull(tenant);
         this.resolved = Map.copyOf(resolved);
@@ -56,7 +69,8 @@ public final class IcebergCompactionWorkerResources implements CompactionWorkerR
             var attempt = work.attempt();
             var plan = attempt.plan();
             if (!"ICEBERG".equals(plan.table().format())
-                    || !IcebergCompactionGroupCodec.isOrdinaryReference(attempt.group())
+                    || !(nativeSort.isPresent() ? IcebergCompactionGroupCodec.isSortedReference(attempt.group())
+                            : IcebergCompactionGroupCodec.isOrdinaryReference(attempt.group()))
                     || !fitsGrant(request, attempt)) return false;
             IcebergReservedWritePlan.location(declaration, plan.table().location());
             return declaration.allowedTenants().isEmpty() || declaration.allowedTenants().contains(tenant);
@@ -68,6 +82,7 @@ public final class IcebergCompactionWorkerResources implements CompactionWorkerR
     private boolean fitsGrant(TaskRequest request, CompactionStage.Attempt attempt) {
         var budget = attempt.plan().budget();
         var grant = request.getResourceGrant();
+        nativeSort.ifPresent(resources -> resources.requireWithin(grant));
         long output = budget.maxOutputBytesPerGroup();
         long input = attempt.group().inputBytes();
         long read = grant.getObjectStoreReadBytes();
@@ -80,7 +95,7 @@ public final class IcebergCompactionWorkerResources implements CompactionWorkerR
 
     @Override
     public Lease open(TaskRequest request, CompactionStageCodec.Work work) {
-        if (!supports(request, work)) throw new IllegalArgumentException("Original ordinary Iceberg stage differs");
+        if (!supports(request, work)) throw new IllegalArgumentException("Original Iceberg stage differs");
         var stopped = new AtomicBoolean();
         Runnable active = () -> requireActive(request, stopped);
         active.run();
@@ -93,9 +108,12 @@ public final class IcebergCompactionWorkerResources implements CompactionWorkerR
         }
         var profile = IcebergReservedWritePlan.resolvedCompactionProfile(declaration,
                 source.original().admission().parent().plan().scope(), resolved);
-        var physical = IcebergRetainedCompactionStage.openOrdinary(request, source,
-                () -> ObjectStoreProviders.openExplicit(profile), drafts, limits, active);
-        return new StageLease(request, source, physical, stopped);
+        var physical = nativeSort.isPresent()
+                ? IcebergRetainedCompactionStage.openSorted(request, source,
+                        () -> ObjectStoreProviders.openExplicit(profile), drafts, limits, active)
+                : IcebergRetainedCompactionStage.openOrdinary(request, source,
+                        () -> ObjectStoreProviders.openExplicit(profile), drafts, limits, active);
+        return new StageLease(request, source, physical, stopped, nativeSort);
     }
 
     private static void requireActive(TaskRequest request, AtomicBoolean stopped) {
@@ -110,13 +128,15 @@ public final class IcebergCompactionWorkerResources implements CompactionWorkerR
         private final IcebergCompactionAdmission.StageSource source;
         private final IcebergRetainedCompactionStage physical;
         private final AtomicBoolean stopped;
+        private final Optional<NativeSortBudget> nativeSort;
 
         private StageLease(TaskRequest request, IcebergCompactionAdmission.StageSource source,
-                IcebergRetainedCompactionStage physical, AtomicBoolean stopped) {
+                IcebergRetainedCompactionStage physical, AtomicBoolean stopped, Optional<NativeSortBudget> nativeSort) {
             this.request = request;
             this.source = source;
             this.physical = physical;
             this.stopped = stopped;
+            this.nativeSort = nativeSort;
         }
 
         @Override public void requireActive() {
@@ -124,18 +144,40 @@ public final class IcebergCompactionWorkerResources implements CompactionWorkerR
             source.requireActive().run();
         }
 
+        @Override public Optional<NativeSortBudget> nativeSortBudget() {
+            return nativeSort;
+        }
+
         @Override public CompactionStage.Receipt stage(CompactionStage.Attempt attempt, Runnable requireActive) {
+            if (nativeSort.isPresent()) throw new IllegalStateException("Iceberg sorted stage requires Native");
+            return execute(attempt, requireActive, null);
+        }
+
+        @Override public CompactionStage.Receipt stage(CompactionStage.Attempt attempt, Runnable requireActive,
+                NativeSortResources resources) {
+            if (nativeSort.isEmpty() || !nativeSort.orElseThrow().equals(resources.budget())) {
+                throw new IllegalArgumentException("Iceberg Native sort owner differs from the original allocation");
+            }
+            return execute(attempt, requireActive, resources);
+        }
+
+        private CompactionStage.Receipt execute(CompactionStage.Attempt attempt, Runnable requireActive,
+                NativeSortResources resources) {
             if (!source.request().attempt().equals(attempt)) {
                 throw new IllegalArgumentException("Iceberg Worker received a different original stage attempt");
             }
             requireActive();
-            return physical.execute(() -> {
+            Runnable checkpoint = () -> {
                 requireActive.run();
                 IcebergCompactionWorkerResources.requireActive(request, stopped);
-            });
+            };
+            return resources == null ? physical.execute(checkpoint) : physical.execute(checkpoint, resources);
         }
 
-        @Override public void cancel() { stopped.set(true); }
+        @Override public void cancel() {
+            stopped.set(true);
+            physical.cancel();
+        }
 
         @Override public void close() {
             stopped.set(true);

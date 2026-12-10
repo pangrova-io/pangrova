@@ -41,6 +41,15 @@ public final class IcebergCompactionGroupCodec {
 
     /** Pure ordinary wire recognition before opening any SDK or source authority. */
     public static boolean isOrdinaryReference(CompactionPlan.Group group) {
+        return isReference(group, WIRE_VERSION, HEADER_BYTES);
+    }
+
+    /** Pure sorted wire recognition; the original SDK metadata still verifies the exact sort order. */
+    public static boolean isSortedReference(CompactionPlan.Group group) {
+        return isReference(group, SORTED_WIRE_VERSION, HEADER_BYTES + SHA256_BYTES);
+    }
+
+    private static boolean isReference(CompactionPlan.Group group, int version, int headerBytes) {
         byte[] wire;
         try {
             wire = Base64.getDecoder().decode(group.inputReference());
@@ -49,8 +58,8 @@ public final class IcebergCompactionGroupCodec {
             // undecodable reference is simply another format's group rather than a recognition failure.
             return false;
         }
-        return wire.length > HEADER_BYTES && wire.length <= MAX_WIRE_BYTES
-                && ByteBuffer.wrap(wire).getInt() == WIRE_VERSION
+        return wire.length > headerBytes && wire.length <= MAX_WIRE_BYTES
+                && ByteBuffer.wrap(wire).getInt() == version
                 && Sha256Digests.equalSha256(group.inputInventorySha256(), Sha256Digests.sha256Hex(wire));
     }
 

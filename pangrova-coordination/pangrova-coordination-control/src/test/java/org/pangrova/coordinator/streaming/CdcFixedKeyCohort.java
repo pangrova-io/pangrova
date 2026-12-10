@@ -1,4 +1,4 @@
-package org.pangrova.streaming.cdc;
+package org.pangrova.coordinator.streaming;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.cdc.CdcSourceInventory;
@@ -8,6 +8,9 @@ import org.pangrova.streaming.api.cdc.CdcDeclaredSourceEvidence.TransportKey;
 import org.pangrova.streaming.api.cdc.CdcEnvelope;
 import org.pangrova.streaming.api.cdc.CdcRow;
 import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
+import org.pangrova.streaming.cdc.CdcRangeIngestSpec;
+import org.pangrova.streaming.cdc.CdcTargetKeyMatcher;
+import org.pangrova.streaming.cdc.CdcTaskRange;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -24,7 +27,7 @@ import java.util.Objects;
  * calls it, so it stays out of the module's production surface.
  */
 @Internal
-public final class CdcFixedKeyCohort {
+final class CdcFixedKeyCohort {
     private static final long MAX_COHORT_OFFSETS = 10_000;
 
     private CdcFixedKeyCohort() { }

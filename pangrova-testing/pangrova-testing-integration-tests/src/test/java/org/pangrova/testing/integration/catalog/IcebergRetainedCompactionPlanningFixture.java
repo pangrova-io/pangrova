@@ -28,6 +28,7 @@ import org.pangrova.persistence.workflow.postgresql.security.PostgresTableContro
 import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
 import org.pangrova.protocol.catalog.IcebergCatalogPublication;
 import org.pangrova.protocol.catalog.IcebergCompactionAdmission;
+import org.pangrova.testing.nativefixture.ActualNativeTaskFixture;
 import org.pangrova.protocol.catalog.IcebergCompactionPlanningFormat;
 import org.pangrova.protocol.catalog.CompactionPlanningRequest;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
@@ -63,7 +64,7 @@ final class IcebergRetainedCompactionPlanningFixture {
 
     static void verify(DataSource db, IcebergWriteObjectAuthorityIntegrationTest.Fixture first,
             IcebergCatalogPublication.Retained retained, S3SdkWireFixture.Session wire,
-            int expectedFiles) throws Exception {
+            int expectedFiles, Optional<ActualNativeTaskFixture> nativeRuntime) throws Exception {
         var context = planningSource(db, first, retained);
         var source = context.source();
         var lookups = Collections.synchronizedList(new ArrayList<String>());
@@ -133,7 +134,7 @@ final class IcebergRetainedCompactionPlanningFixture {
                 });
         if (expectedFiles == GROUP_FILES) {
             IcebergRetainedCompactionWorkerFixture.verify(db, first, retained, wire, context,
-                    prepared.page(CompactionPlanPage.Cursor.start(plan)), resolved);
+                    prepared.page(CompactionPlanPage.Cursor.start(plan)), resolved, nativeRuntime);
         }
     }
 

@@ -401,6 +401,13 @@ public final class JdbcTrainingDatasetLifecycleStore
                     connection, key, intent, clock.instant(), TrainingReadLock.UPDATE);
             var existing = JdbcDatasetPhysicalManifests.find(connection, key)
                     .map(header -> requirePhysicalHeader(version, header));
+            // A retained reader cannot take over an unpublished intake. Check
+            // before visiting the original connector or allocating a spool;
+            // retrying an active/draining build must not repeat a full root scan.
+            // Recheck in the actual reservation after enumeration as before.
+            if (existing.isEmpty()) {
+                JdbcDatasetPhysicalManifestIntakes.requireAvailable(connection, key);
+            }
             return new PhysicalManifestSelection(version, existing);
         });
         if (selection.header().isPresent()) {

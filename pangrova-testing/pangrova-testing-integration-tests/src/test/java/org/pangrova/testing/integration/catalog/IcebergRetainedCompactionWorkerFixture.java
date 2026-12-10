@@ -25,6 +25,7 @@ import org.pangrova.protocol.catalog.IcebergCatalogPublication;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
+import org.pangrova.protocol.maintenance.CompactionWorkerResources.NativeSortBudget;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.rest.task.TaskStatusReport;
 import org.pangrova.protocol.task.CanonicalExecutionDrainReports;
@@ -40,6 +41,7 @@ import org.pangrova.protocol.v2.WorkerExecutionIdentity;
 import org.pangrova.query.api.journal.JournalEventContext;
 import org.pangrova.query.api.journal.TaskIssuance;
 import org.pangrova.query.api.journal.TaskStateEvent;
+import org.pangrova.testing.nativefixture.ActualNativeTaskFixture;
 import org.pangrova.testing.testkit.TestExchangeTransport;
 import org.pangrova.worker.execution.CompositeTaskExecutor;
 import org.pangrova.worker.execution.NativeTaskExecutor;
@@ -71,6 +73,7 @@ import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
@@ -83,13 +86,14 @@ final class IcebergRetainedCompactionWorkerFixture {
     private static final String WORKER = "iceberg-retained-local-worker";
     private static final long MIB = 1024 * 1024;
     private static final long NODE_BYTES = 64 * MIB;
+    private static final NativeSortBudget NATIVE = new NativeSortBudget(4 * MIB, 32 * MIB, 4 * MIB, 64 * MIB, 1);
 
     private IcebergRetainedCompactionWorkerFixture() {}
 
     static void verify(DataSource db, IcebergWriteObjectAuthorityIntegrationTest.Fixture first,
             IcebergCatalogPublication.Retained retained, S3SdkWireFixture.Session wire,
             IcebergRetainedCompactionPlanningFixture.PlanningContext context, CompactionPlanPage page,
-            Map<String, String> resolved) throws Exception {
+            Map<String, String> resolved, Optional<ActualNativeTaskFixture> nativeRuntime) throws Exception {
         var original = context.source().request();
         var pages = new JdbcCompactionPageAuthority(db);
         var issued = pages.issue(page).issued();
@@ -98,32 +102,44 @@ final class IcebergRetainedCompactionWorkerFixture {
                 original.key().table().table(), page.cursor().ordinal(), attempt);
         Path directory = Files.createTempDirectory("iceberg-retained-ordinary-worker-");
         Path drafts = Files.createDirectory(directory.resolve("drafts"));
+        boolean sorted = nativeRuntime.isPresent();
+        var sortBudget = nativeRuntime.map(ignored -> NATIVE);
         var sdk = new IcebergCompactionWorkerResources(context.source().declaration(), original.tenant(), resolved,
-                context.host(), drafts, new IcebergReservedFileIO.Limits(2 * MIB, 4 * MIB, 4096, 4));
-        var node = new RootMemoryPool(WORKER, NODE_BYTES).createNodePool(WORKER, NODE_BYTES);
+                context.host(), drafts, new IcebergReservedFileIO.Limits(2 * MIB, 4 * MIB, 4096, 4), sortBudget);
+        var node = nativeRuntime.map(ActualNativeTaskFixture::nodePool)
+                .orElseGet(() -> new RootMemoryPool(WORKER, NODE_BYTES).createNodePool(WORKER, NODE_BYTES));
         var tenants = new TenantResourceTracker();
-        var arbitrator = new MemoryArbitrator(NODE_BYTES, 0, tenants);
+        var arbitrator = nativeRuntime.map(ActualNativeTaskFixture::arbitrator)
+                .orElseGet(() -> new MemoryArbitrator(NODE_BYTES, 0, tenants));
+        long beforeNode = node.getUsedBytes();
+        long beforeShared = arbitrator.getUsedMemory();
         var resources = new ResourceManager(arbitrator, new ThreadBudgetTracker(8, 4, 2), new SpillManager());
-        var incarnation = ProcessIncarnationStore.open(directory.resolve("worker-admission"));
-        var backend = new WorkerCompactionTaskBackend(sdk, 1, 1);
-        var executor = new CompositeTaskExecutor(new NativeTaskExecutor(), List.of(backend));
+        var incarnation = sorted ? nativeRuntime.orElseThrow().admissionIncarnation()
+                : ProcessIncarnationStore.open(directory.resolve("worker-admission"));
+        Path spill = Files.createDirectory(directory.resolve("native-spill"));
+        var backend = sorted ? new WorkerCompactionTaskBackend(List.of(sdk), 1, 1, () -> {},
+                () -> arbitrator, () -> node, spill::toString) : new WorkerCompactionTaskBackend(sdk, 1, 1);
+        var executor = new CompositeTaskExecutor(nativeRuntime.map(ActualNativeTaskFixture::executor)
+                .orElseGet(NativeTaskExecutor::new), List.of(backend));
+        var transports = nativeRuntime.map(ActualNativeTaskFixture::transports)
+                .orElseGet(() -> new TransportRefs(null, null, TestExchangeTransport.INSTANCE));
         var reports = new CopyOnWriteArrayList<TaskStatusReport>();
         var manager = new TaskManager(new TaskManagerContext(reports::add, executor,
-                new MemoryRefs(resources, node, null), new TransportRefs(null, null, TestExchangeTransport.INSTANCE),
+                new MemoryRefs(resources, node, null), transports,
                 Executors.newSingleThreadExecutor()), WORKER, 0.0, incarnation, TaskLifecycleMetrics.disabled());
-        manager.setQuotaEnforcer(new TenantExecutionQuotaEnforcer(tenants));
+        if (!sorted) manager.setQuotaEnforcer(new TenantExecutionQuotaEnforcer(tenants));
         manager.requireControlEpochHandshake();
         manager.observeControlEpoch(1);
         String secret = UUID.randomUUID().toString();
         var client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
         var server = new WorkerHttpServer(new WorkerHttpServer.WorkerHttpConfig(0, "127.0.0.1", 0,
-                secret).withBindHost("127.0.0.1"), manager, TestExchangeTransport.INSTANCE);
-        try (AutoCloseable workerOwner = () -> incarnation.closeAfterDrain(manager::close)) {
+                secret).withBindHost("127.0.0.1"), manager, transports.exchangeTransport());
+        try (AutoCloseable workerOwner = sorted ? manager::close : () -> incarnation.closeAfterDrain(manager::close)) {
             server.start();
             try (AutoCloseable serverOwner = server::stop) {
                 var identity = manager.workerExecutionIdentity().toProto();
                 register(db, identity, server.getPort());
-                var task = request(original, work, context, identity);
+                var task = request(original, work, context, identity, sortBudget);
                 assertThat(manager.qualifiesCompactionStage(task)).isTrue();
                 assertThat(send(client, server.getPort(), secret, "POST", "/compaction-preflight", task.toByteArray())
                         .statusCode()).isEqualTo(204);
@@ -146,7 +162,7 @@ final class IcebergRetainedCompactionWorkerFixture {
                 assertThat(receipt.outputFiles()).isEqualTo(2);
                 assertThat(report.getExecutionDrainState()).isEqualTo(ExecutionDrainState.EXECUTION_DRAIN_STATE_UNSPECIFIED);
                 var exactOutputs = physicalReceipts(db, retained, context, exact);
-                verifyPhysical(first, retained, wire, context, receipt, exactOutputs, directory);
+                verifyPhysical(first, retained, wire, context, receipt, exactOutputs, directory, sorted);
                 var compact = joinedDrain(client, server.getPort(), secret, task);
                 persistTerminalAndDrain(db, task, work, event, terminal, report, receipt, compact);
                 assertThat(pages.settleAfterDrains(issued, List.of(receipt)).settled()).contains(List.of(receipt));
@@ -156,15 +172,25 @@ final class IcebergRetainedCompactionWorkerFixture {
                 }
             }
         }
-        assertThat(node.getUsedBytes()).isZero();
-        assertThat(arbitrator.getUsedMemory()).isZero();
+        assertThat(node.getUsedBytes()).isEqualTo(beforeNode);
+        assertThat(arbitrator.getUsedMemory()).isEqualTo(beforeShared);
         assertThat(tenants.getMemoryUsage(original.tenant())).isZero();
     }
 
     private static TaskRequest request(CompactionPlanningRequest original, CompactionStageCodec.Work work,
-            IcebergRetainedCompactionPlanningFixture.PlanningContext context, WorkerExecutionIdentity worker) {
+            IcebergRetainedCompactionPlanningFixture.PlanningContext context, WorkerExecutionIdentity worker,
+            Optional<NativeSortBudget> sortBudget) {
         var anchor = context.anchor();
         var budget = original.budget();
+        var grant = StageResourceGrant.newBuilder().setGrantId("ordinary-retained-stage")
+                .setCpuSlots(1).setJvmHeapBytes(budget.maxWorkingSetBytesPerGroup())
+                .setSpillBytes(budget.maxOutputBytesPerGroup())
+                .setObjectStoreReadBytes(Math.addExact(budget.maxInputBytesPerGroup(),
+                        budget.maxOutputBytesPerGroup()))
+                .setObjectStoreWriteBytes(budget.maxOutputBytesPerGroup());
+        sortBudget.ifPresent(nativeSort -> grant
+                .setNativeMemoryBytes(Math.addExact(nativeSort.hostArrowBytes(), nativeSort.veloxMemoryBytes()))
+                .setSpillBytes(Math.addExact(nativeSort.sdkSpoolBytes(), nativeSort.veloxSpillBytes())));
         return TaskRequest.newBuilder().setProtocol(CanonicalProtocolIdentity.current())
                 .setAttempt(TaskAttemptId.newBuilder().setQueryOrJobId(anchor.executionId())
                         .setTaskId(CompactionWorkerTaskAuthority.taskId(work.attempt().attemptId()))
@@ -173,12 +199,7 @@ final class IcebergRetainedCompactionWorkerFixture {
                                 .setOwnerIncarnation(anchor.ownerIncarnation()).setFencingToken(anchor.fencingToken()))
                         .setWorkerExecutionIdentity(worker))
                 .setTaskKind(TaskKind.TASK_KIND_COMPACT_STAGE).setSecurity(original.security())
-                .setResourceGrant(StageResourceGrant.newBuilder().setGrantId("ordinary-retained-stage")
-                        .setCpuSlots(1).setJvmHeapBytes(budget.maxWorkingSetBytesPerGroup())
-                        .setSpillBytes(budget.maxOutputBytesPerGroup())
-                        .setObjectStoreReadBytes(Math.addExact(budget.maxInputBytesPerGroup(),
-                                budget.maxOutputBytesPerGroup()))
-                        .setObjectStoreWriteBytes(budget.maxOutputBytesPerGroup()))
+                .setResourceGrant(grant)
                 .setDeadlineEpochMs(original.deadlineEpochMs()).setCompactionStage(CompactionStageCodec.encode(work))
                 .build();
     }
@@ -279,7 +300,7 @@ final class IcebergRetainedCompactionWorkerFixture {
     private static void verifyPhysical(IcebergWriteObjectAuthorityIntegrationTest.Fixture first,
             IcebergCatalogPublication.Retained retained, S3SdkWireFixture.Session wire,
             IcebergRetainedCompactionPlanningFixture.PlanningContext context, CompactionStage.Receipt receipt,
-            List<CatalogObjectMembership.ExactReceipt> outputs, Path directory) throws Exception {
+            List<CatalogObjectMembership.ExactReceipt> outputs, Path directory, boolean sorted) throws Exception {
         assertThat(outputs).hasSize(2);
         var scope = retained.plan().scope();
         var location = IcebergReservedWritePlan.location(context.source().declaration(), scope.tableRoot());
@@ -317,7 +338,11 @@ final class IcebergRetainedCompactionWorkerFixture {
                 }
             }
         }
-        assertThat(values).containsExactlyInAnyOrder(7L, 9L);
+        if (sorted) {
+            assertThat(values).containsExactly(9L, 7L);
+        } else {
+            assertThat(values).containsExactlyInAnyOrder(7L, 9L);
+        }
         assertThat(descriptor).isNotNull();
         assertThat(data).isNotNull();
         var parsed = (DataFile) JsonUtil.parse(new String(descriptor, StandardCharsets.UTF_8),
@@ -325,5 +350,6 @@ final class IcebergRetainedCompactionWorkerFixture {
         assertThat(parsed.location()).isEqualTo(data.uri());
         assertThat(parsed.fileSizeInBytes()).isEqualTo(data.revision().sizeBytes());
         assertThat(parsed.recordCount()).isEqualTo(2);
+        if (sorted) assertThat(parsed.sortOrderId()).isEqualTo(first.metadata().sortOrder().orderId());
     }
 }

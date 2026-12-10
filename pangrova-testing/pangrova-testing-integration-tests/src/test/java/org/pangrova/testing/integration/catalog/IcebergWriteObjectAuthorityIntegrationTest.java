@@ -7,6 +7,7 @@ import org.apache.iceberg.LocationProviders;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.PartitionSpecParser;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.SchemaParser;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableMetadataParser;
@@ -268,6 +269,12 @@ public class IcebergWriteObjectAuthorityIntegrationTest {
 
     static Planned prepareInitial(DataSource db, StorageType provider, String endpoint,
             Supplier<ObjectStoreAccessorProvider> stores, String metadataCompression) throws SQLException {
+        return prepareInitial(db, provider, endpoint, stores, metadataCompression, SortOrder.unsorted());
+    }
+
+    static Planned prepareInitial(DataSource db, StorageType provider, String endpoint,
+            Supplier<ObjectStoreAccessorProvider> stores, String metadataCompression, SortOrder sortOrder)
+            throws SQLException {
         String scheme = provider.name().toLowerCase(java.util.Locale.ROOT);
         String warehouse = scheme + "://fixture-bucket/warehouse";
         String prefix = "native.storage." + scheme + ".";
@@ -296,11 +303,17 @@ public class IcebergWriteObjectAuthorityIntegrationTest {
         new PostgresCatalogDeploymentRepository(db).saveCatalogDescriptor(desc);
         var deployment = new SourceCatalogDeployment("lake", desc.incarnationId(), 1);
         var declaration = new SourceCatalogDeclaration(deployment, "iceberg", properties, Set.of("tenant"));
-        return prepareRegistered(db, declaration, stores, metadataCompression);
+        return prepareRegistered(db, declaration, stores, metadataCompression, sortOrder);
     }
 
     static Planned prepareRegistered(DataSource db, SourceCatalogDeclaration declaration,
             Supplier<ObjectStoreAccessorProvider> stores, String metadataCompression) throws SQLException {
+        return prepareRegistered(db, declaration, stores, metadataCompression, SortOrder.unsorted());
+    }
+
+    private static Planned prepareRegistered(DataSource db, SourceCatalogDeclaration declaration,
+            Supplier<ObjectStoreAccessorProvider> stores, String metadataCompression, SortOrder sortOrder)
+            throws SQLException {
         String root = declaration.properties().get("warehouse") + "/db/docs";
         var location = IcebergReservedWritePlan.location(declaration, root);
         var tableProperties = new java.util.HashMap<>(Map.of(TableProperties.FORMAT_VERSION, "2",
@@ -308,7 +321,7 @@ public class IcebergWriteObjectAuthorityIntegrationTest {
         if (!TableProperties.METADATA_COMPRESSION_DEFAULT.equals(metadataCompression)) {
             tableProperties.put(TableProperties.METADATA_COMPRESSION, metadataCompression);
         }
-        var metadata = TableMetadata.newTableMetadata(SCHEMA, SPEC, root, tableProperties);
+        var metadata = TableMetadata.newTableMetadata(SCHEMA, SPEC, sortOrder, root, tableProperties);
         UUID tableId = UUID.randomUUID();
         UUID tableUuid = UUID.fromString(metadata.uuid());
         registerTable(db, declaration, tableId, tableUuid, root);

@@ -29,8 +29,7 @@ import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata.Column;
 import org.pangrova.connector.api.write.ExactValueCoercion;
 import org.pangrova.streaming.api.cdc.CdcRow;
 import org.pangrova.streaming.api.enums.CdcOperation;
-import org.pangrova.streaming.cdc.CdcFixedKeyCohort;
-import org.pangrova.streaming.cdc.CdcFixedKeyCohort.ObservedChange;
+import org.pangrova.coordinator.streaming.CdcFixedKeyCohort.ObservedChange;
 import org.pangrova.coordinator.streaming.CdcDeclaredSourceObservationFixture.ObservedCohort;
 import org.pangrova.types.enums.PangrovaType;
 

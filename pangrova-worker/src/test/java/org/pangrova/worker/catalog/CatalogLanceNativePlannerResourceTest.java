@@ -28,10 +28,17 @@ import org.pangrova.worker.resource.memory.RootMemoryPool;
 
 import java.util.HexFormat;
 import java.util.List;
+import java.util.ArrayList;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class CatalogLanceNativePlannerResourceTest {
     private static final long MIB = 1024L * 1024;
@@ -57,6 +64,71 @@ class CatalogLanceNativePlannerResourceTest {
         planner.close();
         assertThat(node.getUsedBytes()).isZero();
         assertThat(arbiter.getUsedMemory()).isZero();
+    }
+
+    @Test
+    void normalPlanRetirementKeepsActualMemoryAndSharedDependenciesUntilWholeOperationJoins() throws Exception {
+        var fixture = sourceFixture();
+        var profile = new LanceOrdinaryRewriteGroup.Profile(64, 8 * MIB, 8 * MIB, 4, 2, MIB, 0, 2, MIB, MIB,
+                64, 64, 8 * MIB, Float.floatToRawIntBits(0.1F));
+        var node = new RootMemoryPool("root", 64 * MIB).createNodePool("worker", 48 * MIB);
+        var arbiter = new MemoryArbitrator(64 * MIB, 0);
+        var planner = CatalogLanceNativePlanner.open(fixture.request(), fixture.source(), profile,
+                fixture.storage(), node, arbiter);
+        var entered = new CountDownLatch(1);
+        var join = new CountDownLatch(1);
+        List<String> closed = new ArrayList<>();
+        var lifetime = new CatalogLancePlanningResources.Lifetime(planner::cancel, () -> {
+            planner.close();
+            closed.add("native");
+        }, () -> closed.add("service"), () -> closed.add("declaration"));
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            var operation = executor.submit(() -> lifetime.run(() -> {
+                entered.countDown();
+                try {
+                    if (!join.await(5, TimeUnit.SECONDS)) throw new IllegalStateException("Fixture plan did not join");
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(interrupted);
+                }
+                return "ordinary plan";
+            }));
+            assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThatThrownBy(lifetime::close).isInstanceOf(IllegalStateException.class);
+            assertThat(closed).isEmpty();
+            assertThat(node.getUsedBytes()).isEqualTo(profile.nativeBytes());
+            assertThat(arbiter.getUsedMemory()).isEqualTo(profile.nativeBytes());
+            join.countDown();
+            assertThatThrownBy(() -> operation.get(5, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(IllegalStateException.class);
+            lifetime.close();
+            lifetime.close();
+            assertThat(closed).containsExactly("native", "service", "declaration");
+            assertThat(node.getUsedBytes()).isZero();
+            assertThat(arbiter.getUsedMemory()).isZero();
+        } finally {
+            join.countDown();
+            executor.shutdownNow();
+            executor.awaitTermination(5, TimeUnit.SECONDS);
+            lifetime.close();
+        }
+    }
+
+    @Test
+    void ordinaryRetirementRetriesUnjoinedNativeBeforeClosingSharedDependencies() {
+        var attempts = new AtomicInteger();
+        List<String> released = new ArrayList<>();
+        var lifetime = new CatalogLancePlanningResources.Lifetime(() -> {}, () -> {
+            if (attempts.incrementAndGet() == 1) throw new IllegalStateException("Native still joining");
+            released.add("native");
+        }, () -> released.add("service"), () -> released.add("declaration"));
+        assertThatThrownBy(lifetime::close).isInstanceOf(IllegalStateException.class);
+        assertThat(released).isEmpty();
+        lifetime.close();
+        lifetime.close();
+        assertThat(released).containsExactly("native", "service", "declaration");
+        assertThat(attempts).hasValue(2);
     }
 
     private record Fixture(CompactionPlanningRequest request, LanceCompactionAuthority.StageSource source,
