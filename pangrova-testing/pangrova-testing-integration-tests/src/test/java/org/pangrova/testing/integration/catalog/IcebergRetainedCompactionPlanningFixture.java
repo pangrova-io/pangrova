@@ -6,6 +6,7 @@ import org.pangrova.connector.api.enums.ConnectorRole;
 import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
 import org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease;
 import org.pangrova.coordinator.query.statement.WorkerCompactionPlanningLease;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.util.PropertyUtil;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
@@ -63,7 +64,8 @@ final class IcebergRetainedCompactionPlanningFixture {
     static void verify(DataSource db, IcebergWriteObjectAuthorityIntegrationTest.Fixture first,
             IcebergCatalogPublication.Retained retained, S3SdkWireFixture.Session wire,
             int expectedFiles) throws Exception {
-        var source = planningSource(db, first, retained);
+        var context = planningSource(db, first, retained);
+        var source = context.source();
         var lookups = Collections.synchronizedList(new ArrayList<String>());
         var host = ConnectorServiceLease.captureHostContext();
         var counted = new IcebergCompactionAdmission.PlanningSource(source.original(), source.declaration(),
@@ -129,9 +131,16 @@ final class IcebergRetainedCompactionPlanningFixture {
                     assertThat(r.path()).contains("/warehouse/db/docs/metadata/");
                     assertThat(r.query()).startsWith("versionId=original-version");
                 });
+        if (expectedFiles == GROUP_FILES) {
+            IcebergRetainedCompactionWorkerFixture.verify(db, first, retained, wire, context,
+                    prepared.page(CompactionPlanPage.Cursor.start(plan)), resolved);
+        }
     }
 
-    private static IcebergCompactionAdmission.PlanningSource planningSource(DataSource db,
+    record PlanningContext(IcebergCompactionAdmission.PlanningSource source,
+            JdbcManagedSourceCatalog host, ExecutionAnchor anchor) {}
+
+    private static PlanningContext planningSource(DataSource db,
             IcebergWriteObjectAuthorityIntegrationTest.Fixture first, IcebergCatalogPublication.Retained retained) {
         var declaration = first.declaration();
         var identity = IcebergTableIdentity.of(first.metadata());
@@ -170,7 +179,7 @@ final class IcebergRetainedCompactionPlanningFixture {
         var original = host.admitIcebergCompactionReference(key, actor.getPrincipal(), run).orElseThrow();
         assertThat(original.admission().parent().digest()).isEqualTo(retained.digest());
         assertThat(original.admission().parent().memberCount()).isEqualTo(retained.members().size());
-        return host.openIcebergCompactionPlanning(original, new CompactionPlanningRequest(run, key, identity,
-                BUDGET, catalog, actor, deadline.toEpochMilli()));
+        return new PlanningContext(host.openIcebergCompactionPlanning(original, new CompactionPlanningRequest(run,
+                key, identity, BUDGET, catalog, actor, deadline.toEpochMilli())), host, anchor);
     }
 }

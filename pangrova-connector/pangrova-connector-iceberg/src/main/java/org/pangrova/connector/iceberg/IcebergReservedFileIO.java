@@ -99,6 +99,7 @@ public final class IcebergReservedFileIO implements IcebergOriginalFileIO, Icebe
             this.readStreams = readStreams;
         }
 
+        long spoolBytes() { return spoolBytes; }
         int windowBytes() { return windowBytes; }
         int readStreams() { return readStreams; }
     }

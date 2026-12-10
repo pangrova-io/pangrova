@@ -8,14 +8,17 @@ import org.apache.iceberg.Table;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.text.Utf8Order;
+import org.pangrova.connector.api.compaction.CompactionPlan;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Comparator;
 import java.util.List;
 
@@ -35,6 +38,14 @@ public final class IcebergCompactionGroupCodec {
     static final int HEADER_BYTES = Integer.BYTES + Long.BYTES + Integer.BYTES;
 
     private IcebergCompactionGroupCodec() {}
+
+    /** Pure ordinary wire recognition before opening any SDK or source authority. */
+    public static boolean isOrdinaryReference(CompactionPlan.Group group) {
+        byte[] wire = Base64.getDecoder().decode(group.inputReference());
+        return wire.length > HEADER_BYTES && wire.length <= MAX_WIRE_BYTES
+                && ByteBuffer.wrap(wire).getInt() == WIRE_VERSION
+                && Sha256Digests.equalSha256(group.inputInventorySha256(), Sha256Digests.sha256Hex(wire));
+    }
 
     /** Original encoded metadata and content SHA, detached from caller buffers. */
     public record Encoded(byte[] bytes, String sha256) {

@@ -9,16 +9,20 @@ import org.pangrova.connector.iceberg.handle.IcebergOutputHandleCodec;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandleFactory;
 import org.pangrova.connector.iceberg.handle.IcebergOutputTableHandle;
 import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.protocol.catalog.CatalogWriteObjectReservation;
+import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.enums.IcebergPublicationOperation;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.v2.WriteOutputBinding;
 
 import java.net.URI;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
 
 /** Trusted format verifier for the original journal handle and exact current unresolved catalog deployment. */
 @Internal
@@ -43,6 +47,22 @@ public final class IcebergReservedWritePlan {
             default -> throw new IllegalArgumentException("Reserved Iceberg writes require an exact object provider");
         };
         return IcebergStorageProfile.exactTableLocation(tableRoot, storage, properties);
+    }
+
+    /** The actual host resolves credentials, never changes the original non-secret retained route. */
+    static StorageProfile resolvedCompactionProfile(SourceCatalogDeclaration declaration,
+            CatalogObjectMembership.Scope scope, Map<String, String> resolvedCatalog) {
+        if (!Objects.equals(declaration.properties().get("warehouse"), resolvedCatalog.get("warehouse"))) {
+            throw new IllegalArgumentException("Iceberg planning storage route differs from the original source");
+        }
+        var original = location(declaration, scope.tableRoot());
+        var profile = IcebergStorageProfile.from(scope.tableRoot(), original.profile().type(), resolvedCatalog);
+        var resolved = new ObjectLocation(profile, profile.prefix());
+        if (!Sha256Digests.equalSha256(original.revisionScopeSha256(), resolved.revisionScopeSha256())
+                || !Sha256Digests.equalSha256(scope.namespaceId(), resolved.revisionScopeSha256())) {
+            throw new IllegalArgumentException("Iceberg compaction storage route differs from the original source");
+        }
+        return profile;
     }
 
     /** Revalidate the actual original handle, exact storage route and each qualified immutable SDK output. */

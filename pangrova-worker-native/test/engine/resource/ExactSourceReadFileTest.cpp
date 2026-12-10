@@ -286,5 +286,50 @@ TEST(ExactSourceReadFileTest, ExactBorrowedAdjacentReadsJoinWithoutFetchingSkipp
   budget->stopAndDrain();
 }
 
+TEST(ExactSourceReadFileTest, ExactOwnedRegionsRetainOneContiguousTaskPoolAllocationPerRegion) {
+  const auto split = qualifiedOss();
+  constexpr uint64_t length = kExactReadRangeBytes + 137;
+  auto budget = std::make_shared<TaskObjectReadBudget>(length + 3);
+  auto root = pangrova::test::testRootPool("exact-owned-regions-root");
+  auto pool = root->addLeafChild("exact-owned-regions");
+  folly::CancellationSource cancelled;
+  auto probe = std::make_shared<ReaderProbe>();
+  ScopedSourceReaderFactory provider = [&](const DataSplit&, const ObjectStoreExecutionBinding&,
+      const std::string&) -> std::unique_ptr<ScopedObjectVersionReader> {
+    return std::make_unique<ProbeReader>(probe);
+  };
+  auto reader = ExactSourceReadFile::open(task(split, ossAuthority(split)), 0, budget, pool,
+      cancelled.getToken(), provider);
+  const std::array<facebook::velox::common::Region, 3> regions{{{0, length}, {length, 0}, {length + 100, 3}}};
+  std::array<folly::IOBuf, 3> output;
+  EXPECT_EQ(reader->preadv(folly::Range(regions.data(), regions.size()),
+      folly::Range(output.data(), output.size())), length + 3);
+  EXPECT_FALSE(output[0].isChained());
+  ASSERT_EQ(output[0].length(), length);
+  EXPECT_TRUE(std::all_of(output[0].data(), output[0].data() + length, [](uint8_t byte) { return byte == 'r'; }));
+  EXPECT_EQ(output[1].length(), 0);
+  EXPECT_EQ(std::string(reinterpret_cast<const char*>(output[2].data()), output[2].length()), "rrr");
+  EXPECT_EQ(probe->calls, 3);
+  EXPECT_EQ(probe->bytes, length + 3);
+  const auto counts = budget->snapshot();
+  EXPECT_EQ(counts.requested_bytes, length + 3);
+  EXPECT_EQ(counts.returned_bytes, length + 3);
+  EXPECT_EQ(counts.payload_calls, 3);
+  EXPECT_EQ(counts.failed_calls, 0);
+  EXPECT_EQ(budget->activeReads(), 0);
+  auto retained = output[0].clone();
+  EXPECT_EQ(retained->data(), output[0].data());
+  output[0] = folly::IOBuf();
+  output[2] = folly::IOBuf();
+  reader.reset();
+  EXPECT_TRUE(probe->destroyed);
+  EXPECT_GE(pool->usedBytes(), static_cast<int64_t>(length));
+  EXPECT_EQ(retained->data()[length - 1], 'r');
+  retained.reset();
+  EXPECT_EQ(pool->usedBytes(), 0);
+  EXPECT_EQ(root->usedBytes(), 0);
+  budget->stopAndDrain();
+}
+
 }  // namespace
 }  // namespace pangrova::resource::test

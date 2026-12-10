@@ -1,0 +1,329 @@
+package org.pangrova.testing.integration.catalog;
+
+import org.apache.iceberg.ContentFileParser;
+import org.apache.iceberg.DataFile;
+import org.apache.iceberg.data.Record;
+import org.apache.iceberg.data.parquet.GenericParquetReaders;
+import org.apache.iceberg.parquet.Parquet;
+import org.apache.iceberg.util.JsonUtil;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.lifecycle.ProcessIncarnationStore;
+import org.pangrova.connector.api.compaction.CompactionPlanPage;
+import org.pangrova.connector.api.compaction.CompactionStage;
+import org.pangrova.connector.iceberg.IcebergCompactionWorkerResources;
+import org.pangrova.connector.iceberg.IcebergReservedFileIO;
+import org.pangrova.connector.iceberg.IcebergReservedWritePlan;
+import org.pangrova.persistence.query.api.state.StateJournalConfig;
+import org.pangrova.persistence.query.postgresql.state.JdbcQueryStateJournal;
+import org.pangrova.persistence.table.postgresql.maintenance.JdbcCompactionPageAuthority;
+import org.pangrova.persistence.workflow.api.maintenance.CompactionWorkerTaskAuthority;
+import org.pangrova.persistence.workflow.postgresql.maintenance.JdbcCompactionWorkerAuthority;
+import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.protocol.catalog.CompactionPlanningRequest;
+import org.pangrova.protocol.catalog.CompactionStageRequest;
+import org.pangrova.protocol.catalog.IcebergCatalogPublication;
+import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority;
+import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
+import org.pangrova.protocol.maintenance.CompactionStageCodec;
+import org.pangrova.protocol.rest.task.SubmitTaskRequest;
+import org.pangrova.protocol.rest.task.TaskStatusReport;
+import org.pangrova.protocol.task.CanonicalExecutionDrainReports;
+import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.v2.ExecutionDrainState;
+import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
+import org.pangrova.protocol.v2.StageResourceGrant;
+import org.pangrova.protocol.v2.TaskAttemptId;
+import org.pangrova.protocol.v2.TaskKind;
+import org.pangrova.protocol.v2.TaskReport;
+import org.pangrova.protocol.v2.TaskRequest;
+import org.pangrova.protocol.v2.WorkerExecutionIdentity;
+import org.pangrova.query.api.journal.JournalEventContext;
+import org.pangrova.query.api.journal.TaskIssuance;
+import org.pangrova.query.api.journal.TaskStateEvent;
+import org.pangrova.testing.testkit.TestExchangeTransport;
+import org.pangrova.worker.execution.CompositeTaskExecutor;
+import org.pangrova.worker.execution.NativeTaskExecutor;
+import org.pangrova.worker.http.WorkerHttpServer;
+import org.pangrova.worker.maintenance.WorkerCompactionTaskBackend;
+import org.pangrova.worker.resource.ResourceManager;
+import org.pangrova.worker.resource.memory.MemoryArbitrator;
+import org.pangrova.worker.resource.memory.RootMemoryPool;
+import org.pangrova.worker.resource.spill.SpillManager;
+import org.pangrova.worker.resource.tenant.TenantResourceTracker;
+import org.pangrova.worker.resource.thread.ThreadBudgetTracker;
+import org.pangrova.worker.task.TaskLifecycleMetrics;
+import org.pangrova.worker.task.TaskManager;
+import org.pangrova.worker.task.TaskManagerContext;
+import org.pangrova.worker.task.TenantExecutionQuotaEnforcer;
+import org.pangrova.worker.task.TransportRefs;
+import org.pangrova.worker.task.memory.MemoryRefs;
+
+import javax.sql.DataSource;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Executors;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
+
+/** Actual same-host Worker and original PostgreSQL source, with no deployed remote Iceberg qualification. */
+final class IcebergRetainedCompactionWorkerFixture {
+    private static final String WORKER = "iceberg-retained-local-worker";
+    private static final long MIB = 1024 * 1024;
+    private static final long NODE_BYTES = 64 * MIB;
+
+    private IcebergRetainedCompactionWorkerFixture() {}
+
+    static void verify(DataSource db, IcebergWriteObjectAuthorityIntegrationTest.Fixture first,
+            IcebergCatalogPublication.Retained retained, S3SdkWireFixture.Session wire,
+            IcebergRetainedCompactionPlanningFixture.PlanningContext context, CompactionPlanPage page,
+            Map<String, String> resolved) throws Exception {
+        var original = context.source().request();
+        var pages = new JdbcCompactionPageAuthority(db);
+        var issued = pages.issue(page).issued();
+        var attempt = issued.attempts().get(0);
+        var work = new CompactionStageCodec.Work(original.catalog(), original.key().table().schema(),
+                original.key().table().table(), page.cursor().ordinal(), attempt);
+        Path directory = Files.createTempDirectory("iceberg-retained-ordinary-worker-");
+        Path drafts = Files.createDirectory(directory.resolve("drafts"));
+        var sdk = new IcebergCompactionWorkerResources(context.source().declaration(), original.tenant(), resolved,
+                context.host(), drafts, new IcebergReservedFileIO.Limits(2 * MIB, 4 * MIB, 4096, 4));
+        var node = new RootMemoryPool(WORKER, NODE_BYTES).createNodePool(WORKER, NODE_BYTES);
+        var tenants = new TenantResourceTracker();
+        var arbitrator = new MemoryArbitrator(NODE_BYTES, 0, tenants);
+        var resources = new ResourceManager(arbitrator, new ThreadBudgetTracker(8, 4, 2), new SpillManager());
+        var incarnation = ProcessIncarnationStore.open(directory.resolve("worker-admission"));
+        var backend = new WorkerCompactionTaskBackend(sdk, 1, 1);
+        var executor = new CompositeTaskExecutor(new NativeTaskExecutor(), List.of(backend));
+        var reports = new CopyOnWriteArrayList<TaskStatusReport>();
+        var manager = new TaskManager(new TaskManagerContext(reports::add, executor,
+                new MemoryRefs(resources, node, null), new TransportRefs(null, null, TestExchangeTransport.INSTANCE),
+                Executors.newSingleThreadExecutor()), WORKER, 0.0, incarnation, TaskLifecycleMetrics.disabled());
+        manager.setQuotaEnforcer(new TenantExecutionQuotaEnforcer(tenants));
+        manager.requireControlEpochHandshake();
+        manager.observeControlEpoch(1);
+        String secret = UUID.randomUUID().toString();
+        var client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
+        var server = new WorkerHttpServer(new WorkerHttpServer.WorkerHttpConfig(0, "127.0.0.1", 0,
+                secret).withBindHost("127.0.0.1"), manager, TestExchangeTransport.INSTANCE);
+        try (AutoCloseable workerOwner = () -> incarnation.closeAfterDrain(manager::close)) {
+            server.start();
+            try (AutoCloseable serverOwner = server::stop) {
+                var identity = manager.workerExecutionIdentity().toProto();
+                register(db, identity, server.getPort());
+                var task = request(original, work, context, identity);
+                assertThat(manager.qualifiesCompactionStage(task)).isTrue();
+                assertThat(send(client, server.getPort(), secret, "POST", "/compaction-preflight", task.toByteArray())
+                        .statusCode()).isEqualTo(204);
+                var event = enroll(db, task, context, server.getPort());
+                var exact = CompactionStageRequest.admitted(task);
+                assertThat(context.host().openIcebergCompactionStage(exact).original())
+                        .isEqualTo(context.source().original());
+                assertThat(physicalReceipts(db, retained, context, exact)).isEmpty();
+                // The Worker returns an internal handle; report/authority identity remains the original canonical attempt.
+                assertThat(send(client, server.getPort(), secret, "POST", "", SubmitTaskRequest.from(task).encode())
+                        .statusCode()).isEqualTo(200);
+                String taskId = task.getAttempt().getTaskId();
+                await().atMost(Duration.ofSeconds(60)).until(() -> reports.stream().anyMatch(report ->
+                        taskId.equals(report.taskId()) && report.terminalEvidence() != null));
+                var terminal = reports.stream().filter(report -> taskId.equals(report.taskId())
+                        && report.terminalEvidence() != null).findFirst().orElseThrow();
+                assertThat(terminal.workerId()).isEqualTo(WORKER);
+                var report = terminal.terminalEvidence().report();
+                var receipt = CompactionStageCodec.requireStageReport(task, report);
+                assertThat(receipt.outputFiles()).isEqualTo(2);
+                assertThat(report.getExecutionDrainState()).isEqualTo(ExecutionDrainState.EXECUTION_DRAIN_STATE_UNSPECIFIED);
+                var exactOutputs = physicalReceipts(db, retained, context, exact);
+                verifyPhysical(first, retained, wire, context, receipt, exactOutputs, directory);
+                var compact = joinedDrain(client, server.getPort(), secret, task);
+                persistTerminalAndDrain(db, task, work, event, terminal, report, receipt, compact);
+                assertThat(pages.settleAfterDrains(issued, List.of(receipt)).settled()).contains(List.of(receipt));
+                assertThat(physicalReceipts(db, retained, context, exact)).isEqualTo(exactOutputs);
+                try (var files = Files.list(drafts)) {
+                    assertThat(files).isEmpty();
+                }
+            }
+        }
+        assertThat(node.getUsedBytes()).isZero();
+        assertThat(arbitrator.getUsedMemory()).isZero();
+        assertThat(tenants.getMemoryUsage(original.tenant())).isZero();
+    }
+
+    private static TaskRequest request(CompactionPlanningRequest original, CompactionStageCodec.Work work,
+            IcebergRetainedCompactionPlanningFixture.PlanningContext context, WorkerExecutionIdentity worker) {
+        var anchor = context.anchor();
+        var budget = original.budget();
+        return TaskRequest.newBuilder().setProtocol(CanonicalProtocolIdentity.current())
+                .setAttempt(TaskAttemptId.newBuilder().setQueryOrJobId(anchor.executionId())
+                        .setTaskId(CompactionWorkerTaskAuthority.taskId(work.attempt().attemptId()))
+                        .setPlanEpoch(1).setFencingToken(anchor.fencingToken()).setControlEpoch(1)
+                        .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId(anchor.ownerId())
+                                .setOwnerIncarnation(anchor.ownerIncarnation()).setFencingToken(anchor.fencingToken()))
+                        .setWorkerExecutionIdentity(worker))
+                .setTaskKind(TaskKind.TASK_KIND_COMPACT_STAGE).setSecurity(original.security())
+                .setResourceGrant(StageResourceGrant.newBuilder().setGrantId("ordinary-retained-stage")
+                        .setCpuSlots(1).setJvmHeapBytes(budget.maxWorkingSetBytesPerGroup())
+                        .setSpillBytes(budget.maxOutputBytesPerGroup())
+                        .setObjectStoreReadBytes(Math.addExact(budget.maxInputBytesPerGroup(),
+                                budget.maxOutputBytesPerGroup()))
+                        .setObjectStoreWriteBytes(budget.maxOutputBytesPerGroup()))
+                .setDeadlineEpochMs(original.deadlineEpochMs()).setCompactionStage(CompactionStageCodec.encode(work))
+                .build();
+    }
+
+    private static void register(DataSource db, WorkerExecutionIdentity identity, int port) throws Exception {
+        try (var conn = db.getConnection(); var insert = conn.prepareStatement("""
+                INSERT INTO worker_registry(worker_id,host,http_port,transport_port,last_heartbeat_ms,registered_at_ms,
+                    admission_domain_id,incarnation_id,capability_inventory_proto) VALUES (?,?,?,8082,?,?,?,?,?)
+                """)) {
+            insert.setString(1, WORKER);
+            insert.setString(2, "127.0.0.1");
+            insert.setInt(3, port);
+            insert.setLong(4, System.currentTimeMillis());
+            insert.setLong(5, System.currentTimeMillis());
+            insert.setString(6, identity.getAdmissionDomainId());
+            insert.setString(7, identity.getIncarnationId());
+            // Actual local Worker identity, not a deployed Native capability inventory or credential.
+            insert.setString(8, "fixture-unqualified-no-native-inventory");
+            assertThat(insert.executeUpdate()).isOne();
+        }
+    }
+
+    private static TaskStateEvent enroll(DataSource db, TaskRequest task,
+            IcebergRetainedCompactionPlanningFixture.PlanningContext context, int port) {
+        var anchor = context.anchor();
+        var seal = CanonicalTaskAdmissionSeals.create(task);
+        var event = new TaskStateEvent(new JournalEventContext(CompactionStageCodec.decodeTask(task).attempt()
+                .attemptId(), System.currentTimeMillis(), anchor.ownerId()), anchor.executionId(),
+                task.getAttempt().getTaskId(), WORKER, "SCHEDULED", 0, 0,
+                new TaskIssuance("127.0.0.1", port, anchor.ownerIncarnation(), anchor.fencingToken(),
+                        seal.toByteArray(), null, null,
+                        new TaskIssuance.DrainIdentity(Sha256Digests.sha256Hex(seal.getAttempt().toByteArray()), false)));
+        assertThat(new JdbcCompactionWorkerAuthority(db).enroll(event, task.toByteArray())).isTrue();
+        return event;
+    }
+
+    private static HttpResponse<byte[]> send(HttpClient client, int port, String secret, String method,
+            String suffix, byte[] body) throws Exception {
+        var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/v1/task" + suffix))
+                .header("Content-Type", SubmitTaskRequest.MEDIA_TYPE).header("X-Internal-Auth", secret)
+                .timeout(Duration.ofSeconds(30)).method(method, HttpRequest.BodyPublishers.ofByteArray(body)).build();
+        return client.send(request, HttpResponse.BodyHandlers.ofByteArray());
+    }
+
+    private static byte[] joinedDrain(HttpClient client, int port, String secret, TaskRequest task) throws Exception {
+        var response = send(client, port, secret, "DELETE", "/" + task.getAttempt().getTaskId(),
+                CanonicalTaskAdmissionSeals.create(task).toByteArray());
+        assertThat(response.statusCode()).isEqualTo(200);
+        byte[] compact = response.body();
+        var drain = CanonicalExecutionDrainReports.decode(compact, task.getAttempt());
+        assertThat(drain.getExecutionDrainState()).isEqualTo(
+                ExecutionDrainState.EXECUTION_DRAIN_STATE_WORKER_TASK_COMPLETED);
+        return compact;
+    }
+
+    private static void persistTerminalAndDrain(DataSource db, TaskRequest task, CompactionStageCodec.Work work,
+            TaskStateEvent issuance, TaskStatusReport terminal, TaskReport report, CompactionStage.Receipt receipt,
+            byte[] compact) {
+        var attempt = task.getAttempt();
+        var owner = attempt.getExecutionOwner();
+        var output = new TaskStateEvent.CompactionOutput(work.attempt().attemptId(), receipt.outputInventorySha256(),
+                receipt.receiptReference(), receipt.outputFiles(), receipt.outputBytes(), report.toByteArray());
+        var event = new TaskStateEvent(new JournalEventContext(UUID.randomUUID(), System.currentTimeMillis(),
+                owner.getOwnerId()), issuance.queryId(), issuance.taskId(), issuance.workerId(), "FINISHED", 0,
+                terminal.reportSequence(), null,
+                new TaskStateEvent.ReportAuthority(owner.getOwnerIncarnation(), owner.getFencingToken(), output));
+        try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 50, 20, 24, 50_000))) {
+            journal.appendTaskEventSync(event);
+            journal.retainJoinedTaskDrain(issuance.queryId(), issuance.taskId(), owner.getOwnerIncarnation(),
+                    owner.getFencingToken(), Sha256Digests.sha256Hex(attempt.toByteArray()), compact);
+        }
+    }
+
+    private static List<CatalogObjectMembership.ExactReceipt> physicalReceipts(DataSource db,
+            IcebergCatalogPublication.Retained retained, IcebergRetainedCompactionPlanningFixture.PlanningContext context,
+            CompactionStageRequest request) throws Exception {
+        var root = retained.plan().scope().tableRoot();
+        var location = IcebergReservedWritePlan.location(context.source().declaration(), root);
+        var result = new ArrayList<CatalogObjectMembership.ExactReceipt>();
+        try (var c = db.getConnection(); var q = c.prepareStatement("""
+                SELECT uri,bytes,sha256,object_version,state FROM write_commit_reserved_objects
+                WHERE fingerprint=? ORDER BY uri COLLATE "C"
+                """)) {
+            q.setString(1, request.attemptSha256());
+            try (var rows = q.executeQuery()) {
+                while (rows.next()) {
+                    assertThat(rows.getString("state")).isEqualTo("VERIFIED");
+                    String uri = rows.getString("uri");
+                    result.add(new CatalogObjectMembership.ExactReceipt(uri,
+                            location.exactRevision(uri.substring(root.length() + 1), rows.getString("object_version"),
+                                    rows.getLong("bytes")), HexFormat.of().formatHex(rows.getBytes("sha256"))));
+                }
+            }
+        }
+        return List.copyOf(result);
+    }
+
+    private static void verifyPhysical(IcebergWriteObjectAuthorityIntegrationTest.Fixture first,
+            IcebergCatalogPublication.Retained retained, S3SdkWireFixture.Session wire,
+            IcebergRetainedCompactionPlanningFixture.PlanningContext context, CompactionStage.Receipt receipt,
+            List<CatalogObjectMembership.ExactReceipt> outputs, Path directory) throws Exception {
+        assertThat(outputs).hasSize(2);
+        var scope = retained.plan().scope();
+        var location = IcebergReservedWritePlan.location(context.source().declaration(), scope.tableRoot());
+        assertThat(CatalogObjectMembership.retained(scope, outputs.stream()
+                .map(output -> output.toMembershipReceipt(scope)).iterator()).digest(scope))
+                .isEqualTo(receipt.outputInventorySha256());
+        assertThat(outputs.stream().mapToLong(object -> object.revision().sizeBytes()).sum())
+                .isEqualTo(receipt.outputBytes());
+        byte[] descriptor = null;
+        CatalogObjectMembership.ExactReceipt data = null;
+        var values = new ArrayList<Long>();
+        var schema = first.metadata().schema();
+        try (var independent = wire.provider()) {
+            var accessor = independent.accessor(location.profile());
+            for (var object : outputs) {
+                var revision = object.revision();
+                byte[] actual;
+                try (var input = accessor.openRevisionRange(location, revision, 0, revision.sizeBytes())) {
+                    actual = input.readAllBytes();
+                }
+                assertThat(Sha256Digests.sha256Hex(actual)).isEqualTo(object.sha256());
+                if (object.uri().endsWith(".iceberg")) {
+                    descriptor = actual;
+                    assertThat(MaintenanceStageObjectAuthority.resultReference(object)).isEqualTo(receipt.receiptReference());
+                } else {
+                    data = object;
+                    var file = Files.createTempFile(directory, "verified-retained-", ".parquet");
+                    Files.write(file, actual);
+                    try (var rows = Parquet.read(org.apache.iceberg.Files.localInput(file.toFile())).project(schema)
+                            .createReaderFunc(t -> GenericParquetReaders.buildReader(schema, t)).build()) {
+                        for (var row : rows) values.add((Long) ((Record) row).getField("id"));
+                    } finally {
+                        Files.deleteIfExists(file);
+                    }
+                }
+            }
+        }
+        assertThat(values).containsExactlyInAnyOrder(7L, 9L);
+        assertThat(descriptor).isNotNull();
+        assertThat(data).isNotNull();
+        var parsed = (DataFile) JsonUtil.parse(new String(descriptor, StandardCharsets.UTF_8),
+                node -> ContentFileParser.fromJson(node, first.metadata().spec()));
+        assertThat(parsed.location()).isEqualTo(data.uri());
+        assertThat(parsed.fileSizeInBytes()).isEqualTo(data.revision().sizeBytes());
+        assertThat(parsed.recordCount()).isEqualTo(2);
+    }
+}

@@ -159,6 +159,7 @@ uint64_t ExactSourceReadFile::preadv(folly::Range<const facebook::velox::common:
   for (const auto& region : regions) {
     requireExactReadRange(size_, region.offset, region.length);
     payload = exactReadAdd(payload, region.length);
+    if (region.length != 0) (void)TaskReadBuffer::checkedSize(region.length);
   }
   // One drain owner covers the entire logical vector, the output ownership
   // transfer, and all bounded backend calls. No coalesced gaps or async lease.
@@ -168,15 +169,16 @@ uint64_t ExactSourceReadFile::preadv(folly::Range<const facebook::velox::common:
   completed.reserve(regions.size());
   for (const auto& region : regions) {
     checkpoint();
-    std::unique_ptr<folly::IOBuf> output;
-    forEachExactReadRange(size_, region.offset, region.length, [&](uint64_t offset, uint64_t count) {
-      auto owner = std::make_unique<TaskReadBuffer>(pool_, count);
-      readChunk(offset, count, owner->data(), attempt);
-      auto part = takeTaskReadBuffer(std::move(owner));
-      if (!output) output = std::move(part);
-      else output->appendToChain(std::move(part));
-    });
-    completed.push_back(output ? std::move(output) : folly::IOBuf::create(0));
+    if (region.length == 0) {
+      completed.push_back(folly::IOBuf::create(0));
+      continue;
+    }
+    // DWIO expects one contiguous output per region, not one IOBuf per
+    // provider window. Keep the actual task-pool owner while joining each
+    // original bounded backend call directly into its output slice.
+    auto owner = std::make_unique<TaskReadBuffer>(pool_, region.length);
+    readRange(region.offset, region.length, owner->data(), attempt);
+    completed.push_back(takeTaskReadBuffer(std::move(owner)));
   }
   // The final pre-publication checkpoint is this successful batch's
   // linearization point; moving the already complete outputs cannot fail.

@@ -178,6 +178,7 @@ public class IcebergJdbcPublicationIntegrationTest {
         historicalRows(first, retained.members(), wire::provider, spool, retained.snapshot(), values);
         IcebergRetainedCompactionPlanningFixture.verify(db, first, retained, wire, fileCount);
         assertThat(pointer(db)).isEqualTo(originalPointer);
+        if (fileCount == 2) historicalRows(first, retained.members(), wire::provider, spool, retained.snapshot(), values);
         org.slf4j.LoggerFactory.getLogger(IcebergJdbcPublicationIntegrationTest.class)
                 .info("event=retained_connector_reopen inventory={} descriptors={} "
                         + "originalRevisionRequests={} verifiedRows={} jdbcLoadMillis={} "
