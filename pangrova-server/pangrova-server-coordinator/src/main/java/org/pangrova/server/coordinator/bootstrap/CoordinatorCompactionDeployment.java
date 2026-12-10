@@ -48,6 +48,8 @@ public record CoordinatorCompactionDeployment(WorkerCompactionRunHost.Policy pol
 
     /**
      * Starts the supplied deployment's independent, authenticated Worker control transport.
+     * The operations are one format's stage protocol, so the embedding owner and the deployed
+     * catalog must be the same format; a second format needs its own operations and transport.
      * Startup must be atomic: a factory failure must close any partially opened resources.
      */
     @FunctionalInterface
