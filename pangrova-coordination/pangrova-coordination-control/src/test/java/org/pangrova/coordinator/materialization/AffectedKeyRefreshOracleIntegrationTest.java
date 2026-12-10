@@ -62,6 +62,7 @@ import org.pangrova.materialization.api.enums.SecurityMode;
 import org.pangrova.materialization.api.refresh.RefreshContext;
 import org.pangrova.materialization.strategy.AffectedKeyRefreshStrategyFactory;
 import org.pangrova.materialization.strategy.RefreshSql;
+import org.pangrova.materialization.strategy.SnapshotCdcRefreshStrategyFactory;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 import org.pangrova.types.enums.PangrovaType;
@@ -112,7 +113,16 @@ class AffectedKeyRefreshOracleIntegrationTest extends ContainerTestBase {
         verify(MigratedPostgres.create(), warehouse);
     }
 
+    @Test
+    void actualSnapshotCdcUsesTheChangedFileIntervalAndMatchesFreshAggregate() throws Exception {
+        verify(MigratedPostgres.create(), warehouse, ChangeSetMode.CDC);
+    }
+
     static void verify(DataSource source, Path warehouse) throws Exception {
+        verify(source, warehouse, ChangeSetMode.AFFECTED_KEY);
+    }
+
+    static void verify(DataSource source, Path warehouse, ChangeSetMode mode) throws Exception {
         try (Connection db = source.getConnection()) {
             db.setAutoCommit(false);
             String name;
@@ -124,7 +134,7 @@ class AffectedKeyRefreshOracleIntegrationTest extends ContainerTestBase {
             var sdk = CatalogUtil.buildIcebergCatalog(name, Map.of("type", "hadoop", "warehouse", warehouse.toString()),
                     new org.apache.hadoop.conf.Configuration());
             try {
-                var fixture = new Fixture(db, sdk, new SourceRef("iceberg", name, schema, "events"));
+                var fixture = new Fixture(db, sdk, new SourceRef("iceberg", name, schema, "events"), mode);
                 scenario(fixture);
             } finally {
                 db.rollback();
@@ -175,7 +185,7 @@ class AffectedKeyRefreshOracleIntegrationTest extends ContainerTestBase {
         var finalRows = new ArrayList<>(remaining);
         finalRows.add(new Row(2, null, 9));
         fixture.refresh(base, compacted, reinserted, finalRows, java.util.Arrays.asList((String) null));
-        assertThat(fixture.provider().capabilities(fixture.source()).supports(ChangeSetMode.AFFECTED_KEY)).isFalse();
+        assertThat(fixture.provider().capabilities(fixture.source()).supports(fixture.mode())).isFalse();
     }
 
     private record Row(long id, String group, long amount) {}
@@ -184,7 +194,7 @@ class AffectedKeyRefreshOracleIntegrationTest extends ContainerTestBase {
 
     private record Selected(PinnedSource pin, ConnectorReadSelection read) {}
 
-    private record Fixture(Connection db, Catalog sdk, SourceRef source) {
+    private record Fixture(Connection db, Catalog sdk, SourceRef source, ChangeSetMode mode) {
         private String events() {
             return RefreshSql.quote(source.catalog()) + "." + RefreshSql.quote(source.schema()) + ".events";
         }
@@ -287,13 +297,17 @@ class AffectedKeyRefreshOracleIntegrationTest extends ContainerTestBase {
         Generation refresh(Generation base, Selected previous, Selected target, List<Row> expected,
                 List<String> affected) throws SQLException {
             load(target, expected);
-            var change = provider().affectedKeyChangeSet(previous.pin(), target.pin(), List.of(GROUP));
+            var change = mode == ChangeSetMode.CDC
+                    ? provider().snapshotCdcChangeSet(previous.pin(), target.pin(), List.of(GROUP))
+                    : provider().affectedKeyChangeSet(previous.pin(), target.pin(), List.of(GROUP));
             var proof = provider().verify(previous.pin(), target.pin(), change);
             assertThat(proof.complete()).isTrue();
             var membership = change.affectedKeys().orElseThrow();
             assertThat(membership.keys().stream().map(key -> key.values().get(0).canonical()).toList())
                     .containsExactlyInAnyOrderElementsOf(affected);
-            var strategy = new AffectedKeyRefreshStrategyFactory().create();
+            var strategy = mode == ChangeSetMode.CDC
+                    ? new SnapshotCdcRefreshStrategyFactory().create()
+                    : new AffectedKeyRefreshStrategyFactory().create();
             var candidate = candidate();
             var def = definition();
             var vector = new SourceVector(Map.of(source, target.pin().snapshot()), base.sourceVector().canonicalVersion());
@@ -309,12 +323,16 @@ class AffectedKeyRefreshOracleIntegrationTest extends ContainerTestBase {
             assertThatThrownBy(() -> strategy.verify(plan, wrongProof)).hasMessageContaining("planned membership");
             assertThat(strategy.validate(new RefreshContext(def, Optional.of(base), vector, candidate,
                     Map.of(source, change), Optional.of(proof), PartitionAlignment.NONE)).compatible()).isFalse();
-            assertThat(plan.kind()).isEqualTo(RefreshKind.INCREMENTAL_AFFECTED_KEY);
+            assertThat(plan.kind()).isEqualTo(mode == ChangeSetMode.CDC
+                    ? RefreshKind.INCREMENTAL_CDC : RefreshKind.INCREMENTAL_AFFECTED_KEY);
             assertThat(plan.canonicalSql()).contains(RefreshSql.qualified(base.physicalTable()));
             assertThat(plan.canonicalSql().contains("UNION ALL")).isEqualTo(!affected.isEmpty());
+            var oldGeneration = aggregate("SELECT * FROM " + RefreshSql.qualified(base.physicalTable()));
             execute("CREATE TABLE " + RefreshSql.qualified(candidate) + " AS " + plan.canonicalSql());
             assertThat(aggregate("SELECT * FROM " + RefreshSql.qualified(candidate)))
                     .containsExactlyInAnyOrderElementsOf(aggregate(sql()));
+            assertThat(aggregate("SELECT * FROM " + RefreshSql.qualified(base.physicalTable())))
+                    .containsExactlyInAnyOrderElementsOf(oldGeneration);
             verifyIncompleteMembership(previous, target, change, membership);
             return generation(candidate, target, Optional.of(base.id()), plan.kind(), base.incarnation(), 1);
         }
@@ -324,7 +342,7 @@ class AffectedKeyRefreshOracleIntegrationTest extends ContainerTestBase {
             if (membership.keys().isEmpty()) return;
             var incomplete = new AffectedKeyMembership(membership.fields(), List.of());
             var changed = new ChangeSetPlan(source, previous.pin().snapshot(), target.pin().snapshot(),
-                    ChangeSetMode.AFFECTED_KEY, original.planFingerprint(), Instant.now(), List.of(),
+                    mode, original.planFingerprint(), Instant.now(), List.of(),
                     Optional.of(incomplete));
             assertThatThrownBy(() -> provider().verify(previous.pin(), target.pin(), changed))
                     .hasMessageContaining("differs from the exact pinned plan");

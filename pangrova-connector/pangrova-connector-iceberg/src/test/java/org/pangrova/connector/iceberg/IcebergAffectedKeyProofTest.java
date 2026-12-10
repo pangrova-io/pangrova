@@ -80,6 +80,7 @@ class IcebergAffectedKeyProofTest {
                     provider.pin(SOURCE, "fixture", numeric, "legacy"), initial, List.of("group_key")))
                     .hasMessageContaining("exact physical snapshot token");
             assertThat(provider.capabilities(SOURCE).supports(ChangeSetMode.AFFECTED_KEY)).isFalse();
+            assertThat(provider.capabilities(SOURCE).supports(ChangeSetMode.CDC)).isFalse();
 
             table.refresh();
             var updated = write(table, 1L, "y", 5L);
@@ -96,6 +97,14 @@ class IcebergAffectedKeyProofTest {
             assertThat(movement.fingerprint()).matches("[0-9a-f]{64}");
             assertThat(provider.compareAffectedKeys(initial, moved, List.of("id")).fingerprint())
                     .isNotEqualTo(movement.fingerprint());
+            var changedFiles = provider.compareSnapshotCdc(initial, moved, List.of("group_key"));
+            assertThat(changedFiles.membership()).isEqualTo(movement.membership());
+            assertThat(changedFiles.beforeFilesRead()).isEqualTo(1);
+            assertThat(changedFiles.afterFilesRead()).isEqualTo(2);
+            var cdcPlan = provider.snapshotCdcChangeSet(initial, moved, List.of("group_key"));
+            assertThat(cdcPlan.mode()).isEqualTo(ChangeSetMode.CDC);
+            assertThat(cdcPlan.planFingerprint()).isNotEqualTo(movement.fingerprint());
+            assertThat(provider.verify(initial, moved, cdcPlan).complete()).isTrue();
 
             table.refresh();
             table.newRowDelta().addDeletes(IcebergDeleteWriter.buildPositionDeleteFile(
@@ -103,6 +112,11 @@ class IcebergAffectedKeyProofTest {
             var deleted = pin(provider, metadata, table);
             assertThat(keys(provider.compareAffectedKeys(moved, deleted, List.of("group_key"))))
                     .containsExactly((String) null);
+            var removed = provider.compareSnapshotCdc(moved, deleted, List.of("group_key"));
+            assertThat(removed.membership().keys().stream().map(key -> key.values().get(0).canonical()))
+                    .containsExactly((String) null);
+            assertThat(removed.beforeFilesRead()).isEqualTo(1);
+            assertThat(removed.afterFilesRead()).isEqualTo(1);
 
             table.refresh();
             long beforeCompact = table.currentSnapshot().snapshotId();
@@ -111,12 +125,19 @@ class IcebergAffectedKeyProofTest {
             assertThat(table.currentSnapshot().snapshotId()).isNotEqualTo(beforeCompact);
             var compacted = pin(provider, metadata, table);
             assertThat(keys(provider.compareAffectedKeys(deleted, compacted, List.of("group_key")))).isEmpty();
+            assertThat(provider.compareSnapshotCdc(deleted, compacted, List.of("group_key")).membership().keys())
+                    .isEmpty();
 
             table.refresh();
             table.newAppend().appendFile(write(table, 2L, null, 9L)).commit();
             var reinserted = pin(provider, metadata, table);
             assertThat(keys(provider.compareAffectedKeys(compacted, reinserted, List.of("group_key"))))
                     .containsExactly((String) null);
+            var added = provider.compareSnapshotCdc(compacted, reinserted, List.of("group_key"));
+            assertThat(added.membership().keys().stream().map(key -> key.values().get(0).canonical()))
+                    .containsExactly((String) null);
+            assertThat(added.beforeFilesRead()).isZero();
+            assertThat(added.afterFilesRead()).isEqualTo(1);
             assertThat(keys(provider.compareAffectedKeys(initial, reinserted, List.of("group_key"))))
                     .containsExactly(null, "x", "y");
             assertThatThrownBy(() -> provider.compareAffectedKeys(reinserted, initial, List.of("group_key")))

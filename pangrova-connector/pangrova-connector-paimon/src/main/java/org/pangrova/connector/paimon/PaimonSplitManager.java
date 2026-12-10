@@ -337,14 +337,17 @@ public class PaimonSplitManager implements ConnectorSplitManager {
 
         var readMode = SplitReadMode.full(ctx.primaryKeys.isEmpty() ? "APPEND" : "PRIMARY_KEY");
         return convertSplits(tableName, ctx, table, readMode, planning.plan(table, paimonFilter, snapshot),
-                sdkReaderAuthority, planning, ctx.needsMerge);
+                sdkReaderAuthority, planning, true);
     }
 
     private List<ConnectorSplit> convertSplits(String tableName, TableSplitContext ctx,
             FileStoreTable table, SplitReadMode readMode, List<Split> paimonSplits,
-            ConnectorQueryAuthority sdkReaderAuthority, PaimonScanBudget planning, boolean merge) {
+            ConnectorQueryAuthority sdkReaderAuthority, PaimonScanBudget planning, boolean fullSnapshot) {
         long count = 0;
+        boolean requiresAdditionalMergeAdmission = false;
         for (Split split : paimonSplits) {
+            boolean merge = fullSnapshot && requiresSnapshotMerge(ctx, split);
+            requiresAdditionalMergeAdmission |= merge && !ctx.needsMerge;
             if (!merge && split instanceof DataSplit data) {
                 count += data.dataFiles() == null ? 0 : data.dataFiles().size();
             } else {
@@ -352,16 +355,32 @@ public class PaimonSplitManager implements ConnectorSplitManager {
             }
             planning.check(count);
         }
+        if (requiresAdditionalMergeAdmission && "PARTIAL_UPDATE".equals(ctx.mergeEngine)) {
+            PaimonNativeMergeAdmission.validatePartialUpdate(table);
+        }
         var evolution = new SchemaEvolution(table);
         List<ConnectorSplit> result = new ArrayList<>((int) count);
         for (Split split : paimonSplits) {
             planning.check(result.size());
-            if (merge) result.add(buildSplit(tableName, split, ctx, table, evolution, readMode, sdkReaderAuthority));
-            else expandPhysicalSplit(result, tableName, split, ctx, table, evolution, readMode,
-                    sdkReaderAuthority, planning);
+            if (fullSnapshot && requiresSnapshotMerge(ctx, split)) {
+                result.add(buildSplit(tableName, split, ctx, table, evolution, readMode, sdkReaderAuthority, true));
+            } else {
+                expandPhysicalSplit(result, tableName, split, ctx, table, evolution, readMode,
+                        sdkReaderAuthority, planning);
+            }
         }
         planning.check(result.size());
         return List.copyOf(result);
+    }
+
+    private static boolean requiresSnapshotMerge(TableSplitContext ctx, Split split) {
+        // A DV-enabled primary-key table can still have a batch split that
+        // requires the SDK merge: merge-on-read exposes uncompacted Level-0
+        // data alongside older DV-filtered files. Preserve that exact cohort,
+        // not independent physical files. Raw-convertible cohorts keep the
+        // original per-file DV path; incremental/changelog is unchanged.
+        return ctx.needsMerge || (!ctx.primaryKeys.isEmpty() && ctx.deletionVectorsEnabled
+                && split instanceof DataSplit data && !data.rawConvertible());
     }
 
     private record SplitReadMode(String name, long fromSnapshotId, long toSnapshotId) {
@@ -400,14 +419,16 @@ public class PaimonSplitManager implements ConnectorSplitManager {
             TableSplitContext ctx, Table table, SchemaEvolution evolution, SplitReadMode readMode,
             ConnectorQueryAuthority sdkReaderAuthority, PaimonScanBudget planning) {
         if (!(paimonSplit instanceof DataSplit dataSplit)) {
-            splits.add(buildSplit(tableName, paimonSplit, ctx, table, evolution, readMode, sdkReaderAuthority));
+            splits.add(buildSplit(tableName, paimonSplit, ctx, table, evolution, readMode,
+                    sdkReaderAuthority, ctx.needsMerge));
             return;
         }
         List<DataFileMeta> dataFiles = dataSplit.dataFiles();
         if (dataFiles == null || dataFiles.isEmpty()) return;
         requireDataSplit(dataSplit);
         if (dataFiles.size() == 1) {
-            splits.add(buildSplit(tableName, paimonSplit, ctx, table, evolution, readMode, sdkReaderAuthority));
+            splits.add(buildSplit(tableName, paimonSplit, ctx, table, evolution, readMode,
+                    sdkReaderAuthority, ctx.needsMerge));
             return;
         }
         int bucketId = dataSplit.bucket();
@@ -446,7 +467,7 @@ public class PaimonSplitManager implements ConnectorSplitManager {
     private ConnectorSplit buildSplit(
             String tableName, Split paimonSplit,
             TableSplitContext ctx, Table table, SchemaEvolution evolution, SplitReadMode readMode,
-            ConnectorQueryAuthority sdkReaderAuthority) {
+            ConnectorQueryAuthority sdkReaderAuthority, boolean needsMerge) {
         DataSplit dataSplit = requireDataSplit(paimonSplit);
         int bucketId = dataSplit.bucket();
         Map<String, String> partitionValues =
@@ -469,7 +490,7 @@ public class PaimonSplitManager implements ConnectorSplitManager {
                 tableName, registryId, paimonSplit.rowCount(),
                 bucketId, ctx.primaryKeys, ctx.mergeEngine, ctx.changelogProducer,
                 dataSplit.snapshotId(), readMode.fromSnapshotId(), readMode.toSnapshotId(), readMode.name(), lsmLevels,
-                ctx.needsMerge, ctx.deletionVectorsEnabled,
+                needsMerge, ctx.deletionVectorsEnabled,
                 ctx.aggregationSpecs, ctx.changelogMode, partitionValues,
                 schemaEvolution.columnMappings(), schemaEvolution.typePromotions(),
                 physicalFile(primaryFilePath, primary), ctx.mergePolicy);

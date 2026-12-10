@@ -1,13 +1,11 @@
 package org.pangrova.connector.iceberg;
 
-import org.apache.iceberg.ContentFileParser;
-import org.apache.iceberg.DataFile;
 import org.apache.iceberg.PartitionSpec;
-import org.apache.iceberg.util.JsonUtil;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.text.Utf8Order;
 import org.pangrova.connector.api.compaction.CompactionStage;
+import org.pangrova.connector.iceberg.write.IcebergCompactionResult;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.filesystem.api.object.ReservedObjectTransfer;
@@ -24,7 +22,6 @@ import java.nio.file.Path;
 import java.nio.channels.FileChannel;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.TreeMap;
@@ -61,8 +58,8 @@ final class IcebergCompactionDrafts implements AutoCloseable {
                 || accessor.storageType() != location.profile().type() || !accessor.supportsExactVersionReads()) {
             throw new IllegalArgumentException("Iceberg stage drafts require the original exact format scope");
         }
-        this.resultUri = scope.tableRoot() + "/_pangrova/maintenance/" + original.attempt().attemptId() + ".iceberg";
-        this.dataPrefix = scope.tableRoot() + "/data/compact-" + original.attempt().attemptId() + "-";
+        this.resultUri = IcebergCompactionResult.resultUri(scope, original.attempt());
+        this.dataPrefix = IcebergCompactionResult.dataPrefix(scope, original.attempt());
         objects.relative(resultUri);
     }
 
@@ -94,26 +91,11 @@ final class IcebergCompactionDrafts implements AutoCloseable {
             throw new IllegalStateException(
                     "Iceberg SDK result requires its original complete bounded draft inventory");
         }
-        verifyDescriptors(sdk.receiptReference(), spec);
+        IcebergCompactionResult.visitInventory(sdk.receiptReference(), spec, drafts.size(), uri -> {
+            var draft = drafts.get(uri);
+            return draft == null ? null : draft.output().bytes();
+        }, ignored -> {}, () -> {});
         return result;
-    }
-
-    private void verifyDescriptors(String reference, PartitionSpec spec) {
-        var seen = new HashSet<String>();
-        for (String line : reference.lines().toList()) {
-            var content = JsonUtil.parse(line, node -> ContentFileParser.fromJson(node, spec));
-            if (!(content instanceof DataFile file) || file.specId() != spec.specId()
-                    || file.recordCount() < 0 || file.fileSizeInBytes() <= 0 || !seen.add(file.location())) {
-                throw new IllegalStateException("Iceberg SDK result repeats or changes its data-file inventory");
-            }
-            var draft = drafts.get(file.location());
-            if (draft == null || draft.output().bytes() != file.fileSizeInBytes()) {
-                throw new IllegalStateException("Iceberg SDK descriptor differs from its actual completed draft");
-            }
-        }
-        if (!seen.equals(drafts.keySet())) {
-            throw new IllegalStateException("Iceberg SDK draft inventory is incomplete");
-        }
     }
 
     /** Entire result object plus data files are reserved together before any provider submission. */

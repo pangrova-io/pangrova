@@ -13,6 +13,7 @@ import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.connector.iceberg.IcebergCompactionWorkerResources;
 import org.pangrova.connector.iceberg.IcebergReservedFileIO;
 import org.pangrova.connector.iceberg.IcebergReservedWritePlan;
+import org.pangrova.connector.iceberg.write.IcebergCompactionResult;
 import org.pangrova.persistence.query.api.state.StateJournalConfig;
 import org.pangrova.persistence.query.postgresql.state.JdbcQueryStateJournal;
 import org.pangrova.persistence.table.postgresql.maintenance.JdbcCompactionPageAuthority;
@@ -162,11 +163,12 @@ final class IcebergRetainedCompactionWorkerFixture {
                 assertThat(receipt.outputFiles()).isEqualTo(2);
                 assertThat(report.getExecutionDrainState()).isEqualTo(ExecutionDrainState.EXECUTION_DRAIN_STATE_UNSPECIFIED);
                 var exactOutputs = physicalReceipts(db, retained, context, exact);
-                verifyPhysical(first, retained, wire, context, receipt, exactOutputs, directory, sorted);
                 var compact = joinedDrain(client, server.getPort(), secret, task);
                 persistTerminalAndDrain(db, task, work, event, terminal, report, receipt, compact);
                 assertThat(pages.settleAfterDrains(issued, List.of(receipt)).settled()).contains(List.of(receipt));
-                assertThat(physicalReceipts(db, retained, context, exact)).isEqualTo(exactOutputs);
+                var reopened = physicalReceipts(db, retained, context, exact);
+                assertThat(reopened).isEqualTo(exactOutputs);
+                verifyPhysical(first, retained, wire, context, attempt, receipt, reopened, directory, sorted);
                 try (var files = Files.list(drafts)) {
                     assertThat(files).isEmpty();
                 }
@@ -299,8 +301,9 @@ final class IcebergRetainedCompactionWorkerFixture {
 
     private static void verifyPhysical(IcebergWriteObjectAuthorityIntegrationTest.Fixture first,
             IcebergCatalogPublication.Retained retained, S3SdkWireFixture.Session wire,
-            IcebergRetainedCompactionPlanningFixture.PlanningContext context, CompactionStage.Receipt receipt,
-            List<CatalogObjectMembership.ExactReceipt> outputs, Path directory, boolean sorted) throws Exception {
+            IcebergRetainedCompactionPlanningFixture.PlanningContext context, CompactionStage.Attempt attempt,
+            CompactionStage.Receipt receipt, List<CatalogObjectMembership.ExactReceipt> outputs, Path directory,
+            boolean sorted) throws Exception {
         assertThat(outputs).hasSize(2);
         var scope = retained.plan().scope();
         var location = IcebergReservedWritePlan.location(context.source().declaration(), scope.tableRoot());
@@ -310,6 +313,7 @@ final class IcebergRetainedCompactionWorkerFixture {
         assertThat(outputs.stream().mapToLong(object -> object.revision().sizeBytes()).sum())
                 .isEqualTo(receipt.outputBytes());
         byte[] descriptor = null;
+        CatalogObjectMembership.ExactReceipt result = null;
         CatalogObjectMembership.ExactReceipt data = null;
         var values = new ArrayList<Long>();
         var schema = first.metadata().schema();
@@ -324,6 +328,7 @@ final class IcebergRetainedCompactionWorkerFixture {
                 assertThat(Sha256Digests.sha256Hex(actual)).isEqualTo(object.sha256());
                 if (object.uri().endsWith(".iceberg")) {
                     descriptor = actual;
+                    result = object;
                     assertThat(MaintenanceStageObjectAuthority.resultReference(object)).isEqualTo(receipt.receiptReference());
                 } else {
                     data = object;
@@ -344,9 +349,19 @@ final class IcebergRetainedCompactionWorkerFixture {
             assertThat(values).containsExactlyInAnyOrder(7L, 9L);
         }
         assertThat(descriptor).isNotNull();
+        assertThat(result).isNotNull();
         assertThat(data).isNotNull();
-        var parsed = (DataFile) JsonUtil.parse(new String(descriptor, StandardCharsets.UTF_8),
+        // The exact V249 terminal+joined drain and V306 receipts have already been durably settled.
+        // Reopen only these actual versions from the independent official SDK reader.
+        var settled = new MaintenanceStageObjectAuthority.Settled(receipt, result, List.of(data));
+        var reopened = IcebergCompactionResult.reopen(attempt, scope, settled, descriptor,
+                first.metadata().spec(), () -> {});
+        assertThat(reopened).hasSize(1);
+        var parsed = reopened.get(0);
+        var sdkOracle = (DataFile) JsonUtil.parse(new String(descriptor, StandardCharsets.UTF_8),
                 node -> ContentFileParser.fromJson(node, first.metadata().spec()));
+        assertThat(ContentFileParser.toJson(parsed, first.metadata().spec()))
+                .isEqualTo(ContentFileParser.toJson(sdkOracle, first.metadata().spec()));
         assertThat(parsed.location()).isEqualTo(data.uri());
         assertThat(parsed.fileSizeInBytes()).isEqualTo(data.revision().sizeBytes());
         assertThat(parsed.recordCount()).isEqualTo(2);

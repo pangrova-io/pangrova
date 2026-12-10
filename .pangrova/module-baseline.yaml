@@ -2581,6 +2581,7 @@ artifacts:
       pangrova-connector-api: compile
       pangrova-execution-api: compile
       pangrova-filesystem-api: compile
+      pangrova-filesystem-oss: test
       pangrova-filesystem-s3: test
       pangrova-metadata-api: compile
       pangrova-metadata-codec: compile
@@ -2620,6 +2621,7 @@ artifacts:
         - pangrova-connector-api
         - pangrova-execution-api
         - pangrova-filesystem-api
+        - pangrova-filesystem-oss
         - pangrova-filesystem-s3
         - pangrova-metadata-api
         - pangrova-persistence-catalog-api

@@ -24,6 +24,7 @@ import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.types.Types;
+import org.pangrova.connector.api.materialization.AffectedKeyMembership;
 import org.pangrova.connector.api.materialization.ChangeProof;
 import org.pangrova.connector.api.enums.ChangeSetMode;
 import org.pangrova.connector.api.enums.RetainedReadContract;
@@ -302,6 +303,20 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
             var grouping = IcebergAffectedKeyProof.grouping(from, to, plan);
             return IcebergAffectedKeyProof.verified(compareAffectedKeys(from, to, grouping), plan);
         }
+        if (plan.mode() == ChangeSetMode.CDC && plan.affectedKeys().isPresent()) {
+            var grouping = plan.affectedKeys().orElseThrow().fields().stream()
+                    .map(AffectedKeyMembership.Field::name).toList();
+            var actual = compareSnapshotCdc(from, to, grouping);
+            if (!actual.membership().equals(plan.affectedKeys().orElseThrow())
+                    || !Sha256Digests.equalSha256(actual.fingerprint(), plan.planFingerprint())) {
+                throw new MaterializationSourceException(MaterializationSourceFailureReason.PROOF_INCOMPLETE,
+                        "Snapshot CDC proof differs from the exact pinned plan");
+            }
+            return new ChangeProof(plan.source(), from.snapshot().snapshotToken(), to.snapshot().snapshotToken(),
+                    ChangeSetMode.CDC, AffectedKeyMembership.verificationFingerprint(
+                            ChangeSetMode.CDC, plan.planFingerprint()),
+                    AffectedKeyMembership.CDC_PROOF_VERSION, Instant.now(), true);
+        }
         SourceRef source = plan.source();
         requireSource(source);
         Table table = load(source);
@@ -460,7 +475,28 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
                 evidence.fingerprint(), Instant.now(), List.of(), Optional.of(evidence.membership()));
     }
 
+    @Override
+    public ChangeSetPlan snapshotCdcChangeSet(PinnedSource from, PinnedSource to, List<String> grouping) {
+        var evidence = compareSnapshotCdc(from, to, grouping);
+        return new ChangeSetPlan(from.source(), from.snapshot(), to.snapshot(), ChangeSetMode.CDC,
+                evidence.fingerprint(), Instant.now(), List.of(), Optional.of(evidence.membership()));
+    }
+
     IcebergAffectedKeyProof.Evidence compareAffectedKeys(PinnedSource from, PinnedSource to, List<String> grouping) {
+        Table table = beginKeyProof(from, to);
+        var evidence = IcebergAffectedKeyProof.compare(table, from, to, grouping);
+        verifyKeyProofShape(from, to);
+        return evidence;
+    }
+
+    IcebergSnapshotCdcProof.Evidence compareSnapshotCdc(PinnedSource from, PinnedSource to, List<String> grouping) {
+        Table table = beginKeyProof(from, to);
+        var evidence = IcebergSnapshotCdcProof.compare(table, from, to, grouping);
+        verifyKeyProofShape(from, to);
+        return evidence;
+    }
+
+    private Table beginKeyProof(PinnedSource from, PinnedSource to) {
         requireSameSource(from, to);
         requireSource(from.source());
         Table table = load(from.source());
@@ -471,7 +507,10 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
         }
         snapshotId(from, table);
         snapshotId(to, table);
-        var evidence = IcebergAffectedKeyProof.compare(table, from, to, grouping);
+        return table;
+    }
+
+    private void verifyKeyProofShape(PinnedSource from, PinnedSource to) {
         Table current = load(from.source());
         snapshotId(from, current);
         snapshotId(to, current);
@@ -479,7 +518,6 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
             throw new MaterializationSourceException(MaterializationSourceFailureReason.SHAPE_MISMATCH,
                     "Affected-key source shape changed while reading retained endpoints");
         }
-        return evidence;
     }
 
     private static long parseSnapshot(SourceSnapshotRef snapshot, SourceRef source) {

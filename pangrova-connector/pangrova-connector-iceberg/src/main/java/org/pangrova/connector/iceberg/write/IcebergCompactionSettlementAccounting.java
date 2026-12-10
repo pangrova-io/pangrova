@@ -5,7 +5,6 @@ import org.apache.iceberg.DataFile;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.PartitionSpec;
-import org.apache.iceberg.util.JsonUtil;
 import org.apache.iceberg.util.StructLikeWrapper;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionStage;
@@ -72,9 +71,8 @@ final class IcebergCompactionSettlementAccounting {
             checkpoint.run();
             String line = lines.next();
             if (line.isBlank()) continue;
-            var parsed = JsonUtil.parse(line, node -> ContentFileParser.fromJson(node, spec));
-            if (!(parsed instanceof DataFile file) || file.format() != outputFormat
-                    || file.specId() != spec.specId() || file.recordCount() < 0 || file.fileSizeInBytes() <= 0
+            var file = IcebergCompactionResult.descriptor(line, spec);
+            if (file.format() != outputFormat
                     || !partition.equals(StructLikeWrapper.forType(spec.partitionType()).set(file.partition()))) {
                 throw new IllegalStateException("Iceberg compaction output differs from its original group");
             }

@@ -167,11 +167,12 @@ public final class NativeCtasExecutionEngine implements ExecutionEngine {
     }
 
     private static void requireQualifiedSelection(Map<SourceRef, ChangeSetPlan> changeSets) {
-        if (changeSets.values().stream().anyMatch(plan -> plan.mode() == ChangeSetMode.AFFECTED_KEY)) {
+        if (changeSets.values().stream().anyMatch(plan -> plan.mode() == ChangeSetMode.AFFECTED_KEY
+                || plan.mode() == ChangeSetMode.CDC)) {
             // Existing Native selectors transport numeric snapshots only. Do not strip the
             // private exact physical token or substitute a latest/numeric source identity.
             throw MaterializationException.capabilityUnavailable(
-                    "Affected-key Native target snapshot authority is not qualified");
+                    "Keyed refresh Native target snapshot authority is not qualified");
         }
     }
 

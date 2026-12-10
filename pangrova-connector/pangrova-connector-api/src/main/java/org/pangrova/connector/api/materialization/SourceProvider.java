@@ -210,6 +210,15 @@ public interface SourceProvider {
     }
 
     /**
+     * Private snapshot CDC planning over two independently held, fixed-shape endpoints.
+     * A returned proof is not production execution admission or a public capability.
+     */
+    default ChangeSetPlan snapshotCdcChangeSet(PinnedSource from, PinnedSource to, java.util.List<String> grouping) {
+        throw new MaterializationSourceException(MaterializationSourceFailureReason.CHANGESET_UNSUPPORTED,
+                "Connector cannot plan snapshot CDC membership");
+    }
+
+    /**
      * Private positive retained-role release. The caller must persist the exact
      * release intent after proven execution drain before invoking this method.
      * Missing or changed source identity is not an absence acknowledgement.

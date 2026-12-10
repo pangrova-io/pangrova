@@ -1,0 +1,237 @@
+package org.pangrova.connector.paimon;
+
+import org.apache.paimon.Snapshot;
+import org.apache.paimon.catalog.Catalog;
+import org.apache.paimon.catalog.CatalogContext;
+import org.apache.paimon.catalog.CatalogFactory;
+import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.disk.IOManagerImpl;
+import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.options.Options;
+import org.apache.paimon.schema.Schema;
+import org.apache.paimon.schema.SchemaChange;
+import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.source.DataSplit;
+import org.apache.paimon.table.source.DeletionFile;
+import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.types.RowKind;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
+import org.pangrova.connector.api.metadata.Constraint;
+import org.pangrova.connector.api.metadata.DynamicFilter;
+import org.pangrova.connector.api.metadata.SplitPlanningBudget;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.connector.api.query.ConnectorQueryAuthority;
+import org.pangrova.connector.api.query.ConnectorQueryOperation;
+import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.connector.paimon.handle.PaimonSplit;
+import org.pangrova.connector.paimon.handle.PaimonTableHandle;
+import org.pangrova.connector.paimon.scan.PaimonDataFileExtractor;
+import org.pangrova.protocol.source.DataSplitProtoCodec;
+import org.pangrova.protocol.v2.PhysicalFileReference;
+
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/** Official SDK snapshots and ordinary connector split planning across PK/DV maintenance. */
+class PaimonDeletionVectorCompactionIntegrationTest {
+    private static final Identifier TABLE = Identifier.create("db", "events");
+
+    @TempDir Path directory;
+
+    @Test
+    void mergeOnReadKeepsTheSdkCohortAndActualDeletionVectorsAcrossCompactionAndHistory() throws Exception {
+        var options = new Options();
+        options.setString("warehouse", directory.resolve("warehouse").toUri().toString());
+        try (var catalog = CatalogFactory.createCatalog(CatalogContext.create(options))) {
+            catalog.createDatabase("db", false);
+            catalog.createTable(TABLE, Schema.newBuilder().column("id", DataTypes.INT())
+                    .column("value", DataTypes.STRING())
+                    .primaryKey("id").option("bucket", "1").option("file.format", "parquet")
+                    .option("deletion-vectors.enabled", "true").option("deletion-vectors.merge-on-read", "true")
+                    .option("changelog-producer", "lookup").option("compaction.min.file-num", "2")
+                    .option("target-file-size", "16 kb").build(), false);
+            Map<Integer, String> initial = new HashMap<>();
+            for (int index = 0; index < 1000; index++) {
+                String value = "base-" + index + "-" + UUID.nameUUIDFromBytes((index + "x")
+                        .getBytes(StandardCharsets.UTF_8));
+                initial.put(index + 1, value);
+            }
+            write(reload(catalog), initial.entrySet().stream().sorted(Map.Entry.comparingByKey())
+                    .map(entry -> GenericRow.of(entry.getKey(), BinaryString.fromString(entry.getValue())))
+                    .toArray(GenericRow[]::new));
+            var snapshot = reload(catalog).latestSnapshot().orElseThrow();
+            verifyRead(catalog, snapshot, initial, false, 1, 0);
+
+            // Official lookup compaction preserves the old large file with a real deletion vector
+            // rather than rewriting all its data on each small update.
+            write(reload(catalog), row(RowKind.UPDATE_AFTER, 1, "aa"));
+            write(reload(catalog), row(RowKind.DELETE, 2, initial.get(2)), row(RowKind.UPDATE_AFTER, 3, "c"));
+            var dvSnapshot = reload(catalog).latestSnapshot().orElseThrow();
+            var withDv = new HashMap<>(initial);
+            withDv.put(1, "aa");
+            withDv.remove(2);
+            withDv.put(3, "c");
+            assertThat(dvSnapshot.indexManifest()).isNotNull();
+            verifyRead(catalog, dvSnapshot, withDv, false, 2, 1);
+
+            // Select ordinary merge-on-read visibility of added Level-0 data while ingestion
+            // disables automatic compaction. The prior physical DV remains part of the cohort.
+            catalog.alterTable(TABLE, List.of(SchemaChange.setOption("write-only", "true")), false);
+            write(reload(catalog), row(RowKind.UPDATE_AFTER, 1, "new-aa"), row(RowKind.DELETE, 4, initial.get(4)));
+            var mixed = reload(catalog).latestSnapshot().orElseThrow();
+            var expected = new HashMap<>(withDv);
+            expected.put(1, "new-aa");
+            expected.remove(4);
+            verifyRead(catalog, mixed, expected, true, 3, 1);
+
+            var current = reload(catalog);
+            var run = new ConnectorMaintenanceRun(UUID.randomUUID(), UUID.randomUUID(), "coordinator", 1,
+                    PaimonReadBinder.version(current, mixed).token());
+            try (var registry = new PaimonSplitRegistry()) {
+                var metadata = new PaimonMetadata(catalog, "fixture", registry);
+                var result = metadata.executeCompaction(null, Map.of("arg0", "db.events"), run).get(0);
+                var compacted = reload(catalog).latestSnapshot().orElseThrow();
+                assertThat(result.getString("compaction_observation")).isEqualTo("COMMITTED");
+                assertThat(result.getLong("committed_snapshot_id")).isEqualTo(compacted.id());
+                assertThat(result.getLong("files_compacted")).isEqualTo(3L);
+                assertThat(result.getLong("files_produced")).isEqualTo(1L);
+                assertThat(compacted.changelogManifestList()).isNotNull();
+                assertThat(reload(catalog).coreOptions().writeOnly()).isTrue();
+                verifyRead(catalog, compacted, expected, false, 1, 0);
+                verifyRead(catalog, mixed, expected, true, 3, 1);
+                verifyRead(catalog, dvSnapshot, withDv, false, 2, 1);
+                verifyRead(catalog, snapshot, initial, false, 1, 0);
+                var replay = metadata.executeCompaction(null, Map.of("arg0", "db.events"), run).get(0);
+                assertThat(replay.getLong("committed_snapshot_id")).isEqualTo(compacted.id());
+                assertThat(reload(catalog).latestSnapshot().orElseThrow().uuid()).isEqualTo(compacted.uuid());
+            }
+        }
+    }
+
+    private record SdkFile(DataFileMeta file, DeletionFile deletion) {}
+
+    private static void verifyRead(Catalog catalog, Snapshot snapshot, Map<Integer, String> expected,
+            boolean merge, int physicalFiles, int deletionFiles) throws Exception {
+        var table = reload(catalog);
+        assertThat(table.snapshotManager().snapshot(snapshot.id()).uuid()).isEqualTo(snapshot.uuid());
+        var view = table.copy(Map.of("scan.snapshot-id", Long.toString(snapshot.id())));
+        var builder = view.newReadBuilder();
+        var plan = builder.newScan().plan();
+        var sdkFiles = new HashMap<String, SdkFile>();
+        for (var split : plan.splits()) {
+            var data = (DataSplit) split;
+            assertThat(data.rawConvertible()).isEqualTo(!merge);
+            for (int index = 0; index < data.dataFiles().size(); index++) {
+                var file = data.dataFiles().get(index);
+                DeletionFile deletion = data.deletionFiles().isPresent()
+                        ? data.deletionFiles().orElseThrow().get(index) : null;
+                assertThat(sdkFiles.put(PaimonDataFileExtractor.buildFilePath(data, file),
+                        new SdkFile(file, deletion))).isNull();
+            }
+        }
+        assertThat(sdkFiles).hasSize(physicalFiles);
+        assertThat(sdkFiles.values().stream().filter(file -> file.deletion() != null)).hasSize(deletionFiles);
+        var rows = new HashMap<Integer, String>();
+        try (var reader = builder.newRead().createReader(plan).toCloseableIterator()) {
+            while (reader.hasNext()) {
+                var row = reader.next();
+                assertThat(rows.put(row.getInt(0), row.getString(1).toString())).isNull();
+            }
+        }
+        assertThat(rows).isEqualTo(expected);
+
+        try (var registry = new PaimonSplitRegistry()) {
+            var metadata = new PaimonMetadata(catalog, "fixture", registry);
+            var session = new ReadSession();
+            metadata.beginQuery(session);
+            var selector = (PaimonTableHandle) metadata.getTableHandle(session, new SchemaTableName("db", "events"));
+            var binding = metadata.bindRead(session, selector.withTimeTravelSnapshot(Long.toString(snapshot.id())));
+            var source = new PaimonSplitManager(catalog, registry).getBoundSplits(null, session, metadata, binding,
+                    DynamicFilter.ALL, Constraint.EMPTY, SplitPlanningBudget.standard());
+            var splits = source.getNextBatch(16).stream().map(PaimonSplit.class::cast).toList();
+            assertThat(splits).hasSize(merge ? 1 : physicalFiles);
+            var nativeFiles = new HashMap<String, PhysicalFileReference>();
+            for (var split : splits) {
+                assertThat(split.needsMerge()).isEqualTo(merge);
+                var detail = DataSplitProtoCodec.fileDetail(split.toDataSplit()).getPaimon();
+                assertThat(detail.getNeedsMerge()).isEqualTo(merge);
+                assertThat(detail.getDeletionVectorsEnabled()).isTrue();
+                assertThat(detail.getPrimaryKeysList()).containsExactly("id");
+                assertThat(detail.getSnapshotId()).isEqualTo(snapshot.id());
+                for (var level : detail.getLsmLevelsList()) {
+                    for (var file : level.getFilesList()) {
+                        assertThat(nativeFiles.put(file.getOpaqueLocation(), file)).isNull();
+                    }
+                }
+            }
+            assertThat(nativeFiles.keySet()).isEqualTo(sdkFiles.keySet());
+            sdkFiles.forEach((path, sdk) -> verifyWireFile(nativeFiles.get(path), sdk));
+            metadata.validateReadBinding(session, binding);
+        }
+    }
+
+    private static void verifyWireFile(PhysicalFileReference nativeFile, SdkFile sdk) {
+        var file = sdk.file();
+        var scan = nativeFile.getScan();
+        assertThat(nativeFile.getFileSize()).isEqualTo(file.fileSize());
+        assertThat(nativeFile.getMinSequenceNumber()).isEqualTo(file.minSequenceNumber());
+        assertThat(nativeFile.getMaxSequenceNumber()).isEqualTo(file.maxSequenceNumber());
+        assertThat(scan.getPhysicalRows()).isEqualTo(file.rowCount());
+        assertThat(scan.getRowStart()).isZero();
+        assertThat(scan.getRowEnd()).isEqualTo(file.rowCount());
+        assertThat(scan.getFileSchemaId()).isEqualTo(file.schemaId());
+        assertThat(scan.getSchemaEvolution().getColumnMappingsList()).extracting(mapping -> mapping.getTargetName())
+                .contains("id", "value");
+        assertThat(scan.hasDeletionVector()).isEqualTo(sdk.deletion() != null);
+        if (sdk.deletion() != null) {
+            var dv = scan.getDeletionVector();
+            assertThat(dv.getOpaqueLocation()).isEqualTo(sdk.deletion().path());
+            assertThat(dv.getByteOffset()).isEqualTo(sdk.deletion().offset());
+            assertThat(dv.getByteLength()).isEqualTo(sdk.deletion().length());
+            assertThat(dv.getPhysicalRows()).isEqualTo(file.rowCount());
+            assertThat(dv.getCardinality()).isEqualTo(sdk.deletion().cardinality());
+        }
+    }
+
+    private static FileStoreTable reload(Catalog catalog) throws Exception {
+        catalog.invalidateTable(TABLE);
+        return (FileStoreTable) catalog.getTable(TABLE);
+    }
+
+    private static GenericRow row(RowKind kind, int id, String value) {
+        return GenericRow.ofKind(kind, id, BinaryString.fromString(value));
+    }
+
+    private void write(FileStoreTable table, GenericRow... rows) throws Exception {
+        var builder = table.newBatchWriteBuilder();
+        try (var io = new IOManagerImpl(directory.resolve("spill").toString());
+                var writer = builder.newWrite(); var commit = builder.newCommit()) {
+            writer.withIOManager(io);
+            for (var value : rows) writer.write(value);
+            commit.commit(writer.prepareCommit());
+        }
+    }
+
+    private static final class ReadSession implements ConnectorSession, ConnectorQueryAuthority {
+        @Override public String queryId() { return "paimon-dv-history"; }
+        @Override public boolean isClosed() { return false; }
+        @Override public void requireDrained() { throw new AssertionError("Read planning cannot claim cleanup"); }
+        @Override public ConnectorQueryOperation enterOperation() { return () -> {}; }
+        @Override public String getUser() { return "reader"; }
+        @Override public Optional<String> getCatalog() { return Optional.of("fixture"); }
+        @Override public Optional<String> getSchema() { return Optional.of("db"); }
+        @Override public Map<String, String> getProperties() { return Map.of(); }
+        @Override public Optional<ConnectorQueryAuthority> getQueryAuthority() { return Optional.of(this); }
+    }
+}
