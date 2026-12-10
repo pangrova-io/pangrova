@@ -567,7 +567,9 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
             String name = metadata.table().table();
             schema.add(name, new AbstractTable() {
                 @Override public RelDataType getRowType(RelDataTypeFactory factory) {
-                    return factory.builder().add("id", SqlTypeName.BIGINT).build();
+                    // Mirror the selected declaration: a column without a non-null write default is nullable.
+                    return factory.builder().add("id", factory.createTypeWithNullability(
+                            factory.createSqlType(SqlTypeName.BIGINT), true)).build();
                 }
             });
             String source = "lake.raw." + name;

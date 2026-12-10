@@ -121,7 +121,8 @@ final class RetainedTrainingExportSources {
             for (var occurrence : CompiledScanSchemas.occurrences(stage.serializedPlan().planBytes())) {
                 String source = occurrence.sourceId();
                 if (!occurrence.read().getBaseSchema().equals(schemas.get(source))) {
-                    throw invalid("Retained export stage read differs from its selected source schema");
+                    throw invalid("Retained export stage read of " + source
+                            + " differs from its selected source schema");
                 }
                 actual.add(source);
             }
