@@ -61,9 +61,6 @@ public final class CanonicalTypeDeclarations {
     /** Fractional digits of nanosecond temporal storage, which the engine also publishes as TIMESTAMP_NS. */
     private static final int NANOSECOND_SCALE = 9;
 
-    /** Largest accepted declared character or binary width. */
-    private static final int MAX_DECLARED_LENGTH = Integer.MAX_VALUE;
-
     /** The engine's published vocabulary, in the order a driver should enumerate it. */
     private static final List<String> PUBLISHED_DECLARATIONS = List.of(
             "BOOLEAN", "TINYINT", "SMALLINT", "INTEGER", "BIGINT", "FLOAT", "DOUBLE",
@@ -249,7 +246,7 @@ public final class CanonicalTypeDeclarations {
             expect("(");
             int length = integer(base);
             expect(")");
-            if (length < 1 || length > MAX_DECLARED_LENGTH) {
+            if (length < 1) {
                 throw refuse(base + " length");
             }
             return new ColumnDescriptor(name, sqlType, base + "(" + length + ")", length, UNBOUNDED, true,

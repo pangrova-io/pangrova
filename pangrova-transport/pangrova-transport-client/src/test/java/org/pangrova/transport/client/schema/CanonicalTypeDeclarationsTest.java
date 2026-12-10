@@ -60,6 +60,21 @@ class CanonicalTypeDeclarationsTest {
         assertThat(column.scale()).as(declaration).isEqualTo(scale);
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"VARCHAR", "CHAR", "VARBINARY", "BINARY"})
+    void declaredWidthKeepsTheExactIntegerDomain(String base) {
+        for (int width : new int[] {1, Integer.MAX_VALUE}) {
+            String declaration = base + "(" + width + ")";
+            ColumnDescriptor column = CanonicalTypeDeclarations.describe("c", declaration);
+            assertThat(column.sqlTypeName()).isEqualTo(declaration);
+            assertThat(column.precision()).isEqualTo(width);
+        }
+        assertThatThrownBy(() -> CanonicalTypeDeclarations.describe("c", base + "(0)"))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining(base + " length");
+        assertThatThrownBy(() -> CanonicalTypeDeclarations.describe("c", base + "(2147483648)"))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining(base + " parameter");
+    }
+
     @Test
     void nanosecondStorageIsPublishedAsItsDeclaration() {
         ColumnDescriptor named = CanonicalTypeDeclarations.describe("c", "TIMESTAMP_NS");
