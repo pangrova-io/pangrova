@@ -5,8 +5,11 @@ import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.data.IdentityPartitionConverters;
 import org.apache.iceberg.data.Record;
+import org.apache.iceberg.formats.FormatModelRegistry;
 import org.apache.iceberg.io.CloseableIterable;
+import org.apache.iceberg.util.PartitionUtil;
 import org.pangrova.connector.iceberg.read.IcebergDataFileReader;
 
 import java.io.IOException;
@@ -74,8 +77,12 @@ final class IcebergCompactionRows {
         }
         long[] surviving = {0};
         checkpoint.run();
-        var reader = IcebergDataFileReader.openProjected(table.io().newInputFile(task.file().location()),
-                task.file().format(), table.schema(), task.start(), task.length());
+        // Identity fields may be supplied only by the manifest (for example, registered partitioned files).
+        // Use the same per-task constants and physical projection as the SDK's generic table scan.
+        var constants = PartitionUtil.constantsMap(task, IdentityPartitionConverters::convertConstant);
+        var reader = FormatModelRegistry.readBuilder(task.file().format(), Record.class,
+                        table.io().newInputFile(task.file().location()))
+                .project(table.schema()).idToConstant(constants).split(task.start(), task.length()).build();
         long physical = visitRows(reader, task, deletedPositions, (row, position) -> {
             if (keep.test(row)) {
                 survivor.accept(row);

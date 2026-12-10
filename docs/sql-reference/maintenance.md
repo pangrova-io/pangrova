@@ -131,6 +131,11 @@ version; the new request must acquire fresh ownership. Issued physical
 work remains unresolved until its own recovery and publication authority
 can establish a terminal disposition.
 
+When COMPACT rewrites a supported Iceberg file, an identity partition field need
+not be present inside the data file. Its value is taken from the selected
+snapshot's partition metadata using Iceberg field IDs, including when the
+field is required. This does not infer partition values from directory names.
+
 For ordinary Iceberg tables, COMPACT streams surviving rows from unsorted,
 same-partition, whole Parquet files into rolling output files. Position deletes
 are applied per input file; when several Iceberg v3 deletion vectors share a
