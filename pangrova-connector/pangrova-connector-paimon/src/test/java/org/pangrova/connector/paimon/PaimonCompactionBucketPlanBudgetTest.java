@@ -52,6 +52,47 @@ class PaimonCompactionBucketPlanBudgetTest {
         }
     }
 
+    @Test
+    void adjacentDuplicatesStillConsumeOriginalBudget() throws Exception {
+        try (PaimonCompactionBucketPlan plan = plan("64 b")) {
+            var row = partition("p");
+            int cost = row.getSizeInBytes() + Integer.BYTES;
+            for (int index = 0; index < 64 / cost; index++) {
+                plan.add(row, 0);
+            }
+            assertThatThrownBy(() -> plan.add(row, 0)).isInstanceOf(IOException.class)
+                    .hasMessageContaining("64 byte sort budget");
+        }
+    }
+
+    @Test
+    void adjacentDeduplicationDoesNotAliasReusedSourceRowsOrDropDistinctBuckets() throws Exception {
+        try (PaimonCompactionBucketPlan plan = plan("1 mb")) {
+            var row = new BinaryRow(1);
+            var writer = new BinaryRowWriter(row);
+            writePartition(writer, "a");
+            plan.add(row, 1);
+            plan.add(row, 1);
+            writePartition(writer, "b");
+            plan.add(row, 1);
+            plan.add(row, 2);
+            plan.add(row, 2);
+            writePartition(writer, "a");
+            plan.add(row, 1);
+            writePartition(writer, "c");
+            plan.add(row, 0);
+            writePartition(writer, "d");
+            plan.finish();
+            assertThat(groups(plan)).containsExactly("a:1", "b:1", "b:2", "c:0");
+        }
+    }
+
+    private static void writePartition(BinaryRowWriter writer, String value) {
+        writer.reset();
+        writer.writeString(0, BinaryString.fromString(value));
+        writer.complete();
+    }
+
     private static List<String> groups(PaimonCompactionBucketPlan plan) throws IOException {
         List<String> groups = new ArrayList<>();
         for (PaimonCompactionBucketPlan.Group group = plan.next(); group != null; group = plan.next()) {

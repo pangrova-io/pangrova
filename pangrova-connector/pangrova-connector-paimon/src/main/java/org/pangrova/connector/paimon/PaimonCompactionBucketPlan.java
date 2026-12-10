@@ -38,6 +38,10 @@ final class PaimonCompactionBucketPlan implements AutoCloseable {
     private byte[] previousPartition;
     private int previousBucket;
     private int previousTotalBuckets;
+    // Remember only one original row, detached from the SDK's reusable manifest buffers.
+    private BinaryRow lastAddedPartition;
+    private int lastAddedBucket;
+    private int lastAddedTotalBuckets;
 
     PaimonCompactionBucketPlan(int arity, CoreOptions options, String tempDir) throws Exception {
         this(arity, options, tempDir, false);
@@ -120,23 +124,32 @@ final class PaimonCompactionBucketPlan implements AutoCloseable {
         if (rows != null || partition.getFieldCount() != arity) {
             throw new IllegalStateException("Paimon bucket plan has already been sealed or its partition differs");
         }
-        // Preserve exactly the SDK BinaryRow identity, including nulls and
-        // non-string partition types. Never use path formatting as identity.
-        byte[] encoded = MemorySegmentUtils.copyToBytes(partition.getSegments(), partition.getOffset(),
-                partition.getSizeInBytes());
-        // The SDK buffer spills on its own and only reports an oversized single row, so its return
-        // value cannot report this budget; the accumulated metadata size is the honest bound.
-        bufferedBytes += (long) encoded.length + Integer.BYTES * (resolvedPostpone ? 2 : 1);
+        // Charge every original observation, even an adjacent duplicate which
+        // need not be written to the sort. This does not broaden the input budget.
+        int size = partition.getSizeInBytes();
+        bufferedBytes += (long) size + Integer.BYTES * (resolvedPostpone ? 2 : 1);
         if (bufferedBytes > budgetBytes) {
             throw new IOException("Paimon ordinary compaction bucket metadata exceeded its "
                     + budgetBytes + " byte sort budget");
         }
+        if (lastAddedPartition != null && lastAddedBucket == bucket && lastAddedTotalBuckets == totalBuckets
+                && lastAddedPartition.equals(partition)) {
+            return;
+        }
+        // Preserve exactly the SDK BinaryRow identity, including nulls and
+        // non-string partition types. Never use path formatting as identity.
+        byte[] encoded = MemorySegmentUtils.copyToBytes(partition.getSegments(), partition.getOffset(), size);
         sort.write(resolvedPostpone ? GenericRow.of(encoded, bucket, totalBuckets) : GenericRow.of(encoded, bucket));
+        if (lastAddedPartition == null) lastAddedPartition = new BinaryRow(arity);
+        lastAddedPartition.pointTo(MemorySegment.wrap(encoded), 0, encoded.length);
+        lastAddedBucket = bucket;
+        lastAddedTotalBuckets = totalBuckets;
     }
 
     void finish() throws IOException {
         if (rows != null) throw new IllegalStateException("Paimon bucket plan has already been sealed");
         rows = sort.sortedIterator();
+        lastAddedPartition = null;
     }
 
     Group next() throws IOException {
