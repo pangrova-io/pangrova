@@ -877,7 +877,9 @@ public class PaimonIssuedWorkerIntegrationTest {
                     assertThat(bound.taskRequest().getAttempt().getWorkerExecutionIdentity())
                             .isEqualTo(target.workerExecutionIdentity().toProto());
                     if (original.selection().parent().isPresent()) {
-                        assertThat(original.parent(new JdbcPaimonRetainedPublications(db)))
+                        // The store resolves the accepted publication inside the exact request envelope;
+                        // comparing the envelope itself would never match the handle's publication.
+                        assertThat(original.parent(new JdbcPaimonRetainedPublications(db)).accepted())
                                 .isEqualTo(original.selection().parent().orElseThrow());
                     }
                     return CompletableFuture.completedFuture(new DispatchResult(target.host(), task, null));
