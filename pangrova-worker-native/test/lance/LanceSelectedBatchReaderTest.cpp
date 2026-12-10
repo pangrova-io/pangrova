@@ -4,15 +4,28 @@
 #include "CanonicalTestPlan.h"
 #include "CanonicalTestAttempt.h"
 #include "engine/executor/driver/TaskExecutor.h"
+#include "command/resource/HandleRegistry.h"
+#include "command/StatusSerializer.h"
+#include "engine/velox/plan/ArtifactBuildOperator.h"
+#include "engine/velox/plan/VeloxPlanConverter.h"
+#include "engine/velox/runner/VeloxTaskRunner.h"
+#include "engine/resource/VerifiedTabularRangeReader.h"
+#include "engine/memory/ColumnarMemoryPool.h"
+#include "capabilities/artifact/TabularExportWriter.h"
+#include "capabilities/capability/NativeCapabilityCatalog.h"
+#include "capabilities/capability/FunctionContractEncoding.h"
 #include "engine/result/FlightResultServer.h"
 #include "engine/shuffle/ShuffleTicketKeys.h"
 #include "engine/shuffle/TicketSigner.h"
 #include "velox/expression/FunctionRegistrySnapshot.h"
 #include <arrow/flight/client.h>
+#include <arrow/io/memory.h>
+#include <arrow/ipc/reader.h>
 
 #include <atomic>
 #include <map>
 #include <span>
+#include <thread>
 #include <string_view>
 
 namespace pangrova::lance::test {
@@ -122,6 +135,178 @@ class CapturedFixtureReader final : public ScopedObjectVersionReader {
   const FixtureMember member_;
   const std::shared_ptr<std::atomic_uint64_t> closed_;
 };
+
+// Same actual selected reader, Native converter, worker task and ordered
+// artifact sink. The positive local output receipt is intentionally not a
+// synthetic PG generation publication or a client authorization.
+void verifyOrderedMaterializationReceipt(const std::vector<split::SplitConfig>& originalSplits,
+    const substrait::ReadRel& originalRead, const std::filesystem::path& directory,
+    const std::string& tenant, const std::shared_ptr<facebook::velox::memory::MemoryPool>& pool) {
+  using namespace pangrova::velox;
+  ASSERT_EQ(originalSplits.size(), 1);
+  constexpr uint64_t budget = 8 * 1024 * 1024;
+  const std::string page = "selected-materialization-" + std::to_string(::getpid());
+  const auto objectRoot = (directory / "materialized-objects").string();
+  const auto scratch = (directory / "materialized-scratch").string();
+
+  auto context = std::make_shared<ArtifactBuildTaskContext>();
+  context->job_id = "selected-materialization-job";
+  context->page_id = page;
+  context->fencing_token = 23;
+  context->scratch_directory = scratch;
+  context->max_input_bytes = 256 * 1024 * 1024;
+  context->max_object_store_read_bytes = budget;
+  context->max_object_store_write_bytes = budget;
+  context->max_spill_bytes = budget;
+  context->report_state = std::make_shared<artifact::ArtifactWorkReportState>();
+  context->read_budget = std::make_shared<TaskObjectReadBudget>(budget);
+  context->deadline_epoch_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count() + 60'000;
+
+  substrait::Plan plan;
+  auto* relation = plan.add_relations()->mutable_root()->mutable_input()->mutable_extension_single();
+  auto* read = relation->mutable_input()->mutable_read();
+  *read = originalRead;
+  read->mutable_base_schema()->mutable_struct_()->set_nullability(substrait::Type::NULLABILITY_REQUIRED);
+  RelationDetailEnvelope envelope;
+  envelope.set_schema_version(1);
+  auto* build = envelope.mutable_artifact_build();
+  build->set_plan_node_id("selected-materialization");
+  build->set_report_schema_version(2);
+  *build->mutable_invocation()->mutable_capability() = capability::tabularExportDescriptor().ref();
+  for (const auto& name : {"name", "id", "position"}) build->add_input_fields(name);
+  relation->mutable_detail()->PackFrom(envelope);
+
+  OperatorBinding binding;
+  binding.set_plan_node_id(build->plan_node_id());
+  *binding.mutable_capability() = capability::tabularExportDescriptor().ref();
+  auto* policy = binding.mutable_execution_policy();
+  policy->set_coverage_policy(COVERAGE_POLICY_REQUIRE_COMPLETE);
+  policy->set_fallback_policy(FALLBACK_POLICY_FORBID);
+  policy->set_retry_class(RETRY_CLASS_IDEMPOTENT);
+  policy->set_idempotency_key(context->job_id + ":" + page + ":generation-1");
+  auto* output = binding.mutable_output_artifact();
+  output->set_artifact_id("selected-dataset-fixture");
+  output->set_artifact_type("TABULAR_EXPORT");
+  output->set_generation("1");
+  output->set_source_id(originalSplits.front().table_name);
+  output->set_source_snapshot(originalSplits.front().source_snapshot);
+  output->set_staging_uri(objectRoot);
+  *output->mutable_format() = capability::tabularExportFormat();
+  output->set_work_kind(ARTIFACT_WORK_KIND_RELATIONAL_PARTITION);
+  output->set_work_unit_id(page);
+  output->set_output_scope_id(page);
+  output->set_idempotency_key(policy->idempotency_key());
+  output->set_publication_fencing_token(context->fencing_token);
+  output->set_empty_partition_policy(ARTIFACT_EMPTY_PARTITION_POLICY_ALLOW_ZERO_ROWS);
+  output->set_tabular_output_cohort(TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1);
+  output->set_include_tabular_arrow_schema_ipc(true);
+  auto* frozen = output->mutable_tabular_output_schema();
+  *frozen = read->base_schema();
+  frozen->set_names(2, "position");
+  auto* authority = output->mutable_storage_authority();
+  authority->set_root_uri(objectRoot);
+  authority->mutable_catalog()->set_catalog_name("local-materialization-fixture");
+  ObjectStoreExecutionBinding localStorage;
+  *localStorage.mutable_catalog() = authority->catalog();
+  localStorage.set_tenant_id(tenant);
+  localStorage.set_warehouse_uri(directory.string());
+  context->storage_binding = localStorage.SerializeAsString();
+
+  const auto wire = pangrova::test::canonicalTestPlan(plan).SerializeAsString();
+  auto registry = exec::FunctionRegistrySnapshot::capture();
+  VeloxPlanConverter converter(registry);
+  auto converted = converter.convert({wire.begin(), wire.end()}, originalSplits,
+      {{binding.plan_node_id(), binding}}, context);
+  ASSERT_TRUE(converted);
+  ASSERT_EQ(converter.scanNodeSplitOverrides().size(), 1);
+  VeloxTaskRunnerConfig runnerConfig;
+  runnerConfig.function_registry = registry;
+  runnerConfig.canonical_output_schema =
+      std::make_shared<const substrait::NamedStruct>(converter.canonicalOutputSchema());
+  runnerConfig.serde_schema_bindings = converter.serdeSchemaBindings();
+  runnerConfig.query_id = context->job_id;
+  runnerConfig.task_id = page;
+  runnerConfig.max_drivers = 1;
+  runnerConfig.max_split_preload_per_driver = 0;
+  runnerConfig.max_memory_bytes = static_cast<int64_t>(context->max_input_bytes);
+  runnerConfig.deadline_epoch_ms = context->deadline_epoch_ms;
+  runnerConfig.tenant_id = tenant;
+  runnerConfig.selected_lance_task = std::make_shared<SelectedLanceTaskFactory>(
+      context->read_budget, tenant, static_cast<uint64_t>(context->deadline_epoch_ms),
+      runnerConfig.max_memory_bytes, 1);
+  auto runner = std::make_shared<VeloxTaskRunner>(runnerConfig, converted, nullptr, nullptr,
+      converter.scanNodeSplitOverrides());
+  runner->start(originalSplits);
+  auto completed = runner->startAsync();
+  const auto successful = std::move(completed).get();
+  const auto receipt = context->report_state->snapshot();
+  const auto actualRead = context->read_budget->snapshot();
+  context->read_budget->stopAndDrain();
+  runner->releaseTaskAndWaitForDeletion();
+  EXPECT_TRUE(successful);
+  ASSERT_TRUE(receipt.has_value());
+  EXPECT_GT(actualRead.metadata_calls, 0);
+  EXPECT_GT(actualRead.payload_calls, 0);
+  EXPECT_EQ(actualRead.requested_bytes, actualRead.returned_bytes);
+  EXPECT_EQ(receipt->job_id(), context->job_id);
+  EXPECT_EQ(receipt->page_id(), page);
+  EXPECT_EQ(receipt->fencing_token(), context->fencing_token);
+  EXPECT_EQ(receipt->source_id(), output->source_id());
+  EXPECT_EQ(receipt->source_snapshot(), output->source_snapshot());
+  EXPECT_EQ(receipt->tabular_output_schema_sha256(), capability::functionContractDigest(*frozen));
+  EXPECT_EQ(receipt->tabular_arrow_schema_ipc_sha256(), checksum(receipt->tabular_arrow_schema_ipc()).digest());
+  auto unsignedReport = *receipt;
+  unsignedReport.clear_report_checksum();
+  EXPECT_EQ(receipt->report_checksum().SerializeAsString(),
+      checksum(unsignedReport.SerializeAsString()).SerializeAsString());
+
+  auto schemaInput = std::make_shared<arrow::io::BufferReader>(
+      arrow::Buffer::FromString(receipt->tabular_arrow_schema_ipc()));
+  auto schemaReader = arrow::ipc::RecordBatchStreamReader::Open(schemaInput);
+  ASSERT_TRUE(schemaReader.ok()) << schemaReader.status();
+  EXPECT_EQ((*schemaReader)->schema()->field_names(),
+      (std::vector<std::string>{"name", "id", "position"}));
+  auto schemaEof = (*schemaReader)->Next();
+  ASSERT_TRUE(schemaEof.ok());
+  EXPECT_FALSE(*schemaEof);
+
+  ASSERT_EQ(receipt->outputs_size(), 1);
+  const auto& stored = receipt->outputs(0);
+  EXPECT_EQ(stored.source_object_id(), page);
+  EXPECT_EQ(stored.scope(), ARTIFACT_OBJECT_SCOPE_WORK_UNIT);
+  EXPECT_EQ(stored.object_role(), "TABULAR_DATA");
+  EXPECT_EQ(stored.ordinal(), 0);
+  ASSERT_EQ(stored.row_count(), 3);
+  ASSERT_EQ(std::filesystem::file_size(stored.opaque_uri()), stored.size_bytes());
+  EXPECT_EQ(receipt->usage().object_store_write_bytes(), stored.size_bytes());
+  EXPECT_EQ(stored.checksum().SerializeAsString(), checksum(*capture(stored.opaque_uri())).SerializeAsString());
+
+  // Actual Native training-range reader used by the client supply operator.
+  // Reopen the returned immutable ordered object, not the original source,
+  // select the exact nonzero range and reorder columns.
+  auto allocator = std::make_shared<pangrova::memory::ColumnarMemoryPool>(pool);
+  const auto physical = artifact::tabularExportPhysicalSchema(
+      ROW({"name", "id", "position"}, {VARCHAR(), BIGINT(), BIGINT()}), pool.get());
+  auto reopened = VerifiedTabularRangeReader::open(
+      {{stored.opaque_uri(), stored.size_bytes(), stored.checksum().digest(), stored.row_count(), 1, 3}},
+      physical, {"id", "position", "name"}, 2, budget, budget, allocator.get(), [] { return false; });
+  ASSERT_TRUE(reopened.ok()) << reopened.status();
+  int64_t expected = 2;
+  for (;;) {
+    auto batch = (*reopened)->next(1);
+    ASSERT_TRUE(batch.ok()) << batch.status();
+    if (!*batch) break;
+    ASSERT_EQ((*batch)->num_rows(), 1);
+    ASSERT_EQ((*batch)->schema()->field_names(), (std::vector<std::string>{"id", "position", "name"}));
+    EXPECT_EQ(std::static_pointer_cast<arrow::Int64Array>((*batch)->column(0))->Value(0), expected);
+    EXPECT_EQ(std::static_pointer_cast<arrow::Int64Array>((*batch)->column(1))->Value(0), expected - 1);
+    EXPECT_EQ(std::static_pointer_cast<arrow::StringArray>((*batch)->column(2))->GetString(0),
+        "row_" + std::to_string(expected));
+    ++expected;
+  }
+  EXPECT_EQ(expected, 4);
+}
 
 class LanceSelectedBatchReaderTest : public LanceDatasetTestFixture {};
 
@@ -242,6 +427,10 @@ TEST_F(LanceSelectedBatchReaderTest, ImportsOriginalRowsInFrozenOrderAndOwnsBuff
   config.owner_id = "coordinator";
   config.owner_incarnation = "selected-fixture";
   config.owner_fencing_token = 1;
+  config.plan_epoch = 1;
+  config.attempt_id = 1;
+  config.fencing_token = 1;
+  config.control_epoch = 1;
   config.deadline_epoch_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
       std::chrono::system_clock::now().time_since_epoch()).count() + 60'000;
   config.resource_limit.max_threads = 1;
@@ -249,6 +438,7 @@ TEST_F(LanceSelectedBatchReaderTest, ImportsOriginalRowsInFrozenOrderAndOwnsBuff
   config.resource_limit.max_object_store_read_bytes = 2 * 1024 * 1024;
   config.resource_limit.max_shuffle_buffer_bytes = 1024 * 1024;
   config.queue_poll_timeout = 10ms;
+  config.task_type = static_cast<int32_t>(TASK_KIND_READ);
   config.is_result_task = true;
   pangrova::test::bindTestAttempt(config);
   ExecutionCallbackContext admitted;
@@ -304,11 +494,20 @@ TEST_F(LanceSelectedBatchReaderTest, ImportsOriginalRowsInFrozenOrderAndOwnsBuff
   keys.set(key, "");
   server->start();
   auto cleanup = folly::makeGuard([&] { server->stop(); keys.set(previous, previousOld); });
-  pangrova::executor::TaskExecutor executor(config);
+  auto executor = std::make_shared<pangrova::executor::TaskExecutor>(config);
+  // The actual Worker registry reports transport success only for the original
+  // executor. A direct unregistered runner would not exercise that receipt.
+  auto& handles = pangrova::jni::HandleRegistry::instance();
+  int64_t handle = handles.create(executor);
+  auto releaseOwnedHandle = folly::makeGuard([&] {
+    if (!handle) return;
+    try { handles.release(handle); }
+    catch (const std::exception& failure) { ADD_FAILURE() << failure.what(); }
+  });
   auto ready = std::make_shared<std::promise<void>>();
   auto readiness = ready->get_future();
-  executor.start([ready] { ready->set_value(); });
-  ASSERT_EQ(readiness.wait_for(20s), std::future_status::ready) << executor.errorMessage();
+  executor->start([ready] { ready->set_value(); });
+  ASSERT_EQ(readiness.wait_for(20s), std::future_status::ready) << executor->errorMessage();
   auto location = arrow::flight::Location::ForGrpcTcp("127.0.0.1", server->boundPort());
   ASSERT_TRUE(location.ok()) << location.status().ToString();
   auto client = arrow::flight::FlightClient::Connect(*location);
@@ -330,10 +529,12 @@ TEST_F(LanceSelectedBatchReaderTest, ImportsOriginalRowsInFrozenOrderAndOwnsBuff
   ASSERT_TRUE(stream.ok()) << stream.status().ToString();
   auto reader = std::move(*stream);
   int64_t expected = 1;
+  uint64_t clientBatches = 0;
   while (true) {
     auto chunk = reader->Next();
     ASSERT_TRUE(chunk.ok()) << chunk.status().ToString();
     if (!chunk->data) break;
+    ++clientBatches;
     ASSERT_EQ(chunk->data->num_columns(), 3);
     EXPECT_EQ(chunk->data->schema()->field(0)->name(), "name");
     EXPECT_EQ(chunk->data->schema()->field(1)->name(), "id");
@@ -353,13 +554,48 @@ TEST_F(LanceSelectedBatchReaderTest, ImportsOriginalRowsInFrozenOrderAndOwnsBuff
   EXPECT_EQ(expected, 4);
   reader.reset();
   client->reset();
-  executor.release();
+  // The stream's true server-side Close publishes the native delivery
+  // receipt after committed producer EOF and transport completion. Wait for
+  // that real callback and drain, then serialize through the original registry
+  // release receipt path while the exact executor is still owned.
+  const auto deliveryDeadline = std::chrono::steady_clock::now() + 5s;
+  while (std::chrono::steady_clock::now() < deliveryDeadline) {
+    auto* runner = executor->veloxTaskRunner();
+    if (executor->state() == pangrova::executor::ExecutorState::FINISHED &&
+        runner && runner->resultDrainEvidence().drained()) break;
+    if (executor->state() == pangrova::executor::ExecutorState::FAILED) break;
+    std::this_thread::sleep_for(1ms);
+  }
+  ASSERT_EQ(executor->state(), pangrova::executor::ExecutorState::FINISHED) << executor->errorMessage();
+  ASSERT_NE(executor->veloxTaskRunner(), nullptr);
+  ASSERT_TRUE(executor->veloxTaskRunner()->resultDrainEvidence().drained());
+  TaskReport terminalReceipt;
+  handles.release(handle, [&](pangrova::executor::TaskExecutor& drained) {
+    EXPECT_EQ(&drained, executor.get());
+    EXPECT_TRUE(drained.isExecutionReleased());
+    const auto wire = pangrova::jni::serializeTaskStatus(drained);
+    ASSERT_TRUE(terminalReceipt.ParseFromArray(wire.data(), static_cast<int>(wire.size())));
+  });
+  handle = 0;
+  EXPECT_EQ(terminalReceipt.state(), TASK_STATE_FINISHED);
+  EXPECT_EQ(terminalReceipt.report_origin(), TASK_REPORT_ORIGIN_NATIVE);
+  EXPECT_EQ(terminalReceipt.execution_drain_state(), EXECUTION_DRAIN_STATE_NATIVE_OWNER_RELEASED);
+  EXPECT_EQ(terminalReceipt.attempt().SerializeAsString(), admitted.attempt().SerializeAsString());
+  ASSERT_TRUE(terminalReceipt.has_native_result_delivery());
+  const auto& delivery = terminalReceipt.native_result_delivery();
+  ASSERT_GT(clientBatches, 0);
+  EXPECT_EQ(delivery.payload_batches(), clientBatches);
+  ASSERT_TRUE(delivery.has_first_payload_nanos());
+  EXPECT_LE(delivery.first_payload_nanos(), delivery.producer_eof_nanos());
+  EXPECT_LE(delivery.producer_eof_nanos(), delivery.transport_complete_nanos());
   EXPECT_EQ(closed->load(), 6);
-  const auto stats = executor.objectReadStats();
+  const auto stats = executor->objectReadStats();
   ASSERT_TRUE(stats.has_value());
   EXPECT_GT(stats->metadata_calls(), 0);
   EXPECT_GT(stats->payload_calls(), 0);
   EXPECT_EQ(stats->requested_bytes(), stats->returned_bytes());
+  verifyOrderedMaterializationReceipt(config.splits, *read, tmpDir_, config.tenant_id, pool_);
+  EXPECT_EQ(closed->load(), 8);
 }
 
 }  // namespace

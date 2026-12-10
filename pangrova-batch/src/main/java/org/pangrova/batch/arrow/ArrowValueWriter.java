@@ -2,6 +2,7 @@ package org.pangrova.batch.arrow;
 
 import org.apache.arrow.vector.FieldVector;
 import org.apache.arrow.vector.complex.StructVector;
+import org.apache.arrow.vector.complex.ListVector;
 import org.pangrova.common.api.annotation.Internal;
 
 import java.util.List;
@@ -12,10 +13,15 @@ import java.util.Objects;
 public final class ArrowValueWriter {
     private ArrowValueWriter() {}
 
-    /** Binds scalar or ordered struct values to their exact declared field layout. */
+    /**
+     * Binds scalar, ordered struct and ordered collection values to their
+     * declared field layout. Nested rows are ordered lists; MAP entries use
+     * the original two-field struct, with the declared required key.
+     */
     public static ArrowScalarWriter.Writer forVector(FieldVector vector) {
         Objects.requireNonNull(vector, "Owned Arrow vector");
         if (vector instanceof StructVector struct) return structWriter(struct);
+        if (vector instanceof ListVector list) return collectionWriter(list);
         return ArrowScalarWriter.forVector(vector);
     }
 
@@ -37,6 +43,25 @@ public final class ArrowValueWriter {
                 }
                 struct.setIndexDefined(row);
                 for (int i = 0; i < writers.size(); i++) writers.get(i).write(row, fields.get(i));
+            }
+        };
+    }
+
+    private static ArrowScalarWriter.Writer collectionWriter(ListVector list) {
+        var child = forVector(list.getDataVector());
+        return (row, value) -> {
+            if (value == null) {
+                if (!list.getField().isNullable()) {
+                    throw new IllegalArgumentException("Required Arrow collection cannot be null: " + list.getName());
+                }
+                list.setNull(row);
+            } else {
+                var elements = (List<?>) value;
+                int offset = list.startNewValue(row);
+                for (int i = 0; i < elements.size(); i++) {
+                    child.write(Math.addExact(offset, i), elements.get(i));
+                }
+                list.endValue(row, elements.size());
             }
         };
     }

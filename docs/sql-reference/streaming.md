@@ -65,7 +65,10 @@ partition specifications remain unsupported. Before-image scans also validate
 each surviving row against its declared identity partition; inconsistent
 existing data requires an explicit repair before mutation. Capture complete
 before and after images. Each before-image must identify exactly one visible
-row, including changes from earlier events in the same range. Use a single source partition to preserve that event order.
+row, including changes from earlier events in the same range. Values in the
+supported INTEGER and BIGINT image columns are compared in the exact target
+integer domain; fractional or out-of-domain values are not silently narrowed.
+Use a single source partition to preserve that event order.
 The connector rejects a mutation scan above 1,024 files, 100,000 records, or
 64 MiB of file data. The ordered CDC range has a 16 MiB payload limit and at most 10,000 offsets.
 Append-only Iceberg streams continue to use the append sink.

@@ -94,6 +94,18 @@ class CdcKafkaPreparedSdkRecoveryIntegrationTest extends ContainerTestBase {
                 (PGSimpleDataSource) MigratedPostgres.create(), directory, produceMerge(KAFKA.getBootstrapServers()));
     }
 
+    @Test
+    void localPaimonMergeNormalizesExactCanalIntegerImages(@TempDir Path directory) throws Exception {
+        CdcPreparedSdkRecoveryIntegrationTest.verifyLocalExactMerge((PGSimpleDataSource) MigratedPostgres.create(),
+                directory, produceExactMerge(KAFKA.getBootstrapServers()));
+    }
+
+    @Test
+    void localIcebergMergeNormalizesExactCanalIntegerImages(@TempDir Path directory) throws Exception {
+        CdcPreparedSdkRecoveryIntegrationTest.verifyLocalIcebergExactMerge(
+                (PGSimpleDataSource) MigratedPostgres.create(), directory, produceExactMerge(KAFKA.getBootstrapServers()));
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void recoverIcebergCommittedKafkaMergeAfterOriginalWorkerReleasesCatalog(boolean published, @TempDir Path directory)
@@ -107,6 +119,14 @@ class CdcKafkaPreparedSdkRecoveryIntegrationTest extends ContainerTestBase {
     }
 
     static Map<String, String> produceMerge(String bootstrap) throws Exception {
+        return produceMerge(bootstrap, false);
+    }
+
+    static Map<String, String> produceExactMerge(String bootstrap) throws Exception {
+        return produceMerge(bootstrap, true);
+    }
+
+    private static Map<String, String> produceMerge(String bootstrap, boolean exactNumerics) throws Exception {
         String topic = "cdc-worker-recovery-" + UUID.randomUUID();
         try (var admin = AdminClient.create(Map.of("bootstrap.servers", bootstrap))) {
             admin.createTopics(List.of(new NewTopic(topic, 1, (short) 1))).all().get(30, TimeUnit.SECONDS);
@@ -117,18 +137,32 @@ class CdcKafkaPreparedSdkRecoveryIntegrationTest extends ContainerTestBase {
                 "value.serializer", ByteArraySerializer.class.getName()))) {
             producer.initTransactions();
             producer.beginTransaction();
-            send(producer, topic, (byte) 1, """
-                    {"type":"UPDATE","database":"raw","table":"events","es":1700000000000,
-                     "data":[{"id":1,"region":"q","value":9}],"old":[{"region":"x","value":4}]}
-                    """);
-            send(producer, topic, (byte) 2, """
-                    {"type":"DELETE","database":"raw","table":"events","es":1700000001000,
-                     "data":[{"id":2,"region":"x","value":8}]}
-                    """);
+            if (exactNumerics) {
+                send(producer, topic, (byte) 3, exactFixture("insert"));
+                send(producer, topic, (byte) 3, exactFixture("update"));
+            } else {
+                send(producer, topic, (byte) 1, """
+                        {"type":"UPDATE","database":"raw","table":"events","es":1700000000000,
+                         "data":[{"id":1,"region":"q","value":9}],"old":[{"region":"x","value":4}]}
+                        """);
+                send(producer, topic, (byte) 2, """
+                        {"type":"DELETE","database":"raw","table":"events","es":1700000001000,
+                         "data":[{"id":2,"region":"x","value":8}]}
+                        """);
+            }
             producer.commitTransaction();
         }
         return Map.of("bootstrap.servers", bootstrap, "topic", topic, "auto.offset.reset", "earliest",
                 "max.poll.records", "1");
+    }
+
+    // Generated with released Canal 1.1.8 FlatMessage's binary REAL/DOUBLE string representation.
+    private static String exactFixture(String change) throws java.io.IOException {
+        String path = "/cdc/canal-merge-exact-" + change + ".json";
+        try (var bytes = java.util.Objects.requireNonNull(
+                CdcKafkaPreparedSdkRecoveryIntegrationTest.class.getResourceAsStream(path))) {
+            return new String(bytes.readAllBytes(), StandardCharsets.UTF_8);
+        }
     }
 
     private static void send(KafkaProducer<byte[], byte[]> producer, String topic, byte key, String value)

@@ -1539,7 +1539,8 @@ mod tests {
         const BUDGET: usize = 8 * 1024 * 1024;
         let fixture = OrdinaryWriterFixture::new();
         let first = fixture.prepare("compact-parent", LanceWriteOperation::Create, None,
-            &[&[10, 20], &[30, 40], &[50, 60], &[70, 80], &[90, 100], &[110, 120]]);
+            &[&[10, 20], &[30, 40], &[50, 60], &[70, 80], &[90, 100], &[110, 120],
+                &[1000, 1010, 1020, 1030, 1040, 1050, 1060, 1070, 1080, 1090, 1100, 1110]]);
         let original = fixture.snapshot(&first);
         let parent = first.candidate.as_ref().unwrap();
         let parent_rows = fixture.rows_at(parent);
@@ -1621,7 +1622,7 @@ mod tests {
             let deleted = persist(&fixture, parent, deletion).await;
             let actual = managed::open(&fixture.storage, &deleted).await.unwrap();
             let base = actual.manifest().clone();
-            assert_eq!(base.fragments.len(), 5);
+            assert_eq!(base.fragments.len(), 6);
             assert_eq!(base.max_fragment_id(), original.max_fragment_id());
             assert!(base.fragments.iter().any(|fragment| fragment.deletion_file.as_ref().is_some_and(|file| file.is_inline())));
             drop(actual);
@@ -1689,6 +1690,7 @@ mod tests {
             let source = opened(&fixture, &deleted, &base).await;
             let plan = source.plan_ordinary_compaction(&options).await.unwrap();
             assert_eq!(plan.task_count(), receipts.len());
+            let durable_receipts = receipts.clone();
             let metadata = MetadataReadBudget::new(BUDGET as u64);
             let mut reopened_stages = Vec::new();
             for receipt in receipts {
@@ -1701,7 +1703,7 @@ mod tests {
             assert_eq!(prepared.manifest.version, deleted.version + 1);
             assert_eq!(prepared.manifest.next_row_id, base.next_row_id);
             let expected = managed_manifest_facts(&prepared.manifest).unwrap();
-            assert_eq!(expected.visible_rows, 9);
+            assert_eq!(expected.visible_rows, 21);
             assert!(prepared.manifest.fragments.len() < base.fragments.len());
             assert!(uploaded.iter().all(|path| expected.data_objects.contains(path)));
             let frozen = prepared.freeze_in_memory(BUDGET as u64).await.unwrap();
@@ -1710,7 +1712,43 @@ mod tests {
                 .freeze_in_memory(BUDGET as u64).await.unwrap();
             assert_eq!(replay.transaction_bytes, frozen.transaction_bytes);
             assert_eq!(replay.manifest_bytes, frozen.manifest_bytes);
+            drop(replay);
+            let manifest_hash = frozen.candidate_manifest_sha256;
+            let transaction_hash = frozen.transaction_sha256;
+            let transaction_path = format!("_transactions/{}", frozen.transaction_file);
             let compacted = persist(&fixture, &deleted, frozen).await;
+            // Independently reopened final observation: the original producing
+            // SDK admission, its decoded groups, and its candidate have retired.
+            drop(reopened_stages);
+            drop(plan);
+            drop(source);
+            let observer = opened(&fixture, &deleted, &base).await;
+            let observed_plan = observer.plan_ordinary_compaction(&options).await.unwrap();
+            let metadata = MetadataReadBudget::new(BUDGET as u64);
+            let mut observed_stages = Vec::new();
+            for receipt in durable_receipts {
+                observed_stages.push(observer.reopen_ordinary_compaction_stage(
+                    &observed_plan, receipt, &metadata).await.unwrap());
+            }
+            let observation = observer.observe_ordinary_compaction(&observed_plan, &observed_stages,
+                &"b".repeat(64), transaction_id, base.timestamp_nanos + 1,
+                exact(compacted.manifest_relative_path.clone()).await, manifest_hash,
+                exact(transaction_path).await, transaction_hash).await.unwrap();
+            assert_eq!(observation.version, deleted.version + 1);
+            assert_eq!(observation.rows, 21);
+            assert_eq!(observation.retained.len(), 1);
+            assert_eq!(observation.manifest_sha256, manifest_hash);
+            assert_eq!(observation.transaction_sha256, transaction_hash);
+            assert_eq!(observation.source_manifest_sha256.as_slice(),
+                deleted.manifest_sha256.as_ref().unwrap().digest.as_slice());
+            assert_eq!(observation.schema_sha256, fixture.fence);
+            assert_eq!(observation.generated.iter().map(|m| m.relative_path.clone()).collect::<HashSet<_>>(), uploaded);
+            assert_eq!(observation.retained.iter().chain(&observation.generated)
+                    .map(|m| m.relative_path.clone()).collect::<HashSet<_>>(),
+                expected.data_objects.iter().cloned().collect::<HashSet<_>>());
+            for member in observation.retained.iter().chain(&observation.generated) {
+                assert_eq!(member.bytes, exact(member.relative_path.clone()).await.size());
+            }
             let reopened = managed::open(&fixture.storage, &compacted).await.unwrap();
             assert_eq!(reopened.version_id(), deleted.version + 1);
             let transaction = reopened.read_transaction().await.unwrap().unwrap();

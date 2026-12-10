@@ -318,6 +318,11 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
             }
         }
 
+        /** Non-blocking idempotent stop request; the outer Worker must still join the Native child. */
+        public void cancel() {
+            prepared.stage().requestCancellation();
+        }
+
         @Override
         public void close() {
             try {

@@ -1,6 +1,8 @@
 package org.pangrova.connector.iceberg.write;
 
 import org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.arrow.vector.complex.BaseRepeatedValueVector;
+import org.apache.arrow.vector.complex.MapVector;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
@@ -28,6 +30,9 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -49,6 +54,7 @@ final class IcebergCompactionArrowRows implements AutoCloseable {
     private final List<FileScanTask> tasks;
     private final Runnable active;
     private final InternalRecordWrapper internal;
+    private final boolean nestedKeys;
     private final SortKey projection;
     private final List<Type> types;
     private final List<Type> keyTypes;
@@ -58,7 +64,8 @@ final class IcebergCompactionArrowRows implements AutoCloseable {
     private long inputRows;
     private long outputRows;
     private IcebergCompactionRows.WholeFileInput source;
-    private Object[] pending;
+    private Pending pending;
+    private final Map<Type, GenericCell> genericCells = new HashMap<>();
 
     IcebergCompactionArrowRows(Table table, List<FileScanTask> tasks, SortOrder order,
             long expectedRows, NativeSortBudget budget, Runnable active) {
@@ -68,6 +75,9 @@ final class IcebergCompactionArrowRows implements AutoCloseable {
         this.active = active;
         SortOrder.checkCompatibility(order, schema);
         this.internal = new InternalRecordWrapper(schema.asStruct());
+        var topFields = schema.columns().stream().map(Types.NestedField::fieldId)
+                .collect(java.util.stream.Collectors.toSet());
+        this.nestedKeys = order.fields().stream().anyMatch(sort -> !topFields.contains(sort.sourceId()));
         this.projection = new SortKey(schema, order);
         this.types = schema.columns().stream().map(Types.NestedField::type).toList();
         var fields = new ArrayList<Field>();
@@ -118,6 +128,21 @@ final class IcebergCompactionArrowRows implements AutoCloseable {
         if (depth > MAX_FIELD_DEPTH) {
             throw new UnsupportedOperationException("Iceberg Native sort field exceeds the canonical Arrow depth");
         }
+        if (type.isListType()) {
+            var list = type.asListType();
+            var element = wireField(BaseRepeatedValueVector.DATA_VECTOR_NAME, list.isElementOptional(),
+                    list.elementType(), depth + 1);
+            return new Field(name, new FieldType(nullable, ArrowType.List.INSTANCE, null), List.of(element));
+        }
+        if (type.isMapType()) {
+            var map = type.asMapType();
+            // Arrow MAP entries have the canonical non-null struct and key.
+            var key = wireField(MapVector.KEY_NAME, false, map.keyType(), depth + 1);
+            var value = wireField(MapVector.VALUE_NAME, map.isValueOptional(), map.valueType(), depth + 1);
+            var entry = new Field(MapVector.DATA_VECTOR_NAME, FieldType.notNullable(ArrowType.Struct.INSTANCE),
+                    List.of(key, value));
+            return new Field(name, new FieldType(nullable, new ArrowType.Map(false), null), List.of(entry));
+        }
         if (type.isStructType()) {
             var children = new ArrayList<Field>();
             for (var child : type.asStructType().fields()) {
@@ -159,17 +184,15 @@ final class IcebergCompactionArrowRows implements AutoCloseable {
         while (rows < layout.maxBatchRows()) {
             if (pending == null) pending = readNext();
             if (pending == null) break;
-            long size = rowSize(pending);
-            if (size > layout.maxBatchBytes()) {
-                throw new IllegalArgumentException("Iceberg physical row exceeds its original Arrow batch allowance");
-            }
+            long size = pending.bytes();
             if (size > layout.maxBatchBytes() - bytes) break;
             if (rows == 0) {
                 batch.getFieldVectors().forEach(vector -> vector.setInitialCapacity(
                         Math.min(256, layout.maxBatchRows())));
                 batch.allocateNew();
             }
-            for (int i = 0; i < pending.length; i++) writers.get(i).write(rows, pending[i]);
+            var values = pending.values();
+            for (int i = 0; i < values.length; i++) writers.get(i).write(rows, values[i]);
             pending = null;
             rows++;
             bytes += size;
@@ -183,7 +206,7 @@ final class IcebergCompactionArrowRows implements AutoCloseable {
         return rows > 0;
     }
 
-    private Object[] readNext() {
+    private Pending readNext() {
         try {
             while (source != null || nextFile < tasks.size()) {
                 if (source == null) {
@@ -198,10 +221,10 @@ final class IcebergCompactionArrowRows implements AutoCloseable {
                 if (inputRows >= layout.expectedRows()) {
                     throw new IllegalStateException("Iceberg Arrow source exceeded its original group rows");
                 }
-                Object[] values = encode(row);
-                values[layout.stableOrdinal()] = inputRows;
+                var encoded = encode(row);
+                encoded.values()[layout.stableOrdinal()] = inputRows;
                 inputRows = Math.incrementExact(inputRows);
-                return values;
+                return encoded;
             }
             if (inputRows != layout.expectedRows()) {
                 throw new IllegalStateException("Iceberg Arrow source differs from its original group rows");
@@ -212,24 +235,91 @@ final class IcebergCompactionArrowRows implements AutoCloseable {
         }
     }
 
-    private Object[] encode(Record row) {
-        Object[] values = new Object[layout.schema().getFields().size()];
-        try {
-            projection.wrap(internal.wrap(row));
-            for (int i = 0; i < types.size(); i++) {
-                values[i] = wireValue(types.get(i), internal.get(i, Object.class), false);
+    private record Pending(Object[] values, long bytes) {}
+
+    /** Admit variable descendants before making a detached Java copy. */
+    private static final class RowBudget {
+        private final long limit;
+        private long bytes;
+
+        RowBudget(long base, long limit) {
+            this.limit = limit;
+            charge(base);
+        }
+
+        void charge(long amount) {
+            if (amount < 0 || amount > limit - bytes) {
+                throw new IllegalArgumentException("Iceberg physical row exceeds its original Arrow batch allowance");
             }
-            for (int i = 0; i < keyTypes.size(); i++) {
-                values[types.size() + i] = wireValue(keyTypes.get(i), projection.get(i, Object.class), true);
-            }
-            return values;
-        } finally {
-            for (int i = 0; i < keyTypes.size(); i++) projection.set(i, null);
-            internal.wrap(null);
+            bytes += amount;
         }
     }
 
-    private static Object wireValue(Type type, Object value, boolean key) {
+    /** Reuses the official SDK generic-to-internal scalar conversion for collection elements. */
+    private static final class GenericCell {
+        private final GenericRecord record;
+        private final InternalRecordWrapper wrapper;
+        private final long cells;
+
+        GenericCell(Type type) {
+            var schema = Types.StructType.of(Types.NestedField.optional(1, "value", type));
+            record = GenericRecord.create(schema);
+            wrapper = new InternalRecordWrapper(schema);
+            cells = IcebergCompactionArrowRows.cells(wireField("value", true, type));
+        }
+    }
+
+    private GenericCell genericCell(Type type) {
+        return genericCells.computeIfAbsent(type, GenericCell::new);
+    }
+
+    private Object wireGeneric(Type type, Object value, RowBudget budget) {
+        if (value == null) return null;
+        if (type.isStructType()) {
+            var struct = (StructLike) value;
+            var fields = type.asStructType().fields();
+            var result = new ArrayList<Object>(fields.size());
+            for (int i = 0; i < fields.size(); i++) {
+                result.add(wireGeneric(fields.get(i).type(), struct.get(i, Object.class), budget));
+            }
+            return result;
+        }
+        if (type.isListType() || type.isMapType()) return wireValue(type, value, false, budget);
+        var cell = genericCell(type);
+        cell.record.set(0, value);
+        try {
+            return wireValue(type, cell.wrapper.wrap(cell.record).get(0, Object.class), false, budget);
+        } finally {
+            cell.wrapper.wrap(null);
+            cell.record.set(0, null);
+        }
+    }
+
+    private Pending encode(Record row) {
+        Object[] values = new Object[layout.schema().getFields().size()];
+        var budget = new RowBudget(rowBytes, layout.maxBatchBytes());
+        // The SDK captures nested wrappers in its converters. Scope those to
+        // this row when a key actually traverses a nested struct, rather than
+        // retaining a prior nested row inside a cached converter.
+        var keyRow = nestedKeys ? new InternalRecordWrapper(schema.asStruct()) : internal;
+        try {
+            projection.wrap(keyRow.wrap(row));
+            for (int i = 0; i < types.size(); i++) {
+                var type = types.get(i);
+                values[i] = type.isStructType() ? wireGeneric(type, row.get(i), budget)
+                        : wireValue(type, keyRow.get(i, Object.class), false, budget);
+            }
+            for (int i = 0; i < keyTypes.size(); i++) {
+                values[types.size() + i] = wireValue(keyTypes.get(i), projection.get(i, Object.class), true, budget);
+            }
+            return new Pending(values, budget.bytes);
+        } finally {
+            for (int i = 0; i < keyTypes.size(); i++) projection.set(i, null);
+            keyRow.wrap(null);
+        }
+    }
+
+    private Object wireValue(Type type, Object value, boolean key, RowBudget budget) {
         if (value == null) return null;
         return switch (type.typeId()) {
             case FLOAT -> {
@@ -240,18 +330,37 @@ final class IcebergCompactionArrowRows implements AutoCloseable {
                 long bits = key ? Double.doubleToLongBits((Double) value) : Double.doubleToRawLongBits((Double) value);
                 yield key && bits < 0 ? bits ^ Long.MAX_VALUE : bits;
             }
-            case STRUCT -> {
-                var struct = (StructLike) value;
-                var fields = type.asStructType().fields();
-                var result = new ArrayList<Object>(fields.size());
-                for (int i = 0; i < fields.size(); i++) {
-                    result.add(wireValue(fields.get(i).type(), struct.get(i, Object.class), false));
+            case LIST -> {
+                var elementType = type.asListType().elementType();
+                var elements = (List<?>) value;
+                budget.charge(Math.multiplyExact(Math.multiplyExact(CELL_OVERHEAD,
+                        genericCell(elementType).cells), elements.size()));
+                var result = new ArrayList<Object>(elements.size());
+                for (Object element : elements) result.add(wireGeneric(elementType, element, budget));
+                yield result;
+            }
+            case MAP -> {
+                var map = type.asMapType();
+                var entries = (Map<?, ?>) value;
+                long entryCells = Math.addExact(1L, Math.addExact(genericCell(map.keyType()).cells,
+                        genericCell(map.valueType()).cells));
+                budget.charge(Math.multiplyExact(Math.multiplyExact(CELL_OVERHEAD, entryCells), entries.size()));
+                var result = new ArrayList<List<Object>>(entries.size());
+                for (var entry : entries.entrySet()) {
+                    result.add(Arrays.asList(wireGeneric(map.keyType(), entry.getKey(), budget),
+                            wireGeneric(map.valueType(), entry.getValue(), budget)));
                 }
                 yield result;
             }
-            case STRING -> value.toString();
+            case STRUCT -> throw new UnsupportedOperationException("Iceberg transformed sort key must be scalar");
+            case STRING -> {
+                var string = (CharSequence) value;
+                budget.charge(4L * string.length());
+                yield string.toString();
+            }
             case FIXED, BINARY -> {
                 var buffer = ((ByteBuffer) value).duplicate();
+                budget.charge(buffer.remaining());
                 byte[] detached = new byte[buffer.remaining()];
                 buffer.get(detached);
                 yield detached;
@@ -261,6 +370,7 @@ final class IcebergCompactionArrowRows implements AutoCloseable {
                 // Iceberg 1.12 compares UUID with Java's signed high and low
                 // halves. The sorted wire uses unsigned byte order, so flip
                 // each key half's sign bit; the payload stays canonical.
+                budget.charge(16);
                 long high = uuid.getMostSignificantBits();
                 long low = uuid.getLeastSignificantBits();
                 yield ByteBuffer.allocate(16).putLong(key ? high ^ Long.MIN_VALUE : high)
@@ -268,23 +378,6 @@ final class IcebergCompactionArrowRows implements AutoCloseable {
             }
             default -> value;
         };
-    }
-
-    private long rowSize(Object[] row) {
-        long bytes = rowBytes;
-        for (Object value : row) bytes = Math.addExact(bytes, variableBytes(value));
-        return bytes;
-    }
-
-    private static long variableBytes(Object value) {
-        if (value instanceof byte[] binary) return binary.length;
-        if (value instanceof String string) return 4L * string.length();
-        if (value instanceof List<?> fields) {
-            long bytes = 0;
-            for (Object field : fields) bytes = Math.addExact(bytes, variableBytes(field));
-            return bytes;
-        }
-        return 0;
     }
 
     /** Decodes sorted batches synchronously into the existing official rolling writer. */
@@ -318,6 +411,27 @@ final class IcebergCompactionArrowRows implements AutoCloseable {
     private static Object sdkValue(Type type, Object value) {
         if (value == null) return null;
         return switch (type.typeId()) {
+            case LIST -> {
+                var elements = (List<?>) value;
+                var result = new ArrayList<Object>(elements.size());
+                for (Object element : elements) result.add(sdkValue(type.asListType().elementType(), element));
+                yield result;
+            }
+            case MAP -> {
+                var map = type.asMapType();
+                var entries = (Map<?, ?>) value;
+                var result = new LinkedHashMap<Object, Object>();
+                var binaryKeys = new java.util.HashSet<ByteBuffer>();
+                for (var entry : entries.entrySet()) {
+                    Object key = sdkValue(map.keyType(), entry.getKey());
+                    if (key == null || result.containsKey(key)
+                            || key instanceof byte[] bytes && !binaryKeys.add(ByteBuffer.wrap(bytes))) {
+                        throw new IllegalStateException("Iceberg Native output MAP keys must be non-null and unique");
+                    }
+                    result.put(key, sdkValue(map.valueType(), entry.getValue()));
+                }
+                yield result;
+            }
             case STRUCT -> {
                 var fields = type.asStructType().fields();
                 var values = (Map<?, ?>) value;

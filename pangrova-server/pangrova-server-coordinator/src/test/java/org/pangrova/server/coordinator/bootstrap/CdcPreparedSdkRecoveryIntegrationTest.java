@@ -102,6 +102,14 @@ class CdcPreparedSdkRecoveryIntegrationTest extends ContainerTestBase {
     private static final List<String> BEFORE = List.of("1:x:4", "2:x:8");
     private static final List<String> AFTER = List.of("1:q:9");
 
+    private record LocalMergeCase(List<String> expectedRows, List<String> stagingTrace) {
+        private static final LocalMergeCase ORDINARY = new LocalMergeCase(AFTER,
+                List.of("open", "poll", "UPDATE_BEFORE", "UPDATE_AFTER", "poll", "DELETE", "finish", "close"));
+        private static final LocalMergeCase EXACT_INTEGERS = new LocalMergeCase(
+                List.of("1:x:4", "2:x:8", "4611686018427387904:q:9"),
+                List.of("open", "poll", "INSERT", "poll", "UPDATE_BEFORE", "UPDATE_AFTER", "finish", "close"));
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void successorRecoversOriginalPreparedSdkPublication(boolean published, @TempDir Path directory)
@@ -128,22 +136,36 @@ class CdcPreparedSdkRecoveryIntegrationTest extends ContainerTestBase {
     static void verifyLocalMerge(PGSimpleDataSource db, Path directory, Map<String, String> kafkaProperties)
             throws Exception {
         verify(db, new PaimonCdcSdkTestTable(directory, db.getURL(), db.getUser(),
-                db.getPassword() == null ? "" : db.getPassword()), false, kafkaProperties, true);
+                db.getPassword() == null ? "" : db.getPassword()), false, kafkaProperties, Optional.of(LocalMergeCase.ORDINARY));
     }
 
     static void verifyLocalIcebergMerge(PGSimpleDataSource db, Path directory, Map<String, String> kafkaProperties)
             throws Exception {
         verify(db, new IcebergCdcSdkTestTable(CATALOG, directory, db.getURL(), db.getUser(),
-                db.getPassword() == null ? "" : db.getPassword()), false, kafkaProperties, true);
+                db.getPassword() == null ? "" : db.getPassword()), false, kafkaProperties, Optional.of(LocalMergeCase.ORDINARY));
+    }
+
+    static void verifyLocalExactMerge(PGSimpleDataSource db, Path directory, Map<String, String> kafkaProperties)
+            throws Exception {
+        verify(db, new PaimonCdcSdkTestTable(directory, db.getURL(), db.getUser(),
+                db.getPassword() == null ? "" : db.getPassword()),
+                false, kafkaProperties, Optional.of(LocalMergeCase.EXACT_INTEGERS));
+    }
+
+    static void verifyLocalIcebergExactMerge(PGSimpleDataSource db, Path directory,
+            Map<String, String> kafkaProperties) throws Exception {
+        verify(db, new IcebergCdcSdkTestTable(CATALOG, directory, db.getURL(), db.getUser(),
+                db.getPassword() == null ? "" : db.getPassword()),
+                false, kafkaProperties, Optional.of(LocalMergeCase.EXACT_INTEGERS));
     }
 
     private static void verify(PGSimpleDataSource db, CdcSdkTestTable table, boolean published,
             Map<String, String> kafkaProperties) throws Exception {
-        verify(db, table, published, kafkaProperties, false);
+        verify(db, table, published, kafkaProperties, Optional.empty());
     }
 
     private static void verify(PGSimpleDataSource db, CdcSdkTestTable table, boolean published,
-            Map<String, String> kafkaProperties, boolean local) throws Exception {
+            Map<String, String> kafkaProperties, Optional<LocalMergeCase> local) throws Exception {
         long base = table.initialize();
         var descriptor = new CatalogDescriptor(CATALOG, CatalogType.CONNECTOR, table.storageContract().provider(),
                 CatalogState.ACTIVE,
@@ -167,7 +189,7 @@ class CdcPreparedSdkRecoveryIntegrationTest extends ContainerTestBase {
 
     private static void recoverSdkPublication(PGSimpleDataSource db, CdcSdkTestTable table,
             ConnectorCatalogHandle catalog, ConnectorCatalogHandle worker, long base, boolean published,
-            Map<String, String> kafkaProperties, boolean local) throws Exception {
+            Map<String, String> kafkaProperties, Optional<LocalMergeCase> local) throws Exception {
         boolean kafka = !kafkaProperties.isEmpty();
         var stream = new StreamState("stream-" + UUID.randomUUID(), TENANT, "checkpoint-" + UUID.randomUUID(),
                 StreamLifecycleState.RUNNING, "lake.raw.events", kafka ? "kafka" : "fixture",
@@ -181,7 +203,7 @@ class CdcPreparedSdkRecoveryIntegrationTest extends ContainerTestBase {
             Supplier<CdcSourceInventory> inventory = () -> kafka ? observer.exactInventory().orElseThrow() : INVENTORY;
             var observation = new SourceObservation(stream, inventory.get(), initial, inventory);
             recoverObservedPublication(db, table, catalog, worker, base, published, observation, sources,
-                    local ? Optional.of(java.util.Objects.requireNonNull(observer)) : Optional.empty());
+                    local.map(merge -> new LocalMergeSource(java.util.Objects.requireNonNull(observer), merge)));
         }
     }
 
@@ -190,7 +212,7 @@ class CdcPreparedSdkRecoveryIntegrationTest extends ContainerTestBase {
 
     private static void recoverObservedPublication(PGSimpleDataSource db, CdcSdkTestTable table,
             ConnectorCatalogHandle catalog, ConnectorCatalogHandle worker, long base, boolean published,
-            SourceObservation observation, CdcSourceRegistry sources, Optional<CdcSourceReader> localReader) throws Exception {
+            SourceObservation observation, CdcSourceRegistry sources, Optional<LocalMergeSource> local) throws Exception {
         var stream = observation.stream();
         var offsets = new JdbcStreamOffsetStore(db);
         var writes = new JdbcWriteCommitJournal(db);
@@ -226,10 +248,10 @@ class CdcPreparedSdkRecoveryIntegrationTest extends ContainerTestBase {
                 System.currentTimeMillis() + 60_000,
                 writePlan.outputHandle().tableIdentity().orElseThrow().formatTableUuid(), base);
         assertThat(plan.tasks()).hasSize(1);
-        if (localReader.isPresent()) {
+        if (local.isPresent()) {
             try {
                 executeLocalMerge(db, table, catalog, base, stream, session,
-                        new LocalMergePlan(anchor, writePlan, plan, starts, ends), localReader.orElseThrow());
+                        new LocalMergePlan(anchor, writePlan, plan, starts, ends), local.orElseThrow());
             } finally {
                 leases.release(leader.leaseKey(), leader.holderId(), leader.epoch());
             }
@@ -293,13 +315,15 @@ class CdcPreparedSdkRecoveryIntegrationTest extends ContainerTestBase {
         }
     }
 
+    private record LocalMergeSource(CdcSourceReader reader, LocalMergeCase scenario) { }
+
     private record LocalMergePlan(ExecutionAnchor anchor, CdcWriteAuthority.CdcWritePlan write,
             CdcTaskPlanner.CdcTaskPlan tasks, Map<TopicPartitionOffset, Long> starts,
             Map<TopicPartitionOffset, Long> ends) { }
 
     private static void executeLocalMerge(PGSimpleDataSource db, CdcSdkTestTable table,
             ConnectorCatalogHandle catalog, long base, StreamState stream, ConnectorSession session,
-            LocalMergePlan planned, CdcSourceReader reader) throws Exception {
+            LocalMergePlan planned, LocalMergeSource source) throws Exception {
         assertThat(planned.write().outputHandle().requiresSingleCdcRange()).isTrue();
         var anchor = planned.anchor();
         var anchors = new JdbcExecutionAnchorStore(db);
@@ -314,11 +338,11 @@ class CdcPreparedSdkRecoveryIntegrationTest extends ContainerTestBase {
                 anchor.ownerIncarnation(), Duration.ofMinutes(5))) {
             var executor = new LocalCdcBatchExecutor(writes, authority, recovery, quarantine,
                     CdcRecordConverterRegistry.discover(CdcPreparedSdkRecoveryIntegrationTest.class.getClassLoader()));
-            executor.execute(stream, trace.observeCatalog(catalog), session, trace.observeSource(reader),
+            executor.execute(stream, trace.observeCatalog(catalog), session, trace.observeSource(source.reader()),
                     planned.write(), planned.tasks(), anchor, () -> false,
                     () -> assertThat(authority.backend().current(anchor.executionId())).contains(anchor),
                     intent -> {
-                        trace.assertOrderedCompletion();
+                        trace.assertOrderedCompletion(source.scenario().stagingTrace());
                         assertThat(writes.getEntry(intent.queryId()).orElseThrow().state())
                                 .isEqualTo(WriteCommitState.PENDING);
                         assertThat(offsets.loadOffsets(stream.streamName())).isEqualTo(planned.starts());
@@ -329,7 +353,7 @@ class CdcPreparedSdkRecoveryIntegrationTest extends ContainerTestBase {
                         metadata.finishDistributedWrite(session, planned.write().outputHandle(), intent.fragments(),
                                 publication);
                         admitted.set(intent);
-                    }, (source, fingerprint) -> assertThat(offsets.acknowledgeCommitted(stream, fingerprint))
+                    }, (committedSource, fingerprint) -> assertThat(offsets.acknowledgeCommitted(stream, fingerprint))
                             .isEqualTo(planned.ends()), Optional.empty());
             var committed = admitted.get();
             assertThat(writes.isCommitted(committed.queryId())).isTrue();
@@ -342,7 +366,7 @@ class CdcPreparedSdkRecoveryIntegrationTest extends ContainerTestBase {
             long selected = table.publishedSnapshot(committed.commitFingerprint()).orElseThrow();
             assertThat(table.latestSnapshot()).isEqualTo(selected);
             assertThat(table.rows(base)).containsExactlyInAnyOrderElementsOf(BEFORE);
-            assertThat(table.rows(selected)).containsExactlyInAnyOrderElementsOf(AFTER);
+            assertThat(table.rows(selected)).containsExactlyInAnyOrderElementsOf(source.scenario().expectedRows());
             writes.acknowledgeNoDeferredWork(committed.commitFingerprint());
             JournaledCdcRuntime.retireLocalCompletion(anchor, authority);
             assertThat(anchors.isQueryRetired(anchor.executionId())).isTrue();

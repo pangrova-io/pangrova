@@ -47,6 +47,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.UUID;
 
@@ -196,8 +197,18 @@ class IcebergCompactionArrowRowsTest {
     }
 
     private static Object orderedWire(org.apache.arrow.vector.types.pojo.Field field, Object value) {
+        if (field.getType() instanceof org.apache.arrow.vector.types.pojo.ArrowType.Map
+                && value instanceof Map<?, ?> entries) {
+            var key = field.getChildren().get(0).getChildren().get(0);
+            var item = field.getChildren().get(0).getChildren().get(1);
+            return entries.entrySet().stream().map(entry ->
+                    Arrays.asList(orderedWire(key, entry.getKey()), orderedWire(item, entry.getValue()))).toList();
+        }
         if (value instanceof Map<?, ?> values) {
             return field.getChildren().stream().map(child -> orderedWire(child, values.get(child.getName()))).toList();
+        }
+        if (value instanceof List<?> list) {
+            return list.stream().map(element -> orderedWire(field.getChildren().get(0), element)).toList();
         }
         return value;
     }
@@ -256,7 +267,14 @@ class IcebergCompactionArrowRowsTest {
                         Types.NestedField.required(18, "event_id", Types.LongType.get()),
                         Types.NestedField.optional(19, "event_time", Types.TimestampType.withoutZone()),
                         Types.NestedField.optional(20, "detail", Types.StructType.of(
-                                Types.NestedField.required(21, "description", Types.StringType.get())))))));
+                                Types.NestedField.required(21, "description", Types.StringType.get()))))),
+                Types.NestedField.optional(22, "samples",
+                        Types.ListType.ofOptional(23, Types.TimestampType.withoutZone())),
+                Types.NestedField.optional(24, "attributes",
+                        Types.MapType.ofOptional(25, 26, Types.StringType.get(), Types.DecimalType.of(19, 4))),
+                Types.NestedField.optional(27, "tracks", Types.ListType.ofRequired(28, Types.StructType.of(
+                        Types.NestedField.required(29, "event_id", Types.LongType.get()),
+                        Types.NestedField.optional(30, "label", Types.StringType.get()))))));
 
         if (format == FileFormat.PARQUET) {
             columns.add(Types.NestedField.optional(14, "time_value", Types.TimeType.get()));
@@ -311,6 +329,7 @@ class IcebergCompactionArrowRowsTest {
                 }
                 row.setField("nested", nested);
             }
+            fillCollections(schema, i, row);
             if (format == FileFormat.PARQUET) {
                 row.setField("time_value", LocalTime.of(23, 59, 59, 999_999_000));
                 row.setField("nano", PRE_EPOCH.withNano(999_999_999));
@@ -319,4 +338,38 @@ class IcebergCompactionArrowRowsTest {
         }
         return row;
     }
+
+    private static void fillCollections(Schema schema, int i, GenericRecord row) {
+        if (i % 3 != 0) {
+            if (i == 1) {
+                var samples = new ArrayList<LocalDateTime>();
+                for (int j = 0; j < 128; j++) samples.add(PRE_EPOCH.plusDays(j));
+                row.setField("samples", samples);
+            } else {
+                row.setField("samples", i % 4 == 0 ? List.of()
+                        : Arrays.asList(PRE_EPOCH, null, PRE_EPOCH.plusDays(i)));
+            }
+            var attributes = new LinkedHashMap<String, BigDecimal>();
+            if (i % 4 != 0) {
+                attributes.put("山😀", new BigDecimal("-123456789012345.6789"));
+                attributes.put("空", null);
+                if (i == 1) {
+                    for (int j = 0; j < 32; j++) attributes.put("量" + j, BigDecimal.valueOf(j).setScale(4));
+                }
+            }
+            row.setField("attributes", attributes);
+            var tracks = new ArrayList<Record>();
+            if (i % 4 != 0) {
+                var type = schema.findType("tracks").asListType().elementType().asStructType();
+                for (int j = 0; j < i % 3 + 1; j++) {
+                    var track = GenericRecord.create(type);
+                    track.setField("event_id", 9_007_199_254_740_993L + i + j);
+                    if (j % 2 == 0) track.setField("label", "轨迹😀" + j);
+                    tracks.add(track);
+                }
+            }
+            row.setField("tracks", tracks);
+        }
+    }
+
 }

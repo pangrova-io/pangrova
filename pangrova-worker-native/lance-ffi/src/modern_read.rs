@@ -215,6 +215,10 @@ pub(crate) mod ordinary_compaction;
 mod schema_mutation;
 
 #[cfg(feature = "official-candidate")]
+#[path = "modern/transaction_observe.rs"]
+mod transaction_observe;
+
+#[cfg(feature = "official-candidate")]
 #[path = "modern/schema_mutation_observe.rs"]
 mod schema_mutation_observe;
 #[cfg(feature = "official-candidate")]

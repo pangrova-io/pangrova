@@ -3,7 +3,7 @@
 //! candidate, writes a file, or advances the governing catalog.
 use super::*;
 use lance_file::datatypes::Fields;
-use lance_table::{format::pb, transaction::{Operation, Transaction}};
+use lance_table::transaction::{Operation, Transaction};
 use prost::Message;
 
 use crate::canonical::pangrova::protocol::v2::{
@@ -66,26 +66,6 @@ fn field_evidence(manifest: &Manifest) -> Result<Vec<LanceObservedSchemaField>> 
         });
     }
     Ok(out)
-}
-
-async fn read_exact_bytes(object: &ExactObject, budget: u64, digest: [u8; 32]) -> Result<Vec<u8>> {
-    if object.size() == 0 || object.size() > budget {
-        return Err(invalid("Mutation observation object exceeds its metadata grant"));
-    }
-    let size = usize::try_from(object.size()).map_err(|_| invalid("Mutation metadata size"))?;
-    let mut bytes = Vec::new();
-    bytes.try_reserve_exact(size).map_err(|_| invalid("Mutation metadata allocation"))?;
-    let mut stream = object.stream_range(0..object.size(), 64 * 1024).await?;
-    while let Some(chunk) = stream.try_next().await? {
-        if bytes.len().checked_add(chunk.len()).is_none_or(|length| length > size) {
-            return Err(invalid("Mutation observation differs from its admitted exact size"));
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    if bytes.len() != size || <[u8; 32]>::from(Sha256::digest(&bytes)) != digest {
-        return Err(invalid("Mutation observation differs from its admitted exact digest"));
-    }
-    Ok(bytes)
 }
 
 impl SnapshotReadSession {
@@ -153,16 +133,11 @@ impl SnapshotReadSession {
     ) -> Result<(Manifest, Transaction, [u8; 32])> {
         use crate::modern_mutation_source::digest32;
         let digest = |value: Option<&Checksum>| digest32(value).map_err(invalid);
-        let total = candidate_object.size().checked_add(transaction_object.size())
-            .filter(|size| *size <= self.metadata_budget)
-            .ok_or_else(|| invalid("Observed candidate artifacts exceed their original byte grant"))?;
         let candidate_hash = digest(candidate_receipt.content_sha256.as_ref())?;
         let transaction_hash = digest(transaction_receipt.content_sha256.as_ref())?;
-        let transaction_bytes = read_exact_bytes(transaction_object,
-            total, transaction_hash).await?;
-        let sidecar = pb::Transaction::decode(transaction_bytes.as_slice())
-            .map_err(|error| invalid(error.to_string()))?;
-        let transaction = Transaction::try_from(sidecar.clone())?;
+        let (actual, transaction) = super::transaction_observe::reopen_exact_transaction_artifacts(
+            candidate_object, candidate_hash, transaction_object, transaction_hash, self.metadata_budget,
+        ).await?;
         let expected_relative = format!("_transactions/{}-{}.txn", self.manifest.version, intent.transaction_uuid);
         if transaction_receipt.relative_path != expected_relative
             || transaction.read_version != self.manifest.version
@@ -172,29 +147,6 @@ impl SnapshotReadSession {
             return Err(invalid("Observed transaction differs from original mutation intent"));
         }
 
-        // Decode at the actual accepted candidate location (never _versions).
-        // The candidate's original provider version and full content hash
-        // are independently retained by SnapshotReadSession::open.
-        let mut hash = Sha256::new();
-        let mut chunks = candidate_object.stream_range(0..candidate_object.size(), 64 * 1024).await?;
-        while let Some(chunk) = chunks.try_next().await? {
-            hash.update(chunk);
-        }
-        if <[u8; 32]>::from(hash.finalize()) != candidate_hash {
-            return Err(invalid("Observed candidate differs from its exact immutable digest"));
-        }
-        let sdk = crate::storage_sdk::scoped_lance_store(Arc::new(
-            ExactReadOnlyStore::new(candidate_object.clone(), self.metadata_budget)));
-        let actual = read_manifest(&sdk, candidate_object.location(), Some(candidate_object.size())).await?;
-        let position = actual.transaction_section
-            .filter(|position| (*position as u64) < candidate_object.size())
-            .ok_or_else(|| invalid("Observed candidate lacks its original inline SDK transaction"))?;
-        let reader = sdk.open_with_size(candidate_object.location(),
-            usize::try_from(candidate_object.size()).map_err(|_| invalid("Observed candidate size"))?).await?;
-        let embedded: pb::Transaction = lance_io::utils::read_message(reader.as_ref(), position).await?;
-        if embedded != sidecar {
-            return Err(invalid("Observed embedded transaction differs from original exact sidecar"));
-        }
         let candidate_name = format!("_pangrova/prepared/{}.manifest", intent.publication_intent_id);
         if candidate_receipt.relative_path != candidate_name
             || candidate_version != self.manifest.version.checked_add(1).ok_or_else(|| invalid("Mutation version overflow"))?

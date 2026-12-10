@@ -57,6 +57,8 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.LinkedHashMap;
+import java.util.Arrays;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -77,7 +79,10 @@ class NativeIcebergSortedCompactionIntegrationTest {
             Types.NestedField.optional(3, "uuid_key", Types.UUIDType.get()),
             Types.NestedField.optional(4, "nested", Types.StructType.of(
                     Types.NestedField.required(5, "event_id", Types.LongType.get()),
-                    Types.NestedField.optional(6, "label", Types.StringType.get()))));
+                    Types.NestedField.optional(6, "label", Types.StringType.get()))),
+            Types.NestedField.optional(7, "observations", Types.ListType.ofOptional(8, Types.LongType.get())),
+            Types.NestedField.optional(9, "attributes",
+                    Types.MapType.ofOptional(10, 11, Types.StringType.get(), Types.IntegerType.get())));
     private static final CompactionWorkerResources.NativeSortBudget NATIVE =
             new CompactionWorkerResources.NativeSortBudget(4 * MIB, 32 * MIB, 0, 64 * MIB, 1);
 
@@ -94,7 +99,7 @@ class NativeIcebergSortedCompactionIntegrationTest {
                     PartitionSpec.unpartitioned(), Map.of("format-version", "2",
                             TableProperties.DEFAULT_FILE_FORMAT, "parquet"));
             table.replaceSortOrder().asc(Expressions.truncate("label", 1), NullOrder.NULLS_FIRST)
-                    .asc("uuid_key", NullOrder.NULLS_LAST).desc("id", NullOrder.NULLS_LAST).commit();
+                    .desc("uuid_key", NullOrder.NULLS_LAST).commit();
             append(table, 0, ROWS / 2);
             append(table, ROWS / 2, ROWS);
             long snapshot = table.currentSnapshot().snapshotId();
@@ -142,7 +147,7 @@ class NativeIcebergSortedCompactionIntegrationTest {
             var table = catalog.createTable(TableIdentifier.of("native_iceberg_sort", "rows"), SCHEMA,
                     PartitionSpec.unpartitioned(), Map.of("format-version", "2"));
             table.replaceSortOrder().asc(Expressions.truncate("label", 1), NullOrder.NULLS_FIRST)
-                    .asc("uuid_key", NullOrder.NULLS_LAST).desc("id", NullOrder.NULLS_LAST).commit();
+                    .desc("uuid_key", NullOrder.NULLS_LAST).commit();
             append(table, 0, 3);
             append(table, 3, 6);
             long snapshot = table.currentSnapshot().snapshotId();
@@ -152,6 +157,8 @@ class NativeIcebergSortedCompactionIntegrationTest {
             var work = work(table, owner);
             try (var stage = owner.openSortedStage(request(work), work, () -> {})) {
                 assertThat(stage).isNotNull();
+                stage.cancel();
+                stage.cancel();
                 assertThat(table.currentSnapshot().snapshotId()).isEqualTo(snapshot);
             }
             var data = new org.apache.hadoop.fs.Path(table.location() + "/data").toUri();
@@ -177,6 +184,7 @@ class NativeIcebergSortedCompactionIntegrationTest {
                 return new Lease() {
                     @Override public void requireActive() { assertThat(closed).isFalse(); }
                     @Override public Optional<NativeSortBudget> nativeSortBudget() { return Optional.of(NATIVE); }
+                    @Override public void cancel() { stage.cancel(); }
                     @Override public CompactionStage.Receipt stage(CompactionStage.Attempt attempt, Runnable active) {
                         throw new IllegalStateException("This test must use the actual Native sorting stage");
                     }
@@ -245,16 +253,19 @@ class NativeIcebergSortedCompactionIntegrationTest {
                     assertThat(row.getField("label")).isEqualTo(label(ordinal));
                     assertThat(row.getField("uuid_key")).isEqualTo(uuid(ordinal));
                     assertThat(row.getField("nested")).isEqualTo(nested(table.schema(), ordinal));
+                    assertThat(row.getField("observations")).isEqualTo(observations(ordinal));
+                    assertThat(row.getField("attributes")).isEqualTo(attributes(ordinal));
                     observed.add(id);
                 });
             }
         }
-        // Independent simple oracle: null/'a'/Chinese prefix, signed UUID
-        // halves with NULLS LAST, then descending exact INT64 identity.
+        // Independent simple oracle: null/'a'/Chinese prefix, descending
+        // signed UUID halves with NULLS LAST, then original physical
+        // ordinal (two canonically named source files, repeated UUID keys).
         var cmp = Comparator.<Integer>comparingInt(i -> i % 3)
                 .thenComparing(NativeIcebergSortedCompactionIntegrationTest::uuid,
-                        Comparator.nullsLast(Comparator.naturalOrder()))
-                .thenComparing(Comparator.reverseOrder());
+                        Comparator.nullsLast(Comparator.reverseOrder()))
+                .thenComparing(Comparator.naturalOrder());
         var expected = java.util.stream.IntStream.range(0, ROWS).boxed().sorted(cmp)
                 .map(i -> 9_007_199_254_740_993L + i).toList();
         assertThat(observed).containsExactlyElementsOf(expected);
@@ -272,10 +283,28 @@ class NativeIcebergSortedCompactionIntegrationTest {
                 row.setField("label", label(i));
                 row.setField("uuid_key", uuid(i));
                 row.setField("nested", nested(table.schema(), i));
+                row.setField("observations", observations(i));
+                row.setField("attributes", attributes(i));
                 writer.write(row);
             }
         }
         table.newAppend().appendFile(writer.toDataFile()).commit();
+    }
+
+    private static List<Long> observations(int ordinal) {
+        if (ordinal % 5 == 0) return null;
+        if (ordinal % 7 == 0) return List.of();
+        return Arrays.asList(9_007_199_254_740_993L + ordinal, null, -1L);
+    }
+
+    private static Map<String, Integer> attributes(int ordinal) {
+        if (ordinal % 5 == 0) return null;
+        var result = new LinkedHashMap<String, Integer>();
+        if (ordinal % 7 != 0) {
+            result.put("山😀", ordinal);
+            result.put("空", null);
+        }
+        return result;
     }
 
     private static GenericRecord nested(Schema schema, int ordinal) {

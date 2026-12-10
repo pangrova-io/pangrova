@@ -54,9 +54,8 @@ final class CdcOrderedStagingTrace {
         });
     }
 
-    void assertOrderedCompletion() {
-        assertThat(events).containsExactly("open", "poll", "UPDATE_BEFORE", "UPDATE_AFTER",
-                "poll", "DELETE", "finish", "close");
+    void assertOrderedCompletion(List<String> expected) {
+        assertThat(events).containsExactlyElementsOf(expected);
     }
 
     private static <T> T observe(Class<T> type, T delegate, Observation observation) {

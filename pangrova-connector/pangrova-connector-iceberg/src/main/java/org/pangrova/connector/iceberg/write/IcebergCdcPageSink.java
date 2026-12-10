@@ -20,6 +20,7 @@ import org.apache.iceberg.types.Types.NestedField;
 import org.pangrova.batch.api.page.Page;
 import org.pangrova.connector.api.data.ConnectorCdcPageSink;
 import org.pangrova.connector.api.enums.CdcRowKind;
+import org.pangrova.connector.api.write.ExactValueCoercion;
 import org.pangrova.connector.iceberg.handle.IcebergOutputTableHandle;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandleFactory;
 import org.pangrova.types.value.TypedRow;
@@ -118,10 +119,10 @@ public final class IcebergCdcPageSink implements ConnectorCdcPageSink {
         if (raw == null && field.isOptional()) return null;
         return switch (field.type().typeId()) {
             case BOOLEAN -> raw instanceof Boolean value ? value : invalidValue(field.name());
-            case INTEGER -> raw instanceof Integer || raw instanceof Long
-                    ? Math.toIntExact(((Number) raw).longValue()) : invalidValue(field.name());
-            case LONG -> raw instanceof Integer || raw instanceof Long
-                    ? ((Number) raw).longValue() : invalidValue(field.name());
+            // Match the destination's exact integer domain before comparing before-images.
+            // Source declarations may legitimately carry an integral decimal or binary number.
+            case INTEGER -> raw == null ? invalidValue(field.name()) : ExactValueCoercion.toInt(raw, field.name());
+            case LONG -> raw == null ? invalidValue(field.name()) : ExactValueCoercion.toLong(raw, field.name());
             case STRING -> raw instanceof String value ? value : invalidValue(field.name());
             default -> throw new IllegalStateException("Unsupported Iceberg CDC column: " + field.name());
         };
