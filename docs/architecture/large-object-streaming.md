@@ -187,6 +187,14 @@ For historical generations only, the previously persisted original S3
 storage authority remains the legacy retirement contract. Never downgrade
 a newly scoped generation that is missing its typed proof.
 
+Durable dispatch of such a generation separates an evidence gap from a
+structural gap. A cohort whose frozen scope cannot be read yet is deferred so a
+later bounded pass can re-observe it. A cohort that is intact but needs an
+exact-read Native materialized reader that an export attempt cannot admit ends
+the job instead: the dispatcher cancels it with that reason, which releases the
+lease, execution anchor and retained source holds, so the client observes a
+terminal failure rather than a generation that stays pending forever.
+
 ### Managed source revision scope and receipt proof
 
 Managed Lance source reservations freeze their original remote S3 route

@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.query.execution.dispatch.dag.control;
 
+import com.google.protobuf.ByteString;
 import io.substrait.proto.NamedStruct;
 import io.substrait.proto.Plan;
 import io.substrait.proto.PlanRel;
@@ -16,6 +17,7 @@ import org.pangrova.generation.api.enums.GenerationEmptyPartitionPolicy;
 import org.pangrova.generation.api.enums.GenerationExecutionKind;
 import org.pangrova.generation.api.enums.GenerationJobState;
 import org.pangrova.generation.api.enums.GenerationPageKind;
+import org.pangrova.generation.api.exception.GenerationSourceUnqualifiedException;
 import org.pangrova.generation.api.graph.GenerationStageGraph.StagePlan;
 import org.pangrova.generation.api.job.GenerationJob;
 import org.pangrova.generation.execution.template.GenerationStageTemplateCodec;
@@ -44,6 +46,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class RetainedExportReadLayoutTest {
     private static final String SOURCE = "lake.raw.items";
@@ -85,6 +88,40 @@ class RetainedExportReadLayoutTest {
                 .setTaskKind(TaskKind.TASK_KIND_BACKGROUND_EXPORT).setDeadlineEpochMs(NOW.plusSeconds(10).toEpochMilli())
                 .build())));
         assertThat(observed).containsExactly(job);
+    }
+
+    /**
+     * A retained cohort whose plan cannot be read is an evidence gap that a later pass can resolve,
+     * unlike the structural absence of an exact-read Native reader. Keeping the two apart is what
+     * stops the durable dispatcher from cancelling a recoverable job or retrying a hopeless one.
+     */
+    @Test
+    void retainedCohortWithoutItsSourceProjectionStaysDeferredNotTerminal() {
+        var observed = new ArrayList<GenerationJob>();
+        var preparation = new DurableSourceReadPreparation(observed::add, Clock.fixed(NOW, ZoneOffset.UTC),
+                (ignoredJob, ignoredCandidates) -> {
+                    throw new AssertionError("Unreadable projection must not open remote receipt metadata");
+                });
+        var brokenPlan = SubmitTaskRequest.from(TaskRequest.newBuilder()
+                .setTaskKind(TaskKind.TASK_KIND_BACKGROUND_EXPORT)
+                .setDeadlineEpochMs(NOW.plusSeconds(10).toEpochMilli())
+                .setSubstraitPlan(ByteString.copyFrom(new byte[] {(byte) 0xFF, (byte) 0xFF}))
+                .addSplits(exactScopeSplit(1)).build());
+
+        assertThatThrownBy(() -> preparation.revalidate(job(), List.of(brokenPlan)))
+                .isInstanceOf(GenerationSourceUnqualifiedException.class)
+                .hasMessage("Retained export lacks its exact source projection");
+        assertThat(observed).containsExactly(job());
+    }
+
+    private static DataSplit exactScopeSplit(int partition) {
+        return DataSplit.newBuilder().setConnectorId("lance").setSourceId(SOURCE).setSourceSnapshot("1")
+                .setCatalog(CatalogExecutionBinding.newBuilder().setCatalogName("lake"))
+                .setFileDetail(FileSplitDetail.newBuilder().setFileFormat(FileFormat.FILE_FORMAT_LANCE)
+                        .setScanPartition(ScanPartitionDetail.newBuilder().setPartitionId(partition)
+                                .setAcceptedSnapshot(AcceptedSourceSnapshotRef.newBuilder().setVersion(1)
+                                        .setExactRevisionScopeSha256(ByteString.copyFromUtf8("a".repeat(32))))))
+                .build();
     }
 
     private static Plan input() {

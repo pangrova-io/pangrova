@@ -4,6 +4,7 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
 import org.pangrova.generation.api.job.GenerationJob;
 import org.pangrova.generation.api.exception.GenerationSourceUnqualifiedException;
+import org.pangrova.generation.api.exception.GenerationSourceUnsupportedException;
 import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptCodec;
 import org.pangrova.protocol.substrait.SubstraitPlanCodec;
@@ -68,9 +69,12 @@ public final class DurableSourceReadPreparation {
         var selected = receiptPlanner.plan(job, List.copyOf(candidates));
         requireOriginalSelections(candidates, selected);
         requireCurrentDeadlines(requests);
-        // The existing ordinary gate remains unchanged. Metadata evidence alone
-        // cannot admit a Native materialized reader or replace its original task.
-        throw new GenerationSourceUnqualifiedException("Exact retained materialization Native reader is not qualified");
+        // The cohort above is proven intact, so the remaining obstacle is structural: the ordinary
+        // Native reader gate is unchanged and metadata evidence alone cannot admit a materialized
+        // exact-read reader for a background export attempt. Retrying re-runs this remote planning and
+        // reaches the same verdict, so the condition is terminal for the job, not a deferred claim.
+        throw new GenerationSourceUnsupportedException("Durable export of exact retained receipts has no"
+                + " qualified Native materialized reader; the job cannot dispatch until one is admitted");
     }
 
     private static boolean needsExactManifest(DataSplit split) {
