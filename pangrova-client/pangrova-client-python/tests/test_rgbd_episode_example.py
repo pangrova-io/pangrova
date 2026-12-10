@@ -37,7 +37,11 @@ class DescriptorFlight(flight.FlightServerBase):
         self.endpoint_host = "127.0.0.1"
         self.endpoint_protocol = "grpc"
         super().__init__(location=f"{self.endpoint_protocol}://{self.endpoint_host}:0")
-        self.rows = rows
+        # This tiny fixed server fixture owns its Arrow descriptor table before
+        # the consumer's memory measurement. The first Arrow conversion may
+        # initialize PyArrow's optional dependencies; cold server startup is
+        # not part of the client's bounded media streaming allocation.
+        self.table = pa.Table.from_pylist(rows)
         self.calls = []
 
     def do_get(self, context, ticket):
@@ -46,8 +50,7 @@ class DescriptorFlight(flight.FlightServerBase):
             raise ValueError("Unexpected ticket")
         bounds = int(start), int(stop)
         self.calls.append(bounds)
-        table = pa.Table.from_pylist(self.rows[slice(*bounds)])
-        return flight.RecordBatchStream(table)
+        return flight.RecordBatchStream(self.table.slice(bounds[0], bounds[1] - bounds[0]))
 
 
 class RGBDEpisodeTest(unittest.TestCase):

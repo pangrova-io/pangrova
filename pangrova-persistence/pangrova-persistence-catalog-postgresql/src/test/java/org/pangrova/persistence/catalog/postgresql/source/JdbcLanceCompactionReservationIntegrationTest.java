@@ -43,6 +43,7 @@ import org.pangrova.protocol.v2.TaskAttemptId;
 import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.v2.TaskReport;
 import org.pangrova.protocol.v2.TaskReportOrigin;
+import org.pangrova.protocol.v2.LanceReadObjectReceipt;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.protocol.v2.TaskState;
 import org.pangrova.protocol.v2.WorkerExecutionIdentity;
@@ -190,7 +191,11 @@ class JdbcLanceCompactionReservationIntegrationTest {
             var catalog = catalog(source, owner);
             var base = catalog.snapshot(catalog.load(KEY).orElseThrow());
             var admission = new LanceCompactionAuthority.Admission(principal, plan, base);
-            var session = catalog.openStageObjects(admission, CompactionStageRequest.admitted(stage.request()));
+            var stageRequest = CompactionStageRequest.admitted(stage.request());
+            var opened = catalog.openStage(admission, stageRequest);
+            verifyCompleteStageSource(opened.source(), catalog(source, owner).openStage(admission, stageRequest).source(),
+                    catalog.acceptedExactClosure(base.reference()).orElseThrow(), stageRequest, original);
+            var session = opened.objects();
             var inventory = physicalInventory(directory, physicalData, sdkResult, issued.attempts().get(0).attemptId());
             var slots = session.reserveAll(inventory.stream().map(PhysicalOutput::output).toList());
             var replay = session.reserveAll(inventory.stream().map(PhysicalOutput::output).toList());
@@ -334,6 +339,22 @@ class JdbcLanceCompactionReservationIntegrationTest {
     }
 
     private record PhysicalOutput(Path path, MaintenanceStageObjectAuthority.Output output) {}
+
+    private static void verifyCompleteStageSource(LanceCompactionAuthority.StageSource originalSource,
+            LanceCompactionAuthority.StageSource independentSource,
+            org.pangrova.protocol.catalog.AcceptedSourceClosure sourceClosure,
+            CompactionStageRequest stageRequest, AcceptedSourceSnapshot original) {
+        assertThat(originalSource.accepted().getCatalog()).isEqualTo(stageRequest.catalogBinding());
+        assertThat(originalSource.accepted().getMembershipId()).isEqualTo(original.membershipId());
+        assertThat(originalSource.completeMembershipSha256()).isEqualTo(sourceClosure.dataMembershipSha256());
+        assertThat(originalSource.orderedReceipts()).extracting(LanceReadObjectReceipt::getRelativePath)
+                .containsExactly(original.manifestRelativePath(), "data/a-initial.lance", "data/b-appended.lance");
+        assertThat(originalSource.orderedReceipts().stream().skip(1).map(v -> v.getRevision().getVersionId()))
+                .containsExactly("fixture-data-initial", "fixture-data-appended");
+        assertThat(independentSource.accepted()).isEqualTo(originalSource.accepted());
+        assertThat(independentSource.orderedReceipts()).isEqualTo(originalSource.orderedReceipts());
+        assertThat(independentSource.completeMembershipSha256()).isEqualTo(originalSource.completeMembershipSha256());
+    }
 
     private static List<PhysicalOutput> physicalInventory(Path directory, List<Path> files, Path sdkResult, UUID attempt)
             throws Exception {

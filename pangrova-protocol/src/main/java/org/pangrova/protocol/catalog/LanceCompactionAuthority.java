@@ -5,13 +5,21 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionStage;
+import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
+import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.connector.api.metadata.table.TableVersionToken;
+import org.pangrova.protocol.source.SourceSnapshotCodec;
+import org.pangrova.protocol.v2.AcceptedSourceSnapshotRef;
+import org.pangrova.protocol.v2.CatalogExecutionBinding;
+import org.pangrova.protocol.v2.LanceReadObjectReceipt;
 
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
 
@@ -23,8 +31,93 @@ public interface LanceCompactionAuthority {
         LanceCompactionAuthority lanceCompactionAuthority();
     }
 
-    /** Host-only physical output session of the exact original Worker; no public qualification. */
-    MaintenanceStageObjectAuthority.Session openStageObjects(Admission admission, CompactionStageRequest request);
+    /** Original accepted complete source plus the same Worker physical output session. No public qualification. */
+    Stage openStage(Admission admission, CompactionStageRequest request);
+
+    /** Bounded complete original source, not a selected read partition or an IO grant. */
+    final class StageSource {
+        private static final int MAX_WIRE_BYTES = 2 * 1024 * 1024;
+        private final AcceptedSourceSnapshotRef accepted;
+        private final List<LanceReadObjectReceipt> orderedReceipts;
+        private final String completeMembershipSha256;
+
+        private StageSource(AcceptedSourceSnapshotRef accepted, List<LanceReadObjectReceipt> orderedReceipts,
+                String completeMembershipSha256) {
+            this.accepted = accepted;
+            this.orderedReceipts = List.copyOf(orderedReceipts);
+            this.completeMembershipSha256 = completeMembershipSha256;
+        }
+
+        /** Only the actual original stage authority supplies the complete durable closure. */
+        public static StageSource complete(AcceptedSourceSnapshot reference, CatalogExecutionBinding binding,
+                AcceptedSourceClosure closure, List<CatalogObjectMembership.ExactReceipt> data) {
+            Objects.requireNonNull(reference);
+            Objects.requireNonNull(closure);
+            data = List.copyOf(data);
+            if (!SourceRetentionIdentity.from(reference).equals(closure.publication())
+                    || data.isEmpty() || data.size() != closure.dataObjects()
+                    || data.size() > SourceExactClosureAuthority.MAX_SELECTED_MEMBERS) {
+                throw new IllegalArgumentException("Ordinary maintenance source exceeds its complete original cohort");
+            }
+            var scope = new CatalogObjectMembership.Scope(reference.exactRevisionScopeSha256(),
+                    reference.datasetUri());
+            var manifest = closure.manifest().toMembershipReceipt(scope);
+            if (!manifest.uri().equals(reference.datasetUri() + "/" + reference.manifestRelativePath())
+                    || manifest.bytes() != reference.manifestSize()
+                    || !Sha256Digests.equalSha256(manifest.sha256(),
+                            HexFormat.of().formatHex(reference.manifestSha256()))) {
+                throw new IllegalArgumentException("Ordinary maintenance manifest differs from the original source");
+            }
+            var membership = CatalogObjectMembership.verifyExact(scope, data.stream()
+                    .map(member -> new CatalogObjectMembership.Required(member.uri(), member.revision().sizeBytes()))
+                    .iterator(), data.iterator());
+            if (membership.objectCount(scope) != closure.dataObjects()
+                    || !Sha256Digests.equalSha256(membership.digest(scope), closure.dataMembershipSha256())) {
+                throw new IllegalArgumentException(
+                        "Ordinary maintenance receipts differ from the complete original seal");
+            }
+            var accepted = SourceSnapshotCodec.encode(reference, binding);
+            var ordered = encodeOrdered(reference, closure, data);
+            if (accepted.getSerializedSize() > MAX_WIRE_BYTES) {
+                throw new IllegalArgumentException("Ordinary maintenance wire source exceeds its bound");
+            }
+            return new StageSource(accepted, ordered, closure.dataMembershipSha256());
+        }
+
+        private static List<LanceReadObjectReceipt> encodeOrdered(AcceptedSourceSnapshot reference,
+                AcceptedSourceClosure closure, List<CatalogObjectMembership.ExactReceipt> data) {
+            var ordered = new ArrayList<LanceReadObjectReceipt>(data.size() + 1);
+            ordered.add(NativeDatasetReadReceiptCodec.encodeObject(reference.datasetUri(), closure.manifest()));
+            int paths = 0;
+            int bytes = 0;
+            for (var member : data) {
+                var encoded = NativeDatasetReadReceiptCodec.encodeObject(reference.datasetUri(), member);
+                paths = Math.addExact(paths, encoded.getRelativePath().length());
+                if (member.uri().equals(closure.manifest().uri())
+                        || paths > SourceExactClosureAuthority.MAX_SELECTED_PATH_BYTES) {
+                    throw new IllegalArgumentException("Ordinary maintenance source paths exceed the original bound");
+                }
+                ordered.add(encoded);
+            }
+            for (var member : ordered) bytes = Math.addExact(bytes, member.getSerializedSize());
+            if (bytes > MAX_WIRE_BYTES) {
+                throw new IllegalArgumentException("Ordinary maintenance wire source exceeds its bound");
+            }
+            return ordered;
+        }
+
+        public AcceptedSourceSnapshotRef accepted() { return accepted; }
+        /** Original manifest first, then the complete original ASCII-ordered data receipts. */
+        public List<LanceReadObjectReceipt> orderedReceipts() { return orderedReceipts; }
+        public String completeMembershipSha256() { return completeMembershipSha256; }
+    }
+
+    record Stage(StageSource source, MaintenanceStageObjectAuthority.Session objects) {
+        public Stage {
+            Objects.requireNonNull(source);
+            Objects.requireNonNull(objects);
+        }
+    }
 
     /** Historical stage evidence, under the current original run; never reopens a live Worker stage. */
     MaintenanceStageObjectAuthority.Settled reopenSettledStageObjects(Admission admission, long pageOrdinal,

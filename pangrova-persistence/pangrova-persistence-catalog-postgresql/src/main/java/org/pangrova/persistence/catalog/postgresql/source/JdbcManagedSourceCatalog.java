@@ -141,7 +141,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     }
 
     @Override
-    public MaintenanceStageObjectAuthority.Session openStageObjects(LanceCompactionAuthority.Admission admission,
+    public LanceCompactionAuthority.Stage openStage(LanceCompactionAuthority.Admission admission,
             CompactionStageRequest request) {
         Objects.requireNonNull(admission);
         Objects.requireNonNull(request);
@@ -153,23 +153,39 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         var expected = currentOwner.apply(admission.plan().run().runId().toString());
         var scope = new CatalogObjectMembership.Scope(admission.source().reference().exactRevisionScopeSha256(),
                 admission.source().table().datasetUri());
-        var session = new JdbcMaintenanceObjectSlots(request, scope,
-                new JdbcMaintenanceObjectSlots.Transactions() {
-                    @Override
-                    public <T> T run(JdbcMaintenanceObjectSlots.Operation<T> operation) {
-                        return transaction(c -> {
-                            var original = requireOriginalCompactionSource(c, admission, expected);
-                            request.requireDeployment(guard.currentDeclaration(c));
-                            if (!scope.equals(originalCompactionScope(c, original))) {
-                                throw new IllegalStateException("Original Lance maintenance storage scope differs");
-                            }
-                            JdbcMaintenanceObjectSlots.requireOriginalIssuance(c, request);
-                            return operation.run(c);
-                        });
+        var transactions = new JdbcMaintenanceObjectSlots.Transactions() {
+            @Override
+            public <T> T run(JdbcMaintenanceObjectSlots.Operation<T> operation) {
+                return transaction(c -> {
+                    var original = requireOriginalCompactionSource(c, admission, expected);
+                    request.requireDeployment(guard.currentDeclaration(c));
+                    if (!scope.equals(originalCompactionScope(c, original))) {
+                        throw new IllegalStateException("Original Lance maintenance storage scope differs");
                     }
+                    JdbcMaintenanceObjectSlots.requireOriginalIssuance(c, request);
+                    return operation.run(c);
                 });
-        session.requireActive();
-        return session;
+            }
+        };
+        var source = transactions.run(c -> {
+            var reference = admission.source().reference();
+            var closure = JdbcSourceExactClosures.accepted(c, reference).orElseThrow();
+            if (closure.dataObjects() <= 0
+                    || closure.dataObjects() > SourceExactClosureAuthority.MAX_SELECTED_MEMBERS) {
+                throw new IllegalStateException("Ordinary maintenance complete source exceeds its bounded cohort");
+            }
+            var data = new ArrayList<CatalogObjectMembership.ExactReceipt>((int) closure.dataObjects());
+            JdbcSourceExactClosures.visitAcceptedMembers(c, reference, member -> {
+                if (data.size() >= closure.dataObjects()) {
+                    throw new IllegalStateException("Ordinary maintenance receipt inventory exceeds its seal");
+                }
+                data.add(member);
+            });
+            return LanceCompactionAuthority.StageSource.complete(
+                    reference, request.catalogBinding(), closure, data);
+        });
+        var session = new JdbcMaintenanceObjectSlots(request, scope, transactions);
+        return new LanceCompactionAuthority.Stage(source, session);
     }
 
     private SourceSnapshot requireOriginalCompactionSource(Connection c, LanceCompactionAuthority.Admission admission,

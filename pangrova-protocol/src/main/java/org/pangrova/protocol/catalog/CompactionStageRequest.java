@@ -10,6 +10,7 @@ import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
 import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.task.CanonicalTaskRequests;
+import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.TaskRequest;
 
 import java.util.Arrays;
@@ -19,6 +20,7 @@ import java.util.Objects;
 /** Host-only projection of the exact original canonical maintenance Worker request. */
 @Internal
 public final class CompactionStageRequest {
+    private final CatalogExecutionBinding catalogBinding;
     private final SourceTableKey key;
     private final String principal;
     private final SourceCatalogDeployment deployment;
@@ -32,6 +34,7 @@ public final class CompactionStageRequest {
 
     private CompactionStageRequest(TaskRequest request, CompactionStageCodec.Work work) {
         var binding = work.catalog();
+        catalogBinding = binding;
         key = new SourceTableKey(request.getSecurity().getTenantId(),
                 new SchemaTableName(work.schemaName(), work.tableName()));
         principal = request.getSecurity().getPrincipal();
@@ -52,6 +55,7 @@ public final class CompactionStageRequest {
         return new CompactionStageRequest(request, CompactionStageCodec.decodeTask(request));
     }
 
+    public CatalogExecutionBinding catalogBinding() { return catalogBinding; }
     public SourceTableKey key() { return key; }
     public String principal() { return principal; }
     public SourceCatalogDeployment deployment() { return deployment; }
