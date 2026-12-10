@@ -64,11 +64,15 @@ public final class RawSqlTypeParser {
         if (upper.equals("FILE MANAGED")) {
             return FileType.MANAGED;
         }
-        BaseType resolved = resolveBaseType(upper);
-        if (resolved != null) {
-            return new PrimitiveType(resolved);
+        int paren = upper.indexOf('(');
+        BaseType resolved = resolveBaseType(paren < 0 ? upper : upper.substring(0, paren));
+        if (resolved == null) {
+            throw new IllegalArgumentException("Unrecognized SQL type: " + rawType);
         }
-        throw new IllegalArgumentException("Unrecognized SQL type: " + rawType);
+        // A declared length belongs to the type, so a raw VARCHAR(64) must not widen to an unbounded string.
+        return paren < 0
+                ? PrimitiveType.of(resolved)
+                : PrimitiveType.of(resolved, Integer.parseInt(upper.substring(paren + 1, upper.lastIndexOf(')'))));
     }
 
     /**

@@ -5,18 +5,18 @@ description: "Variable-length UTF-8 string: length rules, operators, mappings, a
 
 # VARCHAR
 
-`VARCHAR` is a variable-length UTF-8 string. `VARCHAR(n)` syntax is accepted in DDL, but the current SQL declaration builder does not preserve n as an enforced logical length. `VARCHAR` is unbounded. `STRING` is accepted as an alias.
+`VARCHAR` is a variable-length UTF-8 string and is unbounded. `STRING` and `CHAR(n)` are accepted spellings that normalize onto `VARCHAR`; `CHAR(n)` does not pad values. `VARCHAR(n)` syntax is accepted in DDL, but the column-declaration path does not preserve n as an enforced logical length.
 
 | Property | Value |
 |----------|-------|
 | Storage | Variable-length UTF-8 string |
-| Length | DDL parameter accepted; length is not preserved/enforced by the current SQL DDL path |
-| Alias | `STRING` |
+| Length | DDL parameter accepted; not preserved/enforced by the column-declaration path. A `CAST(... AS VARCHAR(n))` keeps n as the plan width |
+| Alias | `STRING`, `CHAR(n)` (both normalize onto `VARCHAR`) |
 | Null | Supported; empty string and `NULL` are distinct |
 
 ## Length semantics
 
-The SQL declaration path does not retain the requested n. Iceberg stores unbounded STRING and Paimon writes VarChar(MAX_LENGTH); externally observed Paimon metadata can carry length. Do not infer application length enforcement. Enforce application-level limits when a maximum is
+The column-declaration path does not retain the requested n; a `CAST` target does, so the expression's plan type carries it. Iceberg stores unbounded STRING and Paimon writes VarChar(MAX_LENGTH); externally observed Paimon metadata can carry length. Do not infer application length enforcement. Enforce application-level limits when a maximum is
 a correctness requirement, and validate the behavior of the selected connector.
 
 ## Literals and operators

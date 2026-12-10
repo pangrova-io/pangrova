@@ -385,7 +385,7 @@ class AstDdlDmlBuilder extends PangrovaSqlBaseVisitor<Object> {
      * Constructs a DataTypeSpec directly from grammar context tokens,
      * avoiding getText() concatenation which loses whitespace in nested types.
      */
-    DataTypeSpec buildDataTypeSpec(PangrovaSqlParser.ColumnTypeContext ctx) {
+    static DataTypeSpec buildDataTypeSpec(PangrovaSqlParser.ColumnTypeContext ctx) {
         if (ctx.ARRAY() != null) {
             return new DataTypeSpec.ArrayType(buildDataTypeSpec(ctx.elementType));
         }
@@ -412,10 +412,10 @@ class AstDdlDmlBuilder extends PangrovaSqlBaseVisitor<Object> {
         if (ctx.DECIMAL() != null || ctx.NUMERIC() != null) {
             return buildDecimalType(ctx);
         }
-        return new DataTypeSpec.PrimitiveType(resolvePrimitiveBaseType(ctx));
+        return buildPrimitiveType(ctx);
     }
 
-    private DataTypeSpec.VectorType buildVectorType(PangrovaSqlParser.ColumnTypeContext ctx) {
+    private static DataTypeSpec.VectorType buildVectorType(PangrovaSqlParser.ColumnTypeContext ctx) {
         int dimension;
         try {
             dimension = Integer.parseInt(ctx.vectorDim.getText());
@@ -432,7 +432,7 @@ class AstDdlDmlBuilder extends PangrovaSqlBaseVisitor<Object> {
         return new DataTypeSpec.VectorType(dimension, DistanceMetric.COSINE, element);
     }
 
-    private DataTypeSpec.DecimalType buildDecimalType(PangrovaSqlParser.ColumnTypeContext ctx) {
+    private static DataTypeSpec.DecimalType buildDecimalType(PangrovaSqlParser.ColumnTypeContext ctx) {
         int precision;
         if (ctx.precision != null) {
             try {
@@ -461,11 +461,23 @@ class AstDdlDmlBuilder extends PangrovaSqlBaseVisitor<Object> {
         } else {
             scale = 0;
         }
-        return new DataTypeSpec.DecimalType(precision, scale);
+        try {
+            return new DataTypeSpec.DecimalType(precision, scale);
+        } catch (IllegalArgumentException invalid) {
+            var token = ctx.getStart();
+            var loc = new SourceLocation(token.getLine(), token.getCharPositionInLine(),
+                    token.getTokenIndex(), token.getTokenIndex());
+            throw new ParseException(
+                    org.pangrova.common.enums.PangrovaErrorCode.PARSER_SYNTAX_ERROR,
+                    "Invalid " + token.getText().toUpperCase(java.util.Locale.ROOT)
+                            + " declaration: " + invalid.getMessage(), loc, invalid);
+        }
     }
 
     private static final Map<Integer, BaseType> PRIMITIVE_BASE_TYPES = Map.ofEntries(
             Map.entry(PangrovaSqlParser.VARCHAR, BaseType.VARCHAR),
+            Map.entry(PangrovaSqlParser.CHAR, BaseType.CHAR),
+            Map.entry(PangrovaSqlParser.REAL, BaseType.REAL),
             Map.entry(PangrovaSqlParser.VARBINARY, BaseType.VARBINARY),
             Map.entry(PangrovaSqlParser.BIGINT, BaseType.BIGINT),
             Map.entry(PangrovaSqlParser.INT, BaseType.INTEGER),
@@ -487,9 +499,35 @@ class AstDdlDmlBuilder extends PangrovaSqlBaseVisitor<Object> {
             Map.entry(PangrovaSqlParser.BLOB, BaseType.BLOB)
     );
 
-    private BaseType resolvePrimitiveBaseType(PangrovaSqlParser.ColumnTypeContext ctx) {
+    /**
+     * A declared length is part of the type: VARCHAR(8) is not the same contract as VARCHAR. Text that cannot
+     * be a length is rejected against the number rather than surfacing as a numeric-parsing failure in planning.
+     */
+    private static DataTypeSpec.PrimitiveType buildPrimitiveType(PangrovaSqlParser.ColumnTypeContext ctx) {
+        BaseType base = resolvePrimitiveBaseType(ctx);
+        if (ctx.length == null) {
+            return DataTypeSpec.PrimitiveType.of(base);
+        }
+        try {
+            return DataTypeSpec.PrimitiveType.of(base, Integer.parseInt(ctx.length.getText()));
+        } catch (IllegalArgumentException invalid) {
+            var loc = new SourceLocation(ctx.length.getLine(), ctx.length.getCharPositionInLine(),
+                    ctx.length.getTokenIndex(), ctx.length.getTokenIndex());
+            throw new ParseException(
+                    org.pangrova.common.enums.PangrovaErrorCode.PARSER_SYNTAX_ERROR,
+                    "Invalid " + base + " length: '" + ctx.length.getText() + "'", loc, invalid);
+        }
+    }
+
+    private static BaseType resolvePrimitiveBaseType(PangrovaSqlParser.ColumnTypeContext ctx) {
         BaseType base = PRIMITIVE_BASE_TYPES.get(ctx.getStart().getType());
-        if (base == null) throw new IllegalArgumentException("Unrecognized column type: " + ctx.getText());
+        if (base == null) {
+            var token = ctx.getStart();
+            throw new ParseException(
+                    org.pangrova.common.enums.PangrovaErrorCode.PARSER_SYNTAX_ERROR,
+                    "Unrecognized column type: " + token.getText(),
+                    token.getLine(), token.getCharPositionInLine());
+        }
         return base;
     }
 

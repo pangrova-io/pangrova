@@ -67,7 +67,8 @@ class AstTypeCompletenessTest {
                 new BetweenExpression(DUMMY_LIT, DUMMY_LIT, DUMMY_LIT),
                 new BinaryExpression(DUMMY_LIT, BinaryExpressionOperator.ADD, DUMMY_LIT),
                 new CaseExpression(null, List.of(), java.util.Optional.empty()),
-                new CastExpression(DUMMY_LIT, "INT"),
+                new CastExpression(DUMMY_LIT, org.pangrova.parser.api.ast.type.DataTypeSpec.PrimitiveType.of(
+                        org.pangrova.parser.api.enums.BaseType.INTEGER)),
                 new ExistsExpression(DUMMY_QUERY),
                 new ExtractExpression("YEAR", DUMMY_LIT),
                 new FunctionCall(DUMMY_ID, List.of(), false),

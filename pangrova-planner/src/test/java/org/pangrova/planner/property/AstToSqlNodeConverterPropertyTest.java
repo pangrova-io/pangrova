@@ -8,6 +8,8 @@ import org.pangrova.parser.api.ast.*;
 import org.pangrova.parser.api.ast.expression.BinaryExpression;
 import org.pangrova.parser.api.ast.expression.CaseExpression;
 import org.pangrova.parser.api.ast.expression.CastExpression;
+import org.pangrova.parser.api.ast.type.DataTypeSpec;
+import org.pangrova.parser.api.enums.BaseType;
 import org.pangrova.parser.api.ast.expression.ExistsExpression;
 import org.pangrova.parser.api.ast.expression.FunctionCall;
 import org.pangrova.parser.api.ast.expression.InExpression;
@@ -213,10 +215,27 @@ class AstToSqlNodeConverterPropertyTest {
     }
 
     private Arbitrary<Expression> castExpressions() {
-        return Combinators.combine(leafExpressions(),
-                        Arbitraries.of("BIGINT", "INT", "INTEGER", "VARCHAR", "STRING",
-                                "DOUBLE", "BOOLEAN", "DATE", "TIMESTAMP"))
-                .as(CastExpression::new);
+        return Combinators.combine(leafExpressions(), castTargets()).as(CastExpression::new);
+    }
+
+    /**
+     * Every declared type the parser accepts as a cast target has to reach the plan layer: the mapping is only
+     * complete if no member of the type model can fail inside it.
+     */
+    private Arbitrary<DataTypeSpec> castTargets() {
+        Arbitrary<DataTypeSpec> scalar = Arbitraries.of(BaseType.values())
+                .filter(base -> DataTypeSpec.PrimitiveType.of(base).supportsCast())
+                .map(base -> (DataTypeSpec) DataTypeSpec.PrimitiveType.of(base));
+        Arbitrary<DataTypeSpec> sized = Arbitraries.of(BaseType.VARCHAR, BaseType.CHAR, BaseType.VARBINARY)
+                .flatMap(base -> Arbitraries.integers().between(1, 1024)
+                        .map(length -> (DataTypeSpec) DataTypeSpec.PrimitiveType.of(base, length)));
+        Arbitrary<DataTypeSpec> decimal = Arbitraries.integers().between(1, DataTypeSpec.DEFAULT_DECIMAL_PRECISION)
+                .flatMap(precision -> Arbitraries.integers().between(0, precision)
+                        .map(scale -> (DataTypeSpec) new DataTypeSpec.DecimalType(precision, scale)));
+        return Arbitraries.oneOf(scalar, sized, decimal)
+                .flatMap(target -> Arbitraries.of(false, true)
+                        .map(nested -> nested
+                                ? (DataTypeSpec) new DataTypeSpec.ArrayType(target) : target));
     }
 
     private Arbitrary<Expression> unaryMinusExpressions() {

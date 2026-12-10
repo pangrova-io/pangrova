@@ -339,7 +339,7 @@ final class ExpressionToSqlNodeConverter {
 
     private SqlNode convertCast(CastExpression cast) {
         SqlNode operand = convert(cast.operand());
-        SqlDataTypeSpec typeSpec = mapCastType(cast.targetType());
+        SqlDataTypeSpec typeSpec = DataTypeSqlNodes.castSpec(cast.targetType());
         return SqlStdOperatorTable.CAST.createCall(POS, operand, typeSpec);
     }
 
@@ -471,60 +471,6 @@ final class ExpressionToSqlNodeConverter {
     }
 
     // ── Type mapping ──
-
-    private static SqlDataTypeSpec mapCastType(String typeName) {
-        if (typeName.startsWith("ARRAY(") && typeName.endsWith(")")) {
-            SqlDataTypeSpec element = mapCastType(typeName.substring(6, typeName.length() - 1));
-            return new SqlDataTypeSpec(new org.apache.calcite.sql.SqlCollectionTypeNameSpec(
-                    element.getTypeNameSpec(), SqlTypeName.ARRAY, POS), POS);
-        }
-        // Parameterized types: DECIMAL(p,s), NUMERIC(p,s), VARCHAR(n)
-        int parenIdx = typeName.indexOf('(');
-        String baseName = parenIdx >= 0 ? typeName.substring(0, parenIdx) : typeName;
-        int precision = -1;
-        int scale = -1;
-        boolean scaleSpecified = false;
-        if (parenIdx >= 0) {
-            String params = typeName.substring(parenIdx + 1, typeName.length() - 1);
-            String[] parts = params.split(",");
-            precision = Integer.parseInt(parts[0].trim());
-            if (parts.length > 1) {
-                scale = Integer.parseInt(parts[1].trim());
-                scaleSpecified = true;
-            }
-        }
-        if (baseName.equals("TIMESTAMP_NS")) {
-            precision = 9;
-        }
-        SqlTypeName sqlType = switch (baseName) {
-            case "BIGINT" -> SqlTypeName.BIGINT;
-            case "INT", "INTEGER" -> SqlTypeName.INTEGER;
-            case "SMALLINT" -> SqlTypeName.SMALLINT;
-            case "TINYINT" -> SqlTypeName.TINYINT;
-            case "VARCHAR", "STRING" -> SqlTypeName.VARCHAR;
-            case "DOUBLE" -> SqlTypeName.DOUBLE;
-            case "FLOAT" -> SqlTypeName.FLOAT;
-            case "BOOLEAN" -> SqlTypeName.BOOLEAN;
-            case "DATE" -> SqlTypeName.DATE;
-            case "UUID" -> SqlTypeName.UUID;
-            case "TIMESTAMP" -> SqlTypeName.TIMESTAMP;
-            case "DECIMAL", "NUMERIC" -> SqlTypeName.DECIMAL;
-            case "BINARY", "VARBINARY", "VARIANT" -> SqlTypeName.VARBINARY;
-            case "TIMESTAMP_NS" -> SqlTypeName.TIMESTAMP;
-            case "GEOMETRY", "GEOGRAPHY" -> SqlTypeName.VARBINARY;
-            case "TIME" -> SqlTypeName.TIME;
-            default -> throw new IllegalArgumentException("Unsupported CAST type: " + typeName);
-        };
-        SqlBasicTypeNameSpec spec;
-        if (precision < 0) {
-            spec = new SqlBasicTypeNameSpec(sqlType, POS);
-        } else if (scaleSpecified) {
-            spec = new SqlBasicTypeNameSpec(sqlType, precision, scale, POS);
-        } else {
-            spec = new SqlBasicTypeNameSpec(sqlType, precision, POS);
-        }
-        return new SqlDataTypeSpec(spec, POS);
-    }
 
     // ── Operator mapping ──
 

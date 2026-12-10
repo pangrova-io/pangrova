@@ -12,6 +12,7 @@ import org.pangrova.parser.api.ast.expression.ArrayConstructor;
 import org.pangrova.parser.api.ast.expression.BinaryExpression;
 import org.pangrova.parser.api.ast.expression.CaseExpression;
 import org.pangrova.parser.api.ast.expression.CastExpression;
+import org.pangrova.parser.api.ast.type.DataTypeSpec;
 import org.pangrova.parser.api.ast.expression.ExistsExpression;
 import org.pangrova.parser.api.ast.expression.ExtractExpression;
 import org.pangrova.parser.api.ast.expression.FunctionCall;
@@ -285,18 +286,23 @@ class AstExpressionBuilder extends PangrovaSqlBaseVisitor<Object> {
     @Override
     public Expression visitCastExpr(PangrovaSqlParser.CastExprContext ctx) {
         Expression operand = (Expression) visit(ctx.expression());
-        return new CastExpression(operand, canonicalCastType(ctx.castType()));
+        return new CastExpression(operand, castTarget(ctx.columnType()));
     }
 
-    private static String canonicalCastType(PangrovaSqlParser.CastTypeContext ctx) {
-        // DOUBLE PRECISION is the same SQL type as DOUBLE; the token text would lose the space.
-        if (ctx.DOUBLE() != null) {
-            return "DOUBLE";
+    /**
+     * A cast writes an executable value, so only types that have a cast lowering are accepted as its target. The
+     * rejection points at the declaration instead of failing later inside the planner.
+     */
+    private DataTypeSpec castTarget(PangrovaSqlParser.ColumnTypeContext ctx) {
+        DataTypeSpec type = AstDdlDmlBuilder.buildDataTypeSpec(ctx);
+        if (type.supportsCast()) {
+            return type;
         }
-        if (ctx.ARRAY() != null) {
-            return "ARRAY(" + canonicalCastType(ctx.castType(0)) + ")";
-        }
-        return ctx.getText().toUpperCase(Locale.ROOT);
+        var token = ctx.getStart();
+        throw new ParseException(org.pangrova.common.enums.PangrovaErrorCode.PARSER_SYNTAX_ERROR,
+                "CAST to " + type.toCanonicalString() + " is not supported: the type can only be declared"
+                        + " for a column or produced by a function",
+                token.getLine(), token.getCharPositionInLine());
     }
 
     @Override

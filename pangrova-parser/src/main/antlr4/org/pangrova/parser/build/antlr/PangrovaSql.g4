@@ -401,7 +401,7 @@ expression
 primaryExpression
     : literal                                                       #literalExpr
     | QUESTION                                                      #parameterMarkerExpr
-    | CAST LPAREN expression AS castType RPAREN                     #castExpr
+    | CAST LPAREN expression AS columnType RPAREN                     #castExpr
     | EXTRACT LPAREN extractField FROM expression RPAREN            #extractExpr
     | SUBSTRING LPAREN expression FROM expression FOR expression RPAREN #substringFromForExpr
     | ARRAY LBRACKET (expression (COMMA expression)*)? RBRACKET     #arrayConstructorExpr
@@ -426,16 +426,6 @@ namedField
 
 extractField
     : YEAR | MONTH | DAY | HOUR | MINUTE | SECOND
-    ;
-
-castType
-    : BIGINT | INT | INTEGER | DOUBLE PRECISION_KW? | BOOLEAN | DATE | TIME | TIMESTAMP | STRING_TYPE
-    | FLOAT | TINYINT | SMALLINT | VARBINARY | UUID
-    | (DECIMAL | NUMERIC) (LPAREN precision=INTEGER_LITERAL (COMMA scale=INTEGER_LITERAL)? RPAREN)?
-    | VARCHAR (LPAREN length=INTEGER_LITERAL RPAREN)?
-    | ARRAY LPAREN castType RPAREN
-    | MAP LPAREN castType COMMA castType RPAREN
-    | STRUCT LPAREN structField (COMMA structField)* RPAREN
     ;
 
 windowSpec
@@ -1145,6 +1135,8 @@ autoEmbeddingClause
 columnType
     : BIGINT | INT | INTEGER | DOUBLE PRECISION_KW? | BOOLEAN | DATE | TIME | TIMESTAMP | STRING_TYPE | UUID
     | VARCHAR (LPAREN length=INTEGER_LITERAL RPAREN)?
+    | CHAR (LPAREN length=INTEGER_LITERAL RPAREN)?
+    | REAL
     | VARBINARY
     | DECIMAL (LPAREN precision=INTEGER_LITERAL (COMMA scale=INTEGER_LITERAL)? RPAREN)?
     | NUMERIC (LPAREN precision=INTEGER_LITERAL (COMMA scale=INTEGER_LITERAL)? RPAREN)?
@@ -1415,6 +1407,8 @@ TBLPROPERTIES : T B L P R O P E R T I E S;
 BIGINT      : B I G I N T;
 INT         : I N T;
 VARCHAR     : V A R C H A R;
+CHAR        : C H A R;
+REAL        : R E A L;
 VARBINARY   : V A R B I N A R Y;
 DOUBLE      : D O U B L E;
 BOOLEAN     : B O O L E A N;
@@ -1772,7 +1766,7 @@ nonReservedKeyword
     | TBLPROPERTIES | BIGINT | INT | VARCHAR | VARBINARY | DOUBLE | BOOLEAN | DATE | OFFSET
     | TIMESTAMP | STRING_TYPE | INTEGER | UUID
     | OUTER | OVER | PARTITION | FILTER
-    | DECIMAL | NUMERIC | FLOAT | TINYINT | SMALLINT | VECTOR | ARRAY | MAP | STRUCT
+    | DECIMAL | NUMERIC | FLOAT | TINYINT | SMALLINT | VECTOR | ARRAY | MAP | STRUCT | CHAR | REAL
     | PRIMARY | KEY | ENFORCED
     | DELETE | UPDATE | MERGE | USING | MATCHED | THEN | IS
     | OVERWRITE | ADD | COLUMN | RENAME | TO | SCHEMAS | SCHEMA | TABLES | CONTROLS

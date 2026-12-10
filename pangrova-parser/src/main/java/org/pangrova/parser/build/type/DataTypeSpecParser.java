@@ -135,7 +135,13 @@ public final class DataTypeSpecParser {
     private DataTypeSpec.PrimitiveType parsePrimitive(String token) {
         consumeToken(token);
         BaseType baseType = BaseType.valueOf(token);
-        return new DataTypeSpec.PrimitiveType(baseType);
+        if (peekChar() != '(') {
+            return DataTypeSpec.PrimitiveType.of(baseType);
+        }
+        consumeChar('(');
+        int length = parseInteger();
+        consumeChar(')');
+        return DataTypeSpec.PrimitiveType.of(baseType, length);
     }
 
     private String peekToken() {

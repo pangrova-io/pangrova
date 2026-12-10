@@ -366,7 +366,7 @@ public final class AstPrinter {
     }
 
     private String printCast(CastExpression cast) {
-        return "CAST(" + printExpr(cast.operand()) + " AS " + cast.targetType() + ")";
+        return "CAST(" + printExpr(cast.operand()) + " AS " + cast.targetType().toCanonicalString() + ")";
     }
 
     private String printIn(InExpression in) {

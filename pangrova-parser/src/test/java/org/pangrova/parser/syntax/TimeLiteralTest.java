@@ -45,7 +45,7 @@ class TimeLiteralTest {
             "GEOMETRY,GEOMETRY", "GEOGRAPHY,GEOGRAPHY", "BLOB,BLOB"})
     void primitiveDdlDispatchMatchesEachGrammarToken(String sqlType, BaseType base) {
         var create = (CreateTableStatement) parser.parse("CREATE TABLE events (value " + sqlType + ")");
-        assertThat(create.columns().get(0).type()).isEqualTo(new DataTypeSpec.PrimitiveType(base));
+        assertThat(create.columns().get(0).type()).isEqualTo(DataTypeSpec.PrimitiveType.of(base));
     }
 
     @Test
