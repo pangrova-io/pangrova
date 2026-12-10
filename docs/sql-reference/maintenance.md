@@ -162,6 +162,11 @@ snapshot. If the exact commit cannot be identified, its snapshot and file
 metrics remain unknown; the observation never reissues the write. This does
 not qualify atomic publication for retained Paimon tables.
 
+Dedicated COMPACT for ordinary Paimon fixed-bucket tables uses a compaction-only
+SDK writer, including when ingestion retains the table's `write-only = true`
+setting. The table setting is unchanged; the maintenance call does not enable
+background compaction in ingestion or change snapshot expiration.
+
 For ordinary append-only Paimon tables using `bucket = -1`, the connector uses
 Paimon's dedicated append compaction planner and tasks rather than its bucketed
 writer. Candidate eligibility and grouping follow the table's SDK compaction

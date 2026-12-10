@@ -14,6 +14,8 @@ import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.types.DataTypes;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
 import org.pangrova.connector.api.compaction.CompactionStage;
@@ -24,6 +26,7 @@ import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
@@ -34,8 +37,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class PaimonFixedAppendCompactionTest {
     @TempDir java.nio.file.Path directory;
 
-    @Test
-    void fixedBucketStagesPreserveEachPartitionAndBucket() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void fixedBucketStagesPreserveEachPartitionAndBucket(boolean writeOnly) throws Exception {
         var io = new LocalFileIO();
         var warehouse = new Path(directory.resolve("warehouse").toString());
         try (var catalog = new FileSystemCatalog(io, warehouse)) {
@@ -44,7 +48,8 @@ class PaimonFixedAppendCompactionTest {
             catalog.createTable(id, Schema.newBuilder().column("region", DataTypes.STRING())
                     .column("id", DataTypes.BIGINT()).column("value", DataTypes.BIGINT())
                     .partitionKeys("region").option("bucket", "2").option("bucket-key", "id")
-                    .option("file.format", "parquet").option("compaction.min.file-num", "1000").build(), false);
+                    .option("file.format", "parquet").option("compaction.min.file-num", "1000")
+                    .option("write-only", Boolean.toString(writeOnly)).build(), false);
             var table = (FileStoreTable) catalog.getTable(id);
             for (int i = 0; i < 3; i++) {
                 append(table, i);
@@ -68,6 +73,42 @@ class PaimonFixedAppendCompactionTest {
             assertThat(scope).containsExactlyInAnyOrder("east:0", "east:1", "west:0", "west:1");
             assertThat(table.snapshotManager().latestSnapshot().id()).isEqualTo(parent.id());
             publishAndCheck(table, parent, original, staged, io, expectedRows);
+            var reopened = (FileStoreTable) catalog.getTable(id);
+            assertThat(reopened.coreOptions().writeOnly()).isEqualTo(writeOnly);
+            assertThat(rows(reopened.copy(Map.of("scan.snapshot-id", Long.toString(parent.id())))))
+                    .isEqualTo(expectedRows);
+        }
+    }
+
+    @Test
+    void explicitCompactProcedureKeepsIngestionWriteOnlyAndHistoricalRows() throws Exception {
+        var io = new LocalFileIO();
+        var warehouse = new Path(directory.resolve("dedicated-warehouse").toString());
+        try (var catalog = new FileSystemCatalog(io, warehouse)) {
+            catalog.createDatabase("db", true);
+            var id = Identifier.create("db", "dedicated_append");
+            catalog.createTable(id, Schema.newBuilder().column("region", DataTypes.STRING())
+                    .column("id", DataTypes.BIGINT()).column("value", DataTypes.BIGINT())
+                    .partitionKeys("region").option("bucket", "2").option("bucket-key", "id")
+                    .option("file.format", "parquet").option("write-only", "true").build(), false);
+            var table = (FileStoreTable) catalog.getTable(id);
+            for (int i = 0; i < 3; i++) append(table, i);
+            var parent = table.snapshotManager().latestSnapshot();
+            var expected = rows(table);
+            var summary = new PaimonProcedureExecutor(catalog, directory.resolve("dedicated-spill").toString())
+                    .execute("compact", Map.of("arg0", "db.dedicated_append")).get(0);
+            assertThat(summary.getLong("files_compacted")).isEqualTo(12);
+            assertThat(summary.getLong("files_produced")).isEqualTo(4);
+            var reopened = (FileStoreTable) catalog.getTable(id);
+            assertThat(reopened.coreOptions().writeOnly()).isTrue();
+            assertThat(reopened.snapshotManager().latestSnapshot().id()).isEqualTo(parent.id() + 1);
+            assertThat(rows(reopened)).isEqualTo(expected);
+            assertThat(rows(reopened.copy(Map.of("scan.snapshot-id", Long.toString(parent.id())))))
+                    .isEqualTo(expected);
+            append(reopened, 3);
+            var current = (FileStoreTable) catalog.getTable(id);
+            assertThat(current.coreOptions().writeOnly()).isTrue();
+            assertThat(rows(current)).hasSize(64).containsAll(expected);
         }
     }
 

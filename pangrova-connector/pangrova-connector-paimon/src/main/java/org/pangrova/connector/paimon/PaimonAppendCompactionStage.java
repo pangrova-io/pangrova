@@ -1,5 +1,6 @@
 package org.pangrova.connector.paimon;
 
+import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.append.AppendCompactTask;
 import org.apache.paimon.data.BinaryRow;
@@ -15,6 +16,7 @@ import org.apache.paimon.table.sink.TableWriteImpl;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CancellationException;
@@ -91,7 +93,11 @@ final class PaimonAppendCompactionStage implements AutoCloseable {
             compactExecutor = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
                     new ArrayBlockingQueue<>(1));
             spill = new IOManagerImpl(spillDirectory.toString());
-            writer = table.newWrite(commitUser);
+            // Explicit fixed-bucket maintenance needs its SDK compaction manager,
+            // even when the original table disables compaction in ingestion.
+            var writerTable = table.bucketMode() == BucketMode.HASH_FIXED && table.coreOptions().writeOnly()
+                    ? table.copy(Map.of(CoreOptions.WRITE_ONLY.key(), "false")) : table;
+            writer = writerTable.newWrite(commitUser);
             writer.withCompactExecutor(compactExecutor).withIOManager(spill);
             if (!(writer.getWrite() instanceof BaseAppendFileStoreWrite append)) {
                 throw new IOException("Paimon SDK writer differs from the plain append stage");
