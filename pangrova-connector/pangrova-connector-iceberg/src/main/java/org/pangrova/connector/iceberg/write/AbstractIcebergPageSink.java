@@ -208,7 +208,8 @@ abstract sealed class AbstractIcebergPageSink implements ColumnarPageSink
 
     private DataWriter<Record> initPartitionWriter(PartitionData partition) {
         PartitionSpec spec = table.spec();
-        String filePath = table.location() + "/data/" + UUID.randomUUID() + ".parquet";
+        String filePath = IcebergOrdinaryDataLocations.newLocation(table, spec, partition,
+                UUID.randomUUID() + ".parquet");
         OutputFile outputFile = table.io().newOutputFile(filePath);
         try {
             var builder = Parquet.writeData(outputFile)
@@ -323,7 +324,7 @@ abstract sealed class AbstractIcebergPageSink implements ColumnarPageSink
 
     private DataWriter<Record> initUnpartitionedWriter() {
         String filePath = issuedObjectUri == null
-                ? table.location() + "/data/" + UUID.randomUUID() + ".parquet" : issuedObjectUri;
+                ? IcebergOrdinaryDataLocations.newLocation(table, UUID.randomUUID() + ".parquet") : issuedObjectUri;
         OutputFile outputFile = table.io().newOutputFile(filePath);
         try {
             var builder = Parquet.writeData(outputFile)

@@ -71,7 +71,7 @@ fn guard<T>(fallback: T, operation: impl FnOnce() -> T) -> T {
     catch_unwind(AssertUnwindSafe(operation)).unwrap_or(fallback)
 }
 #[no_mangle]
-pub extern "C" fn pangrova_fs_abi_version() -> u32 { 1 }
+pub extern "C" fn pangrova_fs_abi_version() -> u32 { 2 }
 #[no_mangle]
 pub extern "C" fn pangrova_fs_runtime_init() -> i32 {
     guard(-1, || crate::runtime().map_or(-1, |_| 0))

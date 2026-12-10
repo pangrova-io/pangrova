@@ -9,7 +9,7 @@
 extern "C" {
 #endif
 
-#define PANGROVA_FS_ABI_VERSION 1u
+#define PANGROVA_FS_ABI_VERSION 2u
 #define PANGROVA_FS_STAT_MAX_VERSION_BYTES 1024u
 #define PANGROVA_FS_STAT_MAX_ETAG_BYTES 4096u
 
@@ -47,6 +47,20 @@ typedef struct PangrovaFsNativePayload {
 uint32_t pangrova_fs_abi_version(void);
 int32_t pangrova_fs_runtime_init(void);
 void pangrova_fs_runtime_shutdown(void);
+
+/* Private exact source opener using the original canonical Worker-local
+ * binding and exact original catalog/scope/receipt. No grant or provider I/O
+ * occurs at open. The admitted reader owns its provider session and runtime. */
+typedef enum PangrovaFsSourceProfile {
+  PANGROVA_FS_SOURCE_ORDINARY = 0,
+  PANGROVA_FS_SOURCE_ICEBERG = 1,
+  PANGROVA_FS_SOURCE_PAIMON = 2
+} PangrovaFsSourceProfile;
+PangrovaFsVersionReader* pangrova_fs_source_version_reader_open(
+    const uint8_t* canonical_binding, size_t binding_len, const char* uri,
+    const char* version, uint64_t object_size, const uint8_t* scope_sha256,
+    const uint8_t* canonical_catalog, size_t catalog_len, const char* tenant,
+    uint32_t profile, const char* table_root);
 
 /* These operations take an already admitted handle. GET and HEAD are joined
  * and bounded. Failed calls invalidate any output. Release only after all

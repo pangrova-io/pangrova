@@ -6,7 +6,7 @@
 #include <stdexcept>
 #include <utility>
 
-#include "lance/LanceStorageContext.h"
+#include "lance_c_ffi.h"
 #include "pangrova_fs_ffi.h"
 
 namespace pangrova::resource {
@@ -82,24 +82,21 @@ std::unique_ptr<ScopedObjectVersionReader> openScopedS3SourceReader(
   if (source.provider != protocol::v2::ExactObjectRevisionRef::PROVIDER_S3) {
     throw std::invalid_argument("Invalid exact scoped source authority");
   }
-  // The original Rust scoped S3 reader owns its storage state; only the S3
-  // branch constructs this existing FFI storage authority.
+  // The existing canonical scope opens a filesystem-owned original reader;
+  // ordinary sources do not construct a format SDK storage handle.
   const auto binding = storage.SerializeAsString();
   if (binding.empty() || pangrova_fs_abi_version() != PANGROVA_FS_ABI_VERSION ||
       lance_ffi_abi_version() != PANGROVA_LANCE_C_FFI_ABI_VERSION) {
     throw std::runtime_error("Scoped source backend requires exact Native ABI and storage authority");
   }
-  lance::LanceStorageContext authority(binding);
   const auto* scope = reinterpret_cast<const uint8_t*>(source.scope_sha256.data());
   const auto* catalog = reinterpret_cast<const uint8_t*>(source.catalog.data());
-  const auto openPublished = source.paimon ? lance_ffi_paimon_source_version_reader_open
-                                          : lance_ffi_iceberg_source_version_reader_open;
-  auto* handle = source.table_root.empty()
-      ? lance_ffi_source_version_reader_open(authority.get(), source.uri.c_str(),
-          source.provider_version.c_str(), source.size, scope, catalog, source.catalog.size(), tenant.c_str())
-      : openPublished(authority.get(), source.uri.c_str(),
-          source.provider_version.c_str(), source.size, scope, catalog, source.catalog.size(), tenant.c_str(),
-          source.table_root.c_str());
+  const auto profile = source.table_root.empty() ? PANGROVA_FS_SOURCE_ORDINARY
+      : source.paimon ? PANGROVA_FS_SOURCE_PAIMON : PANGROVA_FS_SOURCE_ICEBERG;
+  auto* handle = pangrova_fs_source_version_reader_open(
+      reinterpret_cast<const uint8_t*>(binding.data()), binding.size(), source.uri.c_str(),
+      source.provider_version.c_str(), source.size, scope, catalog, source.catalog.size(), tenant.c_str(),
+      profile, source.table_root.empty() ? nullptr : source.table_root.c_str());
   SourceReaderHandle reader(handle, pangrova_fs_version_reader_close);
   if (!reader) {
     throw std::runtime_error("Exact source revision differs from the scoped Native authority");

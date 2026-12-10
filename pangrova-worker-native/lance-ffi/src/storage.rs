@@ -1,6 +1,6 @@
 //! Decodes the canonical Worker-local ObjectStoreExecutionBinding, never ambient credentials.
 use lance_io::object_store::ObjectStoreParams;
-use prost::Message;
+#[cfg(any(test, not(pangrova_sdk_modern_storage)))]
 use std::collections::HashMap;
 #[cfg(pangrova_sdk_modern_storage)]
 use std::sync::Arc;
@@ -8,24 +8,13 @@ use std::sync::Arc;
 use lance_io::object_store::{ObjectStoreRegistry, storage_options::StorageOptionsAccessor};
 #[cfg(pangrova_sdk_modern_storage)]
 use object_store::{aws::AmazonS3, client::HttpClient};
-use pangrova_native_filesystem::{S3Session, location};
+use pangrova_native_filesystem::S3Session;
 
 use crate::canonical::pangrova::protocol::v2::{
-    CatalogExecutionBinding, ObjectStoreExecutionBinding as Binding,
+    CatalogExecutionBinding,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PublishedFormat { Iceberg, Paimon }
-
-impl PublishedFormat {
-    pub(crate) fn connector(self) -> &'static str {
-        match self { Self::Iceberg => "iceberg", Self::Paimon => "paimon" }
-    }
-
-    fn revision_profile(self) -> &'static str {
-        match self { Self::Iceberg => "iceberg-warehouse", Self::Paimon => "paimon-retained-source-v1" }
-    }
-}
+use crate::filesystem_source_context::FilesystemSourceContext;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AtomicCommitStore {
@@ -61,10 +50,7 @@ impl AtomicCommitStore {
 
 #[derive(Clone)]
 pub(crate) struct StorageContext {
-    catalog: CatalogExecutionBinding,
-    warehouse: String,
-    tenant: String,
-    options: HashMap<String, String>,
+    binding: FilesystemSourceContext,
     // The same decoded immutable owner survives each scoped call. No
     // shared provider client across catalog deployments/tenants/tasks.
     #[cfg(pangrova_sdk_modern_storage)]
@@ -84,10 +70,12 @@ impl StorageContext {
             .to_string_lossy()
             .to_string();
         Self {
-            catalog: CatalogExecutionBinding::default(),
-            warehouse,
-            tenant: "tenant".into(),
-            options: HashMap::new(),
+            binding: FilesystemSourceContext {
+                catalog: CatalogExecutionBinding::default(),
+                warehouse,
+                tenant: "tenant".into(),
+                options: HashMap::new(),
+            },
             #[cfg(pangrova_sdk_modern_storage)]
             registry: Arc::new(ObjectStoreRegistry::default()),
             #[cfg(pangrova_sdk_modern_storage)]
@@ -97,102 +85,15 @@ impl StorageContext {
         }
     }
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.is_empty() || bytes.len() > 64 * 1024 {
-            return Err("Worker-local storage binding violates its 64 KiB limit".into());
-        }
-        let binding =
-            Binding::decode(bytes).map_err(|_| "Malformed Worker-local storage binding")?;
-        if binding.catalog.is_none() || binding.tenant_id.trim().is_empty() {
-            return Err("Worker-local storage binding requires catalog and tenant".into());
-        }
-        // A typed binding must match its warehouse scheme. OSS bindings are mapped
-        // to the same aws_* options since OSS is S3-compatible at the API level.
-        normalized(&binding.warehouse_uri)?;
-        let mut options = HashMap::new();
-        if binding.warehouse_uri.starts_with("s3://") {
-            let s3 = binding
-                .s3
-                .ok_or("S3 requires explicit catalog-scoped storage settings")?;
-            let scheme = if s3.tls_enabled {
-                "https://"
-            } else {
-                "http://"
-            };
-            if !s3.endpoint.starts_with(scheme)
-                || s3.endpoint.len() <= scheme.len()
-                || s3.endpoint.contains(['@', '?', '#'])
-                || s3.region.trim().is_empty()
-                || s3.access_key.trim().is_empty()
-                || s3.secret_key.trim().is_empty()
-            {
-                return Err(
-                    "S3 endpoint/TLS/region/credentials are incomplete or inconsistent".into(),
-                );
-            }
-            options.extend([
-                ("aws_endpoint".into(), s3.endpoint),
-                ("aws_region".into(), s3.region),
-                ("aws_access_key_id".into(), s3.access_key),
-                ("aws_secret_access_key".into(), s3.secret_key),
-                ("aws_allow_http".into(), (!s3.tls_enabled).to_string()),
-                (
-                    "aws_virtual_hosted_style_request".into(),
-                    (!s3.path_style_access).to_string(),
-                ),
-                ("aws_skip_signature".into(), "false".into()),
-            ]);
-            if !s3.security_token.is_empty() {
-                options.insert("aws_session_token".into(), s3.security_token);
-            }
-        } else if binding.warehouse_uri.starts_with("oss://") {
-            let oss = binding
-                .oss
-                .ok_or("OSS requires explicit catalog-scoped storage settings")?;
-            let scheme = if oss.tls_enabled {
-                "https://"
-            } else {
-                "http://"
-            };
-            if !oss.endpoint.starts_with(scheme)
-                || oss.endpoint.len() <= scheme.len()
-                || oss.endpoint.contains(['@', '?', '#'])
-                || oss.region.trim().is_empty()
-                || oss.access_key.trim().is_empty()
-                || oss.secret_key.trim().is_empty()
-            {
-                return Err(
-                    "OSS endpoint/TLS/region/credentials are incomplete or inconsistent".into(),
-                );
-            }
-            options.extend([
-                ("aws_endpoint".into(), oss.endpoint),
-                ("aws_region".into(), oss.region),
-                ("aws_access_key_id".into(), oss.access_key),
-                ("aws_secret_access_key".into(), oss.secret_key),
-                ("aws_allow_http".into(), (!oss.tls_enabled).to_string()),
-                (
-                    "aws_virtual_hosted_style_request".into(),
-                    (!oss.path_style_access).to_string(),
-                ),
-                ("aws_skip_signature".into(), "false".into()),
-            ]);
-            if !oss.security_token.is_empty() {
-                options.insert("aws_session_token".into(), oss.security_token);
-            }
-        } else if binding.s3.is_some() || binding.oss.is_some() {
-            return Err("Local warehouse must not carry S3 or OSS credentials".into());
-        }
+        let binding = FilesystemSourceContext::decode(bytes)?;
         #[cfg(pangrova_sdk_modern_storage)]
         let runtime = crate::modern_read_ffi::runtime()?;
         #[cfg(pangrova_sdk_modern_storage)]
-        let artifact_session = if binding.warehouse_uri.starts_with("s3://") {
-            Some(S3Session::new(binding.warehouse_uri.clone(), options.clone(), runtime.clone())?)
+        let artifact_session = if binding.warehouse.starts_with("s3://") {
+            Some(S3Session::new(binding.warehouse.clone(), binding.options.clone(), runtime.clone())?)
         } else { None };
         Ok(Self {
-            catalog: binding.catalog.unwrap(),
-            warehouse: binding.warehouse_uri,
-            tenant: binding.tenant_id,
-            options,
+            binding,
             #[cfg(pangrova_sdk_modern_storage)]
             registry: Arc::new(ObjectStoreRegistry::default()),
             #[cfg(pangrova_sdk_modern_storage)]
@@ -202,80 +103,20 @@ impl StorageContext {
         })
     }
 
+    pub(crate) fn filesystem_source_context(&self) -> &FilesystemSourceContext { &self.binding }
+
     pub(crate) fn require_binding(
-        &self,
-        catalog: &CatalogExecutionBinding,
-        tenant: &str,
+        &self, catalog: &CatalogExecutionBinding, tenant: &str,
     ) -> Result<(), String> {
-        if catalog != &self.catalog || tenant != self.tenant {
-            return Err(
-                "Metadata request differs from its Worker-local catalog or tenant binding".into(),
-            );
-        }
-        Ok(())
+        self.binding.require_binding(catalog, tenant)
     }
 
     pub(crate) fn require_uri(&self, uri: &str, tenant: Option<&str>) -> Result<(), String> {
-        let (kind, path) = location(uri)?;
-        let (root_kind, root) = location(&self.warehouse)?;
-        if kind != root_kind
-            || path == root
-            || !path.starts_with(&root)
-            || tenant.is_some_and(|value| value != self.tenant)
-        {
-            return Err(
-                "Dataset URI or tenant escapes its catalog-scoped storage authority".into(),
-            );
-        }
-        Ok(())
+        self.binding.require_uri(uri, tenant)
     }
 
-    /// The source scope is the original literal provider namespace, not a credential.
-    /// Match the canonical ObjectLocation route proof independently at the C ABI.
     pub(crate) fn require_source_revision_scope(&self, dataset_uri: &str, scope: &[u8]) -> Result<(), String> {
-        if scope.is_empty() { return Ok(()); } // historical source authority
-        self.require_uri(dataset_uri, None)?;
-        self.require_exact_scope("managed-source-v2", dataset_uri, scope)
-    }
-
-    // The profile and its root are fixed by the original receipt authority.
-    // Qualify literal path-style object storage origins for both S3 and OSS.
-    pub(crate) fn require_file_revision_scope(&self, uri: &str, scope: &[u8], publication: Option<(PublishedFormat, &str)>)
-            -> Result<(), String> {
-        self.require_uri(uri, None)?;
-        if scope.len() != 32 || uri.contains('%')
-            || !(uri.starts_with("s3://") || uri.starts_with("oss://"))
-            || self.options.get("aws_virtual_hosted_style_request").map(String::as_str) != Some("false") {
-            return Err("Ordinary exact read requires its canonical path-style object storage route".into());
-        }
-        let endpoint = self.options.get("aws_endpoint").ok_or("Missing exact source endpoint")?;
-        let origin = url::Url::parse(endpoint).map_err(|_| "Invalid exact source endpoint")?;
-        if origin.path() != "/" || endpoint.ends_with('/') || origin.host().is_none()
-            || !origin.username().is_empty() || origin.password().is_some()
-            || origin.query().is_some() || origin.fragment().is_some() {
-            return Err("Ordinary exact read requires a literal object storage origin".into());
-        }
-        match publication {
-            Some((format, root)) => {
-                self.require_uri(root, None)?;
-                if root.ends_with('/') || !uri.strip_prefix(root).is_some_and(|suffix|
-                    suffix.starts_with('/') && suffix.len() > 1 && !suffix.contains("//")) {
-                    return Err("File is outside its original publication root".into());
-                }
-                self.require_exact_scope(format.revision_profile(), root, scope)
-            }
-            None => self.require_exact_scope("ordinary-source-file-v1", &self.warehouse, scope),
-        }
-    }
-
-    fn require_exact_scope(&self, profile: &str, root_uri: &str, scope: &[u8]) -> Result<(), String> {
-        let endpoint = self.options.get("aws_endpoint").ok_or("Missing exact source endpoint")?;
-        let region = self.options.get("aws_region").ok_or("Missing exact source region")?;
-        let path_style = match self.options.get("aws_virtual_hosted_style_request").map(String::as_str) {
-            Some("true") => "false", Some("false") => "true",
-            _ => return Err("Missing exact source path style".into()),
-        };
-        crate::exact_version_range::require_s3_scope(profile, root_uri, endpoint, region, path_style, scope)
+        self.binding.require_source_revision_scope(dataset_uri, scope)
     }
 
     pub(crate) async fn open_exact_version_reader(&self, uri: &str, version: &str, size: u64)
@@ -283,7 +124,7 @@ impl StorageContext {
         #[cfg(not(pangrova_sdk_modern_storage))]
         {
             let (store, path) = self.artifact_s3(uri)?;
-            let region = self.options.get("aws_region").ok_or("Missing exact object region")?;
+            let region = self.binding.options.get("aws_region").ok_or("Missing exact object region")?;
             crate::exact_version_range::ExactVersionReader::s3(&store, &path, region, version, size).await
         }
         #[cfg(pangrova_sdk_modern_storage)]
@@ -302,7 +143,7 @@ impl StorageContext {
     pub(crate) fn artifact_s3(&self, uri: &str)
             -> Result<(object_store::aws::AmazonS3, object_store::path::Path), String> {
         #[cfg(not(pangrova_sdk_modern_storage))]
-        { self.s3_backend(uri, &self.tenant, true) }
+        { self.s3_backend(uri, &self.binding.tenant, true) }
         #[cfg(pangrova_sdk_modern_storage)]
         {
             let (store, _, path) = self.artifact_transport(uri)?;
@@ -313,7 +154,7 @@ impl StorageContext {
     #[cfg(pangrova_sdk_modern_storage)]
     pub(crate) fn artifact_transport(&self, uri: &str)
             -> Result<(AmazonS3, HttpClient, object_store::path::Path), String> {
-        self.require_uri(uri, Some(&self.tenant))?;
+        self.require_uri(uri, Some(&self.binding.tenant))?;
         self.artifact_session()?.transport(uri)
     }
 
@@ -330,7 +171,7 @@ impl StorageContext {
         let (_, base) = object_store::ObjectStoreScheme::parse(&uri).map_err(|e| e.to_string())?;
         let mut builder = object_store::aws::AmazonS3Builder::new()
             .with_bucket_name(uri.host_str().ok_or("Missing versioned S3 bucket")?);
-        for (key, value) in &self.options {
+        for (key, value) in &self.binding.options {
             builder = builder.with_config(key.parse().map_err(|_| "Invalid Worker S3 option")?, value);
         }
         if artifact {
@@ -345,13 +186,13 @@ impl StorageContext {
         params
             .storage_options
             .get_or_insert_with(HashMap::new)
-            .extend(self.options.clone());
+            .extend(self.binding.options.clone());
         params
     }
 
     #[cfg(pangrova_sdk_modern_storage)]
     pub(crate) fn options_value(&self, key: &str) -> Option<String> {
-        self.options.get(key).cloned()
+        self.binding.options.get(key).cloned()
     }
 
     #[cfg(pangrova_sdk_modern_storage)]
@@ -360,7 +201,7 @@ impl StorageContext {
         // Worker-owned settings. No ambient provider or implicit refresh.
         ObjectStoreParams {
             storage_options_accessor: Some(Arc::new(
-                StorageOptionsAccessor::with_static_options(self.options.clone()))),
+                StorageOptionsAccessor::with_static_options(self.binding.options.clone()))),
             ..Default::default()
         }
     }
@@ -400,14 +241,11 @@ impl StorageContext {
     }
 }
 
-fn normalized(uri: &str) -> Result<(), String> {
-    location(uri).map(|_| ())
-}
-
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use prost::Message;
+    use crate::canonical::pangrova::protocol::v2::ObjectStoreExecutionBinding as Binding;
     use crate::canonical::pangrova::protocol::v2::{
         OssExecutionSettings as OssSettings, S3ExecutionSettings as S3Settings,
     };
@@ -462,12 +300,12 @@ mod tests {
             ..Default::default()
         });
         let storage = StorageContext::decode(&value.encode_to_vec()).unwrap();
-        assert_eq!(storage.options.get("aws_endpoint").unwrap(), "http://oss-cn-hangzhou.example.com");
-        assert_eq!(storage.options.get("aws_region").unwrap(), "cn-hangzhou");
-        assert_eq!(storage.options.get("aws_access_key_id").unwrap(), "oss-access");
-        assert_eq!(storage.options.get("aws_secret_access_key").unwrap(), "oss-secret");
-        assert_eq!(storage.options.get("aws_allow_http").unwrap(), "true");
-        assert_eq!(storage.options.get("aws_virtual_hosted_style_request").unwrap(), "false");
+        assert_eq!(storage.binding.options.get("aws_endpoint").unwrap(), "http://oss-cn-hangzhou.example.com");
+        assert_eq!(storage.binding.options.get("aws_region").unwrap(), "cn-hangzhou");
+        assert_eq!(storage.binding.options.get("aws_access_key_id").unwrap(), "oss-access");
+        assert_eq!(storage.binding.options.get("aws_secret_access_key").unwrap(), "oss-secret");
+        assert_eq!(storage.binding.options.get("aws_allow_http").unwrap(), "true");
+        assert_eq!(storage.binding.options.get("aws_virtual_hosted_style_request").unwrap(), "false");
         for uri in ["/warehouse", "s3://bucket/warehouse"] {
             let mut mismatched = binding(uri);
             mismatched.oss = Some(Default::default());

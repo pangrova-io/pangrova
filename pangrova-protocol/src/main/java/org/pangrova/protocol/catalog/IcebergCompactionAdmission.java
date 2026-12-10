@@ -3,7 +3,9 @@ package org.pangrova.protocol.catalog;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
+import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.connector.api.compaction.CompactionPlan;
+import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
@@ -18,6 +20,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.UUID;
 
 /**
  * Original input for a private Iceberg compaction candidate, not a physical slot or publication authority.
@@ -223,6 +226,54 @@ public record IcebergCompactionAdmission(String principal, ConnectorMaintenanceR
         }
     }
 
+    /** Format-owned location of the original stage descriptor, never an object grant. */
+    public static String stageResultUri(String tableRoot, UUID attemptId) {
+        return tableRoot + "/_pangrova/maintenance/" + attemptId + ".iceberg";
+    }
+
+    /** The original durable admission and exact complete plan, before final SDK metadata preparation. */
+    public record PublicationInput(RecordedReference original, CompactionPlanningRequest request, CompactionPlan plan) {
+        public PublicationInput {
+            Objects.requireNonNull(original);
+            Objects.requireNonNull(request);
+            Objects.requireNonNull(plan);
+            var admission = original.admission();
+            var parent = admission.parent().plan();
+            if (!admission.run().equals(request.run()) || !admission.principal().equals(request.principal())
+                    || !request.run().equals(plan.run()) || !request.table().equals(plan.table())
+                    || !request.budget().equals(plan.budget())
+                    || !request.key().equals(new SourceTableKey(parent.tenant(),
+                            new SchemaTableName(parent.schema(), parent.table())))
+                    || !"ICEBERG".equals(plan.table().format())
+                    || !parent.tableUuid().toString().equals(plan.table().formatTableUuid())
+                    || !parent.scope().tableRoot().equals(plan.table().location())) {
+                throw new IllegalArgumentException("Iceberg final input differs from the original admitted plan");
+            }
+        }
+    }
+
+    /** Original complete, physically verified settlement. It opens no final metadata write or publication. */
+    public record SettledSource(PublicationInput input, SourceCatalogDeclaration declaration,
+            String settlementSha256, Runnable requireActive, SettledGroups groups) {
+        public SettledSource {
+            Objects.requireNonNull(input);
+            Objects.requireNonNull(declaration);
+            Objects.requireNonNull(requireActive);
+            Objects.requireNonNull(groups);
+            Sha256Digests.requireSha256(settlementSha256, "Iceberg original complete settlement");
+            if (!input.original().admission().parent().plan().deployment().equals(declaration.deployment())
+                    || !input.request().matchesDeployment(declaration)) {
+                throw new IllegalArgumentException("Iceberg original settlement differs from its admitted catalog");
+            }
+        }
+    }
+
+    /** Reopens only an original already settled exact stage from the complete plan. */
+    @FunctionalInterface
+    public interface SettledGroups {
+        MaintenanceStageObjectAuthority.Settled require(long pageOrdinal, CompactionStage.Receipt receipt);
+    }
+
     /** The catalog host's maintenance input port; never substitutes a provider or logical owner. */
     public interface Provider {
         /** Read-only preview; an empty result means the table is not enrolled in the retained cohort. */
@@ -245,5 +296,9 @@ public record IcebergCompactionAdmission(String principal, ConnectorMaintenanceR
 
         /** Original canonical V249 stage; read existing parent admission before any physical output. */
         StageSource openIcebergCompactionStage(CompactionStageRequest request);
+
+        /** Original complete issued/drained settlement for read-only private final preparation. */
+        SettledSource openIcebergCompactionSettlements(PublicationInput input,
+                CompactionMaintenance.SettlementSource settlements);
     }
 }

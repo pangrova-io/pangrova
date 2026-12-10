@@ -76,7 +76,9 @@ public final class IcebergDeleteWriter {
             }
             previous = position;
         }
-        OutputFile output = newDeleteOutputFile(table);
+        String path = IcebergOrdinaryDataLocations.newLocation(table, table.spec(), source.partition(),
+                UUID.randomUUID() + "-deletes.parquet");
+        OutputFile output = table.io().newOutputFile(path);
         try {
             PositionDeleteWriter<Record> writer = java.util.Objects.requireNonNull(Parquet.writeDeletes(output)
                     .setAll(table.properties())
@@ -270,7 +272,7 @@ public final class IcebergDeleteWriter {
     // -- shared helpers --
 
     private static OutputFile newDeleteOutputFile(Table table) {
-        String path = table.location() + "/data/" + UUID.randomUUID() + "-deletes.parquet";
+        String path = IcebergOrdinaryDataLocations.newLocation(table, UUID.randomUUID() + "-deletes.parquet");
         return table.io().newOutputFile(path);
     }
 }

@@ -9,6 +9,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.text.Utf8Order;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.protocol.catalog.IcebergCompactionAdmission;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority;
 
 import java.nio.ByteBuffer;
@@ -34,7 +35,7 @@ public final class IcebergCompactionResult {
     private IcebergCompactionResult() {}
 
     public static String resultUri(CatalogObjectMembership.Scope scope, CompactionStage.Attempt attempt) {
-        return scope.tableRoot() + "/_pangrova/maintenance/" + attempt.attemptId() + ".iceberg";
+        return IcebergCompactionAdmission.stageResultUri(scope.tableRoot(), attempt.attemptId());
     }
 
     public static String dataPrefix(CatalogObjectMembership.Scope scope, CompactionStage.Attempt attempt) {

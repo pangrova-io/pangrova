@@ -27,6 +27,7 @@ import org.pangrova.connector.api.metadata.SourceSchemaEvolutionIntent;
 import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
 
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 
 import org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority;
 import org.pangrova.persistence.workflow.api.security.TableControlWriteAuthority;
@@ -80,6 +81,7 @@ import java.util.function.Consumer;
 import java.util.function.Function;
 import org.pangrova.protocol.catalog.enums.SourceMutationOutputKind;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
+import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
 import org.pangrova.protocol.catalog.CompactionPlanningRequest;
@@ -483,6 +485,55 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                     return new IcebergCompactionAdmission.StageObjects(members,
                             new JdbcMaintenanceObjectSlots(request, scope, transactions));
                 });
+    }
+
+    @Override
+    public IcebergCompactionAdmission.SettledSource openIcebergCompactionSettlements(
+            IcebergCompactionAdmission.PublicationInput input, CompactionMaintenance.SettlementSource settlements) {
+        Objects.requireNonNull(input);
+        var original = input.original();
+        var request = input.request();
+        var plan = input.plan();
+        var expected = currentOwner.apply(plan.run().runId().toString());
+        var scope = original.admission().parent().plan().scope();
+        var ready = transaction(c -> {
+            requireExecutionOwner(c, expected);
+            var parent = JdbcIcebergRetainedSnapshots.requirePlanningCurrent(c, deployment, original, request,
+                    expected);
+            requireIssuedIcebergPlan(c, plan);
+            var seal = JdbcCompactionSettlement.requireComplete(c, plan, settlements,
+                    Optional.of(new JdbcCompactionSettlement.Physical(scope,
+                            id -> IcebergCompactionAdmission.stageResultUri(scope.tableRoot(), id))),
+                    "Iceberg", "pangrova-iceberg-compaction-physical-settlement-v1");
+            return new IcebergSettledReference(parent.declaration(), seal);
+        });
+        return new IcebergCompactionAdmission.SettledSource(input, ready.declaration(), ready.seal(),
+                () -> transaction(c -> {
+                    requireExecutionOwner(c, expected);
+                    JdbcIcebergRetainedSnapshots.requirePlanningCurrent(c, deployment, original, request, expected);
+                    return null;
+                }), (pageOrdinal, receipt) -> transaction(c -> {
+                    requireExecutionOwner(c, expected);
+                    JdbcIcebergRetainedSnapshots.requirePlanningCurrent(c, deployment, original, request, expected);
+                    return JdbcSettledMaintenanceStageObjects.read(c, plan, pageOrdinal, receipt, scope,
+                            IcebergCompactionAdmission.stageResultUri(scope.tableRoot(),
+                                    receipt.identity().attemptId()));
+                }));
+    }
+
+    private record IcebergSettledReference(SourceCatalogDeclaration declaration, String seal) {}
+
+    private static void requireIssuedIcebergPlan(Connection c, CompactionPlan plan) throws SQLException {
+        try (var query = c.prepareStatement("""
+                SELECT NOT EXISTS (SELECT 1 FROM compaction_prepared_plan_pages WHERE run_id=?)
+                """)) {
+            query.setObject(1, plan.run().runId());
+            try (var row = query.executeQuery()) {
+                if (!row.next() || !row.getBoolean(1)) {
+                    throw new IllegalStateException("Original Iceberg preparation contains unissued pages");
+                }
+            }
+        }
     }
 
     private record PreparedIcebergCompaction(IcebergCompactionAdmission.Reference reference,

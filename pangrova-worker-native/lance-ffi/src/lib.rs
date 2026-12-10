@@ -219,6 +219,10 @@ mod physical_payload;
 #[path = "modern_artifact_storage_ffi.rs"]
 mod modern_artifact_storage_ffi;
 #[cfg(feature = "native-read-abi")]
+mod filesystem_source_context;
+#[cfg(feature = "native-read-abi")]
+mod filesystem_source_ffi;
+#[cfg(feature = "native-read-abi")]
 #[path = "source_version_ffi.rs"]
 mod source_version_ffi;
 

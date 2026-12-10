@@ -123,6 +123,8 @@ class IcebergCdcPartitionMutationTest {
             fixture.conflictAndAmbiguousBeforeImageCannotPublish();
             fixture.coordinatorCatalog.dropTable(IDENTIFIER, true);
             fixture.largeDestinationOnlyMovesPreserveRowsAndReplay();
+            fixture.coordinatorCatalog.dropTable(IDENTIFIER, true);
+            fixture.ordinarySdkCustomDataLocationPreservesExactPartitionsAndHistory();
         } finally {
             fixture.closeCatalogs();
         }
@@ -166,7 +168,7 @@ class IcebergCdcPartitionMutationTest {
         assertThat(files.operation()).isEqualTo("CDC_MERGE");
         assertThat(files.deleteFiles()).hasSize(3);
         assertThat(files.dataFiles()).hasSize(3);
-        assertDeleteFilePartitions(table, base, files.deleteFiles());
+        assertDeleteFilePartitions(table, base, files.deleteFiles(), 4);
         table.refresh();
         assertThat(table.currentSnapshot().snapshotId()).isEqualTo(base);
         assertThat(read(table, base)).containsExactlyInAnyOrderElementsOf(initial);
@@ -372,6 +374,62 @@ class IcebergCdcPartitionMutationTest {
     }
 
     @Test
+    void ordinarySdkCustomDataLocationPreservesExactPartitionsAndHistory() throws IOException {
+        var table = create(PartitionSpec.builderFor(SCHEMA).identity("region").build());
+        Row old = new Row(1, "x", 4);
+        Row keep = new Row(2, "y", 8);
+        append(List.of(old, keep));
+        table.refresh();
+        long base = table.currentSnapshot().snapshotId();
+        try (var files = table.newScan().useSnapshot(base).planFiles()) {
+            assertThat(files).allSatisfy(task -> assertThat(task.file().path().toString())
+                    .startsWith(table.location() + "/data/").doesNotContain("/region="));
+        }
+
+        String custom = table.location() + "/ordinary-data";
+        table.updateProperties().set(org.apache.iceberg.TableProperties.WRITE_DATA_LOCATION, custom).commit();
+        table.refresh();
+        Row added = new Row(3, "x", 7);
+        Row another = new Row(4, "y", 12);
+        append(List.of(added, another));
+        table.refresh();
+        long appendSnapshot = table.currentSnapshot().snapshotId();
+        try (var files = table.newScan().useSnapshot(appendSnapshot).planFiles()) {
+            var newFiles = java.util.stream.StreamSupport.stream(files.spliterator(), false)
+                    .filter(task -> task.file().path().toString().startsWith(custom + "/")).toList();
+            assertThat(newFiles).hasSize(2);
+            assertThat(newFiles.stream().map(task -> task.file().path().toString()).toList())
+                    .anyMatch(path -> path.startsWith(custom + "/region=x/"))
+                    .anyMatch(path -> path.startsWith(custom + "/region=y/"));
+        }
+
+        Row moved = new Row(1, "y", 5);
+        var output = roundTrip(beginMerge());
+        byte[] fragment = stage(output, change(old, CdcRowKind.UPDATE_BEFORE), change(moved, CdcRowKind.UPDATE_AFTER),
+                change(added, CdcRowKind.DELETE));
+        var staged = IcebergFragmentParser.collectAllFragments(table, output, List.of(fragment));
+        assertThat(staged.dataFiles()).singleElement().satisfies(file -> assertThat(file.path().toString())
+                .startsWith(custom + "/region=y/"));
+        assertThat(staged.deleteFiles()).hasSize(2).allSatisfy(file -> assertThat(file.path().toString())
+                .startsWith(custom + "/region=x/"));
+        assertDeleteFilePartitions(table, appendSnapshot, staged.deleteFiles(), 2);
+        assertThat(read(table, appendSnapshot)).containsExactlyInAnyOrder(old, keep, added, another);
+
+        var commit = context(output, List.of(fragment), "sdk-placement", 0, 2);
+        metadata.finishDistributedWrite(SESSION, output, List.of(fragment), commit);
+        table.refresh();
+        long committed = table.currentSnapshot().snapshotId();
+        assertThat(table.currentSnapshot().parentId()).isEqualTo(appendSnapshot);
+        assertThat(read(table, committed)).containsExactlyInAnyOrder(moved, keep, another);
+        assertThat(read(table, appendSnapshot)).containsExactlyInAnyOrder(old, keep, added, another);
+        assertThat(read(table, base)).containsExactlyInAnyOrder(old, keep);
+        new IcebergMetadata(coordinatorCatalog, CATALOG).finishDistributedWrite(
+                SESSION, roundTrip(output), List.of(fragment), commit);
+        table.refresh();
+        assertThat(table.currentSnapshot().snapshotId()).isEqualTo(committed);
+    }
+
+    @Test
     void existingUnpartitionedMutationContractStillUsesExactPositionDeletes() throws IOException {
         var table = create(PartitionSpec.unpartitioned());
         Row a = new Row(1, "x", 4);
@@ -435,8 +493,8 @@ class IcebergCdcPartitionMutationTest {
                 binding, fingerprint, SESSION.getUser(), receipt, null, journalSource);
     }
 
-    private static void assertDeleteFilePartitions(Table table, long snapshot, List<DeleteFile> deleteFiles)
-            throws IOException {
+    private static void assertDeleteFilePartitions(Table table, long snapshot, List<DeleteFile> deleteFiles,
+            int expectedPositions) throws IOException {
         Map<String, DataFile> original = new java.util.HashMap<>();
         try (var tasks = table.newScan().useSnapshot(snapshot).planFiles()) {
             for (var task : tasks) original.put(task.file().path().toString(), task.file().copy());
@@ -456,7 +514,7 @@ class IcebergCdcPartitionMutationTest {
                 }
             }
         }
-        assertThat(total).isEqualTo(4);
+        assertThat(total).isEqualTo(expectedPositions);
     }
 
     // Independent physical oracle: the SDK chooses files/delete files; read raw Parquet

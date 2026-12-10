@@ -192,6 +192,11 @@ jobs:
           grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/shared-filesystem-abi.log"
           cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
             --features qualification \
+            exact_version_range::tests::ordinary_and_retained_publication_sources_use_one_neutral_filesystem_open \
+            -- --exact --test-threads=1 2>&1 | tee "$work/shared-filesystem-source.log"
+          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/shared-filesystem-source.log"
+          cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
+            --features qualification \
             modern_artifact_storage_ffi::tests::shared_filesystem_abi_put_and_read_preserve_actual_provider_receipt \
             -- --exact --test-threads=1 2>&1 | tee "$work/shared-filesystem-artifact.log"
           grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/shared-filesystem-artifact.log"
@@ -290,6 +295,7 @@ jobs:
             ${{ runner.temp }}/lance-ordinary-dataset/ordinary-dataset-test.log
             ${{ runner.temp }}/lance-ordinary-dataset/shared-filesystem-range.log
             ${{ runner.temp }}/lance-ordinary-dataset/shared-filesystem-abi.log
+            ${{ runner.temp }}/lance-ordinary-dataset/shared-filesystem-source.log
             ${{ runner.temp }}/lance-ordinary-dataset/shared-filesystem-artifact.log
             ${{ runner.temp }}/lance-ordinary-dataset/managed_blob_write.log
             ${{ runner.temp }}/lance-ordinary-dataset/managed_blob_lease_ffi.log

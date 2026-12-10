@@ -8,6 +8,7 @@ import org.apache.iceberg.parquet.Parquet;
 import org.apache.iceberg.util.JsonUtil;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.lifecycle.ProcessIncarnationStore;
+import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.connector.iceberg.IcebergCompactionWorkerResources;
@@ -23,6 +24,7 @@ import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CompactionPlanningRequest;
 import org.pangrova.protocol.catalog.CompactionStageRequest;
 import org.pangrova.protocol.catalog.IcebergCatalogPublication;
+import org.pangrova.protocol.catalog.IcebergCompactionAdmission;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
@@ -168,7 +170,21 @@ final class IcebergRetainedCompactionWorkerFixture {
                 assertThat(pages.settleAfterDrains(issued, List.of(receipt)).settled()).contains(List.of(receipt));
                 var reopened = physicalReceipts(db, retained, context, exact);
                 assertThat(reopened).isEqualTo(exactOutputs);
-                verifyPhysical(first, retained, wire, context, attempt, receipt, reopened, directory, sorted);
+                var finalInput = new IcebergCompactionAdmission.PublicationInput(context.source().original(),
+                        original, attempt.plan());
+                CompactionMaintenance.SettlementSource settledPages = visitor -> {
+                    var stored = pages.load(page.cursor()).orElseThrow();
+                    visitor.accept(new CompactionMaintenance.Settlement(stored.issued().page(),
+                            stored.settled().orElseThrow()));
+                };
+                var finalSource = context.host().openIcebergCompactionSettlements(finalInput, settledPages);
+                finalSource.requireActive().run();
+                var settled = finalSource.groups().require(page.cursor().ordinal(), receipt);
+                assertThat(settled.receipt()).isEqualTo(receipt);
+                assertThat(finalSource.settlementSha256()).hasSize(64);
+                assertThat(context.host().openIcebergCompactionSettlements(finalInput, settledPages)
+                        .settlementSha256()).isEqualTo(finalSource.settlementSha256());
+                verifyPhysical(first, retained, wire, context, attempt, settled, reopened, directory, sorted);
                 try (var files = Files.list(drafts)) {
                     assertThat(files).isEmpty();
                 }
@@ -302,8 +318,9 @@ final class IcebergRetainedCompactionWorkerFixture {
     private static void verifyPhysical(IcebergWriteObjectAuthorityIntegrationTest.Fixture first,
             IcebergCatalogPublication.Retained retained, S3SdkWireFixture.Session wire,
             IcebergRetainedCompactionPlanningFixture.PlanningContext context, CompactionStage.Attempt attempt,
-            CompactionStage.Receipt receipt, List<CatalogObjectMembership.ExactReceipt> outputs, Path directory,
-            boolean sorted) throws Exception {
+            MaintenanceStageObjectAuthority.Settled settled, List<CatalogObjectMembership.ExactReceipt> outputs,
+            Path directory, boolean sorted) throws Exception {
+        var receipt = settled.receipt();
         assertThat(outputs).hasSize(2);
         var scope = retained.plan().scope();
         var location = IcebergReservedWritePlan.location(context.source().declaration(), scope.tableRoot());
@@ -351,9 +368,9 @@ final class IcebergRetainedCompactionWorkerFixture {
         assertThat(descriptor).isNotNull();
         assertThat(result).isNotNull();
         assertThat(data).isNotNull();
-        // The exact V249 terminal+joined drain and V306 receipts have already been durably settled.
-        // Reopen only these actual versions from the independent official SDK reader.
-        var settled = new MaintenanceStageObjectAuthority.Settled(receipt, result, List.of(data));
+        // This is the actual original catalog owner's independently reopened settled physical result.
+        assertThat(settled.result()).isEqualTo(result);
+        assertThat(settled.data()).containsExactly(data);
         var reopened = IcebergCompactionResult.reopen(attempt, scope, settled, descriptor,
                 first.metadata().spec(), () -> {});
         assertThat(reopened).hasSize(1);
