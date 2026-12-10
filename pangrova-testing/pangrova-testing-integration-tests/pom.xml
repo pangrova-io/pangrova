@@ -399,7 +399,6 @@
         <dependency>
             <groupId>com.lancedb</groupId>
             <artifactId>lance-core</artifactId>
-            <version>0.39.0</version>
             <scope>test</scope>
             <exclusions>
                 <exclusion>
