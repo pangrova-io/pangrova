@@ -3,6 +3,8 @@ package org.pangrova.coordinator.maintenance;
 import org.junit.jupiter.api.Test;
 import org.pangrova.coordinator.indexing.lifecycle.MaintenanceLeaderElection;
 import org.pangrova.coordinator.maintenance.PhysicalGcExecutor.Result;
+import org.pangrova.coordination.api.lease.LeaseEntry;
+import org.pangrova.persistence.coordination.api.lease.DistributedLease;
 import org.pangrova.persistence.coordination.memory.lease.InMemoryDistributedLease;
 
 import java.time.Clock;
@@ -13,6 +15,7 @@ import java.util.ArrayList;
 import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.function.Supplier;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -145,6 +148,71 @@ class UnifiedGcCoordinatorTest {
             assertEquals(contexts.get(0).cycleId(), contexts.get(1).cycleId());
         } finally {
             election.release();
+        }
+    }
+
+    /**
+     * A destructive domain pass is authorized by the epoch verified at that domain's own boundary, so
+     * a lease taken over during a long earlier pass cannot let the next domain collect with a stale token.
+     */
+    @Test
+    void fencingEpochIsVerifiedPerDomainAndMidCycleLeaseLossStopsTheCycle() {
+        var lease = new RevocableLease();
+        var election = new MaintenanceLeaderElection(lease, "gc-coordinator");
+        var contexts = new ArrayList<ExactGcContext>();
+        var visited = new ArrayList<GcDomain>();
+        var index = executor(GcDomain.INDEX, Duration.ofDays(1), () -> {
+            visited.add(GcDomain.INDEX);
+            lease.revoke();
+            return new Result(1, 0, 0);
+        }, contexts::add);
+        var materialization = executor(GcDomain.MATERIALIZATION, Duration.ofDays(1), () -> {
+            visited.add(GcDomain.MATERIALIZATION);
+            return new Result(1, 0, 0);
+        }, contexts::add);
+        try (var coordinator = new UnifiedGcCoordinator(List.of(index, materialization), election,
+                settings(Map.of(GcDomain.INDEX, Duration.ofDays(1),
+                        GcDomain.MATERIALIZATION, Duration.ofDays(1)),
+                        List.of(GcDomain.INDEX, GcDomain.MATERIALIZATION)), Clock.fixed(NOW, ZoneOffset.UTC))) {
+            var report = coordinator.runOnce();
+            assertEquals(List.of(GcDomain.INDEX), visited);
+            assertEquals(1, contexts.size());
+            assertTrue(contexts.get(0).leaderEpoch().isPresent());
+            assertEquals(DomainStatus.COMPLETED, report.observations().get(GcDomain.INDEX).status());
+            assertEquals(DomainStatus.NOT_RUN, report.observations().get(GcDomain.MATERIALIZATION).status());
+            assertTrue(report.observations().get(GcDomain.MATERIALIZATION).result().isEmpty());
+        } finally {
+            election.release();
+        }
+    }
+
+    /** Lease backend whose holder can be taken over, as a durable backend does on expiry. */
+    private static final class RevocableLease implements DistributedLease {
+        private final InMemoryDistributedLease delegate = new InMemoryDistributedLease();
+        private volatile boolean revoked;
+
+        void revoke() {
+            revoked = true;
+        }
+
+        @Override
+        public Optional<LeaseEntry> tryAcquire(String leaseKey, String holderId, Duration duration) {
+            return revoked ? Optional.empty() : delegate.tryAcquire(leaseKey, holderId, duration);
+        }
+
+        @Override
+        public boolean tryRenew(String leaseKey, String holderId, long epoch, Duration duration) {
+            return !revoked && delegate.tryRenew(leaseKey, holderId, epoch, duration);
+        }
+
+        @Override
+        public boolean release(String leaseKey, String holderId, long epoch) {
+            return delegate.release(leaseKey, holderId, epoch);
+        }
+
+        @Override
+        public Optional<LeaseEntry> currentHolder(String leaseKey) {
+            return revoked ? Optional.empty() : delegate.currentHolder(leaseKey);
         }
     }
 

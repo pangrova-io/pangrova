@@ -22,12 +22,16 @@ import org.pangrova.coordinator.maintenance.enums.GcDomain;
 /**
  * Runs one coordinated physical garbage-collection pass over registered domains.
  *
- * <p>The coordinator owns exactly two things: the retention promised to each
- * scheduled domain, and the per-domain observation that keeps a skipped, deferred,
+ * <p>The coordinator owns exactly three things: the retention promised to each
+ * scheduled domain, the fencing epoch handed to a domain at its own side-effecting
+ * boundary, and the per-domain observation that keeps a skipped, deferred,
  * failed and completed domain distinguishable in the report. Eligibility rules and
  * physical deletion stay inside the domain. That is why an executor whose own minimum
  * retention is shorter than the promised retention is not run at all: it would collect
  * resources this deployment still guarantees to keep.</p>
+ *
+ * <p>The epoch is re-verified for every domain instead of once per cycle, so a lease lost
+ * during a long domain pass cannot authorize the next domain's deletion with a stale token.</p>
  *
  * <p>Scheduling is deliberately not owned here. Index collection runs on the index GC's
  * own scheduler gated by {@link MaintenanceLeaderElection}, while materialization
@@ -100,8 +104,6 @@ public final class UnifiedGcCoordinator implements AutoCloseable {
 
     private GcCoordinatorReport runCycle(Instant startedAt) {
         String cycleId = "gc-" + UUID.randomUUID();
-        OptionalLong epoch = leaderElection.verifiedHeldEpoch();
-
         Map<GcDomain, DomainObservation> observations = initialObservations();
         for (GcDomain domain : settings.domainPriority()) {
             PhysicalGcExecutor executor = executors.get(domain);
@@ -116,8 +118,10 @@ public final class UnifiedGcCoordinator implements AutoCloseable {
                         cycleId, domain, retention, executor.minimumRetention());
                 continue;
             }
-            if (!leaderElection.tryAcquireOrRenew()) {
-                LOG.warn("event=gc_coordinator_leader_lost cycleId={}", cycleId);
+            OptionalLong epoch = leaderElection.acquireOrRenewEpoch();
+            if (epoch.isEmpty()) {
+                LOG.warn("event=gc_coordinator_leader_lost cycleId={} domain={} reason=epoch_unverifiable",
+                        cycleId, domain);
                 break;
             }
             try {
