@@ -384,12 +384,17 @@ resource::OwnerVector<IvfPqCandidate> IvfPqIndex::search(
   struct CandidateLess {
     bool operator()(const IvfPqCandidate& left,
                     const IvfPqCandidate& right) const {
-      return left.distance < right.distance;
+      // The heap must retain the same canonical prefix that the final
+      // rank reports. PQ codes commonly tie; traversal/list order must
+      // not decide which tied graph ordinal survives truncation.
+      return left.distance < right.distance ||
+          (left.distance == right.distance && left.node_id < right.node_id);
     }
   };
+  const CandidateLess better;
   std::priority_queue<
       IvfPqCandidate, resource::OwnerVector<IvfPqCandidate>, CandidateLess> best{
-      CandidateLess{}, resource::OwnerVector<IvfPqCandidate>(&owner)};
+      better, resource::OwnerVector<IvfPqCandidate>(&owner)};
   const size_t lookup_size = static_cast<size_t>(
       config_.pq_subvectors * codebook_size_);
   resource::OwnerVector<double> lookup(lookup_size, &owner);
@@ -456,7 +461,7 @@ resource::OwnerVector<IvfPqCandidate> IvfPqIndex::search(
           node_ids_[static_cast<size_t>(position)], score};
       if (best.size() < static_cast<size_t>(limit)) {
         best.push(candidate);
-      } else if (candidate.distance < best.top().distance) {
+      } else if (better(candidate, best.top())) {
         best.pop();
         best.push(candidate);
       }
@@ -468,10 +473,7 @@ resource::OwnerVector<IvfPqCandidate> IvfPqIndex::search(
     result.push_back(best.top());
     best.pop();
   }
-  std::sort(result.begin(), result.end(), [](const auto& left, const auto& right) {
-    return left.distance < right.distance ||
-        (left.distance == right.distance && left.node_id < right.node_id);
-  });
+  std::sort(result.begin(), result.end(), better);
   checkpoint();
   return result;
 }

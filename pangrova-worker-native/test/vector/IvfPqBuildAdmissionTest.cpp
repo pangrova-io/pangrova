@@ -135,6 +135,48 @@ TEST(IvfPqBuildAdmissionTest, CanonicalThreadGrantPreservesByteIdentityAndRank) 
   }
 }
 
+TEST(IvfPqBuildAdmissionTest, LimitedCandidatesAreCanonicalPrefixOfSameProbedListsAfterReopen) {
+  pangrova::test::TestTempDirectory directory;
+  constexpr int64_t count = 512;
+  constexpr int64_t dimension = 8;
+  std::vector<float> values(count * dimension);
+  for (int64_t row = 0; row < count; ++row) {
+    for (int64_t d = 0; d < dimension; ++d) {
+      values[row * dimension + d] = float(((row * 13 + d * 3) % 23) + ((row / 11) % 3) * 5) - 11.0f;
+    }
+  }
+  std::vector<float> zero(dimension);
+  for (const auto metric : {DistanceMetric::L2, DistanceMetric::COSINE, DistanceMetric::INNER_PRODUCT}) {
+    const IvfPqConfig config{dimension, 8, 2, 1, 3, 256, metric};
+    const auto grant = IvfPqIndex::estimatePeakBuildBytes(count, dimension, config);
+    IvfPqIndex built(config);
+    built.build(values.data(), count, dimension, {[] {}, grant, 0, 1});
+    const auto path = (directory.path() / ("canonical-" + std::to_string(static_cast<int>(metric)))).string();
+    ASSERT_TRUE(built.save(path));
+    IvfPqIndex restored(config);
+    ASSERT_TRUE(restored.load(path, grant));
+    CountingOwner owner;
+    for (const auto* query : {zero.data(), values.data(),
+                             values.data() + 17 * dimension, values.data() + 113 * dimension}) {
+      for (int64_t probes : {1, 2, 4, 8}) {
+        const auto all = restored.search(query, count, probes);
+        for (int64_t limit : {1, 3, 7, 16, 32}) {
+          {
+            const auto actual = restored.search(query, limit, probes, owner, [] {});
+            ASSERT_EQ(actual.size(), std::min(static_cast<size_t>(limit), all.size()));
+            for (size_t i = 0; i < actual.size(); ++i) {
+              EXPECT_EQ(actual[i].node_id, all[i].node_id);
+              EXPECT_EQ(std::bit_cast<uint64_t>(actual[i].distance),
+                        std::bit_cast<uint64_t>(all[i].distance));
+            }
+          }
+          EXPECT_EQ(owner.live, 0);
+        }
+      }
+    }
+  }
+}
+
 TEST(IvfPqBuildAdmissionTest, TaskOwnedSaveObservesBoundedChunksAndReopensExactIndex) {
   pangrova::test::TestTempDirectory directory;
   constexpr int64_t count = 16'385;
