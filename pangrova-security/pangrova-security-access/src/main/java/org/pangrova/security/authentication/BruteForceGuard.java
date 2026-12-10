@@ -81,9 +81,8 @@ public final class BruteForceGuard {
      */
     public void recordFailedAttempt(String ip) {
         Objects.requireNonNull(ip, "ip must not be null");
-        Integer current = attemptsByIp.getIfPresent(ip);
-        int newCount = (current == null) ? 1 : current + 1;
-        attemptsByIp.put(ip, newCount);
+        int newCount = attemptsByIp.asMap().compute(ip, (key, current) -> 
+                current == null ? 1 : current + 1);
 
         if (newCount >= maxAttempts) {
             LOG.warn("event=brute_force_lockout ip={} attempts={} lockoutDuration={}",
