@@ -399,10 +399,15 @@ void LanceDatasetPublication::validateSchemaRequest(const proto::DatasetSchemaFi
       schema.struct_().types_size() > 0 && schema.struct_().types_size() <= 4096 &&
       schema.names_size() <= 65536 && request.column_types_size() == schema.struct_().types_size(),
       "Dataset schema requires bounded physical and logical column types");
-  require(request.managed_blob_column().empty() ||
-      (request.include_input_arrow_schema() && request.managed_blob_column().size() <= 1024 &&
-       request.managed_blob_column().find('\0') == std::string::npos),
-      "Managed Blob schema requires its explicitly declared logical input metadata");
+  if (!request.managed_blob_columns().empty()) {
+    require(request.include_input_arrow_schema() && request.managed_blob_columns_size() <= request.column_types_size(),
+        "Managed Blob fields require a bounded logical input observation");
+    std::unordered_set<std::string> seen;
+    for (const auto& name : request.managed_blob_columns()) {
+      require(!name.empty() && name.size() <= 1024 && name.find('\0') == std::string::npos &&
+              seen.insert(name).second, "Managed Blob requires distinct explicit field names");
+    }
+  }
   substrait::Type root;
   *root.mutable_struct_() = schema.struct_();
   int position = 0;
@@ -431,10 +436,11 @@ std::array<uint8_t, 32> LanceDatasetPublication::schemaFingerprint(const ArrowSc
 }
 
 std::array<uint8_t, 32> LanceDatasetPublication::managedBlobInputSchema(
-    const ArrowSchema& input, const std::string& column, ArrowSchema& logical) {
+    const ArrowSchema& input, const std::vector<const char*>& columns, ArrowSchema& logical) {
   ensureRuntime();
   std::array<uint8_t, 32> result{};
-  if (lance_ffi_managed_blob_input_schema(&input, column.c_str(), &logical, result.data(), result.size()) != 0) {
+  if (lance_ffi_managed_blob_fields_input_schema(&input, columns.data(), columns.size(), &logical,
+      result.data(), result.size()) != 0) {
     const char* error = lance_ffi_last_error();
     throw std::invalid_argument(std::string("Managed Blob target schema observation failed: ") +
         (error ? error : "no FFI diagnostic"));

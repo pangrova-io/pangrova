@@ -326,6 +326,11 @@ message ArtifactWorkReport {
   // SHA-256 of the exact frozen canonical NamedStruct, attested after
   // the Native writer validates physical schema and completes the cohort.
   bytes tabular_output_schema_sha256 = 11;
+  // Physical Flight wire schema, distinct from the logical NamedStruct digest above.
+  // Every ordered page attests the exact schema stream hash. Only the designated
+  // terminal partition supplies the bounded schema + EOS bytes (no record batches).
+  bytes tabular_arrow_schema_ipc_sha256 = 12;
+  bytes tabular_arrow_schema_ipc = 13;
 }
 
 // Execution-owner evidence, not publication authority or result consumption.

@@ -33,7 +33,7 @@ public interface NativeDatasetControlPlane {
     /** Private explicit format metadata observation. The physical fence belongs to the
      * target manifest shape, while the returned logical schema is the producer input. */
     default NativeDatasetInputSchema managedBlobInputSchema(ConnectorSession session,
-            List<ConnectorTableMetadata.Column> columns, String declaredColumn) {
+            List<ConnectorTableMetadata.Column> columns, List<String> declaredColumns) {
         throw new UnsupportedOperationException("Managed Blob input schema observation is unavailable");
     }
 

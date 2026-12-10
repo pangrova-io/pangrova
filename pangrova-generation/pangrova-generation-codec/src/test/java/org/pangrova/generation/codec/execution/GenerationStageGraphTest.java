@@ -19,6 +19,17 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class GenerationStageGraphTest {
 
     @Test
+    void onlyOnePageInTheFirstAllocatedTerminalRepresentsThePublishedDataset() {
+        var first = stage(4, 2, GenerationPageKind.RELATIONAL_PARTITION, true);
+        var second = stage(7, 3, GenerationPageKind.RELATIONAL_PARTITION, true);
+        var graph = new GenerationStageGraph(GenerationStageGraph.FORMAT_VERSION,
+                GenerationGraphPurpose.RELATIONAL_EXPORT, List.of(second, first), List.of(), List.of());
+        assertThat(graph.isRepresentativeOutputPage(4, 0)).isTrue();
+        assertThat(graph.isRepresentativeOutputPage(4, 1)).isFalse();
+        assertThat(graph.isRepresentativeOutputPage(7, 0)).isFalse();
+    }
+
+    @Test
     void graphRejectsMalformedDigestsAndCorrectlyHashedNoncanonicalEncoding() {
         var terminal = stage(0, 1, GenerationPageKind.RELATIONAL_PARTITION, true);
         var graph = new GenerationStageGraph(GenerationStageGraph.FORMAT_VERSION,

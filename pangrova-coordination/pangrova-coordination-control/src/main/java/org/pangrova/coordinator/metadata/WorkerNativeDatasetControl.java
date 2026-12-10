@@ -244,33 +244,40 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
 
     @Override
     public byte[] schemaFingerprint(ConnectorSession session, List<ConnectorTableMetadata.Column> columns) {
-        return schemaObservation(session, columns, false, "").getPhysicalSchemaSha256().getDigest().toByteArray();
+        return schemaObservation(session, columns, false, List.of())
+                .getPhysicalSchemaSha256().getDigest().toByteArray();
     }
 
     @Override
     public org.pangrova.connector.api.metadata.NativeDatasetInputSchema inputSchema(
             ConnectorSession session, List<ConnectorTableMetadata.Column> columns) {
-        return inputSchema(session, columns, "");
+        return inputSchema(session, columns, List.of());
     }
 
     @Override
     public org.pangrova.connector.api.metadata.NativeDatasetInputSchema managedBlobInputSchema(
-            ConnectorSession session, List<ConnectorTableMetadata.Column> columns, String declaredColumn) {
-        if (declaredColumn == null || declaredColumn.isBlank()) {
+            ConnectorSession session, List<ConnectorTableMetadata.Column> columns, List<String> declaredColumns) {
+        if (declaredColumns == null || declaredColumns.isEmpty()) {
             throw new IllegalArgumentException("Managed Blob schema requires its declared column");
         }
-        return inputSchema(session, columns, declaredColumn);
+        var names = List.copyOf(declaredColumns);
+        var selected = Set.copyOf(names);
+        if (names.size() != selected.size() || !columns.stream().map(ConnectorTableMetadata.Column::name)
+                .filter(selected::contains).toList().equals(names)) {
+            throw new IllegalArgumentException("Managed Blob fields must follow the exact declared schema order");
+        }
+        return inputSchema(session, columns, names);
     }
 
     private org.pangrova.connector.api.metadata.NativeDatasetInputSchema inputSchema(
-            ConnectorSession session, List<ConnectorTableMetadata.Column> columns, String managedBlobColumn) {
-        var observed = schemaObservation(session, columns, true, managedBlobColumn);
+            ConnectorSession session, List<ConnectorTableMetadata.Column> columns, List<String> managedBlobColumns) {
+        var observed = schemaObservation(session, columns, true, managedBlobColumns);
         if (observed.getInputArrowSchemaIpc().isEmpty()
                 || !ProtocolChecksums.sha256(observed.getInputArrowSchemaIpc())
                         .equals(observed.getInputArrowSchemaSha256())) {
             throw new IllegalArgumentException("Native input Arrow metadata differs from its observation");
         }
-        var target = managedBlobColumn.isEmpty() ? observed.getPhysicalSchemaSha256()
+        var target = managedBlobColumns.isEmpty() ? observed.getPhysicalSchemaSha256()
                 : observed.getManagedBlobTargetSchemaSha256();
         requireSha256(target);
         return new org.pangrova.connector.api.metadata.NativeDatasetInputSchema(
@@ -278,19 +285,19 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     }
 
     private DatasetSchemaFingerprintResult schemaObservation(ConnectorSession session,
-            List<ConnectorTableMetadata.Column> columns, boolean includeInputSchema, String managedBlobColumn) {
+            List<ConnectorTableMetadata.Column> columns, boolean includeInputSchema, List<String> managedBlobColumns) {
         var schema = NativeDatasetSchemaCompiler.compile(columns);
         long deadline = deadline();
         var request = DatasetSchemaFingerprintRequest.newBuilder().setCatalog(catalogBinding())
                 .setSecurity(security(session)).setSchema(schema.schema()).addAllColumnTypes(schema.columnTypes())
                 .setDeadlineEpochMs(deadline).setIncludeInputArrowSchema(includeInputSchema)
-                .setManagedBlobColumn(managedBlobColumn).build();
+                .addAllManagedBlobColumns(managedBlobColumns).build();
         var response = client.call(endpoint(),
                 command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_DATASET_SCHEMA_FINGERPRINT, request), deadline);
         try {
             var observed = response.getPayload().unpack(DatasetSchemaFingerprintResult.class);
             requireSha256(observed.getPhysicalSchemaSha256());
-            if (observed.hasManagedBlobTargetSchemaSha256() == managedBlobColumn.isEmpty()) {
+            if (observed.hasManagedBlobTargetSchemaSha256() == managedBlobColumns.isEmpty()) {
                 throw new IllegalArgumentException("Native schema observation differs from its declared format");
             }
             return observed;

@@ -239,7 +239,7 @@ public final class LanceMetadata implements ConnectorMetadata {
         var requested = requireTable(session, table);
         var current = store.get().load(requested.catalog(), requested.tenantId(), requested.table());
         LanceSnapshotResolver.requireExactEmptyDefinition(current, requested);
-        var declared = LanceManagedBlobDeclaration.column(current);
+        var declared = LanceManagedBlobDeclaration.qualifiedWriteColumns(current.properties(), current.columns());
         var observed = nativeControl().managedBlobInputSchema(session,
                 current.columns().stream().map(LanceColumn::metadata).toList(), declared);
         var output = newOutput(current, NativeWriteOperation.CREATE, "INSERT");
@@ -253,7 +253,7 @@ public final class LanceMetadata implements ConnectorMetadata {
         String tenant = LanceSessionIdentity.tenant(session);
         requireManagedLocation(metadata);
         List<LanceColumn> columns = createColumns(metadata);
-        String declared = LanceManagedBlobDeclaration.column(metadata.properties(), columns);
+        var declared = LanceManagedBlobDeclaration.qualifiedWriteColumns(metadata.properties(), columns);
         var observed = nativeControl().managedBlobInputSchema(session, metadata.typedColumns(), declared);
         String tableId = UUID.randomUUID().toString();
         var table = new LanceTableHandle(catalog, tenant, metadata.table(), tableId,
@@ -562,7 +562,7 @@ public final class LanceMetadata implements ConnectorMetadata {
         var table = requireTable(session, output.table());
         var current = store.get().load(table.catalog(), table.tenantId(), table.table());
         LanceSnapshotResolver.requireExactEmptyDefinition(current, table);
-        var declared = LanceManagedBlobDeclaration.column(current);
+        var declared = LanceManagedBlobDeclaration.qualifiedWriteColumns(current.properties(), current.columns());
         var observed = nativeControl().managedBlobInputSchema(session,
                 current.columns().stream().map(LanceColumn::metadata).toList(), declared);
         return LanceManagedBlobDeclaration.allocate(output, observed, rows, objectBytes, totalBytes, objects);

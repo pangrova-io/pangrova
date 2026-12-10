@@ -12,10 +12,10 @@ import org.pangrova.types.enums.PangrovaType;
 import org.pangrova.types.mapping.PangrovaTypeConverter;
 
 import java.security.MessageDigest;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 
 /**
  * Format-owned media declaration in the existing durable table properties. The
@@ -24,7 +24,7 @@ import java.util.Set;
  */
 final class LanceManagedBlobDeclaration {
     static final String MANAGED = "lance.blob.managed";
-    static final String COLUMN = "lance.blob.column";
+    static final String COLUMN_PREFIX = "lance.blob.column.";
 
     private static final String EXTENSION = "ARROW:extension:name";
     private static final String BLOB_V2 = "lance.blob.v2";
@@ -35,18 +35,40 @@ final class LanceManagedBlobDeclaration {
         return properties.keySet().stream().anyMatch(key -> key.startsWith("lance.blob."));
     }
 
-    static String column(LanceTableHandle table) {
-        return column(table.properties(), table.columns());
+    /** Declarations are explicit per column; iteration order is always the immutable schema order. */
+    static List<String> columns(Map<String, String> properties, List<LanceColumn> columns) {
+        if (!"true".equals(properties.get(MANAGED))) {
+            throw new IllegalArgumentException("Managed Blob requires explicit managed storage");
+        }
+        var pending = new HashSet<String>();
+        for (var entry : properties.entrySet()) {
+            var key = entry.getKey();
+            if (!key.startsWith("lance.blob.") || key.equals(MANAGED)) continue;
+            if (!key.startsWith(COLUMN_PREFIX) || key.length() == COLUMN_PREFIX.length()
+                    || !"true".equals(entry.getValue())) {
+                throw new IllegalArgumentException("Invalid managed Blob column declaration");
+            }
+            pending.add(key.substring(COLUMN_PREFIX.length()));
+        }
+        var declared = columns.stream().filter(column -> pending.contains(column.name())).toList();
+        var names = declared.stream().map(LanceColumn::name).toList();
+        if (names.isEmpty() || names.size() != pending.size() || !new HashSet<>(names).equals(pending)) {
+            throw new IllegalArgumentException("Managed Blob requires distinct, present columns");
+        }
+        declared.forEach(LanceManagedBlobDeclaration::requireColumn);
+        return names;
     }
 
-    static String column(Map<String, String> options, List<LanceColumn> columns) {
-        if (!"true".equals(options.get(MANAGED)) || options.keySet().stream()
-                .anyMatch(key -> key.startsWith("lance.blob.") && !Set.of(MANAGED, COLUMN).contains(key))) {
-            throw new IllegalArgumentException("Private managed Blob requires its exact table storage declaration");
+    /** The original writer and its sealed publication receipt still qualify exactly one media field. */
+    static List<String> qualifiedWriteColumns(Map<String, String> properties, List<LanceColumn> columns) {
+        var names = columns(properties, columns);
+        if (names.size() != 1) {
+            throw new UnsupportedOperationException("Managed Blob publication requires one qualified media field");
         }
-        var name = options.get(COLUMN);
-        var selected = columns.stream().filter(field -> field.name().equals(name)).findFirst()
-                .orElseThrow(() -> new IllegalArgumentException("Managed Blob declaration requires its exact column"));
+        return names;
+    }
+
+    private static void requireColumn(LanceColumn selected) {
         if (!(selected.metadata().parameterizedType() instanceof RowType row)
                 || row.fields().size() != 2 || !"data".equals(row.fields().get(0).name())
                 || !"uri".equals(row.fields().get(1).name())
@@ -54,7 +76,6 @@ final class LanceManagedBlobDeclaration {
                 || PangrovaTypeConverter.toPangrovaType(row.fields().get(1).type()) != PangrovaType.VARCHAR) {
             throw new IllegalArgumentException("Managed Blob requires ROW(data VARBINARY, uri VARCHAR)");
         }
-        return name;
     }
 
     /** Canonical original input accompanies the exact v0 connector allocation, not a caller-selected field. */
@@ -70,7 +91,7 @@ final class LanceManagedBlobDeclaration {
                 || !MessageDigest.isEqual(allocation.schemaFenceSha256(), output.schemaFenceSha256())) {
             throw new IllegalArgumentException("Managed Blob original input belongs to another connector allocation");
         }
-        var selected = column(table);
+        var selected = qualifiedWriteColumns(table.properties(), table.columns()).get(0);
         var schema = OriginalArrowInputAllocationCodec.openSchema(input.logicalSchemaIpc());
         if (!"true".equals(schema.getCustomMetadata().get(MANAGED))
                 || !schema.getFields().stream().map(Field::getName).toList().equals(output.writeColumnNames())) {

@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 struct ArrowSchema;
 
@@ -41,7 +42,7 @@ class LanceDatasetPublication final {
       const protocol::v2::DatasetSchemaFingerprintRequest& request);
   static std::array<uint8_t, 32> schemaFingerprint(const ArrowSchema& schema);
   static std::array<uint8_t, 32> managedBlobInputSchema(
-      const ArrowSchema& input, const std::string& column, ArrowSchema& logical);
+      const ArrowSchema& input, const std::vector<const char*>& columns, ArrowSchema& logical);
   /** Invalid input throws; an indeterminate FFI publication returns UNKNOWN. */
   static protocol::v2::PrepareDistributedWriteResult prepareWrite(
       const protocol::v2::PrepareDistributedWriteRequest& request, const std::string& storageBinding);

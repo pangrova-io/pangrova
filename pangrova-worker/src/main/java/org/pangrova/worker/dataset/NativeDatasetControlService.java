@@ -543,11 +543,18 @@ public final class NativeDatasetControlService implements AutoCloseable {
             throw new IllegalArgumentException(
                     "Schema fingerprint requires bounded ordered column types");
         }
-        if (!request.getManagedBlobColumn().isEmpty()
-                && (!request.getIncludeInputArrowSchema()
-                    || request.getManagedBlobColumn().length() > MAX_MANAGED_BLOB_COLUMN_LENGTH
-                    || request.getManagedBlobColumn().indexOf(0) >= 0)) {
-            throw new IllegalArgumentException("Managed Blob schema requires its declared logical input observation");
+        if (request.getManagedBlobColumnsCount() > 0) {
+            if (!request.getIncludeInputArrowSchema()
+                    || request.getManagedBlobColumnsCount() > request.getColumnTypesCount()) {
+                throw new IllegalArgumentException("Managed Blob fields require bounded schema observation");
+            }
+            var seen = new HashSet<String>();
+            for (var name : request.getManagedBlobColumnsList()) {
+                if (name.isBlank() || name.length() > MAX_MANAGED_BLOB_COLUMN_LENGTH
+                        || name.indexOf(0) >= 0 || !seen.add(name)) {
+                    throw new IllegalArgumentException("Managed Blob observation requires distinct explicit fields");
+                }
+            }
         }
         requireCatalog(request.getCatalog());
         return new Intent(

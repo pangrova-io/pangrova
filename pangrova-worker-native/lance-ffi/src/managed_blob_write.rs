@@ -50,9 +50,9 @@ fn require_managed_blob_table_policy(metadata: &HashMap<String, String>) -> Resu
     Ok(())
 }
 
-fn managed_schema(schema: &Schema) -> Result<usize> {
+fn managed_schema_fields(schema: &Schema) -> Result<Vec<usize>> {
     require_managed_blob_table_policy(schema.metadata())?;
-    let mut blob = None;
+    let mut blobs = Vec::new();
     let mut ordinary = Vec::new();
     for (index, field) in schema.fields().iter().enumerate() {
         if field.metadata().get("ARROW:extension:name").map(String::as_str) == Some("lance.blob.v2") {
@@ -62,37 +62,43 @@ fn managed_schema(schema: &Schema) -> Result<usize> {
                 return Err(invalid("Managed Blob logical field is not a struct"));
             };
             if BlobV2Layout::classify(fields) != Some(BlobV2Layout::Logical)
-                || !matches!(fields.len(), 2 | 4) || blob.replace(index).is_some()
+                || !matches!(fields.len(), 2 | 4)
             {
-                return Err(invalid("Managed Blob CREATE requires one qualified logical whole-object field"));
+                return Err(invalid("Managed Blob requires qualified logical whole-object fields"));
             }
+            blobs.push(index);
         } else {
             ordinary.push(field.clone());
         }
     }
     crate::blob_contract::require_managed_dataset_schema(&Schema::new(ordinary))
         .map_err(invalid)?;
-    blob.ok_or_else(|| invalid("Managed Blob CREATE requires its logical media field"))
+    if blobs.is_empty() { return Err(invalid("Managed Blob requires explicit logical media fields")); }
+    Ok(blobs)
 }
 
 /// Observe the released SDK's expected manifest shape before a private
 /// write is allocated. The SQL ROW input is not the Blob target schema:
 /// its Binary offsets must become the official LargeBinary logical field.
-pub(crate) fn managed_blob_input_schema(input: &Schema, column: &str)
+pub(crate) fn managed_blob_input_schema(input: &Schema, columns: &[String])
     -> Result<(Schema, [u8; 32])> {
     crate::blob_contract::require_managed_dataset_schema(input).map_err(invalid)?;
     let official = &*lance_core::datatypes::BLOB_V2_LOGICAL_MINIMAL_FIELDS;
-    let mut found = false;
+    let declared: HashSet<&str> = columns.iter().map(String::as_str).collect();
+    if columns.is_empty() || columns.len() > input.fields().len() || declared.len() != columns.len() {
+        return Err(invalid("Managed Blob schema requires distinct declared fields"));
+    }
+    let mut next = columns.iter();
     let mut fields = Vec::with_capacity(input.fields().len());
     for field in input.fields() {
-        if field.name() != column {
+        if !declared.contains(field.name().as_str()) {
             fields.push(field.clone());
             continue;
         }
         let DataType::Struct(children) = field.data_type() else {
             return Err(invalid("Managed Blob input column requires a SQL ROW"));
         };
-        if found || children.len() != official.len()
+        if next.next() != Some(field.name()) || children.len() != official.len()
             || children[0].name() != official[0].name()
             || !matches!(children[0].data_type(), DataType::Binary | DataType::LargeBinary)
             || children[1].name() != official[1].name()
@@ -108,13 +114,14 @@ pub(crate) fn managed_blob_input_schema(input: &Schema, column: &str)
         metadata.insert("ARROW:extension:name".into(), "lance.blob.v2".into());
         fields.push(Arc::new(arrow_schema::Field::new(field.name(), DataType::Struct(logical_children),
             field.is_nullable()).with_metadata(metadata)));
-        found = true;
     }
-    if !found { return Err(invalid("Managed Blob target column is absent")); }
+    if next.next().is_some() { return Err(invalid("Managed Blob target column is absent")); }
     let mut metadata = input.metadata().clone();
     metadata.insert(MANAGED_BLOBS_META_KEY.to_owned(), "true".to_owned());
     let logical = Schema::new_with_metadata(fields, metadata);
-    managed_schema(&logical)?;
+    if managed_schema_fields(&logical)?.len() != declared.len() {
+        return Err(invalid("Unexpected managed Blob field outside the declaration"));
+    }
     // The official writer preserves an already logical Blob layout (v15
     // write_fragments/prepared_to_logical_blob_schema). Use its actual SDK
     // schema conversion for the immutable target digest, not a Java field hash.
@@ -267,7 +274,12 @@ pub(crate) async fn prepare_managed_blob_create(
         return Err(invalid("Managed Blob CREATE requires bounded original write authority and intent"));
     }
     let schema = input.schema();
-    let blob_index = managed_schema(&schema)?;
+    // Stage facts and the publication inventory still describe exactly one field.
+    let fields = managed_schema_fields(&schema)?;
+    let [blob_index] = fields.as_slice() else {
+        return Err(invalid("Managed Blob CREATE requires one qualified logical whole-object field"));
+    };
+    let blob_index = *blob_index;
     let blob_name = schema.fields()[blob_index].name().clone();
     let facts = Arc::new(Mutex::new(InputFacts { rows: Vec::new(), bytes: 0, complete: false }));
     let stage = ManagedBlobStageStore::new(parent, stage_budget).map_err(invalid)?;
@@ -670,7 +682,7 @@ pub(crate) mod tests {
                 Field::new("uri", DataType::Utf8, true),
             ].into()), true),
         ]);
-        let (logical, target) = managed_blob_input_schema(&ordinary, "payload").unwrap();
+        let (logical, target) = managed_blob_input_schema(&ordinary, &["payload".into()]).unwrap();
         let ordinary_digest = crate::physical_file::physical_shape_digest(&ordinary).unwrap();
         assert_ne!(target, ordinary_digest);
         assert_eq!(logical.field(1).metadata().get("ARROW:extension:name").unwrap(), "lance.blob.v2");
@@ -686,6 +698,23 @@ pub(crate) mod tests {
                 &"8".repeat(64), Uuid::new_v4(), 123_456).await.unwrap();
             assert_eq!(prepared.physical_schema_sha256, target);
         });
+    }
+
+    #[test]
+    fn multiple_declared_media_fields_share_one_sdk_schema_and_preserve_ordinary_columns() {
+        let fields: arrow_schema::Fields = vec![Field::new("data", DataType::Binary, true),
+            Field::new("uri", DataType::Utf8, true)].into();
+        let ordinary = Schema::new(vec![Field::new("camera", DataType::Struct(fields.clone()), true),
+            Field::new("ordinary", DataType::Struct(fields.clone()), true),
+            Field::new("audio", DataType::Struct(fields), true)]);
+        let names = ["camera".into(), "audio".into()];
+        let (logical, target) = managed_blob_input_schema(&ordinary, &names).unwrap();
+        assert_eq!(managed_schema_fields(&logical).unwrap(), [0, 2]);
+        assert_eq!(logical.field(1), ordinary.field(1));
+        let sdk = lance_core::datatypes::Schema::try_from(&logical).unwrap();
+        assert_eq!(target, crate::physical_file::physical_shape_digest(&Schema::from(&sdk)).unwrap());
+        assert!(managed_blob_input_schema(&ordinary, &["audio".into(), "camera".into()]).is_err());
+        assert!(managed_blob_input_schema(&ordinary, &["audio".into(), "audio".into()]).is_err());
     }
 
     #[test]

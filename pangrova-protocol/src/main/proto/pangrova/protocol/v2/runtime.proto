@@ -259,7 +259,10 @@ message DatasetSchemaFingerprintRequest {
   bool include_input_arrow_schema = 6;
   // Private format-owned declaration; returns official logical Blob input
   // metadata and its separate immutable target manifest schema fence.
-  string managed_blob_column = 7;
+  reserved 7;
+  reserved "managed_blob_column";
+  // Explicit top-level fields, in this exact schema's order. Not permission to publish.
+  repeated string managed_blob_columns = 8;
 }
 
 message DatasetSchemaFingerprintResult {

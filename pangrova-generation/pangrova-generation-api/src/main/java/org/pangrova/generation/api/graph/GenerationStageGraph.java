@@ -39,6 +39,13 @@ public record GenerationStageGraph(int formatVersion, GenerationGraphPurpose pur
         validate(purpose, stages, exchanges);
     }
 
+    /** Sole page holding generation-wide result metadata; other terminal pages attest its digest only. */
+    public boolean isRepresentativeOutputPage(int stageId, int partitionId) {
+        return purpose == GenerationGraphPurpose.RELATIONAL_EXPORT && partitionId == 0
+                && stages.stream().filter(stage -> stage.publicationOutput() && stage.parallelism() > 0)
+                        .findFirst().map(stage -> stage.stageId() == stageId).orElse(false);
+    }
+
     /** Exact per-stage executable payload and immutable partition cohort. */
     public record StagePlan(int stageId, int parallelism, GenerationPageKind pageKind,
             String planBase64, String planSha256, GenerationStageTemplate template,

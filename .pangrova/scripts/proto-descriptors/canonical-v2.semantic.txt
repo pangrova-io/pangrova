@@ -2590,6 +2590,7 @@ file {
     field { name: "storage_authority" number: 21 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ArtifactStorageAuthority" json_name: "storageAuthority" }
     field { name: "tabular_output_cohort" number: 22 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.TabularOutputCohort" json_name: "tabularOutputCohort" }
     field { name: "tabular_output_schema" number: 23 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".substrait.NamedStruct" json_name: "tabularOutputSchema" }
+    field { name: "include_tabular_arrow_schema_ipc" number: 24 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "includeTabularArrowSchemaIpc" }
   }
   message_type {
     name: "ModelBinding"
@@ -4010,6 +4011,8 @@ file {
     field { name: "error" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExecutionError" json_name: "error" }
     field { name: "report_checksum" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "reportChecksum" }
     field { name: "tabular_output_schema_sha256" number: 11 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "tabularOutputSchemaSha256" }
+    field { name: "tabular_arrow_schema_ipc_sha256" number: 12 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "tabularArrowSchemaIpcSha256" }
+    field { name: "tabular_arrow_schema_ipc" number: 13 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "tabularArrowSchemaIpc" }
   }
   message_type {
     name: "NativeObjectReadStats"
@@ -4417,7 +4420,9 @@ file {
     field { name: "column_types" number: 4 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LogicalType" json_name: "columnTypes" }
     field { name: "deadline_epoch_ms" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "deadlineEpochMs" }
     field { name: "include_input_arrow_schema" number: 6 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "includeInputArrowSchema" }
-    field { name: "managed_blob_column" number: 7 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "managedBlobColumn" }
+    field { name: "managed_blob_columns" number: 8 label: LABEL_REPEATED type: TYPE_STRING json_name: "managedBlobColumns" }
+    reserved_range { start: 7 end: 8 }
+    reserved_name: "managed_blob_column"
   }
   message_type {
     name: "DatasetSchemaFingerprintResult"

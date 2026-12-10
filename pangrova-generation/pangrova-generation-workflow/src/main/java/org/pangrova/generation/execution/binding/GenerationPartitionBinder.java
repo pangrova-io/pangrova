@@ -28,6 +28,7 @@ import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.v2.ExecutionPolicy;
 import org.pangrova.protocol.v2.FallbackPolicy;
 import org.pangrova.protocol.v2.OperatorBinding;
+import org.pangrova.protocol.v2.TabularOutputCohort;
 import org.pangrova.protocol.v2.OperatorResourceRequirement;
 import org.pangrova.protocol.v2.RetryClass;
 import org.pangrova.protocol.v2.ResultColumnLogicalType;
@@ -145,6 +146,9 @@ public final class GenerationPartitionBinder {
                 .clearExpectedSourceObjectIds()
                 .addAllExpectedSourceObjectIds(lease.kind() == GenerationPageKind.RELATIONAL_PARTITION
                         ? List.of() : lease.sourceObjectIds())
+                .setIncludeTabularArrowSchemaIpc(output.getTabularOutputCohort()
+                        == TabularOutputCohort.TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1
+                        && spec.stageGraph().isRepresentativeOutputPage(lease.stageId(), lease.partitionId()))
                 .setPublicationFencingToken(lease.fencingToken())
                 .setIdempotencyKey(idempotencyKey)
                 .setWorkUnitId(lease.pageId())

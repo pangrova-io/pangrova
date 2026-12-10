@@ -321,9 +321,10 @@ int32_t lance_ffi_schema_fingerprint(
  * transfers the official logical Arrow schema into an empty output slot, and
  * returns its separate exact target manifest shape digest.
  */
-int32_t lance_ffi_managed_blob_input_schema(
+int32_t lance_ffi_managed_blob_fields_input_schema(
     const struct ArrowSchema* input,
-    const char* column,
+    const char* const* columns,
+    size_t column_count,
     struct ArrowSchema* out_logical,
     uint8_t* out_sha256,
     size_t out_len);

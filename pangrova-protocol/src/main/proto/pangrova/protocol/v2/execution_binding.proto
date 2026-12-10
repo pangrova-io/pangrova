@@ -156,6 +156,8 @@ message ArtifactWriteBinding {
   // Frozen canonical logical schema of all ordered TABULAR_EXPORT chunks.
   // Distinct from ArtifactFormatRef.schema_sha256 (format ABI signature).
   substrait.NamedStruct tabular_output_schema = 23;
+  // Set by the existing relational partition binder for terminal partition zero only.
+  bool include_tabular_arrow_schema_ipc = 24;
 }
 
 message ModelBinding {

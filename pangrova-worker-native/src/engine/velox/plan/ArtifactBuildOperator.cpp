@@ -20,6 +20,8 @@
 #include "capabilities/artifact/RowLocatorSidecar.h"
 #include "capabilities/artifact/TabularExportWriter.h"
 #include "engine/resource/OrderedTabularChunkWriter.h"
+#include "engine/resource/TabularSchemaStream.h"
+#include "engine/velox/serde/CanonicalArrowSchema.h"
 #include "engine/memory/ColumnarMemoryPool.h"
 #include "engine/resource/ExactObjectRoute.h"
 #include "engine/resource/TaskObjectReadBudget.h"
@@ -512,6 +514,18 @@ void ArtifactBuildOperator::buildAndPublish() {
     report.set_source_snapshot(config_.output.source_snapshot());
     report.set_staging_generation(config_.output.generation());
     if (orderedCohort()) {
+      // This is Flight's actual physical result schema, not a client-side mapping
+      // of the logical Substrait declaration or an unqualified input IPC schema.
+      const auto& declared = config_.output.tabular_output_schema();
+      auto wire_schema = canonicalArrowSchema(declared, operatorCtx_->pool());
+      auto ipc = resource::tabularSchemaStream(wire_schema, export_cohort_pool_.get());
+      VELOX_USER_CHECK(ipc.ok(), "Cannot freeze the ordered output Arrow schema: {}", ipc.status().ToString());
+      const std::string_view bytes(reinterpret_cast<const char*>((*ipc)->data()), (*ipc)->size());
+      report.set_tabular_output_schema_sha256(capability::functionContractDigest(declared));
+      report.set_tabular_arrow_schema_ipc_sha256(sha256(bytes));
+      if (config_.output.include_tabular_arrow_schema_ipc()) {
+        report.set_tabular_arrow_schema_ipc(bytes.data(), bytes.size());
+      }
       // Conservatively budget the maximum possible version strings and all
       // object identity/path metadata before any backend create is attempted.
       const auto fixed = report.ByteSizeLong() + 1024;
@@ -551,10 +565,6 @@ void ArtifactBuildOperator::buildAndPublish() {
         VELOX_USER_CHECK_LE(report.ByteSizeLong(), resource::kTabularCohortMaximumReportBytes,
                             "Tabular export cohort report exceeds its metadata bound");
       }
-    }
-    if (orderedCohort()) {
-      report.set_tabular_output_schema_sha256(
-          capability::functionContractDigest(config_.output.tabular_output_schema()));
     }
     const auto elapsed = std::chrono::steady_clock::now() - export_started_;
     report.mutable_usage()->set_cpu_nanos(

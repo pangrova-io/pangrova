@@ -1,5 +1,6 @@
 #include "lance/NativeDatasetControl.h"
 
+#include <vector>
 #include <stdexcept>
 #include <algorithm>
 #include <array>
@@ -94,9 +95,12 @@ proto::RuntimeCommandResponse NativeDatasetControl::schemaFingerprint(
     if (request.include_input_arrow_schema()) {
       SchemaGuard logical;
       ArrowSchema* selected = &schema.schema;
-      if (!request.managed_blob_column().empty()) {
+      if (!request.managed_blob_columns().empty()) {
+        std::vector<const char*> columns;
+        columns.reserve(request.managed_blob_columns_size());
+        for (const auto& name : request.managed_blob_columns()) columns.push_back(name.c_str());
         const auto target = lance::LanceDatasetPublication::managedBlobInputSchema(
-            schema.schema, request.managed_blob_column(), logical.schema);
+            schema.schema, columns, logical.schema);
         result.mutable_managed_blob_target_schema_sha256()->set_algorithm(proto::Checksum::ALGORITHM_SHA256);
         result.mutable_managed_blob_target_schema_sha256()->set_digest(target.data(), target.size());
         selected = &logical.schema;

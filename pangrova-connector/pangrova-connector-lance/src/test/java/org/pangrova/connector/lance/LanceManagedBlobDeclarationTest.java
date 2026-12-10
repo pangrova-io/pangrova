@@ -9,6 +9,7 @@ import com.google.protobuf.ByteString;
 import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.v2.ArtifactObject;
+import org.pangrova.protocol.v2.DatasetSchemaFingerprintRequest;
 import org.pangrova.protocol.v2.ArtifactObjectScope;
 import org.pangrova.protocol.v2.ArtifactStorageAuthority;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
@@ -56,6 +57,28 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class LanceManagedBlobDeclarationTest {
     @Test
+    void explicitMediaColumnsFollowSchemaOrderWithoutGrantingWrite() throws Exception {
+        var row = new RowType(List.of(new RowField("data", VarbinaryType.INSTANCE),
+                new RowField("uri", VarcharType.UNBOUNDED)));
+        var columns = List.of(new LanceColumn("camera", PangrovaType.STRUCT, row.getTypeSignature()),
+                new LanceColumn("ordinary", PangrovaType.STRUCT, row.getTypeSignature()),
+                new LanceColumn("audio", PangrovaType.STRUCT, row.getTypeSignature()));
+        var properties = Map.of("lance.blob.managed", "true", "lance.blob.column.audio", "true",
+                "lance.blob.column.camera", "true");
+        var declared = LanceManagedBlobDeclaration.columns(properties, columns);
+        assertThat(declared).containsExactly("camera", "audio");
+        var wire = DatasetSchemaFingerprintRequest.newBuilder().setIncludeInputArrowSchema(true)
+                .addAllManagedBlobColumns(declared).build().toByteArray();
+        assertThat(DatasetSchemaFingerprintRequest.parseFrom(wire).getManagedBlobColumnsList())
+                .containsExactly("camera", "audio");
+        assertThatThrownBy(() -> LanceManagedBlobDeclaration.columns(Map.of(
+                "lance.blob.managed", "true", "lance.blob.column.missing", "true"), columns))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> LanceManagedBlobDeclaration.qualifiedWriteColumns(properties, columns))
+                .isInstanceOf(UnsupportedOperationException.class);
+    }
+
+    @Test
     void originalAllocationComesFromPersistedDeclarationAndNativeSchema() throws Exception {
         var row = new RowType(List.of(new RowField("data", VarbinaryType.INSTANCE),
                 new RowField("uri", VarcharType.UNBOUNDED)));
@@ -63,7 +86,7 @@ class LanceManagedBlobDeclarationTest {
                 new LanceColumn("id", PangrovaType.BIGINT, BigIntType.INSTANCE.getTypeSignature()),
                 new LanceColumn("payload", PangrovaType.STRUCT, row.getTypeSignature()));
         var properties = Map.of(LanceManagedBlobDeclaration.MANAGED, "true",
-                LanceManagedBlobDeclaration.COLUMN, "payload");
+                LanceManagedBlobDeclaration.COLUMN_PREFIX + "payload", "true");
         var table = new LanceTableHandle("lance", "tenant", new SchemaTableName("db", "media"),
                 "table-id", "s3://warehouse/table.lance", columns, properties, new byte[32], 0, 1, 0);
         // The actual catalog's durable source-table codec retains the complete declaration.
@@ -71,7 +94,8 @@ class LanceManagedBlobDeclarationTest {
         var encoded = durableState.payload();
         var stored = LanceOutputHandleCodec.MAPPER.readValue(encoded, LanceTableHandle.class);
         assertThat(stored).isEqualTo(table);
-        assertThat(LanceManagedBlobDeclaration.column(stored)).isEqualTo("payload");
+        assertThat(LanceManagedBlobDeclaration.columns(stored.properties(), stored.columns()))
+                .containsExactly("payload");
 
         var output = new NativeWriteAllocation(table.datasetUri(), NativeWriteOperation.CREATE, 0,
                 table.schemaFence(), "write-id", "_pangrova/write-staging/write-id", "generation",
@@ -110,7 +134,7 @@ class LanceManagedBlobDeclarationTest {
                 (proxy, method, arguments) -> {
                     assertThat(method.getName()).isEqualTo("managedBlobInputSchema");
                     assertThat(arguments[1]).isEqualTo(columns.stream().map(LanceColumn::metadata).toList());
-                    assertThat(arguments[2]).isEqualTo("payload");
+                    assertThat(arguments[2]).isEqualTo(List.of("payload"));
                     return observed;
                 });
         var metadata = new LanceMetadata("lance", "s3://warehouse",

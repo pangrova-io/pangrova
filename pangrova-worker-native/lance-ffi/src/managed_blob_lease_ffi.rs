@@ -48,17 +48,22 @@ pub struct LanceCBlobStageMember {
 /// Borrow the ordinary Native input schema; transfer one official logical
 /// input schema and its exact target manifest digest on success only.
 #[no_mangle]
-pub unsafe extern "C" fn lance_ffi_managed_blob_input_schema(
-    input: *const FFI_ArrowSchema, column: *const c_char,
+pub unsafe extern "C" fn lance_ffi_managed_blob_fields_input_schema(
+    input: *const FFI_ArrowSchema, columns: *const *const c_char, column_count: usize,
     out_logical: *mut FFI_ArrowSchema, out_sha256: *mut u8, out_len: usize,
 ) -> i32 {
     ffi(-1, || {
         if input.is_null() || out_logical.is_null() || out_sha256.is_null() || out_len != 32 {
             return Err("Managed Blob schema observation requires complete output slots".into());
         }
-        let column = parse_required_string(column, "managed_blob_column", 1024)?;
+        if columns.is_null() || column_count == 0 || column_count > 4096 {
+            return Err("Managed Blob observation requires bounded explicit input fields".into());
+        }
+        let columns = unsafe { slice::from_raw_parts(columns, column_count) }.iter()
+            .map(|column| parse_required_string(*column, "managed_blob_columns", 1024))
+            .collect::<Result<Vec<_>, _>>()?;
         let ordinary = arrow_schema::Schema::try_from(unsafe { &*input }).map_err(|e| e.to_string())?;
-        let (logical, digest) = managed_blob_input_schema(&ordinary, &column).map_err(|e| e.to_string())?;
+        let (logical, digest) = managed_blob_input_schema(&ordinary, &columns).map_err(|e| e.to_string())?;
         let exported = FFI_ArrowSchema::try_from(&logical).map_err(|e| e.to_string())?;
         unsafe {
             out_logical.write(exported);

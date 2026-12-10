@@ -227,7 +227,7 @@ public final class ManagedBlobQualificationMain {
                             List.of("id", "payload"), List.of(new ConnectorTableMetadata.Column("id", PangrovaType.BIGINT),
                                     new ConnectorTableMetadata.Column("payload", PangrovaType.STRUCT,
                                             OptionalInt.empty(), row)),
-                            Map.of("lance.blob.managed", "true", "lance.blob.column", "payload"));
+                            Map.of("lance.blob.managed", "true", "lance.blob.column.payload", "true"));
                     var registrations = registry.tableControl().registrations();
                     registrations.requireCreatableName(CATALOG, SCHEMA, TABLE);
                     var output = metadata.createOriginalInputTable(connector, definition, LIMITS);
