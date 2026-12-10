@@ -56,6 +56,23 @@ class StorageProfileTest {
     }
 
     @Test
+    void multipartDeclarationIsExplicitAndProviderSpecific() {
+        var options = Map.of(StorageProfile.SSE_TYPE, "KMS", StorageProfile.SSE_KEY, "original-key-id");
+        var unselected = new StorageProfile("media", StorageType.OSS, "bucket", "data", "", "",
+                Map.of(), options);
+        assertThat(unselected.requestsVerifiedMultipart()).isFalse();
+        var declared = new java.util.HashMap<>(options);
+        declared.put(StorageProfile.ARTIFACT_WRITE_MODE, StorageProfile.VERIFIED_MULTIPART);
+        var selected = new StorageProfile("media", StorageType.OSS, "bucket", "data", "", "", Map.of(), declared);
+        declared.clear();
+        assertThat(selected.requestsVerifiedMultipart()).isTrue();
+        assertThat(selected.options().get(StorageProfile.SSE_KEY)).isEqualTo("original-key-id");
+        org.assertj.core.api.Assertions.assertThatIllegalArgumentException().isThrownBy(
+                () -> new StorageProfile("media", StorageType.S3, "bucket", "data", "", "",
+                        Map.of(), selected.options()));
+    }
+
+    @Test
     void eachObjectBackendRequiresItsOwnCanonicalScheme() {
         assertThat(profile(StorageType.OSS, "data").matchesUrl("oss://bucket/data/a.parquet"))
                 .isTrue();
