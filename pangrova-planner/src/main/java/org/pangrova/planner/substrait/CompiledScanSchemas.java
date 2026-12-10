@@ -35,7 +35,11 @@ public final class CompiledScanSchemas {
             if (ordinal < 0 || read == null || !read.hasNamedTable()) {
                 throw new IllegalArgumentException("Invalid compiled named read occurrence");
             }
+            read = ReadRel.newBuilder(read).build();
         }
+
+        @Override
+        public ReadRel read() { return ReadRel.newBuilder(read).build(); }
 
         public String sourceId() { return String.join(".", read.getNamedTable().getNamesList()); }
     }

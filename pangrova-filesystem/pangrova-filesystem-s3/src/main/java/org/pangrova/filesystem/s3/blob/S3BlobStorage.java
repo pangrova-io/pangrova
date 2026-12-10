@@ -6,6 +6,7 @@ import org.pangrova.filesystem.api.blob.enums.ManagedPublicationPresence;
 import org.pangrova.filesystem.api.blob.BlobObjectId;
 
 import org.pangrova.filesystem.api.blob.BlobInputStream;
+import org.pangrova.filesystem.api.object.ExactObjectReadStream;
 import org.pangrova.filesystem.api.blob.ManagedBlobStorage;
 
 import org.pangrova.filesystem.s3.client.S3ClientRoutes;
@@ -131,7 +132,8 @@ public final class S3BlobStorage implements ManagedBlobStorage {
 
     @Override
     public InputStream open(BlobObjectId object) throws IOException {
-        return openInternal(object, null);
+        var stream = openInternal(object, null);
+        return new ExactObjectReadStream(stream, stream::abort, object.size());
     }
 
     /** Exact admitted payload range for a task-owned managed-object download. */
