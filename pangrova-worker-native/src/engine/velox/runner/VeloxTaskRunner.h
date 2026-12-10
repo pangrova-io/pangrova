@@ -45,6 +45,8 @@ class ResultPayloadProducer;
 class ResultPayloadQueue;
 }
 
+namespace pangrova::lance { class SelectedLanceTaskFactory; }
+
 namespace pangrova::velox {
 
 // Configuration for VeloxTaskRunner.
@@ -114,6 +116,8 @@ struct VeloxTaskRunnerConfig {
   // P0-VELOX-2: Per-task memory limit from Java-side ResourceLimit.
   // When > 0, used as createTaskPool max_bytes instead of totalMemory().
   int64_t max_memory_bytes = 0;
+  // Never sourced from session settings or network task fields.
+  std::shared_ptr<const lance::SelectedLanceTaskFactory> selected_lance_task;
 
   // Session properties from TaskRequest, forwarded to Velox connector configs.
   std::unordered_map<std::string, std::string> session_properties;

@@ -18,6 +18,8 @@ class DeletionVectorReference;
 class IndexEvalHintDetail;
 }  // namespace pangrova::protocol::v2
 
+namespace pangrova::lance { struct SelectedLanceReadUnit; }
+
 namespace pangrova::split {
 
 struct ExactSourceReadContext;
@@ -179,6 +181,9 @@ struct SplitConfig {
   std::shared_ptr<const facebook::velox::config::ConfigBase> file_system_config;
   // Only Lance's C FFI needs a serialized read unit.
   std::string lance_read_unit;
+  // Only the independently qualified process-local original task assembler
+  // can bind this value. The ordinary wire parser leaves it absent.
+  std::shared_ptr<const lance::SelectedLanceReadUnit> selected_lance;
   std::shared_ptr<const std::vector<protocol::v2::IndexEvalHintDetail>> index_hints;
   std::shared_ptr<const protocol::v2::DeletionVectorReference> deletion_vector;
   bool physical_lance_file = false;

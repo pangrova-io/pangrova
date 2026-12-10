@@ -5,6 +5,7 @@
 // post-processing on RowVector + SelectivityVector level.
 #include "engine/velox/connector/PangrovaVeloxConnector.h"
 #include "engine/resource/TaskBudgetReadFile.h"
+#include "lance/SelectedLanceTaskFactory.h"
 #include "engine/resource/ExactSourceReadFile.h"
 
 #include <algorithm>
@@ -229,6 +230,13 @@ void PangrovaVeloxDataSource::addSplit(
   }
 
   const auto& splitConfig = pangrovaSplit->splitConfig;
+  if (static_cast<bool>(splitConfig.selected_lance) != static_cast<bool>(pangrovaSplit->selectedTask) ||
+      (splitConfig.selected_lance && (splitConfig.file_format != split::FileFormatType::LANCE ||
+          splitConfig.physical_lance_file || splitConfig.system_table || splitConfig.paimon ||
+          splitConfig.iceberg || splitConfig.deletion_vector || splitConfig.retrieval_candidates ||
+          splitConfig.index_hints))) {
+    throw std::invalid_argument("Native selected split requires its original task factory");
+  }
 
   const bool physical_identity_requested =
       output_type_->containsChild(kPhysicalRowPositionColumnName) ||
@@ -353,7 +361,7 @@ void PangrovaVeloxDataSource::addSplit(
   // Supports mixed-format scans where some splits are Parquet/ORC and
   // others are Lance within the same table.
   if (splitConfig.file_format == split::FileFormatType::LANCE) {
-    openLanceReader(splitConfig);
+    openLanceReader(splitConfig, pangrovaSplit->selectedTask);
     return;
   }
 
@@ -909,7 +917,8 @@ void PangrovaVeloxDataSource::openVeloxReader(
 }
 
 void PangrovaVeloxDataSource::openLanceReader(
-    const split::SplitConfig& split) {
+    const split::SplitConfig& split,
+    const std::shared_ptr<const lance::SelectedLanceTaskFactory>& selectedTask) {
   reader_exhausted_ = false;
 #if PANGROVA_HAS_VELOX_DWIO
   velox_reader_.reset();
@@ -986,7 +995,8 @@ void PangrovaVeloxDataSource::openLanceReader(
     physicalTypes.push_back(sourceType);
   }
   if (!split.physical_lance_file &&
-      (output_type_->containsChild(kPhysicalRowPositionColumnName) || retrieval_candidates_)) {
+      (output_type_->containsChild(kPhysicalRowPositionColumnName) || retrieval_candidates_ ||
+          (selectedTask && physicalNames.empty()))) {
     physicalNames.emplace_back(kPhysicalRowPositionColumnName);
     physicalTypes.push_back(facebook::velox::BIGINT());
   }
@@ -995,9 +1005,28 @@ void PangrovaVeloxDataSource::openLanceReader(
       facebook::velox::ROW(std::move(dataNames), std::move(dataTypes));
 
   try {
-    lance_reader_ = std::make_unique<pangrova::lance::LanceBatchReader>(
-        pool_, physicalType, filePath, version, physicalNames,
-        split.storage_binding, split.lance_read_unit, split.physical_lance_file ? split.length : 0);
+    if (selectedTask) {
+      // Consume only the original process-local occurrence and exact frozen
+      // projection. Never delegate it to the ordinary file/path reader.
+      const auto& unit = *split.selected_lance;
+      const auto& accepted = unit.partition.accepted_snapshot();
+      protocol::v2::FileSplitDetail original;
+      if (!unit.storage || split.start_offset != 0 || split.length != 0 || split.table_name.empty() ||
+          accepted.dataset_uri() != filePath || accepted.version() != version ||
+          split.data_object_id != accepted.table_id() + ":" + std::to_string(version) + ":" +
+              std::to_string(unit.partition.partition_id()) ||
+          unit.storage->SerializeAsString() != split.storage_binding ||
+          !original.ParseFromString(split.lance_read_unit) || !original.has_scan_partition() ||
+          original.scan_partition().SerializeAsString() != unit.partition.SerializeAsString()) {
+        throw std::invalid_argument("Selected partition differs from the original frozen scan occurrence");
+      }
+      lance_reader_ = std::make_unique<pangrova::lance::LanceBatchReader>(
+          pool_, physicalType, selectedTask->open(unit, read_budget_));
+    } else {
+      lance_reader_ = std::make_unique<pangrova::lance::LanceBatchReader>(
+          pool_, physicalType, filePath, version, physicalNames,
+          split.storage_binding, split.lance_read_unit, split.physical_lance_file ? split.length : 0);
+    }
     current_reader_output_type_ = lance_reader_->outputType();
   } catch (const std::exception& e) {
     PANGROVA_LOG_ERROR << "lance_reader_open_failed"

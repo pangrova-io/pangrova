@@ -3,9 +3,12 @@ package org.pangrova.protocol.catalog;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.common.json.CanonicalJsonMapper;
+import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -50,6 +53,31 @@ public interface MaintenanceStageObjectAuthority {
                 throw new IllegalArgumentException("Original object state and revision differ");
             }
             revision.ifPresent(slot::requireRevision);
+        }
+    }
+
+    /** Canonical compact reference to the exact immutable format result, not its content or a read grant. */
+    static String resultReference(CatalogObjectMembership.ExactReceipt receipt) {
+        return CanonicalJsonMapper.writeValueAsStringUnchecked(Map.of("uri", receipt.uri(),
+                "version", receipt.revision().versionId(), "sha256", receipt.sha256()));
+    }
+
+    /** The independently reopened original terminal stage and exactly one result object with its data outputs. */
+    record Settled(CompactionStage.Receipt receipt, CatalogObjectMembership.ExactReceipt result,
+            List<CatalogObjectMembership.ExactReceipt> data) {
+        public Settled {
+            Objects.requireNonNull(receipt);
+            Objects.requireNonNull(result);
+            data = List.copyOf(data);
+            if (data.isEmpty() || receipt.outputFiles() != data.size() + 1
+                    || !resultReference(result).equals(receipt.receiptReference())) {
+                throw new IllegalArgumentException("Settled stage differs from its original result reference");
+            }
+            long bytes = result.revision().sizeBytes();
+            for (var object : data) bytes = Math.addExact(bytes, object.revision().sizeBytes());
+            if (bytes != receipt.outputBytes()) {
+                throw new IllegalArgumentException("Settled stage differs from its original physical byte count");
+            }
         }
     }
 

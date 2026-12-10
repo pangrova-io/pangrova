@@ -20,6 +20,7 @@ import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.filesystem.api.object.ReservedObjectTransfer;
 import org.pangrova.filesystem.s3.object.S3ObjectStoreAccessorProvider;
 import org.pangrova.persistence.query.api.state.StateJournalConfig;
@@ -150,6 +151,11 @@ class JdbcLanceCompactionReservationIntegrationTest {
     /** Actual provider transfers and original V249 journal, with ordinary local SDK files or test data. */
     static void verifyPhysicalSlots(DataSource source, Path directory, List<Path> physicalData,
             Enroller enroller) throws Exception {
+        verifyPhysicalSlots(source, directory, physicalData, null, enroller);
+    }
+
+    static void verifyPhysicalSlots(DataSource source, Path directory, List<Path> physicalData, Path sdkResult,
+            Enroller enroller) throws Exception {
         var providerDirectory = Files.createDirectory(directory.resolve("stage-provider"));
         try (var fixture = new S3VersionedMultipartFixture(providerDirectory, "bucket", "");
                 var ignored = fixture.trustInIsolatedJvm();
@@ -180,7 +186,7 @@ class JdbcLanceCompactionReservationIntegrationTest {
             var base = catalog.snapshot(catalog.load(KEY).orElseThrow());
             var admission = new LanceCompactionAuthority.Admission(principal, plan, base);
             var session = catalog.openStageObjects(admission, CompactionStageRequest.admitted(stage.request()));
-            var inventory = physicalInventory(directory, physicalData);
+            var inventory = physicalInventory(directory, physicalData, sdkResult, issued.attempts().get(0).attemptId());
             var slots = session.reserveAll(inventory.stream().map(PhysicalOutput::output).toList());
             var replay = session.reserveAll(inventory.stream().map(PhysicalOutput::output).toList());
             assertThat(replay).isEqualTo(slots);
@@ -204,26 +210,64 @@ class JdbcLanceCompactionReservationIntegrationTest {
             var membership = CatalogObjectMembership.verifyExact(scope, verified.stream()
                     .map(v -> new CatalogObjectMembership.Required(v.uri(), v.revision().sizeBytes())).iterator(),
                     verified.iterator());
-            var manifest = verified.stream().filter(v -> v.uri().endsWith("/original-stage.json"))
+            var resultUri = LanceCompactionAuthority.stageResultUri(ROOT, issued.attempts().get(0).attemptId());
+            var manifest = verified.stream().filter(v -> v.uri().equals(resultUri))
                     .findFirst().orElseThrow();
-            String reference = CanonicalJsonMapper.writeValueAsStringUnchecked(Map.of("uri", manifest.uri(),
-                    "version", manifest.revision().versionId(), "sha256", manifest.sha256()));
+            String reference = MaintenanceStageObjectAuthority.resultReference(manifest);
             var receipt = new CompactionStage.Receipt(issued.attempts().get(0).identity(), membership.digest(scope),
                     reference, verified.size(), verified.stream().mapToLong(v -> v.revision().sizeBytes()).sum());
             retainOriginalResultAndDrain(source, stage, owner, receipt);
             var settled = pages.settleAfterDrains(issued, List.of(receipt));
             assertThat(settled.settled()).contains(List.of(receipt));
-            var reservation = catalog.reservePublication(admission, visitor ->
-                    visitor.accept(new CompactionMaintenance.Settlement(page, settled.settled().orElseThrow())));
+            var reopenedCatalog = catalog(source, owner);
+            var reopened = reopenedCatalog.reopenSettledStageObjects(admission, page.cursor().ordinal(), receipt);
+            assertThat(reopened.receipt()).isEqualTo(receipt);
+            assertThat(reopened.result()).isEqualTo(manifest);
+            assertThat(reopened.data()).containsExactlyElementsOf(verified.stream()
+                    .filter(v -> !v.uri().equals(resultUri)).toList());
+            // A fresh provider owner reopens the exact historical versions after the original
+            // stage has independently drained; no latest/list selection or re-submission.
+            try (var freshStores = new S3ObjectStoreAccessorProvider(
+                    StaticCredentialsProvider.create(AwsBasicCredentials.create("fixture", "fixture")))) {
+                var fresh = freshStores.accessor(location.profile());
+                verifyReopenedBytes(fresh, location, reopened.result());
+                for (var object : reopened.data()) verifyReopenedBytes(fresh, location, object);
+            }
+            CompactionMaintenance.SettlementSource results = visitor ->
+                    visitor.accept(new CompactionMaintenance.Settlement(page, settled.settled().orElseThrow()));
+            var reservation = reopenedCatalog.reserveVerifiedPublication(admission, results);
+            var publicationReplay = catalog(source, owner).reserveVerifiedPublication(admission, results);
+            assertThat(publicationReplay.fingerprint()).isEqualTo(reservation.fingerprint());
+            assertThat(publicationReplay.manifestRelativePath()).isEqualTo(reservation.manifestRelativePath());
             assertThat(reservation.base().version()).isEqualTo(2);
             assertThat(catalog.load(KEY).orElseThrow().version()).isEqualTo(2);
             verifyPhysicalRows(source, stage, verified, reservation);
         }
     }
 
+    private static void verifyReopenedBytes(ObjectStoreAccessor store, ObjectLocation location,
+            CatalogObjectMembership.ExactReceipt member) throws Exception {
+        var digest = Sha256Digests.sha256();
+        var revision = member.revision();
+        store.statRevision(location, revision);
+        long position = 0;
+        while (position < revision.sizeBytes()) {
+            int length = (int) Math.min(4096, revision.sizeBytes() - position);
+            try (var input = store.openRevisionRange(location, revision, position, length)) {
+                byte[] chunk = input.readNBytes(length);
+                assertThat(chunk).hasSize(length);
+                assertThat(input.read()).isEqualTo(-1);
+                digest.update(chunk);
+            }
+            position += length;
+        }
+        assertThat(HexFormat.of().formatHex(digest.digest())).isEqualTo(member.sha256());
+    }
+
     private record PhysicalOutput(Path path, MaintenanceStageObjectAuthority.Output output) {}
 
-    private static List<PhysicalOutput> physicalInventory(Path directory, List<Path> files) throws Exception {
+    private static List<PhysicalOutput> physicalInventory(Path directory, List<Path> files, Path sdkResult, UUID attempt)
+            throws Exception {
         var results = new ArrayList<PhysicalOutput>();
         for (var file : files) {
             String uri = ROOT + "/data/" + file.getFileName();
@@ -231,11 +275,14 @@ class JdbcLanceCompactionReservationIntegrationTest {
                     new MaintenanceStageObjectAuthority.Output(uri, Files.size(file), contentDigest(file))));
         }
         // SDK-specific metadata references are a physical immutable object, not a growing PG task JSON.
-        Path manifest = directory.resolve("original-stage.json");
-        Files.writeString(manifest, CanonicalJsonMapper.writeValueAsStringUnchecked(results.stream()
-                .map(PhysicalOutput::output).toList()));
+        Path manifest = sdkResult;
+        if (manifest == null) {
+            manifest = directory.resolve("original-stage-fixture.rewrite");
+            Files.writeString(manifest, CanonicalJsonMapper.writeValueAsStringUnchecked(results.stream()
+                    .map(PhysicalOutput::output).toList()));
+        }
         results.add(new PhysicalOutput(manifest, new MaintenanceStageObjectAuthority.Output(
-                ROOT + "/_pangrova/prepared/original-stage.json", Files.size(manifest), contentDigest(manifest))));
+                LanceCompactionAuthority.stageResultUri(ROOT, attempt), Files.size(manifest), contentDigest(manifest))));
         return List.copyOf(results);
     }
 

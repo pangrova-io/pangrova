@@ -213,6 +213,7 @@ class VeloxPlanConverter {
       retrieval_split_overrides_;
   std::unordered_map<std::string, std::vector<split::SplitConfig>>
       scan_node_split_overrides_;
+  std::unordered_set<std::string> selected_source_names_;
   std::vector<SingleMatchJoinRequirement> single_match_join_requirements_;
 
   std::unordered_map<std::string, pangrova::protocol::v2::OperatorBinding>

@@ -191,7 +191,7 @@ core::PlanNodePtr topNInput(const core::RowNumberNode& rowNumber,
 
 std::shared_ptr<const core::PlanNode> VeloxPlanConverter::convertReadRel(
     const substrait::ReadRel& read,
-    const std::vector<split::SplitConfig>& /*splits*/) {
+    const std::vector<split::SplitConfig>& splits) {
   if (!read.has_base_schema() || !read.base_schema().has_struct_()) {
     throw std::runtime_error("ReadRel requires an explicit base_schema struct");
   }
@@ -215,6 +215,27 @@ std::shared_ptr<const core::PlanNode> VeloxPlanConverter::convertReadRel(
     source = convertVirtualTable(read, physicalType);
   } else {
     source = namedTableScan(read, logicalType, logicalType, physicalType, filter);
+    // The existing retrieval split override transports exact per-node
+    // assignments. For private retained sources, match the original full
+    // three-part ReadRel identity here; do not use runner suffix/broadcast.
+    if (!selected_source_names_.empty() && read.has_named_table() && read.named_table().names_size() == 3) {
+      const auto& names = read.named_table().names();
+      const auto qualified = names.Get(0) + "." + names.Get(1) + "." + names.Get(2);
+      if (selected_source_names_.contains(qualified)) {
+        std::vector<split::SplitConfig> selected;
+        for (const auto& candidate : splits) {
+          if (candidate.table_name != qualified) continue;
+          if (!candidate.selected_lance) {
+            throw std::invalid_argument("Selected Lance occurrence cannot mix ordinary path inputs");
+          }
+          selected.push_back(candidate);
+        }
+        if (selected.empty() ||
+            !scan_node_split_overrides_.emplace(source->id(), std::move(selected)).second) {
+          throw std::invalid_argument("Selected Lance occurrence requires one exact source assignment");
+        }
+      }
+    }
   }
   if (filter) {
     source = std::make_shared<core::FilterNode>(nextNodeId(), filter, source);

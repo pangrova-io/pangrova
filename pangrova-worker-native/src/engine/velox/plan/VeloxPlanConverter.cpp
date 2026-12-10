@@ -137,6 +137,10 @@ VeloxPlanConverter::convertValidatedPlan(
   scan_node_output_types_.clear();
   retrieval_split_overrides_ = retrieval_split_overrides;
   scan_node_split_overrides_.clear();
+  selected_source_names_.clear();
+  for (const auto& split : splits) {
+    if (split.selected_lance) selected_source_names_.emplace(split.table_name);
+  }
   operator_bindings_ = operator_bindings;
   consumed_operator_bindings_.clear();
   artifact_build_context_ = std::move(artifact_build_context);

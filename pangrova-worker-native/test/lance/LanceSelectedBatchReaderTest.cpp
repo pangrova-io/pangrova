@@ -1,5 +1,14 @@
 #include "LanceDatasetTestFixture.h"
 #include "lance/LanceSelectedPartitionReader.h"
+#include "lance/SelectedLanceTaskFactory.h"
+#include "CanonicalTestPlan.h"
+#include "CanonicalTestAttempt.h"
+#include "engine/executor/driver/TaskExecutor.h"
+#include "engine/result/FlightResultServer.h"
+#include "engine/shuffle/ShuffleTicketKeys.h"
+#include "engine/shuffle/TicketSigner.h"
+#include "velox/expression/FunctionRegistrySnapshot.h"
+#include <arrow/flight/client.h>
 
 #include <atomic>
 #include <map>
@@ -221,6 +230,136 @@ TEST_F(LanceSelectedBatchReaderTest, ImportsOriginalRowsInFrozenOrderAndOwnsBuff
   auto retainedNames = retained->childAt(0)->asFlatVector<StringView>();
   ASSERT_NE(retainedNames, nullptr);
   EXPECT_EQ(retainedNames->valueAt(0).str(), "row_1");
+  // Now use the actual TaskExecutor→converter→VeloxTaskRunner→DataSource
+  // path, retaining independent fixture-only source transport. No ordinary
+  // wire reader gate is opened merely by running this Native qualification.
+  pangrova::executor::TaskExecutorConfig config;
+  config.query_id = "qualified-selected-fixture-query";
+  config.task_id = "qualified-selected-fixture-" + std::to_string(::getpid());
+  config.function_registry = exec::FunctionRegistrySnapshot::capture();
+  config.tenant_id = accepted->tenant_id();
+  config.principal = "qualified-selected-fixture-reader";
+  config.owner_id = "coordinator";
+  config.owner_incarnation = "selected-fixture";
+  config.owner_fencing_token = 1;
+  config.deadline_epoch_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count() + 60'000;
+  config.resource_limit.max_threads = 1;
+  config.resource_limit.max_memory_bytes = 256 * 1024 * 1024;
+  config.resource_limit.max_object_store_read_bytes = 2 * 1024 * 1024;
+  config.resource_limit.max_shuffle_buffer_bytes = 1024 * 1024;
+  config.queue_poll_timeout = 10ms;
+  config.is_result_task = true;
+  pangrova::test::bindTestAttempt(config);
+  ExecutionCallbackContext admitted;
+  ASSERT_TRUE(admitted.ParseFromString(config.callback_context));
+  admitted.mutable_security()->set_tenant_id(config.tenant_id);
+  admitted.mutable_security()->set_principal(config.principal);
+  admitted.set_deadline_epoch_ms(config.deadline_epoch_ms);
+  config.callback_context = admitted.SerializeAsString();
+  substrait::Plan plan;
+  auto* planRoot = plan.add_relations()->mutable_root();
+  auto* read = planRoot->mutable_input()->mutable_read();
+  const std::string catalog = accepted->catalog().catalog_name();
+  read->mutable_named_table()->add_names(catalog);
+  read->mutable_named_table()->add_names("fixture_schema");
+  read->mutable_named_table()->add_names("fixture_table");
+  auto* schema = read->mutable_base_schema();
+  schema->add_names("name");
+  schema->add_names("id");
+  schema->add_names(position);
+  schema->mutable_struct_()->add_types()->mutable_string()->set_nullability(substrait::Type::NULLABILITY_NULLABLE);
+  for (int i = 0; i < 2; ++i) {
+    schema->mutable_struct_()->add_types()->mutable_i64()->set_nullability(substrait::Type::NULLABILITY_NULLABLE);
+  }
+  planRoot->add_names("name");
+  planRoot->add_names("id");
+  planRoot->add_names("position");
+  const auto planBytes = pangrova::test::canonicalTestPlan(plan).SerializeAsString();
+  config.substrait_plan.assign(planBytes.begin(), planBytes.end());
+  split::SplitConfig selected;
+  selected.split_id = "original-selected-fixture-split";
+  selected.connector_id = "lance";
+  selected.table_name = catalog + ".fixture_schema.fixture_table";
+  selected.file_path = accepted->dataset_uri();
+  selected.source_snapshot = std::to_string(accepted->version());
+  selected.data_object_id = accepted->table_id() + ":" + selected.source_snapshot + ":" +
+      std::to_string(partition.partition_id());
+  selected.file_format = split::FileFormatType::LANCE;
+  selected.storage_binding = storage.SerializeAsString();
+  selected.lance_read_unit = pangrova::test::testReadDetail(partition);
+  selected.selected_lance = std::make_shared<const SelectedLanceReadUnit>(
+      SelectedLanceReadUnit{partition, std::make_shared<const ObjectStoreExecutionBinding>(storage), factory});
+  config.splits.push_back(std::move(selected));
+
+  // Reuse the real local Flight result server and ordinary signed-read
+  // registration fixture. No external service or production credential.
+  pangrova::result::FlightResultServerConfig serverConfig;
+  serverConfig.bind_host = "127.0.0.1";
+  serverConfig.result_fetch_timeout_seconds = 20;
+  auto server = std::make_unique<pangrova::result::FlightResultServer>(serverConfig);
+  auto& keys = pangrova::shuffle::ShuffleTicketKeys::instance();
+  const auto previous = keys.currentKey(), previousOld = keys.previousKey();
+  const std::string key = "selected-reader-local-fixture-key-0123456789";
+  keys.set(key, "");
+  server->start();
+  auto cleanup = folly::makeGuard([&] { server->stop(); keys.set(previous, previousOld); });
+  pangrova::executor::TaskExecutor executor(config);
+  auto ready = std::make_shared<std::promise<void>>();
+  auto readiness = ready->get_future();
+  executor.start([ready] { ready->set_value(); });
+  ASSERT_EQ(readiness.wait_for(20s), std::future_status::ready) << executor.errorMessage();
+  auto location = arrow::flight::Location::ForGrpcTcp("127.0.0.1", server->boundPort());
+  ASSERT_TRUE(location.ok()) << location.status().ToString();
+  auto client = arrow::flight::FlightClient::Connect(*location);
+  ASSERT_TRUE(client.ok()) << client.status().ToString();
+  ResultReadGrant grant;
+  *grant.mutable_attempt() = admitted.attempt();
+  *grant.mutable_security() = admitted.security();
+  grant.set_expires_at_epoch_ms(admitted.deadline_epoch_ms());
+  grant.set_scope(RESULT_READ_SCOPE_RESULT_STREAM);
+  const auto bytes = grant.SerializeAsString();
+  std::string encoded(4 * ((bytes.size() + 2) / 3) + 1, '\0');
+  const int length = EVP_EncodeBlock(reinterpret_cast<unsigned char*>(encoded.data()),
+      reinterpret_cast<const unsigned char*>(bytes.data()), static_cast<int>(bytes.size()));
+  ASSERT_GT(length, 0);
+  encoded.resize(static_cast<size_t>(length));
+  const auto ticket = pangrova::shuffle::TicketSigner(key).signWithExpiry(
+      "pangrova.result.read.v1:" + encoded, grant.expires_at_epoch_ms());
+  auto stream = (*client)->DoGet(arrow::flight::Ticket{ticket.ticket});
+  ASSERT_TRUE(stream.ok()) << stream.status().ToString();
+  auto reader = std::move(*stream);
+  int64_t expected = 1;
+  while (true) {
+    auto chunk = reader->Next();
+    ASSERT_TRUE(chunk.ok()) << chunk.status().ToString();
+    if (!chunk->data) break;
+    ASSERT_EQ(chunk->data->num_columns(), 3);
+    EXPECT_EQ(chunk->data->schema()->field(0)->name(), "name");
+    EXPECT_EQ(chunk->data->schema()->field(1)->name(), "id");
+    EXPECT_EQ(chunk->data->schema()->field(2)->name(), "position");
+    ASSERT_EQ(chunk->data->column(0)->type_id(), arrow::Type::STRING);
+    ASSERT_EQ(chunk->data->column(1)->type_id(), arrow::Type::INT64);
+    ASSERT_EQ(chunk->data->column(2)->type_id(), arrow::Type::INT64);
+    auto name = std::static_pointer_cast<arrow::StringArray>(chunk->data->column(0));
+    auto ids = std::static_pointer_cast<arrow::Int64Array>(chunk->data->column(1));
+    auto offsets = std::static_pointer_cast<arrow::Int64Array>(chunk->data->column(2));
+    for (int64_t i = 0; i < chunk->data->num_rows(); ++i, ++expected) {
+      EXPECT_EQ(name->GetString(i), "row_" + std::to_string(expected));
+      EXPECT_EQ(ids->Value(i), expected);
+      EXPECT_EQ(offsets->Value(i), expected - 1);
+    }
+  }
+  EXPECT_EQ(expected, 4);
+  reader.reset();
+  client->reset();
+  executor.release();
+  EXPECT_EQ(closed->load(), 6);
+  const auto stats = executor.objectReadStats();
+  ASSERT_TRUE(stats.has_value());
+  EXPECT_GT(stats->metadata_calls(), 0);
+  EXPECT_GT(stats->payload_calls(), 0);
+  EXPECT_EQ(stats->requested_bytes(), stats->returned_bytes());
 }
 
 }  // namespace

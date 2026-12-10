@@ -78,8 +78,9 @@ class LanceSelectedPartitionReader final {
   LanceSelectedPartitionReader(std::shared_ptr<const LanceSelectedReadTask> task,
       const protocol::v2::ScanPartitionDetail& partition,
       const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& originalTenant,
-      LanceSelectedReadOwners::Factory originalFactory)
-      : task_(std::move(task)) {
+      LanceSelectedReadOwners::Factory originalFactory,
+      std::shared_ptr<const void> cursorWindow = {})
+      : cursor_window_(std::move(cursorWindow)), task_(std::move(task)) {
     if (!task_) throw std::invalid_argument("Selected partition requires its original SDK task");
     task_->requireActive();
     // The SDK's existing wire bound, checked before allocating/serializing.
@@ -139,7 +140,10 @@ class LanceSelectedPartitionReader final {
       lance_ffi_selected_partition_close(cursor);
     }
   };
-  // Reverse destruction order: cursor first, SDK task reference second.
+  // Reverse destruction order: cursor first, then its SDK task reference.
+  // The aggregate window is released last, so zero live windows proves that
+  // task retirement no longer races with any cursor's retained SDK reference.
+  const std::shared_ptr<const void> cursor_window_;
   const std::shared_ptr<const LanceSelectedReadTask> task_;
   std::unique_ptr<LanceCSelectedPartition, Deleter> handle_;
   std::vector<std::string> projection_;

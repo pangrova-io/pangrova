@@ -11,6 +11,8 @@
 
 #include <arrow/c/abi.h>
 #include <arrow/c/bridge.h>
+#include <arrow/device.h>
+#include <arrow/util/byte_size.h>
 
 #include "velox/vector/arrow/Bridge.h"
 
@@ -326,6 +328,19 @@ facebook::velox::RowVectorPtr LanceBatchReader::importBatch(
   auto imported = arrow::ImportRecordBatch(&arrowArray, &arrowSchema);
   if (!imported.ok()) throw std::runtime_error(imported.status().ToString());
   columnar::ColumnarImportUsage usage;
+  if (selected_cursor_) {
+    // SDK memory windows belong to the cursor, not exported Velox buffers.
+    // Copy selected output to the already governed task pool before handing
+    // it off. Ordinary all-compatible zero-copy conversion is unchanged.
+    auto owned = (*imported)->CopyTo(arrow::CPUDevice::memory_manager(columnar_pool_.get()));
+    if (!owned.ok()) throw std::runtime_error(owned.status().ToString());
+    const auto copied = arrow::util::TotalBufferSize(**owned);
+    if (copied > 0) {
+      columnar_copied_bytes_ += static_cast<uint64_t>(copied);
+      observability::recordColumnarReadUsage(static_cast<uint64_t>(copied), 0);
+    }
+    imported = memory::retainColumnarBatch(*owned, columnar_pool_);
+  }
   auto converted = columnar::normalizeImportLayout(**imported, columnar_pool_, usage);
   // Report completed allocations/copies even when a later column rejects input.
   columnar_copied_bytes_ += usage.copiedBytes;

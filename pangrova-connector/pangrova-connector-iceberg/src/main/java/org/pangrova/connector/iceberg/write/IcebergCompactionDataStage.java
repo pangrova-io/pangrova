@@ -9,6 +9,7 @@ import org.apache.iceberg.util.StructLikeWrapper;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.iceberg.read.IcebergDataFileReader;
+import org.pangrova.protocol.maintenance.CompactionWorkerResources.NativeSortResources;
 
 import java.io.IOException;
 import java.util.HashSet;
@@ -32,6 +33,7 @@ public final class IcebergCompactionDataStage implements AutoCloseable {
     private boolean closing;
     private boolean failed;
     private IcebergRollingDataFiles output;
+    private IcebergCompactionArrowRows sortedRows;
 
     /** Independent bounds for one privately admitted data group, without a catalog commit. */
     public record Limits(int maxInputFiles, long maxInputBytes, int maxOutputFiles, long maxOutputBytes,
@@ -139,6 +141,47 @@ public final class IcebergCompactionDataStage implements AutoCloseable {
         }
     }
 
+    /**
+     * Private physical cohort for the original sorted plan. The outer host
+     * must retain this stage on failure until its actual Native child is
+     * joined; this is not a standalone qualification or publication path.
+     */
+    synchronized Result executeSorted(IcebergCompactionOrder order, NativeSortResources resources,
+            Runnable requireActive) throws IOException {
+        Objects.requireNonNull(resources, "Original Native sorting owner");
+        Objects.requireNonNull(requireActive, "active stage check");
+        if (started || closing) throw new IllegalStateException("Iceberg stage has already started or closed");
+        if (!order.sorted()) throw new IllegalArgumentException("Iceberg sorted stage requires its original order");
+        started = true;
+        Runnable active = () -> checkpoint(requireActive);
+        active.run();
+        order.requireTable(table);
+        long expectedRows = verifyPlainInput(table, sourceSnapshot, input, limits);
+        var sort = table.sortOrder();
+        sortedRows = new IcebergCompactionArrowRows(table, input, sort, expectedRows, resources.budget(), active);
+        var sample = input.get(0);
+        output = new IcebergRollingDataFiles(table, table.schema(), table.spec(), sample.file().partition(),
+                limits.targetFileBytes(), sort, table.location() + "/data/compact-" + attempt + "-",
+                IcebergCompactionOutputPolicy.configuredFormat(table),
+                IcebergRollingDataFiles.OutputBudget.limited(limits.maxOutputFiles(), limits.maxOutputBytes(), active));
+        try {
+            resources.sort(sortedRows.layout(), sortedRows::next, batch -> sortedRows.consume(batch, output::write),
+                    active);
+            sortedRows.requireComplete();
+            // Only a successfully joined Native call may release the SDK input.
+            sortedRows.close();
+            sortedRows = null;
+            var files = output.finish();
+            IcebergCompactionRows.requireFinalizedRows(files, expectedRows);
+            active.run();
+            return new Result(expectedRows, files);
+        } catch (IOException | RuntimeException | Error failure) {
+            failed = true;
+            discardOnFailure(discardUnsubmitted, failure);
+            throw failure;
+        }
+    }
+
     /** Metadata-only admission check shared by the immutable task codec and actual SDK owner. */
     static long verifyInput(Table table, long sourceSnapshot, List<FileScanTask> tasks, Limits limits) {
         IcebergCompactionOrder.UNSORTED.requireTable(table);
@@ -171,6 +214,11 @@ public final class IcebergCompactionDataStage implements AutoCloseable {
     @Override
     public synchronized void close() throws IOException {
         closing = true;
+        // For sorted stages the outer Worker must already have joined Native.
+        if (sortedRows != null) {
+            sortedRows.close();
+            sortedRows = null;
+        }
         if (output != null) {
             if (failed) discardUnsubmitted.run();
             output.close();

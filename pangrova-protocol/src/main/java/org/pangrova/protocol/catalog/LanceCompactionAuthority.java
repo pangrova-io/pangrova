@@ -4,6 +4,7 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.connector.api.compaction.CompactionPlan;
+import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.connector.api.metadata.table.TableVersionToken;
@@ -11,6 +12,7 @@ import org.pangrova.connector.api.metadata.table.TableVersionToken;
 import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.Objects;
+import java.util.UUID;
 
 /** Private single-version Lance publication reservation under the original settled maintenance run.
  * This port grants neither Worker dispatch nor public COMPACT eligibility. */
@@ -22,6 +24,19 @@ public interface LanceCompactionAuthority {
 
     /** Host-only physical output session of the exact original Worker; no public qualification. */
     MaintenanceStageObjectAuthority.Session openStageObjects(Admission admission, CompactionStageRequest request);
+
+    /** Historical stage evidence, under the current original run; never reopens a live Worker stage. */
+    MaintenanceStageObjectAuthority.Settled reopenSettledStageObjects(Admission admission, long pageOrdinal,
+            CompactionStage.Receipt receipt);
+
+    /** Candidate reservation only after every original settled stage has its exact physical result and receipts. */
+    SourcePublicationReservation reserveVerifiedPublication(Admission admission,
+            CompactionMaintenance.SettlementSource settlements);
+
+    /** Private format metadata path, shared with the Native ordinary rewrite stage result. */
+    static String stageResultUri(String tableRoot, UUID originalAttempt) {
+        return tableRoot + "/_pangrova/maintenance/" + Objects.requireNonNull(originalAttempt) + ".rewrite";
+    }
 
     /** The actual catalog independently reopens every original settled page and source receipt. */
     SourcePublicationReservation reservePublication(Admission admission,

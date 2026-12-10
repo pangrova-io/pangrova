@@ -80,6 +80,7 @@ import java.util.function.Consumer;
 import java.util.function.Function;
 import org.pangrova.protocol.catalog.enums.SourceMutationOutputKind;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
+import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
 import org.pangrova.protocol.catalog.CompactionStageRequest;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority;
@@ -159,9 +160,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                         return transaction(c -> {
                             var original = requireOriginalCompactionSource(c, admission, expected);
                             request.requireDeployment(guard.currentDeclaration(c));
-                            if (!scope.namespaceId().equals(original.reference().exactRevisionScopeSha256())
-                                    || !scope.namespaceId().equals(JdbcSourceNamespace.exactRevisionScope(
-                                            c, deployment, original.table().datasetUri()))) {
+                            if (!scope.equals(originalCompactionScope(c, original))) {
                                 throw new IllegalStateException("Original Lance maintenance storage scope differs");
                             }
                             JdbcMaintenanceStageObjectSlots.requireOriginalIssuance(c, request);
@@ -196,8 +195,43 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     }
 
     @Override
+    public MaintenanceStageObjectAuthority.Settled reopenSettledStageObjects(
+            LanceCompactionAuthority.Admission admission, long pageOrdinal, CompactionStage.Receipt receipt) {
+        Objects.requireNonNull(admission);
+        var expected = currentOwner.apply(admission.plan().run().runId().toString());
+        return transaction(connection -> {
+            var original = requireOriginalCompactionSource(connection, admission, expected);
+            var scope = originalCompactionScope(connection, original);
+            return JdbcSettledMaintenanceStageObjects.read(connection, admission.plan(), pageOrdinal, receipt, scope,
+                    LanceCompactionAuthority.stageResultUri(scope.tableRoot(), receipt.identity().attemptId()));
+        });
+    }
+
+    private CatalogObjectMembership.Scope originalCompactionScope(Connection connection, SourceSnapshot original)
+            throws SQLException {
+        var scope = new CatalogObjectMembership.Scope(original.reference().exactRevisionScopeSha256(),
+                original.table().datasetUri());
+        if (!scope.namespaceId().equals(JdbcSourceNamespace.exactRevisionScope(
+                connection, deployment, original.table().datasetUri()))) {
+            throw new IllegalStateException("Original Lance maintenance storage scope differs");
+        }
+        return scope;
+    }
+
+    @Override
     public SourcePublicationReservation reservePublication(LanceCompactionAuthority.Admission admission,
             CompactionMaintenance.SettlementSource settlements) {
+        return reserveCompactionPublication(admission, settlements, false);
+    }
+
+    @Override
+    public SourcePublicationReservation reserveVerifiedPublication(LanceCompactionAuthority.Admission admission,
+            CompactionMaintenance.SettlementSource settlements) {
+        return reserveCompactionPublication(admission, settlements, true);
+    }
+
+    private SourcePublicationReservation reserveCompactionPublication(LanceCompactionAuthority.Admission admission,
+            CompactionMaintenance.SettlementSource settlements, boolean physical) {
         Objects.requireNonNull(admission);
         var plan = admission.plan();
         var key = admission.source().table().key();
@@ -206,7 +240,8 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         return transaction(connection -> {
             AuthorizationTransactionGate.lockPublication(connection);
             var original = requireOriginalCompactionSource(connection, admission, expected);
-            String settled = JdbcLanceCompactionSettlement.requireComplete(connection, plan, settlements);
+            String settled = JdbcLanceCompactionSettlement.requireComplete(connection, plan, settlements,
+                    physical ? Optional.of(originalCompactionScope(connection, original)) : Optional.empty());
             var reservation = mutationReservation(executionId, original, admission.fingerprint(settled));
             if (!requireExistingCompactionReservation(connection, reservation, expected)) {
                 // Common existing single-version source candidate storage, not the

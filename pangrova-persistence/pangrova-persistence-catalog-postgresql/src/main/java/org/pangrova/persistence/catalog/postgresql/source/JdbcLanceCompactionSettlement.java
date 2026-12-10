@@ -5,6 +5,8 @@ import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
 import org.pangrova.connector.api.compaction.codec.CompactionPlanPageCodec;
+import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.protocol.catalog.LanceCompactionAuthority;
 
 import java.security.MessageDigest;
 import java.sql.Connection;
@@ -20,11 +22,12 @@ final class JdbcLanceCompactionSettlement {
     private JdbcLanceCompactionSettlement() {}
 
     static String requireComplete(Connection connection, CompactionPlan plan,
-            CompactionMaintenance.SettlementSource settlements) throws SQLException {
+            CompactionMaintenance.SettlementSource settlements, Optional<CatalogObjectMembership.Scope> physical)
+            throws SQLException {
         if (connection.getAutoCommit()) {
             throw new IllegalArgumentException("Lance compaction settlement requires its catalog transaction");
         }
-        var replay = new Replay(connection, plan);
+        var replay = new Replay(connection, plan, physical);
         Objects.requireNonNull(settlements).visit(replay::accept);
         return replay.finish();
     }
@@ -32,14 +35,16 @@ final class JdbcLanceCompactionSettlement {
     private static final class Replay {
         private final Connection connection;
         private final CompactionPlan plan;
+        private final Optional<CatalogObjectMembership.Scope> physical;
         private final MessageDigest digest = Sha256Digests.sha256();
         private Optional<CompactionPlanPage.Cursor> next;
         private long pages;
         private long groups;
 
-        Replay(Connection connection, CompactionPlan plan) {
+        Replay(Connection connection, CompactionPlan plan, Optional<CatalogObjectMembership.Scope> physical) {
             this.connection = connection;
             this.plan = plan;
+            this.physical = Objects.requireNonNull(physical);
             this.next = Optional.of(CompactionPlanPage.Cursor.start(plan));
             frame("pangrova-lance-compaction-settlement-v1", plan.identity().admissionSha256());
         }
@@ -108,6 +113,12 @@ final class JdbcLanceCompactionSettlement {
                                 rows.getInt("output_file_count"), rows.getLong("output_bytes"));
                         if (!receipt.equals(settlement.receipts().get(index))) {
                             throw new IllegalStateException("Lance compaction output differs from original receipt");
+                        }
+                        if (physical.isPresent()) {
+                            var scope = physical.orElseThrow();
+                            JdbcSettledMaintenanceStageObjects.read(connection, plan, page.cursor().ordinal(), group,
+                                    receipt, scope, LanceCompactionAuthority.stageResultUri(scope.tableRoot(),
+                                            attempt.attemptId()));
                         }
                         frame(attempt.attemptId().toString(), receipt.outputInventorySha256(),
                                 receipt.receiptReference(), Integer.toString(receipt.outputFiles()),

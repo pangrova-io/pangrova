@@ -11,6 +11,7 @@
 #include "engine/executor/driver/PlanExecutionState.h"
 #include "engine/executor/driver/PlanExecutionWriteSinks.h"
 #include "engine/executor/driver/TaskExecutor.h"
+#include "lance/SelectedLanceTaskFactory.h"
 #include "engine/executor/NativeUnsupportedFeatureException.h"
 #include "engine/plan/SubstraitPlanParser.h"
 #include "jni/RuntimeInitializer.h"
@@ -164,8 +165,22 @@ PlanExecutionDriver::prepareExecution(observability::SpanScope* span) {
     scan_node_output_types_ = converter.scanNodeOutputTypes();
   }
   if (cancelled_.load()) return nullptr;
+  auto runnerConfig = makeRunnerConfig(config_, converter, execution->spillPolicy);
+  if (std::any_of(config_.splits.begin(), config_.splits.end(),
+          [](const auto& split) { return static_cast<bool>(split.selected_lance); })) {
+    if (config_.deadline_epoch_ms <= 0 || config_.resource_limit.max_object_store_read_bytes <= 0 ||
+        config_.resource_limit.max_memory_bytes <= 0) {
+      throw std::invalid_argument("Qualified selected Lance task requires its original bounded resources");
+    }
+    runnerConfig.selected_lance_task = std::make_shared<lance::SelectedLanceTaskFactory>(
+        execution->artifactContext->read_budget, config_.tenant_id,
+        static_cast<uint64_t>(config_.deadline_epoch_ms), config_.resource_limit.max_memory_bytes,
+        static_cast<uint32_t>(runnerConfig.max_drivers));
+    // No speculative extra cursors beyond the original admitted driver grant.
+    runnerConfig.max_split_preload_per_driver = 0;
+  }
   execution->runner = std::make_shared<velox::VeloxTaskRunner>(
-      makeRunnerConfig(config_, converter, execution->spillPolicy), plan,
+      runnerConfig, plan,
       output_queue_, shuffle_queue_,
       converter.scanNodeSplitOverrides());
   return execution;
