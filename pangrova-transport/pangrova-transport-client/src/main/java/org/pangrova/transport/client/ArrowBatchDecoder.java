@@ -37,6 +37,7 @@ import org.apache.arrow.vector.complex.ListVector;
 import org.apache.arrow.vector.dictionary.DictionaryProvider;
 import org.apache.arrow.vector.extension.UuidType;
 import org.apache.arrow.vector.ipc.ArrowStreamReader;
+import org.apache.arrow.vector.types.FloatingPointPrecision;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
@@ -55,6 +56,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.StringJoiner;
 import java.util.UUID;
 
 /**
@@ -186,10 +188,12 @@ public final class ArrowBatchDecoder {
         }
         if (vector instanceof IntVector iv) return iv.get(row);
         if (vector instanceof BigIntVector bv) return bv.get(row);
-        if (vector instanceof Float4Vector fv) return (double) fv.get(row);
+        // A FLOAT(32) value keeps its declared 32-bit domain: widening it here made getObject() return a
+        // type the column never declared.
+        if (vector instanceof Float4Vector fv) return fv.get(row);
         if (vector instanceof Float8Vector dv) return dv.get(row);
         if (vector instanceof VarCharVector sv) return new String(sv.get(row), StandardCharsets.UTF_8);
-        if ("UUID".equals(column.typeName())) return normalizeUuidValue(vector.getObject(row));
+        if ("UUID".equals(column.sqlTypeName())) return normalizeUuidValue(vector.getObject(row));
         return extractComplexValue(vector, row, dictionaries);
     }
 
@@ -408,15 +412,24 @@ public final class ArrowBatchDecoder {
             }
             ColumnDescriptor element = toDescriptor(field.getChildren().get(0));
             return new ColumnDescriptor(field.getName(), Types.ARRAY,
-                    "ARRAY(" + element.jdbcTypeName() + ")", resolvePrecision(type), 0,
+                    "ARRAY(" + element.sqlTypeName() + ")", resolvePrecision(type), 0,
                     field.isNullable(), Optional.empty(), Optional.of(element));
         }
-        return new ColumnDescriptor(
-                field.getName(),
-                mapSqlType(type),
-                type.toString(),
-                resolvePrecision(type),
-                resolveScale(type), field.isNullable(), Optional.empty(), Optional.empty());
+        if (type instanceof ArrowType.Struct || type instanceof ArrowType.Map) {
+            return structuralDescriptor(field, sqlTypeName(field));
+        }
+        return new ColumnDescriptor(field.getName(), sqlType(type), sqlTypeName(field),
+                resolvePrecision(type), resolveScale(type), field.isNullable(),
+                Optional.empty(), Optional.empty());
+    }
+
+    /**
+     * Builds a field whose SQL name is composed from its children, keeping the child descriptors unreachable
+     * from {@link ColumnDescriptor} because a client cannot navigate a result through them.
+     */
+    private static ColumnDescriptor structuralDescriptor(Field field, String sqlTypeName) {
+        return new ColumnDescriptor(field.getName(), Types.OTHER, sqlTypeName, 0, 0, field.isNullable(),
+                Optional.empty(), Optional.empty());
     }
 
     /**
@@ -458,7 +471,7 @@ public final class ArrowBatchDecoder {
         Field element = field.getChildren().get(0);
         ArrowType.FloatingPoint precision = (ArrowType.FloatingPoint) element.getType();
         return new VectorDeclaration(dimension,
-                precision.getPrecision() == org.apache.arrow.vector.types.FloatingPointPrecision.DOUBLE
+                precision.getPrecision() == FloatingPointPrecision.DOUBLE
                         ? VectorElementType.FLOAT64 : VectorElementType.FLOAT32,
                 field.isNullable(), element.isNullable());
     }
@@ -472,8 +485,8 @@ public final class ArrowBatchDecoder {
                 || field.getType() instanceof ArrowType.FixedSizeList)
                 || field.getChildren().size() != 1
                 || !(field.getChildren().get(0).getType() instanceof ArrowType.FloatingPoint fp)
-                || (fp.getPrecision() != org.apache.arrow.vector.types.FloatingPointPrecision.SINGLE
-                        && fp.getPrecision() != org.apache.arrow.vector.types.FloatingPointPrecision.DOUBLE)) {
+                || (fp.getPrecision() != FloatingPointPrecision.SINGLE
+                        && fp.getPrecision() != FloatingPointPrecision.DOUBLE)) {
             throw invalidVector("VECTOR extension requires List<Float32|Float64> storage");
         }
         String encodedDimension = metadata.get(EXTENSION_METADATA_KEY);
@@ -499,48 +512,128 @@ public final class ArrowBatchDecoder {
         return new TransportException("DECODE_FAILED", message, null);
     }
 
-    static int mapSqlType(ArrowType type) {
+    /**
+     * The JDBC code for one result field, chosen from the SQL type the engine publishes rather than its
+     * Arrow storage.
+     *
+     * <p>A shape outside the engine's result vocabulary is refused here instead of being narrowed to
+     * {@code Types.OTHER}: a guessed code silently misrepresents every value of the column, and this decoder
+     * has no faithful conversion for it either. Unsigned integers, {@code LargeUtf8}/{@code LargeBinary},
+     * {@code Duration} and interval storages are in that set because neither the native export contract nor
+     * the coordinator's own result writer can produce them. Temporal storage is not: every Arrow date, time
+     * and timestamp unit has one SQL type and the decoder normalizes all of them.</p>
+     */
+    static int sqlType(ArrowType type) {
         if (type instanceof ArrowType.Bool) return Types.BOOLEAN;
-        if (type instanceof ArrowType.Decimal) return Types.DECIMAL;
-        if (type instanceof ArrowType.Int intType) return mapIntSqlType(intType);
-        if (type instanceof ArrowType.FloatingPoint fp) return mapFloatSqlType(fp);
-        if (isArrayType(type)) return Types.ARRAY;
-        return mapStringBinaryTemporalSqlType(type);
-    }
-
-    private static boolean isArrayType(ArrowType type) {
-        return type instanceof ArrowType.List || type instanceof ArrowType.LargeList
-                || type instanceof ArrowType.FixedSizeList;
-    }
-
-    private static int mapIntSqlType(ArrowType.Int intType) {
-        if (!intType.getIsSigned()) {
-            return intType.getBitWidth() <= 32 ? Types.INTEGER : Types.BIGINT;
+        if (type instanceof ArrowType.Int intType) return signedIntegerSqlType(intType);
+        if (type instanceof ArrowType.FloatingPoint floatingPoint) {
+            // The engine spells a 32-bit float FLOAT; Types.REAL is the JDBC code whose domain matches it,
+            // which is also what the VECTOR element and ARRAY binding paths of this client already report.
+            return floatingPoint.getPrecision() == FloatingPointPrecision.SINGLE ? Types.REAL : Types.DOUBLE;
         }
+        if (type instanceof ArrowType.Decimal) return Types.DECIMAL;
+        if (type instanceof ArrowType.Utf8) return Types.VARCHAR;
+        if (type instanceof ArrowType.Binary) return Types.VARBINARY;
+        if (type instanceof ArrowType.Date) return Types.DATE;
+        if (type instanceof ArrowType.Time) return Types.TIME;
+        if (type instanceof ArrowType.Timestamp timestamp) {
+            return ArrowTemporalValues.hasTimezone(timestamp)
+                    ? Types.TIMESTAMP_WITH_TIMEZONE : Types.TIMESTAMP;
+        }
+        if (type instanceof ArrowType.Null) return Types.NULL;
+        if (isArrayType(type)) return Types.ARRAY;
+        return Types.OTHER;
+    }
+
+    private static int signedIntegerSqlType(ArrowType.Int intType) {
+        if (!intType.getIsSigned()) throw unsupportedStorage(intType);
         return switch (intType.getBitWidth()) {
             case 8 -> Types.TINYINT;
             case 16 -> Types.SMALLINT;
             case 32 -> Types.INTEGER;
             case 64 -> Types.BIGINT;
-            default -> Types.OTHER;
+            default -> throw unsupportedStorage(intType);
         };
     }
 
-    private static int mapFloatSqlType(ArrowType.FloatingPoint fp) {
-        return fp.getPrecision() == org.apache.arrow.vector.types.FloatingPointPrecision.SINGLE
-                ? Types.FLOAT : Types.DOUBLE;
+    /**
+     * The canonical SQL name of one result field, which is what {@link java.sql.ResultSetMetaData} publishes to
+     * a client and therefore must never be the Arrow physical type.
+     *
+     * <p>Arrow's {@code toString()} ("Int(64)", "Timestamp(MILLISECOND, NULL)") is storage: no SQL grammar
+     * accepts it, and it contradicted the {@code ARRAY(<element>)} and {@code VECTOR(<dimension>)} spellings
+     * the same descriptor already carries for composites. Parameters follow the engine's own declared contract,
+     * where a temporal precision is the number of fractional-second digits.</p>
+     */
+    private static String sqlTypeName(Field field) {
+        if (uuidDeclaration(field)) return "UUID";
+        int vectorDimension = vectorDimension(field);
+        if (vectorDimension > 0) return vectorDeclaration(field, vectorDimension).canonicalSql();
+        ArrowType type = field.getType();
+        if (type instanceof ArrowType.Int intType) return signedIntegerTypeName(intType);
+        if (type instanceof ArrowType.FloatingPoint floatingPoint) {
+            return floatingPoint.getPrecision() == FloatingPointPrecision.SINGLE ? "FLOAT" : "DOUBLE";
+        }
+        if (type instanceof ArrowType.Decimal decimal) {
+            return "DECIMAL(" + decimal.getPrecision() + "," + decimal.getScale() + ")";
+        }
+        if (type instanceof ArrowType.Bool) return "BOOLEAN";
+        if (type instanceof ArrowType.Utf8) return "VARCHAR";
+        if (type instanceof ArrowType.Binary) return "VARBINARY";
+        if (type instanceof ArrowType.Date) return "DATE";
+        if (type instanceof ArrowType.Time) return "TIME(" + resolveScale(type) + ")";
+        if (type instanceof ArrowType.Timestamp timestamp) {
+            return (ArrowTemporalValues.hasTimezone(timestamp) ? "TIMESTAMP_TZ(" : "TIMESTAMP(")
+                    + resolveScale(timestamp) + ")";
+        }
+        if (type instanceof ArrowType.Null) return "NULL_ONLY";
+        if (isArrayType(type)) {
+            return "ARRAY(" + sqlTypeName(field.getChildren().get(0)) + ")";
+        }
+        if (type instanceof ArrowType.Struct) return rowTypeName(field);
+        if (type instanceof ArrowType.Map) return mapTypeName(field);
+        throw unsupportedStorage(type);
     }
 
-    private static int mapStringBinaryTemporalSqlType(ArrowType type) {
-        if (type instanceof ArrowType.Utf8 || type instanceof ArrowType.LargeUtf8) return Types.VARCHAR;
-        if (type instanceof ArrowType.Binary || type instanceof ArrowType.LargeBinary) return Types.VARBINARY;
-        if (type instanceof ArrowType.FixedSizeBinary) return Types.BINARY;
-        if (type instanceof ArrowType.Date) return Types.DATE;
-        if (type instanceof ArrowType.Time) return Types.TIME;
-        if (type instanceof ArrowType.Timestamp timestamp) {
-            return ArrowTemporalValues.hasTimezone(timestamp) ? Types.TIMESTAMP_WITH_TIMEZONE : Types.TIMESTAMP;
+    /** {@code ROW(field TYPE, ...)}: the same composition the engine's own type declaration prints. */
+    private static String rowTypeName(Field field) {
+        var fields = new StringJoiner(",", "ROW(", ")");
+        for (Field child : field.getChildren()) {
+            fields.add(child.getName() + " " + sqlTypeName(child));
         }
-        return Types.OTHER;
+        return fields.toString();
+    }
+
+    /** A MAP field stores its entry Struct as its only child, which carries the key and value fields. */
+    private static String mapTypeName(Field field) {
+        if (field.getChildren().size() != 1 || field.getChildren().get(0).getChildren().size() != 2) {
+            throw new TransportException("TRANSPORT_RESULT_SCHEMA_MISMATCH",
+                    "Result MAP field has no key and value child pair", null);
+        }
+        List<Field> entries = field.getChildren().get(0).getChildren();
+        return "MAP(" + sqlTypeName(entries.get(0)) + "," + sqlTypeName(entries.get(1)) + ")";
+    }
+
+    private static String signedIntegerTypeName(ArrowType.Int intType) {
+        if (!intType.getIsSigned()) throw unsupportedStorage(intType);
+        return switch (intType.getBitWidth()) {
+            case 8 -> "TINYINT";
+            case 16 -> "SMALLINT";
+            case 32 -> "INTEGER";
+            case 64 -> "BIGINT";
+            default -> throw unsupportedStorage(intType);
+        };
+    }
+
+    private static TransportException unsupportedStorage(ArrowType type) {
+        return new TransportException("TRANSPORT_RESULT_SCHEMA_MISMATCH",
+                "Result field declares the Arrow storage " + type
+                        + ", which is not a type this engine publishes", null);
+    }
+
+    private static boolean isArrayType(ArrowType type) {
+        return type instanceof ArrowType.List || type instanceof ArrowType.LargeList
+                || type instanceof ArrowType.FixedSizeList;
     }
 
     private static int resolvePrecision(ArrowType type) {
@@ -560,6 +653,11 @@ public final class ArrowBatchDecoder {
                 case DOUBLE -> DOUBLE_DECIMAL_PRECISION;
                 default -> 0;
             };
+        }
+        if (type instanceof ArrowType.Time || type instanceof ArrowType.Timestamp) {
+            // The engine declares a temporal type by its fractional-second digits, so precision and scale
+            // report the same domain rather than a scale the client cannot reconcile with a zero precision.
+            return resolveScale(type);
         }
         if (type instanceof ArrowType.FixedSizeList fsl) return fsl.getListSize();
         if (type instanceof ArrowType.FixedSizeBinary binary) return binary.getByteWidth();

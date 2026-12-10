@@ -56,6 +56,21 @@ public final class CanonicalJsonMapper {
         return INSTANCE.readValue(json, type);
     }
 
+    /**
+     * Reads a typed value without making the caller name Jackson's checked exception.
+     *
+     * <p>A contract module is allowed to serialize through this mapper without linking Jackson, and a checked
+     * catch clause breaks that even when no caller ever invokes the method: the JVM verifier resolves an
+     * exception handler's type while loading the class.</p>
+     */
+    public static <T> T readValueUnchecked(String json, Class<T> type) {
+        try {
+            return readValue(json, type);
+        } catch (JsonProcessingException failure) {
+            throw new IllegalArgumentException("Malformed canonical JSON", failure);
+        }
+    }
+
     /** Reads generic values using the fixed configuration. */
     public static <T> T readValue(String json, TypeReference<T> type) throws JsonProcessingException {
         return INSTANCE.readValue(json, type);

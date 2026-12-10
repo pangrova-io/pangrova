@@ -24,7 +24,7 @@ import java.util.Optional;
  *
  * @param name      column name
  * @param sqlType   JDBC SQL type constant from {@link java.sql.Types}
- * @param typeName  server-side type name string
+ * @param typeName  canonical SQL name composed by the decoder, including composite parameters
  * @param precision column precision (0 if not applicable)
  * @param scale     column scale (0 if not applicable)
  * @param allowsNull nullability declared by the actual Arrow field
@@ -53,13 +53,21 @@ public record ColumnDescriptor(String name, int sqlType, String typeName, int pr
         }
     }
 
-    /** JDBC name of a declared element, including nested ARRAY or provider-neutral UUID. */
-    public String jdbcTypeName() {
-        if (sqlType == Types.DECIMAL && precision > 0) {
-            return "DECIMAL(" + precision + "," + scale + ")";
-        }
-        return sqlType == Types.ARRAY || sqlType == Types.OTHER
-                ? typeName : JDBCType.valueOf(sqlType).getName();
+    /**
+     * The canonical SQL name of this column, which is the one place a client reads its spelling from.
+     *
+     * <p>Parameterized and composite names come from the decoder that inspected the real storage; the JDBC
+     * name table supplies the plain scalars. A 32-bit float is spelled FLOAT because that is the name the
+     * engine's own type declaration and SQL grammar use, even though its JDBC constant is {@code REAL}.</p>
+     */
+    public String sqlTypeName() {
+        return switch (sqlType) {
+            case Types.DECIMAL -> precision > 0 ? "DECIMAL(" + precision + "," + scale + ")" : "DECIMAL";
+            case Types.REAL -> "FLOAT";
+            case Types.NULL -> "NULL_ONLY";
+            case Types.ARRAY, Types.OTHER -> typeName;
+            default -> JDBCType.valueOf(sqlType).getName();
+        };
     }
 
     /** Java array representation actually emitted by the decoder for an annotated VECTOR column. */

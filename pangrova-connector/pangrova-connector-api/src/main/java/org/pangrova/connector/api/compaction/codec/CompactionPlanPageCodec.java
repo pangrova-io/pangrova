@@ -39,12 +39,8 @@ public final class CompactionPlanPageCodec {
      */
     @SuppressWarnings("unchecked")
     public static CompactionPlanPage fromJson(String json) {
-        try {
-            var map = (Map<String, Object>) CanonicalJsonMapper.readValue(json, Map.class);
-            return pageFromMap(map);
-        } catch (com.fasterxml.jackson.core.JsonProcessingException failure) {
-            throw new IllegalArgumentException("Malformed compaction plan page JSON", failure);
-        }
+        var map = (Map<String, Object>) CanonicalJsonMapper.readValueUnchecked(json, Map.class);
+        return pageFromMap(map);
     }
 
     private static Map<String, Object> pageToMap(CompactionPlanPage page) {

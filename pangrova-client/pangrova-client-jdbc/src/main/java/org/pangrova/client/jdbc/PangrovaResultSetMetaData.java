@@ -24,6 +24,7 @@ import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.OffsetDateTime;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -32,9 +33,15 @@ import java.util.UUID;
  */
 public final class PangrovaResultSetMetaData implements ResultSetMetaData {
 
-    /** Default width when the type has no specific presentation width. */
-    private static final int DEFAULT_DISPLAY_SIZE = 20;
+    /** Numeric columns whose values carry a sign, so a driver caller can plan a fixed-width column. */
+    private static final Set<Integer> SIGNED_TYPES = Set.of(Types.TINYINT, Types.SMALLINT, Types.INTEGER,
+            Types.BIGINT, Types.REAL, Types.DOUBLE, Types.DECIMAL, Types.NUMERIC);
+
+    private static final int BOOLEAN_DISPLAY_SIZE = 5;
     private static final int UUID_DISPLAY_SIZE = 36;
+
+    /** A UTC offset renders as {@code +08:00} after the date and time. */
+    private static final int UTC_OFFSET_WIDTH = 6;
 
     private final List<ColumnDescriptor> columns;
 
@@ -64,25 +71,23 @@ public final class PangrovaResultSetMetaData implements ResultSetMetaData {
 
     @Override
     public String getColumnTypeName(int column) throws SQLException {
-        return getColumn(column).typeName();
+        return getColumn(column).sqlTypeName();
     }
 
     @Override
     public String getColumnClassName(int column) throws SQLException {
         ColumnDescriptor descriptor = getColumn(column);
-        if (descriptor.sqlType() == Types.OTHER && descriptor.typeName().equals("UUID")) {
-            return UUID.class.getName();
-        }
         var vectorClass = descriptor.vectorArrayClass();
         if (vectorClass.isPresent()) return vectorClass.orElseThrow().getName();
         if (descriptor.arrayElement().isPresent()) return List.class.getName();
-        return switch (getColumnType(column)) {
+        return switch (descriptor.sqlType()) {
             case Types.BOOLEAN -> Boolean.class.getName();
             case Types.TINYINT -> Byte.class.getName();
             case Types.SMALLINT -> Short.class.getName();
             case Types.INTEGER -> Integer.class.getName();
             case Types.BIGINT -> Long.class.getName();
-            case Types.FLOAT, Types.DOUBLE -> Double.class.getName();
+            case Types.REAL -> Float.class.getName();
+            case Types.DOUBLE -> Double.class.getName();
             case Types.DECIMAL -> BigDecimal.class.getName();
             case Types.BINARY, Types.VARBINARY -> byte[].class.getName();
             case Types.DATE -> LocalDate.class.getName();
@@ -90,8 +95,16 @@ public final class PangrovaResultSetMetaData implements ResultSetMetaData {
             case Types.TIMESTAMP -> LocalDateTime.class.getName();
             case Types.TIMESTAMP_WITH_TIMEZONE -> OffsetDateTime.class.getName();
             case Types.VARCHAR -> String.class.getName();
-            default -> Object.class.getName();
+            default -> objectClassName(descriptor);
         };
+    }
+
+    /**
+     * The class the decoder actually emits for a field the JDBC type constants cannot describe: a UUID is
+     * reported as its canonical name, and a ROW, MAP or NULL_ONLY field as {@link Object}.
+     */
+    private static String objectClassName(ColumnDescriptor descriptor) {
+        return "UUID".equals(descriptor.sqlTypeName()) ? UUID.class.getName() : Object.class.getName();
     }
 
     @Override
@@ -113,21 +126,38 @@ public final class PangrovaResultSetMetaData implements ResultSetMetaData {
 
     @Override
     public boolean isSigned(int column) throws SQLException {
-        int type = getColumnType(column);
-        return type == Types.TINYINT || type == Types.SMALLINT || type == Types.INTEGER || type == Types.BIGINT
-                || type == Types.FLOAT || type == Types.DOUBLE || type == Types.DECIMAL;
+        return SIGNED_TYPES.contains(getColumnType(column));
     }
 
+    /**
+     * The maximum width of the text this driver returns for one value of the column, or zero when the column
+     * has no bounded width: an unbounded VARCHAR and a composite value have no useful value to report, and a
+     * made-up constant would be read by tools as a declaration.
+     */
     @Override
     public int getColumnDisplaySize(int column) throws SQLException {
         ColumnDescriptor descriptor = getColumn(column);
-        int type = descriptor.sqlType();
-        if (type == Types.DATE || type == Types.TIME || type == Types.TIMESTAMP
-                || type == Types.TIMESTAMP_WITH_TIMEZONE) {
-            return 0; // Arrow supplies temporal units, not a declared character display width.
-        }
-        return type == Types.OTHER && descriptor.typeName().equals("UUID")
-                ? UUID_DISPLAY_SIZE : DEFAULT_DISPLAY_SIZE;
+        return switch (descriptor.sqlType()) {
+            case Types.BOOLEAN -> BOOLEAN_DISPLAY_SIZE;
+            case Types.TINYINT -> 4;
+            case Types.SMALLINT -> 6;
+            case Types.INTEGER -> 11;
+            case Types.BIGINT -> 20;
+            case Types.REAL -> 15;
+            case Types.DOUBLE -> 25;
+            case Types.DECIMAL -> descriptor.precision() + (descriptor.scale() > 0 ? 1 : 0) + 1;
+            case Types.VARCHAR, Types.CHAR, Types.BINARY, Types.VARBINARY -> descriptor.precision();
+            case Types.DATE -> 10;
+            case Types.TIME -> fractionalWidth(8, descriptor.scale());
+            case Types.TIMESTAMP -> fractionalWidth(19, descriptor.scale());
+            case Types.TIMESTAMP_WITH_TIMEZONE -> fractionalWidth(19, descriptor.scale()) + UTC_OFFSET_WIDTH;
+            case Types.OTHER -> "UUID".equals(descriptor.sqlTypeName()) ? UUID_DISPLAY_SIZE : 0;
+            default -> 0;
+        };
+    }
+
+    private static int fractionalWidth(int base, int scale) {
+        return scale > 0 ? base + 1 + scale : base;
     }
 
     @Override

@@ -32,7 +32,9 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.StringJoiner;
 import java.util.UUID;
 import java.util.regex.Pattern;
@@ -40,6 +42,10 @@ import java.util.regex.Pattern;
 /** Detached, recursively typed SQL ARRAY parameter bound through the ordinary JDBC scalar literal path. */
 final class JdbcArrayParameter {
     private static final int MAX_DECIMAL_PRECISION = 38;
+
+    /** JDBC codes that name an engine type whose authoritative code differs. */
+    private static final Map<Integer, Set<Integer>> ALTERNATE_CODES = Map.of(
+            Types.REAL, Set.of(Types.FLOAT), Types.DECIMAL, Set.of(Types.NUMERIC));
     private static final int NANOS_PER_MICROSECOND = 1_000;
     private static final Pattern DECIMAL_TYPE = Pattern.compile("(?:DECIMAL|NUMERIC)\\((\\d+),\\s*(\\d+)\\)");
     private final ColumnDescriptor element;
@@ -62,12 +68,21 @@ final class JdbcArrayParameter {
 
     static JdbcArrayParameter capture(Array array) throws SQLException {
         ColumnDescriptor element = parseElement(array.getBaseTypeName());
-        int actual = array.getBaseType();
-        if (actual != element.sqlType() && !(actual == Types.REAL && element.sqlType() == Types.FLOAT)
-                && !(actual == Types.NUMERIC && element.sqlType() == Types.DECIMAL)) {
+        if (!sameSqlType(array.getBaseType(), element.sqlType())) {
             throw new SQLException("ARRAY base type differs from its declaration", "07006");
         }
         return new JdbcArrayParameter(element, normalizeArray(array.getArray(), element));
+    }
+
+    /**
+     * Reports whether a caller's JDBC code names the type its own declaration says.
+     *
+     * <p>The declared name is authoritative; the code only has to agree. Two engine types answer to a second
+     * JDBC code: the 32-bit float FLOAT is {@code Types.REAL}, which callers may report as the legacy
+     * {@code Types.FLOAT}, and DECIMAL is also spelled {@code Types.NUMERIC}.</p>
+     */
+    private static boolean sameSqlType(int actual, int declared) {
+        return actual == declared || ALTERNATE_CODES.getOrDefault(declared, Set.of()).contains(actual);
     }
 
     String render(LiteralWriter literal) throws SQLException {
@@ -94,7 +109,7 @@ final class JdbcArrayParameter {
         if (element.arrayElement().isPresent()) {
             return "ARRAY(" + castType(element.arrayElement().orElseThrow()) + ")";
         }
-        return element.sqlType() == Types.REAL ? "FLOAT" : element.jdbcTypeName();
+        return element.sqlTypeName();
     }
 
     private static ColumnDescriptor parseElement(String typeName) throws SQLException {
@@ -102,7 +117,7 @@ final class JdbcArrayParameter {
         String name = typeName.trim().toUpperCase(Locale.ROOT);
         if (name.startsWith("ARRAY(") && name.endsWith(")")) {
             var child = parseElement(name.substring(6, name.length() - 1));
-            return new ColumnDescriptor("item", Types.ARRAY, "ARRAY(" + child.jdbcTypeName() + ")", 0, 0,
+            return new ColumnDescriptor("item", Types.ARRAY, "ARRAY(" + child.sqlTypeName() + ")", 0, 0,
                     true, Optional.empty(), Optional.of(child));
         }
         var match = DECIMAL_TYPE.matcher(name);
@@ -124,8 +139,7 @@ final class JdbcArrayParameter {
             case "SMALLINT" -> scalar(Types.SMALLINT, name, 0, 0);
             case "INT", "INTEGER" -> scalar(Types.INTEGER, "INTEGER", 0, 0);
             case "BIGINT" -> scalar(Types.BIGINT, name, 0, 0);
-            case "FLOAT" -> scalar(Types.FLOAT, "FLOAT", 0, 0);
-            case "REAL" -> scalar(Types.REAL, "REAL", 0, 0);
+            case "FLOAT", "REAL" -> scalar(Types.REAL, "FLOAT", 0, 0);
             case "DOUBLE", "DOUBLE PRECISION" -> scalar(Types.DOUBLE, "DOUBLE", 0, 0);
             case "DECIMAL", "NUMERIC" -> scalar(Types.DECIMAL, "DECIMAL", MAX_DECIMAL_PRECISION, 0);
             case "VARCHAR", "STRING" -> scalar(Types.VARCHAR, "VARCHAR", 0, 0);
@@ -171,7 +185,7 @@ final class JdbcArrayParameter {
                 case Types.SMALLINT -> decimal(value).shortValueExact();
                 case Types.INTEGER -> decimal(value).intValueExact();
                 case Types.BIGINT -> decimal(value).longValueExact();
-                case Types.FLOAT, Types.REAL -> finiteFloat(value);
+                case Types.REAL -> finiteFloat(value);
                 case Types.DOUBLE -> finiteDouble(value);
                 case Types.DECIMAL -> exactDecimal(value, element);
                 case Types.VARCHAR -> requireType(value, String.class);

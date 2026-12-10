@@ -37,7 +37,7 @@ final class ListSqlArray implements Array {
     @Override
     public String getBaseTypeName() throws SQLException {
         requireOpen();
-        return element.jdbcTypeName();
+        return element.sqlTypeName();
     }
 
     @Override
