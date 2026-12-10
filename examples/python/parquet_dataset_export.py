@@ -20,10 +20,13 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from pangrova import Client
-from pangrova.dataset import DatasetRangeCheckpoint, DatasetRangeRequest
-from pangrova.dataset_client import get_materialized_dataset_manifest, iter_dataset_range
+from pangrova.dataset import DatasetRangeCheckpoint, DatasetRangeRequest, MaterializedDatasetManifest
+from pangrova.dataset_client import (
+    get_materialized_dataset_manifest, iter_dataset_range, open_dataset_record_batch_reader,
+)
 
 LAYOUT = "pangrova-ordered-parquet-v1"
+EMPTY_LAYOUT = "pangrova-empty-parquet-v1"
 FOOTER_KEY = b"pangrova.dataset-publication"
 MAX_FILE_BYTES = 512 * 1024 * 1024
 MAX_FILE_ROWS = 1_048_576
@@ -72,6 +75,81 @@ def _footer(request):
     # interval. It carries no grant, credential, physical URI, or Flight ticket.
     return json.dumps({"layout": LAYOUT, "range": DatasetRangeCheckpoint.begin(request).to_dict()},
                       ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def _verified_artifact(path, schema, footer, start, stop, groups, max_bytes):
+    # Independently reopen the completed file's typed schema and row-group
+    # inventory before its receipt becomes visible to the application.
+    with pq.ParquetFile(path) as reader:
+        metadata = reader.metadata
+        if (metadata.num_rows != stop - start or metadata.num_row_groups != groups
+                or metadata.metadata.get(FOOTER_KEY) != footer
+                or not reader.schema_arrow.equals(schema, check_metadata=True)):
+            raise ValueError("Completed Parquet metadata differs from the selected Dataset interval or schema")
+    digest = hashlib.sha256()
+    size = 0
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(COPY_WINDOW), b""):
+            size += len(chunk)
+            digest.update(chunk)
+    if not 0 < size <= max_bytes:
+        raise ValueError("Completed Parquet file exceeds the encoded byte budget")
+    return ParquetArtifact(path, start, stop, size, digest.hexdigest(), groups)
+
+
+def _empty_footer(manifest, columns):
+    # An empty publication has a manifest and a schema, but no range or
+    # consumption checkpoint. Do not invent either in the footer.
+    return json.dumps({
+        "layout": EMPTY_LAYOUT, "manifest": {
+            "catalog": manifest.catalog, "schema": manifest.schema, "name": manifest.name,
+            "version": manifest.version, "manifest_sha256": manifest.manifest_sha256,
+            "schema_sha256": manifest.schema_sha256, "order_version": manifest.order_version,
+            "columns": list(manifest.columns), "row_count": manifest.row_count,
+            "retention_until_epoch_ms": manifest.retention_until_epoch_ms,
+            "source_versions": [
+                {"source_id": source.source_id, "format": source.format, "snapshot": source.snapshot}
+                for source in manifest.source_versions
+            ],
+        }, "projection": list(columns),
+    }, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def export_empty_parquet(factory, manifest, columns, work_dir, publish, *, max_bytes=MAX_FILE_BYTES):
+    """Make one schema-only external Parquet candidate from a published zero-row version.
+
+    The actual authenticated metadata supplies the original Arrow schema; the
+    projection preserves field types, nullability and metadata. No Flight,
+    row range or consumption checkpoint is created. The application owns
+    publication, not this function. A schema that cannot round-trip through
+    Parquet exactly is rejected, as with nonempty export.
+    """
+    if (not isinstance(manifest, MaterializedDatasetManifest) or manifest.row_count != 0
+            or type(max_bytes) is not int or not 0 < max_bytes <= MAX_FILE_BYTES):
+        raise ValueError("An exact empty materialized publication and a positive bounded Parquet budget are required")
+    if isinstance(columns, (str, bytes)):
+        raise ValueError("An exact nonempty projection of the published empty Dataset is required")
+    columns = tuple(columns)
+    if (not columns or any(not isinstance(name, str) or name not in manifest.columns for name in columns)
+            or len(set(columns)) != len(columns)):
+        raise ValueError("An exact nonempty projection of the published empty Dataset is required")
+    footer = _empty_footer(manifest, columns)
+    with open_dataset_record_batch_reader(factory, manifest) as reader:
+        schema = pa.schema([reader.schema.field(name) for name in columns], metadata=reader.schema.metadata)
+        if next(iter(reader), None) is not None:
+            raise ValueError("Empty Dataset schema reader unexpectedly supplied a batch")
+    if FOOTER_KEY in (schema.metadata or {}):
+        raise ValueError("Source schema already uses the publication footer key")
+
+    with tempfile.TemporaryDirectory(prefix=".dataset-parquet-", dir=work_dir) as stage:
+        artifact = Path(stage) / "data.parquet"
+        with artifact.open("wb", buffering=0) as target:
+            with pa.PythonFile(_BoundedOutput(target, max_bytes), mode="w") as output:
+                with pq.ParquetWriter(output, schema, version="2.6", compression="zstd",
+                                      use_compliant_nested_type=False) as writer:
+                    writer.add_key_value_metadata({FOOTER_KEY: footer})
+            os.fsync(target.fileno())
+        publish(_verified_artifact(artifact, schema, footer, 0, 0, 0, max_bytes))
 
 
 def export_parquet(factory, request, checkpoint, work_dir, publish, *,
@@ -127,25 +205,9 @@ def export_parquet(factory, request, checkpoint, work_dir, publish, *,
             os.fsync(target.fileno())
         if position != part.stop or schema is None:
             raise ValueError("Parquet file did not cover its exact assigned interval")
-        # Independently reopen the completed file's typed schema and row-group
-        # inventory before its receipt becomes visible to the application.
-        with pq.ParquetFile(artifact) as reader:
-            metadata = reader.metadata
-            if (metadata.num_rows != part.stop - part.start or metadata.num_row_groups != groups
-                    or metadata.metadata.get(FOOTER_KEY) != footer
-                    or not reader.schema_arrow.equals(schema, check_metadata=True)):
-                raise ValueError("Completed Parquet metadata differs from the selected Dataset interval or schema")
-        digest = hashlib.sha256()
-        size = 0
-        with artifact.open("rb") as source:
-            for chunk in iter(lambda: source.read(COPY_WINDOW), b""):
-                size += len(chunk)
-                digest.update(chunk)
-        if not 0 < size <= max_bytes:
-            raise ValueError("Completed Parquet file exceeds the encoded byte budget")
+        verified = _verified_artifact(artifact, schema, footer, part.start, part.stop, groups, max_bytes)
         candidate = checkpoint.advance(part.start, part.stop)
-        publish(checkpoint, candidate, ParquetArtifact(artifact, part.start, part.stop, size,
-                                                       digest.hexdigest(), groups))
+        publish(checkpoint, candidate, verified)
     return candidate
 
 
@@ -177,16 +239,9 @@ def main():
 
     with connect() as client:
         manifest = get_materialized_dataset_manifest(client, *name, args.version)
-    if not manifest.row_count and args.start == 0 and args.stop is None and args.checkpoint is None:
-        print("Empty ordered Dataset: no Parquet file or new read")
-        return
-    request = DatasetRangeRequest(manifest, args.start, manifest.row_count if args.stop is None else args.stop,
-                                  tuple(args.column))
-    checkpoint = (DatasetRangeCheckpoint.from_dict(json.loads(args.checkpoint.read_text(encoding="utf-8")))
-                  if args.checkpoint else DatasetRangeCheckpoint.begin(request))
     files = []
 
-    def publish(before, after, artifact):
+    def publish_artifact(artifact):
         # A content-addressed candidate is immutable. Encoder versions/Flight
         # batch boundaries may produce a different valid candidate on replay.
         # The application must choose one receipt and commit it with its cursor.
@@ -206,7 +261,19 @@ def main():
         finally:
             os.close(directory)
         files.append({"path": target.name, "sha256": artifact.sha256, "size": artifact.size,
-                      "start": before.next_position, "stop": after.next_position, "row_groups": artifact.row_groups})
+                      "start": artifact.start, "stop": artifact.stop, "row_groups": artifact.row_groups})
+
+    if not manifest.row_count and args.start == 0 and args.stop is None and args.checkpoint is None:
+        export_empty_parquet(connect, manifest, args.column, args.output_dir, publish_artifact, max_bytes=args.max_bytes)
+        print(json.dumps({"checkpoint": None, "files": files}, sort_keys=True, separators=(",", ":")))
+        return
+    request = DatasetRangeRequest(manifest, args.start, manifest.row_count if args.stop is None else args.stop,
+                                  tuple(args.column))
+    checkpoint = (DatasetRangeCheckpoint.from_dict(json.loads(args.checkpoint.read_text(encoding="utf-8")))
+                  if args.checkpoint else DatasetRangeCheckpoint.begin(request))
+
+    def publish(before, after, artifact):
+        publish_artifact(artifact)
 
     result = export_parquet(connect, request, checkpoint, args.output_dir, publish, max_rows=args.max_rows,
                             row_group_rows=args.row_group_rows, max_bytes=args.max_bytes)

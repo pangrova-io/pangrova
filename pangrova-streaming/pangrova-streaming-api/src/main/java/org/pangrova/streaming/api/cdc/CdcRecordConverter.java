@@ -32,6 +32,16 @@ public interface CdcRecordConverter {
      */
     CdcDecodedRecord decode(SourceRecord record);
 
+    /**
+     * Optionally observes supported declarations in an actual source record.
+     * This separate, read-only operation never qualifies producer affinity or mutation ordering,
+     * and is not a substitute for decoding the record. Ordinary decoding need not inspect this
+     * metadata. Existing or unsupported providers return no evidence.
+     */
+    default CdcDeclaredSourceEvidence observeDeclaredSourceEvidence(SourceRecord record) {
+        return CdcDeclaredSourceEvidence.empty();
+    }
+
     /** Decodes whole source records, routing an entire failed record to the dead-letter callback. */
     default List<CdcEnvelope> convertBatch(List<SourceRecord> records,
                                            BiConsumer<SourceRecord, Exception> deadLetter) {

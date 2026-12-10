@@ -146,6 +146,9 @@ mod modern_plan_partition_read_ffi;
 #[cfg(feature = "official-candidate")]
 #[path = "modern_selected_read_ffi.rs"]
 mod modern_selected_read_ffi;
+#[cfg(feature = "official-candidate")]
+#[path = "modern_ordinary_compaction_ffi.rs"]
+mod modern_ordinary_compaction_ffi;
 #[cfg(feature = "native-read-abi")]
 #[path = "exact_s3_transport.rs"]
 mod exact_s3_transport;

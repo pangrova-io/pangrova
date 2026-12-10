@@ -1,13 +1,16 @@
 """Real HTTP/Flight to typed PyArrow Parquet export and external Scanner reopen."""
 
+from base64 import b64encode
 from contextlib import contextmanager
 from decimal import Decimal
 import hashlib
 import json
+import os
 from pathlib import Path
 import random
 import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 from threading import Thread
@@ -25,7 +28,7 @@ from test_dataset_client import FixtureRest
 EXAMPLES = Path(__file__).resolve().parents[3] / "examples/python"
 sys.path.insert(0, str(EXAMPLES))
 try:
-    from parquet_dataset_export import FOOTER_KEY, LAYOUT, export_parquet
+    from parquet_dataset_export import EMPTY_LAYOUT, FOOTER_KEY, LAYOUT, export_empty_parquet, export_parquet
 finally:
     sys.path.remove(str(EXAMPLES))
 
@@ -85,6 +88,111 @@ class ParquetDatasetExportExampleTest(unittest.TestCase):
         with self.rest.client() as client:
             self.manifest = get_materialized_dataset_manifest(client, "lake", "training", "samples", 7)
         self.request = DatasetRangeRequest(self.manifest, 1, 8, self.manifest.columns)
+
+    def _empty_version(self, rest, schema):
+        rest.manifest.update(columns=schema.names, splitRowCounts={"all": 0})
+        stream = pa.BufferOutputStream()
+        with pa.ipc.new_stream(stream, schema):
+            pass
+        payload = stream.getvalue().to_pybytes()
+        rest.schema_response = {"arrowSchema": {
+            "format": "ARROW_IPC_SCHEMA_STREAM_V1",
+            "logicalSchemaSha256": rest.manifest["schemaSha256"],
+            "ipcSha256": hashlib.sha256(payload).hexdigest(),
+            "ipcBase64": b64encode(payload).decode("ascii"),
+        }}
+        with rest.client() as client:
+            return get_materialized_dataset_manifest(client, "lake", "training", "samples", 7)
+
+    def test_empty_parquet_uses_published_projected_schema_no_flight_or_range(self):
+        schema = self.flight.table.schema
+        manifest = self._empty_version(self.rest, schema)
+        projection = ("capture", "id", "embedding", "weight")
+        expected = pa.schema([schema.field(name) for name in projection], metadata=schema.metadata)
+        with tempfile.TemporaryDirectory() as root:
+            directory = Path(root)
+            receipts = []
+
+            def commit(artifact):
+                self.assertEqual((artifact.start, artifact.stop, artifact.row_groups), (0, 0, 0))
+                self.assertEqual(artifact.size, artifact.path.stat().st_size)
+                self.assertEqual(artifact.sha256, hashlib.sha256(artifact.path.read_bytes()).hexdigest())
+                with pq.ParquetFile(artifact.path) as reader:
+                    self.assertTrue(reader.schema_arrow.equals(expected, check_metadata=True))
+                    footer = json.loads(reader.metadata.metadata[FOOTER_KEY].decode("utf-8"))
+                    self.assertEqual(footer["layout"], EMPTY_LAYOUT)
+                    self.assertNotIn("range", footer)
+                    self.assertNotIn("checkpoint", footer)
+                    self.assertEqual(footer["projection"], list(projection))
+                    self.assertEqual(footer["manifest"]["manifest_sha256"], manifest.manifest_sha256)
+                    self.assertEqual(footer["manifest"]["schema_sha256"], manifest.schema_sha256)
+                    self.assertEqual(footer["manifest"]["row_count"], 0)
+                    self.assertEqual(footer["manifest"]["source_versions"], [
+                        {"source_id": item.source_id, "format": item.format, "snapshot": item.snapshot}
+                        for item in manifest.source_versions
+                    ])
+                target = directory / (artifact.sha256 + ".parquet")
+                shutil.copyfile(artifact.path, target)
+                receipts.append(target)
+
+            export_empty_parquet(lambda: self.rest.client("ordinary-token"), manifest,
+                                 projection, directory, commit, max_bytes=1 << 20)
+            self.assertEqual(len(receipts), 1)
+            dataset = ds.dataset(receipts, format="parquet")
+            self.assertTrue(dataset.schema.equals(expected, check_metadata=True))
+            scanner = dataset.scanner(batch_size=1, use_threads=False, batch_readahead=0, fragment_readahead=0)
+            self.assertEqual(sum(batch.num_rows for batch in scanner.to_batches()), 0)
+            self.assertEqual(list(directory.glob(".dataset-parquet-*")), [])
+        self.assertEqual(self.flight.calls, 0)
+        self.assertTrue(all(event[0] == "GET" for event in self.rest.events))
+        self.assertEqual(self.rest.authorizations[-1][1], "Bearer ordinary-token")
+
+    def test_empty_parquet_rejects_non_roundtrip_schema_and_publishes_nothing(self):
+        # Official Arrow 20 writes date64 as Parquet DATE/date32. Just because
+        # there are no rows does not justify silently replacing the source type.
+        manifest = self._empty_version(self.rest, pa.schema([pa.field("date", pa.date64())]))
+        with tempfile.TemporaryDirectory() as root:
+            directory = Path(root)
+            receipts = []
+            with self.assertRaisesRegex(ValueError, "Completed Parquet metadata differs"):
+                export_empty_parquet(self.rest.client, manifest, ("date",), directory, receipts.append)
+            self.assertEqual(receipts, [])
+            self.assertEqual(list(directory.iterdir()), [])
+        self.assertEqual(self.flight.calls, 0)
+
+    def test_empty_cli_emits_content_addressed_schema_candidate_without_checkpoint(self):
+        # Actual TLS GET by the CLI, not a rewritten SDK endpoint/factory.
+        tls = (Path(__file__).resolve().parents[3]
+                / "pangrova-testing/pangrova-testing-integration-tests/src/test/resources/shuffle-fixture/tls")
+        cert, key = tls / "localhost-cert.pem", tls / "localhost-key.pem"
+        rest = FixtureRest(self.flight, tls=(str(cert), str(key)))
+        self.addCleanup(rest.close)
+        schema = pa.schema([pa.field("id", pa.int64(), nullable=False)], metadata={b"scope": b"fixture"})
+        self._empty_version(rest, schema)
+        env = {key: value for key, value in os.environ.items() if not key.startswith("PANGROVA_")}
+        env.update(PANGROVA_URL=f"https://localhost:{rest.http.server_port}",
+                   PANGROVA_TOKEN="ordinary-token", PANGROVA_REST_CA=str(cert))
+        with tempfile.TemporaryDirectory() as root:
+            result = subprocess.run([sys.executable, str(EXAMPLES / "parquet_dataset_export.py"),
+                                     "--dataset", "lake.training.samples", "--version", "7",
+                                     "--column", "id", "--output-dir", root], env=env, timeout=30,
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            receipt = json.loads(result.stdout)
+            self.assertIsNone(receipt["checkpoint"])
+            self.assertEqual(len(receipt["files"]), 1)
+            file = receipt["files"][0]
+            self.assertEqual((file["start"], file["stop"], file["row_groups"]), (0, 0, 0))
+            path = Path(root) / file["path"]
+            self.assertEqual(path.stat().st_size, file["size"])
+            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), file["sha256"])
+            self.assertEqual(path.name, file["sha256"] + ".parquet")
+            with pq.ParquetFile(path) as reader:
+                self.assertTrue(reader.schema_arrow.equals(schema, check_metadata=True))
+                self.assertEqual(reader.metadata.num_rows, 0)
+        self.assertEqual(self.flight.calls, 0)
+        self.assertTrue(all(event[0] == "GET" for event in rest.events))
+        self.assertEqual(rest.authorizations[-1][1], "Bearer ordinary-token")
 
     def test_typed_parquet_preserves_mixed_lineage_and_resumes_exact_application_commit(self):
         with tempfile.TemporaryDirectory() as root:

@@ -134,3 +134,34 @@ pub(crate) fn remaining_commit_time(deadline_epoch_ms: u64) -> Result<Duration, 
         |_| "Lance publication deadline exceeds supported range",
     )?))
 }
+
+#[cfg(feature = "official-candidate")]
+use sha2::{Digest, Sha256};
+
+#[cfg(feature = "official-candidate")]
+fn framed_lance_object_digest(digest: &mut Sha256, value: &[u8]) {
+    // The caller bounds every field to well below the original u32 framing limit.
+    digest.update((value.len() as u32).to_be_bytes());
+    digest.update(value);
+}
+
+// Same bounded, unsigned ASCII/UTF-8 ordered receipt framing as the original
+// catalog object membership commitment. Computes exactly the supplied ordered
+// set, never itself grants membership or substitutes for the original seal.
+#[cfg(feature = "official-candidate")]
+pub(crate) fn lance_object_membership_digest(root_uri: &str, scope: &[u8], objects: &[crate::canonical::pangrova::protocol::v2::LanceReadObjectReceipt]) -> std::result::Result<[u8; 32], String> {
+    let mut digest = Sha256::new();
+    framed_lance_object_digest(&mut digest, b"pangrova-catalog-object-members-v1");
+    let namespace = scope.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    framed_lance_object_digest(&mut digest, namespace.as_bytes());
+    framed_lance_object_digest(&mut digest, root_uri.as_bytes());
+    for receipt in objects {
+        let revision = receipt.revision.as_ref().ok_or("Original object lacks its revision")?;
+        let uri = format!("{root_uri}/{}", receipt.relative_path);
+        framed_lance_object_digest(&mut digest, uri.as_bytes());
+        framed_lance_object_digest(&mut digest, revision.version_id.as_bytes());
+        digest.update(revision.size_bytes.ok_or("Original object lacks its extent")?.to_be_bytes());
+        digest.update(exact_digest32(receipt.content_sha256.as_ref())?);
+    }
+    Ok(digest.finalize().into())
+}

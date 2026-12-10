@@ -692,6 +692,21 @@ bytes on replay; do not infer byte-identical encoding or trainer exactly-once
 from the stable logical range. An unpublished candidate is not part of the
 committed data set.
 
+For an exactly published **zero-row materialization**, omit `--start`,
+`--stop` and `--checkpoint`. Select the columns as usual. The example uses
+the authenticated, retained Arrow schema from the existing version endpoint to
+produce a strictly typed zero-row Parquet file (no row groups and no Flight
+request). It independently reopens the file before reporting the candidate
+receipt. Its `pangrova-empty-parquet-v1` footer records the original immutable
+manifest and projected columns, not a fabricated range or consumption
+checkpoint. The CLI returns `"checkpoint": null`; the application owns
+publication of the schema-only candidate just as it owns populated files. The
+library-style `export_empty_parquet` accepts an artifact-only callback.
+If publication schema evidence is absent, or a selected type cannot make the
+same strict Arrow/Parquet round trip even with zero rows, the export fails
+without reporting a candidate. External framework-specific empty-input
+semantics still require qualification.
+
 The downstream framework receives the **explicit committed file list**, not
 a mutable directory scan. For example, with official PyArrow:
 

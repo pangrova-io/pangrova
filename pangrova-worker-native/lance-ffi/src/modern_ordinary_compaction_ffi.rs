@@ -1,0 +1,307 @@
+//! Private original whole-source ordinary maintenance role of the single
+//! official SDK cohort. Source owners and resource/attempt authority remain
+//! with the governing Worker. No provider publication or task drain receipt.
+use std::{collections::{HashMap, HashSet}, ffi::{c_char, CStr}, ptr, sync::Arc};
+use futures::TryStreamExt;
+use lance::dataset::optimize::{CompactionMode, CompactionOptions, CompactionScope, SourceBudgetMode};
+use lance_file::version::LanceFileVersion;
+use prost::Message;
+use sha2::{Digest, Sha256};
+use tokio::runtime::Runtime;
+use crate::{
+    canonical::pangrova::protocol::v2::{AcceptedSourceSnapshotRef, LanceReadObjectReceipt},
+    exact_object::ExactObject,
+    joined_owner::{native_owner::{take_joined_source, LanceCJoinedReadOwner}, JoinedReadTask, JOINED_RANGE_BYTES},
+    managed_reference::{exact_digest32, exact_managed_root, original_managed_object, require_original_manifest,
+        remaining_commit_time, lance_object_membership_digest, OriginalManagedObject},
+    modern_read::{ReadMembership, SnapshotReadInput, SnapshotReadSession, MAX_DECODED_BYTES, MAX_PARTITION_REQUIREMENTS,
+        ordinary_compaction::{OrdinaryCompactionPlan, OrdinaryRewriteStage, ordinary_rewrite_result_relative}},
+    modern_read_ffi::{ffi, runtime},
+    physical_file::METADATA_BUDGET,
+    row_lineage::MAX_PARTITION_ROWS,
+};
+
+type Result<T> = std::result::Result<T, String>;
+const MAX_SOURCE_WIRE: usize = 2 * 1024 * 1024;
+const MAX_PATH: usize = 2048;
+const OUTPUT_CHUNK: usize = 64 * 1024;
+
+#[repr(C)]
+pub(crate) struct LanceCRewriteBytes { pub(crate) data: *const u8, pub(crate) len: usize }
+
+/// Protocol profile is frozen by original maintenance planning and issued
+/// unchanged to the Worker. Fixed properties are pinned to SDK15 ordinary V2.0.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct LanceCOrdinaryRewriteProfile {
+    pub(crate) target_rows: u64,
+    pub(crate) rows_per_group: u64,
+    pub(crate) max_file_bytes: u64,
+    pub(crate) min_file_bytes: u64,
+    pub(crate) batch_rows: u64,
+    pub(crate) io_buffer_bytes: u64,
+    pub(crate) data_cache_bytes: u64,
+    pub(crate) max_source_fragments: u64,
+    pub(crate) max_source_rows: u64,
+    pub(crate) max_source_bytes: u64,
+    pub(crate) deletion_threshold_bits: u32,
+}
+impl LanceCOrdinaryRewriteProfile {
+    fn sdk(self) -> Result<CompactionOptions> {
+        let size = |value| usize::try_from(value).map_err(|_| "Original rewrite profile exceeds platform extent");
+        let threshold = f32::from_bits(self.deletion_threshold_bits);
+        if !threshold.is_finite() || self.min_file_bytes > self.max_file_bytes {
+            return Err("Invalid original ordinary rewrite options profile".into());
+        }
+        Ok(CompactionOptions {
+            scope: CompactionScope::RewriteFragments, compaction_mode: Some(CompactionMode::Reencode),
+            target_rows_per_fragment: size(self.target_rows)?, max_rows_per_group: size(self.rows_per_group)?,
+            max_bytes_per_file: Some(size(self.max_file_bytes)?),
+            min_bytes_per_file: if self.min_file_bytes == 0 { None } else { Some(size(self.min_file_bytes)?) },
+            materialize_deletions: true, materialize_deletions_threshold: threshold, num_threads: Some(1),
+            batch_size: Some(size(self.batch_rows)?), io_buffer_size: Some(self.io_buffer_bytes),
+            data_cache_bytes: Some(self.data_cache_bytes), max_source_fragments: Some(size(self.max_source_fragments)?),
+            max_source_rows: Some(size(self.max_source_rows)?), max_source_bytes: Some(self.max_source_bytes),
+            source_budget_mode: SourceBudgetMode::Hard, data_storage_version: Some(LanceFileVersion::V2_0),
+            ..Default::default()
+        })
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LanceCOrdinaryRewriteGroup {
+    pub(crate) plan_sha256: [u8; 32], pub(crate) sdk_task_sha256: [u8; 32],
+    pub(crate) input_inventory_sha256: [u8; 32], pub(crate) ordinal: u64,
+    pub(crate) input_files: u64, pub(crate) input_bytes: u64, pub(crate) physical_rows: u64,
+}
+
+#[repr(C)]
+pub(crate) struct LanceCOrdinaryRewriteOutput {
+    pub(crate) path_len: usize, pub(crate) path: [u8; MAX_PATH],
+    pub(crate) bytes: u64, pub(crate) sha256: [u8; 32],
+}
+
+struct ClosedStage { stage: OrdinaryRewriteStage, result: Option<(Vec<u8>, [u8; 32])> }
+
+pub(crate) struct LanceCOrdinaryRewriteTask {
+    source: Arc<SnapshotReadSession>, plan: OrdinaryCompactionPlan,
+    joined: Arc<JoinedReadTask>, runtime: Arc<Runtime>, deadline: u64,
+    metadata_bytes: u64, stage: Option<ClosedStage>,
+}
+impl LanceCOrdinaryRewriteTask {
+    fn active(&self) -> Result<()> {
+        remaining_commit_time(self.deadline)?;
+        self.joined.require_active().map_err(|error| error.to_string())
+    }
+    fn group(&self, ordinal: usize) -> Result<LanceCOrdinaryRewriteGroup> {
+        let descriptor = self.plan.descriptor();
+        let group = descriptor.groups.get(ordinal).ok_or("Absent original ordinary group")?;
+        Ok(LanceCOrdinaryRewriteGroup { plan_sha256: descriptor.plan_sha256,
+            sdk_task_sha256: group.sdk_task_sha256, input_inventory_sha256: group.input_inventory_sha256,
+            ordinal: group.ordinal, input_files: group.input_files, input_bytes: group.input_bytes,
+            physical_rows: group.physical_rows })
+    }
+}
+
+unsafe fn decode<T: Message + Default>(bytes: &LanceCRewriteBytes) -> Result<T> {
+    if bytes.data.is_null() || bytes.len == 0 || bytes.len > MAX_SOURCE_WIRE {
+        return Err("Missing bounded original rewrite source descriptor".into());
+    }
+    let wire = unsafe { std::slice::from_raw_parts(bytes.data, bytes.len) };
+    let value = T::decode(wire).map_err(|error| error.to_string())?;
+    if value.encode_to_vec().as_slice() != wire { return Err("Noncanonical original rewrite source descriptor".into()); }
+    Ok(value)
+}
+async fn open_object(joined: &Arc<JoinedReadTask>, original: OriginalManagedObject,
+        owner: &mut LanceCJoinedReadOwner) -> Result<ExactObject> {
+    let source = unsafe { take_joined_source(joined.clone(), owner.take_slot(), original.path,
+        original.version, original.bytes) }.map_err(|error| error.to_string())?;
+    ExactObject::from_joined(source, JOINED_RANGE_BYTES).await.map_err(|error| error.to_string())
+}
+
+#[no_mangle]
+pub(crate) unsafe extern "C" fn lance_ffi_ordinary_rewrite_open(
+    accepted: *const LanceCRewriteBytes, receipts: *const LanceCRewriteBytes, count: usize,
+    complete_digest: *const u8, owners: *mut LanceCJoinedReadOwner,
+    profile: *const LanceCOrdinaryRewriteProfile, deadline: u64, row_bound: u64,
+    metadata_bytes: u64, decoded_bytes: u64,
+) -> *mut LanceCOrdinaryRewriteTask {
+    ffi(ptr::null_mut(), || {
+        remaining_commit_time(deadline)?;
+        if receipts.is_null() || owners.is_null() || complete_digest.is_null() || count < 2
+            || count > MAX_PARTITION_REQUIREMENTS + 1 || row_bound == 0 || row_bound > MAX_PARTITION_ROWS
+            || metadata_bytes == 0 || metadata_bytes > METADATA_BUDGET || decoded_bytes == 0
+            || decoded_bytes > MAX_DECODED_BYTES as u64 {
+            return Err("Invalid original bounded ordinary rewrite cohort".into());
+        }
+        let profile = *unsafe { profile.as_ref() }.ok_or("Missing original rewrite profile")?;
+        let options = profile.sdk()?;
+        let accepted: AcceptedSourceSnapshotRef = unsafe { decode(accepted.as_ref().ok_or("Missing original accepted source")?) }?;
+        let wire = unsafe { std::slice::from_raw_parts(receipts, count) };
+        let total = wire.iter().try_fold(0usize, |sum, item| sum.checked_add(item.len)).ok_or("Source descriptor length overflow")?;
+        if total > MAX_SOURCE_WIRE || total as u64 > metadata_bytes { return Err("Original source descriptors exceed their bound".into()); }
+        let receipts = wire.iter().map(|item| unsafe { decode::<LanceReadObjectReceipt>(item) }).collect::<Result<Vec<_>>>()?;
+        let root = exact_managed_root(&accepted)?;
+        let scope = &accepted.exact_revision_scope_sha256;
+        let manifest = original_managed_object(&root, scope, &receipts[0])?;
+        require_original_manifest(&accepted, &receipts[0], &manifest)?;
+        let expected = unsafe { std::slice::from_raw_parts(complete_digest, 32) };
+        if accepted.size_bytes > metadata_bytes || receipts[1..].windows(2).any(|pair| pair[0].relative_path >= pair[1].relative_path)
+            || lance_object_membership_digest(&accepted.dataset_uri, scope, &receipts[1..])?.as_slice() != expected {
+            return Err("Ordinary rewrite requires the complete original ordered source receipt inventory".into());
+        }
+        let owned = receipts[1..].iter().map(|receipt| original_managed_object(&root, scope, receipt)).collect::<Result<Vec<_>>>()?;
+        if owned.iter().any(|object| object.path == manifest.path) { return Err("Original data repeats accepted manifest".into()); }
+        let slots = unsafe { std::slice::from_raw_parts_mut(owners, count) };
+        let mut contexts = HashSet::new();
+        if slots.iter().any(|slot| slot.owner.is_null() || !contexts.insert(slot.owner) || slot.stat.is_none()
+            || slot.read.is_none() || slot.cancel.is_none() || slot.close.is_none()) {
+            return Err("Original ordinary rewrite requires complete distinct joined owners".into());
+        }
+        let runtime = runtime()?;
+        let joined = Arc::new(JoinedReadTask::default());
+        let result: Result<(Arc<SnapshotReadSession>, OrdinaryCompactionPlan)> = runtime.block_on(async {
+            let manifest = open_object(&joined, manifest, &mut slots[0]).await?;
+            let mut objects = HashMap::new();
+            for (original, slot) in owned.into_iter().zip(slots[1..].iter_mut()) {
+                let object = open_object(&joined, original, slot).await?;
+                objects.insert((None, object.location().clone()), object);
+            }
+            let source = SnapshotReadSession::open_joined(SnapshotReadInput {
+                membership: ReadMembership::CatalogV1 { id: accepted.membership_id,
+                    schema_sha256: exact_digest32(accepted.physical_schema_sha256.as_ref())? },
+                version: accepted.version, manifest_sha256: exact_digest32(accepted.manifest_sha256.as_ref())?,
+                manifest, dataset_root: root, bases: HashMap::new(), objects,
+            }, &joined, row_bound, metadata_bytes, decoded_bytes as usize).await.map_err(|error| error.to_string())?;
+            let plan = source.plan_ordinary_compaction(&options).await.map_err(|error| error.to_string())?;
+            remaining_commit_time(deadline)?;
+            Ok((source, plan))
+        });
+        let (source, plan) = match result {
+            Ok(result) => result,
+            Err(error) => { runtime.block_on(joined.close()).map_err(|error| error.to_string())?; return Err(error); }
+        };
+        Ok(Box::into_raw(Box::new(LanceCOrdinaryRewriteTask { source, plan, joined, runtime, deadline,
+            metadata_bytes, stage: None })))
+    })
+}
+
+#[no_mangle]
+pub(crate) unsafe extern "C" fn lance_ffi_ordinary_rewrite_group_count(task: *const LanceCOrdinaryRewriteTask,
+        output: *mut usize) -> i32 {
+    ffi(-1, || {
+        let task = unsafe { task.as_ref() }.ok_or("Missing original rewrite owner")?;
+        let output = unsafe { output.as_mut() }.ok_or("Missing rewrite group count output")?;
+        task.active()?; *output = task.plan.task_count(); Ok(0)
+    })
+}
+#[no_mangle]
+pub(crate) unsafe extern "C" fn lance_ffi_ordinary_rewrite_group(task: *const LanceCOrdinaryRewriteTask,
+        ordinal: usize, output: *mut LanceCOrdinaryRewriteGroup) -> i32 {
+    ffi(-1, || {
+        let task = unsafe { task.as_ref() }.ok_or("Missing original rewrite owner")?;
+        let output = unsafe { output.as_mut() }.ok_or("Missing rewrite group output")?;
+        task.active()?; *output = task.group(ordinal)?; Ok(0)
+    })
+}
+
+#[no_mangle]
+pub(crate) unsafe extern "C" fn lance_ffi_ordinary_rewrite_stage(task: *mut LanceCOrdinaryRewriteTask,
+        group: *const LanceCOrdinaryRewriteGroup, attempt: *const u8, spill: *const c_char,
+        output_files: usize, output_bytes: u64) -> i32 {
+    ffi(-1, || {
+        let task = unsafe { task.as_mut() }.ok_or("Missing original rewrite owner")?;
+        let group = unsafe { group.as_ref() }.ok_or("Missing frozen original rewrite group")?;
+        task.active()?;
+        let ordinal = usize::try_from(group.ordinal).map_err(|_| "Original group ordinal exceeds platform extent")?;
+        if task.stage.is_some() || task.group(ordinal)? != *group || attempt.is_null() || spill.is_null() {
+            return Err("Rewrite stage differs from its frozen original group".into());
+        }
+        let attempt = uuid::Uuid::from_slice(unsafe { std::slice::from_raw_parts(attempt, 16) }).map_err(|error| error.to_string())?;
+        let spill = std::path::Path::new(unsafe { CStr::from_ptr(spill) }.to_str().map_err(|error| error.to_string())?);
+        if !spill.is_absolute() || !spill.is_dir() { return Err("Missing original local stage directory".into()); }
+        let stage = task.runtime.block_on(task.source.stage_ordinary_compaction(&task.plan,
+            ordinal, attempt, spill, output_files, output_bytes)).map_err(|error| error.to_string())?;
+        // Retain the real stage even if freezing its metadata fails, so close
+        // must still prove its actual local retirement.
+        task.stage = Some(ClosedStage { stage, result: None });
+        let owner = task.stage.as_mut().expect("original stage retained");
+        let result = owner.stage.freeze_result(task.metadata_bytes).map_err(|error| error.to_string())?;
+        let result_digest = Sha256::digest(&result).into();
+        owner.result = Some((result, result_digest));
+        task.active()?; Ok(0)
+    })
+}
+#[no_mangle]
+pub(crate) unsafe extern "C" fn lance_ffi_ordinary_rewrite_output_count(task: *const LanceCOrdinaryRewriteTask,
+        output: *mut usize) -> i32 {
+    ffi(-1, || {
+        let task = unsafe { task.as_ref() }.ok_or("Missing original rewrite owner")?;
+        let output = unsafe { output.as_mut() }.ok_or("Missing rewrite output count")?;
+        task.active()?;
+        let stage = task.stage.as_ref().filter(|stage| stage.result.is_some()).ok_or("Missing completed original stage")?;
+        *output = stage.stage.outputs().len() + 1; Ok(0)
+    })
+}
+#[no_mangle]
+pub(crate) unsafe extern "C" fn lance_ffi_ordinary_rewrite_output(task: *const LanceCOrdinaryRewriteTask,
+        index: usize, output: *mut LanceCOrdinaryRewriteOutput) -> i32 {
+    ffi(-1, || {
+        let task = unsafe { task.as_ref() }.ok_or("Missing original rewrite owner")?;
+        let output = unsafe { output.as_mut() }.ok_or("Missing rewrite output descriptor")?;
+        task.active()?;
+        let stage = task.stage.as_ref().ok_or("Missing completed original stage")?;
+        let (result, result_digest) = stage.result.as_ref().ok_or("Missing completed original result")?;
+        let result_path = ordinary_rewrite_result_relative(stage.stage.attempt());
+        let (relative, bytes, sha256) = if index == 0 { (result_path.as_str(), result.len() as u64, *result_digest) }
+            else { let file = stage.stage.outputs().get(index - 1).ok_or("Absent rewrite output")?;
+                (file.relative(), file.size(), file.sha256()) };
+        if relative.len() > MAX_PATH { return Err("Original rewrite output path exceeds its bound".into()); }
+        let mut path = [0; MAX_PATH]; path[..relative.len()].copy_from_slice(relative.as_bytes());
+        *output = LanceCOrdinaryRewriteOutput { path_len: relative.len(), path, bytes, sha256 }; Ok(0)
+    })
+}
+#[no_mangle]
+pub(crate) unsafe extern "C" fn lance_ffi_ordinary_rewrite_read(task: *const LanceCOrdinaryRewriteTask,
+        index: usize, offset: u64, destination: *mut u8, count: usize) -> i32 {
+    ffi(-1, || {
+        let task = unsafe { task.as_ref() }.ok_or("Missing original rewrite owner")?;
+        task.active()?;
+        if destination.is_null() || count == 0 || count > OUTPUT_CHUNK { return Err("Invalid bounded rewrite output range".into()); }
+        let stage = task.stage.as_ref().ok_or("Missing completed original stage")?;
+        let (result, _) = stage.result.as_ref().ok_or("Missing completed original result")?;
+        let end = offset.checked_add(count as u64).ok_or("Rewrite range overflow")?;
+        let output = unsafe { std::slice::from_raw_parts_mut(destination, count) };
+        if index == 0 {
+            let start = usize::try_from(offset).map_err(|_| "Rewrite offset overflow")?;
+            let end = usize::try_from(end).map_err(|_| "Rewrite range overflow")?;
+            output.copy_from_slice(result.get(start..end).ok_or("Rewrite range exceeds result")?);
+        } else {
+            let file = stage.stage.outputs().get(index - 1).ok_or("Absent rewrite output")?;
+            let bytes = task.runtime.block_on(async {
+                let mut chunks = file.range_chunks(offset..end).await.map_err(|error| error.to_string())?;
+                let bytes = chunks.try_next().await.map_err(|error| error.to_string())?.ok_or("Absent rewrite output bytes")?;
+                if bytes.len() != count || chunks.try_next().await.map_err(|error| error.to_string())?.is_some() {
+                    return Err("Original rewrite returned different range extent".to_owned());
+                }
+                Ok(bytes)
+            })?;
+            output.copy_from_slice(&bytes);
+        }
+        task.active()?; Ok(0)
+    })
+}
+
+// All calls serialized by the original host. Failed retirement retains the
+// original pointer for retry; successful close is SDK join only, not V249 drain.
+#[no_mangle]
+pub(crate) unsafe extern "C" fn lance_ffi_ordinary_rewrite_close(task: *mut LanceCOrdinaryRewriteTask) -> i32 {
+    ffi(-1, || {
+        let owner = unsafe { task.as_mut() }.ok_or("Missing original rewrite owner")?;
+        if let Some(stage) = owner.stage.as_mut() { stage.stage.retire().map_err(|error| error.to_string())?; }
+        owner.stage = None;
+        owner.runtime.block_on(owner.joined.close()).map_err(|error| error.to_string())?;
+        drop(unsafe { Box::from_raw(task) }); Ok(0)
+    })
+}

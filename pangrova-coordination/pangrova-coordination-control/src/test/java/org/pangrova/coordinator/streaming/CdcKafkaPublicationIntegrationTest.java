@@ -25,6 +25,11 @@ class CdcKafkaPublicationIntegrationTest extends ContainerTestBase {
     @TempDir Path warehouse;
 
     @Test
+    void observesOfficialTypedSourceDeclarationsWithoutQualifyingMultiPartitionPublication() throws Exception {
+        CdcDeclaredSourceObservationFixture.verify(KAFKA.getBootstrapServers());
+    }
+
+    @Test
     void officialKafkaTransactionAcrossPartitionsPublishesPaimonAndRecoversDurableCheckpoint() throws Exception {
         CdcTypedJsonPublicationIntegrationTest.verifyPaimonKafkaPublication(
                 (PGSimpleDataSource) MigratedPostgres.create(), warehouse, KAFKA.getBootstrapServers());

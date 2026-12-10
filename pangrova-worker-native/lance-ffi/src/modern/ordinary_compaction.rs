@@ -61,6 +61,10 @@ impl OrdinaryRewriteObject {
 
     /// The caller must check the complete bytes and destination's independent
     /// receipt before joining the final publication. No full-file allocation.
+    pub(crate) async fn range_chunks(&self, range: std::ops::Range<u64>)
+            -> Result<BoxStream<'static, object_store::Result<bytes::Bytes>>> {
+        Ok(self.local.stream_range(range, TRANSFER_CHUNK).await?)
+    }
     pub(crate) async fn chunks(&self) -> Result<BoxStream<'static, object_store::Result<bytes::Bytes>>> {
         Ok(self.local.stream_range(0..self.local.size(), TRANSFER_CHUNK).await?)
     }

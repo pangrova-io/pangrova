@@ -321,6 +321,65 @@ int32_t lance_ffi_selected_partition_next(LanceCSelectedPartition* reader,
 // Release this cursor only, not the governing task or sibling cursor.
 void lance_ffi_selected_partition_close(LanceCSelectedPartition* reader);
 
+// Private ordinary maintenance role of the same official ABI22 candidate.
+// Host holds complete original accepted source receipts, canonical plan and
+// V249 attempt authority, resource grants and actual retirement. No public
+// COMPACT admission, provider mutation, publication or terminal receipt.
+typedef struct LanceCOrdinaryRewriteTask LanceCOrdinaryRewriteTask;
+typedef struct LanceCRewriteBytes {
+  const uint8_t* data;
+  size_t len;
+} LanceCRewriteBytes;
+typedef struct LanceCOrdinaryRewriteProfile {
+  uint64_t target_rows, rows_per_group, max_file_bytes, min_file_bytes, batch_rows;
+  uint64_t io_buffer_bytes, data_cache_bytes, max_source_fragments, max_source_rows, max_source_bytes;
+  uint32_t deletion_threshold_bits;
+} LanceCOrdinaryRewriteProfile;
+typedef struct LanceCOrdinaryRewriteGroup {
+  uint8_t plan_sha256[32], sdk_task_sha256[32], input_inventory_sha256[32];
+  uint64_t ordinal, input_files, input_bytes, physical_rows;
+} LanceCOrdinaryRewriteGroup;
+#define PANGROVA_LANCE_ORDINARY_REWRITE_MAX_PATH 2048
+#define PANGROVA_LANCE_ORDINARY_REWRITE_CHUNK_BYTES (64 * 1024)
+typedef struct LanceCOrdinaryRewriteOutput {
+  size_t path_len;
+  uint8_t path[PANGROVA_LANCE_ORDINARY_REWRITE_MAX_PATH];
+  uint64_t bytes;
+  uint8_t sha256[32];
+} LanceCOrdinaryRewriteOutput;
+// Canonical AcceptedSourceSnapshotRef + separate manifest-first original
+// LanceReadObjectReceipt array ordered by relative key; the complete data
+// membership digest is supplied by the existing original catalog authority.
+// Each transferred owner slot is cleared, even on failed open. Source and
+// options remain pinned for this handle. Calls serialized by the host.
+LanceCOrdinaryRewriteTask* lance_ffi_ordinary_rewrite_open(
+    const LanceCRewriteBytes* accepted, const LanceCRewriteBytes* receipts, size_t count,
+    const uint8_t* complete_digest, LanceCJoinedReadOwner* owners,
+    const LanceCOrdinaryRewriteProfile* profile, uint64_t deadline_epoch_ms,
+    uint64_t row_bound, uint64_t metadata_bytes, uint64_t decoded_bytes);
+int32_t lance_ffi_ordinary_rewrite_group_count(const LanceCOrdinaryRewriteTask* task, size_t* output);
+int32_t lance_ffi_ordinary_rewrite_group(const LanceCOrdinaryRewriteTask* task, size_t ordinal,
+    LanceCOrdinaryRewriteGroup* output);
+// The separately frozen original group and attempt UUID (16 bytes) must be
+// from the existing V249 task; spill directory is the original owned scope.
+// One stage per handle. No destination receipt is conveyed here.
+int32_t lance_ffi_ordinary_rewrite_stage(LanceCOrdinaryRewriteTask* task,
+    const LanceCOrdinaryRewriteGroup* original_group, const uint8_t* attempt,
+    const char* spill_root, size_t output_files, uint64_t output_bytes);
+int32_t lance_ffi_ordinary_rewrite_output_count(const LanceCOrdinaryRewriteTask* task, size_t* output);
+// Ordinal zero is portable official SDK metadata; remaining outputs are
+// actual generated data. All must be reserved and verified by original V306
+// before durable settlement. Path is a source-relative name, never a grant.
+int32_t lance_ffi_ordinary_rewrite_output(const LanceCOrdinaryRewriteTask* task, size_t index,
+    LanceCOrdinaryRewriteOutput* output);
+// Bounded synchronous read of closed stage output; caller discards all
+// output bytes on failure. No transfer may outlive the original handle.
+int32_t lance_ffi_ordinary_rewrite_read(const LanceCOrdinaryRewriteTask* task, size_t index,
+    uint64_t offset, uint8_t* destination, size_t count);
+// Failed close retains original handle for retry. Successful close is
+// SDK-local join only; outer host task must still retire actual resources.
+int32_t lance_ffi_ordinary_rewrite_close(LanceCOrdinaryRewriteTask* task);
+
 typedef enum LanceCStatStatus {
   LANCE_C_STAT_OK = 0,
   LANCE_C_STAT_TRANSPORT = -1,

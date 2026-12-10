@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import org.pangrova.streaming.api.cdc.CdcEnvelope;
+import org.pangrova.streaming.api.cdc.CdcDeclaredSourceEvidence;
 import org.pangrova.streaming.api.cdc.CdcDecodedRecord;
 import org.pangrova.streaming.api.source.SourceRecord;
 import org.pangrova.streaming.format.json.SourceEventTime;
@@ -49,6 +50,11 @@ public final class DebeziumJsonConverter implements CdcRecordConverter {
     @Override
     public String formatId() {
         return FORMAT_ID;
+    }
+
+    @Override
+    public CdcDeclaredSourceEvidence observeDeclaredSourceEvidence(SourceRecord record) {
+        return DebeziumDeclaredSourceEvidence.observe(objectMapper, record);
     }
 
     @Override

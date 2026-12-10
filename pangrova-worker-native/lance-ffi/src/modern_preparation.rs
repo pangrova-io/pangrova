@@ -1642,6 +1642,44 @@ mod tests {
             };
             let plan = source.plan_ordinary_compaction(&options).await.unwrap();
             assert!(plan.task_count() > 1);
+            // Capture the actual complete official SDK source for the independently
+            // linked C++ role consumer. The test-only provider callback supplies
+            // immutable versions and ordinary local bytes; no native cloud qualification.
+            if let Some(root) = std::env::var_os("PANGROVA_LANCE_MANAGED_ABI_FIXTURE_ROOT") {
+                use futures::TryStreamExt;
+                let export = std::path::PathBuf::from(root).join("ordinary-rewrite");
+                std::fs::create_dir_all(&export).unwrap();
+                const ROOT: &str = "s3://bucket/warehouse/table.lance";
+                const SCOPE: [u8; 32] = [0x56, 0xaa, 0xf9, 0x5b, 0x68, 0x11, 0xe8, 0x3b,
+                    0x88, 0xdb, 0xb1, 0xda, 0xd2, 0x73, 0xdc, 0xa2, 0x9b, 0x8f, 0x86, 0x58,
+                    0x25, 0xea, 0x43, 0x3b, 0xe3, 0x04, 0x9c, 0x6b, 0x9a, 0x46, 0x80, 0x4c];
+                let mut accepted = deleted.clone();
+                accepted.dataset_uri = ROOT.to_owned();
+                accepted.exact_revision_scope_sha256 = SCOPE.to_vec();
+                let mut data = managed_manifest_facts(&base).unwrap().data_objects.into_iter().collect::<Vec<_>>();
+                data.sort();
+                let paths = std::iter::once(accepted.manifest_relative_path.clone()).chain(data);
+                let mut receipts = Vec::new();
+                for (index, relative) in paths.enumerate() {
+                    let object = exact(relative.clone()).await;
+                    let mut chunks = object.stream_range(0..object.size(), 64 * 1024).await.unwrap();
+                    let mut bytes = Vec::new();
+                    while let Some(chunk) = chunks.try_next().await.unwrap() { bytes.extend_from_slice(&chunk); }
+                    let receipt = wire::LanceReadObjectReceipt { relative_path: relative.clone(),
+                        revision: Some(wire::ExactObjectRevisionRef {
+                            provider: wire::exact_object_revision_ref::Provider::S3 as i32,
+                            scope_sha256: SCOPE.to_vec(), object_key: format!("warehouse/table.lance/{relative}"),
+                            version_id: "local-fixture-1".to_owned(), size_bytes: Some(object.size()),
+                        }), content_sha256: Some(checksum(Sha256::digest(&bytes).to_vec())) };
+                    std::fs::write(export.join(format!("receipt-{index}.pb")), receipt.encode_to_vec()).unwrap();
+                    std::fs::write(export.join(format!("member-{index}.bin")), &bytes).unwrap();
+                    receipts.push(receipt);
+                }
+                std::fs::write(export.join("accepted.pb"), accepted.encode_to_vec()).unwrap();
+                std::fs::write(export.join("member-count.txt"), format!("{}\n", receipts.len())).unwrap();
+                std::fs::write(export.join("complete.sha256"), crate::managed_reference::lance_object_membership_digest(
+                    ROOT, &SCOPE, &receipts[1..]).unwrap()).unwrap();
+            }
             let original_descriptor = plan.descriptor().clone();
             assert_eq!(original_descriptor.source_version, deleted.version);
             assert_eq!(original_descriptor.source_manifest_sha256.as_slice(),

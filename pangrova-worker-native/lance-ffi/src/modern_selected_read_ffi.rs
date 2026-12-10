@@ -6,6 +6,7 @@ use arrow_array::ffi::FFI_ArrowArray;
 use arrow_schema::ffi::FFI_ArrowSchema;
 use object_store::path::Path;
 use prost::Message;
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 use tokio::runtime::Runtime;
 
@@ -17,7 +18,8 @@ use crate::{
     joined_owner::{native_owner::{take_joined_source, LanceCJoinedReadOwner},
         JoinedReadTask, JOINED_RANGE_BYTES},
     managed_reference::{exact_digest32 as digest32, exact_managed_root, original_managed_object as original_object,
-        require_original_manifest, OriginalManagedObject as OriginalObject, remaining_commit_time},
+        require_original_manifest, OriginalManagedObject as OriginalObject, remaining_commit_time,
+        lance_object_membership_digest as membership_digest},
     modern_read::{JoinedPartitionReader, ReadMembership, SnapshotReadInput,
         SnapshotReadSession, MAX_DECODED_BYTES, MAX_FIELDS, MAX_PARTITION_REQUIREMENTS},
     modern_read_ffi::{ffi, runtime},
@@ -91,32 +93,6 @@ pub(crate) unsafe extern "C" fn lance_ffi_selected_read_task_close(
         task.runtime.block_on(task.task.close()).map_err(|error| error.to_string())?;
         Ok(0)
     })
-}
-
-fn framed(digest: &mut Sha256, value: &[u8]) {
-    // The caller bounds every field to well below the original u32 framing limit.
-    digest.update((value.len() as u32).to_be_bytes());
-    digest.update(value);
-}
-
-// Same bounded, unsigned ASCII/UTF-8 ordered receipt framing as the original
-// catalog object membership commitment. This recomputes only the selected set,
-// never substitutes it for the original complete publication seal.
-fn membership_digest(root_uri: &str, scope: &[u8], objects: &[LanceReadObjectReceipt]) -> Result<[u8; 32]> {
-    let mut digest = Sha256::new();
-    framed(&mut digest, b"pangrova-catalog-object-members-v1");
-    let namespace = scope.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
-    framed(&mut digest, namespace.as_bytes());
-    framed(&mut digest, root_uri.as_bytes());
-    for receipt in objects {
-        let revision = receipt.revision.as_ref().ok_or("Selected object lacks its original revision")?;
-        let uri = format!("{root_uri}/{}", receipt.relative_path);
-        framed(&mut digest, uri.as_bytes());
-        framed(&mut digest, revision.version_id.as_bytes());
-        digest.update(revision.size_bytes.ok_or("Selected object lacks its original extent")?.to_be_bytes());
-        digest.update(digest32(receipt.content_sha256.as_ref())?);
-    }
-    Ok(digest.finalize().into())
 }
 
 fn require_projection(projection: &[String]) -> Result<()> {
