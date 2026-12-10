@@ -25,6 +25,19 @@ final class JdbcIcebergCompactionAdmissions {
             bind(insert, fingerprint, admission);
             insert.executeUpdate();
         }
+        return readRecorded(c, admission, fingerprint);
+    }
+
+    /** Read only: a projected Worker group must retain the same original admission timestamp. */
+    static void requireRecorded(Connection c, IcebergCompactionAdmission.Recorded original) throws SQLException {
+        if (c.getAutoCommit() || !readRecorded(c, original.admission(), original.admission().plan().fingerprint())
+                .equals(original)) {
+            throw new IllegalStateException("Original Iceberg compaction admission differs on projection");
+        }
+    }
+
+    private static IcebergCompactionAdmission.Recorded readRecorded(Connection c,
+            IcebergCompactionAdmission admission, String fingerprint) throws SQLException {
         // Reopen only the same input. An original run can never be reused for a different observed parent.
         try (var read = c.prepareStatement("""
                 SELECT admitted_at FROM iceberg_compaction_admissions

@@ -8,6 +8,8 @@ import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.serialization.ByteArraySerializer;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.streaming.api.cdc.CdcEnvelope;
+import org.pangrova.streaming.api.cdc.CdcDeclaredSourceEvidence.TransportKey;
 import org.pangrova.streaming.api.cdc.CdcDeclaredSourceEvidence.KeyField;
 import org.pangrova.streaming.api.enums.CdcSourceScalarType;
 import org.pangrova.streaming.api.cdc.CdcDeclaredSourceEvidence.TransactionPosition;
@@ -41,7 +43,14 @@ final class CdcDeclaredSourceObservationFixture {
 
     private record Produced(Map<Position, Change> records, Map<Long, Integer> keyOwners) {}
 
+    record ObservedChange(int sourcePartition, long offset, TransportKey key, CdcEnvelope envelope) { }
+
     static void verify(String bootstrap) throws Exception {
+        observe(bootstrap);
+    }
+
+    static List<ObservedChange> observe(String bootstrap) throws Exception {
+        var observed = new ArrayList<ObservedChange>();
         String topic = "cdc-declared-observation-" + UUID.randomUUID();
         var changes = changes();
         try (var admin = AdminClient.create(Map.of("bootstrap.servers", bootstrap))) {
@@ -99,6 +108,8 @@ final class CdcDeclaredSourceObservationFixture {
                     Integer previous = observedKeys.putIfAbsent(expected.id(), record.partition());
                     assertThat(previous == null || previous == record.partition()).isTrue();
                     assertThat(converter.decode(record)).isEqualTo(original);
+                    observed.add(new ObservedChange(record.partition(), record.offset(), key,
+                            original.envelopes().get(0)));
                 }
                 // Positive traversal advances the exact bounded observation past committed control offsets.
                 reader.traversedPositions(starts.keySet()).forEach((key, position) -> {
@@ -113,6 +124,7 @@ final class CdcDeclaredSourceObservationFixture {
             assertThat(reader.exactInventory().orElseThrow().sameMembership(inventory)).isTrue();
             // This observer has neither staged nor published a target, nor acknowledged any offsets.
         }
+        return List.copyOf(observed);
     }
 
     private static Produced produce(String bootstrap, String topic, List<Change> changes) throws Exception {

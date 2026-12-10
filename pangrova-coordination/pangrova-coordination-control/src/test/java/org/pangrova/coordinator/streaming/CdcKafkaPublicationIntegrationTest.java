@@ -25,6 +25,11 @@ class CdcKafkaPublicationIntegrationTest extends ContainerTestBase {
     @TempDir Path warehouse;
 
     @Test
+    void observesActualTargetKeysAndSdkOwnersWithoutQualifyingMultiPartitionPublication() throws Exception {
+        CdcTargetOwnershipObservationFixture.verify(warehouse, KAFKA.getBootstrapServers());
+    }
+
+    @Test
     void observesOfficialTypedSourceDeclarationsWithoutQualifyingMultiPartitionPublication() throws Exception {
         CdcDeclaredSourceObservationFixture.verify(KAFKA.getBootstrapServers());
     }

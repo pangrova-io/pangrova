@@ -2,6 +2,7 @@ package org.pangrova.persistence.catalog.postgresql.source;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.RetainedIcebergSnapshot;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceTableKey;
@@ -10,9 +11,16 @@ import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CatalogWriteObjectReservation;
 import org.pangrova.protocol.catalog.IcebergCatalogPublication;
+import org.pangrova.protocol.catalog.IcebergCompactionAdmission;
+import org.pangrova.protocol.catalog.CompactionStageRequest;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
 
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.HashSet;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.UUID;
@@ -86,6 +94,69 @@ public final class JdbcIcebergRetainedSnapshots {
         }
         var result = load(c, declaration, key.tenant(), controlTable, tableUuid, selected.orElse(head));
         return Optional.of(new Selection(declaration, result));
+    }
+
+    /**
+     * Existing host-internal admission only, after the trusted official SDK decoder has verified
+     * the original canonical group. No arbitrary Worker/client path API is supplied here.
+     * This first projection avoids rescanning the original retained inventory for each group.
+     */
+    static Map<String, CatalogObjectMembership.Receipt> projectCompactionGroup(Connection c,
+            IcebergCompactionAdmission.Recorded recorded, CompactionStageRequest request, ExecutionAnchor owner,
+            List<CatalogObjectMembership.Required> sdkGroup) throws SQLException {
+        var admission = recorded.admission();
+        var parent = admission.parent();
+        var original = parent.plan();
+        var plan = request.attempt().plan();
+        if (c.getAutoCommit() || !request.deployment().equals(original.deployment())
+                || !request.key().equals(new SourceTableKey(original.tenant(),
+                        new SchemaTableName(original.schema(), original.table())))
+                || !request.principal().equals(admission.principal()) || !plan.run().equals(admission.run())
+                || !"ICEBERG".equals(plan.table().format())
+                || !original.tableUuid().toString().equals(plan.table().formatTableUuid())
+                || !original.scope().tableRoot().equals(plan.table().location())) {
+            throw new IllegalArgumentException("Iceberg projected group differs from its original recorded admission");
+        }
+        var exact = exactGroupMembers(parent, request, sdkGroup);
+        JdbcCatalogWriteGuard.requireCatalog(c, request.key().tenant(), request.deployment());
+        var declaration = JdbcCatalogWriteGuard.currentDeclaration(c, request.deployment());
+        request.requireDeployment(declaration);
+        JdbcCatalogMaintenanceFence.requireWorkerCurrent(c, request.deployment(), request.key(),
+                request.principal(), plan, owner);
+        JdbcIcebergCompactionAdmissions.requireRecorded(c, recorded);
+        JdbcMaintenanceObjectSlots.requireOriginalIssuance(c, request);
+        JdbcIcebergCatalogPublication.sameCatalog(c, declaration);
+        JdbcIcebergCatalogPublication.requireProjectedParentPointer(c, original, parent.metadataUri());
+        var accepted = JdbcIcebergCatalogPublication.accepted(c, original.fingerprint());
+        if (accepted == null || accepted.snapshot() != parent.snapshot() || accepted.sequence() != parent.sequence()
+                || !accepted.uri().equals(parent.metadataUri()) || accepted.count() != parent.members().size()
+                || !Sha256Digests.equalSha256(accepted.membershipDigest(), parent.digest())) {
+            throw new IllegalStateException("Original accepted Iceberg parent differs on projection");
+        }
+        return JdbcIcebergCatalogPublication.projectRetained(c, original, accepted, exact);
+    }
+
+    private static List<CatalogObjectMembership.Required> exactGroupMembers(IcebergCatalogPublication.Retained parent,
+            CompactionStageRequest request, List<CatalogObjectMembership.Required> sdkGroup) {
+        var group = request.attempt().group();
+        if (sdkGroup.size() != group.inputFiles()) {
+            throw new IllegalArgumentException("Iceberg SDK projection differs from its original group count");
+        }
+        var seen = new HashSet<String>();
+        long bytes = 0;
+        var exact = new ArrayList<CatalogObjectMembership.Required>(sdkGroup.size() + 1);
+        for (var input : sdkGroup) {
+            if (input.expectedBytes() <= 0 || input.uri().equals(parent.metadataUri()) || !seen.add(input.uri())) {
+                throw new IllegalArgumentException("Invalid original Iceberg SDK group member");
+            }
+            bytes = Math.addExact(bytes, input.expectedBytes());
+            exact.add(input);
+        }
+        if (bytes != group.inputBytes()) {
+            throw new IllegalArgumentException("Iceberg SDK projection differs from its original group bytes");
+        }
+        exact.add(new CatalogObjectMembership.Required(parent.metadataUri(), -1));
+        return List.copyOf(exact);
     }
 
     static boolean lockForRewrite(Connection c, SourceCatalogDeployment deployment, SourceTableKey key)

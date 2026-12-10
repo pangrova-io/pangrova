@@ -3,6 +3,7 @@ package org.pangrova.persistence.catalog.postgresql.source;
 import org.pangrova.persistence.catalog.postgresql.source.exception.RetainedReadFailure;
 import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.text.Utf8Order;
 import org.pangrova.connector.api.commit.NativeWriteFinalization;
 import org.pangrova.connector.api.enums.NativeWriteCommitOutcome;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
@@ -203,6 +204,61 @@ final class JdbcIcebergCatalogPublication {
                 || !Sha256Digests.equalSha256(seal.digest(p.scope()), accepted.membershipDigest())
                 || !inventory.rows.containsKey(accepted.uri())) {
             throw new IllegalStateException("Retained Iceberg parent membership differs");
+        }
+    }
+
+    /** Point projection of an already-authorized original publication; never a new membership or grant. */
+    static Map<String, Receipt> projectRetained(Connection c, CatalogWriteObjectReservation.Plan p,
+            Accepted accepted, List<CatalogObjectMembership.Required> exact) throws SQLException {
+        if (c.getAutoCommit() || exact.isEmpty() || exact.size() > MAX_OBJECTS
+                || !p.fingerprint().equals(accepted.fingerprint()) || exact.size() > accepted.count()) {
+            throw new IllegalArgumentException("Invalid retained Iceberg point projection");
+        }
+        var selected = exact.stream().sorted(java.util.Comparator.comparing(CatalogObjectMembership.Required::uri,
+                Utf8Order::compareUnsigned)).toList();
+        var paths = selected.stream().map(CatalogObjectMembership.Required::uri).toArray(String[]::new);
+        var inventory = new Inventory(p);
+        var pathArray = c.createArrayOf("text", paths);
+        try (var read = c.prepareStatement("""
+                SELECT s.* FROM unnest(?::text[]) wanted(uri)
+                JOIN write_commit_reserved_objects s ON s.provider=? AND md5(s.uri)=md5(wanted.uri)
+                  AND s.uri=wanted.uri
+                JOIN iceberg_catalog_publication_members m ON m.reservation=s.reservation AND m.fingerprint=?
+                ORDER BY convert_to(s.uri,'UTF8')
+                """)) {
+            read.setArray(1, pathArray);
+            read.setString(2, p.provider().name());
+            read.setString(3, accepted.fingerprint());
+            try (var rows = read.executeQuery()) {
+                while (rows.next()) inventory.add(retainedMember(rows, p));
+            }
+        } finally {
+            pathArray.free();
+        }
+        var receipts = inventory.receipts();
+        var ordered = selected.stream().map(item -> {
+            var receipt = receipts.get(item.uri());
+            if (receipt == null) throw new IllegalStateException("Missing original Iceberg projected member");
+            return receipt;
+        }).toList();
+        CatalogObjectMembership.verify(p.scope(), selected.iterator(), ordered.iterator());
+        return receipts;
+    }
+
+    /** Original active SDK pointer must be held on the same transaction; concurrent readers share the lock. */
+    static void requireProjectedParentPointer(Connection c, CatalogWriteObjectReservation.Plan p, String metadataUri)
+            throws SQLException {
+        try (var read = c.prepareStatement("""
+                SELECT metadata_location FROM iceberg_tables
+                WHERE catalog_name=? AND table_namespace=? AND table_name=?
+                AND (iceberg_type='TABLE' OR iceberg_type IS NULL) FOR SHARE
+                """)) {
+            address(read, p, 1);
+            try (var row = read.executeQuery()) {
+                if (!row.next() || !metadataUri.equals(row.getString(1)) || row.next()) {
+                    throw new IllegalStateException("Original accepted Iceberg parent pointer differs");
+                }
+            }
         }
     }
 
