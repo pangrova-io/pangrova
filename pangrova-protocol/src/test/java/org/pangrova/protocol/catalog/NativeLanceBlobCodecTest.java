@@ -35,6 +35,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class NativeLanceBlobCodecTest {
     /** Ordinary small media-cell fixture; actual SDK observations are separately tested in Native. */
@@ -148,6 +149,21 @@ class NativeLanceBlobCodecTest {
         NativeLanceBlobCodec.requireResult(read.toBuilder().setOriginalPlan(empty).setRangeOffset(0)
                         .setRangeLength(0).build(), page.toBuilder().setBlobSize(0).clearData().setEof(true)
                         .setPlanSha256(ProtocolChecksums.sha256(empty.toByteArray())).build());
+        // Native admits at most a bounded descriptor closure per joined read, so a cell outside that bound must
+        // be refused here instead of after a Worker round trip.
+        assertThatThrownBy(() -> NativeLanceBlobCodec.requireSelection(selection.toBuilder()
+                .addDescriptorObjects(originalPayload).addDescriptorObjects(originalPayload)
+                .addDescriptorObjects(originalPayload).build(), catalog))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("bounded Native descriptor closure");
+        assertThatThrownBy(() -> NativeLanceBlobCodec.requireSelection(
+                selection.toBuilder().clearDescriptorObjects().build(), catalog))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("bounded Native descriptor closure");
+        assertThatThrownBy(() -> NativeLanceBlobCodec.requireSelection(
+                selection.toBuilder().setCompleteDataObjects(0).build(), catalog))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("bounded Native descriptor closure");
     }
 
     private static CatalogObjectMembership.ExactReceipt receipt(CatalogObjectMembership.Scope scope,

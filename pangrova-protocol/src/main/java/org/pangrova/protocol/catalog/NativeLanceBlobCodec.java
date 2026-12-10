@@ -27,6 +27,9 @@ public final class NativeLanceBlobCodec {
     public static final long MAX_DECODED_BYTES = 64L * 1024 * 1024;
     public static final long MAX_OBJECT_READ_BYTES = 128L * 1024 * 1024;
     public static final int MAX_RANGE_BYTES = 4 * 1024 * 1024;
+    // Mirror of the Native joined-read admission bound in lance-ffi/src/modern_blob_ffi.rs. Raising one
+    // side without the other admits a cell here that the Worker can only reject after its round trip.
+    public static final int MAX_DESCRIPTOR_OBJECTS = 3;
 
     private NativeLanceBlobCodec() {}
 
@@ -76,6 +79,11 @@ public final class NativeLanceBlobCodec {
     /** The semantic schema is a separate admitted expectation; it never substitutes for physical identity. */
     public static AcceptedSourceSnapshot requireSelection(LanceBlobSelection selection,
             CatalogExecutionBinding catalog) {
+        if (selection.getDescriptorObjectsCount() == 0
+                || selection.getDescriptorObjectsCount() > MAX_DESCRIPTOR_OBJECTS
+                || selection.getCompleteDataObjects() < selection.getDescriptorObjectsCount()) {
+            throw new IllegalArgumentException("Blob cell differs from the bounded Native descriptor closure");
+        }
         if (!selection.getUnknownFields().asMap().isEmpty() || !selection.hasAcceptedSnapshot()
                 || !selection.hasManifest() || selection.getPartitionId() < 0
                 || selection.getPartitionId() >= NativeDatasetReadReceiptPort.PARTITION_ID_LIMIT
