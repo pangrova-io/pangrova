@@ -6,6 +6,8 @@ import org.pangrova.coordinator.maintenance.GcCoordinatorReport.DomainObservatio
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.EnumMap;
 import java.util.List;
@@ -18,17 +20,21 @@ import org.pangrova.coordinator.maintenance.enums.DomainStatus;
 import org.pangrova.coordinator.maintenance.enums.GcDomain;
 
 /**
- * Unified physical garbage-collection coordinator.
+ * Runs one coordinated physical garbage-collection pass over registered domains.
  *
- * <p>Single entry point for all GC operations across index files, materialization
- * generations, FILE entries, and snapshots. The coordinator controls
- * scheduling and aggregates per-domain observations. Each domain owns
- * its resource eligibility and physical deletion rules.</p>
+ * <p>The coordinator owns exactly two things: the retention promised to each
+ * scheduled domain, and the per-domain observation that keeps a skipped, deferred,
+ * failed and completed domain distinguishable in the report. Eligibility rules and
+ * physical deletion stay inside the domain. That is why an executor whose own minimum
+ * retention is shorter than the promised retention is not run at all: it would collect
+ * resources this deployment still guarantees to keep.</p>
  *
- * <p>Each registered {@link PhysicalGcExecutor} owns one resource domain. The
- * coordinator builds an {@link ExactGcContext} and calls each executor
- * in domain priority order. A failure in one domain does not prevent other
- * domains from running; the coordinator logs and continues.</p>
+ * <p>Scheduling is deliberately not owned here. Index collection runs on the index GC's
+ * own scheduler gated by {@link MaintenanceLeaderElection}, while materialization
+ * collection is driven by the maintenance tick under the HA election. Those two
+ * leadership authorities are not interchangeable, so this class must not become the sole
+ * scheduler before they are unified; doing so would let a Coordinator that holds one lease
+ * collect resources while the other lease holder is still deciding about them.</p>
  */
 public final class UnifiedGcCoordinator implements AutoCloseable {
 
@@ -37,20 +43,23 @@ public final class UnifiedGcCoordinator implements AutoCloseable {
     private final Map<GcDomain, PhysicalGcExecutor> executors;
     private final MaintenanceLeaderElection leaderElection;
     private final GcCoordinatorSettings settings;
+    private final Clock clock;
     private final AtomicBoolean running = new AtomicBoolean();
 
     /**
-     * Creates the coordinator with domain executors and leader gate.
+     * Creates the coordinator with domain executors, leader gate and policy settings.
      *
      * @param executors       GC executors keyed by domain
      * @param leaderElection  maintenance leader election
      * @param settings        coordinator policy settings
+     * @param clock           reference clock for every retention floor in a cycle
      */
     public UnifiedGcCoordinator(List<PhysicalGcExecutor> executors,
-            MaintenanceLeaderElection leaderElection, GcCoordinatorSettings settings) {
+            MaintenanceLeaderElection leaderElection, GcCoordinatorSettings settings, Clock clock) {
         Objects.requireNonNull(executors, "executors");
         Objects.requireNonNull(leaderElection, "leaderElection");
         Objects.requireNonNull(settings, "settings");
+        this.clock = Objects.requireNonNull(clock, "clock");
         this.executors = new EnumMap<>(GcDomain.class);
         for (PhysicalGcExecutor executor : executors) {
             if (this.executors.put(executor.domain(), executor) != null) {
@@ -60,6 +69,8 @@ public final class UnifiedGcCoordinator implements AutoCloseable {
         }
         this.leaderElection = leaderElection;
         this.settings = settings;
+        LOG.info("event=gc_coordinator_registered domains={} scheduledDomains={} retentionByDomain={}",
+                this.executors.keySet(), settings.domainPriority(), settings.retentionByDomain());
     }
 
     /**
@@ -71,7 +82,7 @@ public final class UnifiedGcCoordinator implements AutoCloseable {
      * @return aggregate report of the cycle
      */
     public GcCoordinatorReport runOnce() {
-        Instant startedAt = Instant.now();
+        Instant startedAt = clock.instant();
         if (!leaderElection.tryAcquireOrRenew()) {
             LOG.debug("event=gc_coordinator_skipped reason=not_leader");
             return new GcCoordinatorReport(initialObservations(), startedAt, startedAt);
@@ -90,8 +101,6 @@ public final class UnifiedGcCoordinator implements AutoCloseable {
     private GcCoordinatorReport runCycle(Instant startedAt) {
         String cycleId = "gc-" + UUID.randomUUID();
         OptionalLong epoch = leaderElection.verifiedHeldEpoch();
-        Instant cutoff = startedAt.minus(settings.retention());
-        ExactGcContext context = new ExactGcContext(cutoff, epoch, cycleId);
 
         Map<GcDomain, DomainObservation> observations = initialObservations();
         for (GcDomain domain : settings.domainPriority()) {
@@ -99,12 +108,20 @@ public final class UnifiedGcCoordinator implements AutoCloseable {
             if (executor == null) {
                 continue;
             }
+            Duration retention = settings.retentionFor(domain).orElseThrow();
+            if (executor.minimumRetention().compareTo(retention) < 0) {
+                observations.put(domain, DomainObservation.withoutResult(DomainStatus.DEFERRED_POLICY));
+                LOG.warn("event=gc_domain_deferred cycleId={} domain={} promisedRetention={}"
+                        + " domainMinimumRetention={} reason=domain_protection_below_promised_retention",
+                        cycleId, domain, retention, executor.minimumRetention());
+                continue;
+            }
             if (!leaderElection.tryAcquireOrRenew()) {
                 LOG.warn("event=gc_coordinator_leader_lost cycleId={}", cycleId);
                 break;
             }
             try {
-                var result = executor.collectExact(context);
+                var result = executor.collectExact(new ExactGcContext(startedAt.minus(retention), epoch, cycleId));
                 if (domain != GcDomain.INDEX && result.purged() != 0) {
                     throw new IllegalStateException("Only an index GC can report purged indexes");
                 }
@@ -120,7 +137,7 @@ public final class UnifiedGcCoordinator implements AutoCloseable {
             }
         }
 
-        GcCoordinatorReport report = new GcCoordinatorReport(observations, startedAt, Instant.now());
+        GcCoordinatorReport report = new GcCoordinatorReport(observations, startedAt, clock.instant());
         if (!report.isEmpty()) {
             LOG.info("event=gc_coordinator_completed cycleId={} total={} durationMs={}",
                     cycleId, report.totalReclaimed(), report.duration().toMillis());

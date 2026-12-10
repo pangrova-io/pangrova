@@ -2,13 +2,16 @@ package org.pangrova.coordinator.maintenance;
 
 import org.pangrova.coordinator.maintenance.enums.GcDomain;
 
+import java.time.Duration;
+
 /**
  * SPI for exact physical garbage collection of one resource domain.
  *
  * <p>Each implementation owns a single category of physical data (index files,
  * materialization generations, FILE entries, snapshots). The domain retains
- * ownership of its existing eligibility and physical deletion rules; the
- * cycle context describes the scheduling pass, not individual objects.</p>
+ * ownership of its eligibility and physical deletion rules, and it declares the
+ * shortest retention it will ever apply itself; the coordinator grants a floor but
+ * never loosens one.</p>
  *
  * <p>Implementations must be idempotent: a crash between the durable decision
  * and the physical delete must be safe to retry.</p>
@@ -19,6 +22,16 @@ public interface PhysicalGcExecutor {
      * Identifies the resource domain this executor owns.
      */
     GcDomain domain();
+
+    /**
+     * Returns the shortest retention this domain applies on its own.
+     *
+     * <p>A coordinator grant shorter than this would ask the domain to collect resources
+     * it still protects, so such a domain is declined rather than run.</p>
+     *
+     * @return positive minimum retention owned by the domain
+     */
+    Duration minimumRetention();
 
     /**
      * Runs one exact physical GC pass.
@@ -42,8 +55,4 @@ public interface PhysicalGcExecutor {
             }
         }
     }
-
-    /**
-     * Resource domains managed by the unified GC coordinator.
-     */
 }

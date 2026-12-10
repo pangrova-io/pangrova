@@ -94,10 +94,11 @@ public record GcCoordinatorReport(Map<GcDomain, DomainObservation> observations,
         return Duration.between(startedAt, finishedAt);
     }
 
-    /** True when no delegate reported collected work or a failure. */
+    /** True when no delegate reclaimed anything, failed, or was declined by policy. */
     public boolean isEmpty() {
         return totalReclaimed() == 0 && observations.values().stream().noneMatch(observation ->
                 observation.status() == DomainStatus.FAILED
+                        || observation.status() == DomainStatus.DEFERRED_POLICY
                         || observation.result().filter(result -> result.failed() > 0).isPresent());
     }
 }

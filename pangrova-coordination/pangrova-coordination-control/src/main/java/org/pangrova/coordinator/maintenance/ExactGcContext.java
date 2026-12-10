@@ -8,9 +8,11 @@ import java.util.OptionalLong;
  * Scheduling-cycle metadata passed to each {@link PhysicalGcExecutor}.
  *
  * <p>The fields identify the coordinated pass. Actual eligibility remains
- * owned by each resource domain.</p>
+ * owned by each resource domain, which may apply a stricter cutoff than the
+ * floor granted here but never a looser one; a domain that cannot meet the floor
+ * is declined by the coordinator instead of being run.</p>
  *
- * @param cutoff       only items strictly older than this instant are eligible
+ * @param cutoff       newest instant still protected: only items strictly older than it are eligible
  * @param leaderEpoch  durable fencing epoch of the current maintenance leader
  * @param cycleId      unique identifier for this GC cycle (for ledger correlation)
  */

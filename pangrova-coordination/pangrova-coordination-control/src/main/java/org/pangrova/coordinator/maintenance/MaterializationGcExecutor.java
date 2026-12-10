@@ -4,6 +4,7 @@ import org.pangrova.materialization.usecase.GcPolicy;
 import org.pangrova.materialization.usecase.GcReport;
 import org.pangrova.materialization.usecase.GenerationGarbageCollector;
 
+import java.time.Duration;
 import java.util.Objects;
 import org.pangrova.coordinator.maintenance.enums.GcDomain;
 
@@ -36,8 +37,18 @@ public final class MaterializationGcExecutor implements PhysicalGcExecutor {
         return GcDomain.MATERIALIZATION;
     }
 
+    /**
+     * Returns the retention of the wrapped {@link GcPolicy}: a generation settled for less
+     * than this stays protected no matter what the coordinator grants.
+     */
+    @Override
+    public Duration minimumRetention() {
+        return policy.retention();
+    }
+
     @Override
     public Result collectExact(ExactGcContext context) {
+        Objects.requireNonNull(context, "context");
         GcReport report = delegate.runOnce(policy);
         return new Result(report.collected(), 0, report.failed());
     }

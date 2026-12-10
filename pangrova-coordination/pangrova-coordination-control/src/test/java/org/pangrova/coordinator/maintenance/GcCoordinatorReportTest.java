@@ -131,26 +131,39 @@ class GcCoordinatorReportTest {
     @Test
     void settingsDefaultsAreValid() {
         var settings = GcCoordinatorSettings.defaults();
-        assertEquals(Duration.ofHours(1), settings.retention());
-        assertEquals(4, settings.domainPriority().size());
+        assertEquals(Duration.ofDays(1), settings.retentionFor(GcDomain.INDEX).orElseThrow());
+        assertEquals(Duration.ofDays(1), settings.retentionFor(GcDomain.MATERIALIZATION).orElseThrow());
+        assertTrue(settings.retentionFor(GcDomain.FILE).isEmpty());
+        // Only domains with a physical executor are scheduled; FILE and SNAPSHOT are extension points.
+        assertEquals(2, settings.domainPriority().size());
     }
 
     @Test
-    void settingsRejectsNegativeRetention() {
-        assertThrows(IllegalArgumentException.class, () ->
-                new GcCoordinatorSettings(Duration.ofSeconds(-1), List.of(GcDomain.INDEX)));
+    void settingsRejectsNonPositiveRetention() {
+        assertThrows(IllegalArgumentException.class, () -> new GcCoordinatorSettings(
+                java.util.Map.of(GcDomain.INDEX, Duration.ofSeconds(-1)), List.of(GcDomain.INDEX)));
+        assertThrows(IllegalArgumentException.class, () -> new GcCoordinatorSettings(
+                java.util.Map.of(GcDomain.INDEX, Duration.ZERO), List.of(GcDomain.INDEX)));
+    }
+
+    @Test
+    void settingsRejectsScheduledDomainWithoutRetention() {
+        assertThrows(IllegalArgumentException.class, () -> new GcCoordinatorSettings(
+                java.util.Map.of(GcDomain.INDEX, Duration.ofHours(1)),
+                List.of(GcDomain.INDEX, GcDomain.MATERIALIZATION)));
     }
 
     @Test
     void settingsRejectsEmptyDomainPriority() {
-        assertThrows(IllegalArgumentException.class, () ->
-                new GcCoordinatorSettings(Duration.ofHours(1), List.of()));
+        assertThrows(IllegalArgumentException.class, () -> new GcCoordinatorSettings(
+                java.util.Map.of(GcDomain.INDEX, Duration.ofHours(1)), List.of()));
     }
 
     @Test
     void settingsRejectsDuplicateDomains() {
-        assertThrows(IllegalArgumentException.class, () ->
-                new GcCoordinatorSettings(Duration.ofHours(1), List.of(GcDomain.INDEX, GcDomain.INDEX)));
+        assertThrows(IllegalArgumentException.class, () -> new GcCoordinatorSettings(
+                java.util.Map.of(GcDomain.INDEX, Duration.ofHours(1)),
+                List.of(GcDomain.INDEX, GcDomain.INDEX)));
     }
 
     @Test
