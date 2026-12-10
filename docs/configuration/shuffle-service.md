@@ -152,8 +152,9 @@ The service shares the Coordinator's authority database. Apply the metadata
 migrations, including `V120__execution_read_windows.sql`, before starting it.
 The metadata chain must land in the `public` schema: the independently owned
 Shuffle migrations and the service's own statements reference the fixed
-identities `public.execution_anchor` and `public.execution_read_window`, and
-startup fails when either is absent.
+identities `public.execution_anchor` and `public.execution_read_window`. The
+service checks both identities before it applies any of its own migrations and
+refuses to start, naming what is missing, when either is absent.
 This release initializes the Shuffle schema through `V12__uncertain_write_acknowledgements.sql`.
 Use an empty Shuffle schema and object prefix for the new deployment.
 Use the permissions required by the Shuffle schema and grant the service
