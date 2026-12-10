@@ -139,6 +139,24 @@ collecting all lines is unsupported. Consumers must also bound their own
 decoded-media buffers; the adapter cannot limit allocations made by other
 libraries or unbounded wrappers.
 
+If your published manifest identifies an uncompressed member by an exact FILE
+version, byte offset and length, let the decoder see only that member:
+
+```python
+import wave
+
+with files.open_seekable(version, start=offset, stop=offset + length) as member:
+    with wave.open(member, "rb") as audio:
+        audio.setpos(first_frame)
+        samples = audio.readframes(frame_count)  # keep decoded batches bounded
+```
+
+Here `tell() == 0` initially and `seek(0, 2) == length`. A cache miss never
+requests bytes from neighboring members. The enclosing object's version and
+original read authorization are still checked on every new window. Offsets
+must refer to physical bytes (not offsets inside a compressed stream). A
+valid byte interval alone does not prove a manifest's format or content digest.
+
 For sequential full-object transfer, use the bounded checkpoint loop above
 with one fresh grant per window. A decoder that requires a local OS file
 descriptor or a whole large object in memory is not compatible with this

@@ -663,16 +663,19 @@ class FileClient:
         with self.open_range(checkpoint.version, start=window[0], stop=window[1]) as chunks:
             yield chunks
 
-    def open_seekable(self, version: FileVersion, *, window_bytes: int = 1024 * 1024,
+    def open_seekable(self, version: FileVersion, *, start: int = 0, stop: int | None = None,
+                      window_bytes: int = 1024 * 1024,
                       max_read_bytes: int = _MAX_CHUNK_BYTES) -> SeekableFileReader:
         """Open a bounded, read-only binary file-like adapter for range-aware consumers.
 
+        The optional [start, stop) slice appears as a file beginning at offset
+        zero. Windows are bounded by the slice; this is not an access grant.
         Each new window uses the existing signed version-conditional range API.
         No URL, storage key or historical provider access is exposed. Consumers
         must close the reader and avoid unbounded buffering outside the SDK.
         """
         self._client._require_open()
-        return SeekableFileReader(self, version, window_bytes, max_read_bytes)
+        return SeekableFileReader(self, version, window_bytes, max_read_bytes, start=start, stop=stop)
 
     @staticmethod
     def _control_payload(grant: _Grant, body: dict) -> bytes:
@@ -835,15 +838,21 @@ class SeekableFileReader(io.RawIOBase):
     the caller must discard any partially modified readinto buffer.
     """
 
-    def __init__(self, files: FileClient, version: FileVersion, window_bytes: int, max_read_bytes: int):
+    def __init__(self, files: FileClient, version: FileVersion, window_bytes: int, max_read_bytes: int, *,
+                 start: int = 0, stop: int | None = None):
         super().__init__()
         if not isinstance(version, FileVersion):
             raise TypeError("An observed FileVersion is required")
         if any(type(bound) is not int or not 0 < bound <= _MAX_CHUNK_BYTES
                for bound in (window_bytes, max_read_bytes)):
             raise ValueError("FILE reader window and read bounds must be between 1 byte and 8 MiB")
+        end = version.size if stop is None else stop
+        if type(start) is not int or type(end) is not int or not 0 <= start <= end <= version.size:
+            raise ValueError("FILE seekable range is outside the observed object")
         self._files = files
         self._version = version
+        self._origin = start
+        self._length = end - start
         self._window_bytes = window_bytes
         self._max_read_bytes = max_read_bytes
         self._position = 0
@@ -875,7 +884,7 @@ class SeekableFileReader(io.RawIOBase):
         elif whence == io.SEEK_CUR:
             position = self._position + offset
         elif whence == io.SEEK_END:
-            position = self._version.size + offset
+            position = self._length + offset
         else:
             raise ValueError("Invalid FILE seek origin")
         if position < 0:
@@ -884,7 +893,7 @@ class SeekableFileReader(io.RawIOBase):
         return position
 
     def _available(self) -> int:
-        return max(0, self._version.size - self._position)
+        return max(0, self._length - self._position)
 
     def _bounded_count(self, size: int) -> int:
         self._require_open()
@@ -967,10 +976,10 @@ class SeekableFileReader(io.RawIOBase):
             return
         self._clear_window()
         start = position // self._window_bytes * self._window_bytes
-        stop = min(start + self._window_bytes, self._version.size)
+        stop = min(start + self._window_bytes, self._length)
         fetched = bytearray(stop - start)
         offset = 0
-        with self._files.open_range(self._version, start=start, stop=stop) as chunks:
+        with self._files.open_range(self._version, start=self._origin + start, stop=self._origin + stop) as chunks:
             for chunk in chunks:
                 if not chunk or len(chunk) > len(fetched) - offset:
                     raise ProtocolError("FILE reader received bytes outside its exact window")

@@ -410,3 +410,59 @@ class SeekableFileTest(unittest.TestCase):
                         with self.assertRaises(PangrovaError):
                             stream.read(1)
                     self.assertEqual(fixture.ranges, [(0, 4)])
+
+    def test_selected_audio_member_has_relative_offsets_and_never_fetches_its_neighbors(self):
+        data = media_corpus()["audio/sample.wav"]
+        start = 19
+        stop = start + len(data)
+        window = 256
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "shard.bin"
+            path.write_bytes(b"x" * start + data + b"next member")
+            fixture = SparseRangeFixture(path, self.location)
+            with fixture.worker() as worker, coordinator(fixture.coordinator(worker)) as url:
+                with Client(url, allow_insecure=True) as client:
+                    files = FileClient(client, worker_origins=[worker], allow_insecure=True)
+                    version = files.stat(self.location)
+                    with files.open_seekable(version, start=start, stop=stop,
+                                             window_bytes=window, max_read_bytes=window) as member:
+                        self.assertEqual(member.tell(), 0)
+                        with wave.open(member, "rb") as wav:
+                            self.assertEqual((wav.getframerate(), wav.getnframes()), (16000, 262144))
+                            wav.setpos(wav.getnframes() - 2)
+                            self.assertEqual(wav.readframes(2), b"\x00\x10\x00\xf0")
+                        self.assertEqual(member.tell(), len(data))
+                        self.assertEqual(member.seek(-2, io.SEEK_END), len(data) - 2)
+                        target = bytearray(b"abcd")
+                        self.assertEqual(member.readinto(target), 2)
+                        self.assertEqual(target, b"\x00\xf0cd")
+                        self.assertEqual(member.read(1), b"")
+                        self.assertEqual(member.seek(100, io.SEEK_END), len(data) + 100)
+                        self.assertEqual(member.read(), b"")
+                    self.assertEqual(fixture.ranges, [(start, start + window), (stop - len(data) % window, stop)])
+                    self.assertLess(fixture.bytes_served, window * 2)
+
+    def test_slice_bounds_are_local_and_changed_parent_is_not_reopened(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "shard.bin"
+            path.write_bytes(b"x0\n1\n2\nz")
+            fixture = SparseRangeFixture(path, self.location)
+            with fixture.worker() as worker, coordinator(fixture.coordinator(worker)) as url:
+                with Client(url, allow_insecure=True) as client:
+                    files = FileClient(client, worker_origins=[worker], allow_insecure=True)
+                    version = files.stat(self.location)
+                    for start, stop in ((-1, 0), (4, 3), (0, version.size + 1), (True, 4), (1, 4.0)):
+                        with self.assertRaises(ValueError):
+                            files.open_seekable(version, start=start, stop=stop)
+                    with files.open_seekable(version, start=3, stop=3) as empty:
+                        self.assertEqual((empty.read(), empty.seek(0, io.SEEK_END)), (b"", 0))
+                    self.assertEqual(fixture.ranges, [])
+                    fixture.replace_after = 1
+                    with files.open_seekable(version, start=1, stop=7, window_bytes=2) as member:
+                        self.assertEqual(member.readline(), b"0\n")
+                        with self.assertRaises(RequestError) as failure:
+                            member.read(4)
+                        self.assertEqual(failure.exception.status, 412)
+                        self.assertEqual(member.tell(), 2)
+                    self.assertEqual(fixture.ranges, [(1, 3)])
+                    self.assertEqual(fixture.rejected, 1)
