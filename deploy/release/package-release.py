@@ -467,9 +467,13 @@ def main():
     for subparser in (assembly, aggregate):
         subparser.add_argument("--tag", required=True)
         subparser.add_argument("--candidate", action="store_true")
-        subparser.add_argument("--isolated-connector", action="append", default=[], choices=ISOLATABLE_CONNECTORS,
-                               help="Install a private connector in the explicit qualification candidate; "
-                                    "repeat for co-resident connectors, use the same selection on collect")
+        layout = subparser.add_mutually_exclusive_group()
+        layout.add_argument("--isolated-connector", action="append", default=[], choices=ISOLATABLE_CONNECTORS,
+                            help="Install a private connector in the explicit qualification candidate; "
+                                 "repeat for co-resident connectors, use the same selection on collect")
+        layout.add_argument("--all-isolated-connectors", action="store_const", dest="isolated_connector",
+                            const=ISOLATABLE_CONNECTORS,
+                            help="Qualify all supported connectors together in their private role directories")
         subparser.add_argument("--source", required=True)
         subparser.add_argument("--run-id", type=int, required=True)
         subparser.add_argument("--run-attempt", type=int, required=True)

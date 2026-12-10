@@ -103,6 +103,30 @@ class ReleaseDistributionTest(unittest.TestCase):
             release.main()
         self.assertEqual(assemble.call_args.args[-2:], (True, ["paimon", "iceberg"]))
 
+    def test_all_isolated_candidate_selection_reaches_assembly_and_collection(self):
+        # The manual Release workflow uses one selection for every platform and
+        # collection. The set is defined by the packager, not copied into YAML.
+        shared = ["--project", str(self.root), "--tag", TAG, "--candidate", "--source", SOURCE,
+                  "--run-id", "10", "--run-attempt", "2", "--all-isolated-connectors"]
+        args = ["package-release.py", "assemble", *shared, "--classifier", "linux-x86_64",
+                "--native-dir", str(self.root / "native"), "--bundle-dir", str(self.root / "bundle"),
+                "--output", str(self.root / "stage")]
+        with patch.object(sys, "argv", args), patch.object(release, "assemble") as assemble:
+            release.main()
+        self.assertEqual((True, release.ISOLATABLE_CONNECTORS), assemble.call_args.args[-2:])
+
+        artifacts = self.aggregate_fixture(release.ISOLATABLE_CONNECTORS)
+        output = self.root / "all-layouts"
+        args = ["package-release.py", "collect", *shared, "--artifact-root", str(artifacts),
+                "--output", str(output)]
+        with patch.object(sys, "argv", args), patch.object(release, "source_identity"), \
+                patch.object(release, "version", return_value=VERSION):
+            release.main()
+        for platform_name in release.PLATFORMS:
+            descriptor = json.loads((output / f"pangrova-{TAG[1:]}-{platform_name}.json").read_text())
+            self.assertEqual(list(release.ISOLATABLE_CONNECTORS),
+                             descriptor["verification"]["isolatedConnectorRolesVerified"])
+
     def test_collect_rejects_formal_version_mismatch_before_asset_io(self):
         with self.assertRaisesRegex(ValueError, "non-SNAPSHOT"):
             release.collect(self.root / "missing", self.root / "output", TAG, SOURCE, 10, 2, VERSION)
