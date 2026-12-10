@@ -518,10 +518,12 @@ public final class ArrowBatchDecoder {
      *
      * <p>A shape outside the engine's result vocabulary is refused here instead of being narrowed to
      * {@code Types.OTHER}: a guessed code silently misrepresents every value of the column, and this decoder
-     * has no faithful conversion for it either. Unsigned integers, {@code LargeUtf8}/{@code LargeBinary},
-     * {@code Duration} and interval storages are in that set because neither the native export contract nor
-     * the coordinator's own result writer can produce them. Temporal storage is not: every Arrow date, time
-     * and timestamp unit has one SQL type and the decoder normalizes all of them.</p>
+     * has no faithful conversion for it either. Unsigned integers, {@code Duration} and interval storages are
+     * in that set because neither the native export contract nor the coordinator's own result writer can
+     * produce them, and no SQL type of this engine describes them. Every other Arrow storage is accepted:
+     * temporal units because each has one SQL type and the decoder normalizes all of them, and the binary and
+     * character families because staged object columns legitimately arrive as {@code LargeBinary} or
+     * {@code FixedSizeBinary} under a foreign Arrow extension.</p>
      */
     static int sqlType(ArrowType type) {
         if (type instanceof ArrowType.Bool) return Types.BOOLEAN;
@@ -532,8 +534,9 @@ public final class ArrowBatchDecoder {
             return floatingPoint.getPrecision() == FloatingPointPrecision.SINGLE ? Types.REAL : Types.DOUBLE;
         }
         if (type instanceof ArrowType.Decimal) return Types.DECIMAL;
-        if (type instanceof ArrowType.Utf8) return Types.VARCHAR;
-        if (type instanceof ArrowType.Binary) return Types.VARBINARY;
+        if (type instanceof ArrowType.Utf8 || type instanceof ArrowType.LargeUtf8) return Types.VARCHAR;
+        if (type instanceof ArrowType.Binary || type instanceof ArrowType.LargeBinary) return Types.VARBINARY;
+        if (type instanceof ArrowType.FixedSizeBinary) return Types.BINARY;
         if (type instanceof ArrowType.Date) return Types.DATE;
         if (type instanceof ArrowType.Time) return Types.TIME;
         if (type instanceof ArrowType.Timestamp timestamp) {
@@ -578,8 +581,11 @@ public final class ArrowBatchDecoder {
             return "DECIMAL(" + decimal.getPrecision() + "," + decimal.getScale() + ")";
         }
         if (type instanceof ArrowType.Bool) return "BOOLEAN";
-        if (type instanceof ArrowType.Utf8) return "VARCHAR";
-        if (type instanceof ArrowType.Binary) return "VARBINARY";
+        if (type instanceof ArrowType.Utf8 || type instanceof ArrowType.LargeUtf8) return "VARCHAR";
+        if (type instanceof ArrowType.Binary || type instanceof ArrowType.LargeBinary) return "VARBINARY";
+        if (type instanceof ArrowType.FixedSizeBinary fixedSizeBinary) {
+            return "BINARY(" + fixedSizeBinary.getByteWidth() + ")";
+        }
         if (type instanceof ArrowType.Date) return "DATE";
         if (type instanceof ArrowType.Time) return "TIME(" + resolveScale(type) + ")";
         if (type instanceof ArrowType.Timestamp timestamp) {
@@ -638,6 +644,9 @@ public final class ArrowBatchDecoder {
 
     private static int resolvePrecision(ArrowType type) {
         if (type instanceof ArrowType.Decimal decimal) return decimal.getPrecision();
+        if (type instanceof ArrowType.FixedSizeBinary fixedSizeBinary) {
+            return Math.toIntExact(fixedSizeBinary.getByteWidth());
+        }
         if (type instanceof ArrowType.Int intType) {
             return switch (intType.getBitWidth()) {
                 case 8 -> 3;

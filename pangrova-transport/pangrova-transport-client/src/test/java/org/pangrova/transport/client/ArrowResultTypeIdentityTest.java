@@ -22,6 +22,7 @@ import java.io.ByteArrayOutputStream;
 import java.nio.channels.Channels;
 import java.sql.Types;
 import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -37,10 +38,11 @@ class ArrowResultTypeIdentityTest {
     @CsvSource({
             "BOOLEAN, BOOLEAN", "TINYINT, TINYINT", "SMALLINT, SMALLINT", "INTEGER, INTEGER",
             "BIGINT, BIGINT", "REAL, FLOAT", "DOUBLE, DOUBLE", "VARCHAR, VARCHAR", "VARBINARY, VARBINARY",
-            "DATE, DATE", "TIME, TIME(6)", "TIMESTAMP, TIMESTAMP(6)", "TIMESTAMP_TZ, TIMESTAMP_TZ(6)",
-            "DECIMAL, 'DECIMAL(12,3)'", "UUID, UUID", "ARRAY_INT, ARRAY(INTEGER)",
-            "ARRAY_ARRAY_VARCHAR, ARRAY(ARRAY(VARCHAR))", "STRUCT, ROW(a INTEGER,b VARCHAR)",
-            "MAP, MAP(VARCHAR,INTEGER)", "NULL, NULL_ONLY"
+            "LARGE_UTF8, VARCHAR", "LARGE_BINARY, VARBINARY", "FIXED_SIZE_BINARY, 'BINARY(5)'",
+            "DATE, DATE", "TIME, 'TIME(6)'", "TIMESTAMP, 'TIMESTAMP(6)'", "TIMESTAMP_TZ, 'TIMESTAMP_TZ(6)'",
+            "DECIMAL, 'DECIMAL(12,3)'", "UUID, UUID", "ARRAY_INT, 'ARRAY(INTEGER)'",
+            "ARRAY_ARRAY_VARCHAR, 'ARRAY(ARRAY(VARCHAR))'", "STRUCT, 'ROW(a INTEGER,b VARCHAR)'",
+            "MAP, 'MAP(VARCHAR,INTEGER)'", "NULL, NULL_ONLY"
     })
     void publishedShapeCarriesItsCanonicalSqlName(String shape, String expectedName) {
         ColumnDescriptor column = descriptor(shape);
@@ -50,10 +52,11 @@ class ArrowResultTypeIdentityTest {
 
     @ParameterizedTest
     @CsvSource({
-            "BOOLEAN, 16", "TINYINT, -128", "SMALLINT, 32767", "INTEGER, 2147483647", "BIGINT, 9",
-            "REAL, 7", "DOUBLE, 22", "VARCHAR, 12", "VARBINARY, -4", "DATE, 91", "TIME, 92",
-            "TIMESTAMP, 93", "TIMESTAMP_TZ, 2014", "DECIMAL, 3", "UUID, 1111", "ARRAY_INT, 2003",
-            "ARRAY_ARRAY_VARCHAR, 2003", "STRUCT, 1111", "MAP, 1111", "NULL, -6"
+            "BOOLEAN, 16", "TINYINT, -6", "SMALLINT, 5", "INTEGER, 4", "BIGINT, -5",
+            "REAL, 7", "DOUBLE, 8", "VARCHAR, 12", "VARBINARY, -3",
+            "LARGE_UTF8, 12", "LARGE_BINARY, -3", "FIXED_SIZE_BINARY, -2",
+            "DATE, 91", "TIME, 92", "TIMESTAMP, 93", "TIMESTAMP_TZ, 2014", "DECIMAL, 3", "UUID, 1111",
+            "ARRAY_INT, 2003", "ARRAY_ARRAY_VARCHAR, 2003", "STRUCT, 1111", "MAP, 1111", "NULL, 0"
     })
     void publishedShapeCarriesTheJdbcCodeOfItsSqlType(String shape, int expectedCode) {
         assertThat(descriptor(shape).sqlType()).isEqualTo(expectedCode);
@@ -99,14 +102,23 @@ class ArrowResultTypeIdentityTest {
         assertThat(batch.columns().get(0).sqlTypeName()).isEqualTo("FLOAT");
     }
 
-    /** A shape neither the native export contract nor the coordinator can produce is refused, not narrowed. */
+    /** Storage whose domain no SQL type of this engine describes is refused, not narrowed to a guess. */
     @ParameterizedTest
-    @ValueSource(strings = {"UNSIGNED_INT", "UNSIGNED_BIGINT", "LARGE_UTF8", "LARGE_BINARY", "DURATION",
-            "INTERVAL", "FIXED_SIZE_BINARY"})
+    @ValueSource(strings = {"UNSIGNED_INT", "UNSIGNED_BIGINT", "INTERVAL", "DURATION"})
     void storageOutsideTheResultVocabularyIsRefused(String shape) {
         assertThatThrownBy(() -> descriptor(shape))
                 .isInstanceOf(TransportException.class)
                 .hasMessageContaining("is not a type this engine publishes");
+    }
+
+    /** Staged object columns arrive as a foreign extension over binary storage, which is described as binary. */
+    @Test
+    void foreignExtensionOverBinaryStoragePublishesItsBinaryDeclaration() {
+        Field blob = new Field("payload", new FieldType(true, new ArrowType.LargeBinary(), null,
+                Map.of("ARROW:extension:name", "lance.blob.v2")), null);
+        ColumnDescriptor column = ArrowBatchDecoder.buildColumns(new Schema(List.of(blob))).get(0);
+        assertThat(column.sqlType()).isEqualTo(Types.VARBINARY);
+        assertThat(column.sqlTypeName()).isEqualTo("VARBINARY");
     }
 
     private static ColumnDescriptor descriptor(String shape) {
@@ -131,16 +143,15 @@ class ArrowResultTypeIdentityTest {
             case "TIME" -> primitive(new ArrowType.Time(TimeUnit.MICROSECOND, 64));
             case "TIMESTAMP" -> primitive(new ArrowType.Timestamp(TimeUnit.MICROSECOND, null));
             case "TIMESTAMP_TZ" -> primitive(new ArrowType.Timestamp(TimeUnit.MICROSECOND, "UTC"));
-            case "UUID" -> primitive(new ArrowType.ExtensionType(
-                    org.apache.arrow.vector.extension.UuidType.INSTANCE,
-                    new ArrowType.FixedSizeBinary(16), "{}"));
+            case "UUID" -> new Field("c", new FieldType(true, new ArrowType.FixedSizeBinary(16), null,
+                    Map.of("ARROW:extension:name", "arrow.uuid", "ARROW:extension:metadata", "")), null);
             case "ARRAY_INT" -> new Field("c", FieldType.nullable(ArrowType.List.INSTANCE),
                     List.of(primitive(new ArrowType.Int(32, true))));
             case "ARRAY_ARRAY_VARCHAR" -> new Field("c", FieldType.nullable(ArrowType.List.INSTANCE),
                     List.of(new Field("item", FieldType.nullable(ArrowType.List.INSTANCE),
                             List.of(primitive(ArrowType.Utf8.INSTANCE)))));
             case "STRUCT" -> new Field("c", FieldType.nullable(new ArrowType.Struct()),
-                    List.of(primitive(new ArrowType.Int(32, true)), primitive(ArrowType.Utf8.INSTANCE)));
+                    List.of(named("a", new ArrowType.Int(32, true)), named("b", ArrowType.Utf8.INSTANCE)));
             case "MAP" -> new Field("c", FieldType.nullable(new ArrowType.Map(false)), List.of(
                     new Field("entries", FieldType.notNullable(new ArrowType.Struct()),
                             List.of(primitive(ArrowType.Utf8.INSTANCE),
@@ -165,5 +176,9 @@ class ArrowResultTypeIdentityTest {
 
     private static Field primitive(ArrowType type) {
         return new Field("c", FieldType.nullable(type), null);
+    }
+
+    private static Field named(String name, ArrowType type) {
+        return new Field(name, FieldType.nullable(type), null);
     }
 }

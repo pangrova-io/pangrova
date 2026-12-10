@@ -39,6 +39,13 @@ public final class PangrovaResultSetMetaData implements ResultSetMetaData {
 
     private static final int BOOLEAN_DISPLAY_SIZE = 5;
     private static final int UUID_DISPLAY_SIZE = 36;
+    private static final int INTEGER_DISPLAY_SIZE = 11;
+    private static final int BIGINT_DISPLAY_SIZE = 20;
+    private static final int REAL_DISPLAY_SIZE = 15;
+    private static final int DOUBLE_DISPLAY_SIZE = 25;
+
+    /** Local date and time text is {@code yyyy-MM-dd HH:mm:ss}: ten date characters and eight time characters. */
+    private static final int TIMESTAMP_BASE_WIDTH = 19;
 
     /** A UTC offset renders as {@code +08:00} after the date and time. */
     private static final int UTC_OFFSET_WIDTH = 6;
@@ -141,16 +148,17 @@ public final class PangrovaResultSetMetaData implements ResultSetMetaData {
             case Types.BOOLEAN -> BOOLEAN_DISPLAY_SIZE;
             case Types.TINYINT -> 4;
             case Types.SMALLINT -> 6;
-            case Types.INTEGER -> 11;
-            case Types.BIGINT -> 20;
-            case Types.REAL -> 15;
-            case Types.DOUBLE -> 25;
+            case Types.INTEGER -> INTEGER_DISPLAY_SIZE;
+            case Types.BIGINT -> BIGINT_DISPLAY_SIZE;
+            case Types.REAL -> REAL_DISPLAY_SIZE;
+            case Types.DOUBLE -> DOUBLE_DISPLAY_SIZE;
             case Types.DECIMAL -> descriptor.precision() + (descriptor.scale() > 0 ? 1 : 0) + 1;
             case Types.VARCHAR, Types.CHAR, Types.BINARY, Types.VARBINARY -> descriptor.precision();
             case Types.DATE -> 10;
             case Types.TIME -> fractionalWidth(8, descriptor.scale());
-            case Types.TIMESTAMP -> fractionalWidth(19, descriptor.scale());
-            case Types.TIMESTAMP_WITH_TIMEZONE -> fractionalWidth(19, descriptor.scale()) + UTC_OFFSET_WIDTH;
+            case Types.TIMESTAMP -> fractionalWidth(TIMESTAMP_BASE_WIDTH, descriptor.scale());
+            case Types.TIMESTAMP_WITH_TIMEZONE -> fractionalWidth(TIMESTAMP_BASE_WIDTH,
+                    descriptor.scale()) + UTC_OFFSET_WIDTH;
             case Types.OTHER -> "UUID".equals(descriptor.sqlTypeName()) ? UUID_DISPLAY_SIZE : 0;
             default -> 0;
         };

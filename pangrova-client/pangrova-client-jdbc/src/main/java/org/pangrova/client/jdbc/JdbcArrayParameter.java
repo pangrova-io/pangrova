@@ -128,7 +128,7 @@ final class JdbcArrayParameter {
                 if (precision <= 0 || precision > MAX_DECIMAL_PRECISION || scale < 0 || scale > precision) {
                     throw new IllegalArgumentException("Decimal precision or scale exceeds the SQL type domain");
                 }
-                return scalar(Types.DECIMAL, "DECIMAL", precision, scale);
+                return scalar(Types.DECIMAL, "DECIMAL(" + precision + "," + scale + ")", precision, scale);
             } catch (IllegalArgumentException failure) {
                 throw new SQLException("Invalid ARRAY DECIMAL declaration", "07006", failure);
             }
@@ -141,7 +141,8 @@ final class JdbcArrayParameter {
             case "BIGINT" -> scalar(Types.BIGINT, name, 0, 0);
             case "FLOAT", "REAL" -> scalar(Types.REAL, "FLOAT", 0, 0);
             case "DOUBLE", "DOUBLE PRECISION" -> scalar(Types.DOUBLE, "DOUBLE", 0, 0);
-            case "DECIMAL", "NUMERIC" -> scalar(Types.DECIMAL, "DECIMAL", MAX_DECIMAL_PRECISION, 0);
+            case "DECIMAL", "NUMERIC" -> scalar(Types.DECIMAL,
+                    "DECIMAL(" + MAX_DECIMAL_PRECISION + ",0)", MAX_DECIMAL_PRECISION, 0);
             case "VARCHAR", "STRING" -> scalar(Types.VARCHAR, "VARCHAR", 0, 0);
             case "VARBINARY" -> scalar(Types.VARBINARY, name, 0, 0);
             case "DATE" -> scalar(Types.DATE, name, 0, 0);

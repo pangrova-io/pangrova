@@ -13,7 +13,6 @@
  */
 package org.pangrova.transport.client.schema;
 
-import java.sql.JDBCType;
 import java.sql.Types;
 import java.util.Objects;
 import java.util.Optional;
@@ -50,24 +49,28 @@ public record ColumnDescriptor(String name, int sqlType, String typeName, int pr
             throw new IllegalArgumentException("VECTOR metadata requires its canonical declaration");
         } else if ((sqlType == Types.ARRAY) != arrayElement.isPresent()) {
             throw new IllegalArgumentException("Ordinary ARRAY metadata requires its declared element");
+        } else if (sqlType == Types.DECIMAL && precision > 0
+                && !typeName.equals("DECIMAL(" + precision + "," + scale + ")")) {
+            // A decimal name without its declared parameters makes a CAST that changes the value domain.
+            throw new IllegalArgumentException("DECIMAL metadata requires its declared precision and scale");
+        } else if (sqlType == Types.REAL && !"FLOAT".equals(typeName)) {
+            throw new IllegalArgumentException("Thirty-two bit float metadata requires the engine spelling FLOAT");
+        } else if (sqlType == Types.NULL && !"NULL_ONLY".equals(typeName)) {
+            throw new IllegalArgumentException("Null-typed metadata requires its canonical name NULL_ONLY");
         }
     }
 
     /**
-     * The canonical SQL name of this column, which is the one place a client reads its spelling from.
+     * The canonical SQL declaration of this column, which is the one place a client reads its spelling from.
      *
-     * <p>Parameterized and composite names come from the decoder that inspected the real storage; the JDBC
-     * name table supplies the plain scalars. A 32-bit float is spelled FLOAT because that is the name the
-     * engine's own type declaration and SQL grammar use, even though its JDBC constant is {@code REAL}.</p>
+     * <p>The decoder composes this name after inspecting the real storage, so it carries the parameters the
+     * engine declared: {@code TIME(6)} rather than the bare JDBC constant name {@code TIME}, {@code TIMESTAMP_TZ(6)}
+     * rather than {@code TIMESTAMP_WITH_TIMEZONE}, and {@code FLOAT} rather than {@code REAL} for a 32-bit float.
+     * Nothing here may restate the name from the JDBC type table, which cannot express a parameterized or
+     * engine-spelled declaration.</p>
      */
     public String sqlTypeName() {
-        return switch (sqlType) {
-            case Types.DECIMAL -> precision > 0 ? "DECIMAL(" + precision + "," + scale + ")" : "DECIMAL";
-            case Types.REAL -> "FLOAT";
-            case Types.NULL -> "NULL_ONLY";
-            case Types.ARRAY, Types.OTHER -> typeName;
-            default -> JDBCType.valueOf(sqlType).getName();
-        };
+        return typeName;
     }
 
     /** Java array representation actually emitted by the decoder for an annotated VECTOR column. */
