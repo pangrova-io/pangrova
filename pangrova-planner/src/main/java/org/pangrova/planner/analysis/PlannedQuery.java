@@ -129,7 +129,7 @@ public final class PlannedQuery {
             case BOOLEAN -> "BOOLEAN";
             case VARCHAR, CHAR -> "VARCHAR";
             case VARBINARY, BINARY -> "VARBINARY";
-            case DECIMAL -> "DECIMAL";
+            case DECIMAL -> org.pangrova.planner.type.DecimalTypeMapping.toPangrova(type).getDisplayName();
             case DATE -> "DATE";
             case TIMESTAMP -> type.getPrecision() > 6 ? "TIMESTAMP_NS" : "TIMESTAMP";
             case TIMESTAMP_TZ, TIMESTAMP_WITH_LOCAL_TIME_ZONE -> throw new IllegalArgumentException(
