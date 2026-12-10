@@ -414,7 +414,9 @@ return facts from the durable lineage outbox only for queries submitted by the
 authenticated principal in its active tenant. Ownership comes from the durable query
 audit record, so the rule still applies after the live query is evicted: another
 principal or tenant receives `404` for a query lookup and an empty result list for a
-dataset search. A deployment without tenant resolution denies lineage reads.
+dataset search. A deployment without tenant resolution denies lineage reads. Omitting
+`query_id` or `dataset` is rejected with HTTP 400, and every rejection uses the same flat
+`error_code`/`message` body as the other Coordinator routes.
 
 ### External Lance snapshot registration
 

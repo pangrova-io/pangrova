@@ -1,9 +1,13 @@
 package org.pangrova.server.coordinator.http.endpoint;
 
+import jakarta.ws.rs.ForbiddenException;
+import jakarta.ws.rs.NotFoundException;
 import jakarta.ws.rs.core.Response;
 import jakarta.ws.rs.core.SecurityContext;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.pangrova.common.client.error.ErrorDetail;
+import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.governance.api.enums.LineageEventType;
 import org.pangrova.persistence.query.api.lineage.LineageQueryRepository;
 import org.pangrova.persistence.security.memory.tenant.InMemoryTenantStore;
@@ -23,6 +27,8 @@ import java.util.List;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowableOfType;
 
 class LineageResourceTest {
 
@@ -64,7 +70,8 @@ class LineageResourceTest {
     void anotherPrincipalInTheSameTenantCannotReadTheLineage() {
         audits.record(QUERY_ID, "alice", TENANT);
 
-        assertThat(resource.findByQueryId(QUERY_ID, caller("bob")).getStatus()).isEqualTo(404);
+        assertThatThrownBy(() -> resource.findByQueryId(QUERY_ID, caller("bob")))
+                .isInstanceOf(NotFoundException.class);
         assertThat(listSize(resource.findBySourceDataset("ds", 20, caller("bob")))).isZero();
         assertThat(listSize(resource.findByTargetDataset("ds", 20, caller("bob")))).isZero();
     }
@@ -74,30 +81,73 @@ class LineageResourceTest {
         // The durable record is owned by tenant A; carol now resolves to tenant B.
         audits.record(QUERY_ID, "carol", TENANT);
 
-        assertThat(resource.findByQueryId(QUERY_ID, caller("carol")).getStatus()).isEqualTo(404);
+        assertThatThrownBy(() -> resource.findByQueryId(QUERY_ID, caller("carol")))
+                .isInstanceOf(NotFoundException.class);
         assertThat(listSize(resource.findBySourceDataset("ds", 20, caller("carol")))).isZero();
     }
 
     @Test
-    void missingLineageErrorBodyCannotBeBrokenByTheCallerSuppliedIdentifier() throws Exception {
+    void missingLineageCarriesTheCallerSuppliedIdentifierAsPlainText() {
         audits.record(QUERY_ID, "alice", TENANT);
         var hostile = "q\"},{\"error\":\"injected";
 
-        var response = resource.findByQueryId(hostile, caller("alice"));
-
-        assertThat(response.getStatus()).isEqualTo(404);
-        var body = new com.fasterxml.jackson.databind.ObjectMapper()
-                .readTree(String.valueOf(response.getEntity()));
-        assertThat(body.size()).isEqualTo(1);
-        assertThat(body.get("error").asText()).isEqualTo("No lineage found for query " + hostile);
+        assertThatThrownBy(() -> resource.findByQueryId(hostile, caller("alice")))
+                .isInstanceOf(NotFoundException.class)
+                .hasMessage("No lineage found for query " + hostile);
     }
 
     @Test
     void unmappedCallerIsDenied() {
         audits.record(QUERY_ID, "mallory", TENANT);
 
-        assertThat(resource.findByQueryId(QUERY_ID, caller("mallory")).getStatus()).isEqualTo(403);
-        assertThat(resource.findBySourceDataset("ds", 20, caller("mallory")).getStatus()).isEqualTo(403);
+        assertThatThrownBy(() -> resource.findByQueryId(QUERY_ID, caller("mallory")))
+                .isInstanceOf(ForbiddenException.class)
+                .hasMessage("Lineage requires an active tenant-bound identity");
+        assertThatThrownBy(() -> resource.findBySourceDataset("ds", 20, caller("mallory")))
+                .isInstanceOf(ForbiddenException.class);
+    }
+
+    @Test
+    void everyRejectionRendersAsTheFlatCoordinatorErrorBody() {
+        audits.record(QUERY_ID, "alice", TENANT);
+        var mapper = new CoordinatorExceptionMapper();
+
+        var missing = catchThrowableOfType(NotFoundException.class,
+                () -> resource.findByQueryId(QUERY_ID, caller("bob")));
+        assertFlat(mapper, missing, 404, PangrovaErrorCode.REST_NOT_FOUND,
+                "No lineage found for query " + QUERY_ID);
+
+        var denied = catchThrowableOfType(ForbiddenException.class,
+                () -> resource.findByQueryId(QUERY_ID, caller("mallory")));
+        assertFlat(mapper, denied, 403, PangrovaErrorCode.REST_ACCESS_DENIED,
+                "Lineage requires an active tenant-bound identity");
+
+        var invalid = catchThrowableOfType(IllegalArgumentException.class,
+                () -> resource.findBySourceDataset(" ", 20, caller("alice")));
+        assertFlat(mapper, invalid, 400, PangrovaErrorCode.REST_BAD_REQUEST, "dataset is required");
+    }
+
+    private static void assertFlat(CoordinatorExceptionMapper mapper, Exception failure,
+            int status, PangrovaErrorCode code, String message) {
+        try (var response = mapper.toResponse(failure)) {
+            assertThat(response.getStatus()).isEqualTo(status);
+            assertThat(response.getEntity()).isEqualTo(
+                    new ErrorDetail(code.name(), "USER_ERROR", message));
+        }
+    }
+
+    @Test
+    void missingRequiredParametersAreRejectedBeforeAnyRead() {
+        audits.record(QUERY_ID, "alice", TENANT);
+
+        assertThatThrownBy(() -> resource.findByQueryId(" ", caller("alice")))
+                .isInstanceOf(IllegalArgumentException.class).hasMessage("query_id is required");
+        assertThatThrownBy(() -> resource.findByQueryId(null, caller("alice")))
+                .isInstanceOf(IllegalArgumentException.class).hasMessage("query_id is required");
+        assertThatThrownBy(() -> resource.findBySourceDataset(null, 20, caller("alice")))
+                .isInstanceOf(IllegalArgumentException.class).hasMessage("dataset is required");
+        assertThatThrownBy(() -> resource.findByTargetDataset("", 20, caller("alice")))
+                .isInstanceOf(IllegalArgumentException.class).hasMessage("dataset is required");
     }
 
     @SuppressWarnings("unchecked")

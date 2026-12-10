@@ -1,7 +1,9 @@
 package org.pangrova.server.coordinator.http.endpoint;
 
 import jakarta.ws.rs.DefaultValue;
+import jakarta.ws.rs.ForbiddenException;
 import jakarta.ws.rs.GET;
+import jakarta.ws.rs.NotFoundException;
 import jakarta.ws.rs.Path;
 import jakarta.ws.rs.Produces;
 import jakarta.ws.rs.QueryParam;
@@ -19,7 +21,6 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.Set;
 
 /**
@@ -32,13 +33,16 @@ import java.util.Set;
  * active tenant. Ownership is read from the durable query audit record, so access does not
  * depend on the live query still being resident. When tenant authorization wiring is not
  * installed the resource denies every read instead of exposing deployment-wide lineage.</p>
+ *
+ * <p>Rejections are raised as JAX-RS or {@link IllegalArgumentException} failures so the shared
+ * {@link CoordinatorExceptionMapper} renders the one flat {@code ErrorDetail} body every other
+ * Coordinator route uses; a resource-built error body would not be classifiable by the client.</p>
  */
 @Path("/v1/lineage")
 @Produces(MediaType.APPLICATION_JSON)
 public final class LineageResource {
 
-    private static final com.fasterxml.jackson.databind.ObjectMapper ERROR_JSON =
-            new com.fasterxml.jackson.databind.ObjectMapper();
+    private static final String DENIAL = "Lineage requires an active tenant-bound identity";
 
     private final LineageQueryRepository repository;
     private final QueryAuditStore ownership;
@@ -54,33 +58,19 @@ public final class LineageResource {
         this.tenants = tenants;
     }
 
-    /** Serializes the caller-supplied identifier so it cannot break out of the error body. */
-    private static Response jsonError(Response.Status status, String message) {
-        String body;
-        try {
-            body = ERROR_JSON.writeValueAsString(Map.of("error", message));
-        } catch (com.fasterxml.jackson.core.JsonProcessingException failure) {
-            throw new IllegalStateException("Lineage error body is not serializable", failure);
-        }
-        return Response.status(status).type(MediaType.APPLICATION_JSON).entity(body).build();
-    }
-
     /** Looks up the lineage fact for a query. */
     @GET
     @Path("/query")
     public Response findByQueryId(@QueryParam("query_id") String queryId,
             @Context SecurityContext security) {
         if (queryId == null || queryId.isBlank()) {
-            return Response.status(Response.Status.BAD_REQUEST)
-                    .entity("{\"error\":\"query_id is required\"}")
-                    .build();
+            throw new IllegalArgumentException("query_id is required");
         }
-        var caller = caller(security);
-        if (caller.isEmpty()) return denied();
+        var caller = requireCaller(security);
         var fact = repository.findByQueryId(namespace, queryId)
-                .filter(candidate -> ownedBy(candidate.queryId(), caller.orElseThrow()));
+                .filter(candidate -> ownedBy(candidate.queryId(), caller));
         if (fact.isEmpty()) {
-            return jsonError(Response.Status.NOT_FOUND, "No lineage found for query " + queryId);
+            throw new NotFoundException("No lineage found for query " + queryId);
         }
         return Response.ok(LineageResponse.from(fact.orElseThrow())).build();
     }
@@ -92,13 +82,10 @@ public final class LineageResource {
             @QueryParam("limit") @DefaultValue("20") int limit,
             @Context SecurityContext security) {
         if (dataset == null || dataset.isBlank()) {
-            return Response.status(Response.Status.BAD_REQUEST)
-                    .entity("{\"error\":\"dataset is required\"}")
-                    .build();
+            throw new IllegalArgumentException("dataset is required");
         }
-        var caller = caller(security);
-        if (caller.isEmpty()) return denied();
-        var facts = visibleFacts(repository.findBySourceDataset(namespace, dataset, limit), caller.orElseThrow());
+        var caller = requireCaller(security);
+        var facts = visibleFacts(repository.findBySourceDataset(namespace, dataset, limit), caller);
         return Response.ok(LineageListResponse.from(facts)).build();
     }
 
@@ -109,13 +96,10 @@ public final class LineageResource {
             @QueryParam("limit") @DefaultValue("20") int limit,
             @Context SecurityContext security) {
         if (dataset == null || dataset.isBlank()) {
-            return Response.status(Response.Status.BAD_REQUEST)
-                    .entity("{\"error\":\"dataset is required\"}")
-                    .build();
+            throw new IllegalArgumentException("dataset is required");
         }
-        var caller = caller(security);
-        if (caller.isEmpty()) return denied();
-        var facts = visibleFacts(repository.findByTargetDataset(namespace, dataset, limit), caller.orElseThrow());
+        var caller = requireCaller(security);
+        var facts = visibleFacts(repository.findByTargetDataset(namespace, dataset, limit), caller);
         return Response.ok(LineageListResponse.from(facts)).build();
     }
 
@@ -129,23 +113,18 @@ public final class LineageResource {
                 .isPresent();
     }
 
-    /** Resolves the authenticated principal and its active tenant; empty means fail closed. */
-    private Optional<Caller> caller(SecurityContext security) {
+    /** Resolves the authenticated principal and its active tenant; unmapped callers are denied. */
+    private Caller requireCaller(SecurityContext security) {
         if (security == null || security.getUserPrincipal() == null) {
-            return Optional.empty();
+            throw new ForbiddenException(DENIAL);
         }
         String principal = security.getUserPrincipal().getName();
         if (principal == null || principal.isBlank() || tenants == null) {
-            return Optional.empty();
+            throw new ForbiddenException(DENIAL);
         }
         return tenants.resolve(new UserIdentity(principal, Set.of(), Map.of(), Instant.now()))
-                .map(tenant -> new Caller(principal, tenant.tenantId()));
-    }
-
-    private static Response denied() {
-        return Response.status(Response.Status.FORBIDDEN)
-                .entity("{\"error\":\"Lineage requires an active tenant-bound identity\"}")
-                .build();
+                .map(tenant -> new Caller(principal, tenant.tenantId()))
+                .orElseThrow(() -> new ForbiddenException(DENIAL));
     }
 
     private record Caller(String principal, String tenantId) {}
