@@ -9,12 +9,19 @@ use crate::{
         AcceptedSourceSnapshotRef, CatalogExecutionBinding, Checksum, ExactObjectRevisionRef,
         ExecutionOwnerIdentity, LanceAddNullableField, LanceDropField, LanceMutationIntent, LanceMutationSource,
         LancePartitionReadReceipts, LanceReadObjectReceipt, LanceRenameField,
-        ObjectStoreExecutionBinding, ObserveSchemaMutationRequest, ObserveSchemaMutationResult,
+        ObjectStoreExecutionBinding, ObserveSchemaMutationRequest, ObserveSchemaMutationResult, ScanPartitionDetail,
         S3ExecutionSettings, SecurityContext,
     },
     control_metadata::observe,
     exact_object::ExactObject,
     modern_dataset_stage::DatasetOverwriteStage,
+    joined_owner::native_owner::{LanceCJoinedReadOwner, LanceCObjectStat},
+    modern_s3_read_ffi::{lance_ffi_version_reader_close, lance_ffi_version_reader_read_with_timeout,
+        lance_ffi_version_reader_stat, LanceCVersionReader},
+    modern_selected_read_ffi::{lance_ffi_selected_read_task_open, lance_ffi_selected_read_task_close,
+        lance_ffi_selected_partition_open, lance_ffi_selected_partition_close,
+        lance_ffi_selected_partition_next, LanceCSelectedReadTask, LanceCSelectedPartition},
+    source_version_ffi::lance_ffi_managed_source_version_reader_open,
     modern_read_ffi::lance_ffi_last_error,
     modern_storage_ffi::{lance_ffi_buffer_free, lance_ffi_storage_close, lance_ffi_storage_open},
     physical_file::legacy_digest,
@@ -28,6 +35,8 @@ use object_store::{path::Path, GetOptions, ObjectStore, ObjectStoreExt, PutMode,
 use sha2::{Digest, Sha256};
 use std::{ffi::CStr, path::PathBuf, sync::Arc, time::{SystemTime, UNIX_EPOCH}};
 use uuid::Uuid;
+#[cfg(not(feature = "native-owner-fixtures"))]
+use std::ffi::c_void;
 
 const BUCKET: &str = "pangrova-schema-evolution-fixture";
 const REGION: &str = "us-east-1";
@@ -228,6 +237,204 @@ impl Retained {
             }).collect());
         }
         rows
+    }
+}
+
+// Actual local versioned-S3 fixture transport through the official ABI.
+// The test owns this callback table. The real Worker uses the existing
+// StorageReadLease/C++ finite grant and requests cancellation itself.
+struct RetainedMember(*mut LanceCVersionReader);
+impl RetainedMember {
+    fn open(storage: &NativeStorage, accepted: &AcceptedSourceSnapshotRef, original: &LanceReadObjectReceipt) -> Self {
+        let reference = accepted.encode_to_vec();
+        let receipt = original.encode_to_vec();
+        let reader = unsafe { lance_ffi_managed_source_version_reader_open(storage.0,
+            reference.as_ptr(), reference.len(), receipt.as_ptr(), receipt.len()) };
+        assert!(!reader.is_null(), "{}", diagnostic());
+        Self(reader)
+    }
+    fn read_original(&self, receipt: &LanceReadObjectReceipt) -> Vec<u8> {
+        let revision = receipt.revision.as_ref().unwrap();
+        let mut actual = LanceCObjectStat::default();
+        assert_eq!(unsafe { lance_ffi_version_reader_stat(self.0, 30_000, &mut actual) }, 0, "{}", diagnostic());
+        assert_eq!(actual.size, revision.size_bytes.unwrap());
+        assert_eq!(&actual.version[..actual.version_len as usize], revision.version_id.as_bytes());
+        assert!(actual.size <= BUDGET);
+        let mut bytes = vec![0u8; actual.size as usize];
+        for (page, destination) in bytes.chunks_mut(257).enumerate() {
+            assert_eq!(unsafe { lance_ffi_version_reader_read_with_timeout(self.0, (page * 257) as u64,
+                destination.as_mut_ptr(), destination.len(), 30_000) }, 0, "{}", diagnostic());
+        }
+        assert_eq!(&checksum(&bytes), receipt.content_sha256.as_ref().unwrap());
+        bytes
+    }
+}
+impl Drop for RetainedMember {
+    fn drop(&mut self) { unsafe { lance_ffi_version_reader_close(self.0) }; }
+}
+
+#[cfg(not(feature = "native-owner-fixtures"))]
+unsafe extern "C" fn selected_stat(owner: *mut c_void, out: *mut LanceCObjectStat) -> i32 {
+    let Some(owner) = (unsafe { owner.cast::<RetainedMember>().as_ref() }) else { return -1; };
+    unsafe { lance_ffi_version_reader_stat(owner.0, 30_000, out) }
+}
+#[cfg(not(feature = "native-owner-fixtures"))]
+unsafe extern "C" fn selected_read(owner: *mut c_void, offset: u64, dst: *mut u8, size: usize) -> i32 {
+    let Some(owner) = (unsafe { owner.cast::<RetainedMember>().as_ref() }) else { return -1; };
+    unsafe { lance_ffi_version_reader_read_with_timeout(owner.0, offset, dst, size, 30_000) }
+}
+#[cfg(not(feature = "native-owner-fixtures"))]
+unsafe extern "C" fn selected_cancel(_: *mut c_void) {}
+#[cfg(not(feature = "native-owner-fixtures"))]
+unsafe extern "C" fn selected_close(owner: *mut c_void) {
+    if !owner.is_null() { drop(unsafe { Box::from_raw(owner.cast::<RetainedMember>()) }); }
+}
+struct RetainedSlots(Vec<LanceCJoinedReadOwner>);
+impl RetainedSlots {
+    #[cfg(not(feature = "native-owner-fixtures"))]
+    fn new(storage: &NativeStorage, retained: &Retained) -> Self {
+        let mut owners = Self(Vec::new());
+        for original in std::iter::once(retained.receipts.manifest.as_ref().unwrap()).chain(&retained.receipts.objects) {
+            let reader = Box::new(RetainedMember::open(storage, &retained.reference, original));
+            owners.0.push(LanceCJoinedReadOwner { owner: Box::into_raw(reader).cast(),
+                stat: Some(selected_stat), read: Some(selected_read), cancel: Some(selected_cancel),
+                close: Some(selected_close) });
+        }
+        owners
+    }
+}
+impl Drop for RetainedSlots {
+    fn drop(&mut self) {
+        for owner in &mut self.0 {
+            if !owner.owner.is_null() {
+                if let Some(close) = owner.close { unsafe { close(owner.owner) }; }
+                owner.owner = std::ptr::null_mut();
+            }
+        }
+    }
+}
+struct SelectedSdkTask(*mut LanceCSelectedReadTask);
+impl SelectedSdkTask {
+    fn open(epoch: u64) -> Self {
+        let task = lance_ffi_selected_read_task_open(epoch, ROWS, BUDGET, BUDGET);
+        assert!(!task.is_null(), "{}", diagnostic());
+        Self(task)
+    }
+    fn finish(&mut self) {
+        let task = std::mem::replace(&mut self.0, std::ptr::null_mut());
+        assert_eq!(unsafe { lance_ffi_selected_read_task_close(task) }, 0, "{}", diagnostic());
+    }
+}
+impl Drop for SelectedSdkTask {
+    fn drop(&mut self) {
+        if !self.0.is_null() { let _ = unsafe { lance_ffi_selected_read_task_close(self.0) }; }
+    }
+}
+struct SelectedSdkCursor(*mut LanceCSelectedPartition);
+impl Drop for SelectedSdkCursor {
+    fn drop(&mut self) { unsafe { lance_ffi_selected_partition_close(self.0) }; }
+}
+
+fn read_selected(fixture: &Fixture, retained: &Retained, columns: &[&str]) -> Vec<Vec<Option<i32>>> {
+    // Derive the actual partition ID and exact physical count from the
+    // original official SDK manifest, not a newly synthesized selection.
+    let partition_id = fixture.runtime.block_on(async {
+        let source = retained.source(intent(INITIAL_TIME + 4));
+        let accepted = open_mutation_source(&fixture.storage, &source,
+            retained.reference.catalog.as_ref().unwrap(), &fixture.security,
+            &retained.reference.dataset_uri, retained.reference.version,
+            digest32(retained.reference.manifest_sha256.as_ref()).unwrap()).await.unwrap();
+        let page = accepted.session.partition_page(None, 1).unwrap();
+        assert_eq!(page.total_partitions, 1);
+        assert_eq!(page.partitions[0].physical_rows, ROWS);
+        page.partitions[0].partition_id
+    });
+    let mut receipts = retained.receipts.clone();
+    receipts.physical_projection = columns.iter().copied().chain(std::iter::once(ROW_POSITION))
+        .map(str::to_owned).collect();
+    let partition = ScanPartitionDetail { partition_id, physical_rows: ROWS,
+        manifest_sha256: retained.reference.manifest_sha256.clone(),
+        physical_schema_sha256: retained.reference.physical_schema_sha256.clone(),
+        accepted_snapshot: Some(retained.reference.clone()), exact_read_receipts: Some(receipts),
+        visible_rows: Some(ROWS),
+    }.encode_to_vec();
+    let epoch = deadline();
+    let mut task = SelectedSdkTask::open(epoch);
+    #[cfg(not(feature = "native-owner-fixtures"))]
+    let storage = NativeStorage::open(&fixture.binding);
+    #[cfg(not(feature = "native-owner-fixtures"))]
+    let mut slots = RetainedSlots::new(&storage, retained);
+    #[cfg(feature = "native-owner-fixtures")]
+    let mut native = crate::modern_selected_read_ffi::tests::native_host::Task::create_s3(
+        &partition, &fixture.binding, epoch, retained.receipts.objects.len() + 1);
+    #[cfg(feature = "native-owner-fixtures")]
+    let mut slots = RetainedSlots(native.callbacks());
+    #[cfg(feature = "native-owner-fixtures")]
+    native.require_active();
+    let cursor = SelectedSdkCursor(unsafe { lance_ffi_selected_partition_open(task.0,
+        partition.as_ptr(), partition.len(), slots.0.as_mut_ptr(), slots.0.len()) });
+    assert!(!cursor.0.is_null(), "{}", diagnostic());
+    #[cfg(feature = "native-owner-fixtures")]
+    native.require_active();
+    assert!(slots.0.iter().all(|slot| slot.owner.is_null() && slot.close.is_none()));
+    let mut values = Vec::new();
+    loop {
+        let mut array = ffi::FFI_ArrowArray::empty();
+        let mut schema = arrow_schema::ffi::FFI_ArrowSchema::empty();
+        #[cfg(feature = "native-owner-fixtures")]
+        native.require_active();
+        let status = unsafe { lance_ffi_selected_partition_next(cursor.0, 1, &mut array, &mut schema) };
+        #[cfg(feature = "native-owner-fixtures")]
+        native.require_active();
+        match status {
+            0 => break,
+            1 => {
+                let batch = RecordBatch::from(StructArray::from(unsafe { ffi::from_ffi(array, &schema) }.unwrap()));
+                assert_eq!(batch.num_rows(), 1);
+                let position = batch.column(columns.len()).as_any().downcast_ref::<Int64Array>().unwrap();
+                assert_eq!(position.value(0), values.len() as i64);
+                values.push((0..columns.len()).map(|i| {
+                    let actual = batch.column(i).as_any().downcast_ref::<Int32Array>().unwrap();
+                    (!actual.is_null(0)).then(|| actual.value(0))
+                }).collect());
+            }
+            _ => panic!("Official selected retained S3 read: {}", diagnostic()),
+        }
+    }
+    drop(cursor);
+    task.finish();
+    #[cfg(feature = "native-owner-fixtures")]
+    {
+        let facts = native.facts();
+        assert_eq!(facts.closed, (retained.receipts.objects.len() + 1) as u64);
+        assert_eq!(facts.active, 0);
+        assert_eq!(facts.stopped, 0);
+        assert!(facts.payload_calls > 0 && facts.metadata_calls > 0);
+        assert!(facts.requested_bytes > 0);
+        assert_eq!(facts.requested_bytes, facts.returned_bytes);
+        native.finish();
+    }
+    values
+}
+
+fn verify_original_members(fixture: &Fixture, retained: &Retained) {
+    let storage = NativeStorage::open(&fixture.binding);
+    let receipts = std::iter::once(retained.receipts.manifest.as_ref().unwrap())
+        .chain(&retained.receipts.objects).collect::<Vec<_>>();
+    let export = std::env::var_os("PANGROVA_LANCE_SCHEMA_ABI_FIXTURE_ROOT").map(PathBuf::from);
+    if let Some(dir) = &export {
+        std::fs::write(dir.join("retained-accepted.pb"), retained.reference.encode_to_vec()).unwrap();
+        std::fs::write(dir.join("retained-count.txt"), format!("{}\n", receipts.len())).unwrap();
+    }
+    for (index, original) in receipts.into_iter().enumerate() {
+        let reader = RetainedMember::open(&storage, &retained.reference, original);
+        let bytes = reader.read_original(original);
+        if let Some(dir) = &export {
+            std::fs::write(dir.join(format!("retained-{index}-receipt.pb")), original.encode_to_vec()).unwrap();
+            std::fs::write(dir.join(format!("retained-{index}-bytes.bin")), bytes).unwrap();
+            std::fs::write(dir.join(format!("retained-{index}-version.txt")),
+                &original.revision.as_ref().unwrap().version_id).unwrap();
+        }
     }
 }
 
@@ -437,6 +644,17 @@ fn official_schema_rename_drop_and_historical_reads_via_c_abi() {
     assert_eq!(original.receipts.objects, renamed.receipts.objects);
     assert_eq!(renamed.receipts.objects, dropped.receipts.objects);
     assert_eq!(dropped.receipts.objects, added.receipts.objects);
+    // Independently exercise the actual official ABI22 exact member opener
+    // and selected partition cursor on original and evolved historical S3
+    // snapshots, without changing ordinary reader/task admission.
+    assert_eq!(crate::modern_read_ffi::lance_ffi_abi_version(), 22);
+    verify_original_members(&fixture, &original);
+    assert_eq!(read_selected(&fixture, &original, &["id", "value"]), expected);
+    assert_eq!(read_selected(&fixture, &renamed, &["id", "category"]), expected);
+    assert_eq!(read_selected(&fixture, &dropped, &["id"]),
+        vec![vec![Some(10)], vec![Some(20)], vec![Some(30)]]);
+    assert_eq!(read_selected(&fixture, &added, &["id", "category"]),
+        vec![vec![Some(10), None], vec![Some(20), None], vec![Some(30), None]]);
     assert_eq!((original.reference.version, renamed.reference.version, dropped.reference.version, added.reference.version),
         (1, 2, 3, 4));
 }

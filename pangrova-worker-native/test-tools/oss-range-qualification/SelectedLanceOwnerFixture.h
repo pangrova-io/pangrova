@@ -25,7 +25,12 @@ typedef struct PangrovaSelectedFixtureFacts {
 
 int32_t pangrova_selected_owner_fixture_create(const uint8_t* partition, size_t partition_len,
     const PangrovaSelectedFixtureBytes* data, size_t count, uint64_t deadline_epoch_ms, void** out);
+// Explicit actual isolated versioned-S3 variant. Input binding is the same
+// original Worker-local fixture storage already authorized by its test.
+int32_t pangrova_selected_s3_owner_fixture_create(const uint8_t* partition, size_t partition_len,
+    const uint8_t* binding, size_t binding_len, uint64_t deadline_epoch_ms, void** out);
 int32_t pangrova_selected_owner_fixture_slots(void* task, LanceCJoinedReadOwner* out, size_t count);
+int32_t pangrova_selected_owner_fixture_require_active(void* task);
 int32_t pangrova_selected_owner_fixture_facts(void* task, PangrovaSelectedFixtureFacts* out);
 int32_t pangrova_selected_owner_fixture_close(void* task);
 

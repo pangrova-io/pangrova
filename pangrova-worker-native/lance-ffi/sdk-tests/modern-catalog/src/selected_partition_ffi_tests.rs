@@ -4,7 +4,7 @@
 use super::*;
 use crate::{
     canonical::pangrova::protocol::v2::{
-        checksum::Algorithm, AcceptedSourceSnapshotRef, CatalogExecutionBinding, Checksum,
+        checksum::Algorithm, exact_object_revision_ref::Provider, AcceptedSourceSnapshotRef, CatalogExecutionBinding, Checksum,
         ExactObjectRevisionRef, LancePartitionReadReceipts,
     },
     physical_file::legacy_digest,
@@ -96,7 +96,7 @@ fn callbacks(objects: &[Arc<[u8]>], closed: &Arc<AtomicUsize>) -> Vec<LanceCJoin
 // shared StorageReadLease instead of the transport-free Rust callbacks.
 // Both branches consume the exact same actual SDK fixture and C ABI cursor.
 #[cfg(feature = "native-owner-fixtures")]
-mod native_host {
+pub(crate) mod native_host {
     use super::{Arc, LanceCJoinedReadOwner};
     use std::{ffi::c_void, ptr};
 
@@ -107,29 +107,32 @@ mod native_host {
     }
     #[repr(C)]
     #[derive(Default)]
-    pub(super) struct Facts {
-        pub(super) metadata_calls: u64,
-        pub(super) payload_calls: u64,
-        pub(super) requested_bytes: u64,
-        pub(super) returned_bytes: u64,
-        pub(super) active: u64,
-        pub(super) closed: u64,
-        pub(super) stopped: u64,
+    pub(crate) struct Facts {
+        pub(crate) metadata_calls: u64,
+        pub(crate) payload_calls: u64,
+        pub(crate) requested_bytes: u64,
+        pub(crate) returned_bytes: u64,
+        pub(crate) active: u64,
+        pub(crate) closed: u64,
+        pub(crate) stopped: u64,
     }
     unsafe extern "C" {
         fn pangrova_selected_owner_fixture_create(partition: *const u8, partition_len: usize,
             data: *const Bytes, count: usize, deadline_epoch_ms: u64, out: *mut *mut c_void) -> i32;
+        fn pangrova_selected_s3_owner_fixture_create(partition: *const u8, partition_len: usize,
+            binding: *const u8, binding_len: usize, deadline_epoch_ms: u64, out: *mut *mut c_void) -> i32;
         fn pangrova_selected_owner_fixture_slots(task: *mut c_void, out: *mut LanceCJoinedReadOwner,
             count: usize) -> i32;
+        fn pangrova_selected_owner_fixture_require_active(task: *mut c_void) -> i32;
         fn pangrova_selected_owner_fixture_facts(task: *mut c_void, out: *mut Facts) -> i32;
         fn pangrova_selected_owner_fixture_close(task: *mut c_void) -> i32;
     }
-    pub(super) struct Task {
+    pub(crate) struct Task {
         owner: *mut c_void,
         count: usize,
     }
     impl Task {
-        pub(super) fn create(partition: &[u8], data: &[Arc<[u8]>], deadline: u64) -> Self {
+        pub(crate) fn create(partition: &[u8], data: &[Arc<[u8]>], deadline: u64) -> Self {
             let bytes = data.iter().map(|member| Bytes {
                 bytes: member.as_ptr(), length: member.len(),
             }).collect::<Vec<_>>();
@@ -139,7 +142,14 @@ mod native_host {
             assert!(!owner.is_null());
             Self { owner, count: data.len() }
         }
-        pub(super) fn callbacks(&self) -> Vec<LanceCJoinedReadOwner> {
+        pub(crate) fn create_s3(partition: &[u8], binding: &[u8], deadline: u64, count: usize) -> Self {
+            let mut owner = ptr::null_mut();
+            assert_eq!(unsafe { pangrova_selected_s3_owner_fixture_create(partition.as_ptr(), partition.len(),
+                binding.as_ptr(), binding.len(), deadline, &mut owner) }, 0);
+            assert!(!owner.is_null());
+            Self { owner, count }
+        }
+        pub(crate) fn callbacks(&self) -> Vec<LanceCJoinedReadOwner> {
             let mut slots = (0..self.count).map(|_| LanceCJoinedReadOwner {
                 owner: ptr::null_mut(), stat: None, read: None, cancel: None, close: None,
             }).collect::<Vec<_>>();
@@ -147,12 +157,15 @@ mod native_host {
                 slots.as_mut_ptr(), slots.len()) }, 0);
             slots
         }
-        pub(super) fn facts(&self) -> Facts {
+        pub(crate) fn require_active(&self) {
+            assert_eq!(unsafe { pangrova_selected_owner_fixture_require_active(self.owner) }, 0);
+        }
+        pub(crate) fn facts(&self) -> Facts {
             let mut result = Facts::default();
             assert_eq!(unsafe { pangrova_selected_owner_fixture_facts(self.owner, &mut result) }, 0);
             result
         }
-        pub(super) fn finish(&mut self) {
+        pub(crate) fn finish(&mut self) {
             let owner = std::mem::replace(&mut self.owner, ptr::null_mut());
             assert_eq!(unsafe { pangrova_selected_owner_fixture_close(owner) }, 0);
         }
@@ -263,8 +276,18 @@ fn output(reader: *mut LanceCSelectedPartition) -> Option<RecordBatch> {
 
 pub(crate) fn actual_host_selected_partition_reads_original_values_and_retains_arrow_after_close() {
     let (partition, data, original_schema) = actual_fixture();
+    if let Some(directory) = std::env::var_os("PANGROVA_LANCE_MANAGED_ABI_FIXTURE_ROOT") {
+        let directory = PathBuf::from(directory).join("selected");
+        fs::create_dir(&directory).unwrap();
+        fs::write(directory.join("partition.pb"), &partition).unwrap();
+        fs::write(directory.join("member-count.txt"), format!("{}\n", data.len())).unwrap();
+        for (index, bytes) in data.iter().enumerate() {
+            fs::write(directory.join(format!("member-{index}.bin")), bytes.as_ref()).unwrap();
+        }
+    }
+
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
-    assert_eq!(lance_ffi_selected_read_abi_version(), 1);
+    assert_eq!(crate::modern_read_ffi::lance_ffi_abi_version(), 22);
     let task = lance_ffi_selected_read_task_open(now + 60_000, 1_048_576, METADATA_BUDGET,
         MAX_DECODED_BYTES as u64);
     assert!(!task.is_null());
@@ -277,18 +300,30 @@ pub(crate) fn actual_host_selected_partition_reads_original_values_and_retains_a
         let mut owners = callbacks(&data, &closed);
         #[cfg(feature = "native-owner-fixtures")]
         let mut owners = native.callbacks();
+        #[cfg(feature = "native-owner-fixtures")]
+        native.require_active();
         let cursor = unsafe { lance_ffi_selected_partition_open(task, partition.as_ptr(), partition.len(),
             owners.as_mut_ptr(), owners.len()) };
         assert!(!cursor.is_null(), "Official selected partition must open");
+        #[cfg(feature = "native-owner-fixtures")]
+        native.require_active();
         assert!(owners.iter().all(|slot| slot.owner.is_null() && slot.close.is_none()));
         cursor
     };
     let first = open();
     let second = open();
     let mut schema = FFI_ArrowSchema::empty();
+    #[cfg(feature = "native-owner-fixtures")]
+    native.require_active();
     assert_eq!(unsafe { lance_ffi_selected_partition_schema(first, &mut schema) }, 0);
+    #[cfg(feature = "native-owner-fixtures")]
+    native.require_active();
     assert_eq!(Schema::try_from(&schema).unwrap(), original_schema);
+    #[cfg(feature = "native-owner-fixtures")]
+    native.require_active();
     let retained = output(first).unwrap();
+    #[cfg(feature = "native-owner-fixtures")]
+    native.require_active();
     unsafe { lance_ffi_selected_partition_close(first); }
     #[cfg(not(feature = "native-owner-fixtures"))]
     assert_eq!(closed.load(Ordering::Relaxed), data.len());
@@ -299,10 +334,22 @@ pub(crate) fn actual_host_selected_partition_reads_original_values_and_retains_a
         assert_eq!(facts.stopped, 0);
         assert_eq!(facts.active, 0);
     }
+    #[cfg(feature = "native-owner-fixtures")]
+    native.require_active();
     let first_row = output(second).unwrap();
+    #[cfg(feature = "native-owner-fixtures")]
+    native.require_active();
     assert_eq!(retained, first_row);
+    #[cfg(feature = "native-owner-fixtures")]
+    native.require_active();
     let second_row = output(second).unwrap();
+    #[cfg(feature = "native-owner-fixtures")]
+    native.require_active();
+    #[cfg(feature = "native-owner-fixtures")]
+    native.require_active();
     assert!(output(second).is_none());
+    #[cfg(feature = "native-owner-fixtures")]
+    native.require_active();
     assert_eq!(first_row.num_rows(), 1);
     assert_eq!(second_row.num_rows(), 1);
     assert_eq!(first_row.num_columns(), 2);

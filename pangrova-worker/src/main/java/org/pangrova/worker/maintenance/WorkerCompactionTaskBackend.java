@@ -16,6 +16,8 @@ import org.pangrova.protocol.v2.TaskReportOrigin;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.protocol.v2.TaskState;
 import org.pangrova.worker.execution.WorkerExecutedTaskBackend;
+import org.pangrova.worker.resource.memory.MemoryArbitrator;
+import org.pangrova.worker.resource.memory.NodeMemoryPool;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -28,6 +30,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
 
 /**
  * Bounded Worker owner of one actual connector compaction stage.
@@ -46,6 +49,8 @@ public final class WorkerCompactionTaskBackend implements WorkerExecutedTaskBack
     private final ThreadPoolExecutor executor;
     private final int maxSessions;
     private final Runnable closeDeployment;
+    private final Supplier<MemoryArbitrator> memoryArbitrator;
+    private final Supplier<NodeMemoryPool> nodeMemoryPool;
     private boolean deploymentClosed;
     private final ConcurrentHashMap<Long, Session> sessions = new ConcurrentHashMap<>();
     private final AtomicLong nextHandle = new AtomicLong();
@@ -64,7 +69,16 @@ public final class WorkerCompactionTaskBackend implements WorkerExecutedTaskBack
     /** Resources borrowed by the provider (for example the stage client) outlive every physical stage. */
     public WorkerCompactionTaskBackend(java.util.Collection<? extends CompactionWorkerResources> providers,
             int maxConcurrent, int queueCapacity, Runnable closeDeployment) {
+        this(providers, maxConcurrent, queueCapacity, closeDeployment, () -> null, () -> null);
+    }
+
+    /** Uses the existing Worker memory authorities, initialized before a stage may run. */
+    public WorkerCompactionTaskBackend(java.util.Collection<? extends CompactionWorkerResources> providers,
+            int maxConcurrent, int queueCapacity, Runnable closeDeployment,
+            Supplier<MemoryArbitrator> memoryArbitrator, Supplier<NodeMemoryPool> nodeMemoryPool) {
         this.closeDeployment = Objects.requireNonNull(closeDeployment, "compaction deployment close");
+        this.memoryArbitrator = Objects.requireNonNull(memoryArbitrator, "Worker memory arbitrator");
+        this.nodeMemoryPool = Objects.requireNonNull(nodeMemoryPool, "Worker node memory pool");
         this.providers = List.copyOf(Objects.requireNonNull(providers, "qualified compaction providers"));
         if (this.providers.isEmpty() || maxConcurrent <= 0 || queueCapacity <= 0) {
             throw new IllegalArgumentException("Compaction execution requires bounded positive concurrency and queue");
@@ -173,6 +187,47 @@ public final class WorkerCompactionTaskBackend implements WorkerExecutedTaskBack
         return session;
     }
 
+    /** Keeps the host Arrow owner with the same original physical lease until both really close. */
+    private final class ScopedLease implements CompactionWorkerResources.Lease {
+        private final TaskRequest request;
+        private final CompactionWorkerResources.Lease physical;
+        private WorkerCompactionNativeResources nativeResources;
+        private boolean physicalClosed;
+
+        private ScopedLease(TaskRequest request, CompactionWorkerResources.Lease physical) {
+            this.request = request;
+            this.physical = physical;
+        }
+
+        @Override public void requireActive() {
+            physical.requireActive();
+        }
+
+        @Override public org.pangrova.connector.api.compaction.CompactionStage.Receipt stage(
+                org.pangrova.connector.api.compaction.CompactionStage.Attempt attempt, Runnable requireActive) {
+            var budget = physical.nativeSortBudget();
+            if (budget.isEmpty()) {
+                return physical.stage(attempt, requireActive);
+            }
+            requireActive.run();
+            nativeResources = WorkerCompactionNativeResources.open(budget.orElseThrow(), request.getResourceGrant(),
+                    nodeMemoryPool.get(), memoryArbitrator.get());
+            requireActive.run();
+            return physical.stage(attempt, requireActive, nativeResources);
+        }
+
+        @Override public void close() {
+            if (!physicalClosed) {
+                physical.close();
+                physicalClosed = true;
+            }
+            if (nativeResources != null) {
+                nativeResources.close();
+                nativeResources = null;
+            }
+        }
+    }
+
     private final class Session {
         private final TaskRequest request;
         private final CompactionStageCodec.Work work;
@@ -244,7 +299,8 @@ public final class WorkerCompactionTaskBackend implements WorkerExecutedTaskBack
             TaskReport candidate;
             try {
                 requireActive();
-                opened = Objects.requireNonNull(resources.open(request, work), "compaction stage lease");
+                opened = new ScopedLease(request,
+                        Objects.requireNonNull(resources.open(request, work), "compaction stage lease"));
                 var receipt = WorkerCompactionStage.executeLeased(work, opened, this::requireActive);
                 candidate = CompactionStageCodec.stageReport(request, receipt);
             } catch (RuntimeException | Error failure) {

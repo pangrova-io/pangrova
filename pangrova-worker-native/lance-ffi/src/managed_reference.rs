@@ -27,6 +27,100 @@ pub(crate) fn validate(reference: &AcceptedSourceSnapshotRef, uri: &str, version
     Ok(())
 }
 
+// The official retained-read cohort shares one exact root-local original
+// object shape. Provider I/O and task admission are deliberately separate.
+#[cfg(feature = "official-candidate")]
+pub(crate) struct OriginalManagedObject {
+    pub(crate) path: object_store::path::Path,
+    pub(crate) version: String,
+    pub(crate) bytes: u64,
+    pub(crate) sha256: [u8; 32],
+}
+
+#[cfg(feature = "official-candidate")]
+pub(crate) fn exact_digest32(
+    value: Option<&crate::canonical::pangrova::protocol::v2::Checksum>,
+) -> Result<[u8; 32], String> {
+    let checksum = value.ok_or("Original managed receipt lacks its SHA-256")?;
+    if checksum.algorithm != Algorithm::Sha256 as i32 {
+        return Err("Original managed receipt requires SHA-256".into());
+    }
+    checksum.digest.as_slice().try_into()
+        .map_err(|_| "Original managed receipt digest length differs".into())
+}
+
+#[cfg(feature = "official-candidate")]
+pub(crate) fn exact_managed_root(
+    accepted: &AcceptedSourceSnapshotRef,
+) -> Result<object_store::path::Path, String> {
+    use object_store::ObjectStoreScheme;
+    validate(accepted, &accepted.dataset_uri, accepted.version)?;
+    if accepted.exact_revision_scope_sha256.len() != 32 {
+        return Err("Selected read requires its original immutable S3 scope".into());
+    }
+    let url = url::Url::parse(&accepted.dataset_uri).map_err(|error| error.to_string())?;
+    if url.scheme() != "s3" || url.host_str().is_none() || url.port().is_some()
+        || !url.username().is_empty() || url.password().is_some() || url.query().is_some()
+        || url.fragment().is_some() || accepted.dataset_uri.ends_with('/')
+    {
+        return Err("Selected partition requires its original root-local S3 namespace".into());
+    }
+    let (_, root) = ObjectStoreScheme::parse(&url).map_err(|error| error.to_string())?;
+    if root.as_ref().is_empty() {
+        return Err("Selected partition lacks its original dataset root".into());
+    }
+    Ok(root)
+}
+
+#[cfg(feature = "official-candidate")]
+pub(crate) fn original_managed_object(
+    root: &object_store::path::Path, scope: &[u8],
+    receipt: &crate::canonical::pangrova::protocol::v2::LanceReadObjectReceipt,
+) -> Result<OriginalManagedObject, String> {
+    use object_store::path::Path;
+    use crate::canonical::pangrova::protocol::v2::exact_object_revision_ref::Provider;
+    // Same canonical source-relative key vocabulary as AcceptedSourceSnapshot.
+    let value = &receipt.relative_path;
+    if value.is_empty() || value.len() > 2048
+        || value.split('/').any(|part| part.is_empty() || part == "." || part == "..")
+        || !value.bytes().all(|byte| byte.is_ascii_alphanumeric()
+            || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'='))
+    {
+        return Err("Selected receipt requires a canonical relative object key".into());
+    }
+    let relative = Path::parse(value).map_err(|error| error.to_string())?;
+    let path = Path::from_iter(root.parts().chain(relative.parts()));
+    let revision = receipt.revision.as_ref().ok_or("Selected receipt lacks its original provider version")?;
+    if scope.len() != 32 || revision.provider != Provider::S3 as i32
+        || revision.scope_sha256.as_slice() != scope || revision.object_key != path.as_ref()
+        || !crate::source_version_ffi::valid_version(&revision.version_id)
+        || revision.version_id.contains(' ')
+    {
+        return Err("Selected receipt differs from its original exact managed namespace".into());
+    }
+    let bytes = revision.size_bytes.ok_or("Selected receipt lacks its immutable byte extent")?;
+    if bytes > i64::MAX as u64 {
+        return Err("Selected receipt has an invalid byte extent".into());
+    }
+    Ok(OriginalManagedObject { path, version: revision.version_id.clone(), bytes,
+        sha256: exact_digest32(receipt.content_sha256.as_ref())? })
+}
+
+#[cfg(feature = "official-candidate")]
+pub(crate) fn require_original_manifest(
+    accepted: &AcceptedSourceSnapshotRef,
+    receipt: &crate::canonical::pangrova::protocol::v2::LanceReadObjectReceipt,
+    object: &OriginalManagedObject,
+) -> Result<(), String> {
+    if receipt.relative_path != accepted.manifest_relative_path
+        || object.bytes != accepted.size_bytes
+        || object.sha256 != exact_digest32(accepted.manifest_sha256.as_ref())?
+    {
+        return Err("Selected manifest differs from its original accepted receipt".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn remaining_commit_time(deadline_epoch_ms: u64) -> Result<Duration, String> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)

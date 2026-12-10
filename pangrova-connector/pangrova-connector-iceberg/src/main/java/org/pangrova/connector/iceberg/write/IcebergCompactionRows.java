@@ -9,12 +9,14 @@ import org.apache.iceberg.data.IdentityPartitionConverters;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.formats.FormatModelRegistry;
 import org.apache.iceberg.io.CloseableIterable;
+import org.apache.iceberg.io.CloseableIterator;
 import org.apache.iceberg.util.PartitionUtil;
 import org.pangrova.connector.iceberg.read.IcebergDataFileReader;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.List;
+import java.util.Objects;
 import java.util.function.Consumer;
 import java.util.function.LongPredicate;
 import java.util.function.ObjLongConsumer;
@@ -71,23 +73,80 @@ final class IcebergCompactionRows {
 
     private static Transfer transferTo(Table table, FileScanTask task, LongPredicate deletedPositions,
             Predicate<Record> keep, Consumer<Record> survivor, Runnable checkpoint) {
+        long surviving = 0;
+        try (var input = openWholeFile(table, table.schema(), task, checkpoint)) {
+            Record row;
+            while ((row = input.next()) != null) {
+                // Positions are the original physical ordinals, including deleted rows.
+                if (!deletedPositions.test(input.physicalRows() - 1) && keep.test(row)) {
+                    survivor.accept(row);
+                    surviving = Math.incrementExact(surviving);
+                }
+            }
+            return new Transfer(input.physicalRows(), surviving);
+        } catch (IOException failure) {
+            throw new UncheckedIOException("Failed to read data file: " + task.file().path(), failure);
+        }
+    }
+
+    /** The same exact SDK whole-file owner serves synchronous transfer and bounded batch consumers. */
+    static WholeFileInput openWholeFile(Table table, Schema schema, FileScanTask task, Runnable checkpoint) {
         if (!IcebergDataFileReader.supports(task.file().format()) || task.start() != 0
                 || task.length() != task.file().fileSizeInBytes() || task.file().recordCount() < 0) {
             throw new IllegalArgumentException("Iceberg row transfer requires an original whole supported data file");
         }
-        long[] surviving = {0};
         checkpoint.run();
-        var reader = openTask(table, table.schema(), task);
-        long physical = visitRows(reader, task, deletedPositions, (row, position) -> {
-            if (keep.test(row)) {
-                survivor.accept(row);
-                surviving[0] = Math.incrementExact(surviving[0]);
-            }
-        }, true, checkpoint);
-        if (physical != task.file().recordCount()) {
-            throw new IllegalStateException("Iceberg compaction scan differs from original row count");
+        return new WholeFileInput(openTask(table, schema, task), task.file().recordCount(), checkpoint);
+    }
+
+    /** One scoped pull reader; no whole-group row materialization inside the source. */
+    static final class WholeFileInput implements AutoCloseable {
+        private final CloseableIterable<Record> reader;
+        private final long expectedRows;
+        private final Runnable checkpoint;
+        private CloseableIterator<Record> iterator;
+        private long physicalRows;
+        private boolean exhausted;
+        private boolean closed;
+
+        private WholeFileInput(CloseableIterable<Record> reader, long expectedRows, Runnable checkpoint) {
+            this.reader = reader;
+            this.expectedRows = expectedRows;
+            this.checkpoint = checkpoint;
         }
-        return new Transfer(physical, surviving[0]);
+
+        Record next() {
+            if (closed) throw new IllegalStateException("Iceberg whole-file input is closed");
+            if (exhausted) return null;
+            if (iterator == null) iterator = reader.iterator();
+            if (!iterator.hasNext()) {
+                checkpoint.run();
+                if (physicalRows != expectedRows) {
+                    throw new IllegalStateException("Iceberg compaction scan differs from original row count");
+                }
+                exhausted = true;
+                return null;
+            }
+            // The checkpoint cadence measures physical rows, not survivors.
+            if ((physicalRows & (CHECK_ROWS - 1)) == 0) checkpoint.run();
+            if (physicalRows >= expectedRows) {
+                throw new IllegalStateException("Logical scan exceeded exact physical file row count");
+            }
+            var row = Objects.requireNonNull(iterator.next(), "Iceberg SDK row");
+            physicalRows = Math.incrementExact(physicalRows);
+            return row;
+        }
+
+        long physicalRows() {
+            return physicalRows;
+        }
+
+        @Override public void close() throws IOException {
+            if (!closed) {
+                reader.close();
+                closed = true;
+            }
+        }
     }
 
     /** The finalized physical file descriptors must account for every streamed survivor. */

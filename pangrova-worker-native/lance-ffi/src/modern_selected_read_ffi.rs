@@ -1,27 +1,26 @@
-//! Private selected partition consumer for the existing joined host read owner.
+//! Official selected partition consumer for the existing joined host read owner.
 //! The governing Native task still owns credential/deadline/provider-byte
 //! grants. This ABI neither admits a network task nor widens the ordinary reader.
 use std::{collections::{HashMap, HashSet}, ptr, sync::Arc};
 use arrow_array::ffi::FFI_ArrowArray;
 use arrow_schema::ffi::FFI_ArrowSchema;
-use object_store::{path::Path, ObjectStoreScheme};
+use object_store::path::Path;
 use prost::Message;
 use sha2::{Digest, Sha256};
 use tokio::runtime::Runtime;
-use url::Url;
 
 use crate::{
     canonical::pangrova::protocol::v2::{
-        exact_object_revision_ref::Provider, LanceReadObjectReceipt, ScanPartitionDetail,
+        LanceReadObjectReceipt, ScanPartitionDetail,
     },
     exact_object::ExactObject,
     joined_owner::{native_owner::{take_joined_source, LanceCJoinedReadOwner},
         JoinedReadTask, JOINED_RANGE_BYTES},
-    managed_reference::{remaining_commit_time, validate},
+    managed_reference::{exact_digest32 as digest32, exact_managed_root, original_managed_object as original_object,
+        require_original_manifest, OriginalManagedObject as OriginalObject, remaining_commit_time},
     modern_read::{JoinedPartitionReader, ReadMembership, SnapshotReadInput,
         SnapshotReadSession, MAX_DECODED_BYTES, MAX_FIELDS, MAX_PARTITION_REQUIREMENTS},
     modern_read_ffi::{ffi, runtime},
-    modern_retained_source::digest32,
     physical_file::METADATA_BUDGET,
     row_lineage::MAX_PARTITION_ROWS,
 };
@@ -29,14 +28,13 @@ use crate::{
 type Result<T> = std::result::Result<T, String>;
 const MAX_PARTITION_WIRE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PATH_BYTES: usize = 512 * 1024;
-const MAX_RELATIVE_PATH: usize = 2048;
 const MAX_COLUMN_BYTES: usize = 8192;
 // Same original selected-read receipt contract as NativeDatasetReadReceiptPort
 // and SourceExactClosureAck; do not substitute the independent stable-ID cap.
 const MAX_SELECTED_PARTITION_ROWS: u64 = 1_048_576;
 const MAX_COMPLETE_OBJECTS: u64 = 4096 * 512;
 
-pub struct LanceCSelectedReadTask {
+pub(crate) struct LanceCSelectedReadTask {
     task: Arc<JoinedReadTask>,
     runtime: Arc<Runtime>,
     deadline: u64,
@@ -45,19 +43,13 @@ pub struct LanceCSelectedReadTask {
     decoded_bytes: usize,
 }
 
-pub struct LanceCSelectedPartition {
+pub(crate) struct LanceCSelectedPartition {
     reader: JoinedPartitionReader,
     task: Arc<JoinedReadTask>,
     runtime: Arc<Runtime>,
     deadline: u64,
 }
 
-struct OriginalObject {
-    path: Path,
-    version: String,
-    bytes: u64,
-    sha256: [u8; 32],
-}
 struct Selection {
     root: Path,
     membership: String,
@@ -71,10 +63,7 @@ struct Selection {
 }
 
 #[no_mangle]
-pub extern "C" fn lance_ffi_selected_read_abi_version() -> u32 { 1 }
-
-#[no_mangle]
-pub extern "C" fn lance_ffi_selected_read_task_open(
+pub(crate) extern "C" fn lance_ffi_selected_read_task_open(
     deadline: u64, row_bound: u64, metadata_bytes: u64, decoded_bytes: u64,
 ) -> *mut LanceCSelectedReadTask {
     ffi(ptr::null_mut(), || {
@@ -93,7 +82,7 @@ pub extern "C" fn lance_ffi_selected_read_task_open(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lance_ffi_selected_read_task_close(
+pub(crate) unsafe extern "C" fn lance_ffi_selected_read_task_close(
     task: *mut LanceCSelectedReadTask,
 ) -> i32 {
     ffi(-1, || {
@@ -102,36 +91,6 @@ pub unsafe extern "C" fn lance_ffi_selected_read_task_close(
         task.runtime.block_on(task.task.close()).map_err(|error| error.to_string())?;
         Ok(0)
     })
-}
-
-fn relative_path(value: &str) -> Result<Path> {
-    if value.is_empty() || value.len() > MAX_RELATIVE_PATH
-        || value.split('/').any(|part| part.is_empty() || part == "." || part == "..")
-        || !value.bytes().all(|byte| byte.is_ascii_alphanumeric()
-            || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'='))
-    {
-        return Err("Selected receipt requires a canonical relative object key".into());
-    }
-    Path::parse(value).map_err(|error| error.to_string())
-}
-
-fn original_object(root: &Path, scope: &[u8], receipt: &LanceReadObjectReceipt) -> Result<OriginalObject> {
-    let relative = relative_path(&receipt.relative_path)?;
-    let path = Path::from_iter(root.parts().chain(relative.parts()));
-    let revision = receipt.revision.as_ref().ok_or("Selected receipt lacks its original provider version")?;
-    if revision.provider != Provider::S3 as i32
-        || revision.scope_sha256.as_slice() != scope || revision.object_key != path.as_ref()
-        || !crate::source_version_ffi::valid_version(&revision.version_id)
-        || revision.version_id.contains(' ')
-    {
-        return Err("Selected receipt differs from its original exact managed namespace".into());
-    }
-    let bytes = revision.size_bytes.ok_or("Selected receipt lacks its immutable byte extent")?;
-    if bytes > i64::MAX as u64 {
-        return Err("Selected receipt has an invalid byte extent".into());
-    }
-    Ok(OriginalObject { path, version: revision.version_id.clone(), bytes,
-        sha256: digest32(receipt.content_sha256.as_ref())? })
 }
 
 fn framed(digest: &mut Sha256, value: &[u8]) {
@@ -182,7 +141,7 @@ fn decode_selection(task: &LanceCSelectedReadTask, bytes: &[u8]) -> Result<Selec
         return Err("Selected partition bytes are not canonical".into());
     }
     let accepted = partition.accepted_snapshot.as_ref().ok_or("Missing original accepted snapshot")?;
-    validate(accepted, &accepted.dataset_uri, accepted.version)?;
+    let root = exact_managed_root(accepted)?;
     let receipts = partition.exact_read_receipts.as_ref().ok_or("Missing original selected receipts")?;
     let scope = accepted.exact_revision_scope_sha256.as_slice();
     if scope.len() != 32 || accepted.size_bytes > task.metadata_bytes
@@ -197,25 +156,9 @@ fn decode_selection(task: &LanceCSelectedReadTask, bytes: &[u8]) -> Result<Selec
         return Err("Selected partition differs from its original managed snapshot or bound".into());
     }
     require_projection(&receipts.physical_projection)?;
-    let url = Url::parse(&accepted.dataset_uri).map_err(|error| error.to_string())?;
-    if url.scheme() != "s3" || url.host_str().is_none() || url.port().is_some()
-        || !url.username().is_empty() || url.password().is_some() || url.query().is_some()
-        || url.fragment().is_some() || accepted.dataset_uri.ends_with('/')
-    {
-        return Err("Selected partition requires its original root-local S3 namespace".into());
-    }
-    let (_, root) = ObjectStoreScheme::parse(&url).map_err(|error| error.to_string())?;
-    if root.as_ref().is_empty() {
-        return Err("Selected partition lacks its original dataset root".into());
-    }
     let original_manifest = receipts.manifest.as_ref().ok_or("Missing original manifest receipt")?;
     let manifest = original_object(&root, scope, original_manifest)?;
-    if original_manifest.relative_path != accepted.manifest_relative_path
-        || manifest.bytes != accepted.size_bytes
-        || manifest.sha256 != digest32(accepted.manifest_sha256.as_ref())?
-    {
-        return Err("Selected manifest differs from its original accepted receipt".into());
-    }
+    require_original_manifest(accepted, original_manifest, &manifest)?;
     let mut objects = Vec::with_capacity(receipts.objects.len());
     let mut previous: Option<&str> = None;
     let mut path_bytes = 0usize;
@@ -288,7 +231,7 @@ async fn open_partition(task: &LanceCSelectedReadTask, selected: Selection,
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lance_ffi_selected_partition_open(
+pub(crate) unsafe extern "C" fn lance_ffi_selected_partition_open(
     task: *mut LanceCSelectedReadTask, bytes: *const u8, len: usize,
     owners: *mut LanceCJoinedReadOwner, owner_count: usize,
 ) -> *mut LanceCSelectedPartition {
@@ -322,7 +265,7 @@ pub unsafe extern "C" fn lance_ffi_selected_partition_open(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lance_ffi_selected_partition_schema(
+pub(crate) unsafe extern "C" fn lance_ffi_selected_partition_schema(
     reader: *const LanceCSelectedPartition, out: *mut FFI_ArrowSchema,
 ) -> i32 {
     ffi(-1, || {
@@ -337,7 +280,7 @@ pub unsafe extern "C" fn lance_ffi_selected_partition_schema(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lance_ffi_selected_partition_next(
+pub(crate) unsafe extern "C" fn lance_ffi_selected_partition_next(
     reader: *mut LanceCSelectedPartition, max_rows: u64,
     out_array: *mut FFI_ArrowArray, out_schema: *mut FFI_ArrowSchema,
 ) -> i32 {
@@ -362,7 +305,7 @@ pub unsafe extern "C" fn lance_ffi_selected_partition_next(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lance_ffi_selected_partition_close(reader: *mut LanceCSelectedPartition) {
+pub(crate) unsafe extern "C" fn lance_ffi_selected_partition_close(reader: *mut LanceCSelectedPartition) {
     ffi((), || {
         if !reader.is_null() { drop(unsafe { Box::from_raw(reader) }); }
         Ok(())

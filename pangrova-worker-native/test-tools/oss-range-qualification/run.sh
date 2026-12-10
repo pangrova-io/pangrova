@@ -123,9 +123,11 @@ if [[ -n "${PANGROVA_JOINED_OWNER_FIXTURE_LINK_ARGS:-}" ]]; then
         -c "$here/joined_owner.cc" -o "$generated/joined_owner.o"
     "${CXX:-c++}" "${cxx_flags[@]}" -I"$worker/lance-ffi/include" \
         -c "$here/selected_owner.cc" -o "$generated/selected_owner.o"
+    "${CXX:-c++}" "${cxx_flags[@]}" -I"$worker/lance-ffi/include" \
+        -c "$worker/src/engine/resource/s3/S3ScopedVersionReader.cpp" -o "$generated/selected_s3_reader.o"
     archive="$cache/libpangrova_joined_owner_fixture.a"
     "${AR:-ar}" rcs "$generated/libpangrova_joined_owner_fixture.a" \
-        "$generated/joined_owner.o" "$generated/selected_owner.o" "${common_objects[@]}" "${objs[@]}"
+        "$generated/joined_owner.o" "$generated/selected_owner.o" "$generated/selected_s3_reader.o" "${common_objects[@]}" "${objs[@]}"
     mv "$generated/libpangrova_joined_owner_fixture.a" "$archive"
     printf '%s\n' '-Wl,--start-group' "$archive" "$sdk_archive" "${pb_libs[@]}" \
         '-Wl,--end-group' "-Wl,-rpath,$(pkg-config --variable=libdir protobuf)" \

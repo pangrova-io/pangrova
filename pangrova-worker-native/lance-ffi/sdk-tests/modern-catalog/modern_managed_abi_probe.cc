@@ -4,7 +4,10 @@
 #include "lance_c_ffi.h"
 #include <arrow/c/abi.h>
 
+#include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -14,6 +17,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -125,17 +129,134 @@ void verify(const std::filesystem::path& scope, bool positions_only) {
   }
 }
 
+// Independent archived selected cursor with the same locally captured original
+// SDK member inventory. Real Worker StorageReadLease linkage is separately
+// qualified; no provider credential or ordinary task admission here.
+struct SelectedOwner {
+  const std::vector<uint8_t>& data;
+  std::atomic<size_t>& closed;
+};
+constexpr std::string_view kOriginalVersion = "local-fixture-1";
+
+int32_t selected_stat(void* opaque, LanceCObjectStat* out) noexcept {
+  if (!opaque || !out) return -1;
+  const auto& member = *static_cast<SelectedOwner*>(opaque);
+  LanceCObjectStat stat{};
+  stat.size = member.data.size();
+  stat.last_modified_seconds = 1700000000;
+  stat.version_len = static_cast<uint32_t>(kOriginalVersion.size());
+  std::copy(kOriginalVersion.begin(), kOriginalVersion.end(), stat.version);
+  *out = stat;
+  return 0;
+}
+int32_t selected_read(void* opaque, uint64_t offset, uint8_t* out, size_t size) noexcept {
+  if (!opaque || !out || size == 0) return -1;
+  const auto& member = *static_cast<SelectedOwner*>(opaque);
+  if (offset > member.data.size() || size > member.data.size() - offset) return -1;
+  std::copy_n(member.data.data() + offset, size, out);
+  return 0;
+}
+void selected_cancel(void*) noexcept {}
+void selected_close(void* opaque) noexcept {
+  std::unique_ptr<SelectedOwner> member(static_cast<SelectedOwner*>(opaque));
+  if (member) ++member->closed;
+}
+
+struct SelectedSlots {
+  std::vector<LanceCJoinedReadOwner> value;
+  SelectedSlots(const std::vector<std::vector<uint8_t>>& data, std::atomic<size_t>& count) {
+    value.reserve(data.size());
+    try {
+      for (const auto& member : data) {
+        auto owner = std::make_unique<SelectedOwner>(SelectedOwner{member, count});
+        value.push_back({owner.get(), selected_stat, selected_read, selected_cancel, selected_close});
+        (void)owner.release();
+      }
+    } catch (...) {
+      release();
+      throw;
+    }
+  }
+  ~SelectedSlots() { release(); }
+  void release() noexcept {
+    for (auto& slot : value) if (slot.owner) { slot.close(slot.owner); slot = {}; }
+  }
+};
+
+void verify_selected(const std::filesystem::path& root) {
+  const auto partition = bytes(root / "partition.pb");
+  size_t count = 0;
+  std::ifstream countFile(root / "member-count.txt");
+  require(static_cast<bool>(countFile >> count) && count >= 2 && count <= 257,
+      "Missing original bounded selected inventory");
+  std::vector<std::vector<uint8_t>> data;
+  data.reserve(count);
+  for (size_t i = 0; i < count; ++i) {
+    data.push_back(bytes(root / ("member-" + std::to_string(i) + ".bin")));
+  }
+  const auto deadline = std::chrono::duration_cast<std::chrono::milliseconds>(
+      (std::chrono::system_clock::now() + std::chrono::seconds(60)).time_since_epoch()).count();
+  std::atomic<size_t> closed{0};
+  std::unique_ptr<LanceCSelectedReadTask, decltype(&lance_ffi_selected_read_task_close)> task(
+      lance_ffi_selected_read_task_open(static_cast<uint64_t>(deadline), 1048576, 64 * 1024 * 1024,
+          64 * 1024 * 1024), lance_ffi_selected_read_task_close);
+  require(task != nullptr, "Cannot open official ABI22 selected SDK task");
+  auto open = [&] {
+    SelectedSlots slots(data, closed);
+    std::unique_ptr<LanceCSelectedPartition, decltype(&lance_ffi_selected_partition_close)> cursor(
+        lance_ffi_selected_partition_open(task.get(), partition.data(), partition.size(),
+            slots.value.data(), slots.value.size()), lance_ffi_selected_partition_close);
+    require(cursor != nullptr, "Cannot consume exact selected partition in the official archive");
+    require(std::all_of(slots.value.begin(), slots.value.end(), [](const auto& slot) {
+          return !slot.owner && !slot.close;
+        }), "Selected cursor did not transfer each original owner exactly once");
+    return cursor;
+  };
+  auto first = open();
+  auto second = open();
+  Batch schema;
+  require(lance_ffi_selected_partition_schema(first.get(), &schema.schema) == 0 &&
+      schema.schema.n_children > 0, "Original selected base schema unavailable");
+  Batch retained;
+  require(lance_ffi_selected_partition_next(first.get(), 1, &retained.array, &retained.schema) == 1,
+      "Selected archive first batch unavailable");
+  require(retained.array.n_children == 2 && retained.schema.n_children == 2 &&
+      retained.array.children && retained.schema.children, "Selected retained first Arrow batch differs");
+  first.reset();
+  require(closed.load() == count, "Closing one cursor must release only its own objects");
+  std::vector<int64_t> ids, positions;
+  while (true) {
+    Batch batch;
+    const auto status = lance_ffi_selected_partition_next(second.get(), 1, &batch.array, &batch.schema);
+    if (status == 0) break;
+    require(status == 1 && batch.array.length == 1 && batch.array.n_children == 2 &&
+        batch.schema.n_children == 2 && batch.array.children && batch.schema.children,
+        "Selected archived Arrow output differs from its frozen projection");
+    ids.push_back(int64_value(*batch.array.children[0], *batch.schema.children[0], "id"));
+    positions.push_back(int64_value(*batch.array.children[1], *batch.schema.children[1], "$pangrova$row_position"));
+  }
+  require(ids == std::vector<int64_t>{std::numeric_limits<int64_t>::min(), std::numeric_limits<int64_t>::max()} &&
+      positions == std::vector<int64_t>{0, 2}, "Selected archived historical values or row positions differ");
+  second.reset();
+  require(closed.load() == 2 * count, "All original selected objects must release exactly once");
+  require(lance_ffi_selected_read_task_close(task.release()) == 0, "Selected SDK task did not join");
+  require(int64_value(*retained.array.children[0], *retained.schema.children[0], "id") ==
+      std::numeric_limits<int64_t>::min(), "Arrow output lost ownership after selected cursor closed");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   try {
     if (argc != 2) throw std::runtime_error("Usage: modern-managed-abi-probe <fixture-root>");
+    require(lance_ffi_abi_version() == 22u, "Expected single official Lance ABI22");
     require(lance_ffi_runtime_init() == 0, "Cannot initialize official Lance runtime");
     const std::filesystem::path root(argv[1]);
     verify(root / "legacy-dataset", false);
     verify(root / "legacy-deleted-dataset", true);
+    verify_selected(root / "selected");
     lance_ffi_runtime_shutdown();
-    std::cout << "Official ordinary Dataset C++ ABI: 2 exact pages, 5 visible rows, positions preserved\n";
+    std::cout << "Official ordinary and exact selected Dataset ABI22 C++: original rows/positions and joined owner release verified\n";
     return 0;
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

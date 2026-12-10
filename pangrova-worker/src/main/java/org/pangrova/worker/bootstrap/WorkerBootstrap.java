@@ -263,7 +263,8 @@ public final class WorkerBootstrap {
             java.util.Collection<? extends org.pangrova.protocol.maintenance.CompactionWorkerResources> providers,
             int maxConcurrent, int queueCapacity, Runnable closeDeployment) {
         var backend = new org.pangrova.worker.maintenance.WorkerCompactionTaskBackend(
-                providers, maxConcurrent, queueCapacity, closeDeployment);
+                providers, maxConcurrent, queueCapacity, closeDeployment,
+                refs::memoryArbitrator, refs::nodeMemoryPool);
         try {
             registerWorkerExecutedTaskBackend(backend);
         } catch (RuntimeException | Error failure) {

@@ -4,6 +4,12 @@
 use std::{ffi::CStr, os::raw::c_char, ptr};
 use prost::Message;
 use crate::canonical::pangrova::protocol::v2::{CatalogExecutionBinding, checksum::Algorithm};
+#[cfg(feature = "official-candidate")]
+use crate::{
+    canonical::pangrova::protocol::v2::{AcceptedSourceSnapshotRef, LanceReadObjectReceipt},
+    managed_reference::{exact_managed_root, original_managed_object, require_original_manifest},
+    modern_read_ffi::{ffi, runtime},
+};
 use crate::storage::PublishedFormat;
 use crate::set_last_error;
 
@@ -55,6 +61,17 @@ pub extern "C" fn lance_ffi_paimon_source_version_reader_open(
         Some((PublishedFormat::Paimon, table_root)))
 }
 
+fn require_catalog(catalog: &CatalogExecutionBinding, connector: &str) -> Result<(), String> {
+    if catalog.connector_provider != connector || catalog.catalog_name.trim().is_empty()
+        || catalog.catalog_incarnation_id.trim().is_empty() || catalog.catalog_revision == 0
+        || catalog.catalog_revision > i64::MAX as u64
+        || catalog.configuration_fingerprint.as_ref().is_none_or(|fingerprint|
+            fingerprint.algorithm != Algorithm::Sha256 as i32 || fingerprint.digest.len() != 32) {
+        return Err("Exact source requires its original catalog deployment".into());
+    }
+    Ok(())
+}
+
 fn source_version_reader_open(
     storage: *const LanceCStorage, uri: *const c_char, version: *const c_char,
     object_size: u64, scope: *const u8, catalog: *const u8, catalog_len: usize,
@@ -73,13 +90,7 @@ fn source_version_reader_open(
                 std::slice::from_raw_parts(catalog, catalog_len)
             }).map_err(|_| "Malformed original source deployment")?;
             let connector = publication.map_or("iceberg", |(format, _)| format.connector());
-            if catalog.connector_provider != connector || catalog.catalog_name.trim().is_empty()
-                || catalog.catalog_incarnation_id.trim().is_empty() || catalog.catalog_revision == 0
-                || catalog.catalog_revision > i64::MAX as u64
-                || catalog.configuration_fingerprint.as_ref().is_none_or(|fingerprint|
-                    fingerprint.algorithm != Algorithm::Sha256 as i32 || fingerprint.digest.len() != 32) {
-                return Err("Exact source requires its original catalog deployment".into());
-            }
+            require_catalog(&catalog, connector)?;
             let scoped = scoped_storage(storage, uri, Some(tenant))?;
             scoped.require_binding(&catalog, tenant)?;
             let table_root = publication.map(|(format, ptr)| unsafe { text(ptr) }.map(|root| (format, root))).transpose()?;
@@ -99,5 +110,53 @@ fn source_version_reader_open(
             Ok(reader) => Box::into_raw(Box::new(reader)),
             Err(error) => { set_last_error(&error); ptr::null_mut() }
         }
+    })
+}
+
+// Exact retained member of the already selected, original ManagedSource.
+// Native supplies this only from its authenticated retained partition owner.
+// This function opens the same local S3 historical reader; it neither checks
+// nor creates a catalog retention grant, and never performs provider HEAD/GET.
+#[cfg(feature = "official-candidate")]
+#[no_mangle]
+pub unsafe extern "C" fn lance_ffi_managed_source_version_reader_open(
+    storage: *const LanceCStorage,
+    accepted: *const u8, accepted_len: usize,
+    receipt: *const u8, receipt_len: usize,
+) -> *mut LanceCVersionReader {
+    ffi(ptr::null_mut(), || {
+        if accepted.is_null() || accepted_len == 0 || accepted_len > 64 * 1024
+            || receipt.is_null() || receipt_len == 0 || receipt_len > 16 * 1024
+        {
+            return Err("Original retained member requires its bounded canonical source and receipt".into());
+        }
+        let accepted_bytes = unsafe { std::slice::from_raw_parts(accepted, accepted_len) };
+        let receipt_bytes = unsafe { std::slice::from_raw_parts(receipt, receipt_len) };
+        let accepted = AcceptedSourceSnapshotRef::decode(accepted_bytes)
+            .map_err(|_| "Malformed original accepted managed snapshot")?;
+        let receipt = LanceReadObjectReceipt::decode(receipt_bytes)
+            .map_err(|_| "Malformed original retained managed receipt")?;
+        if accepted.encode_to_vec().as_slice() != accepted_bytes
+            || receipt.encode_to_vec().as_slice() != receipt_bytes
+        {
+            return Err("Original retained managed member is not canonical".into());
+        }
+        let root = exact_managed_root(&accepted)?;
+        let scope = accepted.exact_revision_scope_sha256.as_slice();
+        let original = original_managed_object(&root, scope, &receipt)?;
+        if receipt.relative_path == accepted.manifest_relative_path {
+            require_original_manifest(&accepted, &receipt, &original)?;
+        }
+        let catalog = accepted.catalog.as_ref().ok_or("Missing original managed catalog")?;
+        require_catalog(catalog, "lance")?;
+        let uri = format!("{}/{}", accepted.dataset_uri, receipt.relative_path);
+        let owner = scoped_storage(storage, &uri, Some(&accepted.tenant_id))?;
+        owner.require_binding(catalog, &accepted.tenant_id)?;
+        owner.require_uri(&accepted.dataset_uri, Some(&accepted.tenant_id))?;
+        owner.require_source_revision_scope(&accepted.dataset_uri, scope)?;
+        let runtime = runtime()?;
+        let reader = runtime.block_on(owner.open_exact_version_reader(&uri, &original.version,
+            original.bytes))?;
+        Ok(Box::into_raw(Box::new(LanceCVersionReader::from_exact(reader, runtime))))
     })
 }

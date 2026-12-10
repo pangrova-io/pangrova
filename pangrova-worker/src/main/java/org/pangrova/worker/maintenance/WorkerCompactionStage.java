@@ -30,6 +30,9 @@ public final class WorkerCompactionStage {
             throw new IllegalStateException("No qualified compaction resource owner");
         }
         try (var lease = Objects.requireNonNull(resources.open(request, work), "stage lease")) {
+            if (lease.nativeSortBudget().isPresent()) {
+                throw new UnsupportedOperationException("Native sorting requires the original Worker backend");
+            }
             return executeLeased(work, lease, () -> {});
         }
     }

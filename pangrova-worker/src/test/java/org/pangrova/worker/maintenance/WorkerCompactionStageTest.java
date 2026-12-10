@@ -1,5 +1,14 @@
 package org.pangrova.worker.maintenance;
 
+import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.IntVector;
+import org.apache.arrow.vector.VarCharVector;
+import org.apache.arrow.vector.ipc.ArrowStreamReader;
+import org.apache.arrow.vector.ipc.ArrowStreamWriter;
+import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.apache.arrow.vector.types.pojo.Field;
+import org.apache.arrow.vector.types.pojo.FieldType;
+import org.apache.arrow.vector.types.pojo.Schema;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -21,6 +30,8 @@ import org.pangrova.protocol.v2.TaskAttemptId;
 import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.protocol.v2.WorkerExecutionIdentity;
+import org.pangrova.worker.resource.memory.MemoryArbitrator;
+import org.pangrova.worker.resource.memory.RootMemoryPool;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -28,6 +39,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
+import java.util.List;
+import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
@@ -298,6 +311,129 @@ class WorkerCompactionStageTest {
             org.assertj.core.api.Assertions.assertThatThrownBy(() -> backend.create(request))
                     .hasMessageContaining("No qualified");
         }
+    }
+
+    @Test
+    void originalWorkerOwnsBoundedHostArrowUntilItsPhysicalStageJoins() throws Exception {
+        long arrowBytes = 64 * 1024;
+        long veloxBytes = 128 * 1024;
+        long spoolBytes = 4096;
+        long spillBytes = 8192;
+        var budget = new CompactionWorkerResources.NativeSortBudget(
+                arrowBytes, veloxBytes, spoolBytes, spillBytes, 1);
+        var node = new RootMemoryPool("root", 1024 * 1024).createNodePool("node", 1024 * 1024);
+        var memory = new MemoryArbitrator(1024 * 1024, 0);
+        var input = Files.writeString(root.resolve("native-scope-source"), "华东\n华西\n");
+        var output = root.resolve("native-scope-arrow");
+        var work = work(input);
+        var original = request(work);
+        var request = original.toBuilder().setResourceGrant(original.getResourceGrant().toBuilder()
+                .setNativeMemoryBytes(arrowBytes + veloxBytes).setSpillBytes(spoolBytes + spillBytes)).build();
+        var closeAttempted = new CountDownLatch(1);
+        var allowClose = new AtomicBoolean();
+        var physicalClosed = new AtomicBoolean();
+        var schema = new Schema(List.of(new Field("ordinal", FieldType.notNullable(new ArrowType.Int(32, true)),
+                null), new Field("region", FieldType.notNullable(new ArrowType.Utf8()), null)));
+        var provider = new CompactionWorkerResources() {
+            @Override public boolean supports(TaskRequest admission, CompactionStageCodec.Work selected) {
+                return request.equals(admission) && work.equals(selected);
+            }
+
+            @Override public Lease open(TaskRequest admission, CompactionStageCodec.Work selected) {
+                return new Lease() {
+                    @Override public void requireActive() {
+                        assertThat(physicalClosed).isFalse();
+                    }
+
+                    @Override public Optional<NativeSortBudget> nativeSortBudget() {
+                        return Optional.of(budget);
+                    }
+
+                    @Override public CompactionStage.Receipt stage(CompactionStage.Attempt attempt, Runnable active) {
+                        throw new AssertionError("Host-owned Arrow scope must be passed by the original backend");
+                    }
+
+                    @Override public CompactionStage.Receipt stage(CompactionStage.Attempt attempt, Runnable active,
+                            NativeSortResources resources) {
+                        assertThat(resources.budget()).isEqualTo(budget);
+                        assertThat(node.getUsedBytes()).isEqualTo(arrowBytes);
+                        assertThat(memory.getUsedMemory()).isEqualTo(arrowBytes);
+                        try {
+                            active.run();
+                            writeArrowFixture(input, output, schema, resources);
+                            active.run();
+                            return new CompactionStage.Receipt(attempt.identity(),
+                                    Sha256Digests.sha256Hex(Files.readAllBytes(output)), output.toString(),
+                                    1, Files.size(output));
+                        } catch (IOException failure) {
+                            throw new UncheckedIOException(failure);
+                        }
+                    }
+
+                    @Override public void close() {
+                        closeAttempted.countDown();
+                        assertThat(node.getUsedBytes()).isEqualTo(arrowBytes);
+                        if (!allowClose.get()) throw new IllegalStateException("Ordinary fixture is still closing");
+                        physicalClosed.set(true);
+                    }
+                };
+            }
+        };
+        // This proves the real bounded host-Arrow data plane only; no Native sort is simulated.
+        try (var backend = new WorkerCompactionTaskBackend(List.of(provider), 1, 1, () -> {},
+                () -> memory, () -> node)) {
+            long handle = backend.create(request);
+            backend.start(handle);
+            try {
+                assertThat(closeAttempted.await(5, TimeUnit.SECONDS)).isTrue();
+                assertThat(backend.awaitFinished(handle, 120)).isFalse();
+                assertThat(node.getUsedBytes()).isEqualTo(arrowBytes);
+                assertThat(memory.getUsedMemory()).isEqualTo(arrowBytes);
+            } finally {
+                allowClose.set(true);
+            }
+            assertThat(backend.awaitFinished(handle, 5000)).isTrue();
+            assertThat(physicalClosed).isTrue();
+            assertThat(node.getUsedBytes()).isZero();
+            assertThat(memory.getUsedMemory()).isZero();
+            var report = org.pangrova.protocol.v2.TaskReport.parseFrom(backend.getTaskStatus(handle));
+            assertThat(CompactionStageCodec.requireStageReport(request, report).outputBytes())
+                    .isEqualTo(Files.size(output));
+            assertThat(backend.release(handle)).isPresent();
+        }
+        try (var allocator = new RootAllocator(arrowBytes);
+             var reader = new ArrowStreamReader(Files.newInputStream(output), allocator)) {
+            assertThat(reader.loadNextBatch()).isTrue();
+            var batch = reader.getVectorSchemaRoot();
+            assertThat(batch.getSchema()).isEqualTo(schema);
+            assertThat(batch.getRowCount()).isEqualTo(2);
+            assertThat(((IntVector) batch.getVector(0)).get(1)).isEqualTo(1);
+            assertThat(((VarCharVector) batch.getVector(1)).getObject(0).toString()).isEqualTo("华东");
+            assertThat(((VarCharVector) batch.getVector(1)).getObject(1).toString()).isEqualTo("华西");
+            assertThat(reader.loadNextBatch()).isFalse();
+        }
+    }
+
+    private static void writeArrowFixture(Path input, Path output, Schema schema,
+            CompactionWorkerResources.NativeSortResources resources) throws IOException {
+        var rows = Files.readAllLines(input);
+        resources.withArrowBatch(schema, batch -> {
+            var ids = (IntVector) batch.getVector(0);
+            var regions = (VarCharVector) batch.getVector(1);
+            for (int i = 0; i < rows.size(); i++) {
+                ids.setSafe(i, i);
+                regions.setSafe(i, rows.get(i).getBytes(StandardCharsets.UTF_8));
+            }
+            batch.setRowCount(rows.size());
+            try (var target = Files.newOutputStream(output);
+                 var writer = new ArrowStreamWriter(batch, null, target)) {
+                writer.start();
+                writer.writeBatch();
+                writer.end();
+            } catch (IOException failure) {
+                throw new UncheckedIOException(failure);
+            }
+        });
     }
 
     private static CompactionStageCodec.Work work(Path source) throws IOException {

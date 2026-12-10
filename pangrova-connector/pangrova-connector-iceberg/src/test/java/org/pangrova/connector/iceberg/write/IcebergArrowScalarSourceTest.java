@@ -34,7 +34,6 @@ import org.junit.jupiter.params.provider.EnumSource;
 import org.pangrova.batch.arrow.ArrowScalarWriter;
 import org.pangrova.batch.arrow.ColumnarBatch;
 import org.pangrova.connector.iceberg.HadoopTestGuard;
-import org.pangrova.connector.iceberg.read.IcebergDataFileReader;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -131,9 +130,9 @@ class IcebergArrowScalarSourceTest {
         var writers = root.getFieldVectors().stream().map(ArrowScalarWriter::forVector).toList();
         try (var files = table.newScan().planFiles()) {
             for (var file : files) {
-                try (var rows = IcebergDataFileReader.openProjected(table.io().newInputFile(file.file().location()),
-                        file.file().format(), projection, file.start(), file.length())) {
-                    for (var record : rows) {
+                try (var rows = IcebergCompactionRows.openWholeFile(table, projection, file, () -> {})) {
+                    Record record;
+                    while ((record = rows.next()) != null) {
                         var expected = new ArrayList<Object>();
                         for (int column = 0; column < projection.columns().size(); column++) {
                             Object value = record.get(column);
@@ -142,6 +141,7 @@ class IcebergArrowScalarSourceTest {
                         }
                         original.add(expected);
                     }
+                    assertThat(rows.physicalRows()).isEqualTo(file.file().recordCount());
                 }
             }
         }

@@ -1,5 +1,7 @@
 #include "SelectedLanceOwnerFixture.h"
 #include "lance/LanceSelectedReadOwners.h"
+#include "engine/resource/s3/S3ScopedVersionReader.h"
+#include "lance/LanceStorageContext.h"
 
 #include <array>
 #include <atomic>
@@ -20,7 +22,7 @@ using Clock = StorageReadLease::Clock;
 using namespace std::chrono_literals;
 
 struct Original {
-  ExactObjectRevisionRef revision;
+  LanceReadObjectReceipt receipt;
   std::shared_ptr<const std::vector<uint8_t>> bytes;
 };
 using Inventory = std::map<std::string, Original>;
@@ -40,11 +42,31 @@ class LocalOriginal final : public ScopedObjectVersionReader {
   }
   ObservedObjectStat statExact(const ScopedRangeReadContext& context) const override {
     context.beforeCall();
-    return {original_.revision.version_id(), original_.bytes->size(),
+    return {original_.receipt.revision().version_id(), original_.bytes->size(),
         std::chrono::sys_seconds{std::chrono::seconds{1700000000}}, std::nullopt};
   }
  private:
   const Original original_;
+  const std::shared_ptr<std::atomic_uint64_t> closed_;
+};
+
+// Test observation only; the actual original provider reader is invoked
+// unchanged through the Worker task lease. Count after releasing it.
+class CountedReader final : public ScopedObjectVersionReader {
+ public:
+  CountedReader(std::unique_ptr<ScopedObjectVersionReader> reader,
+      std::shared_ptr<std::atomic_uint64_t> closed)
+      : reader_(std::move(reader)), closed_(std::move(closed)) {}
+  ~CountedReader() override { reader_.reset(); ++*closed_; }
+  void readRange(uint64_t offset, uint64_t count, char* destination,
+      const ScopedRangeReadContext& context) const override {
+    reader_->readRange(offset, count, destination, context);
+  }
+  ObservedObjectStat statExact(const ScopedRangeReadContext& context) const override {
+    return reader_->statExact(context);
+  }
+ private:
+  std::unique_ptr<ScopedObjectVersionReader> reader_;
   const std::shared_ptr<std::atomic_uint64_t> closed_;
 };
 
@@ -87,23 +109,40 @@ struct Fixture final {
         throw std::invalid_argument("Actual local SDK fixture bytes differ from their original receipt");
       }
       auto bytes = std::make_shared<const std::vector<uint8_t>>(member.bytes, member.bytes + member.length);
-      if (!original->emplace(receipt.revision().object_key(), Original{receipt.revision(), std::move(bytes)}).second) {
+      if (!original->emplace(receipt.revision().object_key(), Original{receipt, std::move(bytes)}).second) {
         throw std::invalid_argument("Original fixture member repeated");
       }
     };
     add(receipts.manifest());
     for (const auto& member : receipts.objects()) add(member);
-    inventory = std::move(original);
+    factory = [inventory = std::shared_ptr<const Inventory>(std::move(original)), closed = closed](const auto& receipt) {
+      const auto& original = inventory->at(receipt.revision().object_key());
+      if (original.receipt.SerializeAsString() != receipt.SerializeAsString()) {
+        throw std::invalid_argument("Fixture factory requires its original captured object");
+      }
+      return std::make_unique<LocalOriginal>(original, closed);
+    };
+  }
+  Fixture(ScanPartitionDetail selected, ObjectStoreExecutionBinding originalStorage, uint64_t epoch)
+      : partition(std::move(selected)), epoch(epoch), until(Clock::now() + 1min),
+        budget(std::make_shared<TaskObjectReadBudget>(8 * 1024 * 1024)),
+        lease(std::make_shared<StorageReadLease>(budget, until, 1, kExactReadRangeBytes)),
+        closed(std::make_shared<std::atomic_uint64_t>(0)), storage(std::move(originalStorage)) {
+    if (!partition.has_accepted_snapshot() || !partition.has_exact_read_receipts() || !storage.has_s3()) {
+      throw std::invalid_argument("Original versioned S3 fixture requires its actual selected storage");
+    }
+    // One already-resolved immutable Worker storage authority for the whole
+    // selected cohort; reader opening consumes each actual original receipt.
+    const auto binding = std::make_shared<const ObjectStoreExecutionBinding>(storage);
+    const auto authority = std::make_shared<const pangrova::lance::LanceStorageContext>(storage.SerializeAsString());
+    factory = [binding, authority, accepted = partition.accepted_snapshot(), closed = closed](const auto& original) {
+      auto reader = openScopedS3RetainedReader(authority->get(), accepted, original,
+          *binding, binding->tenant_id());
+      return std::make_unique<CountedReader>(std::move(reader), closed);
+    };
   }
   void owners(std::span<LanceCJoinedReadOwner> output) {
-    LanceSelectedReadOwners cohort(partition, storage, storage.tenant_id(), lease, epoch, until,
-        [inventory = inventory, closed = closed](const auto& revision) {
-          const auto& original = inventory->at(revision.object_key());
-          if (original.revision.SerializeAsString() != revision.SerializeAsString()) {
-            throw std::invalid_argument("Fixture factory requires its original captured object");
-          }
-          return std::make_unique<LocalOriginal>(original, closed);
-        });
+    LanceSelectedReadOwners cohort(partition, storage, storage.tenant_id(), lease, epoch, until, factory);
     auto slots = cohort.slots();
     if (slots.size() != output.size() ||
         std::any_of(output.begin(), output.end(), [](const auto& owner) { return owner.owner != nullptr; })) {
@@ -115,6 +154,11 @@ struct Fixture final {
       output[i] = slots[i];
       slots[i] = {};
     }
+  }
+  void requireActive() const {
+    const auto deadline = lease->exactReadDeadline(epoch);
+    if (!deadline) throw ScopedRangeReadError(RangeStatus::DEADLINE);
+    lease->requireReadActive(*deadline, until);
   }
   void drain() {
     // The actual outer host owner, never an individual object, retires.
@@ -130,7 +174,7 @@ struct Fixture final {
   const std::shared_ptr<StorageReadLease> lease;
   const std::shared_ptr<std::atomic_uint64_t> closed;
   ObjectStoreExecutionBinding storage;
-  std::shared_ptr<const Inventory> inventory;
+  LanceSelectedReadOwners::Factory factory;
 };
 }  // namespace
 
@@ -149,6 +193,23 @@ extern "C" int32_t pangrova_selected_owner_fixture_create(const uint8_t* partiti
   } catch (...) { return -1; }
 }
 
+extern "C" int32_t pangrova_selected_s3_owner_fixture_create(const uint8_t* partition, size_t partition_len,
+    const uint8_t* binding, size_t binding_len, uint64_t deadline_epoch_ms, void** out) {
+  if (!out) return -1;
+  *out = nullptr;
+  if (!partition || !partition_len || partition_len > 2 * 1024 * 1024 ||
+      !binding || !binding_len || binding_len > 64 * 1024) return -1;
+  try {
+    ScanPartitionDetail selected;
+    ObjectStoreExecutionBinding originalStorage;
+    if (!selected.ParseFromArray(partition, static_cast<int>(partition_len)) ||
+        !originalStorage.ParseFromArray(binding, static_cast<int>(binding_len))) return -1;
+    auto owner = std::make_unique<Fixture>(std::move(selected), std::move(originalStorage), deadline_epoch_ms);
+    *out = owner.release();
+    return 0;
+  } catch (...) { return -1; }
+}
+
 extern "C" int32_t pangrova_selected_owner_fixture_slots(void* task, LanceCJoinedReadOwner* out, size_t count) {
   if (!task || !out || count == 0 || count > 257) return -1;
   try {
@@ -157,6 +218,13 @@ extern "C" int32_t pangrova_selected_owner_fixture_slots(void* task, LanceCJoine
   } catch (...) { return -1; }
 }
 
+extern "C" int32_t pangrova_selected_owner_fixture_require_active(void* task) {
+  if (!task) return -1;
+  try {
+    static_cast<const Fixture*>(task)->requireActive();
+    return 0;
+  } catch (...) { return -1; }
+}
 extern "C" int32_t pangrova_selected_owner_fixture_facts(void* task, PangrovaSelectedFixtureFacts* out) {
   if (!task || !out) return -1;
   const auto& fixture = *static_cast<Fixture*>(task);

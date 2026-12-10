@@ -14,7 +14,7 @@ The [Lance connector guide](lance.md) describes the supported SQL operations.
 | Component | Pinned version | Evidence |
 |---|---:|---|
 | Rust Lance SDK | 15.0.0 | `pangrova-worker-native/lance-ffi/Cargo.toml` (official registry cohort) |
-| Lance C ABI | 21 | `pangrova-worker-native/lance-ffi/include/lance_c_ffi.h` |
+| Lance C ABI | 22 | `pangrova-worker-native/lance-ffi/include/lance_c_ffi.h` |
 | Arrow Rust crates | 59.3.3 | `pangrova-worker-native/lance-ffi/Cargo.toml` |
 | Object Store Rust crate | 0.14.2 | `pangrova-worker-native/lance-ffi/Cargo.toml` |
 | Java Lance SDK used by Paimon's independent Lance reader | 0.39 | Paimon connector dependency; not the managed writer |
@@ -22,8 +22,9 @@ The [Lance connector guide](lance.md) describes the supported SQL operations.
 ### Production SDK and retired paths
 
 The production Lance C FFI archive is built from the official Lance 15 cohort and
-declares C ABI 20, adding an independent read-only observation of the original
-inline-row-deletion candidate to the existing managed Blob and schema surface. `build-lance-ffi.sh` seals the archive and re-verifies
+declares C ABI 22, including the internal selected-partition cursor and original
+managed S3 member reader. These use the same official SDK and Worker-owned exact
+read lease; they do not expand public READ or materialization qualification. `build-lance-ffi.sh` seals the archive and re-verifies
 the archive, header and canonical protocol inputs; the provenance gate rejects
 an archive whose exported symbols differ from the header. The private mutation and schema entries require same-revision Native qualification
 and the durable catalog publication lifecycle before public use.

@@ -88,7 +88,7 @@ int32_t lance_ffi_blob_stage_retire(LanceCBlobStage* stage);
 void lance_ffi_blob_stage_close(LanceCBlobStage* stage);
 
 /** ABI implemented by the pinned Rust crate and required by Native. */
-#define PANGROVA_LANCE_C_FFI_ABI_VERSION 21u
+#define PANGROVA_LANCE_C_FFI_ABI_VERSION 22u
 #define PANGROVA_LANCE_C_FFI_MAX_BLOB_FACTS 4096u
 #define PANGROVA_LANCE_C_FFI_MAX_BATCH_ROWS 1048576u
 
@@ -241,6 +241,13 @@ LanceCVersionReader* lance_ffi_iceberg_source_version_reader_open(const LanceCSt
 LanceCVersionReader* lance_ffi_paimon_source_version_reader_open(const LanceCStorage* storage,
     const char* uri, const char* version, uint64_t object_size, const uint8_t* scope_sha256,
     const uint8_t* canonical_catalog, size_t catalog_len, const char* tenant, const char* table_root);
+// Exact original managed Lance member, under the same Worker-local
+// original retained-source authority. The caller already owns the approved
+// selected receipt cohort and original StorageReadLease; this operation
+// grants no source membership, and performs no HEAD/range on open.
+LanceCVersionReader* lance_ffi_managed_source_version_reader_open(const LanceCStorage* storage,
+    const uint8_t* canonical_accepted_snapshot, size_t accepted_len,
+    const uint8_t* canonical_original_receipt, size_t receipt_len);
 int32_t lance_ffi_version_reader_read(const LanceCVersionReader* reader,
     uint64_t offset, uint8_t* destination, size_t count);
 // Joined GET under a remaining task deadline. Failure invalidates all output bytes.
@@ -258,8 +265,8 @@ int32_t lance_ffi_version_reader_read_with_timeout(const LanceCVersionReader* re
 #define PANGROVA_LANCE_STAT_MAX_ETAG_BYTES PANGROVA_FS_STAT_MAX_ETAG_BYTES
 typedef PangrovaFsObjectStat LanceCObjectStat;
 
-/** Private joined-read owner for the future single modern SDK Native cohort.
- * The existing ABI17 product reader does not accept this table. Each accepted
+/** Joined-read owner for the single official modern SDK Native cohort.
+ * The existing ordinary product reader does not accept this table. Each accepted
  * object transfers one already-admitted host context exactly once:
  *
  * - stat/read are synchronous, bounded and joined; output pointers are borrowed
@@ -278,6 +285,41 @@ typedef struct LanceCJoinedReadOwner {
   void (*cancel)(void*);
   void (*close)(void*);
 } LanceCJoinedReadOwner;
+
+// Distinct selected cursor on the same pinned official SDK and ABI. It
+// consumes the original frozen ScanPartitionDetail and its host-owned
+// exact object contexts, not an ordinary reader or a new task admission.
+typedef struct LanceCSelectedReadTask LanceCSelectedReadTask;
+typedef struct LanceCSelectedPartition LanceCSelectedPartition;
+
+// Host supplies its existing deadline and admitted row/metadata/decode
+// bounds, retaining all provider byte/call grants, credential lease,
+// cancellation and transport retirement.
+LanceCSelectedReadTask* lance_ffi_selected_read_task_open(uint64_t deadline_epoch_ms,
+    uint64_t row_bound, uint64_t metadata_bytes, uint64_t decoded_bytes);
+// Caller serializes task close against cursor calls; consumes the SDK
+// handle and joins its latch only, not the actual host task retirement.
+int32_t lance_ffi_selected_read_task_close(LanceCSelectedReadTask* task);
+
+// Frozen canonical partition and exact selected physical projection.
+// Owners ordered manifest first, then original data receipts in wire
+// order. Each transferred mutable slot is cleared, even on failed open;
+// caller releases only still-owned slots, under the original host lease.
+LanceCSelectedPartition* lance_ffi_selected_partition_open(LanceCSelectedReadTask* task,
+    const uint8_t* canonical_partition, size_t partition_len,
+    LanceCJoinedReadOwner* owners, size_t owner_count);
+// Original full accepted base schema. Each next batch contains exactly
+// the frozen physical projection in its original order. Before and after
+// each schema/next, host checks its original lease active; cached Arrow
+// output alone is not evidence that the host task may still consume it.
+int32_t lance_ffi_selected_partition_schema(const LanceCSelectedPartition* reader,
+    struct ArrowSchema* out_schema);
+// 1=batch, 0=exhausted, -1=error. Cursor serialized by caller; successful
+// Arrow C Data output owns buffers independently of cursor lifetime.
+int32_t lance_ffi_selected_partition_next(LanceCSelectedPartition* reader,
+    uint64_t max_rows, struct ArrowArray* out_array, struct ArrowSchema* out_schema);
+// Release this cursor only, not the governing task or sibling cursor.
+void lance_ffi_selected_partition_close(LanceCSelectedPartition* reader);
 
 typedef enum LanceCStatStatus {
   LANCE_C_STAT_OK = 0,

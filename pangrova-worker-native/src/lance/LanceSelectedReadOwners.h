@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -24,7 +25,8 @@ namespace pangrova::lance {
 class LanceSelectedReadOwners final {
  public:
   using Lease = resource::StorageReadLease;
-  using Factory = resource::ScopedVersionReadLease::RetainedFactory;
+  using Factory = std::function<std::unique_ptr<resource::ScopedObjectVersionReader>(
+      const protocol::v2::LanceReadObjectReceipt&)>;
 
   LanceSelectedReadOwners(const protocol::v2::ScanPartitionDetail& partition,
       const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& originalTenant,
@@ -62,7 +64,7 @@ class LanceSelectedReadOwners final {
       (void)resource::requireRetainedExactObjectRoute(receipt.revision(),
           accepted.dataset_uri() + "/" + receipt.relative_path(), accepted.catalog(), accepted.dataset_uri(),
           resource::ExactObjectRouteProfile::ManagedSource, storage, originalTenant);
-      contexts.push_back(std::make_unique<Object>(receipt.revision(), originalLease,
+      contexts.push_back(std::make_unique<Object>(receipt, originalLease,
           originalDeadlineEpochMs, until, factory));
     };
     add(receipts.manifest());
@@ -94,7 +96,7 @@ class LanceSelectedReadOwners final {
 
   class Object final {
    public:
-    Object(const protocol::v2::ExactObjectRevisionRef& receipt, std::shared_ptr<Lease> lease,
+    Object(const protocol::v2::LanceReadObjectReceipt& receipt, std::shared_ptr<Lease> lease,
         uint64_t epoch, Lease::Deadline until, std::shared_ptr<const Factory> factory)
         : receipt_(receipt), lease_(std::move(lease)), epoch_(epoch), until_(until),
           factory_(std::move(factory)) {}
@@ -105,7 +107,14 @@ class LanceSelectedReadOwners final {
       std::call_once(opened_, [&] {
         try {
           reader_.reset(new resource::ScopedVersionReadLease(
-              resource::ScopedVersionReadLease::openRetained(receipt_, lease_, epoch_, until_, *factory_)));
+              resource::ScopedVersionReadLease::openRetained(receipt_.revision(), lease_, epoch_, until_,
+                  [&](const auto& version) {
+                    if (&version != &receipt_.revision() &&
+                        version.SerializeAsString() != receipt_.revision().SerializeAsString()) {
+                      throw std::invalid_argument("Retained reader requires its original full member");
+                    }
+                    return (*factory_)(receipt_);
+                  })));
         } catch (...) {
           // A failed original open is terminal for this owner, not a retry
           // with a newly resolved provider or credential.
@@ -120,7 +129,7 @@ class LanceSelectedReadOwners final {
     void cancelTask() const noexcept { lease_->requestTaskCancel(); }
 
    private:
-    const protocol::v2::ExactObjectRevisionRef receipt_;
+    const protocol::v2::LanceReadObjectReceipt receipt_;
     const std::shared_ptr<Lease> lease_;
     const uint64_t epoch_;
     const Lease::Deadline until_;

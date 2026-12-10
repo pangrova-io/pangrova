@@ -1,4 +1,5 @@
 #include "engine/resource/s3/S3ScopedVersionReader.h"
+#include "engine/resource/ExactObjectRoute.h"
 #include "engine/split/ExactSourceIdentity.h"
 
 #include <algorithm>
@@ -102,6 +103,35 @@ std::unique_ptr<ScopedObjectVersionReader> openScopedS3SourceReader(
   SourceReaderHandle reader(handle, pangrova_fs_version_reader_close);
   if (!reader) {
     throw std::runtime_error("Exact source revision differs from the scoped Native authority");
+  }
+  return std::make_unique<S3ScopedObjectVersionReader>(std::move(reader));
+}
+
+std::unique_ptr<ScopedObjectVersionReader> openScopedS3RetainedReader(
+    const LanceCStorage* authority, const protocol::v2::AcceptedSourceSnapshotRef& accepted,
+    const protocol::v2::LanceReadObjectReceipt& original,
+    const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& tenant) {
+  using namespace protocol::v2;
+  if (!authority || !accepted.has_catalog() || accepted.tenant_id() != tenant ||
+      !original.has_revision() || original.revision().provider() != ExactObjectRevisionRef::PROVIDER_S3 ||
+      accepted.exact_revision_scope_sha256() != original.revision().scope_sha256()) {
+    throw std::invalid_argument("Retained managed source differs from its original S3 authority");
+  }
+  (void)requireRetainedExactObjectRoute(original.revision(),
+      accepted.dataset_uri() + "/" + original.relative_path(), accepted.catalog(), accepted.dataset_uri(),
+      ExactObjectRouteProfile::ManagedSource, storage, tenant);
+  if (pangrova_fs_abi_version() != PANGROVA_FS_ABI_VERSION ||
+      lance_ffi_abi_version() != PANGROVA_LANCE_C_FFI_ABI_VERSION) {
+    throw std::runtime_error("Retained source requires the exact official SDK ABI");
+  }
+  const auto acceptedWire = accepted.SerializeAsString();
+  const auto originalWire = original.SerializeAsString();
+  SourceReaderHandle reader(lance_ffi_managed_source_version_reader_open(authority,
+      reinterpret_cast<const uint8_t*>(acceptedWire.data()), acceptedWire.size(),
+      reinterpret_cast<const uint8_t*>(originalWire.data()), originalWire.size()),
+      pangrova_fs_version_reader_close);
+  if (!reader) {
+    throw std::runtime_error("Managed member differs from its original scoped Native authority");
   }
   return std::make_unique<S3ScopedObjectVersionReader>(std::move(reader));
 }

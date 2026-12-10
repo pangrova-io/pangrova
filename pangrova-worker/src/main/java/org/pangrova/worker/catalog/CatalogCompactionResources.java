@@ -118,6 +118,16 @@ public final class CatalogCompactionResources<A, S extends CompactionCatalogForm
             return service.call(format -> physical.stage(attempt, checkpoint));
         }
 
+        @Override public java.util.Optional<NativeSortBudget> nativeSortBudget() {
+            return service.call(format -> physical.nativeSortBudget());
+        }
+
+        @Override public CompactionStage.Receipt stage(CompactionStage.Attempt attempt, Runnable requireActive,
+                NativeSortResources resources) {
+            var checkpoint = ConnectorServiceLease.hostCallback(requireActive);
+            return service.call(format -> physical.stage(attempt, checkpoint, resources));
+        }
+
         @Override public synchronized void close() {
             if (closed) return;
             // Do not drop the loader or catalog ownership if the physical resource has not joined.
