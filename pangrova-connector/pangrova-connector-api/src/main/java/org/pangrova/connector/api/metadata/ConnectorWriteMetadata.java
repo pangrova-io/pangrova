@@ -1,5 +1,6 @@
 package org.pangrova.connector.api.metadata;
 
+import org.pangrova.connector.api.write.CommittedWrite;
 import org.pangrova.connector.api.enums.DeletionMode;
 
 import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
@@ -156,8 +157,9 @@ public interface ConnectorWriteMetadata {
      * @param session       the current session context
      * @param outputHandle  handle from beginInsert/beginOverwrite/beginDelete
      * @param fragments     commit metadata from each worker's finishWithMetadata()
+     * @return the rows the published files carry, with an affected count only when the publication shape proves one
      */
-    default void finishDistributedWrite(ConnectorSession session,
+    default CommittedWrite finishDistributedWrite(ConnectorSession session,
                                         ConnectorOutputTableHandle outputHandle,
                                         java.util.List<byte[]> fragments) {
         throw new UnsupportedOperationException("finishDistributedWrite not supported");
@@ -167,8 +169,13 @@ public interface ConnectorWriteMetadata {
      * Commits a journaled distributed write with a stable identity shared by the first attempt and
      * crash recovery. A connector must explicitly implement the replay-safe commit contract;
      * falling back to the context-free overload could publish the same write twice after a crash.
+     *
+     * <p>The returned evidence counts the files this commit published. A replay of an already-committed
+     * intent counts the same files again, so the number is the write's own, not a per-attempt total.</p>
+     *
+     * @return the rows the published files carry, with an affected count only when the publication shape proves one
      */
-    default void finishDistributedWrite(ConnectorSession session,
+    default CommittedWrite finishDistributedWrite(ConnectorSession session,
                                         ConnectorOutputTableHandle outputHandle,
                                         java.util.List<byte[]> fragments,
                                         DistributedWriteCommitContext context) {

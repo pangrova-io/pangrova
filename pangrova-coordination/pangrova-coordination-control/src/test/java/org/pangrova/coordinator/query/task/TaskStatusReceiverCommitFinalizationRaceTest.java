@@ -245,8 +245,7 @@ class TaskStatusReceiverCommitFinalizationRaceTest {
 
     private TaskStatusReport finishedWithWriteResult(
             CoordinatorTaskTracker tracker, String taskId, byte[] commitMetadata) {
-        WriteResultDescriptor wr = new WriteResultDescriptor(
-                List.of(), 100, 1024, commitMetadata, java.util.List.of());
+        WriteResultDescriptor wr = new WriteResultDescriptor(commitMetadata, java.util.List.of());
         return new TaskStatusReport(
                 taskId, QUERY_ID, 0, 0, "WRITE", WORKER_ID, "FINISHED",
                 null, null, wr, sequenceCounter++, System.currentTimeMillis(),
@@ -361,7 +360,7 @@ class TaskStatusReceiverCommitFinalizationRaceTest {
         }
 
         @Override
-        public void finishDistributedWrite(ConnectorSession session,
+        public org.pangrova.connector.api.write.CommittedWrite finishDistributedWrite(ConnectorSession session,
                                            ConnectorOutputTableHandle outputHandle,
                                            List<byte[]> fragments) {
             finishCalls.incrementAndGet();
@@ -375,11 +374,11 @@ class TaskStatusReceiverCommitFinalizationRaceTest {
         }
 
         @Override
-        public void finishDistributedWrite(ConnectorSession session,
+        public org.pangrova.connector.api.write.CommittedWrite finishDistributedWrite(ConnectorSession session,
                                            ConnectorOutputTableHandle outputHandle,
                                            List<byte[]> fragments,
                                            org.pangrova.connector.api.commit.DistributedWriteCommitContext context) {
-            finishDistributedWrite(session, outputHandle, fragments);
+            return finishDistributedWrite(session, outputHandle, fragments);
         }
 
         @Override

@@ -1001,7 +1001,14 @@ class Query:
             raise ProtocolError("Resultless statement changed disposition")
         if terminal.stats is None:
             return None
-        count = integer(terminal.stats.get("rows_returned"), "affected row count")
+        # rows_returned counts what a result stream delivered and says nothing about a resultless DML;
+        # only the commit's affected count answers how many rows the statement changed. A rewrite-shaped
+        # commit publishes rows without proving that number, so it is reported as unknown rather than
+        # guessed from the rows the write happened to touch.
+        count = terminal.stats.get("affected_rows")
+        if count is None:
+            return None
+        count = integer(count, "affected row count")
         if count < 0:
             raise ProtocolError("Invalid affected row count")
         return count

@@ -262,6 +262,55 @@ class PangrovaStatementExecuteAndTransactionTest {
             }
         }
 
+        /**
+         * A copy-on-write rewrite publishes survivors and rebuilt rows, so its published row count is not an
+         * affected count. The driver still has to answer with an int, and it says so in a warning rather than
+         * letting a caller read zero as "nothing changed".
+         */
+        @Test
+        @DisplayName("a rewrite publishes rows without an affected count")
+        void executeUpdateReportsRewriteRowsWithoutAnAffectedCount() throws Exception {
+            registerFinishedQueryEndpoint(new AtomicReference<>(), "q-upd-rewrite");
+            registerStatusWithCommit("q-upd-rewrite", 64L, null);
+            server.start();
+
+            try (PangrovaConnection conn = createConnection();
+                 Statement stmt = conn.createStatement()) {
+                assertThat(stmt.executeUpdate("DELETE FROM t WHERE id < 10")).isZero();
+                SQLWarning warning = stmt.getWarnings();
+                assertThatObject(warning).isNotNull();
+                assertThat(warning.getMessage()).contains("did not report an affected-row count");
+            }
+        }
+
+        @Test
+        @DisplayName("an affected count is read from the commit, never from delivered rows")
+        void executeUpdateReadsTheAffectedCountInsteadOfDeliveredRows() throws Exception {
+            registerFinishedQueryEndpoint(new AtomicReference<>(), "q-upd-affected");
+            registerStatusWithCommit("q-upd-affected", 64L, 4L);
+            server.start();
+
+            try (PangrovaConnection conn = createConnection();
+                 Statement stmt = conn.createStatement()) {
+                assertThat(stmt.executeUpdate("UPDATE t SET x = 1 WHERE id < 10")).isEqualTo(4);
+                assertThatObject(stmt.getWarnings()).isNull();
+            }
+        }
+
+        @Test
+        @DisplayName("a proven empty insert reports zero without a warning")
+        void executeUpdateReportsAProvenEmptyInsert() throws Exception {
+            registerFinishedQueryEndpoint(new AtomicReference<>(), "q-upd-empty");
+            registerStatusWithCommit("q-upd-empty", 0L, 0L);
+            server.start();
+
+            try (PangrovaConnection conn = createConnection();
+                 Statement stmt = conn.createStatement()) {
+                assertThat(stmt.executeUpdate("INSERT INTO t SELECT * FROM s WHERE 1 = 0")).isZero();
+                assertThatObject(stmt.getWarnings()).isNull();
+            }
+        }
+
         @Test
         void executeUpdatePreservesImmediateFailureDetails() throws Exception {
             String queryId = "q-upd-failed";
@@ -675,10 +724,33 @@ class PangrovaStatementExecuteAndTransactionTest {
                       "stats": {
                         "elapsed_time_ms": 100,
                         "queued_time_ms": 10,
-                        "rows_returned": %d
+                        "rows_returned": 0,
+                        "rows_written": %1$d,
+                        "affected_rows": %1$d
                       }
                     }
                     """.formatted(queryId, rowCount);
+            sendJson(exchange, 200, response);
+        });
+    }
+
+    /** Publishes the commit's own evidence: rows the published files carry, and maybe an affected count. */
+    private void registerStatusWithCommit(String queryId, long rowsWritten, Long affectedRows) {
+        server.createContext("/v1/query/" + queryId + "/state", exchange -> {
+            String response = """
+                    {
+                      "query_id": "%s",
+                      "state": "FINISHED",
+                      "result_disposition": "NONE",
+                      "version": 2,
+                      "drained": false,
+                      "stats": {
+                        "elapsed_time_ms": 100,
+                        "rows_written": %d,
+                        "affected_rows": %s
+                      }
+                    }
+                    """.formatted(queryId, rowsWritten, affectedRows == null ? "null" : affectedRows.toString());
             sendJson(exchange, 200, response);
         });
     }

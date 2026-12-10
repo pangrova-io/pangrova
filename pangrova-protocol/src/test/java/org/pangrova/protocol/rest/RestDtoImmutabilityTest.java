@@ -63,22 +63,22 @@ class RestDtoImmutabilityTest {
     }
 
     @Test
-    void writeResultDataFilesIsDefensivelyCopied() {
-        List<DataFile> mutable = new ArrayList<>(List.of(
-                new DataFile("/a.parquet", 100, 10, "p=1")));
-        WriteResultDescriptor wr = new WriteResultDescriptor(mutable, 10, 100, new byte[0], java.util.List.of());
+    void writeResultCommitFragmentsAreDefensivelyCopied() {
+        List<byte[]> mutable = new ArrayList<>(List.of(new byte[]{1}));
+        WriteResultDescriptor wr = new WriteResultDescriptor(new byte[]{2}, mutable);
 
-        mutable.add(new DataFile("/b.parquet", 200, 20, "p=2"));
+        mutable.add(new byte[]{3});
 
-        assertThat(wr.dataFiles()).hasSize(1);
-        assertThatThrownBy(() -> wr.dataFiles().add(new DataFile("/c.parquet", 0, 0, "")))
+        assertThat(wr.commitFragments()).hasSize(1);
+        assertThatThrownBy(() -> wr.commitFragments().add(new byte[]{4}))
                 .isInstanceOf(UnsupportedOperationException.class);
     }
 
     @Test
-    void writeResultNullDataFilesBecomesEmptyList() {
-        WriteResultDescriptor wr = new WriteResultDescriptor(null, 0, 0, new byte[0], java.util.List.of());
-        assertThat(wr.dataFiles()).isEmpty();
+    void writeResultNullEvidenceBecomesEmpty() {
+        WriteResultDescriptor wr = new WriteResultDescriptor(null, null);
+        assertThat(wr.commitFragments()).isEmpty();
+        assertThat(wr.commitMetadata()).isEmpty();
     }
 
     @Test

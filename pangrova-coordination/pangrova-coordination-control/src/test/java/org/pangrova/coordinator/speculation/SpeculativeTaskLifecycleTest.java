@@ -702,7 +702,7 @@ class SpeculativeTaskLifecycleTest {
         return new TaskStatusReport(
                 status.taskId(), status.queryId(), status.stageId(), status.partitionId(),
                 status.taskType(), status.workerId(), status.state(), status.supplementalStats(),
-                status.error(), new WriteResultDescriptor(List.of(), 1, 1,
+                status.error(), new WriteResultDescriptor(
                         new byte[]{fragment}, java.util.List.of()), status.reportSequence(), status.timestampMs(),
                 status.errorCode(), status.errorMetadata(), status.attempt(),
                 status.canonicalTaskReport());

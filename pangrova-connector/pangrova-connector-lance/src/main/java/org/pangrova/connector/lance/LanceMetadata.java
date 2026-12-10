@@ -1,5 +1,6 @@
 package org.pangrova.connector.lance;
 
+import org.pangrova.connector.api.write.CommittedWrite;
 import org.pangrova.connector.api.enums.TableDeclarationEvidence;
 import org.pangrova.connector.api.enums.ReadSnapshotState;
 import org.pangrova.connector.api.enums.RetainedSnapshotUse;
@@ -463,7 +464,8 @@ public final class LanceMetadata implements ConnectorMetadata {
         store.get().drop(requireTable(session, table));
     }
 
-    @Override public void finishDistributedWrite(ConnectorSession session, ConnectorOutputTableHandle output,
+    @Override public org.pangrova.connector.api.write.CommittedWrite finishDistributedWrite(
+            ConnectorSession session, ConnectorOutputTableHandle output,
             List<byte[]> fragments, DistributedWriteCommitContext context) {
         if (!(output instanceof LanceOutputHandle lance)) {
             throw new IllegalArgumentException("Expected Lance output handle");
@@ -490,6 +492,9 @@ public final class LanceMetadata implements ConnectorMetadata {
                 reference.version(), reference.manifestSha256());
         cleanupAfterBarrier(session, lance, context);
         notifyCommitted(lance, context, publication);
+        // The validated winner fragments are the rows this dataset version published; an overwrite or delete
+        // rewrites rows rather than adding them, so only an append proves an affected count.
+        return CommittedWrite.of("INSERT".equals(lance.writeMode()), rows);
     }
 
     @Override public org.pangrova.connector.api.metadata.DistributedWriteAbortReceipt abortDistributedWrite(

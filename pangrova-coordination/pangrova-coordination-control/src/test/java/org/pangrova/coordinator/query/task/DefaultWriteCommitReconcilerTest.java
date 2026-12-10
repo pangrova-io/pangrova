@@ -345,7 +345,7 @@ class DefaultWriteCommitReconcilerTest extends org.pangrova.testing.testkit.Cont
         }
 
         @Override
-        public void finishDistributedWrite(ConnectorSession session,
+        public org.pangrova.connector.api.write.CommittedWrite finishDistributedWrite(ConnectorSession session,
                 ConnectorOutputTableHandle outputHandle, List<byte[]> fragments,
                 org.pangrova.connector.api.commit.DistributedWriteCommitContext context) {
             if (tableGone) {
@@ -357,6 +357,7 @@ class DefaultWriteCommitReconcilerTest extends org.pangrova.testing.testkit.Cont
             lastWriteMode = outputHandle.writeMode();
             assertThat(context.baseSnapshotId()).isEqualTo(37L);
             assertThat(session.getProperties()).containsEntry("tenant_id", "tenant-a");
+            return org.pangrova.connector.api.write.CommittedWrite.unproven();
         }
 
         @Override

@@ -70,7 +70,7 @@ class TaskStatusWireTest {
     void writeDeliveryPreservesOpaqueCommitEvidenceAndSupplementalStats() throws Exception {
         var terminal = TaskReport.newBuilder().setAttempt(ATTEMPT)
                 .setState(TaskState.TASK_STATE_FINISHED).build();
-        var write = new WriteResultDescriptor(List.of(), 80, 512, new byte[]{1, 2},
+        var write = new WriteResultDescriptor(new byte[]{1, 2},
                 List.of(new byte[]{5, (byte) 0x80}, new byte[]{7}));
         var stats = NativeTaskStats.newBuilder().setRowsWritten(80).build();
         var report = TaskStatusReport.fromAttempt(ATTEMPT, "WRITE", "worker", "FINISHED",

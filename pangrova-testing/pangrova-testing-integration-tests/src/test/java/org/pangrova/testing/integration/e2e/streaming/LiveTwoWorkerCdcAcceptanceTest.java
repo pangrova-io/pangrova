@@ -464,7 +464,7 @@ class LiveTwoWorkerCdcAcceptanceTest extends ContainerTestBase {
                     lastFailure.set(canonical.getError().getMessage());
                 }
                 WriteResultDescriptor write = finished
-                        ? new WriteResultDescriptor(List.of(), 0, 0, new byte[0],
+                        ? new WriteResultDescriptor(new byte[0],
                                 backend.getCommitFragments(handle))
                         : null;
                 canonical = TaskReport.parseFrom(backend.release(handle).orElseThrow());

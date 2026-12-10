@@ -61,7 +61,7 @@ public class QueryStateMachine {
     );
 
     private volatile Status status =
-            new Status(0, QueryState.QUEUED, null, ResultDisposition.PENDING, null, false, null);
+            new Status(0, QueryState.QUEUED, null, ResultDisposition.PENDING, null, false, null, null);
     private Map<QueryWaitTarget, Set<CompletableFuture<Status>>> statusWaiters;
     private final Instant createdAt = Instant.now();
     @GuardedBy("this")
@@ -72,6 +72,33 @@ public class QueryStateMachine {
     private volatile String sql;
     private volatile QueryAuditRecord terminalAudit;
     private volatile org.pangrova.query.api.session.BranchSelection branchSelection;
+    private volatile org.pangrova.connector.api.write.CommittedWrite committedWrite;
+    private volatile Instant executionStartedAt;
+
+    /** Milliseconds from submission until the query first reached RUNNING, or null while it never ran. */
+    public Long queuedTimeMs() {
+        Instant started = executionStartedAt;
+        return started == null ? null : java.time.Duration.between(createdAt, started).toMillis();
+    }
+
+    /**
+     * Records what this query's distributed commit published. Called by the commit owner before the query
+     * reaches its terminal state, because a client polling a finished query must be able to read the same
+     * evidence the commit acted on rather than a re-derived estimate.
+     */
+    public void recordCommittedWrite(org.pangrova.connector.api.write.CommittedWrite write) {
+        java.util.Objects.requireNonNull(write, "committed write evidence must not be null");
+        if (isTerminal()) {
+            // A late record would never reach a published status, so a client would silently read no counts.
+            throw new IllegalStateException(
+                    "Cannot record commit evidence after the query reached " + status.state());
+        }
+        committedWrite = write;
+    }
+
+    public org.pangrova.connector.api.write.CommittedWrite committedWrite() {
+        return committedWrite;
+    }
 
     public void selectBranch(org.pangrova.query.api.session.BranchSelection selection) {
         this.branchSelection = java.util.Objects.requireNonNull(selection);
@@ -614,7 +641,8 @@ public class QueryStateMachine {
     /** Coherent state, result disposition, authority and physical-release evidence for one query owner. */
     public record Status(long version, QueryState state, QueryFailure error,
                          ResultDisposition disposition, ResultEndpoint endpoint, boolean drained,
-                         org.pangrova.query.api.session.BranchSelection branchSelection) {
+                         org.pangrova.query.api.session.BranchSelection branchSelection,
+                         org.pangrova.connector.api.write.CommittedWrite committedWrite) {
         public Status {
             if (disposition == null || disposition == ResultDisposition.UNAVAILABLE) {
                 throw new IllegalArgumentException("Live status requires a live result disposition");
@@ -670,8 +698,15 @@ public class QueryStateMachine {
                 TRANSITIONS.get(state).isEmpty() && disposition == ResultDisposition.PENDING
                         ? ResultDisposition.NONE
                         : disposition;
-        var next = new Status(Math.incrementExact(previousVersion), state, error,
-                publishedDisposition, endpoint, drained, state == QueryState.FINISHED ? branchSelection : null);
+        boolean terminal = TRANSITIONS.get(state).isEmpty();
+        if (state == QueryState.RUNNING && executionStartedAt == null) {
+            // Reaching RUNNING is the only boundary this owner can prove for the time a query waited before it
+            // executed; a query that never ran has no queued interval to report.
+            executionStartedAt = Instant.now();
+        }
+        var next = new Status(Math.incrementExact(previousVersion), state, error, publishedDisposition, endpoint,
+                drained, state == QueryState.FINISHED ? branchSelection : null,
+                terminal ? committedWrite : null);
         status = next;
         if (statusWaiters == null) return StatusChange.UNOBSERVED;
         List<Set<CompletableFuture<Status>>> released = null;

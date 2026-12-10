@@ -93,11 +93,11 @@ class IcebergMetadataAtomicCommitTest {
         var receipt = metadata.finishDistributedWriteWithPublication(SESSION, handle, fragments, context);
         table.refresh();
         var snapshot = table.currentSnapshot();
-        assertThat(receipt.publishedVersion()).isEqualTo(snapshot.snapshotId());
+        assertThat(receipt.finalization().publishedVersion()).isEqualTo(snapshot.snapshotId());
         assertThat(snapshot.summary()).containsEntry(IcebergDistributedCommitMarker.FINGERPRINT,
                 context.commitFingerprint());
         try (var input = table.io().newInputFile(snapshot.manifestListLocation()).newStream()) {
-            assertThat(receipt.manifestSha256()).isEqualTo(
+            assertThat(receipt.finalization().manifestSha256()).isEqualTo(
                     java.security.MessageDigest.getInstance("SHA-256").digest(input.readAllBytes()));
         }
         assertThat(metadata.finishDistributedWriteWithPublication(SESSION, handle, fragments, context))
@@ -116,7 +116,7 @@ class IcebergMetadataAtomicCommitTest {
         assertThat(table.currentSnapshot()).isNull();
         var receipt = metadata.finishDistributedWriteWithPublication(SESSION, handle, fragments, context);
         table.refresh();
-        assertThat(table.currentSnapshot().snapshotId()).isEqualTo(receipt.publishedVersion());
+        assertThat(table.currentSnapshot().snapshotId()).isEqualTo(receipt.finalization().publishedVersion());
         assertThat(table.currentSnapshot().summary()).containsEntry(
                 IcebergDistributedCommitMarker.EXECUTION_ID, "required-empty");
         try (var files = table.newScan().planFiles()) {
@@ -336,9 +336,9 @@ class IcebergMetadataAtomicCommitTest {
         assertThat(replayed.get().snapshotId()).isEqualTo(String.valueOf(committed.snapshotId()));
         assertThat(replayed.get().commitFingerprint()).isEqualTo(context.commitFingerprint());
         assertThat(replayed.get().addedFiles()).isEmpty();
-        assertThat(receipt.publishedVersion()).isEqualTo(committed.snapshotId());
+        assertThat(receipt.finalization().publishedVersion()).isEqualTo(committed.snapshotId());
         try (var input = table.io().newInputFile(committed.manifestListLocation()).newStream()) {
-            assertThat(receipt.manifestSha256()).isEqualTo(
+            assertThat(receipt.finalization().manifestSha256()).isEqualTo(
                     java.security.MessageDigest.getInstance("SHA-256").digest(input.readAllBytes()));
         }
         table.refresh();

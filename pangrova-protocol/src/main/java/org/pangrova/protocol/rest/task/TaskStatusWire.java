@@ -153,10 +153,7 @@ public final class TaskStatusWire {
     }
 
     private static TaskWriteEvidence encodeWrite(WriteResultDescriptor write) {
-        if (!write.dataFiles().isEmpty()) {
-            throw new IllegalArgumentException("Distributed write delivery requires connector commit evidence");
-        }
-        var proto = TaskWriteEvidence.newBuilder().setTotalRows(write.totalRows()).setTotalBytes(write.totalBytes())
+        var proto = TaskWriteEvidence.newBuilder()
                 .setCommitMetadata(ByteString.copyFrom(write.commitMetadata()));
         for (byte[] fragment : write.commitFragments()) {
             proto.addCommitFragments(ByteString.copyFrom(fragment));
@@ -168,7 +165,7 @@ public final class TaskStatusWire {
         if (!write.getUnknownFields().asMap().isEmpty()) {
             throw new IllegalArgumentException("Unexpected fields in task write evidence");
         }
-        return new WriteResultDescriptor(List.of(), write.getTotalRows(), write.getTotalBytes(),
+        return new WriteResultDescriptor(
                 write.getCommitMetadata().toByteArray(),
                 write.getCommitFragmentsList().stream().map(ByteString::toByteArray).toList());
     }

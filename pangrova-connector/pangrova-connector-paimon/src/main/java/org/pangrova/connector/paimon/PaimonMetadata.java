@@ -410,7 +410,7 @@ public class PaimonMetadata implements CompactionMaintenanceProvider, ConnectorM
     }
 
     @Override
-    public void finishDistributedWrite(ConnectorSession session,
+    public org.pangrova.connector.api.write.CommittedWrite finishDistributedWrite(ConnectorSession session,
                                        ConnectorOutputTableHandle outputHandle,
                                        java.util.List<byte[]> fragments) {
         throw new UnsupportedOperationException(
@@ -418,11 +418,11 @@ public class PaimonMetadata implements CompactionMaintenanceProvider, ConnectorM
     }
 
     @Override
-    public void finishDistributedWrite(ConnectorSession session,
+    public org.pangrova.connector.api.write.CommittedWrite finishDistributedWrite(ConnectorSession session,
                                        ConnectorOutputTableHandle outputHandle,
                                        java.util.List<byte[]> fragments,
                                        DistributedWriteCommitContext context) {
-        writes.finish(session, (PaimonOutputTableHandle) outputHandle, fragments, context);
+        return writes.finish(session, (PaimonOutputTableHandle) outputHandle, fragments, context);
     }
 
     @Override

@@ -336,7 +336,7 @@ final class DeleteDispatchFixture {
         }
 
         @Override
-        public void finishDistributedWrite(ConnectorSession session, ConnectorOutputTableHandle handle,
+        public org.pangrova.connector.api.write.CommittedWrite finishDistributedWrite(ConnectorSession session, ConnectorOutputTableHandle handle,
                                            List<byte[]> fragments) {
             throw new AssertionError("DELETE dispatch must not commit before workers finish");
         }

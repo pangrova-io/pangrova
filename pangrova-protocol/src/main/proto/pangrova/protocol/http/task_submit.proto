@@ -120,9 +120,11 @@ enum TaskRole {
   TASK_ROLE_COMPACT_STAGE = 8;
 }
 
+// A write task reports only the commit evidence its own attempt produced. Row and byte totals belong to the
+// connector commit that publishes files, never to a task report a speculated or replayed attempt can falsify.
 message TaskWriteEvidence {
-  uint64 total_rows = 1;
-  uint64 total_bytes = 2;
+  reserved 1, 2;
+  reserved "total_rows", "total_bytes";
   bytes commit_metadata = 3;
   repeated bytes commit_fragments = 4;
 }

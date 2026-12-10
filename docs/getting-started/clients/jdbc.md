@@ -185,11 +185,16 @@ Prepared `executeQuery()`, `executeUpdate()`, and `execute()` use the same
 typed literal renderer, query receipt, cancellation, timeout, and result-kind
 handling as plain statements. Missing parameters fail before a new query is
 submitted. `executeUpdate()` waits for terminal success of resultless
-operations. When the server supplies actual affected-row statistics, JDBC returns
-that count if it fits its integer contract. The current status response omits
-those statistics, so the driver returns `0` with a `SQLWarning` (SQLState
-`01000`); this fallback does not prove that no rows changed. Inspect
-`Statement.getWarnings()` before the next execution, which clears the warning.
+operations. The driver returns the affected-row count the connector commit
+proves, when the terminal status carries one: an append-shaped write publishes
+exactly the rows the statement supplied, so its count is reported. A
+copy-on-write delete, update, merge, or overwrite publishes survivors together
+with rebuilt rows, so the files it adds cannot prove how many rows left the
+table; that statement's count is absent, and the driver returns `0` with a
+`SQLWarning` (SQLState `01000`) because JDBC's `executeUpdate()` has no way to
+express an unknown integer. Inspect `Statement.getWarnings()` before the next
+execution, which clears the warning. A warning therefore means "this engine
+cannot prove the count", never "no rows changed".
 `execute()` returns whether a result stream is available. The vendor prepared
 statement's explicit selected session query,
 update, and generic execution methods use the chosen durable revision and

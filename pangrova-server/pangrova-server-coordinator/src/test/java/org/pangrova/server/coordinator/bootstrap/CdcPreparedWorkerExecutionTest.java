@@ -251,7 +251,7 @@ class CdcPreparedWorkerExecutionTest extends ContainerTestBase {
                 var fragments = backend.getCommitFragments(handle);
                 byte[] terminal = backend.release(handle).orElseThrow();
                 var report = TaskStatusReport.fromAttempt(issued.getAttempt(), "CDC_INGEST", "worker",
-                        "FINISHED", null, null, new WriteResultDescriptor(List.of(), 0, 0, new byte[0], fragments),
+                        "FINISHED", null, null, new WriteResultDescriptor(new byte[0], fragments),
                         1, System.currentTimeMillis(), terminal);
                 afterRelease.run();
                 assertThat(completions.accept(submitted, report, validator.validate(report, submitted))).isTrue();

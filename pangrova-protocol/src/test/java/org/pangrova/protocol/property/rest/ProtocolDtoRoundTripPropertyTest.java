@@ -259,11 +259,12 @@ class ProtocolDtoRoundTripPropertyTest {
 
     @Provide
     Arbitrary<WriteResultDescriptor> writeResults() {
+        Arbitrary<byte[]> blob = Arbitraries.strings().ascii().ofMinLength(0).ofMaxLength(48)
+                .map(String::getBytes);
         return Combinators.combine(
-                dataFiles().list().ofMinSize(0).ofMaxSize(3),
-                Arbitraries.longs().between(0, 100_000_000),
-                Arbitraries.longs().between(0, 10L * 1024 * 1024 * 1024)
-        ).as((files, rows, bytes) -> new WriteResultDescriptor(files, rows, bytes, new byte[0], java.util.List.of()));
+                blob,
+                blob.list().ofMinSize(0).ofMaxSize(3)
+        ).as(WriteResultDescriptor::new);
     }
 
     @Provide
@@ -278,9 +279,11 @@ class ProtocolDtoRoundTripPropertyTest {
     @Provide
     Arbitrary<QueryStats> queryStatsList() {
         return Combinators.combine(
-                Arbitraries.longs().between(0, 600_000),
-                Arbitraries.longs().between(0, 60_000),
-                Arbitraries.longs().between(0, 10_000_000)
+                Arbitraries.longs().between(0, 600_000).injectNull(0.25),
+                Arbitraries.longs().between(0, 60_000).injectNull(0.25),
+                Arbitraries.longs().between(0, 10_000_000).injectNull(0.25),
+                Arbitraries.longs().between(0, 10_000_000).injectNull(0.25),
+                Arbitraries.longs().between(0, 10_000_000).injectNull(0.25)
         ).as(QueryStats::new);
     }
 

@@ -370,13 +370,13 @@ public final class PangrovaStatement implements java.sql.Statement {
         if (status.resultDisposition() != ResultDisposition.NONE) {
             throw new SQLException("Query returns a result set, queryId=" + queryId);
         }
-        if (status.stats() != null) {
-            long affectedRows = status.stats().rowsReturned();
+        Long affectedRows = status.stats() == null ? null : status.stats().affectedRows();
+        if (affectedRows != null) {
             if (affectedRows < 0 || affectedRows > Integer.MAX_VALUE) {
                 throw new SQLException(
                         "Affected row count exceeds JDBC int range, queryId=" + queryId);
             }
-            return (int) affectedRows;
+            return affectedRows.intValue();
         }
         // JDBC requires an int; the server's absent statistic cannot prove zero affected rows.
         affectedRowCountUnknown = true;

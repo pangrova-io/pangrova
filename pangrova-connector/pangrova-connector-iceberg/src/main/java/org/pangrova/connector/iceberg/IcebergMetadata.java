@@ -229,14 +229,14 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
     }
 
     @Override
-    public void finishDistributedWrite(ConnectorSession session,
+    public org.pangrova.connector.api.write.CommittedWrite finishDistributedWrite(ConnectorSession session,
                                        ConnectorOutputTableHandle outputHandle,
                                        List<byte[]> fragments) {
-        finishDistributedWrite(session, outputHandle, fragments, null);
+        return finishDistributedWrite(session, outputHandle, fragments, null);
     }
 
     @Override
-    public void finishDistributedWrite(
+    public org.pangrova.connector.api.write.CommittedWrite finishDistributedWrite(
             ConnectorSession session,
             ConnectorOutputTableHandle outputHandle,
             List<byte[]> fragments,
@@ -246,7 +246,7 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
         acceptedPublications.requireOrdinaryMutation(session,
                 new SchemaTableName(handle.schemaName(), handle.tableName()));
         var table = requireDistributedWriteTarget(tenant, handle, fragments, context);
-        writeCommitter.finishDistributedWrite(table, handle, fragments, tenant, context);
+        return writeCommitter.finishDistributedWrite(table, handle, fragments, tenant, context).committed();
     }
 
     private Table requireDistributedWriteTarget(String tenantId, IcebergOutputTableHandle handle,
@@ -295,7 +295,7 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
     }
 
     @Override
-    public org.pangrova.connector.api.commit.NativeWriteFinalization finishDistributedWriteWithPublication(
+    public org.pangrova.connector.api.commit.NativeWritePublication finishDistributedWriteWithPublication(
             ConnectorSession session, ConnectorOutputTableHandle outputHandle,
             List<byte[]> fragments, DistributedWriteCommitContext context) {
         java.util.Objects.requireNonNull(context, "Required publication needs its exact commit context");
@@ -321,9 +321,11 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
         var manifest = table.io().newInputFile(snapshot.manifestListLocation());
         byte[] checksum = java.util.HexFormat.of().parseHex(
                 IcebergManifestReadSelector.digest(manifest, manifest.getLength()));
-        return new org.pangrova.connector.api.commit.NativeWriteFinalization(
-                org.pangrova.connector.api.enums.NativeWriteCommitOutcome.COMMITTED,
-                snapshot.snapshotId(), checksum);
+        return new org.pangrova.connector.api.commit.NativeWritePublication(
+                new org.pangrova.connector.api.commit.NativeWriteFinalization(
+                        org.pangrova.connector.api.enums.NativeWriteCommitOutcome.COMMITTED,
+                        snapshot.snapshotId(), checksum),
+                completion.committed());
     }
 
     @Override

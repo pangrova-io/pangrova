@@ -192,18 +192,18 @@ final class PausedReplacementFixture {
                     fixture.registry().metadataForQuery(destination.catalog(), session);
             var publication = publisher.finishDistributedWriteWithPublication(session, allocated.output().handle(),
                     intent.fragments(), intent.commitContext());
-            journal.recordPublication(intent.queryId(), intent.commitFingerprint(), publication);
+            journal.recordPublication(intent.queryId(), intent.commitFingerprint(), publication.finalization());
             assertThat(journal.recordTerminalOutcome(intent, reserved.anchor().fencingToken(), WriteCommitState.COMMITTED))
                     .isTrue();
             journal.acknowledgeNoDeferredWork(intent.commitFingerprint());
             journal.purge(intent.queryId());
             var evidence = new CommitEvidence("iceberg", intent.commitFingerprint(),
-                    HexFormat.of().formatHex(publication.manifestSha256()), "iceberg-v2",
+                    HexFormat.of().formatHex(publication.finalization().manifestSha256()), "iceberg-v2",
                     Instant.now().truncatedTo(ChronoUnit.MICROS));
             repository.recordCommitEvidence(id, evidence, Instant.now());
             assertThat(repository.findAttempt(id).orElseThrow().state()).isEqualTo(AttemptState.COMMITTED);
             table.refresh();
-            assertThat(table.currentSnapshot().snapshotId()).isEqualTo(publication.publishedVersion());
+            assertThat(table.currentSnapshot().snapshotId()).isEqualTo(publication.finalization().publishedVersion());
             try (var files = table.newScan().planFiles()) {
                 assertThat(files).singleElement().satisfies(task -> {
                     assertThat(task.file().location()).isEqualTo(file.location());

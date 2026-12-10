@@ -1054,15 +1054,28 @@ Live response:
     "version": 7,
     "drained": false,
     "stats": {
-        "elapsed_time_ms": 2300,
+        "elapsed_time_ms": null,
         "queued_time_ms": 12,
-        "rows_returned": 1000000
+        "rows_returned": null,
+        "rows_written": null,
+        "affected_rows": null
     }
 }
 ```
 
 Live status always includes `result_disposition`, `version`, and `drained`.
 Optional `error`, `stats`, and `result_endpoint` fields are omitted when absent.
+Every key inside a published `stats` object is serialized, so an unprovable
+counter is visible as `null` rather than a zero. Each counter carries only what
+this Coordinator can prove: `queued_time_ms` is measured once when the query
+first reaches `RUNNING` and stays absent for a query that never executed;
+`elapsed_time_ms` is the terminal audit wall time, so a live status reports it
+as `null`; `rows_written` and `affected_rows` come from the connector commit and
+appear only on the terminal status of a write statement, with a copy-on-write
+rewrite proving published rows but not an affected count. `rows_returned` is
+never reported, because result rows stream to the client from a Worker and the
+Coordinator observes no delivery count it could state honestly. Totals are never
+summed from per-task reports, which double-count under speculation.
 Result endpoint protocols are canonical: `grpc` or `grpc+tls`.
 `version` orders live owner snapshots and supports bounded waits. A live owner
 publishes `drained` after local resources have exited and the execution anchor

@@ -30,6 +30,7 @@ import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.observability.profiling.ProfilerEndpoint;
 import org.pangrova.query.profiling.QueryProfileService;
 import org.pangrova.common.client.error.ErrorDetail;
+import org.pangrova.common.client.query.QueryStats;
 import org.pangrova.common.client.query.QueryStatusResponse;
 import org.pangrova.common.client.query.QueryOwnerEndpoint;
 import org.pangrova.common.enums.QueryWaitTarget;
@@ -213,12 +214,12 @@ public final class QueryResource {
         }
         var current = queryManager.observeOwnerStatus(queryId, owner);
         if (observation.waitMillis() == 0 || current.reaches(observation.target(), observation.afterVersion())) {
-            response.resume(statusResponse(queryId, current));
+            response.resume(statusResponse(queryId, current, owner));
             return;
         }
         statusWaits.suspend(queryId, principal, observation.observer(), owner, observation.target(),
                 observation.afterVersion(), observation.waitMillis(), response,
-                status -> statusResponse(queryId, status));
+                status -> statusResponse(queryId, status, owner));
     }
 
     boolean relay(String queryId, String principal, QueryPeerOperation operation, Observation observation,
@@ -247,11 +248,32 @@ public final class QueryResource {
                 .entity(new ErrorDetail("NOT_FOUND", null, "Query not found: " + queryId)).build();
     }
 
-    private static Response statusResponse(String queryId, QueryStateMachine.Status status) {
+    private static Response statusResponse(String queryId, QueryStateMachine.Status status,
+            QueryStateMachine owner) {
         ErrorDetail error = status.error() == null ? null : QueryResponseMapper.failure(status.error());
         return Response.ok(new QueryStatusResponse(queryId, status.state().name(),
-                error, null, status.disposition(), status.endpoint(), status.version(), status.drained(),
-                QueryResponseMapper.branchSelection(status.branchSelection()))).build();
+                error, stats(status, owner), status.disposition(), status.endpoint(), status.version(),
+                status.drained(), QueryResponseMapper.branchSelection(status.branchSelection()))).build();
+    }
+
+    /**
+     * The counts this query's own terminal evidence proves. A count with no evidence behind it is reported as
+     * absent: a client that sees zero rows written would read that as proof the write published nothing, and a
+     * driver would return zero affected rows for a statement that in fact changed data.
+     */
+    private static QueryStats stats(QueryStateMachine.Status status, QueryStateMachine owner) {
+        var write = status.committedWrite();
+        var audit = owner.terminalAudit().orElse(null);
+        Long wallTimeMs = audit == null ? null : audit.wallTimeMs();
+        Long queuedTimeMs = owner.queuedTimeMs();
+        if (wallTimeMs == null && queuedTimeMs == null && write == null) {
+            return null;
+        }
+        // rows_returned stays absent: results stream to the client from a Worker, so this Coordinator has no
+        // observation of the rows a client actually consumed, and a delivered count it invented would be read
+        // as a delivery guarantee.
+        return new QueryStats(wallTimeMs, queuedTimeMs, null,
+                write == null ? null : write.rowsWritten(), write == null ? null : write.affectedRows());
     }
 
     /** Requests cancellation of a running query. */

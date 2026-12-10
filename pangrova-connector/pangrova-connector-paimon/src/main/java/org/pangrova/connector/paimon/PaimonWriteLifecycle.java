@@ -1,5 +1,6 @@
 package org.pangrova.connector.paimon;
 
+import org.pangrova.connector.api.write.CommittedWrite;
 import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
 
 import org.apache.paimon.Snapshot;
@@ -133,7 +134,7 @@ final class PaimonWriteLifecycle {
         return PaimonTableHandleFactory.outputFromTable(handle.schemaName(), handle.tableName(), table, "DELETE");
     }
 
-    void finish(ConnectorSession session, PaimonOutputTableHandle handle, List<byte[]> fragments,
+    CommittedWrite finish(ConnectorSession session, PaimonOutputTableHandle handle, List<byte[]> fragments,
             DistributedWriteCommitContext context) {
         byte[] bindingBytes = context.writeOutputBinding();
         WriteOutputBinding binding = parseWriteBinding(bindingBytes);
@@ -180,7 +181,7 @@ final class PaimonWriteLifecycle {
                 existingPublication = () -> snapshot;
             }
         }
-        PaimonDistributedWriteFinisher.finish(exactTable, journaled, prepared, context, existingPublication,
+        return PaimonDistributedWriteFinisher.finish(exactTable, journaled, prepared, context, existingPublication,
                 (schema, target, added, removed, snapshot, event, fingerprint) -> notifier.notify(
                         tenant, schema, target, added, removed, snapshot, event, fingerprint));
     }

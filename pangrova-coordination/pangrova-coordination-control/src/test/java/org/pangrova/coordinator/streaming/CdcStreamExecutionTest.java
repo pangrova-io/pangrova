@@ -250,7 +250,7 @@ class CdcStreamExecutionTest {
         tracker.markScheduled(attempt.getQueryOrJobId(), id);
         var submitted = SubmitTaskRequest.from(task);
         tracker.registerTaskRequest(id, submitted);
-        var descriptor = new WriteResultDescriptor(List.of(), 1, 10, new byte[0],
+        var descriptor = new WriteResultDescriptor(new byte[0],
                 List.of(new byte[]{(byte) attempt.getPartitionId()}));
         assertThat(completions.accept(submitted, report(task, descriptor), canonical(task))).isTrue();
     }
@@ -381,8 +381,7 @@ class CdcStreamExecutionTest {
             var submitted = SubmitTaskRequest.from(task);
             tracker.registerTaskRequest(taskId, submitted);
             var report = task.getAttempt().getPartitionId() == 0 ? report(task)
-                    : report(task, missingResult ? null : new WriteResultDescriptor(
-                            List.of(), 0, 0, new byte[0], List.of()));
+                    : report(task, missingResult ? null : new WriteResultDescriptor(new byte[0], List.of()));
             assertThat(completions.accept(submitted, report, canonical(task))).isTrue();
         };
         var execution = new CdcStreamExecution(dispatcher, completions, journal,
@@ -477,7 +476,7 @@ class CdcStreamExecutionTest {
     }
 
     private static TaskStatusReport report(org.pangrova.protocol.v2.TaskRequest task) {
-        return report(task, new WriteResultDescriptor(List.of(), 1, 10, new byte[0],
+        return report(task, new WriteResultDescriptor(new byte[0],
                 List.of(new byte[]{3}, new byte[]{4})));
     }
 

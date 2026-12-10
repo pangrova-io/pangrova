@@ -333,24 +333,6 @@ public final class TaskInfo {
         execution.setTaskMemoryPool(pool);
     }
 
-    // --- Output stats (delegated) ---
-
-    public long outputBatches() {
-        return execution.outputBatches();
-    }
-
-    public void addOutputBatches(long count) {
-        execution.addOutputBatches(count);
-    }
-
-    public long outputBytes() {
-        return execution.outputBytes();
-    }
-
-    public void addOutputBytes(long bytes) {
-        execution.addOutputBytes(bytes);
-    }
-
     // --- Derived queries ---
 
     public boolean isWriteTask() {

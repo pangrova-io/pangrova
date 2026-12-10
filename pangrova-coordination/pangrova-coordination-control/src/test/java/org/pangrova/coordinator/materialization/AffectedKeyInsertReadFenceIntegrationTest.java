@@ -350,19 +350,19 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
         var publisher = (DistributedWritePublicationMetadata) fixture.registry().metadataForQuery(LAKE, connectorSession);
         var nativePublication = publisher.finishDistributedWriteWithPublication(connectorSession, allocated.output().handle(),
                         intent.fragments(), intent.commitContext());
-        journal.recordPublication(intent.queryId(), intent.commitFingerprint(), nativePublication);
+        journal.recordPublication(intent.queryId(), intent.commitFingerprint(), nativePublication.finalization());
         assertThat(journal.recordTerminalOutcome(intent, full.anchor().fencingToken(), WriteCommitState.COMMITTED)).isTrue();
         journal.acknowledgeNoDeferredWork(intent.commitFingerprint());
         journal.purge(intent.queryId());
         assertThat(journal.findByFingerprint(intent.commitFingerprint())).isEmpty();
         var evidence = new CommitEvidence("iceberg", intent.commitFingerprint(),
-                HexFormat.of().formatHex(nativePublication.manifestSha256()), "iceberg-v2", Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS));
+                HexFormat.of().formatHex(nativePublication.finalization().manifestSha256()), "iceberg-v2", Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS));
         repository.recordCommitEvidence(full.attempt().id(), evidence, Instant.now());
         var published = repository.publish(new PublishCommand(object, full.generation(), full.attempt(), evidence,
                 full.attempt().fence()), event(MaterializationEventType.GENERATION_PUBLISHED, object));
         assertThat(published.newlyPublished()).isTrue();
         baseTable.refresh();
-        assertThat(baseTable.currentSnapshot().snapshotId()).isEqualTo(nativePublication.publishedVersion());
+        assertThat(baseTable.currentSnapshot().snapshotId()).isEqualTo(nativePublication.finalization().publishedVersion());
         if (enrolled) {
             assertThat(store.admit(allocated.admission())).isEqualTo(PlanAdmissionOutcome.REPLAYED);
             var changed = allocated.admission();

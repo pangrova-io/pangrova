@@ -404,17 +404,16 @@ final class TaskStatusCollector {
 
     private NativeTaskStats collectInProgressTaskStats(TaskInfo info) {
         long elapsed = java.time.Duration.between(info.startTime(), Instant.now()).toMillis();
-        long outputRows = info.outputBatches();
-        long outputBytes = info.outputBytes();
         long memoryBytes = (memoryAllocator != null)
                 ? memoryAllocator.resolveCurrentMemoryUsage(info.memoryAccount()) : 0;
         long peakMemory = (memoryAllocator != null) ? memoryAllocator.resolvePeakMemoryUsage(info.memoryAccount()) : 0;
         if (memoryAllocator != null) {
             memoryAllocator.logMemoryWarningIfNeeded(info.memoryAccount(), memoryBytes);
         }
+        // A live report carries only what the worker measures itself. Row and byte counts come from the
+        // terminal Velox operator stats, so publishing a local proxy here would report a number the engine
+        // never observed.
         return NativeTaskStats.newBuilder()
-                .setRowsRead(outputRows).setRowsWritten(outputRows)
-                .setBytesRead(outputBytes).setBytesWritten(outputBytes)
                 .setElapsedTimeMs(elapsed).setMemoryBytes(memoryBytes).setPeakMemoryBytes(peakMemory)
                 .build();
     }
@@ -423,13 +422,11 @@ final class TaskStatusCollector {
         if (!info.isWriteTask() && !info.isWorkerExecuted()) {
             return null;
         }
-        long totalRows = info.outputBatches();
-        long totalBytes = info.outputBytes();
         // Only the successful logical terminal outcome may publish a commit fragment. The
         // joined resource-release owner has already retained its exact original bytes in TaskInfo.
         boolean finished = "FINISHED".equals(state);
         byte[] metadata = finished ? info.commitMetadata() : null;
-        return new WriteResultDescriptor(List.of(), totalRows, totalBytes,
+        return new WriteResultDescriptor(
                 metadata != null ? metadata : new byte[0],
                 info.isWorkerExecuted() ? info.terminalCommitFragments() : List.of());
     }

@@ -1,5 +1,6 @@
 package org.pangrova.connector.iceberg;
 
+import org.pangrova.connector.api.write.CommittedWrite;
 import org.pangrova.connector.iceberg.enums.IcebergCommitCompletion;
 import org.pangrova.connector.iceberg.exception.CommitNotificationException;
 
@@ -72,7 +73,7 @@ final class IcebergWriteCommitter {
                 && collected.dataFiles().isEmpty() && collected.deleteFiles().isEmpty();
         if (collected.operation() == null) {
             return new DistributedWriteCompletion(handleEmptyFragments(icebergTable, handle, tenantId, context),
-                    emptyInsert);
+                    emptyInsert, committedRows(handle, collected));
         }
         IcebergCommitCompletion completion;
         try {
@@ -82,7 +83,16 @@ final class IcebergWriteCommitter {
             throw e;
         }
         LOG.info("event=distributed_write_committed table={}.{}", handle.schemaName(), handle.tableName());
-        return new DistributedWriteCompletion(completion, emptyInsert);
+        return new DistributedWriteCompletion(completion, emptyInsert, committedRows(handle, collected));
+    }
+
+    /**
+     * The rows the published files carry. Only an append publishes the statement's own rows: a copy-on-write
+     * rewrite publishes survivors, so its file counts cannot be read as an affected count.
+     */
+    private static CommittedWrite committedRows(IcebergOutputTableHandle handle, IcebergCollectedFragments collected) {
+        long rows = collected.dataFiles().stream().mapToLong(org.apache.iceberg.DataFile::recordCount).sum();
+        return CommittedWrite.of(IcebergOutputTableHandle.MODE_INSERT.equals(handle.writeMode()), rows);
     }
 
     private static void requireCdcFragment(IcebergOutputTableHandle handle, List<byte[]> fragments,
@@ -98,7 +108,8 @@ final class IcebergWriteCommitter {
         }
     }
 
-    record DistributedWriteCompletion(IcebergCommitCompletion completion, boolean emptyInsert) {}
+    record DistributedWriteCompletion(IcebergCommitCompletion completion, boolean emptyInsert,
+            CommittedWrite committed) {}
 
     /** An explicitly required empty INSERT still needs its own fenced, marker-bearing catalog snapshot. */
     Snapshot publishedSnapshotOrCommitEmptyInsert(Table table, IcebergOutputTableHandle handle, boolean emptyInsert,

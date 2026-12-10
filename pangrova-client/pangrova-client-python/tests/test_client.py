@@ -114,7 +114,7 @@ class ClientTest(unittest.TestCase):
         fixture.state = "FINISHED"
         fixture.drained = True
         original_status = fixture.status
-        fixture.status = lambda: original_status() | {"stats": {"rows_returned": 1}}
+        fixture.status = lambda: original_status() | {"stats": {"affected_rows": 1}}
         with coordinator(fixture) as url, Client(url, allow_insecure=True) as client:
             count = client.execute_update("INSERT INTO training VALUES (?, ?, ?)", [
                 SqlArray("VARCHAR", ["lake", None, "river "]),
@@ -370,12 +370,47 @@ class ClientTest(unittest.TestCase):
         fixture.drained = True
         fixture.override = lambda method, path, body: (
             (200, fixture.receipt(body)) if path == "/v1/query/submit"
-            else (200, fixture.status() | {"stats": {"rows_returned": 7}}))
+            else (200, fixture.status() | {"stats": {"affected_rows": 7}}))
         with coordinator(fixture) as url, Client(url, allow_insecure=True) as client:
             self.assertEqual(client.execute_update("DELETE FROM table WHERE id = ?", [1]), 7)
             fixture.override = None
             self.assertIsNone(client.execute_update("CREATE TABLE example"))
         self.assertEqual(sum(path.endswith("/cancel") for _, path, _, _ in fixture.requests), 0)
+
+    def test_update_count_never_borrows_a_written_or_delivered_count(self):
+        fixture = CoordinatorFixture()
+        fixture.state = "FINISHED"
+        fixture.drained = True
+        fixture.override = lambda method, path, body: (
+            (200, fixture.receipt(body)) if path == "/v1/query/submit"
+            else (200, fixture.status() | {"stats": {"rows_returned": 9, "rows_written": 64,
+                                                     "affected_rows": None}}))
+        with coordinator(fixture) as url, Client(url, allow_insecure=True) as client:
+            # A rewrite-shaped commit publishes survivors and rebuilt rows, which says nothing about how many
+            # rows left the table. Reporting 64 (or 9) would let a caller act on a number the engine never proved.
+            self.assertIsNone(client.execute_update("DELETE FROM table WHERE id = ?", [1]))
+
+    def test_update_count_reports_a_proven_empty_write_as_zero(self):
+        fixture = CoordinatorFixture()
+        fixture.state = "FINISHED"
+        fixture.drained = True
+        fixture.override = lambda method, path, body: (
+            (200, fixture.receipt(body)) if path == "/v1/query/submit"
+            else (200, fixture.status() | {"stats": {"rows_written": 0, "affected_rows": 0}}))
+        with coordinator(fixture) as url, Client(url, allow_insecure=True) as client:
+            # Zero is a measurement, not the absence of one.
+            self.assertEqual(client.execute_update("INSERT INTO table VALUES (?)", [1]), 0)
+
+    def test_update_count_rejects_a_non_integer_affected_count(self):
+        fixture = CoordinatorFixture()
+        fixture.state = "FINISHED"
+        fixture.drained = True
+        fixture.override = lambda method, path, body: (
+            (200, fixture.receipt(body)) if path == "/v1/query/submit"
+            else (200, fixture.status() | {"stats": {"affected_rows": "7"}}))
+        with coordinator(fixture) as url, Client(url, allow_insecure=True) as client:
+            with self.assertRaisesRegex(ProtocolError, "affected row count"):
+                client.execute_update("INSERT INTO table VALUES (?)", [1])
 
     def test_execute_update_invalid_timeout_never_submits(self):
         with Client("http://127.0.0.1:1", allow_insecure=True) as client:
@@ -398,7 +433,7 @@ class ClientTest(unittest.TestCase):
                 fixture_time[0] += 6.0
                 return 200, fixture.receipt(body)
             self.assertTrue(urlsplit(path).path.endswith("/state"))
-            return 200, fixture.status() | {"stats": {"rows_returned": 7}}
+            return 200, fixture.status() | {"stats": {"affected_rows": 7}}
 
         with Client("http://127.0.0.1:1", allow_insecure=True, timeout=30, query_timeout=10) as client:
             with patch("pangrova.client.monotonic", side_effect=lambda: fixture_time[0]), \

@@ -339,13 +339,29 @@ Response:
   "result_disposition": "STREAM",
   "version": 7,
   "drained": false,
-  "stats": { "elapsed_time_ms": 1234, "queued_time_ms": 12, "rows_returned": 100 },
+  "stats": {
+    "elapsed_time_ms": 1234, "queued_time_ms": 12, "rows_returned": 100,
+    "rows_written": null, "affected_rows": null
+  },
   "result_endpoint": { "host": "worker-1", "port": 9090, "ticket": "...", "protocol": "grpc" }
 }
 ```
 
+Every counter inside `stats` is a value the engine proved for this query, and
+`null` means it proved nothing — never zero, which a caller would read as
+evidence that nothing was matched or written. A resultless DML publishes
+`rows_written` and `affected_rows` from the catalog commit itself, counting the
+files that commit published. An append-shaped write proves both numbers because
+it publishes exactly the rows the statement supplied. A rewrite-shaped DML
+(`DELETE`, `UPDATE`, `MERGE`, overwrite) publishes survivors and rebuilt rows, so
+its `affected_rows` stays `null`: the rows the rewrite touched are not the rows
+that left the table. Counts are never summed from per-task reports, because a
+speculative or abandoned attempt's rows never entered the published files.
+
 Absent optional `error`, `stats`, and `result_endpoint` fields are omitted from
-live state responses rather than serialized as null. `result_disposition`,
+live state responses rather than serialized as null. When `stats` is present,
+every counter key is serialized, so an unproven count is visible as `null`
+instead of disappearing. `result_disposition`,
 `version`, and `drained` are mandatory for live state responses. Field availability
 otherwise depends on the current query state and retained execution evidence.
 

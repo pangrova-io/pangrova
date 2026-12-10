@@ -213,7 +213,7 @@ with Client(os.environ["PANGROVA_URL"], token=os.environ["PANGROVA_TOKEN"],
     assert client.ping()                  # readiness, not SQL
     print(client.liveness())              # process liveness
     affected = client.execute_update("DELETE FROM events WHERE id = ?", [42])
-    # None when the current server does not report actual affected rows.
+    # None when the connector commit cannot prove how many rows the statement changed.
     print(affected)
 ```
 
@@ -473,7 +473,7 @@ physical drain is confirmed.
 | JDBC / REST / CLI capability | Python equivalent | Actual boundary |
 | --- | --- | --- |
 | Authenticated SQL, DDL, DML, value parameters | `submit`, `execute_update` | One server-parsed statement; parameters encoded as typed SQL literals, not server prepared state |
-| Forward-only results and resultless completion | Arrow `batches`, `update_count` | Actual terminal success; affected rows unknown unless reported |
+| Forward-only results and resultless completion | Arrow `batches`, `update_count` | Actual terminal success; an affected count only when the commit proves one, else `None` |
 | Default context, USE BRANCH, explicit durable sessions | Constructor/per-request properties, confirmed branch routes, session lifecycle and exact revision selection | Stateless SET and explicit transactions unsupported; selected Native execution requires qualification |
 | Query control, timeout, cancel, receipt | Query managed context, bounded version observation, wait/status/cancel/recover | No retries of uncertain submission or consumed tickets; owner-aware signed receipt |
 | Query diagnostics, health | Own query profile JSON/SVG, history, health/liveness | No global unscoped query/task management |

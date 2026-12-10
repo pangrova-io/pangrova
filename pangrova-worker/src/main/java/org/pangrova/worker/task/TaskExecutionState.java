@@ -65,11 +65,8 @@ final class TaskExecutionState {
     }
 
     long preNativeReadBytes() { return preNativeReadBytes.get(); }
-    private final AtomicReference<TaskMemoryPool> taskMemoryPool = new AtomicReference<>();
 
-    // Output stats
-    private final AtomicLong outputBatches = new AtomicLong(0);
-    private final AtomicLong outputBytes = new AtomicLong(0);
+    private final AtomicReference<TaskMemoryPool> taskMemoryPool = new AtomicReference<>();
 
     // Original writer commit metadata, transferred after actual executor join.
     private final AtomicReference<byte[]> commitMetadata = new AtomicReference<>();
@@ -203,16 +200,6 @@ final class TaskExecutionState {
     TaskMemoryPool taskMemoryPool() { return taskMemoryPool.get(); }
 
     void setTaskMemoryPool(TaskMemoryPool pool) { taskMemoryPool.set(pool); }
-
-    // --- Output stats ---
-
-    long outputBatches() { return outputBatches.get(); }
-
-    void addOutputBatches(long count) { outputBatches.addAndGet(count); }
-
-    long outputBytes() { return outputBytes.get(); }
-
-    void addOutputBytes(long bytes) { outputBytes.addAndGet(bytes); }
 
     // --- Write commit metadata ---
 
