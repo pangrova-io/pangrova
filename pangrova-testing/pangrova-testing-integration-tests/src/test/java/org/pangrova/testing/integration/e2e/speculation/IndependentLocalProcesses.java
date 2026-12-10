@@ -87,7 +87,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private MetadataStatementCounter statementCounter;
     private boolean physicalDatasetQualification;
     private CoordinatorQualification coordinatorQualification;
-    private String qualifiedArtifactRoot;
+    private String artifactRoot;
     private Path ossQualificationCa;
 
     private record CoordinatorQualification(Class<?> launcher, String directoryProperty, Path directory,
@@ -282,20 +282,27 @@ final class IndependentLocalProcesses implements AutoCloseable {
         return directory;
     }
 
+    /** Normal artifact configuration within the existing source warehouse, without a qualification launcher. */
+    void configureLocalMaterializedArtifactRoot() throws IOException {
+        if (coordinator != null || artifactRoot != null) {
+            throw new IllegalStateException("Configure exactly one artifact root before Coordinator startup");
+        }
+        artifactRoot = Files.createDirectory(warehouse.resolve("dataset-artifacts")).toString();
+    }
+
     Path enableMaterializedDatasetQualification() throws IOException {
-        // The real ordered-output authority requires a strict child of the retained source warehouse.
-        qualifiedArtifactRoot = Files.createDirectory(warehouse.resolve("dataset-artifacts")).toString();
+        configureLocalMaterializedArtifactRoot();
         return enableCoordinatorQualification(
                 org.pangrova.server.coordinator.bootstrap.MaterializedDatasetQualificationMain.class,
                 "pangrova.test.materialized-qualification", "materialized-qualification");
     }
 
     /** Test-only owner and trust are distinct from ordinary Worker bootstrap and task credentials. */
-    Path enableOssMaterializedDatasetQualification(String artifactRoot, Path ca) throws IOException {
-        if (coordinator != null || qualifiedArtifactRoot != null || !artifactRoot.startsWith("oss://")) {
+    Path enableOssMaterializedDatasetQualification(String ossArtifactRoot, Path ca) throws IOException {
+        if (coordinator != null || artifactRoot != null || !ossArtifactRoot.startsWith("oss://")) {
             throw new IllegalStateException("Configure exactly one private materialized fixture before startup");
         }
-        qualifiedArtifactRoot = artifactRoot;
+        artifactRoot = ossArtifactRoot;
         ossQualificationCa = ca.toRealPath();
         return enableCoordinatorQualification(
                 org.pangrova.server.coordinator.bootstrap.MaterializedDatasetQualificationMain.class,
@@ -373,8 +380,8 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 coordinatorYaml(cdcKafkaBootstrap != null || indexing ? "COMBINED" : "QUERY"),
                 "-Xms128m", "-Xmx512m",
                 "-XX:MaxDirectMemorySize=128m",
-                "-Dpangrova.index.basePath=" + (qualifiedArtifactRoot == null
-                        ? workspace.resolve("indexes").toString() : qualifiedArtifactRoot),
+                "-Dpangrova.index.basePath=" + (artifactRoot == null
+                        ? workspace.resolve("indexes").toString() : artifactRoot),
                 // CLI status polling and multi-file seeding exceed the public default of 100/min.
                 // Rate-limit behavior is covered by dedicated HTTP integration tests.
                 "-Dpangrova.http.max-requests-per-minute=100000",

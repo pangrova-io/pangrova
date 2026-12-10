@@ -1,6 +1,17 @@
 package org.pangrova.testing.integration.e2e.speculation;
 
+import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.ipc.ArrowStreamReader;
+import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.apache.arrow.vector.types.pojo.Schema;
 import org.junit.jupiter.api.Test;
+import org.pangrova.common.client.dataset.DatasetRangeRequest;
+import org.pangrova.common.client.dataset.DatasetVersionId;
+import org.pangrova.common.client.dataset.DatasetVersionStatus;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.DatasetVersionState;
+import org.pangrova.protocol.v2.TaskReport;
+import org.pangrova.protocol.v2.TaskReportOrigin;
 import org.pangrova.common.client.enums.ResultProtocol;
 import org.pangrova.common.client.session.RetryPolicy;
 import org.pangrova.common.json.JsonMapperFactory;
@@ -10,16 +21,23 @@ import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.E2ETest;
 import org.pangrova.worker.function.NativeFunctionConfig;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.nio.channels.Channels;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
-/** Actual independent Native generation and Flight range reader; no public materialized-vector API. */
+/** Actual independent Native generation and Flight range reader, with public single-source materializations. */
 @E2ETest
 class IndependentMaterializedDatasetE2ETest extends ContainerTestBase {
     private static final ResultProtocol FLIGHT = ResultProtocol.GRPC_TLS;
@@ -70,6 +88,170 @@ class IndependentMaterializedDatasetE2ETest extends ContainerTestBase {
                 throw failure;
             }
         }
+    }
+
+    @Test
+    void ordinaryEmptyPublishedVersionReopensItsNativeArrowSchemaWithoutAReadLease() throws Exception {
+        String source = "spec_catalog.default.training_schema_source";
+        String dataset = "spec_catalog.default.training_schema_dataset";
+        var columns = List.of("id", "score");
+        try (var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
+            try {
+                // Real normal startup, with ordinary DDL, Warehouse storage and Worker task ownership.
+                processes.configureLocalMaterializedArtifactRoot();
+                processes.startCoordinatorAndFirstWorker();
+                processes.createSourceCatalog();
+                processes.startSecondWorker();
+                assertThat(Set.of(processes.coordinatorPid(), processes.pid("local-worker-1"),
+                        processes.pid("local-worker-2"), ProcessHandle.current().pid())).hasSize(4);
+                processes.command("CREATE TABLE " + source + " (id BIGINT, score INTEGER)", FLIGHT);
+                processes.command("INSERT INTO " + source + " VALUES (10, 7), (20, 9)", FLIGHT);
+                long oldSnapshot = snapshot(processes, source);
+                processes.command("INSERT INTO " + source + " VALUES (101, 13)", FLIGHT);
+                long newSnapshot = snapshot(processes, source);
+                assertThat(newSnapshot).isNotEqualTo(oldSnapshot);
+                Instant retainedUntil = Instant.now().plus(Duration.ofMinutes(10));
+                publishOrdinary(processes, dataset, source, 1, oldSnapshot, retainedUntil);
+                publishOrdinary(processes, dataset, source, 2, newSnapshot, retainedUntil);
+
+                var emptyId = new DatasetVersionId("spec_catalog", "default", "training_schema_dataset", 1);
+                var nextId = new DatasetVersionId("spec_catalog", "default", "training_schema_dataset", 2);
+                try (var client = processes.coordinatorClientBuilder().retryPolicy(RetryPolicy.NONE).build()) {
+                    var datasets = client.trainingDatasets();
+                    await("real public ordered Native publications").atMost(MaterializedDatasetQualificationMain.TIMEOUT)
+                            .untilAsserted(() -> {
+                                assertThat(datasets.versionStatus(emptyId).state()).isEqualTo(DatasetVersionState.PUBLISHED);
+                                assertThat(datasets.versionStatus(nextId).state()).isEqualTo(DatasetVersionState.PUBLISHED);
+                            });
+                    var empty = datasets.versionStatus(emptyId);
+                    var nonempty = datasets.versionStatus(nextId);
+                    assertThat(empty.columns()).isEqualTo(columns);
+                    assertThat(empty.rowCount()).isZero();
+                    assertThat(nonempty.rowCount()).isEqualTo(1L);
+                    assertThat(empty.schemaSha256()).isEqualTo(nonempty.schemaSha256());
+                    assertThat(empty.manifestSha256()).isNotEqualTo(nonempty.manifestSha256());
+                    assertThat(empty.sourceVersions()).extracting(DatasetVersionStatus.SourceVersion::snapshot)
+                            .containsExactly(Long.toString(oldSnapshot));
+                    assertThat(nonempty.sourceVersions()).extracting(DatasetVersionStatus.SourceVersion::snapshot)
+                            .containsExactly(Long.toString(newSnapshot));
+
+                    assertThat(readLeaseCount(processes, emptyId)).isZero();
+                    byte[] ipc = datasets.emptyArrowSchemaStream(empty);
+                    assertThat(datasets.emptyArrowSchemaStream(empty)).containsExactly(ipc);
+                    emptyNativeWire(processes, empty.jobId(), oldSnapshot, empty.schemaSha256(), ipc);
+                    Schema emptySchema = readEmptySchema(ipc, columns);
+                    assertThat(readLeaseCount(processes, emptyId)).isZero();
+
+                    // The same frozen logical query at the newer retained snapshot has one row.
+                    // Use the original public range admission and actual Native Flight return stream.
+                    var data = new ByteArrayOutputStream();
+                    assertThat(datasets.exportLogicalRangeArrowIpc(new DatasetRangeRequest(nonempty, 0, 1, columns),
+                            Channels.newChannel(data), Duration.ofSeconds(60))).isOne();
+                    requireNonemptySchemaAndValue(data.toByteArray(), emptySchema);
+                }
+                processes.query("ALTER TRAINING DATASET " + dataset + " RETIRE VERSION 1", FLIGHT);
+                processes.query("ALTER TRAINING DATASET " + dataset + " RETIRE VERSION 2", FLIGHT);
+                assertThat(processes.reports().forwardingFailures()).isEmpty();
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException("Ordinary Dataset schema diagnostics at "
+                        + processes.retainDiagnostics()));
+                throw failure;
+            }
+        }
+    }
+
+    private static Schema readEmptySchema(byte[] ipc, List<String> columns) throws Exception {
+        try (var allocator = new RootAllocator(8 * 1024 * 1024);
+             var arrow = new ArrowStreamReader(new ByteArrayInputStream(ipc), allocator)) {
+            Schema schema = arrow.getVectorSchemaRoot().getSchema();
+            assertThat(schema.getFields()).extracting(field -> field.getName()).isEqualTo(columns);
+            assertThat(schema.getFields().get(0).getType()).isEqualTo(new ArrowType.Int(64, true));
+            assertThat(schema.getFields().get(1).getType()).isEqualTo(new ArrowType.Int(32, true));
+            assertThat(arrow.loadNextBatch()).isFalse();
+            return schema;
+        }
+    }
+
+    private static void requireNonemptySchemaAndValue(byte[] ipc, Schema expectedSchema) throws Exception {
+        try (var allocator = new RootAllocator(8 * 1024 * 1024);
+             var arrow = new ArrowStreamReader(new ByteArrayInputStream(ipc), allocator)) {
+            assertThat(arrow.getVectorSchemaRoot().getSchema()).isEqualTo(expectedSchema);
+            assertThat(arrow.loadNextBatch()).isTrue();
+            var root = arrow.getVectorSchemaRoot();
+            assertThat(root.getRowCount()).isOne();
+            assertThat(((Number) root.getVector("id").getObject(0)).longValue()).isEqualTo(101L);
+            assertThat(((Number) root.getVector("score").getObject(0)).intValue()).isEqualTo(13);
+            assertThat(arrow.loadNextBatch()).isFalse();
+        }
+    }
+
+    private static void publishOrdinary(IndependentLocalProcesses processes, String dataset, String source,
+            long version, long snapshot, Instant retention) throws Exception {
+        String definition = JsonMapperFactory.shared().writeValueAsString(Map.of(
+                "source_snapshots", Map.of(source, Long.toString(snapshot)),
+                "source_query", "SELECT id, score FROM " + source + " WHERE id >= 100",
+                "schema", Map.of("id", "BIGINT", "score", "INTEGER"), "lineage", List.of(source),
+                "retention_until_epoch_ms", retention.toEpochMilli(), "read_strategy", "MATERIALIZED"));
+        processes.query("CREATE TRAINING DATASET " + dataset + " VERSION " + version + " AS '"
+                + definition.replace("'", "''") + "'", FLIGHT);
+        processes.query("ALTER TRAINING DATASET " + dataset + " PUBLISH VERSION " + version, FLIGHT);
+    }
+
+    private static long readLeaseCount(IndependentLocalProcesses processes, DatasetVersionId id) throws Exception {
+        try (var c = processes.metadataDataSource().getConnection(); var q = c.prepareStatement("""
+                SELECT COUNT(*) FROM training_dataset_read_leases
+                WHERE tenant_id=? AND catalog_name=? AND schema_name=? AND dataset_name=? AND version=?
+                """)) {
+            q.setString(1, ProcessSecurityAuthority.TENANT);
+            q.setString(2, id.catalog());
+            q.setString(3, id.schema());
+            q.setString(4, id.name());
+            q.setLong(5, id.version());
+            try (var rows = q.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                return rows.getLong(1);
+            }
+        }
+    }
+
+    /** Match all independently completed terminal attempts to the wire identity exposed by the version endpoint. */
+    private static void emptyNativeWire(IndependentLocalProcesses processes, String job, long snapshot,
+            String logicalSha, byte[] ipc) throws Exception {
+        String wireSha = Sha256Digests.sha256Hex(ipc);
+        int pages = 0;
+        try (var c = processes.metadataDataSource().getConnection(); var q = c.prepareStatement("""
+                SELECT report_bytes,report_sha256,stage_id,partition_id
+                FROM artifact_build_pages WHERE tenant_id=? AND job_id=? AND page_kind='RELATIONAL_PARTITION'
+                    AND state='SUCCEEDED' ORDER BY stage_id,partition_id
+                """)) {
+            q.setString(1, ProcessSecurityAuthority.TENANT);
+            q.setString(2, job);
+            try (var rows = q.executeQuery()) {
+                while (rows.next()) {
+                    byte[] bytes = rows.getBytes("report_bytes");
+                    assertThat(Sha256Digests.sha256Hex(bytes)).isEqualTo(rows.getString("report_sha256"));
+                    var report = TaskReport.parseFrom(bytes);
+                    assertThat(report.getReportOrigin()).isEqualTo(TaskReportOrigin.TASK_REPORT_ORIGIN_NATIVE);
+                    assertThat(report.getAttempt().getStageId()).isEqualTo(rows.getInt("stage_id"));
+                    assertThat(report.getAttempt().getPartitionId()).isEqualTo(rows.getInt("partition_id"));
+                    var work = report.getArtifactWork();
+                    assertThat(work.getSourceSnapshot()).isEqualTo(Long.toString(snapshot));
+                    assertThat(HexFormat.of().formatHex(work.getTabularOutputSchemaSha256().toByteArray()))
+                            .isEqualTo(logicalSha);
+                    assertThat(HexFormat.of().formatHex(work.getTabularArrowSchemaIpcSha256().toByteArray()))
+                            .isEqualTo(wireSha);
+                    if (pages++ == 0) {
+                        assertThat(rows.getInt("partition_id")).isZero();
+                        assertThat(work.getTabularArrowSchemaIpc().toByteArray()).containsExactly(ipc);
+                    } else {
+                        assertThat(work.getTabularArrowSchemaIpc().isEmpty()).isTrue();
+                    }
+                    assertThat(work.getOutputsCount()).isOne();
+                    assertThat(work.getOutputs(0).getRowCount()).isZero();
+                }
+            }
+        }
+        assertThat(pages).isPositive();
     }
 
     static long snapshot(IndependentLocalProcesses processes, String table) throws Exception {
