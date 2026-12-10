@@ -76,9 +76,9 @@ public final class JdbcQueryEventListener implements QueryEventListener, AutoClo
             stmt.setTimestamp(++paramIndex, new Timestamp(event.createTimeEpochMillis()));
             stmt.setTimestamp(++paramIndex, new Timestamp(event.endTimeEpochMillis()));
             stmt.setLong(++paramIndex, stats.wallTimeMillis());
-            stmt.setLong(++paramIndex, stats.cpuTimeMillis());
-            stmt.setLong(++paramIndex, stats.totalRows());
-            stmt.setLong(++paramIndex, stats.totalBytes());
+            setNullableLong(stmt, ++paramIndex, stats.cpuTimeMillis());
+            setNullableLong(stmt, ++paramIndex, stats.totalRows());
+            setNullableLong(stmt, ++paramIndex, stats.totalBytes());
             stmt.setString(++paramIndex, event.failureMessage().orElse(null));
             stmt.setBoolean(++paramIndex, event.succeeded());
             stmt.executeUpdate();
@@ -130,17 +130,15 @@ public final class JdbcQueryEventListener implements QueryEventListener, AutoClo
                     return Optional.empty();
                 }
                 QueryStatistics stats = new QueryStatistics(
-                        rs.getLong("wall_time_ms"), rs.getLong("cpu_time_ms"),
-                        rs.getLong("total_rows"), rs.getLong("total_bytes"));
-                Timestamp createTs = rs.getTimestamp("create_time");
-                Timestamp endTs = rs.getTimestamp("end_time");
+                        rs.getLong("wall_time_ms"), nullableLong(rs, "cpu_time_ms"),
+                        nullableLong(rs, "total_rows"), nullableLong(rs, "total_bytes"));
                 return Optional.of(new QueryCompletedEvent(
                         rs.getString("query_id"),
                         rs.getString("sql_text"),
                         rs.getString("principal"),
                         QueryState.valueOf(rs.getString("final_state")),
-                        createTs != null ? createTs.getTime() : 0L,
-                        endTs != null ? endTs.getTime() : 0L,
+                        requiredMillis(rs, "create_time"),
+                        requiredMillis(rs, "end_time"),
                         stats,
                         Optional.ofNullable(rs.getString("failure_message"))));
             }
@@ -163,15 +161,13 @@ public final class JdbcQueryEventListener implements QueryEventListener, AutoClo
             try (ResultSet rs = stmt.executeQuery()) {
                 List<SplitCompletedEvent> splits = new ArrayList<>();
                 while (rs.next()) {
-                    Timestamp startTs = rs.getTimestamp("start_time");
-                    Timestamp endTs = rs.getTimestamp("end_time");
                     splits.add(new SplitCompletedEvent(
                             rs.getString("query_id"),
                             rs.getString("stage_id"),
                             rs.getString("split_id"),
                             rs.getString("catalog_name"),
-                            startTs != null ? startTs.getTime() : 0L,
-                            endTs != null ? endTs.getTime() : 0L,
+                            requiredMillis(rs, "start_time"),
+                            requiredMillis(rs, "end_time"),
                             rs.getLong("processed_rows"),
                             rs.getLong("processed_bytes"),
                             Optional.ofNullable(rs.getString("failure_message"))));
@@ -181,6 +177,31 @@ public final class JdbcQueryEventListener implements QueryEventListener, AutoClo
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to read split profiles for " + queryId, e);
         }
+    }
+
+    private static void setNullableLong(PreparedStatement stmt, int index, Long value) throws SQLException {
+        if (value == null) {
+            stmt.setNull(index, java.sql.Types.BIGINT);
+        } else {
+            stmt.setLong(index, value);
+        }
+    }
+
+    private static Long nullableLong(ResultSet rs, String column) throws SQLException {
+        long value = rs.getLong(column);
+        return rs.wasNull() ? null : value;
+    }
+
+    /**
+     * Both timestamps are written by this listener, so a missing one means the row did not come from
+     * a completed query. Reading it as epoch zero would date an audit record to 1970 instead of saying so.
+     */
+    private static long requiredMillis(ResultSet rs, String column) throws SQLException {
+        Timestamp value = rs.getTimestamp(column);
+        if (value == null) {
+            throw new IllegalStateException("query_events row is missing " + column);
+        }
+        return value.getTime();
     }
 
     @Override

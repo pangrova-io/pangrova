@@ -5,30 +5,31 @@ import org.pangrova.common.api.annotation.Experimental;
 /**
  * Aggregate per-query execution metrics carried by {@link QueryCompletedEvent}.
  *
- * <p>Fields not yet threaded through the execution path are reported as {@code 0};
- * {@code wallTimeMillis} is always populated. The shape is intentionally additive so
- * CPU/IO/shuffle counters can be filled in without breaking listeners.</p>
+ * <p>Each counter is proven or absent. A listener receives {@code null} when the Coordinator did not
+ * measure that quantity, and must record absence rather than a substitute: {@code 0} asserts that the
+ * query consumed no CPU, produced no rows, and moved no bytes, which is a measurement the audit trail
+ * cannot recover once written. Only {@code wallTimeMillis} is always available, because admission and
+ * terminal publication are both Coordinator-owned instants.</p>
  *
  * @param wallTimeMillis end-to-end wall time from admission to terminal state
- * @param cpuTimeMillis  aggregate CPU time across stages ({@code 0} if unavailable)
- * @param totalRows      total output rows ({@code 0} if unavailable)
- * @param totalBytes     total processed bytes ({@code 0} if unavailable)
+ * @param cpuTimeMillis  aggregate CPU time across stages, or null when the engine did not measure it
+ * @param totalRows      rows the query delivered, or null while delivery is not counted here
+ * @param totalBytes     bytes the query processed, or null while processing is not counted here
  */
 @Experimental
 public record QueryStatistics(
         long wallTimeMillis,
-        long cpuTimeMillis,
-        long totalRows,
-        long totalBytes) {
+        Long cpuTimeMillis,
+        Long totalRows,
+        Long totalBytes) {
 
     /**
-     * Builds a statistics payload with only wall time populated — the common case
-     * until CPU/row/byte counters are threaded through the dispatch path.
+     * Builds the statistics a Coordinator can prove when only its own admission timing exists.
      *
      * @param wallTimeMillis end-to-end wall time
-     * @return statistics with all other counters zero
+     * @return statistics whose resource and volume counters are absent
      */
     public static QueryStatistics wallTimeOnly(long wallTimeMillis) {
-        return new QueryStatistics(wallTimeMillis, 0, 0, 0);
+        return new QueryStatistics(wallTimeMillis, null, null, null);
     }
 }

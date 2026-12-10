@@ -78,6 +78,23 @@ class JdbcQueryEventListenerTest {
     }
 
     @Test
+    void unmeasuredCountersPersistAsAbsentRatherThanZero() {
+        // The Coordinator proves only its own wall time here; storing 0 would claim the query consumed
+        // no CPU and returned no rows, which no later reader can distinguish from a real measurement.
+        QueryCompletedEvent event = new QueryCompletedEvent(
+                "q-absent", "SELECT * FROM wide", "carol", QueryState.FINISHED,
+                3_000L, 3_250L, QueryStatistics.wallTimeOnly(250L), Optional.empty());
+
+        listener.queryCompleted(event);
+
+        QueryStatistics restored = listener.findByQueryId("q-absent").orElseThrow().statistics();
+        assertThat(restored.wallTimeMillis()).isEqualTo(250L);
+        assertThat(restored.cpuTimeMillis()).isNull();
+        assertThat(restored.totalRows()).isNull();
+        assertThat(restored.totalBytes()).isNull();
+    }
+
+    @Test
     void cancellationRemainsDistinctAcrossFreshConnection() {
         QueryCompletedEvent event = new QueryCompletedEvent(
                 "q-cancel", "SELECT 1", "alice", QueryState.CANCELLED,

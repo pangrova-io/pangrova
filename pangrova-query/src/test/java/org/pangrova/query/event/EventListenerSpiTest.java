@@ -73,7 +73,7 @@ class EventListenerSpiTest {
         listener.queryCompleted(
                 new QueryCompletedEvent("q1", "SELECT 1", "admin",
                         QueryState.FINISHED, 1000, 1100,
-                        new QueryStatistics(100, 50, 500, 2048), Optional.empty()));
+                        new QueryStatistics(100L, 50L, 500L, 2048L), Optional.empty()));
 
         assertThat(events).containsExactly("created:q1", "split:sp1", "completed:q1");
     }
