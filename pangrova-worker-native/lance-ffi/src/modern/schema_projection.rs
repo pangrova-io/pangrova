@@ -330,22 +330,16 @@ impl DecodedBudget {
 
 /// Official Lance's declared stream schema retains the requested table
 /// metadata, but its decoder converts a StructArray into each RecordBatch.
-/// That Arrow conversion has no schema-level metadata. Restore the exact
-/// accepted table metadata only for V3, never field metadata or a partial or
-/// conflicting batch schema. The historical ordinary contract stays strict.
-fn accepted_batch_schema(
-    batch: RecordBatch,
-    schema: &SchemaRef,
-    contract: ProjectionSchemaContract,
-) -> Result<RecordBatch> {
+/// That Arrow conversion has no schema-level metadata in either projection
+/// contract. The caller already verified exact equality of the declared
+/// stream schema and accepted manifest projection. Restore only that table
+/// metadata, never field metadata or a partial or conflicting batch schema.
+fn accepted_batch_schema(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
     let actual = batch.schema();
     if actual.as_ref() == schema.as_ref() {
         return Ok(batch);
     }
-    if matches!(contract, ProjectionSchemaContract::SemanticV3(_))
-        && actual.fields() == schema.fields()
-        && actual.metadata().is_empty()
-    {
+    if actual.fields() == schema.fields() && actual.metadata().is_empty() {
         return Ok(batch.with_schema(schema.clone())?);
     }
     Err(invalid(
@@ -358,7 +352,6 @@ async fn read_carrier(
     schema: SchemaRef,
     offsets: &[u32],
     budget: &mut DecodedBudget,
-    contract: ProjectionSchemaContract,
 ) -> Result<RecordBatch> {
     let mut batches = Vec::new();
     let mut count = 0_usize;
@@ -370,7 +363,7 @@ async fn read_carrier(
         ));
     }
     while let Some(batch) = stream.try_next().await? {
-        let batch = accepted_batch_schema(batch, &schema, contract)?;
+        let batch = accepted_batch_schema(batch, &schema)?;
         count = count
             .checked_add(batch.num_rows())
             .filter(|count| *count <= offsets.len())
@@ -399,7 +392,6 @@ struct OpenedCarrier {
     schema: SchemaRef,
     exact: ExactObject,
     reader: FileReader,
-    contract: ProjectionSchemaContract,
 }
 
 /// Exact field-ID plan and already opened file readers for one immutable
@@ -469,7 +461,6 @@ impl OpenedFragmentProjection {
                 schema: Arc::new(ArrowSchema::from(&carrier.schema)),
                 exact,
                 reader,
-                contract,
             });
         }
         Ok(Self {
@@ -529,7 +520,6 @@ impl OpenedFragmentProjection {
                 carrier.schema.clone(),
                 offsets,
                 budget,
-                carrier.contract,
             )
             .await?;
             for (&position, column) in carrier.positions.iter().zip(batch.columns()) {
@@ -698,8 +688,8 @@ pub(crate) async fn read_visible_projection(
 mod fixtures;
 
 #[test]
-fn semantic_batch_preserves_declared_table_metadata_without_changing_fields() {
-    use arrow_array::Int32Array;
+fn decoded_batch_preserves_declared_table_metadata_without_changing_fields() {
+    use arrow_array::{Int32Array, StructArray};
     use arrow_schema::{DataType, Field};
     let fields = vec![Field::new("key", DataType::Int32, false)
         .with_metadata(HashMap::from([("unit".into(), "count".into())]))];
@@ -707,33 +697,27 @@ fn semantic_batch_preserves_declared_table_metadata_without_changing_fields() {
         fields.clone(),
         HashMap::from([("dataset-policy".into(), "owned".into())]),
     ));
-    let contract =
-        ProjectionSchemaContract::SemanticV3(SemanticSchemaIdentityV3::from_arrow(schema.as_ref()));
     let batch = |schema| {
         RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![1, 2]))]).unwrap()
     };
-    let field_only = Arc::new(ArrowSchema::new(fields.clone()));
-    let output = accepted_batch_schema(batch(field_only.clone()), &schema, contract).unwrap();
+    // The pinned official decoder creates each batch from StructArray,
+    // whose Arrow conversion forgets the stream's table metadata.
+    let original = batch(schema.clone());
+    let decoded = RecordBatch::from(&StructArray::from(original.clone()));
+    assert!(decoded.schema().metadata().is_empty());
+    assert_eq!(decoded.schema().fields(), schema.fields());
+    let output = accepted_batch_schema(decoded, &schema).unwrap();
     assert_eq!(output.schema(), schema);
-    assert_eq!(
-        output.column(0).as_ref(),
-        batch(field_only.clone()).column(0).as_ref()
-    );
-    assert!(accepted_batch_schema(
-        batch(field_only),
-        &schema,
-        ProjectionSchemaContract::Ordinary
-    )
-    .is_err());
+    assert_eq!(output.column(0).as_ref(), original.column(0).as_ref());
     let no_field_metadata = Arc::new(ArrowSchema::new(vec![Field::new(
         "key",
         DataType::Int32,
         false,
     )]));
-    assert!(accepted_batch_schema(batch(no_field_metadata), &schema, contract).is_err());
+    assert!(accepted_batch_schema(batch(no_field_metadata), &schema).is_err());
     let other_table_policy = Arc::new(ArrowSchema::new_with_metadata(
         fields,
         HashMap::from([("dataset-policy".into(), "different".into())]),
     ));
-    assert!(accepted_batch_schema(batch(other_table_policy), &schema, contract).is_err());
+    assert!(accepted_batch_schema(batch(other_table_policy), &schema).is_err());
 }
