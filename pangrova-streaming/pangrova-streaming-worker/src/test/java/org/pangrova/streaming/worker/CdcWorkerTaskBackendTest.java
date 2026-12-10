@@ -8,6 +8,7 @@ import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import org.pangrova.protocol.v2.CdcIngestBinding;
 import org.pangrova.protocol.v2.CdcSourceRange;
 import org.pangrova.protocol.v2.ExecutionDrainState;
+import org.pangrova.protocol.v2.ErrorClass;
 import org.pangrova.protocol.v2.SecurityContext;
 import org.pangrova.protocol.v2.TaskAttemptId;
 import org.pangrova.protocol.v2.TaskKind;
@@ -32,6 +33,10 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -305,6 +310,78 @@ class CdcWorkerTaskBackendTest {
     }
 
     @Test
+    void ordinaryDeadlineBeforeResourceOpenReturnsTheExistingDeadlineReceipt() throws Exception {
+        var now = new AtomicLong(1_000);
+        var opened = new AtomicInteger();
+        try (var backend = new CdcWorkerTaskBackend(request -> {
+            opened.incrementAndGet();
+            return new Resources(reader(), rows -> List.of(new byte[] {1}));
+        }, options(), now::get)) {
+            long handle = backend.create(request().toBuilder().setDeadlineEpochMs(1_100).build());
+            now.set(1_100);
+            backend.start(handle);
+            awaitFinished(backend, handle);
+            assertThat(opened).hasValue(0);
+            assertDeadlineReceipt(backend, handle);
+        }
+    }
+
+    @Test
+    void deadlineAtTheNormalDeliveryBoundaryStopsBeforeStagingAndClosesResources() throws Exception {
+        var now = new AtomicLong(1_000);
+        var writes = new AtomicInteger();
+        var closed = new AtomicInteger();
+        try (var backend = new CdcWorkerTaskBackend(request -> new Resources(
+                reader(1, () -> now.set(1_100)), rows -> {
+                    writes.incrementAndGet();
+                    return List.of(new byte[] {1});
+                }, () -> closed.incrementAndGet()), options(), now::get)) {
+            long handle = backend.create(request().toBuilder().setDeadlineEpochMs(1_100).build());
+            backend.start(handle);
+            awaitFinished(backend, handle);
+            assertThat(writes).hasValue(0);
+            assertThat(closed).hasValue(1);
+            assertDeadlineReceipt(backend, handle);
+        }
+    }
+
+    @Test
+    void deadlineDuringResourceCloseWaitsForActualDrainAndReturnsNoStagedSuccess() throws Exception {
+        var now = new AtomicLong(1_000);
+        var closing = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        try (var backend = new CdcWorkerTaskBackend(request -> new Resources(reader(), rows -> List.of(new byte[] {1}),
+                () -> {
+                    closing.countDown();
+                    release.await();
+                }), options(), now::get)) {
+            long handle = backend.create(request().toBuilder().setDeadlineEpochMs(1_100).build());
+            backend.start(handle);
+            try {
+                assertThat(closing.await(2, TimeUnit.SECONDS)).isTrue();
+                now.set(1_100);
+                assertThat(backend.isFinished(handle)).isFalse();
+            } finally {
+                release.countDown();
+            }
+            awaitFinished(backend, handle);
+            assertDeadlineReceipt(backend, handle);
+        }
+    }
+
+    private static void assertDeadlineReceipt(CdcWorkerTaskBackend backend, long handle) throws Exception {
+        var report = TaskReport.parseFrom(backend.getTaskStatus(handle));
+        assertThat(report.getState()).isEqualTo(TaskState.TASK_STATE_FAILED);
+        assertThat(report.getError().getErrorClass()).isEqualTo(ErrorClass.ERROR_CLASS_DEADLINE);
+        assertThat(report.getExecutionDrainState()).isEqualTo(
+                ExecutionDrainState.EXECUTION_DRAIN_STATE_ADMISSION_CLOSED_WITHOUT_NATIVE_OWNER);
+        assertThat(report.hasCdcEventTime()).isFalse();
+        assertThat(report.hasNativeTaskStats()).isFalse();
+        assertThat(backend.getCommitFragments(handle)).isEmpty();
+        assertThat(backend.release(handle)).contains(report.toByteArray());
+    }
+
+    @Test
     void resourceOpenFailureProducesAFailedReceipt() throws Exception {
         CdcWorkerTaskBackend backend = new CdcWorkerTaskBackend(
                 request -> {
@@ -353,6 +430,10 @@ class CdcWorkerTaskBackendTest {
     }
 
     private static CdcSourceReader reader(int perPoll) {
+        return reader(perPoll, () -> { });
+    }
+
+    private static CdcSourceReader reader(int perPoll, Runnable onPoll) {
         return new CdcSourceReader() {
             @Override
             public Optional<CdcSourceInventory> exactInventory() {
@@ -370,6 +451,7 @@ class CdcWorkerTaskBackendTest {
                             Long.toString(nextOffset).getBytes(StandardCharsets.UTF_8), 0));
                     nextOffset++;
                 }
+                onPoll.run();
                 return List.copyOf(records);
             }
 
@@ -401,6 +483,7 @@ class CdcWorkerTaskBackendTest {
                         .setQueryOrJobId("query-1").setTaskId("task-1")
                         .setPlanEpoch(1).setFencingToken(7).setControlEpoch(1))
                 .setTaskKind(TaskKind.TASK_KIND_CDC_INGEST)
+                .setDeadlineEpochMs(System.currentTimeMillis() + 60_000)
                 .setResourceGrant(org.pangrova.protocol.v2.StageResourceGrant.newBuilder()
                         .setGrantId("grant").setCpuSlots(1).setJvmHeapBytes(8L * 1024 * 1024))
                 .setSecurity(SecurityContext.newBuilder()

@@ -32,6 +32,7 @@ MAX_FILE_BYTES = 512 * 1024 * 1024
 MAX_FILE_ROWS = 1_048_576
 MAX_ROW_GROUPS = 4096
 MAX_ROW_GROUP_ROWS = 8192
+MAX_PENDING_GROUP_BYTES = 4 * 1024 * 1024
 COPY_WINDOW = 64 * 1024
 
 
@@ -68,6 +69,67 @@ class _BoundedOutput(io.RawIOBase):
         if written != len(data):
             raise IOError("Incomplete Parquet output write")
         return written
+
+
+class _BoundedRowGroups:
+    """Coalesce adjacent verified input without retaining a whole logical file.
+
+    Count the full referenced buffers of every pending batch (including slice
+    parents), not just the logical selected bytes. An already bounded input
+    larger than the pending-byte ceiling follows the existing direct writer
+    path. The ceiling bounds additional retained Arrow buffers, not the
+    Parquet encoder's own allocations or Python object overhead.
+    """
+
+    def __init__(self, writer, row_group_rows):
+        self.writer = writer
+        self.row_group_rows = row_group_rows
+        self.groups = 0
+        self.pending = []
+        self.pending_rows = 0
+        self.pending_bytes = 0
+
+    def _write(self, data, group_count):
+        if group_count > MAX_ROW_GROUPS - self.groups:
+            raise ValueError("Parquet metadata exceeds its row-group budget; choose fewer rows")
+        if isinstance(data, pa.RecordBatch):
+            self.writer.write_batch(data, row_group_size=self.row_group_rows)
+        else:
+            self.writer.write_table(data, row_group_size=self.row_group_rows)
+        self.groups += group_count
+
+    def flush(self):
+        if not self.pending:
+            return
+        try:
+            if len(self.pending) == 1:
+                self._write(self.pending[0], 1)
+            else:
+                self._write(pa.Table.from_batches(self.pending), 1)
+        finally:
+            self.pending.clear()
+            self.pending_rows = self.pending_bytes = 0
+
+    def append(self, batch):
+        retained = batch.get_total_buffer_size()
+        if retained > MAX_PENDING_GROUP_BYTES:
+            self.flush()
+            self._write(batch, (batch.num_rows + self.row_group_rows - 1) // self.row_group_rows)
+            return
+        offset = 0
+        while offset < batch.num_rows:
+            if retained > MAX_PENDING_GROUP_BYTES - self.pending_bytes:
+                self.flush()
+            rows = min(batch.num_rows - offset, self.row_group_rows - self.pending_rows)
+            # Charge each slice's entire retained input, even where multiple
+            # slices share a buffer. Conservative counting avoids alias sets
+            # or copying large nested/variable-width values merely to group.
+            self.pending.append(batch if rows == batch.num_rows else batch.slice(offset, rows))
+            self.pending_rows += rows
+            self.pending_bytes += retained
+            offset += rows
+            if self.pending_rows == self.row_group_rows:
+                self.flush()
 
 
 def _footer(request):
@@ -174,7 +236,7 @@ def export_parquet(factory, request, checkpoint, work_dir, publish, *,
     with tempfile.TemporaryDirectory(prefix=".dataset-parquet-", dir=work_dir) as stage:
         artifact = Path(stage) / "data.parquet"
         schema = None
-        groups = 0
+        row_groups = None
         position = part.start
         with artifact.open("wb", buffering=0) as target:
             with pa.PythonFile(_BoundedOutput(target, max_bytes), mode="w") as output:
@@ -191,21 +253,23 @@ def export_parquet(factory, request, checkpoint, work_dir, publish, *,
                                 writer = pq.ParquetWriter(output, schema, version="2.6", compression="zstd",
                                                           use_compliant_nested_type=False)
                                 writer.add_key_value_metadata({FOOTER_KEY: footer})
+                                row_groups = _BoundedRowGroups(writer, row_group_rows)
                             elif not batch.schema.equals(schema, check_metadata=True):
                                 raise ValueError("Parquet source schema changed between exact Dataset batches")
-                            groups += (batch.num_rows + row_group_rows - 1) // row_group_rows
-                            if groups > MAX_ROW_GROUPS:
-                                raise ValueError("Parquet metadata exceeds its row-group budget; choose fewer rows")
-                            writer.write_batch(batch, row_group_size=row_group_rows)
+                            row_groups.append(batch)
                             position = stop
                             del batch
+                    # The last partial group is written only after the full
+                    # logical range has reached successful terminal/close.
+                    if row_groups is not None:
+                        row_groups.flush()
                 finally:
                     if writer is not None:
                         writer.close()
             os.fsync(target.fileno())
-        if position != part.stop or schema is None:
+        if position != part.stop or schema is None or row_groups is None:
             raise ValueError("Parquet file did not cover its exact assigned interval")
-        verified = _verified_artifact(artifact, schema, footer, part.start, part.stop, groups, max_bytes)
+        verified = _verified_artifact(artifact, schema, footer, part.start, part.stop, row_groups.groups, max_bytes)
         candidate = checkpoint.advance(part.start, part.stop)
         publish(checkpoint, candidate, verified)
     return candidate

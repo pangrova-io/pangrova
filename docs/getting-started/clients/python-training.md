@@ -669,8 +669,14 @@ and verifies the completed footer, row count and Arrow schema before making
 the output available. Schema metadata, fixed-size vectors, decimal values,
 nested fields and nanosecond timestamps remain typed; the example does not
 convert them to Python dictionaries or pandas. Use a schema supported by
-the Arrow Parquet writer and the intended consumer. Neither this example nor
-Parquet compression guarantees a fixed encoder memory footprint.
+the Arrow Parquet writer and the intended consumer. The example coalesces
+adjacent typed inputs across Flight pages into row groups of at most the
+requested size, conservatively retaining at most 4 MiB of referenced input
+buffers for pending groups. A larger already bounded input is written directly;
+the existing maximum of 4,096 row groups and encoded-file byte budget remain
+unchanged. Row groups can be smaller when the buffer ceiling requires it.
+Neither the pending-buffer ceiling nor Parquet compression guarantees a fixed
+encoder or total process memory footprint.
 
 The file's `pangrova.dataset-publication` footer holds the immutable Dataset
 manifest, exact mixed-format source version vector, projection and original

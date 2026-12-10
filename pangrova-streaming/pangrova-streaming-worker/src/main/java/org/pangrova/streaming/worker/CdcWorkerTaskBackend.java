@@ -34,6 +34,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongSupplier;
 
 /**
  * Worker-owned execution of one bounded CDC ingest task.
@@ -52,6 +53,7 @@ public final class CdcWorkerTaskBackend implements WorkerExecutedTaskBackend {
 
     private final CdcWorkerTaskResourcesProvider resources;
     private final CdcWorkerTaskOptions options;
+    private final LongSupplier currentMillis;
     private final ExecutorService executor = Executors.newCachedThreadPool(runnable -> {
         Thread thread = new Thread(runnable, "worker-cdc-task");
         thread.setDaemon(true);
@@ -63,8 +65,14 @@ public final class CdcWorkerTaskBackend implements WorkerExecutedTaskBackend {
 
     public CdcWorkerTaskBackend(
             CdcWorkerTaskResourcesProvider resources, CdcWorkerTaskOptions options) {
+        this(resources, options, System::currentTimeMillis);
+    }
+
+    CdcWorkerTaskBackend(CdcWorkerTaskResourcesProvider resources, CdcWorkerTaskOptions options,
+            LongSupplier currentMillis) {
         this.resources = Objects.requireNonNull(resources, "resources");
         this.options = Objects.requireNonNull(options, "options");
+        this.currentMillis = Objects.requireNonNull(currentMillis, "current time");
     }
 
     @Override
@@ -228,6 +236,7 @@ public final class CdcWorkerTaskBackend implements WorkerExecutedTaskBackend {
         private final AtomicBoolean cancelled = new AtomicBoolean();
         private final CountDownLatch terminal = new CountDownLatch(1);
         private boolean started;
+        private boolean deadlineObserved;
         private Thread runner;
         private volatile byte[] terminalReport;
         private volatile List<byte[]> stagedFragments = List.of();
@@ -272,6 +281,25 @@ public final class CdcWorkerTaskBackend implements WorkerExecutedTaskBackend {
                     "TASK_CANCELLED", "CDC task was cancelled by the control plane");
         }
 
+        private byte[] deadlineReport() {
+            return failure(TaskState.TASK_STATE_FAILED, ErrorClass.ERROR_CLASS_DEADLINE,
+                    "CDC_TASK_DEADLINE", "CDC task reached its original deadline before completing resource drain");
+        }
+
+        private boolean deadlineExpired() {
+            // Once observed by the owning runner, the absolute deadline cannot become live again.
+            deadlineObserved = deadlineObserved || currentMillis.getAsLong() >= request.getDeadlineEpochMs();
+            return deadlineObserved;
+        }
+
+        private boolean stopRequested() {
+            return cancelled.get() || deadlineExpired();
+        }
+
+        private void requireActive() {
+            if (stopRequested()) throw new CdcIngestCancelledException(spec.streamId());
+        }
+
         private List<byte[]> commitFragments() {
             return stagedFragments.stream().map(byte[]::clone).toList();
         }
@@ -291,23 +319,28 @@ public final class CdcWorkerTaskBackend implements WorkerExecutedTaskBackend {
             }
             byte[] report;
             List<byte[]> fragments = List.of();
+            long consumedRecords = 0;
+            boolean successful = false;
             try {
+                requireActive();
                 CdcRangeIngestResult result;
                 try (var opened = resources.open(request)) {
+                    requireActive();
                     if (!opened.converter().formatId().equals(request.getCdcIngest().getFormatId())) {
                         throw new IllegalArgumentException("CDC Worker converter differs from its admitted format");
                     }
                     Set<CdcWriteOperation> allowed = Set.copyOf(request.getCdcIngest().getAllowedOperationsList());
                     var writer = new TaskRangeWriter(opened.writer(), allowed);
                     result = new CdcRangeIngestor(spec, opened.sourceReader(), opened.converter(), writer,
-                            cancelled::get).ingest();
+                            this::stopRequested).ingest();
                 }
+                requireActive();
                 report = WorkerTerminalTaskReports.workerExecuted(request, CdcWorkerEventTimeReport.from(result));
                 fragments = result.commitFragments();
-                LOG.info("event=worker_cdc_task_completed stream={} records={} fragments={}",
-                        spec.streamId(), result.consumedRecordCount(), fragments.size());
-            } catch (CdcIngestCancelledException cancelledTask) {
-                report = cancelledReport();
+                consumedRecords = result.consumedRecordCount();
+                successful = true;
+            } catch (CdcIngestCancelledException stoppedTask) {
+                report = !cancelled.get() && deadlineExpired() ? deadlineReport() : cancelledReport();
             } catch (RuntimeException | Error failure) {
                 report = failure(TaskState.TASK_STATE_FAILED,
                         ErrorClass.ERROR_CLASS_INTERNAL, "CDC_INGEST_FAILED",
@@ -318,9 +351,15 @@ public final class CdcWorkerTaskBackend implements WorkerExecutedTaskBackend {
                 runner = null;
                 if (cancelled.get()) {
                     complete(cancelledReport());
+                } else if (successful && deadlineExpired()) {
+                    complete(deadlineReport());
                 } else {
                     stagedFragments = fragments;
                     complete(report);
+                    if (successful) {
+                        LOG.info("event=worker_cdc_task_completed stream={} records={} fragments={}",
+                                spec.streamId(), consumedRecords, fragments.size());
+                    }
                 }
             }
         }

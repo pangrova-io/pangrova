@@ -39,6 +39,7 @@ class TypedFlight(flight.FlightServerBase):
         self.endpoint_protocol = "grpc"
         super().__init__(location=f"{self.endpoint_protocol}://{self.endpoint_host}:0")
         self.calls = 0
+        self.batch_rows = 2
         schema = pa.schema([
             pa.field("id", pa.int64(), nullable=False),
             pa.field("embedding", pa.list_(pa.float32(), 3), metadata={b"feature": b"synthetic-rgb"}),
@@ -66,7 +67,7 @@ class TypedFlight(flight.FlightServerBase):
         if prefix != "fixture-range-ticket":
             raise ValueError("unexpected fixture ticket")
         partition = self.table.slice(int(start), int(stop) - int(start))
-        return flight.GeneratorStream(partition.schema, partition.to_batches(max_chunksize=2))
+        return flight.GeneratorStream(partition.schema, partition.to_batches(max_chunksize=self.batch_rows))
 
 
 class ParquetDatasetExportExampleTest(unittest.TestCase):
@@ -279,6 +280,85 @@ class ParquetDatasetExportExampleTest(unittest.TestCase):
             self.assertEqual(export_parquet(self.rest.client, self.request, load(), directory, commit), complete)
             self.assertEqual(self.flight.calls, calls)
             self.assertEqual(list(directory.glob(".dataset-parquet-*")), [])
+
+    def test_fine_grained_flight_batches_make_bounded_row_groups_across_exact_pages(self):
+        rows = 4097
+        schema = pa.schema([
+            pa.field("id", pa.int64(), nullable=False),
+            pa.field("label", pa.string(), metadata={b"kind": b"label"}),
+            pa.field("embedding", pa.list_(pa.float32(), 2)),
+        ], metadata={b"corpus": b"fine-grained"})
+        self.flight.table = pa.Table.from_arrays([
+            pa.array([9007199254740993 + i for i in range(rows)], type=pa.int64()),
+            pa.array([None if i % 7 == 0 else f"sample-{i}" for i in range(rows)], type=pa.string()),
+            pa.array([[i, None if i % 11 == 0 else i + 0.5] for i in range(rows)], type=schema.field("embedding").type),
+        ], schema=schema)
+        self.flight.batch_rows = 1
+        self.rest.manifest.update(columns=schema.names, splitRowCounts={"all": rows})
+        self.rest.segments = [(start, min(rows, start + 1025), 48 << 20) for start in range(0, rows, 1025)]
+        with self.rest.client() as client:
+            manifest = get_materialized_dataset_manifest(client, "lake", "training", "samples", 7)
+        request = DatasetRangeRequest(manifest, 0, rows, tuple(schema.names))
+        checkpoint = DatasetRangeCheckpoint.begin(request)
+        receipts = []
+        with tempfile.TemporaryDirectory() as root:
+            def commit(before, after, artifact):
+                self.assertEqual(before, checkpoint)
+                self.assertTrue(after.complete)
+                self.assertEqual(artifact.row_groups, 33)
+                self.assertLess(artifact.size, 1 << 20)
+                self.assertEqual(artifact.size, artifact.path.stat().st_size)
+                self.assertEqual(artifact.sha256, hashlib.sha256(artifact.path.read_bytes()).hexdigest())
+                with pq.ParquetFile(artifact.path) as reader:
+                    self.assertEqual(reader.metadata.num_row_groups, 33)
+                    self.assertEqual([reader.metadata.row_group(i).num_rows for i in range(33)], [128] * 32 + [1])
+                    self.assertTrue(reader.schema_arrow.equals(schema, check_metadata=True))
+                scanner = ds.dataset(artifact.path, format="parquet").scanner(
+                    batch_size=53, use_threads=False, batch_readahead=0, fragment_readahead=0)
+                position = 0
+                for batch in scanner.to_batches():
+                    self.assertTrue(pa.Table.from_batches([batch]).equals(
+                        self.flight.table.slice(position, batch.num_rows), check_metadata=True))
+                    position += batch.num_rows
+                self.assertEqual(position, rows)
+                receipts.append(artifact)
+            self.assertTrue(export_parquet(self.rest.client, request, checkpoint, Path(root), commit,
+                                           row_group_rows=128, max_bytes=16 << 20).complete)
+            self.assertEqual(len(receipts), 1)
+            self.assertEqual(list(Path(root).iterdir()), [])
+        opens = [event[2] for event in self.rest.events if event[1] == "/v1/training-datasets/open-range"]
+        self.assertEqual([(item["start"], item["stop"]) for item in opens],
+                         [(0, 1025), (1025, 2050), (2050, 3075), (3075, 4097)])
+        self.assertEqual(len([event for event in self.rest.events if event[0] == "DELETE"]), 4)
+        self.assertEqual(self.flight.calls, 4)
+
+    def test_large_values_flush_pending_buffers_and_keep_existing_direct_write_path(self):
+        schema = pa.schema([pa.field("id", pa.int64()), pa.field("payload", pa.binary())])
+        # Three 1.5 MiB rows followed by an already bounded 4.5 MiB input
+        # batch, then two small rows. A four-row target is not a byte budget.
+        self.flight.table = pa.Table.from_arrays([
+            pa.array(range(6), type=pa.int64()),
+            pa.array([bytes([i + 1]) * size for i, size in enumerate(
+                [1536 << 10, 1536 << 10, 1536 << 10, 4608 << 10, 1024, 1024])], type=pa.binary()),
+        ], schema=schema)
+        self.flight.batch_rows = 1
+        self.rest.manifest.update(columns=schema.names, splitRowCounts={"all": 6})
+        self.rest.segments = [(0, 3, 48 << 20), (3, 6, 48 << 20)]
+        with self.rest.client() as client:
+            manifest = get_materialized_dataset_manifest(client, "lake", "training", "samples", 7)
+        request = DatasetRangeRequest(manifest, 0, 6, tuple(schema.names))
+        with tempfile.TemporaryDirectory() as root:
+            def commit(before, after, artifact):
+                self.assertTrue(after.complete)
+                with pq.ParquetFile(artifact.path) as reader:
+                    self.assertEqual(artifact.row_groups, 4)
+                    self.assertEqual([reader.metadata.row_group(i).num_rows for i in range(4)], [2, 1, 1, 2])
+                    self.assertTrue(reader.schema_arrow.equals(schema, check_metadata=True))
+                    self.assertTrue(reader.read().equals(self.flight.table))
+            self.assertTrue(export_parquet(self.rest.client, request, DatasetRangeCheckpoint.begin(request),
+                                           Path(root), commit, row_group_rows=4).complete)
+            self.assertEqual(list(Path(root).iterdir()), [])
+        self.assertEqual(self.flight.calls, 2)
 
     def test_regular_small_output_budget_does_not_publish_partial_file_or_advance_position(self):
         with tempfile.TemporaryDirectory() as root:
