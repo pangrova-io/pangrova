@@ -51,6 +51,17 @@ bool fixedVectorLayout(const arrow::DataType& physical, const arrow::DataType& l
       retainedMetadata(from.value_field()->metadata(), to.value_field()->metadata());
 }
 
+// Only branches with a real fixed-vector representation change need
+// parent visibility propagated before validating the child's dimensions.
+bool containsFixedVectorBinding(const arrow::DataType& physical, const arrow::DataType& logical) {
+  if (fixedVectorLayout(physical, logical)) return true;
+  if (physical.Equals(logical, true) || physical.num_fields() != logical.num_fields()) return false;
+  for (int index = 0; index < physical.num_fields(); ++index) {
+    if (containsFixedVectorBinding(*physical.field(index)->type(), *logical.field(index)->type())) return true;
+  }
+  return false;
+}
+
 // A repeated field may change only the representation of its existing
 // children, never its own offset width, map key ordering or container kind.
 bool sameRepeatedLayout(const arrow::DataType& physical, const arrow::DataType& logical) {
@@ -254,9 +265,21 @@ arrow::Result<std::shared_ptr<arrow::ArrayData>> bindData(
     ARROW_ASSIGN_OR_RAISE(result->buffers[0], visibleValidity(*from, pool));
     result->offset = 0;
   }
+  // Arrow permits an ordinary Struct's child slots to be physically valid
+  // even for a NULL parent. In particular Velox's variable LIST may have
+  // zero child slots there, although the frozen logical VECTOR has a fixed
+  // dimension. Use Arrow's own parent/child validity composition on changed
+  // vector subtrees. Visible rows still pass the same exact dimension checks.
+  std::shared_ptr<arrow::StructArray> nullableStruct;
+  if (structWindow && from->GetNullCount() != 0) {
+    nullableStruct = std::make_shared<arrow::StructArray>(from);
+  }
   for (int i = 0; i < to->num_fields(); ++i) {
     auto child = from->child_data[i];
-    if (structWindow && (from->offset != 0 || child->length != from->length)) {
+    if (nullableStruct && containsFixedVectorBinding(*child->type, *to->field(i)->type())) {
+      ARROW_ASSIGN_OR_RAISE(auto visible, nullableStruct->GetFlattenedField(i, pool));
+      child = visible->data();
+    } else if (structWindow && (from->offset != 0 || child->length != from->length)) {
       child = child->Slice(from->offset, from->length);
     }
     ARROW_ASSIGN_OR_RAISE(result->child_data[i], bindData(child, to->field(i)->type(), pool));

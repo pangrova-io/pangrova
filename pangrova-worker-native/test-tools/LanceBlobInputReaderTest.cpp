@@ -224,6 +224,152 @@ void runPhysicalProjection() {
   require(rowId == 97, "consumed both independently retained cohorts with a sliced physical source");
 }
 
+// Independent original fields travel in the same bounded Arrow row stream,
+// but remain separate media values. This is a preparation-level test;
+// the current single-field SDK publication contract is not changed here.
+void runMultipleMediaProjection() {
+  constexpr int64_t start = 3, count = 36;
+  auto pool = std::make_shared<arrow::ProxyMemoryPool>(arrow::default_memory_pool());
+  auto physicalBlob = arrow::struct_({
+      arrow::field("data", arrow::binary()), arrow::field("uri", arrow::utf8())});
+  auto logicalBlob = [](const std::string& name, const std::string& mime) {
+    return arrow::field(name, arrow::struct_({
+        arrow::field("data", arrow::large_binary()), arrow::field("uri", arrow::utf8())}),
+        true, arrow::key_value_metadata(
+            {"ARROW:extension:name", "lance-encoding:blob-inline-size-threshold", "mime"},
+            {"lance.blob.v2", "16", mime}));
+  };
+  auto physical = arrow::schema({arrow::field("id", arrow::int64()),
+      arrow::field("camera", physicalBlob), arrow::field("microphone", physicalBlob),
+      arrow::field("pose", arrow::struct_({arrow::field("xyz", arrow::list(arrow::float64()))}))});
+  auto metadata = arrow::key_value_metadata({"lance.blob.managed", "purpose"},
+      {"true", "paired-media"});
+  auto schema = arrow::schema({arrow::field("id", arrow::int64(), false),
+      logicalBlob("camera", "image/png"), logicalBlob("microphone", "audio/wav"),
+      arrow::field("pose", arrow::struct_({
+          arrow::field("xyz", arrow::fixed_size_list(arrow::float64(), 2), true,
+              arrow::key_value_metadata({"unit"}, {"m"}))}), true,
+          arrow::key_value_metadata({"role"}, {"optional-robot-pose"}))}, metadata);
+  const auto frozen = allocatedSchema(schema, pool.get());
+  require(frozen.schema()->Equals(*schema, true), "both original media fields are frozen");
+  auto content = [](int64_t id, int64_t media) {
+    const auto mode = (id + media * 2) % 6;
+    const auto size = mode < 2 ? 0 : (mode == 2 ? 11 : 513 + id + media * 71);
+    return std::string(size, static_cast<char>('a' + (id + media) % 24));
+  };
+  auto absent = [](int64_t id, int64_t media) {
+    return (id + media * 2) % 6 == 0;
+  };
+  arrow::Int64Builder ids(pool.get());
+  for (int64_t id = 0; id < start + count; ++id) checked(ids.Append(id));
+  arrow::ArrayVector columns{checked(ids.Finish())};
+  for (int64_t field = 0; field < 2; ++field) {
+    arrow::BinaryBuilder builder(pool.get());
+    for (int64_t id = 0; id < start + count; ++id) {
+      checked(absent(id, field) ? builder.AppendNull() : builder.Append(content(id, field)));
+    }
+    auto data = checked(builder.Finish());
+    auto uri = checked(arrow::MakeArrayOfNull(arrow::utf8(), start + count, pool.get()));
+    columns.push_back(checked(arrow::StructArray::Make({data, uri}, physicalBlob->fields(),
+        data->data()->buffers[0], data->null_count())));
+  }
+  {
+    auto positions = std::make_shared<arrow::DoubleBuilder>(pool.get());
+    arrow::ListBuilder xyz(pool.get(), positions);
+    arrow::Int32Builder presence(pool.get());
+    for (int64_t id = 0; id < start + count; ++id) {
+      checked(xyz.Append());
+      if (id % 7 == 0) {
+        // Legitimate absent ROW: its non-null physical LIST child has zero
+        // slots. This hidden value must not invalidate the visible VECTOR.
+        checked(presence.AppendNull());
+      } else {
+        checked(presence.Append(0));
+        checked(positions->Append(static_cast<double>(id)));
+        checked(positions->Append(-static_cast<double>(id) / 2));
+      }
+    }
+    auto validity = checked(presence.Finish());
+    columns.push_back(checked(arrow::StructArray::Make({checked(xyz.Finish())},
+        physical->field(3)->type()->fields(), validity->data()->buffers[0], validity->null_count())));
+  }
+  auto original = arrow::RecordBatch::Make(physical, start + count, std::move(columns));
+  {
+    // The changed preparation must not make ordinary visible dimension
+    // mismatches acceptable. The frozen VECTOR(3) cannot store visible
+    // vectors with two values, even though some other rows have a NULL pose.
+    const auto xyz = schema->field(3)->type()->field(0);
+    const auto otherPose = schema->field(3)->WithType(
+        arrow::struct_({xyz->WithType(arrow::fixed_size_list(arrow::float64(), 3))}));
+    auto incompatible = checked(schema->SetField(3, otherPose));
+    pangrova::lance::LanceBlobInputProjection exact(physical, incompatible);
+    const auto result = exact.bind(original->Slice(start, count), pool.get());
+    require(!result.ok() && result.status().IsInvalid(), "visible VECTOR dimensions remain exact");
+  }
+  pangrova::test::TestTempDirectory directory;
+  std::vector<pangrova::resource::TabularRangeFile> files;
+  uint64_t bytes = 0;
+  {
+    LanceBlobInputSpool spool(directory.path(), frozen.schema(), pool.get(),
+        count, 4096, 128 * 1024, 36, [] { return false; }, physical);
+    for (int64_t row = start; row < start + count; row += 9) {
+      spool.appendPhysical(original->Slice(row, 9));
+    }
+    files = spool.finish();
+    require(files.size() > 1 && files.size() <= 36, "paired media stay within the object-count grant");
+    uint64_t rows = 0;
+    for (const auto& file : files) {
+      require(file.size_bytes <= 4096 && file.start_row == 0 && file.stop_row == file.row_count,
+          "paired media preserve every exact original row window");
+      rows += file.row_count;
+      bytes += file.size_bytes;
+    }
+    require(rows == count && bytes <= 128 * 1024, "paired media retain bounded input extent");
+  }
+  original.reset();
+  require(pool->bytes_allocated() == 0, "release all paired-media producer value buffers");
+  auto streamPool = std::make_shared<arrow::ProxyMemoryPool>(arrow::default_memory_pool());
+  auto input = checked(LanceBlobInputReader::open(files, frozen.schema(), count, bytes,
+      streamPool, [] { return false; }));
+  ArrowArrayStream stream{};
+  checked(arrow::ExportRecordBatchReader(std::move(input), &stream));
+  auto decoded = checked(arrow::ImportRecordBatchReader(&stream));
+  require(decoded->schema()->Equals(*schema, true), "preserve both fields and their independent metadata");
+  int64_t rowId = start;
+  while (auto batch = checked(decoded->Next())) {
+    require(batch->num_rows() > 0 && batch->num_rows() <= 64, "paired media bounded batches");
+    const auto keys = std::static_pointer_cast<arrow::Int64Array>(batch->column(0));
+    for (int64_t row = 0; row < batch->num_rows(); ++row, ++rowId) {
+      require(keys->Value(row) == rowId, "paired media retain stable input row order");
+      const auto pose = std::static_pointer_cast<arrow::StructArray>(batch->column(3));
+      require(pose->IsNull(row) == (rowId % 7 == 0), "optional pose retains its parent NULL");
+      if (pose->IsValid(row)) {
+        const auto xyz = std::static_pointer_cast<arrow::FixedSizeListArray>(pose->field(0));
+        const auto values = std::static_pointer_cast<arrow::DoubleArray>(xyz->value_slice(row));
+        require(xyz->IsValid(row) && values->length() == 2 &&
+            values->Value(0) == static_cast<double>(rowId) &&
+            values->Value(1) == -static_cast<double>(rowId) / 2,
+            "visible optional ROW retains exact floating-point VECTOR values");
+      }
+      for (int64_t field = 0; field < 2; ++field) {
+        const auto blob = std::static_pointer_cast<arrow::StructArray>(batch->column(field + 1));
+        require(blob->IsNull(row) == absent(rowId, field), "each media has an independent NULL");
+        if (blob->IsValid(row)) {
+          const auto data = std::static_pointer_cast<arrow::LargeBinaryArray>(blob->field(0));
+          require(data->IsValid(row) && data->GetString(row) == content(rowId, field) &&
+              blob->field(1)->IsNull(row), "each media retains exact bytes including valid empty objects");
+        }
+      }
+    }
+  }
+  require(rowId == start + count, "paired media replay is complete");
+  checked(decoded->Close());
+  decoded.reset();
+  require(streamPool->bytes_allocated() == 0, "release all paired-media reader owners");
+  std::cout << "Dual media frozen original-input pipeline: " << count << " rows, "
+            << files.size() << " exact original objects, " << bytes << " bytes passed\n";
+}
+
 // The ordinary original-input Native stream can include VECTOR beside a
 // managed media field. Velox sends its variable LIST representation; the
 // frozen SDK shape retains exact vector dimension, element precision, nulls.
@@ -577,6 +723,7 @@ int main() {
   try {
     run();
     runPhysicalProjection();
+    runMultipleMediaProjection();
     runVectorProjection();
     runSparseVectorProjection<arrow::FloatType>();
     runSparseVectorProjection<arrow::DoubleType>();
