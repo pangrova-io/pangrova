@@ -18,9 +18,10 @@ import java.util.Map;
 import java.util.Objects;
 
 /**
- * Bounded fixed-key cohort observation for an independently established producer contract.
+ * Test-only bounded fixed-key cohort oracle for an independently established producer contract.
  * This checks a finite observed interval; it does not attest producer configuration,
- * grant publication eligibility, acknowledge offsets or order different keys.
+ * grant publication eligibility, acknowledge offsets or order different keys. No execution path
+ * calls it, so it stays out of the module's production surface.
  */
 @Internal
 public final class CdcFixedKeyCohort {

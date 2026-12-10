@@ -31,7 +31,12 @@ import java.util.concurrent.TimeUnit;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
-/** Read-only diagnostics of the exact normal records consumed by an admitted single-range execution. */
+/**
+ * Produces one bounded transactional Debezium-json cohort on a fresh topic and freezes what the
+ * official converter observes per offset. {@link #observingConverters()} hands the admitted execution
+ * the same converter, so every decode is compared against that frozen expectation and
+ * {@link #assertObserved()} proves each offset was consumed exactly once.
+ */
 final class CdcDeclaredKeyJournalFixture {
     private static final String FORMAT = "debezium-json";
     private static final String SOURCE_TABLE = "raw.events";
