@@ -15,6 +15,7 @@ from pangrova import ProtocolError
 from pangrova.dataset import DatasetRangeRequest
 from pangrova.dataset_client import (
     export_dataset_range_arrow_ipc,
+    export_empty_dataset_arrow_ipc,
     export_logical_dataset_range_arrow_ipc,
     export_snapshot_dataset_arrow_ipc,
     get_materialized_dataset_manifest,
@@ -114,6 +115,60 @@ class DatasetArrowReaderTest(unittest.TestCase):
                         self.fail("unexpected reader")
         self.assertEqual(self.flight.calls, 0)
         self.assertTrue(all(event[0] == "GET" for event in self.rest.events))
+
+    def test_exact_empty_materialized_ipc_export_preserves_original_schema_bytes_and_sink(self):
+        manifest, expected, data = self._empty_materialized()
+        self.rest.schema_response = {"arrowSchema": self._empty_evidence(manifest, data)}
+
+        class ShortSink(RawIOBase):
+            def __init__(self):
+                super().__init__()
+                self.target = BytesIO()
+                self.writes = 0
+
+            def writable(self):
+                return True
+
+            def write(self, data):
+                self.writes += 1
+                return self.target.write(memoryview(data)[:37])
+
+        raw = ShortSink()
+        with self.rest.client("ordinary-token") as client:
+            self.assertEqual(export_empty_dataset_arrow_ipc(client, manifest, raw, timeout=15), 0)
+            self.assertFalse(raw.closed)
+            self.assertGreater(raw.writes, 1)
+            self.assertEqual(raw.target.getvalue(), data)
+            with pa.ipc.open_stream(raw.target.getvalue()) as reader:
+                self.assertTrue(reader.schema.equals(expected, check_metadata=True))
+                self.assertEqual(list(reader), [])
+            with TemporaryDirectory() as directory:
+                path = Path(directory) / "empty.arrow"
+                with pa.OSFile(str(path), "wb") as output:
+                    self.assertEqual(export_empty_dataset_arrow_ipc(client, manifest, output), 0)
+                    self.assertFalse(output.closed)
+                self.assertEqual(path.read_bytes(), data)
+                with pa.memory_map(str(path), "r") as source, pa.ipc.open_stream(source) as reader:
+                    self.assertTrue(reader.schema.equals(expected, check_metadata=True))
+                    self.assertEqual(list(reader), [])
+        path = "/v1/training-datasets/lake/training/samples/versions/7"
+        self.assertEqual(self.rest.events, [
+            ("GET", path), ("GET", path + "?includeArrowSchema=true"), ("GET", path + "?includeArrowSchema=true")
+        ])
+        self.assertEqual(self.rest.authorizations, [(path + "?includeArrowSchema=true", "Bearer ordinary-token")] * 2)
+        self.assertEqual(self.flight.calls, 0)
+
+    def test_empty_ipc_export_requires_empty_publication_before_writing(self):
+        request = self.range()
+        before = list(self.rest.events)
+        output = BytesIO()
+        with self.rest.client() as client:
+            with self.assertRaisesRegex(ValueError, "explicit ordered range"):
+                export_empty_dataset_arrow_ipc(client, request.manifest, output)
+        self.assertEqual(output.getvalue(), b"")
+        self.assertFalse(output.closed)
+        self.assertEqual(self.rest.events, before)
+        self.assertEqual(self.flight.calls, 0)
 
     def test_nonempty_materialized_reader_still_needs_explicit_range(self):
         manifest = self.range().manifest

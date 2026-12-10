@@ -250,6 +250,17 @@ Arrow schema and its metadata across the complete stream. The return count
 confirms the requested range, not application processing or checkpoint
 commit. Publish the caller-owned draft after success and file close.
 
+For a retained, published zero-row materialization, use
+`export_empty_dataset_arrow_ipc(client, manifest, draft)`. This function
+copies the exact validated publication schema IPC stream (schema and EOS)
+without reserializing it, preserving metadata and the original bytes. It
+returns zero rows only after the full stream has been written and leaves the
+output open. Like the Java `DatasetClient.emptyArrowSchemaStream`, this
+uses the ordinary exact version metadata API, not a fictitious empty range
+or a Flight ticket. Nonempty materializations still require an explicit
+range. Use the same caller-owned draft publication and ordinary timeout
+rules as the other exporters.
+
 The Python Dataset page iterator, logical-range stream, framework batch
 iterator, and Arrow IPC exporters accept an optional `timeout` in seconds.
 For a logical range it is one monotonic budget across all pages, not a new

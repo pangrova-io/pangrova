@@ -299,7 +299,7 @@ final class CdcMultiPartitionSdkPublicationFixture {
             assertThat(context.table().rows(context.base())).containsExactlyInAnyOrder("1:x:4", "2:x:8");
             assertThat(context.table().rows(selected))
                     .containsExactlyInAnyOrderElementsOf(context.profile().expectedRows());
-            stores.writes().acknowledgeNoDeferredWork(committed.commitFingerprint());
+            assertThat(stores.writes().isDeferredWorkAcknowledged(committed.commitFingerprint())).isTrue();
             JournaledCdcRuntime.retireLocalCompletion(anchor, authority);
             assertThat(stores.anchors().isQueryRetired(anchor.executionId())).isTrue();
             assertThat(committed.fragments()).hasSize(context.profile().expectedFragments());
@@ -330,7 +330,7 @@ final class CdcMultiPartitionSdkPublicationFixture {
             assertThat(context.table().rows(context.base())).containsExactlyInAnyOrder("1:x:4", "2:x:8");
             assertThat(context.table().rows(selected))
                     .containsExactlyInAnyOrderElementsOf(context.profile().expectedRows());
-            stores.writes().acknowledgeNoDeferredWork(committed.commitFingerprint());
+            assertThat(stores.writes().isDeferredWorkAcknowledged(committed.commitFingerprint())).isTrue();
             assertThat(journal.durableRetirement().orElseThrow().test(anchor)).isTrue();
             assertThat(stores.anchors().isQueryRetired(anchor.executionId())).isTrue();
             assertThat(stores.prepared().observe(anchor.executionId())).isEmpty();

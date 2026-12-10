@@ -190,7 +190,7 @@ class CdcLocalSuspensionSdkIntegrationTest extends ContainerTestBase {
                 long snapshot = context.table().publishedSnapshot(completed.get()).orElseThrow();
                 assertThat(context.table().rows(context.base())).containsExactlyInAnyOrder("1:x:4", "2:x:8");
                 assertThat(context.table().rows(snapshot)).containsExactly("1:q:9");
-                journal.acknowledgeNoDeferredWork(completed.get());
+                assertThat(journal.isDeferredWorkAcknowledged(completed.get())).isTrue();
                 JournaledCdcRuntime.retireLocalCompletion(anchor, authority);
                 assertThat(anchors.isQueryRetired(anchor.executionId())).isTrue();
             }

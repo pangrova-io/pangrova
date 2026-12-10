@@ -35,7 +35,7 @@ from .dataset import (
 )
 
 if TYPE_CHECKING:
-    from pyarrow import RecordBatchReader
+    from pyarrow import RecordBatchReader, Schema
 
 _ORDER_VERSION = "artifact-manifest-order-v1"
 _MAX_PAGE_OBJECTS = 256
@@ -726,7 +726,8 @@ def _ordered_reader_batches(first: RecordBatch, stream) -> Iterator[RecordBatch]
             del batch
 
 
-def _empty_materialized_schema(client: Client, manifest: MaterializedDatasetManifest, deadline: float | None):
+def _empty_materialized_schema_stream(client: Client, manifest: MaterializedDatasetManifest,
+                                      deadline: float | None) -> tuple[Schema, bytes]:
     from pyarrow import BufferReader, ipc
 
     if manifest.row_count != 0:
@@ -767,7 +768,31 @@ def _empty_materialized_schema(client: Client, manifest: MaterializedDatasetMani
         raise ProtocolError("Empty Dataset Arrow schema differs from the published column order")
     _remaining_timeout(deadline)
     _check_expiry(manifest.retention_until)
-    return schema
+    return schema, payload
+
+
+def export_empty_dataset_arrow_ipc(client: Client, manifest: MaterializedDatasetManifest,
+                                    output: BinaryIO, *, timeout: float | None = None) -> int:
+    """Copy the exact published Arrow schema stream of a zero-row materialization.
+
+    The original authenticated version metadata supplies a single schema message
+    and EOS. It is validated exactly as for the standard Arrow reader; no
+    Flight read, fabricated range, or checkpoint is created. Return zero rows
+    only after all bytes have been written to the caller-owned draft. Neither
+    reserialize the schema nor close the destination. Nonempty materializations
+    must use an explicitly assigned range.
+    """
+    if not isinstance(manifest, MaterializedDatasetManifest):
+        raise ValueError("An exact zero-row materialized Dataset manifest is required")
+    _require_ipc_output(output)
+    deadline = _dataset_deadline(timeout)
+    _, payload = _empty_materialized_schema_stream(client, manifest, deadline)
+    # Borrow any supported synchronous sink. Preserve the actual published IPC
+    # stream bytes, including padding and metadata, just as the Java client does.
+    _CompleteIpcOutput(output).write(payload)
+    _remaining_timeout(deadline)
+    _check_expiry(manifest.retention_until)
+    return 0
 
 
 @contextmanager
@@ -794,7 +819,7 @@ def open_dataset_record_batch_reader(client_factory: Callable[[], Client],
     deadline = _dataset_deadline(timeout)
     if isinstance(selection, MaterializedDatasetManifest):
         with client_factory() as client:
-            schema = _empty_materialized_schema(client, selection, deadline)
+            schema = _empty_materialized_schema_stream(client, selection, deadline)[0]
         with closing(RecordBatchReader.from_batches(schema, ())) as reader:
             yield reader
         return

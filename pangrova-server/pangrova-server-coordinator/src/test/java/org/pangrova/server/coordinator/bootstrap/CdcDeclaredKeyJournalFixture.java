@@ -19,6 +19,7 @@ import org.pangrova.streaming.cdc.CdcRecordConverterRegistry;
 import org.pangrova.streaming.coordinator.CdcSourceRegistry;
 
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -28,6 +29,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 
 /** Read-only diagnostics of the exact normal records consumed by an admitted single-range execution. */
 final class CdcDeclaredKeyJournalFixture {
@@ -60,8 +62,16 @@ final class CdcDeclaredKeyJournalFixture {
         try (var reader = registry.open("kafka", UUID.randomUUID().toString(), properties)) {
             var before = reader.exactInventory().orElseThrow();
             var expected = produceRecords(bootstrap, topic);
-            var after = reader.exactInventory().orElseThrow();
-            assertThat(after.sameMembership(before)).isTrue();
+            // A committed producer transaction can precede read_committed last-stable-offset visibility.
+            // Keep the reader on its owning thread and preserve the exact membership and extent assertions.
+            var after = await().pollInSameThread().pollInterval(Duration.ofMillis(20))
+                    .atMost(Duration.ofSeconds(10)).until(() -> reader.exactInventory().orElseThrow(), inventory -> {
+                        assertThat(inventory.sameMembership(before)).isTrue();
+                        assertThat(inventory.partitions()).hasSize(1);
+                        long end = inventory.partitions().get(0).endOffset();
+                        assertThat(end).isLessThanOrEqualTo(3);
+                        return end == 3;
+                    });
             assertThat(after.partitions()).singleElement().satisfies(partition -> assertThat(partition.endOffset())
                     .isEqualTo(3));
             return new CdcDeclaredKeyJournalFixture(properties, after, expected);

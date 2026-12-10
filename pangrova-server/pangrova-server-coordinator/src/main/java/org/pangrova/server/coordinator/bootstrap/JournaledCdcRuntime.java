@@ -483,6 +483,12 @@ final class JournaledCdcRuntime implements AutoCloseable {
                     + checkpoint.queryId());
         }
         requireMaintenanceTerm(state, maintenanceTerm);
+        // Normal completion records no-deferred-work before offset acknowledgement.
+        // Only a genuinely unfinished checkpoint requires reloading its exact redo.
+        if (checkpoint.cdcSource().ranges().stream().anyMatch(range -> offsets.getOrDefault(
+                new TopicPartitionOffset(range.topic(), range.partition()), -1L) < range.endOffset())) {
+            CdcWriteCommitCoordinator.reconcileNoDeferredWork(journal, checkpoint);
+        }
         var recovered = offsetStore.acknowledgeCommitted(state, checkpoint.commitFingerprint());
         if (!recovered.equals(offsets)) {
             offsets.clear();

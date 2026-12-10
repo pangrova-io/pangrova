@@ -3,6 +3,9 @@ package org.pangrova.server.coordinator.bootstrap;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.cdc.CdcSourceInventory.PartitionExtent;
 import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
+import org.pangrova.connector.api.commit.WriteAuthorizationReceipt;
+import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.coordinator.coordination.CoordinatorExecutionAuthority;
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
 import org.pangrova.coordinator.streaming.CdcWriteCommitCoordinator;
@@ -21,6 +24,10 @@ import org.pangrova.persistence.streaming.postgresql.JdbcStreamOffsetStore;
 import org.pangrova.persistence.streaming.postgresql.JdbcStreamStateStore;
 import org.pangrova.query.api.journal.JournalEventContext;
 import org.pangrova.query.api.journal.TaskStateEvent;
+import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
+import org.pangrova.security.api.enums.AuthorizedReadMode;
+import org.pangrova.security.api.enums.Privilege;
+import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec;
 import org.pangrova.streaming.api.checkpoint.StreamState;
 import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
 import org.pangrova.streaming.api.enums.StreamLifecycleState;
@@ -32,6 +39,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -51,23 +59,57 @@ final class CdcCompletedExecutionRetirementTest extends ContainerTestBase {
         verifyWorker(SharedPostgresContainer.migratedDataSource("cdc_completed_worker"));
     }
 
+    @Test
+    void retainedCommitBeforeAcknowledgementCompletesTheExistingNoWorkStep() throws Exception {
+        verifyRecoveredNoWork(SharedPostgresContainer.migratedDataSource("cdc_recovered_no_work"));
+    }
+
+    @Test
+    void generatedDeclarationKeepsTheOriginalDeferredWorkAfterWorkerRetirement() throws Exception {
+        verifyGeneratedWorker(SharedPostgresContainer.migratedDataSource("cdc_generated_worker"));
+    }
+
     static void verifyLocal(DataSource db) throws Exception {
         var anchors = new JdbcExecutionAnchorStore(db);
         try (var authority = new CoordinatorExecutionAuthority(anchors, "local-cdc", UUID.randomUUID().toString(),
                 Duration.ofMinutes(1))) {
-            var committed = commit(db, authority.acquireNew(executionId()).orElseThrow());
+            var committed = commit(db, authority.acquireNew(executionId()).orElseThrow(), false, false);
             expectCommittedBeforeRetirement(db, committed);
+            var journal = new JdbcWriteCommitJournal(db);
+            assertThat(journal.isDeferredWorkAcknowledged(committed.fingerprint())).isTrue();
             JournaledCdcRuntime.retireLocalCompletion(committed.anchor(), authority);
             expectRetired(db, committed);
-            // Unacknowledged deferred work remains independent of physical execution retirement.
-            assertThat(new JdbcWriteCommitJournal(db).getEntry(committed.anchor().executionId())).isPresent();
+            // Local anchor release remains independent of the existing redo retention lifecycle.
+            assertThat(journal.getEntry(committed.anchor().executionId())).isPresent();
+            assertThat(journal.isDeferredWorkAcknowledged(committed.fingerprint())).isTrue();
             // Reopening the already-retired exact lifecycle reads its durable completion, not another publication.
             JournaledCdcRuntime.retireLocalCompletion(committed.anchor(), authority);
             expectRetired(db, committed);
         }
     }
 
+    static void verifyRecoveredNoWork(DataSource db) throws Exception {
+        var anchors = new JdbcExecutionAnchorStore(db);
+        try (var authority = new CoordinatorExecutionAuthority(anchors, "local-cdc-recovered",
+                UUID.randomUUID().toString(), Duration.ofMinutes(1))) {
+            var committed = commit(db, authority.acquireNew(executionId()).orElseThrow(), false, true);
+            expectCommittedBeforeRetirement(db, committed);
+            var journal = new JdbcWriteCommitJournal(db);
+            assertThat(journal.isDeferredWorkAcknowledged(committed.fingerprint())).isTrue();
+            JournaledCdcRuntime.retireLocalCompletion(committed.anchor(), authority);
+            expectRetired(db, committed);
+        }
+    }
+
     static void verifyWorker(DataSource db) throws Exception {
+        verifyWorker(db, false);
+    }
+
+    static void verifyGeneratedWorker(DataSource db) throws Exception {
+        verifyWorker(db, true);
+    }
+
+    private static void verifyWorker(DataSource db, boolean generated) throws Exception {
         var anchors = new JdbcExecutionAnchorStore(db);
         String owner = "worker-cdc-" + UUID.randomUUID();
         try (var authority = new CoordinatorExecutionAuthority(anchors, owner, UUID.randomUUID().toString(),
@@ -79,7 +121,7 @@ final class CdcCompletedExecutionRetirementTest extends ContainerTestBase {
             ha.start(owner);
             String id = executionId();
             assertThat(ha.acquireQueryOwnership(id, owner)).isTrue();
-            var committed = commit(db, ha.requireExecutionAnchor(id));
+            var committed = commit(db, ha.requireExecutionAnchor(id), generated, false);
             expectCommittedBeforeRetirement(db, committed);
             // A fixture task history, not a physical Worker proof. The database must remove it
             // through the same fenced transaction as the completed grant and acknowledged redo.
@@ -87,12 +129,17 @@ final class CdcCompletedExecutionRetirementTest extends ContainerTestBase {
                     System.currentTimeMillis(), null), id, id + "-fixture-task", null, "FINISHED", 0, 1));
             assertThat(taskCount(db, id)).isEqualTo(1);
             var journal = new JdbcWriteCommitJournal(db);
-            journal.acknowledgeNoDeferredWork(committed.fingerprint());
+            assertThat(journal.isDeferredWorkAcknowledged(committed.fingerprint())).isEqualTo(!generated);
             JournaledCdcRuntime.retireWorkerCompletion(committed.anchor(), ha,
                     stateJournal.durableRetirement().orElseThrow());
             expectRetired(db, committed);
             assertThat(taskCount(db, id)).isZero();
-            assertThat(journal.getEntry(id)).isEmpty();
+            if (generated) {
+                assertThat(journal.getEntry(id)).isPresent();
+                assertThat(journal.isDeferredWorkAcknowledged(committed.fingerprint())).isFalse();
+            } else {
+                assertThat(journal.getEntry(id)).isEmpty();
+            }
             JournaledCdcRuntime.retireWorkerCompletion(committed.anchor(), ha,
                     stateJournal.durableRetirement().orElseThrow());
             expectRetired(db, committed);
@@ -103,7 +150,8 @@ final class CdcCompletedExecutionRetirementTest extends ContainerTestBase {
         return "cdc-retirement-" + UUID.randomUUID();
     }
 
-    private static Committed commit(DataSource db, ExecutionAnchor anchor) {
+    private static Committed commit(DataSource db, ExecutionAnchor anchor, boolean generated,
+            boolean beforeAcknowledgement) {
         var stream = new StreamState("retirement-" + UUID.randomUUID(), "tenant", "checkpoint-" + UUID.randomUUID(),
                 StreamLifecycleState.RUNNING, "fixture.schema.table", "kafka", Map.of("topic", "orders"),
                 "debezium-json", Map.of(), "creator", "owner", 1L, 1, null,
@@ -114,7 +162,7 @@ final class CdcCompletedExecutionRetirementTest extends ContainerTestBase {
         var source = new CdcSourceCommitIdentity(stream.streamName(), stream.checkpointId(),
                 List.of(new CdcSourceCommitIdentity.OffsetRange("orders", 0, 0, 4)), Optional.empty(),
                 Optional.empty(), Optional.of(CoordinatorWriteReceiptFixtures.fixtureSource(stream)));
-        var authorization = CoordinatorWriteReceiptFixtures.receipt();
+        var authorization = generated ? generatedReceipt() : CoordinatorWriteReceiptFixtures.receipt();
         byte[] output = {42};
         var fragments = List.of(new byte[]{1});
         String fingerprint = WriteCommitFingerprint.compute(new WriteCommitFingerprint.Intent(anchor.executionId(),
@@ -128,11 +176,35 @@ final class CdcCompletedExecutionRetirementTest extends ContainerTestBase {
         var offsets = new JdbcStreamOffsetStore(db);
         // Isolate journal completion from connector execution, using the ordinary publication callback contract.
         var publications = new AtomicInteger();
-        new CdcWriteCommitCoordinator(journal, ignored -> publications.incrementAndGet(),
-                (actual, committed) -> assertThat(offsets.acknowledgeCommitted(stream, committed))
-                        .isEqualTo(Map.of(PARTITION, 4L))).commit(entry);
-        assertThat(publications.get()).isEqualTo(1);
+        if (beforeAcknowledgement) {
+            journal.recordIntent(entry);
+            assertThat(journal.recordTerminalOutcome(entry, anchor.fencingToken(), WriteCommitState.COMMITTED)).isTrue();
+            assertThat(journal.isDeferredWorkAcknowledged(fingerprint)).isFalse();
+            var checkpoint = journal.findCdcCheckpoint(stream.tenantId(), stream.streamName(), stream.checkpointId())
+                    .orElseThrow();
+            CdcWriteCommitCoordinator.reconcileNoDeferredWork(journal, checkpoint);
+            assertThat(offsets.acknowledgeCommitted(stream, fingerprint)).isEqualTo(Map.of(PARTITION, 4L));
+        } else {
+            new CdcWriteCommitCoordinator(journal, ignored -> publications.incrementAndGet(),
+                    (actual, committed) -> assertThat(offsets.acknowledgeCommitted(stream, committed))
+                            .isEqualTo(Map.of(PARTITION, 4L))).commit(entry);
+            assertThat(publications.get()).isEqualTo(1);
+        }
         return new Committed(anchor, stream, fingerprint);
+    }
+
+    /** Canonical fixture declaration only, not proof that a generated job ran. */
+    private static WriteAuthorizationReceipt generatedReceipt() {
+        var table = new QualifiedTableName("fixture", "schema", "table");
+        var declaration = new WriteDeclarationSnapshot(table, "0".repeat(64), "0".repeat(64), true);
+        var permissions = List.of(new DeferredAuthorizationScope.TablePermission(table, Set.of(), Privilege.INSERT,
+                        AuthorizedReadMode.NONE, DeferredAuthorizationScope.PolicySnapshot.empty()),
+                new DeferredAuthorizationScope.TablePermission(table, Set.of("source"), Privilege.SELECT,
+                        AuthorizedReadMode.RAW_READ, DeferredAuthorizationScope.PolicySnapshot.empty()));
+        var model = new DeferredAuthorizationScope.ModelSnapshot("fixture-model", "fixture-incarnation", 1,
+                "fixture-deployment", "0".repeat(64));
+        return DeferredAuthorizationScopeCodec.encodeWriteReceipt(new DeferredAuthorizationScope(permissions,
+                Optional.of(new DeferredAuthorizationScope.DefinitionSnapshot(declaration, List.of(model)))));
     }
 
     private static void expectCommittedBeforeRetirement(DataSource db, Committed committed) throws Exception {

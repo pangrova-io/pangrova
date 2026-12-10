@@ -391,7 +391,7 @@ class CdcPreparedSdkRecoveryIntegrationTest extends ContainerTestBase {
             assertThat(table.latestSnapshot()).isEqualTo(selected);
             assertThat(table.rows(base)).containsExactlyInAnyOrderElementsOf(BEFORE);
             assertThat(table.rows(selected)).containsExactlyInAnyOrderElementsOf(source.scenario().expectedRows());
-            writes.acknowledgeNoDeferredWork(committed.commitFingerprint());
+            assertThat(writes.isDeferredWorkAcknowledged(committed.commitFingerprint())).isTrue();
             JournaledCdcRuntime.retireLocalCompletion(anchor, authority);
             assertThat(anchors.isQueryRetired(anchor.executionId())).isTrue();
         }
