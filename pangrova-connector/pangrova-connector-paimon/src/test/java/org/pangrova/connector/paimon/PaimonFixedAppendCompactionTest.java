@@ -15,7 +15,7 @@ import org.apache.paimon.types.DataTypes;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
 import org.pangrova.connector.api.compaction.CompactionStage;
@@ -38,8 +38,8 @@ class PaimonFixedAppendCompactionTest {
     @TempDir java.nio.file.Path directory;
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void fixedBucketStagesPreserveEachPartitionAndBucket(boolean writeOnly) throws Exception {
+    @CsvSource({"false,2", "true,2", "false,3", "true,3"})
+    void fixedBucketStagesPreserveEachPartitionAndBucket(boolean writeOnly, int filesPerBucket) throws Exception {
         var io = new LocalFileIO();
         var warehouse = new Path(directory.resolve("warehouse").toString());
         try (var catalog = new FileSystemCatalog(io, warehouse)) {
@@ -51,7 +51,7 @@ class PaimonFixedAppendCompactionTest {
                     .option("file.format", "parquet").option("compaction.min.file-num", "1000")
                     .option("write-only", Boolean.toString(writeOnly)).build(), false);
             var table = (FileStoreTable) catalog.getTable(id);
-            for (int i = 0; i < 3; i++) {
+            for (int i = 0; i < filesPerBucket; i++) {
                 append(table, i);
             }
             var parent = table.snapshotManager().latestSnapshot();
@@ -69,12 +69,14 @@ class PaimonFixedAppendCompactionTest {
                     () -> directory.resolve("stage"), () -> {});
             var plan = maintenance.plan(run, identity, budget, () -> {});
             var scope = new HashSet<String>();
-            var staged = stagePages(maintenance, plan, scope);
+            var staged = stagePages(maintenance, plan, scope, filesPerBucket);
             assertThat(scope).containsExactlyInAnyOrder("east:0", "east:1", "west:0", "west:1");
             assertThat(table.snapshotManager().latestSnapshot().id()).isEqualTo(parent.id());
-            publishAndCheck(table, parent, original, staged, io, expectedRows);
+            publishAndCheck(table, parent, original, staged, io, expectedRows, filesPerBucket);
             var reopened = (FileStoreTable) catalog.getTable(id);
             assertThat(reopened.coreOptions().writeOnly()).isEqualTo(writeOnly);
+            assertThat(reopened.coreOptions().toMap())
+                    .doesNotContainKey(org.apache.paimon.CoreOptions.COMPACTION_FORCE_REWRITE_ALL_FILES.key());
             assertThat(rows(reopened.copy(Map.of("scan.snapshot-id", Long.toString(parent.id())))))
                     .isEqualTo(expectedRows);
         }
@@ -185,7 +187,8 @@ class PaimonFixedAppendCompactionTest {
     }
 
     private List<PaimonCompactionStageMessage.Verified> stagePages(
-            PaimonCompactionMaintenance maintenance, CompactionPlan plan, Set<String> scope) throws Exception {
+            PaimonCompactionMaintenance maintenance, CompactionPlan plan, Set<String> scope,
+            int filesPerBucket) throws Exception {
         var cursor = CompactionPlanPage.Cursor.start(plan);
         var staged = new ArrayList<PaimonCompactionStageMessage.Verified>();
         while (true) {
@@ -198,7 +201,7 @@ class PaimonFixedAppendCompactionTest {
             var receipt = maintenance.stage(attempt, () -> {});
             var restored = maintenance.verifyStagedPage(page, List.of(attempt), List.of(receipt), () -> {}).get(0);
             var effect = restored.effect();
-            assertThat(effect.removed()).hasSize(3);
+            assertThat(effect.removed()).hasSize(filesPerBucket);
             assertThat(effect.produced()).hasSize(1);
             var output = effect.produced().get(0);
             assertThat(output.bucket()).isEqualTo(group.scope().bucket().orElseThrow());
@@ -213,7 +216,8 @@ class PaimonFixedAppendCompactionTest {
     }
 
     private void publishAndCheck(FileStoreTable table, Snapshot parent, PaimonManifestClosure.Selection original,
-            List<PaimonCompactionStageMessage.Verified> staged, LocalFileIO io, Set<String> expected)
+            List<PaimonCompactionStageMessage.Verified> staged, LocalFileIO io, Set<String> expected,
+            int filesPerBucket)
             throws Exception {
         var messages = new ArrayList<CommitMessage>();
         var effects = new ArrayList<PaimonCompactionStageMessage.FileEffect>();
@@ -235,7 +239,7 @@ class PaimonFixedAppendCompactionTest {
         var current = PaimonManifestClosure.inspectCompactionSelection(table, candidate, io,
                 PaimonManifestClosure.Budget.maximum(), () -> {});
         var delta = PaimonCompactionDelta.inspect(parent, original, candidate, current, effects, () -> {});
-        assertThat(delta.removed()).hasSize(12);
+        assertThat(delta.removed()).hasSize(4 * filesPerBucket);
         assertThat(delta.produced()).hasSize(4);
         assertThat(rows(table)).isEqualTo(expected);
     }

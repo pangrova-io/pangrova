@@ -21,7 +21,7 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.pangrova.batch.api.page.Page;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
@@ -177,21 +177,22 @@ public class PaimonIssuedWorkerIntegrationTest {
                     "native.storage.s3.endpoint", fixture.wire().endpoint(), "native.storage.s3.region", "us-west-1",
                     "native.storage.s3.path-style-access", "true", "native.storage.s3.tls-enabled", "true",
                     "native.storage.s3.access-key", "fixture", "native.storage.s3.secret-key", "fixture");
-            verifyFixedStorage(db, scratch, properties, () -> fixture.wire().requests().size(), false);
+            verifyFixedStorage(db, scratch, properties, () -> fixture.wire().requests().size(), false, 2);
         });
     }
 
     @ParameterizedTest
-    @EnumSource(value = StorageType.class, names = {"S3", "OSS"})
+    @CsvSource({"S3,2", "OSS,2", "S3,3", "OSS,3"})
     @Timeout(360)
-    void fixedRetainedAppendCompactsThroughIndependentWorker(StorageType provider) throws Exception {
+    void fixedRetainedAppendCompactsThroughIndependentWorker(StorageType provider, int filesPerGroup) throws Exception {
         var db = MigratedPostgres.create();
         org.flywaydb.core.Flyway.configure().dataSource(db).schemas("shuffle").defaultSchema("shuffle")
                 .locations("classpath:org/pangrova/shuffle/migration").load().migrate();
-        exerciseFixedCompaction(db, directory, provider);
+        exerciseFixedCompaction(db, directory, provider, filesPerGroup);
     }
 
-    static void exerciseFixedCompaction(DataSource db, Path scratch, StorageType provider) throws Exception {
+    static void exerciseFixedCompaction(DataSource db, Path scratch, StorageType provider, int filesPerGroup)
+            throws Exception {
         PaimonCatalogAuthorityIntegrationTest.installSecurity(db);
         switch (provider) {
             case S3 -> S3SdkWireFixture.exercise(scratch, "session-test", fixture -> {
@@ -199,26 +200,26 @@ public class PaimonIssuedWorkerIntegrationTest {
                 var trust = scratch.resolve("s3-fixed-worker-trust.jks");
                 fixture.wire().writeTrustStore(trust, "test-fixture".toCharArray());
                 verifyFixedCompaction(db, scratch, storage, fixture.wire().endpoint(), "us-west-1", trust,
-                        () -> fixture.wire().requests().size());
+                        () -> fixture.wire().requests().size(), filesPerGroup);
             });
             case OSS -> OssSdkWireFixture.exerciseDefaultTrust(scratch, "fixed-compact-wire", fixture -> {
                 var storage = new PaimonOssSdkWireTest.OfficialOss(fixture);
                 verifyFixedCompaction(db, scratch, storage, fixture.wire().endpoint(), "cn-hangzhou", fixture.root(),
-                        () -> fixture.wire().requests().size());
+                        () -> fixture.wire().requests().size(), filesPerGroup);
             });
             default -> throw new IllegalArgumentException("Unsupported fixed compaction fixture storage");
         }
     }
 
     private static void verifyFixedCompaction(DataSource db, Path scratch, PaimonSdkStorageProbe storage,
-            String endpoint, String region, Path trust, java.util.function.IntSupplier providerRequests)
-            throws Exception {
+            String endpoint, String region, Path trust, java.util.function.IntSupplier providerRequests,
+            int filesPerGroup) throws Exception {
         String scheme = storage.storageType().name().toLowerCase(java.util.Locale.ROOT);
         String prefix = "native.storage." + scheme + ".";
         var properties = Map.of("warehouse", scheme + "://session-test/wh",
                 prefix + "endpoint", endpoint, prefix + "region", region, prefix + "path-style-access", "true",
                 prefix + "tls-enabled", "true", prefix + "access-key", "fixture", prefix + "secret-key", "fixture");
-        var fixed = verifyFixedStorage(db, scratch, properties, providerRequests, false);
+        var fixed = verifyFixedStorage(db, scratch, properties, providerRequests, false, filesPerGroup - 1);
         var source = fixed.publication();
         var root = source.root();
         var location = ObjectLocation.forRoot(ExactSourceReadContract.PAIMON_REVISION_PROFILE, storage.storageType(),
@@ -231,7 +232,6 @@ public class PaimonIssuedWorkerIntegrationTest {
         var schema = org.apache.paimon.schema.TableSchema.fromJson(selected.seed().json());
         var options = new org.apache.paimon.CoreOptions(org.apache.paimon.options.Options.fromMap(schema.options()));
         assertThat(options.bucket()).isEqualTo(2);
-        int filesPerGroup = 3;
         long workingSet = Math.multiplyExact((long) filesPerGroup, options.targetFileSize(false));
         var budget = new CompactionPlan.Budget(1, 65_536, filesPerGroup, 16_000_000,
                 workingSet, 8, 16_000_000);
@@ -253,8 +253,7 @@ public class PaimonIssuedWorkerIntegrationTest {
         assertThat(compact.snapshot()).isEqualTo(source.snapshot() + 1);
         var expected = new ArrayList<>(java.util.stream.LongStream.range(0, 16).boxed().toList());
         var repeated = java.util.stream.LongStream.range(16, 32).boxed().toList();
-        expected.addAll(repeated);
-        expected.addAll(repeated);
+        for (int task = 1; task < filesPerGroup; task++) expected.addAll(repeated);
         for (var version : List.of(source, compact)) {
             var pin = new SnapshotPinOwner(UUID.randomUUID().toString(), 0, "fixed-compact-read");
             catalog.pin(version, pin);
@@ -306,7 +305,7 @@ public class PaimonIssuedWorkerIntegrationTest {
                 "native.storage.oss.path-style-access", "true", "native.storage.oss.tls-enabled", "true",
                 "native.storage.oss.access-key", "fixture", "native.storage.oss.secret-key", "fixture");
         if (fixed) {
-            verifyFixedStorage(db, scratch, properties, () -> wire.requests().size(), dispatch);
+            verifyFixedStorage(db, scratch, properties, () -> wire.requests().size(), dispatch, 2);
             return;
         }
         var descriptor = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "paimon", CatalogState.ACTIVE,
@@ -514,7 +513,7 @@ public class PaimonIssuedWorkerIntegrationTest {
     private record FixedPublished(PaimonRetainedPublication publication, SourceCatalogDeclaration declaration) {}
 
     private static FixedPublished verifyFixedStorage(DataSource db, Path scratch, Map<String, String> properties,
-            java.util.function.IntSupplier providerRequests, boolean dispatch)
+            java.util.function.IntSupplier providerRequests, boolean dispatch, int successorTasks)
             throws Exception {
         var serving = new java.util.HashMap<>(properties);
         serving.put("metastore", "pangrova");
@@ -527,14 +526,13 @@ public class PaimonIssuedWorkerIntegrationTest {
         var created = PaimonInitialRegistrationFixture.create(db, catalog, "tenant",
                 "CREATE TABLE lake.db.docs (id BIGINT) WITH "
                         + "('file.format'='parquet','manifest.merge-min-count'='1000','bucket'='2','bucket-key'='id')");
-        var retained = new JdbcPaimonRetainedPublications(db);
         var drafts = Files.createDirectory(scratch.resolve("fixed-drafts"));
         PaimonRetainedPublication latest;
         try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 100, 16,
                 Math.toIntExact(Duration.ofDays(1).toHours()), 1024));
                 var endpoint = new OriginalCatalogEndpoint(db)) {
-            latest = fixedGenerations(db, created.root().tableUuid(), catalog, journal, endpoint, retained, drafts,
-                    providerRequests, dispatch, descriptor);
+            latest = fixedGenerations(db, created.root().tableUuid(), catalog, journal, endpoint, drafts,
+                    providerRequests, dispatch, descriptor, successorTasks);
         }
         try (var remaining = Files.list(drafts)) {
             assertThat(remaining).isEmpty();
@@ -546,9 +544,10 @@ public class PaimonIssuedWorkerIntegrationTest {
     /** Actual SQL registration, durable original issuance, real Arrow page sessions, exact SDK publication/reads. */
     private static PaimonRetainedPublication fixedGenerations(DataSource db, UUID table, Catalog catalog,
             JdbcQueryStateJournal journal,
-            OriginalCatalogEndpoint endpoint, JdbcPaimonRetainedPublications retained, Path drafts,
-            java.util.function.IntSupplier providerRequests, boolean dispatch, CatalogDescriptor descriptor)
-            throws Exception {
+            OriginalCatalogEndpoint endpoint, Path drafts,
+            java.util.function.IntSupplier providerRequests, boolean dispatch, CatalogDescriptor descriptor,
+            int successorTasks) throws Exception {
+        var retained = new JdbcPaimonRetainedPublications(db);
         var owners = new ArrayList<ExecutionAnchor>();
         var versions = new ArrayList<PaimonRetainedPublication>();
         var pins = new ArrayList<SnapshotPinOwner>();
@@ -557,16 +556,16 @@ public class PaimonIssuedWorkerIntegrationTest {
             // must supply the very same handle through journaling, issuance, SDK writes and retained reopen.
             var plan = round == 0 ? catalog.planAppend("tenant", table) : servingAppend(db, descriptor, catalog, table);
             var owner = owner(db);
-            // Bootstrap uses one physical task. The successor combines two elected tasks writing
-            // overlapping buckets. A bucket identifies data layout, not the unique winner of an APPEND.
+            // Bootstrap uses one physical task. Multiple successor tasks may write overlapping
+            // buckets. A bucket identifies data layout, not the unique winner of an APPEND.
             var issuer = new Issuer(db, journal, catalog, dispatch);
-            int partitions = round + 1;
+            int partitions = round == 0 ? 1 : successorTasks;
             var fragments = new ArrayList<byte[]>();
             var cohort = dispatch ? issuer.issueCohort(plan, owner, partitions) : List.<Issued>of();
             for (int part = 0; part < partitions; part++) {
                 var issued = dispatch ? cohort.get(part) : issuer.issue(plan, owner, part);
-                // Deliberately repeat IDs in the successor: APPEND must preserve duplicates from
-                // both tasks; neither the winner set nor the SDK data files can be deduped by bucket.
+                // Multiple successor tasks deliberately repeat IDs: APPEND must preserve duplicates.
+                // Neither the winner set nor SDK data files can be deduped by bucket.
                 fragments.add(fixedReceipt(issued, endpoint, retained, drafts, round * 16L, 16));
                 finish(journal, owner, issued, "FINISHED");
             }
@@ -594,8 +593,7 @@ public class PaimonIssuedWorkerIntegrationTest {
             var expected = new ArrayList<>(java.util.stream.LongStream.range(0, 16).boxed().toList());
             if (i > 0) {
                 var appended = java.util.stream.LongStream.range(16, 32).boxed().toList();
-                expected.addAll(appended);
-                expected.addAll(appended);
+                for (int task = 0; task < successorTasks; task++) expected.addAll(appended);
             }
             assertThat(values).containsExactlyInAnyOrderElementsOf(expected);
             catalog.revoke(versions.get(i), pins.get(i));

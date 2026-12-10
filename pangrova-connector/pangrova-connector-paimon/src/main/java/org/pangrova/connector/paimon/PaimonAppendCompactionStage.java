@@ -94,10 +94,13 @@ final class PaimonAppendCompactionStage implements AutoCloseable {
             compactExecutor = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
                     new ArrayBlockingQueue<>(1));
             spill = new IOManagerImpl(spillDirectory.toString());
-            // Explicit fixed-bucket maintenance needs its SDK compaction manager,
-            // even when the original table disables compaction in ingestion.
-            var writerTable = table.bucketMode() == BucketMode.HASH_FIXED && table.coreOptions().writeOnly()
-                    ? table.copy(Map.of(CoreOptions.WRITE_ONLY.key(), "false")) : table;
+            // The fixed plan admits a complete, bounded group of at least two files.
+            // The SDK's default full compaction may skip groups with fewer than three
+            // files. Only this exact maintenance writer must rewrite the full group,
+            // including when ingestion disables compaction.
+            var writerTable = table.bucketMode() == BucketMode.HASH_FIXED
+                    ? table.copy(Map.of(CoreOptions.WRITE_ONLY.key(), "false",
+                            CoreOptions.COMPACTION_FORCE_REWRITE_ALL_FILES.key(), "true")) : table;
             writer = writerTable.newWrite(commitUser);
             writer.withCompactExecutor(compactExecutor).withIOManager(spill);
             if (table.bucketMode() == BucketMode.HASH_FIXED) {
