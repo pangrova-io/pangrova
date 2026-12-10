@@ -15,6 +15,7 @@ import org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.rest.worker.WorkerRegistrationRequest;
 import org.pangrova.protocol.v2.CapabilityInventory;
+import org.pangrova.testing.integration.e2e.CanonicalWorkerInventory;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 import org.pangrova.testing.testkit.postgres.SharedPostgres;
 
@@ -217,15 +218,10 @@ class StageWorkerRegistrationIntegrationTest {
                 9443, identity.admissionDomainId(), identity.incarnationId(), null, false, stage);
     }
 
-    /** Full registration/scheduler tests must consume the unmodified actual Native exporter resource. */
+    /** Full registration/scheduler tests must consume the actual Native exporter content. */
     static CapabilityInventory actualNativeCatalogue() {
-        try (var input = java.util.Objects.requireNonNull(StageWorkerRegistrationIntegrationTest.class
-                .getResourceAsStream("/function-contracts/actual-native-catalogue.bin"))) {
-            var actual = CapabilityInventory.parseFrom(input);
-            CapabilityInventoryCodec.validate(actual);
-            return actual;
-        } catch (java.io.IOException failure) {
-            throw new IllegalStateException("Actual Native catalogue resource could not be read", failure);
-        }
+        var actual = CanonicalWorkerInventory.actual();
+        CapabilityInventoryCodec.validate(actual);
+        return actual;
     }
 }
