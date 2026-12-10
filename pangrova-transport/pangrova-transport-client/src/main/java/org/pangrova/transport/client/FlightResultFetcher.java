@@ -34,6 +34,7 @@ import org.pangrova.common.client.result.ResultEndpoint;
 import org.pangrova.common.client.enums.ResultProtocol;
 import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.transport.client.security.ResultTransportSecurity;
+import org.pangrova.transport.client.ipc.ArrowIpcOutput;
 import org.pangrova.transport.client.ipc.ArrowIpcSequenceWriter;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -44,7 +45,6 @@ import java.net.ConnectException;
 import java.net.NoRouteToHostException;
 import java.net.SocketTimeoutException;
 import java.net.UnknownHostException;
-import java.nio.ByteBuffer;
 import java.nio.channels.WritableByteChannel;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
@@ -217,7 +217,7 @@ public final class FlightResultFetcher implements AutoCloseable {
         var operation = lifecycle.enter();
         ArrowIpcSequenceWriter writer = null;
         try {
-            writer = new ArrowIpcSequenceWriter(allocator, new BorrowedChannel(output));
+            writer = new ArrowIpcSequenceWriter(allocator, output);
             return new OwnedIpcSequence(operation, writer, expectation.columns());
         } catch (RuntimeException | Error failure) {
             ResourceCloser.closeAll(failure, ResourceCloser.present(writer, ArrowIpcSequenceWriter::close),
@@ -423,7 +423,7 @@ public final class FlightResultFetcher implements AutoCloseable {
             requireIpcProjection(expected);
             long rows;
             try (var writer = new ArrowStreamWriter(root, stream.getDictionaryProvider(),
-                    new BorrowedChannel(output))) {
+                    ArrowIpcOutput.borrow(output))) {
                 writer.start();
                 rows = writeArrowBatches(expected, (batch, dictionaries) -> writer.writeBatch());
                 writer.end();
@@ -574,24 +574,6 @@ public final class FlightResultFetcher implements AutoCloseable {
             try (operation; lease; owner) {
                 root = null;
             }
-        }
-    }
-
-    /** Arrow's writer closes its channel, but the local output owner must still be able to force it. */
-    private record BorrowedChannel(WritableByteChannel delegate) implements WritableByteChannel {
-        @Override
-        public int write(ByteBuffer source) throws IOException {
-            return delegate.write(source);
-        }
-
-        @Override
-        public boolean isOpen() {
-            return delegate.isOpen();
-        }
-
-        @Override
-        public void close() {
-            // The caller owns the destination.
         }
     }
 

@@ -25,9 +25,10 @@ public final class ArrowIpcSequenceWriter implements AutoCloseable {
     private VectorLoader loader;
     private ArrowStreamWriter writer;
 
+    /** The caller owns the destination; this sequence owns the Arrow writer and buffers. */
     public ArrowIpcSequenceWriter(BufferAllocator owner, WritableByteChannel output) {
+        this.output = ArrowIpcOutput.borrow(output);
         allocator = owner.newChildAllocator("flight-ipc-sequence", 0, owner.getLimit());
-        this.output = output;
     }
 
     /** Writes a borrowed Arrow batch and its dictionaries using the sequence-owned allocator. */

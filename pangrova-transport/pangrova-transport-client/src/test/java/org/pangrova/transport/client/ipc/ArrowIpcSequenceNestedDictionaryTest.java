@@ -40,13 +40,20 @@ class ArrowIpcSequenceNestedDictionaryTest {
     @Test
     void sequenceRetainsDictionariesInsideDictionaryValuesAcrossPages() throws Exception {
         var output = new ByteArrayOutputStream();
-        try (var allocator = new RootAllocator(8L * 1024 * 1024);
-                var channel = Channels.newChannel(output);
-                var writer = new ArrowIpcSequenceWriter(allocator, channel)) {
-            writePage(writer, allocator, 13, 14, "湖", "warehouse");
-            writePage(writer, allocator, 21, 22, "river", "harbor");
-            writer.finish();
+        var channel = Channels.newChannel(output);
+        try (var allocator = new RootAllocator(8L * 1024 * 1024); channel) {
+            int finishedBytes;
+            try (var writer = new ArrowIpcSequenceWriter(allocator, channel)) {
+                writePage(writer, allocator, 13, 14, "湖", "warehouse");
+                writePage(writer, allocator, 21, 22, "river", "harbor");
+                writer.finish();
+                finishedBytes = output.size();
+            }
+            assertThat(output.size()).isEqualTo(finishedBytes);
+            assertThat(channel.isOpen()).isTrue();
+            assertThat(allocator.getAllocatedMemory()).isZero();
         }
+        assertThat(channel.isOpen()).isFalse();
         var rows = ArrowBatchDecoder.decode(output.toByteArray()).rows();
         assertThat(rows).hasSize(4);
         assertThat(rows.get(0)).containsExactly(Map.of("label", "湖"));

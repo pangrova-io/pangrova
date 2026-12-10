@@ -113,11 +113,15 @@ class FlightResultIpcExportTest {
                 var second = FlightServer.builder(allocator, Location.forGrpcInsecure("127.0.0.1", 0),
                         new DictionaryProducer(allocator, "river", "harbor")).build().start();
                 var fetcher = new FlightResultFetcher(ResultTransportSecurity.systemTrust(false), WINDOW);
-                var target = FileChannel.open(output, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
-                var sequence = fetcher.openArrowIpcSequence(target, List.of("label"))) {
-            assertThat(sequence.append(endpoint(first), deadline(), 4)).isEqualTo(4);
-            assertThat(sequence.append(endpoint(second), deadline(), 4)).isEqualTo(4);
-            sequence.finish();
+                var target = FileChannel.open(output, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+            long finishedBytes;
+            try (var sequence = fetcher.openArrowIpcSequence(target, List.of("label"))) {
+                assertThat(sequence.append(endpoint(first), deadline(), 4)).isEqualTo(4);
+                assertThat(sequence.append(endpoint(second), deadline(), 4)).isEqualTo(4);
+                sequence.finish();
+                finishedBytes = target.size();
+            }
+            assertThat(target.size()).isEqualTo(finishedBytes);
             assertThat(target.isOpen()).isTrue();
             target.force(true);
             assertThat(fetcher.peakAllocatedBytes()).isLessThan(WINDOW);
