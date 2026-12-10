@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from threading import Thread
 
-from pangrova.dataset import DatasetRangeRequest
+from pangrova.dataset import DatasetRangeCheckpoint, DatasetRangeRequest
 from pangrova.dataset_client import get_materialized_dataset_manifest, iter_dataset_range
 from test_dataset_client import FixtureFlight, FixtureRest
 
@@ -39,6 +39,52 @@ class TrainerRankFixture(unittest.TestCase):
 
 
 class TrainerRankExampleTest(TrainerRankFixture):
+    def test_immutable_input_shards_resume_after_the_prior_topology_has_stopped(self):
+        request = DatasetRangeRequest(self.requests[0].manifest, 1, 16, ("id",))
+        saved, rows = {}, []
+        owners = {}
+
+        def run(world_size, workers, first_wave):
+            for rank in range(world_size):
+                layout = RankLayout(rank, world_size, workers)
+                for slot in range(workers):
+                    for shard_id, shard in layout.input_shards(request, 5, worker_id=slot, worker_count=workers):
+                        if first_wave:
+                            owners[shard_id] = (rank, slot)
+                        cursor = (DatasetRangeCheckpoint.from_dict(saved[shard_id]) if shard_id in saved
+                                  else DatasetRangeCheckpoint.begin(shard))
+                        rest = cursor.remaining_request(shard)
+                        if rest is None:
+                            continue
+                        with iter_dataset_range(self.rest.client, rest) as batches:
+                            for start, stop, batch in batches:
+                                # Local process test sink; production uses a durable fenced transaction.
+                                rows.extend(batch.column("id").to_pylist())
+                                cursor = cursor.advance(start, stop)
+                                saved[shard_id] = cursor.to_dict()
+                                if first_wave and shard_id % 2:
+                                    break
+
+        run(2, 1, True)
+        self.assertEqual(set(saved), set(range(5)))
+        self.assertEqual([DatasetRangeCheckpoint.from_dict(saved[i]).complete for i in range(5)],
+                         [True, False, True, False, True])
+        before = self.flight.calls
+        run(1, 3, False)
+        self.assertEqual(self.flight.calls, before + 2)
+        self.assertEqual(sorted(rows), list(range(1, 16)))
+        self.assertEqual(owners[3], (1, 0))
+        self.assertIn(3, [i for i, _ in RankLayout(0, 1, 3).input_shards(request, 5, worker_count=3)])
+        run(3, 2, False)
+        self.assertEqual(self.flight.calls, before + 2)
+        # Shards in excess of the row count do not materialize empty tasks.
+        self.assertEqual(list(RankLayout(900000, 1000000, 1).input_shards(request, 10**12)), [])
+        self.assertEqual(len(list(RankLayout(0, 1, 1).input_shards(request, 10**12))), 15)
+        for shard_count, worker_id, worker_count in ((0, 0, 1), (True, 0, 1), (5, False, 1), (5, 0, 1.0)):
+            with self.assertRaises(ValueError):
+                list(RankLayout(0, 1, 1).input_shards(request, shard_count,
+                                                      worker_id=worker_id, worker_count=worker_count))
+
     def test_rank_then_loader_assignment(self):
         for world in (1, 2, 4):
             for count in (1, 2, 3):

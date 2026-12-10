@@ -37,9 +37,25 @@ class RankLayout:
         return cls(int(env.get("RANK", 0)), int(env.get("WORLD_SIZE", 1)), slots)
 
     def global_slot(self, worker_id, worker_count):
-        if worker_count != self.slots or not 0 <= worker_id < self.slots:
+        if (type(worker_id) is not int or type(worker_count) is not int
+                or worker_count != self.slots or not 0 <= worker_id < self.slots):
             raise ValueError("Actual DataLoader workers differ from the fixed input assignment")
         return self.rank * self.slots + worker_id
+
+    def input_shards(self, request, shard_count, *, worker_id=0, worker_count=1):
+        """Assign immutable input shards to this worker without a global assignment list.
+
+        Keep request + shard_count fixed across restarts, not the worker topology.
+        The external application fences old workers before reassigning inputs and
+        commits each shard's normal DatasetRangeCheckpoint alongside its own output.
+        This is not the fixed-rank checkpoint file mode of the PyTorch CLI.
+        """
+        if not isinstance(request, DatasetRangeRequest) or type(shard_count) is not int or shard_count <= 0:
+            raise ValueError("Choose an ordered range and a positive input shard count")
+        slot = self.global_slot(worker_id, worker_count)
+        active = min(shard_count, request.stop - request.start)
+        for shard_id in range(slot, active, self.world_size * self.slots):
+            yield shard_id, request.partition(shard_id, shard_count)
 
 
 @dataclass(frozen=True)

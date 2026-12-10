@@ -438,6 +438,40 @@ belongs to one slot, without padding. Empty slots, including an empty
 version, open no Flight stream. This balances row counts, not bytes, tokens,
 or training steps; the application still coordinates synchronous training.
 
+If your loader must resume with a *different* number of processes, choose
+stable logical input shards independently of today's topology. This is an
+alternative for consumer-owned pipelines, not a way to reopen a fixed-rank
+checkpoint directory. In `examples/python/trainer_rank.py`, `RankLayout.input_shards`
+lazily enumerates only the nonempty shards assigned to this worker:
+
+```python
+from trainer_rank import RankLayout
+from pangrova.dataset import DatasetRangeCheckpoint
+from pangrova.dataset_client import iter_dataset_range
+
+layout = RankLayout(rank, world_size, slots_per_rank)
+for shard_id, shard in layout.input_shards(whole_range, shard_count=1024,
+                                          worker_id=local_worker, worker_count=slots_per_rank):
+    # Application-owned storage, keyed by immutable selection + shard id.
+    cursor = load_committed(shard_id, shard) or DatasetRangeCheckpoint.begin(shard)
+    remaining = cursor.remaining_request(shard)
+    if remaining is None:
+        continue
+    with iter_dataset_range(connect, remaining) as batches:
+        for start, stop, batch in batches:
+            after = cursor.advance(start, stop)
+            commit_output_and_cursor(shard_id, batch, cursor, after)
+            cursor = after
+```
+
+Keep the published selection, projection and logical shard count fixed. Stop
+or fence the old workers before redistributing incomplete shards; the example
+does not coordinate concurrent owners. An application transaction must commit
+the output and the exact checkpoint together. A completed shard can then move
+to another worker without opening a Flight read. The overall processing order
+can change; do not infer unchanged training steps or model reproducibility.
+
+
 ```bash
 torchrun --standalone --nproc-per-node=2 examples/python/pytorch_arrow.py \
   --dataset lake.analytics.samples --version 1 \
