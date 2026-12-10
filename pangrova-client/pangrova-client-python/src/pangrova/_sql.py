@@ -39,16 +39,6 @@ def _decimal_literal(value: Decimal) -> str:
     return rendered
 
 
-def _fraction(value) -> str:
-    """The microsecond digits of a temporal value, always written out.
-
-    ``isoformat()`` drops the fraction entirely for a whole second, so the text sent would declare a different
-    width than the ``TIME(6)``/``TIMESTAMP(6)`` column it lands in. Python's temporal values carry microseconds
-    and nothing finer, so six digits are exact rather than a truncation.
-    """
-    return f".{value.microsecond:06d}"
-
-
 def _quoted(value: str) -> str:
     if "\x00" in value:
         raise ValueError("SQL string parameters cannot contain NUL")
@@ -83,11 +73,11 @@ def _literal(value: object) -> str:
     if kind is time:
         if value.utcoffset() is not None:
             raise TypeError("Timezone-aware time parameters are not supported by the current TIME binding")
-        return "TIME " + _quoted(value.strftime("%H:%M:%S") + _fraction(value))
+        return "TIME " + _quoted(value.isoformat(timespec="microseconds"))
     if kind is datetime:
         if value.utcoffset() is not None:
             raise TypeError("Timezone-aware datetime parameters are not supported by the current timestamp binding")
-        return "TIMESTAMP " + _quoted(value.strftime("%Y-%m-%d %H:%M:%S") + _fraction(value))
+        return "TIMESTAMP " + _quoted(value.isoformat(sep=" ", timespec="microseconds"))
     if kind is UUID:
         return "UUID " + _quoted(str(value))
     if kind is bytes:

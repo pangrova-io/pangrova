@@ -11,9 +11,7 @@ use sha2::{Digest, Sha256};
 use tokio::runtime::Runtime;
 
 use crate::{
-    canonical::pangrova::protocol::v2::{
-        LanceReadObjectReceipt, ScanPartitionDetail,
-    },
+    canonical::pangrova::protocol::v2::ScanPartitionDetail,
     exact_object::ExactObject,
     joined_owner::{native_owner::{take_joined_source, LanceCJoinedReadOwner},
         JoinedReadTask, JOINED_RANGE_BYTES},

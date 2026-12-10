@@ -23,6 +23,20 @@ class SqlParameterTest(unittest.TestCase):
                          "SELECT  TIME '12:30:00.000000' ,  TIMESTAMP '2026-01-02 03:04:05.000000' ")
         self.assertEqual(bind_parameters("SELECT ?", [time(12, 30, 0, 123456)]), "SELECT  TIME '12:30:00.123456' ")
 
+    def test_early_year_timestamps_preserve_iso_width_in_scalar_and_array(self):
+        # strftime's year width depends on the platform; canonical SQL needs four year digits.
+        for value, expected in [
+            (datetime(1, 2, 3, 4, 5, 6), "0001-02-03 04:05:06.000000"),
+            (datetime(42, 2, 3, 4, 5, 6, 123456), "0042-02-03 04:05:06.123456"),
+            (datetime(999, 2, 3, 4, 5, 6), "0999-02-03 04:05:06.000000"),
+            (datetime(9999, 12, 31, 23, 59, 59, 999999), "9999-12-31 23:59:59.999999"),
+        ]:
+            with self.subTest(value=value):
+                self.assertEqual(bind_parameters("SELECT ?", [value]), f"SELECT  TIMESTAMP '{expected}' ")
+                self.assertEqual(bind_parameters("SELECT ?", [SqlArray("TIMESTAMP(6)", [value, None])]),
+                                 f"SELECT  ARRAY[CAST(TIMESTAMP '{expected}' AS TIMESTAMP(6)),"
+                                 "CAST(NULL AS TIMESTAMP(6))] ")
+
     def test_explicit_typed_arrays_preserve_cells_empty_null_and_snapshot(self):
         labels = ["lake", None, "river "]
         values = SqlArray("VARCHAR", labels)

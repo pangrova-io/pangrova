@@ -119,10 +119,11 @@ final class WorkerCompactionNativeResources implements NativeSortResources, Auto
         }
         requireActive.run();
         var callbacks = new SortCallbacks(layout, input, output, requireActive);
+        long handle;
         try (var schema = ArrowSchema.allocateNew(allocator)) {
             try {
                 Data.exportSchema(allocator, layout.schema(), null, schema);
-                long handle = nativeCreateSort0(original.toByteArray(), schema.memoryAddress(),
+                handle = nativeCreateSort0(original.toByteArray(), schema.memoryAddress(),
                         spillDirectory.getBytes(java.nio.charset.StandardCharsets.UTF_8),
                         budget, layout, layout.keys().stream().mapToInt(key -> key.ordinal()).toArray(),
                         directions(layout), callbacks);
@@ -135,7 +136,8 @@ final class WorkerCompactionNativeResources implements NativeSortResources, Auto
             }
         }
         try {
-            nativeRunSort0(nativeHandle);
+            // Run borrows the exact created child; only the lifecycle owner accesses its retained handle.
+            nativeRunSort0(handle);
         } catch (RuntimeException | Error failure) {
             try {
                 joinNative();
