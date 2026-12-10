@@ -113,6 +113,13 @@ public final class WorkerCompactionCoordinator {
         var admission = WorkerCompactionRunAdmission.reopen(run);
         admission.requireTable(admittedTable, context.schema(), context.table());
         var anchor = context.coordination().requireExecutionAnchor(run.runId().toString());
+        if (!connector.settlesDurableNoRewrite()) {
+            // A Worker run can prove an empty terminal page durably. Without the format's own
+            // settlement of that page the run could never publish, so the host refuses the
+            // format before planning or issuing any Worker action.
+            throw new IllegalStateException("Original Worker compaction requires a format that settles its"
+                    + " durable no-rewrite terminal: " + connector.getClass().getName());
+        }
         Runnable requireOwned = () -> {
             var current = context.leases().currentHolder("table-maintenance:" + run.tableId())
                     .orElseThrow(() -> new IllegalStateException("Original compaction table lease is absent"));

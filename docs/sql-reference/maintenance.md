@@ -131,6 +131,13 @@ version; the new request must acquire fresh ownership. Issued physical
 work remains unresolved until its own recovery and publication authority
 can establish a terminal disposition.
 
+A durable Worker compaction run is closed by its format, never by a Coordinator-side
+write. When the original plan proves that no group needs a rewrite, the format's own
+compaction authority records the durably issued empty page as the terminal receipt. A
+format that cannot record that terminal is refused before its plan is opened and before
+any Worker action is issued, so its admitted run stays recoverable by a later qualified
+request instead of remaining permanently unsettled.
+
 When COMPACT rewrites a supported Iceberg file, an identity partition field need
 not be present inside the data file. Its value is taken from the selected
 snapshot's partition metadata using Iceberg field IDs, including when the

@@ -73,10 +73,26 @@ public interface CompactionMaintenance {
     CompactionStage.Receipt stage(CompactionStage.Attempt attempt, Runnable requireActive);
 
     /**
+     * True only when this connector owns a durable authority that can settle a proven no-rewrite
+     * run, which is what {@link #completeNoRewrite} does. The Worker-compaction host admits only
+     * connectors that state this, because a run whose format cannot settle its own terminal stays
+     * {@code RUNNING} after its pages are already durable, and no coordinator-side write can
+     * reconstruct the format evidence that terminal requires.
+     *
+     * <p>A connector that publishes its terminal through the snapshot summary alone must report
+     * false and keep its compaction on the path whose host settles the run.</p>
+     */
+    default boolean settlesDurableNoRewrite() {
+        return false;
+    }
+
+    /**
      * Records an independently proven no-rewrite terminal outcome from the exact first and
      * terminal empty page. The host invokes this only after durable page issuance and settlement.
      * Implementations must confirm the original source and immutable no-work receipt, without
      * publishing a replacement snapshot or treating an unavailable connector as no work.
+     *
+     * @throws UnsupportedOperationException always, unless {@link #settlesDurableNoRewrite()} is true
      */
     default void completeNoRewrite(CompactionPlan plan, CompactionPlanPage emptyPage, Runnable requireAuthority) {
         throw new UnsupportedOperationException("Durable no-rewrite completion is unavailable for this connector");

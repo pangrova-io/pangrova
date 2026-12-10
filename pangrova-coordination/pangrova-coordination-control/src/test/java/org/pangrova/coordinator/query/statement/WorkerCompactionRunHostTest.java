@@ -147,6 +147,33 @@ class WorkerCompactionRunHostTest {
     }
 
     @Test
+    void hostRefusesAFormatThatCannotSettleItsOwnDurableNoRewriteTerminal() {
+        try (var fixture = new HostFixture()) {
+            var qualified = target(fixture.history, new AtomicInteger(), true, false);
+            var unsupported = new WorkerCompactionRunHost.Target(qualified.table(), qualified.operation(),
+                    qualified.mode(), qualified.version(), qualified.physical(), qualified.catalog(),
+                    qualified.security(),
+                    target(fixture.history, new AtomicInteger(), false, false).connector(), () -> {});
+            assertThatThrownBy(() -> fixture.host.execute(unsupported))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("settles its durable no-rewrite terminal");
+            var pending = fixture.history.findPendingWorkerCompaction(qualified.table().tableId()).orElseThrow();
+            assertThat(pending.state()).isEqualTo(MaintenanceRunState.RUNNING);
+            // The refusal precedes planning and issuance, so the original run stays recoverable
+            // by a format that can settle its own terminal instead of straining the table lease.
+            var recovered = fixture.host.execute(qualified).orElseThrow();
+            assertThat(recovered.run().runId()).isEqualTo(pending.runId());
+            assertThat(recovered.run().state()).isEqualTo(MaintenanceRunState.SKIPPED);
+            assertThat(recovered.publication()).hasValueSatisfying(publication -> {
+                assertThat(publication.inputFilesReplaced()).isZero();
+                assertThat(publication.outputFilesPublished()).isZero();
+            });
+            assertThat(fixture.history.findPendingWorkerCompaction(qualified.table().tableId())).isEmpty();
+            assertThat(fixture.leases.currentHolder("table-maintenance:" + qualified.table().tableId())).isEmpty();
+        }
+    }
+
+    @Test
     void shutdownDuringAnActiveRetryHandsOriginalAdmissionToRecovery() throws Exception {
         try (var fixture = new HostFixture()) {
             var target = target(fixture.history, new AtomicInteger());
@@ -407,7 +434,13 @@ class WorkerCompactionRunHostTest {
         }
     }
 
-    private static WorkerCompactionRunHost.Target target(TableControlMaintenanceService history, AtomicInteger calls) {
+    private static WorkerCompactionRunHost.Target target(TableControlMaintenanceService history,
+            AtomicInteger calls) {
+        return target(history, calls, true, true);
+    }
+
+    private static WorkerCompactionRunHost.Target target(TableControlMaintenanceService history,
+            AtomicInteger calls, boolean settlesTerminal, boolean failFirstPublication) {
         var now = Instant.now();
         var table = TableControlRecord.builder().tableId(UUID.randomUUID()).name("cat", "db", "table")
                 .format("fixture").ownershipMode(OwnershipMode.MANAGED).state(TableControlState.ACTIVE)
@@ -438,11 +471,22 @@ class WorkerCompactionRunHostTest {
                     }
 
                     @Override
+                    public boolean settlesDurableNoRewrite() {
+                        return settlesTerminal;
+                    }
+
+                    @Override
                     public void completeNoRewrite(CompactionPlan plan, CompactionPlanPage emptyPage,
                             Runnable requireAuthority) {
+                        if (!settlesTerminal) {
+                            throw new UnsupportedOperationException(
+                                    "Durable no-rewrite completion is unavailable for this connector");
+                        }
                         requireAuthority.run();
                         assertThat(emptyPage.groups()).isEmpty();
-                        if (calls.incrementAndGet() == 1) throw new IllegalStateException("metadata unavailable");
+                        if (failFirstPublication && calls.incrementAndGet() == 1) {
+                            throw new IllegalStateException("metadata unavailable");
+                        }
                         var admission = history.requireRun(run.runId());
                         history.finishRun(admission, MaintenanceRunState.SKIPPED, admission.versionBefore(),
                                 Map.of("no_rewrite", "true"));

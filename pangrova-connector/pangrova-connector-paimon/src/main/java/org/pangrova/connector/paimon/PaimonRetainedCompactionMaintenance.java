@@ -174,6 +174,12 @@ final class PaimonRetainedCompactionMaintenance implements CompactionMaintenance
         throw new UnsupportedOperationException("Retained Paimon compaction requires its independently issued Worker");
     }
 
+    /** The retained admission's own authority settles the no-rewrite terminal with the empty page. */
+    @Override
+    public boolean settlesDurableNoRewrite() {
+        return true;
+    }
+
     @Override
     public synchronized void completeNoRewrite(CompactionPlan plan, CompactionPlanPage empty, Runnable checkpoint) {
         requirePlan(plan);
