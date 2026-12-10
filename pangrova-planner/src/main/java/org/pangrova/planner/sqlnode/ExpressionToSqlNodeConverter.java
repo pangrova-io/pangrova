@@ -137,6 +137,8 @@ final class ExpressionToSqlNodeConverter {
                     SqlLiteral.createUuid(((LiteralValue.UuidValue) v).value(), POS)),
             Map.entry(LiteralValue.TimestampValue.class, v ->
                     TemporalLiteralSqlNodes.timestamp((LiteralValue.TimestampValue) v)),
+            Map.entry(LiteralValue.TimestampWithTimeZoneValue.class, v ->
+                    TemporalLiteralSqlNodes.timestampWithTimeZone((LiteralValue.TimestampWithTimeZoneValue) v)),
             Map.entry(LiteralValue.BooleanValue.class,
                     v -> SqlLiteral.createBoolean(((LiteralValue.BooleanValue) v).value(), POS)),
             Map.entry(LiteralValue.IntervalValue.class, v -> convertIntervalLiteral((LiteralValue.IntervalValue) v)),

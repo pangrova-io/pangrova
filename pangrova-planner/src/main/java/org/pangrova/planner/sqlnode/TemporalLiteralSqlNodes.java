@@ -3,13 +3,26 @@ package org.pangrova.planner.sqlnode;
 import org.apache.calcite.sql.SqlLiteral;
 import org.apache.calcite.sql.SqlNode;
 import org.apache.calcite.sql.parser.SqlParserPos;
+import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.calcite.util.DateString;
 import org.apache.calcite.util.TimestampString;
 import org.pangrova.parser.api.ast.LiteralValue;
 import org.pangrova.planner.type.CalciteTimeValues;
 
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeFormatterBuilder;
+import java.time.temporal.ChronoField;
+import java.util.Locale;
+
 /** Converts validated temporal literals without truncating their declared fractional precision. */
 final class TemporalLiteralSqlNodes {
+    private static final DateTimeFormatter INSTANT_FORMAT = new DateTimeFormatterBuilder()
+            .appendPattern("uuuu-MM-dd HH:mm:ss")
+            .appendFraction(ChronoField.NANO_OF_SECOND, 0, 6, true)
+            .toFormatter(Locale.ROOT);
+
     private TemporalLiteralSqlNodes() {}
 
     static SqlNode date(LiteralValue.DateValue literal) {
@@ -33,5 +46,13 @@ final class TemporalLiteralSqlNodes {
             throw new IllegalArgumentException("TIMESTAMP fractional precision exceeds 9");
         }
         return SqlLiteral.createTimestamp(new TimestampString(value), precision, SqlParserPos.ZERO);
+    }
+
+    static SqlNode timestampWithTimeZone(LiteralValue.TimestampWithTimeZoneValue literal) {
+        // A zoned literal states its own offset, so the instant is folded to UTC here: the plan layer
+        // carries TIMESTAMP_WITH_LOCAL_TIME_ZONE as UTC wall-clock text, never as a session-shifted value.
+        LocalDateTime instant = literal.parsedValue().toInstant().atZone(ZoneOffset.UTC).toLocalDateTime();
+        return SqlLiteral.createTimestamp(SqlTypeName.TIMESTAMP_WITH_LOCAL_TIME_ZONE,
+                new TimestampString(INSTANT_FORMAT.format(instant)), literal.precision(), SqlParserPos.ZERO);
     }
 }

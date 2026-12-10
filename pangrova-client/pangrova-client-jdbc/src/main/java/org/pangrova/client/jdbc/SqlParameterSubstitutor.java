@@ -8,9 +8,14 @@ import java.sql.Date;
 import java.sql.SQLException;
 import java.sql.Time;
 import java.sql.Timestamp;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.time.OffsetDateTime;
+import java.time.OffsetTime;
+import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
 import java.time.temporal.ChronoField;
@@ -35,6 +40,11 @@ final class SqlParameterSubstitutor {
     private static final int NANOS_PER_MICROSECOND = 1_000;
     private static final DateTimeFormatter TIME_FORMAT = new DateTimeFormatterBuilder()
             .appendPattern("HH:mm:ss").appendFraction(ChronoField.NANO_OF_SECOND, 0, TIME_PRECISION, true)
+            .toFormatter(Locale.ROOT);
+    /** Renders the instant in the documented canonical spelling, always with a numeric UTC offset. */
+    private static final DateTimeFormatter INSTANT_FORMAT = new DateTimeFormatterBuilder()
+            .appendPattern("yyyy-MM-dd HH:mm:ss").appendFraction(ChronoField.NANO_OF_SECOND, 0, TIME_PRECISION, true)
+            .appendOffset("+HH:MM", "+00:00")
             .toFormatter(Locale.ROOT);
 
     private SqlParameterSubstitutor() {}
@@ -160,7 +170,7 @@ final class SqlParameterSubstitutor {
                 return "DATE '" + Date.valueOf(d.toLocalDate()) + "'";
             }
             if (value instanceof Timestamp ts) {
-                return "TIMESTAMP '" + Timestamp.valueOf(ts.toLocalDateTime()) + "'";
+                return localTimestampLiteral(ts.toLocalDateTime());
             }
             if (value instanceof Time t) {
                 return "TIME '" + TIME_FORMAT.format(t.toLocalTime()) + "'";
@@ -168,16 +178,36 @@ final class SqlParameterSubstitutor {
             if (value instanceof LocalTime time) {
                 return localTimeLiteral(time);
             }
+            if (value instanceof OffsetDateTime zoned) {
+                return instantLiteral(zoned.toInstant());
+            }
+            if (value instanceof ZonedDateTime zoned) {
+                return instantLiteral(zoned.toInstant());
+            }
+            if (value instanceof Instant instant) {
+                return instantLiteral(instant);
+            }
+            if (value instanceof OffsetTime) {
+                // The engine stores time of day without a zone, so a zone-bearing time has no target type
+                // and cannot be projected into SQL text without silently dropping its offset.
+                throw new SQLException("TIME WITH TIME ZONE parameters have no SQL literal form", "07006");
+            }
         } catch (RuntimeException failure) {
             throw new SQLException("Invalid temporal parameter", "07006", failure);
         }
         return null;
     }
 
-    private static String localTimestampLiteral(LocalDateTime timestamp) throws SQLException {
-        if (timestamp.getNano() % NANOS_PER_MICROSECOND != 0) {
-            throw new SQLException("TIMESTAMP exceeds microsecond parameter precision", "22003");
+    private static String instantLiteral(Instant instant) throws SQLException {
+        if (instant.getNano() % NANOS_PER_MICROSECOND != 0) {
+            throw new SQLException("TIMESTAMP WITH TIME ZONE exceeds microsecond parameter precision", "22003");
         }
+        return "TIMESTAMP WITH TIME ZONE '" + INSTANT_FORMAT.format(instant.atOffset(ZoneOffset.UTC)) + "'";
+    }
+
+    private static String localTimestampLiteral(LocalDateTime timestamp) {
+        // Rendered from the value's own fields, never from a caller-overridden toString(), and kept at the
+        // precision the value actually carries: TIMESTAMP defaults to 6 and TIMESTAMP_NS is the 9-digit spelling.
         return "TIMESTAMP '" + Timestamp.valueOf(timestamp) + "'";
     }
 

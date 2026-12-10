@@ -187,6 +187,22 @@ statement's explicit selected session query,
 update, and generic execution methods use the chosen durable revision and
 caller-retained key, not connection-local defaults.
 
+Zone-aware temporals are rendered as the documented
+[`TIMESTAMP WITH TIME ZONE` literal](../../data-types/date-time/literal-only-types.md) in UTC, so
+`setObject(1, OffsetDateTime.now())`, a `ZonedDateTime` and an `Instant` all bind the same instant
+rather than a quoted string. Nanoseconds finer than a microsecond fail with SQLState `22003` instead
+of being rounded, and an `OffsetTime` fails with `07006` because zoned time has no SQL literal form.
+A plain `LocalDateTime` or `java.sql.Timestamp` keeps every fractional digit the value carries, up to
+the precision-9 `TIMESTAMP_NS` spelling; the target column decides the final scale.
+
+`setObject(index, value, targetSqlType)` and its `scaleOrLength` overload admit the declared type
+against the bound value: `0`, `Types.OTHER` and `Types.JAVA_OBJECT` let the driver derive the SQL type
+from the value's class, `NULL` is valid for every type, and a value that cannot render as the declared
+type fails with `07006` rather than reaching the engine as a different type. Types this driver has no
+literal form for, such as `Types.STRUCT` and `Types.SQLXML`, throw
+`SQLFeatureNotSupportedException`. `scaleOrLength` is advisory: column precision and length limits are
+enforced by the Coordinator, which sees the exact literal.
+
 This is client-side parameterization. It does not add server-side prepared
 statements, expand supported connector DML, implement batching or unsupported
 typed conversions, or qualify new connector write paths.
@@ -212,8 +228,9 @@ empty array renders as `CAST(ARRAY[] AS ARRAY(<element>))`.
 Validation happens before submission. An `Array` whose reported base type disagrees with its declared
 element type, a missing element type name, a `null` array, and a Java value of the wrong class each fail
 with SQLState `07006`. A value that cannot be represented in the declared element type — an out-of-range
-integral, a DECIMAL exceeding its declared precision or scale, a non-finite float, or a temporal value
-finer than microseconds — fails with SQLState `22003` instead of being truncated. An unrecognized element
+integral, a DECIMAL exceeding its declared precision or scale, a non-finite float, or a `TIME` finer
+than microseconds — fails with SQLState `22003` instead of being truncated. `TIMESTAMP` elements keep
+their nanoseconds like scalar `TIMESTAMP` parameters. An unrecognized element
 type name raises `SQLFeatureNotSupportedException`. A nullable array column needs an explicit SQL `NULL`
 literal in the statement text because `setArray` requires a non-null `Array`.
 

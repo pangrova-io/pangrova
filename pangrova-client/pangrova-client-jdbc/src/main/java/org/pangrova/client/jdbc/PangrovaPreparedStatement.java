@@ -176,11 +176,13 @@ public final class PangrovaPreparedStatement implements PreparedStatement {
 
     @Override
     public void setObject(int parameterIndex, Object x, int targetSqlType) throws SQLException {
+        JdbcTargetType.requireRenderable(x, targetSqlType);
         bind(parameterIndex, x);
     }
 
     @Override
     public void setObject(int parameterIndex, Object x, int targetSqlType, int scaleOrLength) throws SQLException {
+        JdbcTargetType.requireRenderable(x, targetSqlType);
         bind(parameterIndex, x);
     }
 

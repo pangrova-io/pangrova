@@ -2,6 +2,7 @@ package org.pangrova.parser.api.ast;
 
 import java.math.BigDecimal;
 import java.time.LocalTime;
+import java.time.OffsetDateTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
 import java.time.format.DateTimeParseException;
@@ -110,9 +111,52 @@ public sealed interface LiteralValue {
         }
     }
 
+    /**
+     * A zoned timestamp carries its own offset, so its instant is independent of any session time
+     * zone. Storage is microsecond, therefore at most six fractional digits are admitted.
+     */
     record TimestampWithTimeZoneValue(String value) implements LiteralValue {
+        private static final int MAX_PRECISION = 6;
+        private static final int SEPARATOR_INDEX = 10;
+        private static final DateTimeFormatter FORMAT = new DateTimeFormatterBuilder()
+                .appendPattern("uuuu-MM-dd HH:mm:ss").appendFraction(ChronoField.NANO_OF_SECOND, 0, MAX_PRECISION, true)
+                .appendOffset("+HH:MM", "Z")
+                .toFormatter(Locale.ROOT).withResolverStyle(ResolverStyle.STRICT);
+
         public TimestampWithTimeZoneValue {
             Objects.requireNonNull(value, "timestamp with time zone value must not be null");
+            try {
+                OffsetDateTime.parse(withSpaceSeparator(value), FORMAT);
+            } catch (DateTimeParseException invalid) {
+                throw new IllegalArgumentException("Invalid TIMESTAMP WITH TIME ZONE literal '" + value
+                        + "'; expected 'YYYY-MM-DD HH:MM:SS[.ffffff]+HH:MM' with at most six fractional digits",
+                        invalid);
+            }
+        }
+
+        /** ISO-8601 tooling emits the {@code T} separator; the canonical SQL spelling uses a space. */
+        private static String withSpaceSeparator(String value) {
+            return value.length() > SEPARATOR_INDEX && value.charAt(SEPARATOR_INDEX) == 'T'
+                    ? value.substring(0, SEPARATOR_INDEX) + " " + value.substring(SEPARATOR_INDEX + 1)
+                    : value;
+        }
+
+        /** The instant as written, with its own offset. */
+        public OffsetDateTime parsedValue() {
+            return OffsetDateTime.parse(withSpaceSeparator(value), FORMAT);
+        }
+
+        /** Fractional digits as written; the plan uses it as the declared timestamp precision. */
+        public int precision() {
+            int point = value.indexOf('.');
+            if (point < 0) {
+                return 0;
+            }
+            int end = point + 1;
+            while (end < value.length() && Character.isDigit(value.charAt(end))) {
+                end++;
+            }
+            return end - point - 1;
         }
     }
 }

@@ -180,8 +180,8 @@ final class JdbcArrayParameter {
                         : requireType(value, LocalDate.class);
                 case Types.TIME -> exactTime(value instanceof Time time ? time.toLocalTime()
                         : requireType(value, LocalTime.class));
-                case Types.TIMESTAMP -> exactTimestamp(value instanceof Timestamp timestamp
-                        ? timestamp.toLocalDateTime() : requireType(value, LocalDateTime.class));
+                case Types.TIMESTAMP -> value instanceof Timestamp timestamp
+                        ? timestamp.toLocalDateTime() : requireType(value, LocalDateTime.class);
                 case Types.OTHER -> requireType(value, UUID.class);
                 default -> throw new SQLFeatureNotSupportedException(
                         "Unsupported ARRAY element: " + element.typeName());
@@ -202,11 +202,6 @@ final class JdbcArrayParameter {
         if (value.getNano() % NANOS_PER_MICROSECOND != 0) {
             throw new SQLException("ARRAY temporal value requires exact microsecond precision", "22003");
         }
-        return value;
-    }
-
-    private static LocalDateTime exactTimestamp(LocalDateTime value) throws SQLException {
-        exactTime(value.toLocalTime());
         return value;
     }
 
