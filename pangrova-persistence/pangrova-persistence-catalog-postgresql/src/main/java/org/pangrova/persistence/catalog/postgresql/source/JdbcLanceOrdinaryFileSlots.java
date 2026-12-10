@@ -28,9 +28,13 @@ final class JdbcLanceOrdinaryFileSlots implements LanceOrdinaryFileAuthority.Ses
     record Context(UUID event, UUID controlTable, CatalogObjectMembership.Scope scope) {}
 
     @FunctionalInterface
-    interface Operation<T> { T run(Connection connection) throws SQLException; }
+    interface Operation<T> {
+        T run(Connection connection) throws SQLException;
+    }
 
-    interface Transactions { <T> T run(Operation<T> operation); }
+    interface Transactions {
+        <T> T run(Operation<T> operation);
+    }
 
     private final Issued original;
     private final Context context;
