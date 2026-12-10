@@ -1,6 +1,8 @@
 package org.pangrova.parser.api.ast;
 
 import java.math.BigDecimal;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.OffsetDateTime;
 import java.time.format.DateTimeFormatter;
@@ -41,9 +43,24 @@ public sealed interface LiteralValue {
 
     record NullValue() implements LiteralValue {}
 
+    /** A SQL DATE is a calendar day in canonical zero-padded spelling; the AST is where it stops being text. */
     record DateValue(String value) implements LiteralValue {
+        private static final DateTimeFormatter FORMAT = DateTimeFormatter.ofPattern("uuuu-MM-dd")
+                .withResolverStyle(ResolverStyle.STRICT);
+
         public DateValue {
             Objects.requireNonNull(value, "date literal value must not be null");
+            try {
+                LocalDate.parse(value, FORMAT);
+            } catch (DateTimeParseException invalid) {
+                throw new IllegalArgumentException("Invalid DATE literal '" + value + "'; expected 'YYYY-MM-DD'",
+                        invalid);
+            }
+        }
+
+        /** The calendar day as written. */
+        public LocalDate parsedValue() {
+            return LocalDate.parse(value, FORMAT);
         }
     }
 
@@ -74,9 +91,35 @@ public sealed interface LiteralValue {
         }
     }
 
+    /**
+     * A SQL TIMESTAMP is a wall-clock value carrying at most nine fractional digits: precision 6 is the
+     * ordinary timestamp and precision 9 is the {@code TIMESTAMP_NS} spelling.
+     */
     record TimestampValue(String value) implements LiteralValue {
+        private static final int MAX_PRECISION = 9;
+        private static final DateTimeFormatter FORMAT = new DateTimeFormatterBuilder()
+                .appendPattern("uuuu-MM-dd HH:mm:ss").appendFraction(ChronoField.NANO_OF_SECOND, 0, MAX_PRECISION, true)
+                .toFormatter(Locale.ROOT).withResolverStyle(ResolverStyle.STRICT);
+
         public TimestampValue {
             Objects.requireNonNull(value, "timestamp literal value must not be null");
+            try {
+                LocalDateTime.parse(withSpaceSeparator(value), FORMAT);
+            } catch (DateTimeParseException invalid) {
+                throw new IllegalArgumentException("Invalid TIMESTAMP literal '" + value
+                        + "'; expected 'YYYY-MM-DD HH:MM:SS[.fffffffff]' with at most nine fractional digits",
+                        invalid);
+            }
+        }
+
+        /** The wall-clock value as written. */
+        public LocalDateTime parsedValue() {
+            return LocalDateTime.parse(withSpaceSeparator(value), FORMAT);
+        }
+
+        /** Fractional digits as written; the plan uses it as the declared timestamp precision. */
+        public int precision() {
+            return fractionalDigits(value);
         }
     }
 
@@ -117,7 +160,6 @@ public sealed interface LiteralValue {
      */
     record TimestampWithTimeZoneValue(String value) implements LiteralValue {
         private static final int MAX_PRECISION = 6;
-        private static final int SEPARATOR_INDEX = 10;
         private static final DateTimeFormatter FORMAT = new DateTimeFormatterBuilder()
                 .appendPattern("uuuu-MM-dd HH:mm:ss").appendFraction(ChronoField.NANO_OF_SECOND, 0, MAX_PRECISION, true)
                 .appendOffset("+HH:MM", "Z")
@@ -134,13 +176,6 @@ public sealed interface LiteralValue {
             }
         }
 
-        /** ISO-8601 tooling emits the {@code T} separator; the canonical SQL spelling uses a space. */
-        private static String withSpaceSeparator(String value) {
-            return value.length() > SEPARATOR_INDEX && value.charAt(SEPARATOR_INDEX) == 'T'
-                    ? value.substring(0, SEPARATOR_INDEX) + " " + value.substring(SEPARATOR_INDEX + 1)
-                    : value;
-        }
-
         /** The instant as written, with its own offset. */
         public OffsetDateTime parsedValue() {
             return OffsetDateTime.parse(withSpaceSeparator(value), FORMAT);
@@ -148,15 +183,28 @@ public sealed interface LiteralValue {
 
         /** Fractional digits as written; the plan uses it as the declared timestamp precision. */
         public int precision() {
-            int point = value.indexOf('.');
-            if (point < 0) {
-                return 0;
-            }
-            int end = point + 1;
-            while (end < value.length() && Character.isDigit(value.charAt(end))) {
-                end++;
-            }
-            return end - point - 1;
+            return fractionalDigits(value);
         }
+    }
+
+    /** ISO-8601 tooling emits the {@code T} separator; the canonical SQL spelling uses a space. */
+    private static String withSpaceSeparator(String value) {
+        final int separatorIndex = 10;
+        return value.length() > separatorIndex && value.charAt(separatorIndex) == 'T'
+                ? value.substring(0, separatorIndex) + " " + value.substring(separatorIndex + 1)
+                : value;
+    }
+
+    /** The fractional digits a temporal literal actually writes, which is the precision it declares. */
+    private static int fractionalDigits(String value) {
+        int point = value.indexOf('.');
+        if (point < 0) {
+            return 0;
+        }
+        int end = point + 1;
+        while (end < value.length() && Character.isDigit(value.charAt(end))) {
+            end++;
+        }
+        return end - point - 1;
     }
 }

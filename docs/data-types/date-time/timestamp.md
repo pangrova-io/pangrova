@@ -16,6 +16,11 @@ SELECT TIMESTAMP '2024-01-15 10:30:00' AS ts;
 INSERT INTO logs (created_at) VALUES (TIMESTAMP '2024-06-01 12:00:00.123456');
 ```
 
+The literal text is validated while the statement is parsed: `YYYY-MM-DD HH:MM:SS` with at most nine
+fractional digits, and the ISO `T` separator is accepted in place of the space. Anything else — a
+missing time, a single-digit month, an out-of-range day, or a tenth fractional digit — is a parse
+error that reports the position of the literal rather than failing during planning.
+
 Literal conversion preserves the declared fractional precision, including dates
 before the Unix epoch. The planner encodes Substrait timestamp values as signed
 integers in units of `10^-precision` seconds; the Native Worker converts these to

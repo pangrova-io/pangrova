@@ -527,16 +527,24 @@ class AstExpressionBuilder extends PangrovaSqlBaseVisitor<Object> {
 
     @Override
     public Literal visitDateLiteral(PangrovaSqlParser.DateLiteralContext ctx) {
-        String raw = ctx.STRING_LITERAL().getText();
-        return Literal.ofDate(raw.substring(1, raw.length() - 1));
+        return temporalLiteral(ctx.STRING_LITERAL(), Literal::ofDate);
     }
 
     @Override
     public Literal visitTimeLiteral(PangrovaSqlParser.TimeLiteralContext ctx) {
-        var token = ctx.STRING_LITERAL().getSymbol();
+        return temporalLiteral(ctx.STRING_LITERAL(), Literal::ofTime);
+    }
+
+    /**
+     * A temporal literal is only as valid as the typed value its AST node accepts, so rejected text is
+     * reported against the quoted token instead of surfacing later as an unlocated planner failure.
+     */
+    private Literal temporalLiteral(org.antlr.v4.runtime.tree.TerminalNode literal,
+            java.util.function.Function<String, Literal> factory) {
+        var token = literal.getSymbol();
         String raw = token.getText();
         try {
-            return Literal.ofTime(raw.substring(1, raw.length() - 1));
+            return factory.apply(raw.substring(1, raw.length() - 1));
         } catch (IllegalArgumentException invalid) {
             var location = new SourceLocation(token.getLine(), token.getCharPositionInLine(),
                     token.getTokenIndex(), token.getTokenIndex());
@@ -561,8 +569,7 @@ class AstExpressionBuilder extends PangrovaSqlBaseVisitor<Object> {
 
     @Override
     public Literal visitTimestampLiteral(PangrovaSqlParser.TimestampLiteralContext ctx) {
-        String raw = ctx.STRING_LITERAL().getText();
-        return Literal.ofTimestamp(raw.substring(1, raw.length() - 1));
+        return temporalLiteral(ctx.STRING_LITERAL(), Literal::ofTimestamp);
     }
 
     @Override
@@ -593,8 +600,7 @@ class AstExpressionBuilder extends PangrovaSqlBaseVisitor<Object> {
 
     @Override
     public Literal visitTimestampWithTimeZoneLiteral(PangrovaSqlParser.TimestampWithTimeZoneLiteralContext ctx) {
-        String raw = ctx.STRING_LITERAL().getText();
-        return Literal.ofTimestampWithTimeZone(raw.substring(1, raw.length() - 1));
+        return temporalLiteral(ctx.STRING_LITERAL(), Literal::ofTimestampWithTimeZone);
     }
 
     // ── EXTRACT / SUBSTRING ──

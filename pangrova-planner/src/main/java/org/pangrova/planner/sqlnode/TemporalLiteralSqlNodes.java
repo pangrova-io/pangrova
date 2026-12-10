@@ -18,6 +18,8 @@ import java.util.Locale;
 
 /** Converts validated temporal literals without truncating their declared fractional precision. */
 final class TemporalLiteralSqlNodes {
+    private static final String NANO_DIGITS = "%09d";
+    private static final DateTimeFormatter TIMESTAMP_FORMAT = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss");
     private static final DateTimeFormatter INSTANT_FORMAT = new DateTimeFormatterBuilder()
             .appendPattern("uuuu-MM-dd HH:mm:ss")
             .appendFraction(ChronoField.NANO_OF_SECOND, 0, 6, true)
@@ -26,11 +28,9 @@ final class TemporalLiteralSqlNodes {
     private TemporalLiteralSqlNodes() {}
 
     static SqlNode date(LiteralValue.DateValue literal) {
-        String[] parts = literal.value().split("-");
-        int year = Integer.parseInt(parts[0]);
-        int month = Integer.parseInt(parts[1]);
-        int day = Integer.parseInt(parts[2]);
-        return SqlLiteral.createDate(new DateString(year, month, day), SqlParserPos.ZERO);
+        var day = literal.parsedValue();
+        return SqlLiteral.createDate(new DateString(day.getYear(), day.getMonthValue(), day.getDayOfMonth()),
+                SqlParserPos.ZERO);
     }
 
     static SqlNode time(LiteralValue.TimeValue literal) {
@@ -39,13 +39,15 @@ final class TemporalLiteralSqlNodes {
     }
 
     static SqlNode timestamp(LiteralValue.TimestampValue literal) {
-        String value = literal.value();
-        int decimalPoint = value.indexOf('.');
-        int precision = decimalPoint < 0 ? 0 : value.length() - decimalPoint - 1;
-        if (precision > 9) {
-            throw new IllegalArgumentException("TIMESTAMP fractional precision exceeds 9");
+        LocalDateTime value = literal.parsedValue();
+        int precision = literal.precision();
+        // Rebuilt from the validated value rather than passed through as text: the accepted spelling is
+        // decided once in the AST, and the plan carries exactly the fractional digits the literal wrote.
+        String text = TIMESTAMP_FORMAT.format(value);
+        if (precision > 0) {
+            text = text + "." + String.format(Locale.ROOT, NANO_DIGITS, value.getNano()).substring(0, precision);
         }
-        return SqlLiteral.createTimestamp(new TimestampString(value), precision, SqlParserPos.ZERO);
+        return SqlLiteral.createTimestamp(new TimestampString(text), precision, SqlParserPos.ZERO);
     }
 
     static SqlNode timestampWithTimeZone(LiteralValue.TimestampWithTimeZoneValue literal) {
