@@ -9,6 +9,7 @@ import org.pangrova.generation.api.enums.GenerationGraphPurpose;
 import org.pangrova.generation.api.graph.GenerationStageGraph;
 import org.pangrova.generation.api.graph.GenerationStageGraph.StagePlan;
 import org.pangrova.generation.api.output.GenerationOutput;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.generation.api.enums.GenerationOutputScope;
 import org.pangrova.generation.api.enums.GenerationPageKind;
@@ -207,7 +208,7 @@ final class GenerationPublicationOutputValidator {
                         var proof = schema.orElseThrow();
                         boolean selected = graph.isRepresentativeOutputPage(evidence.stageId(), evidence.partitionId());
                         cohort.requireWireSchemaSource(proof, selected);
-                        if ((wireDigest != null && !wireDigest.equals(proof.sha256()))
+                        if ((wireDigest != null && !Sha256Digests.equalSha256(wireDigest, proof.sha256()))
                                 || (selected && representative)) {
                             throw new IllegalStateException("Ordered pages disagree on their physical Arrow schema");
                         }
