@@ -165,8 +165,8 @@ public final class IcebergCompactionDataStage implements AutoCloseable {
                 IcebergCompactionOutputPolicy.configuredFormat(table),
                 IcebergRollingDataFiles.OutputBudget.limited(limits.maxOutputFiles(), limits.maxOutputBytes(), active));
         try {
-            resources.sort(sortedRows.layout(), sortedRows::next, batch -> sortedRows.consume(batch, output::write),
-                    active);
+            resources.sort(sortedRows.layout(), sortedRows::next,
+                    batch -> sortedRows.consume(batch, output::writeSorted), active);
             sortedRows.requireComplete();
             // Only a successfully joined Native call may release the SDK input.
             sortedRows.close();

@@ -289,13 +289,18 @@ public final class WorkerCompactionTaskBackend implements WorkerExecutedTaskBack
          * outside this monitor so a provider cannot block Worker state transitions.</p>
          */
         private void cancel() {
-            var lease = claimCancellation();
-            if (lease != null) {
-                lease.cancel();
+            var target = claimCancellation();
+            if (target == null) return;
+            try {
+                if (target.lease() != null) target.lease().cancel();
+            } finally {
+                interruptOriginalRunner(target.runner());
             }
         }
 
-        private synchronized CompactionWorkerResources.Lease claimCancellation() {
+        private record CancellationTarget(Thread runner, CompactionWorkerResources.Lease lease) {}
+
+        private synchronized CancellationTarget claimCancellation() {
             if (status != null) return null;
             cancelled = true;
             if (runner == null) {
@@ -311,8 +316,12 @@ public final class WorkerCompactionTaskBackend implements WorkerExecutedTaskBack
                 publishIfJoined();
                 return null;
             }
-            runner.interrupt();
-            return activeLease;
+            return new CancellationTarget(runner, activeLease);
+        }
+
+        private synchronized void interruptOriginalRunner(Thread original) {
+            // The same executor thread may already have retired this invocation.
+            if (runner == original) original.interrupt();
         }
 
         private void requireActive() {

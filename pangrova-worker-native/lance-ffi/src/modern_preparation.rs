@@ -1642,6 +1642,17 @@ mod tests {
             };
             let plan = source.plan_ordinary_compaction(&options).await.unwrap();
             assert!(plan.task_count() > 1);
+            let original_descriptor = plan.descriptor().clone();
+            assert_eq!(original_descriptor.source_version, deleted.version);
+            assert_eq!(original_descriptor.source_manifest_sha256.as_slice(),
+                deleted.manifest_sha256.as_ref().unwrap().digest.as_slice());
+            assert_eq!(original_descriptor.groups.len(), plan.task_count());
+            for ordinal in 0..plan.task_count() {
+                let group = &original_descriptor.groups[ordinal];
+                assert_eq!(group.ordinal, ordinal as u64);
+                assert!(group.input_files > 0 && group.input_bytes > 0 && group.physical_rows > 0);
+                assert!(original_descriptor.group_reference(ordinal).unwrap().len() < 256);
+            }
             let mut stages = Vec::new();
             for ordinal in 0..plan.task_count() {
                 stages.push(source.stage_ordinary_compaction(&plan, ordinal, uuid::Uuid::new_v4(),
@@ -1688,7 +1699,7 @@ mod tests {
             drop(plan);
             drop(source);
             let source = opened(&fixture, &deleted, &base).await;
-            let plan = source.plan_ordinary_compaction(&options).await.unwrap();
+            let plan = source.reopen_ordinary_compaction_plan(&options, &original_descriptor).await.unwrap();
             assert_eq!(plan.task_count(), receipts.len());
             let durable_receipts = receipts.clone();
             let metadata = MetadataReadBudget::new(BUDGET as u64);
@@ -1723,7 +1734,7 @@ mod tests {
             drop(plan);
             drop(source);
             let observer = opened(&fixture, &deleted, &base).await;
-            let observed_plan = observer.plan_ordinary_compaction(&options).await.unwrap();
+            let observed_plan = observer.reopen_ordinary_compaction_plan(&options, &original_descriptor).await.unwrap();
             let metadata = MetadataReadBudget::new(BUDGET as u64);
             let mut observed_stages = Vec::new();
             for receipt in durable_receipts {

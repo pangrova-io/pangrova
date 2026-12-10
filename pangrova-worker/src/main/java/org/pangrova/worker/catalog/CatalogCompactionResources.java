@@ -97,6 +97,9 @@ public final class CatalogCompactionResources<A, S extends CompactionCatalogForm
         private final ConnectorServiceLease<S> service;
         private final WorkerCatalogRegistry.DeclarationLease declaration;
         private final Lease physical;
+        private final java.util.concurrent.locks.ReentrantLock retirement =
+                new java.util.concurrent.locks.ReentrantLock();
+        private boolean retiring;
         private boolean closed;
 
         private StageLease(ConnectorServiceLease<S> service, WorkerCatalogRegistry.DeclarationLease declaration,
@@ -113,13 +116,20 @@ public final class CatalogCompactionResources<A, S extends CompactionCatalogForm
             });
         }
 
-        /** Reaches the provider stage while the plugin owner is still held; a joined lease has nothing left to stop. */
-        @Override public synchronized void cancel() {
-            if (closed) return;
-            service.call(format -> {
-                physical.cancel();
-                return null;
-            });
+        /** Reaches the provider under the original plugin owner, without waiting on its physical retirement. */
+        @Override public void cancel() {
+            // The Worker retires the lease only after its running stage has returned.
+            // A concurrent retirement therefore has no running stage left to cancel.
+            if (!retirement.tryLock()) return;
+            try {
+                if (retiring || closed) return;
+                service.call(format -> {
+                    physical.cancel();
+                    return null;
+                });
+            } finally {
+                retirement.unlock();
+            }
         }
 
         @Override public CompactionStage.Receipt stage(CompactionStage.Attempt attempt, Runnable requireActive) {
@@ -137,12 +147,18 @@ public final class CatalogCompactionResources<A, S extends CompactionCatalogForm
             return service.call(format -> physical.stage(attempt, checkpoint, resources));
         }
 
-        @Override public synchronized void close() {
-            if (closed) return;
-            // Do not drop the loader or catalog ownership if the physical resource has not joined.
-            service.closeAfter(physical::close);
-            declaration.close();
-            closed = true;
+        @Override public void close() {
+            retirement.lock();
+            try {
+                if (closed) return;
+                retiring = true;
+                // Do not drop the loader or catalog ownership if the physical resource has not joined.
+                service.closeAfter(physical::close);
+                declaration.close();
+                closed = true;
+            } finally {
+                retirement.unlock();
+            }
         }
     }
 }

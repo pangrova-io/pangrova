@@ -26,6 +26,7 @@ import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.CancellationException;
 import java.util.function.Supplier;
 
 /**
@@ -43,7 +44,8 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
     private final Supplier<ObjectStoreAccessorProvider> stores;
     private final TableSchema schema;
     private boolean closed;
-    private PhysicalStage physicalStage;
+    private volatile PhysicalStage physicalStage;
+    private volatile boolean cancellationRequested;
 
     private PaimonRetainedCompactionPlanning(PaimonCompactionAuthority.OriginalSource source,
             PaimonCompactionAuthority.Recorded recorded, PaimonCatalogAppendSession.AcceptedInput input,
@@ -80,10 +82,12 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
         private boolean begun;
         private ObjectStoreAccessorProvider provider;
         private PaimonCatalogAppendSession.AcceptedInput input;
-        private PaimonRetainedCompactionPlanning session;
+        private volatile PaimonRetainedCompactionPlanning session;
+        private volatile boolean cancellationRequested;
 
         /** Cancels the stage the owned session opened so a Worker cancellation reaches the SDK. */
         void requestCancellation() {
+            cancellationRequested = true;
             var current = session;
             if (current != null) {
                 current.requestCancellation();
@@ -120,6 +124,7 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
             var recorded = source.recorded();
             if (begun) throw new IllegalStateException("Original Paimon opening already started");
             begun = true;
+            if (cancellationRequested) throw new CancellationException("Paimon opening cancellation requested");
             checkpoint.run();
             source.requireActive();
             var admission = recorded.admission();
@@ -140,6 +145,7 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
             session = new PaimonRetainedCompactionPlanning(source, recorded, input,
                     new PaimonCompactionMaintenance(table, groupBudget, admission), location, stores, bound.schema());
             input = null; // The session owns the complete accepted input.
+            if (cancellationRequested) session.requestCancellation();
             return session;
         }
 
@@ -204,6 +210,7 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
             throw new IllegalArgumentException("Paimon compaction stage differs from its original Worker attempt");
         }
         Runnable active = () -> {
+            requireNotCancelled();
             checkpoint.run();
             reservations.requireActive();
         };
@@ -230,6 +237,7 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
             var table = FileStoreTableFactory.create(io, new Path(publication.root().scope().tableRoot()), schema,
                     PaimonCatalogAppendSession.environment(input.loader(), null));
             physicalStage.sdk = maintenance.openRetainedStage(table, attempt, spill, active);
+            if (cancellationRequested) physicalStage.requestCancellation();
             var executed = physicalStage.sdk.execute(active);
             physicalStage.closeSdk();
             active.run();
@@ -263,10 +271,12 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
      * interrupted thread never joins, so the stage has to learn the request itself. No drain is claimed:
      * the caller still joins the stage through the lease.</p>
      */
-    synchronized void requestCancellation() {
-        if (physicalStage != null) {
-            physicalStage.requestCancellation();
-        }
+    void requestCancellation() {
+        // The stage itself holds the session monitor during ordinary SDK work.
+        // Publish the stop request without waiting for that work to return.
+        cancellationRequested = true;
+        var current = physicalStage;
+        if (current != null) current.requestCancellation();
     }
 
     private void closePhysicalStage() throws IOException {
@@ -280,7 +290,7 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
     private final class PhysicalStage implements AutoCloseable {
         private ObjectStoreAccessorProvider provider;
         private PaimonSharedObjectFileIO io;
-        private PaimonAppendCompactionStage sdk;
+        private volatile PaimonAppendCompactionStage sdk;
 
         PhysicalStage(ObjectStoreAccessorProvider provider) { this.provider = provider; }
 
@@ -476,7 +486,12 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
         return List.copyOf(receipts);
     }
 
+    private void requireNotCancelled() {
+        if (cancellationRequested) throw new CancellationException("Paimon retained stage cancellation requested");
+    }
+
     private void requireActive(Runnable checkpoint) {
+        requireNotCancelled();
         if (closed) throw new IllegalStateException("Paimon retained planning session is closed");
         checkpoint.run();
         source.requireActive();

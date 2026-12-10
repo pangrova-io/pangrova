@@ -56,6 +56,28 @@ class FileMultipartSessionsTest {
     }
 
     @Test
+    void ordinaryClosePreservesCallerInterruptAndDoesNotRetireFreshUpload() throws Exception {
+        var now = new AtomicLong(1_000L);
+        try (FileSpaceFileResource clocked = clocked(now)) {
+            var fresh = clocked.beginMultipart(writeGrant(EXPIRY), null);
+            var outcome = new java.util.concurrent.CompletableFuture<Boolean>();
+            var closer = new Thread(() -> {
+                Thread.currentThread().interrupt();
+                try {
+                    clocked.close();
+                    outcome.complete(Thread.currentThread().isInterrupted());
+                } catch (RuntimeException failure) {
+                    outcome.completeExceptionally(failure);
+                }
+            });
+            closer.start();
+            assertThat(outcome.get(10, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            closer.join();
+            assertThat(root.resolve(".pangrova-multipart").resolve(fresh.uploadId())).exists();
+        }
+    }
+
+    @Test
     void failedExpiredCleanupRetainsOwnershipForRetry() throws IOException {
         AtomicLong now = new AtomicLong(1_000L);
         try (FileSpaceFileResource origin = clocked(now)) {

@@ -208,6 +208,9 @@ pub(crate) struct SnapshotReadSession {
 mod row_delete;
 
 #[cfg(feature = "official-candidate")]
+#[path = "modern/ordinary_compaction_descriptor.rs"]
+mod ordinary_compaction_descriptor;
+#[cfg(feature = "official-candidate")]
 #[path = "modern/ordinary_compaction.rs"]
 pub(crate) mod ordinary_compaction;
 #[cfg(feature = "official-candidate")]

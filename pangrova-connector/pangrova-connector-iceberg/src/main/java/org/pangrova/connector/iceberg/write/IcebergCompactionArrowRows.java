@@ -10,7 +10,6 @@ import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.NullOrder;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.SortDirection;
-import org.apache.iceberg.SortKey;
 import org.apache.iceberg.StructLike;
 import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.Table;
@@ -36,7 +35,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
-import java.util.function.Consumer;
+import java.util.function.ObjLongConsumer;
 
 /**
  * One original SDK whole-file sequence and its exact private Arrow sort layout.
@@ -53,9 +52,7 @@ final class IcebergCompactionArrowRows implements AutoCloseable {
     private final Schema schema;
     private final List<FileScanTask> tasks;
     private final Runnable active;
-    private final InternalRecordWrapper internal;
-    private final boolean nestedKeys;
-    private final SortKey projection;
+    private final IcebergCompactionSortProjection projection;
     private final List<Type> types;
     private final List<Type> keyTypes;
     private final NativeSortLayout layout;
@@ -73,12 +70,7 @@ final class IcebergCompactionArrowRows implements AutoCloseable {
         this.schema = table.schema();
         this.tasks = List.copyOf(tasks);
         this.active = active;
-        SortOrder.checkCompatibility(order, schema);
-        this.internal = new InternalRecordWrapper(schema.asStruct());
-        var topFields = schema.columns().stream().map(Types.NestedField::fieldId)
-                .collect(java.util.stream.Collectors.toSet());
-        this.nestedKeys = order.fields().stream().anyMatch(sort -> !topFields.contains(sort.sourceId()));
-        this.projection = new SortKey(schema, order);
+        this.projection = new IcebergCompactionSortProjection(schema, order);
         this.types = schema.columns().stream().map(Types.NestedField::type).toList();
         var fields = new ArrayList<Field>();
         for (int i = 0; i < types.size(); i++) {
@@ -298,25 +290,17 @@ final class IcebergCompactionArrowRows implements AutoCloseable {
     private Pending encode(Record row) {
         Object[] values = new Object[layout.schema().getFields().size()];
         var budget = new RowBudget(rowBytes, layout.maxBatchBytes());
-        // The SDK captures nested wrappers in its converters. Scope those to
-        // this row when a key actually traverses a nested struct, rather than
-        // retaining a prior nested row inside a cached converter.
-        var keyRow = nestedKeys ? new InternalRecordWrapper(schema.asStruct()) : internal;
-        try {
-            projection.wrap(keyRow.wrap(row));
+        return projection.withRow(row, (keyRow, keys) -> {
             for (int i = 0; i < types.size(); i++) {
                 var type = types.get(i);
                 values[i] = type.isStructType() ? wireGeneric(type, row.get(i), budget)
                         : wireValue(type, keyRow.get(i, Object.class), false, budget);
             }
             for (int i = 0; i < keyTypes.size(); i++) {
-                values[types.size() + i] = wireValue(keyTypes.get(i), projection.get(i, Object.class), true, budget);
+                values[types.size() + i] = wireValue(keyTypes.get(i), keys.get(i, Object.class), true, budget);
             }
             return new Pending(values, budget.bytes);
-        } finally {
-            for (int i = 0; i < keyTypes.size(); i++) projection.set(i, null);
-            keyRow.wrap(null);
-        }
+        });
     }
 
     private Object wireValue(Type type, Object value, boolean key, RowBudget budget) {
@@ -381,7 +365,7 @@ final class IcebergCompactionArrowRows implements AutoCloseable {
     }
 
     /** Decodes sorted batches synchronously into the existing official rolling writer. */
-    synchronized void consume(VectorSchemaRoot batch, Consumer<Record> output) {
+    synchronized void consume(VectorSchemaRoot batch, ObjLongConsumer<Record> output) {
         requireLayout(batch);
         active.run();
         if (batch.getRowCount() <= 0 || batch.getRowCount() > layout.maxBatchRows()
@@ -399,7 +383,7 @@ final class IcebergCompactionArrowRows implements AutoCloseable {
                 for (int col = 0; col < types.size(); col++) {
                     result.set(col, sdkValue(types.get(col), view.value(row, col)));
                 }
-                output.accept(result);
+                output.accept(result, ordinal);
                 outputRows = Math.incrementExact(outputRows);
             }
         } catch (IOException impossible) {

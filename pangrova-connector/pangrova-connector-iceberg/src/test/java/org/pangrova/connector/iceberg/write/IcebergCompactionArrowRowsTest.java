@@ -9,6 +9,7 @@ import org.apache.iceberg.NullOrder;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.SortOrderComparators;
+import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.catalog.Namespace;
@@ -25,6 +26,7 @@ import org.apache.iceberg.orc.ORC;
 import org.apache.iceberg.parquet.Parquet;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.pangrova.batch.arrow.ArrowValueWriter;
@@ -52,6 +54,7 @@ import java.util.Map;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Independent SDK source and sink evidence; the actual Native sorter is tested in its own Worker suite. */
 class IcebergCompactionArrowRowsTest {
@@ -147,6 +150,22 @@ class IcebergCompactionArrowRowsTest {
         }
     }
 
+    @Test
+    void equalSdkKeysKeepOriginalPhysicalOrdinalWhileChangedKeysMayStartEarlier() {
+        var schema = new Schema(Types.NestedField.required(1, "key", Types.StringType.get()));
+        var order = SortOrder.builderFor(schema).asc("key", NullOrder.NULLS_LAST).build();
+        var guard = new IcebergCompactionSortKeys(schema, order);
+        var row = GenericRecord.create(schema);
+        row.setField("key", "山");
+        guard.requireNext(row, 2);
+        guard.requireNext(row, 9);
+        row.setField("key", "海");
+        guard.requireNext(row, 1);
+        guard.requireNext(row, 7);
+        assertThatThrownBy(() -> guard.requireNext(row, 6))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("equal keys");
+    }
+
     private static List<List<Object>> collectWire(IcebergCompactionArrowRows transfer, RootAllocator allocator)
             throws IOException {
         var layout = transfer.layout();
@@ -190,7 +209,7 @@ class IcebergCompactionArrowRowsTest {
                     }
                 }
                 batch.setRowCount(rows);
-                transfer.consume(batch, sink::write);
+                transfer.consume(batch, sink::writeSorted);
             }
             assertThat(allocator.getAllocatedMemory()).isZero();
         }

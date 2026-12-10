@@ -3,9 +3,7 @@ package org.pangrova.connector.iceberg.write;
 import org.apache.iceberg.NullOrder;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.SortDirection;
-import org.apache.iceberg.SortKey;
 import org.apache.iceberg.SortOrder;
-import org.apache.iceberg.data.InternalRecordWrapper;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.types.Comparators;
 import org.apache.iceberg.util.ByteBuffers;
@@ -21,16 +19,14 @@ import java.util.List;
  * preceding key is detached from SDK reader buffers.
  */
 final class IcebergCompactionSortKeys {
-    private final SortKey projection;
-    private final InternalRecordWrapper internal;
+    private final IcebergCompactionSortProjection projection;
     private final List<Comparator<Object>> comparators;
     private final Object[] previous;
     private boolean seen;
+    private long previousOrdinal = -1;
 
     IcebergCompactionSortKeys(Schema schema, SortOrder order) {
-        SortOrder.checkCompatibility(order, schema);
-        this.projection = new SortKey(schema, order);
-        this.internal = new InternalRecordWrapper(schema.asStruct());
+        this.projection = new IcebergCompactionSortProjection(schema, order);
         var keys = new ArrayList<Comparator<Object>>(order.fields().size());
         for (var field : order.fields()) {
             var type = field.transform().getResultType(schema.findType(field.sourceId()));
@@ -45,28 +41,36 @@ final class IcebergCompactionSortKeys {
     }
 
     void requireNext(Record row) {
-        try {
-            projection.wrap(internal.wrap(row));
+        requireNext(row, -1);
+    }
+
+    void requireNext(Record row, long ordinal) {
+        if (ordinal < -1) throw new IllegalArgumentException("Invalid original physical ordinal");
+        projection.withRow(row, (internal, keys) -> {
             if (seen) {
+                boolean tie = true;
                 for (int i = 0; i < previous.length; i++) {
-                    int result = comparators.get(i).compare(previous[i], projection.get(i, Object.class));
+                    int result = comparators.get(i).compare(previous[i], keys.get(i, Object.class));
                     if (result > 0) {
                         throw new IllegalStateException(
                                 "Iceberg compaction output differs from its declared sort order");
                     }
-                    if (result < 0) break;
+                    if (result < 0) {
+                        tie = false;
+                        break;
+                    }
+                }
+                if (tie && ordinal >= 0 && previousOrdinal >= ordinal) {
+                    throw new IllegalStateException("Iceberg Native output changed the original order of equal keys");
                 }
             }
             for (int i = 0; i < previous.length; i++) {
-                previous[i] = detach(projection.get(i, Object.class));
+                previous[i] = detach(keys.get(i, Object.class));
             }
+            previousOrdinal = ordinal;
             seen = true;
-        } finally {
-            for (int i = 0; i < previous.length; i++) {
-                projection.set(i, null);
-            }
-            internal.wrap(null);
-        }
+            return null;
+        });
     }
 
     /** Iceberg primitive keys are immutable except potentially borrowed strings and binary buffers. */

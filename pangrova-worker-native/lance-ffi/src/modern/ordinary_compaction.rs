@@ -3,6 +3,8 @@
 //! generated data writes. The official SDK plans, executes and builds the
 //! single-version rewrite. No provider mutation, publication or GC occurs.
 use super::*;
+use super::ordinary_compaction_descriptor::{hash_frame, DescriptorBuilder, OriginalGroupFacts};
+pub(crate) use super::ordinary_compaction_descriptor::OrdinaryCompactionDescriptor;
 use std::path::Path as FsPath;
 use async_trait::async_trait;
 use futures::{stream::{self, BoxStream}, StreamExt};
@@ -38,10 +40,12 @@ pub(crate) struct OrdinaryCompactionPlan {
     authority: SnapshotAuthority,
     source_hash: [u8; 32],
     sdk: CompactionPlan,
+    descriptor: OrdinaryCompactionDescriptor,
 }
 
 impl OrdinaryCompactionPlan {
     pub(crate) fn task_count(&self) -> usize { self.sdk.num_tasks() }
+    pub(crate) fn descriptor(&self) -> &OrdinaryCompactionDescriptor { &self.descriptor }
 }
 
 /// Exact locally closed output. This is not a destination/provider receipt.
@@ -64,7 +68,7 @@ impl OrdinaryRewriteObject {
 
 /// One original planned task and the actual outputs owned by its isolated stage.
 pub(crate) struct OrdinaryRewriteStage {
-    source_hash: [u8; 32],
+    stage_anchor: [u8; 32],
     ordinal: usize,
     attempt: uuid::Uuid,
     result: RewriteResult,
@@ -80,9 +84,10 @@ impl OrdinaryRewriteStage {
 
     /// One official SDK transaction protobuf as an immutable stage result, NOT
     /// a published transaction. The original maintenance attempt owns the
-    /// result file and all data files in its existing physical receipt journal.
+    /// result file and all data files in its existing physical receipt journal;
+    /// its tag is the original exact plan/group anchor.
     pub(crate) fn freeze_result(&self, metadata_budget: u64) -> Result<Vec<u8>> {
-        let metadata = stage_transaction(self.result.read_version, self.attempt, self.source_hash,
+        let metadata = stage_transaction(self.result.read_version, self.attempt, self.stage_anchor,
             &self.result.original_fragments, &self.result.new_fragments);
         let proto = pb::Transaction::try_from(&metadata)?;
         let size = proto.encoded_len() as u64;
@@ -114,6 +119,7 @@ impl OrdinaryRewriteStage {
 pub(crate) struct ReopenedOrdinaryRewriteStage {
     authority: SnapshotAuthority,
     source_hash: [u8; 32],
+    plan_sha256: [u8; 32],
     ordinal: usize,
     attempt: uuid::Uuid,
     group: RewriteGroup,
@@ -158,13 +164,13 @@ pub(crate) fn ordinary_rewrite_result_relative(attempt: uuid::Uuid) -> String {
     format!("_pangrova/maintenance/{}.rewrite", attempt.hyphenated())
 }
 
-fn stage_transaction(version: u64, attempt: uuid::Uuid, source_sha: [u8; 32],
+fn stage_transaction(version: u64, attempt: uuid::Uuid, original_stage: [u8; 32],
         old: &[Fragment], new: &[Fragment]) -> Transaction {
     TransactionBuilder::new(version, Operation::Rewrite {
         groups: vec![RewriteGroup { old_fragments: old.to_vec(), new_fragments: new.to_vec() }],
         rewritten_indices: vec![], frag_reuse_index: None,
     }).uuid(attempt.hyphenated().to_string())
-        .tag(Some(crate::write_identity::hex_digest(&source_sha)))
+        .tag(Some(crate::write_identity::hex_digest(&original_stage)))
         .build()
 }
 
@@ -279,7 +285,8 @@ fn require_options(options: &CompactionOptions, row_budget: u64, memory_budget: 
         .and_then(|(io, cache)| io.checked_add(cache));
     if options.scope != CompactionScope::RewriteFragments
         || options.compaction_mode != Some(CompactionMode::Reencode)
-        || !options.materialize_deletions || options.defer_index_remap
+        || !options.materialize_deletions || !options.materialize_deletions_threshold.is_finite()
+        || options.defer_index_remap
         || options.max_data_files_per_fragment.is_some() || options.transaction_properties.is_some()
         || options.num_threads != Some(1)
         || !bounded_rows(options.target_rows_per_fragment)
@@ -402,24 +409,44 @@ impl SnapshotReadSession {
         if sdk.read_version() != self.manifest.version {
             return Err(invalid("SDK plan differs from its accepted source version"));
         }
+        let mut descriptor = DescriptorBuilder::new(self.manifest.version, self.manifest_sha256,
+            self.membership.id(), sdk.options(), self.metadata_budget)?;
         let mut selected = HashSet::new();
         for task in sdk.compaction_tasks() {
-            self.require_planned_rewrite(&task)?;
+            let facts = self.require_planned_rewrite(&task)?;
+            descriptor.push(&task, facts)?;
             for fragment in &task.task.fragments {
                 if !selected.insert(fragment.id) { return Err(invalid("Repeated SDK rewrite source")); }
             }
         }
         Ok(OrdinaryCompactionPlan {
             authority: self.objects.authority.clone(), source_hash: self.manifest_sha256, sdk,
+            descriptor: descriptor.finish(),
         })
     }
 
-    fn require_planned_rewrite(&self, task: &CompactionTask) -> Result<()> {
+    /// A new SDK admission alone does not replace the original durable plan.
+    /// Reproduce exact options/tasks and receipt facts under the pinned SDK.
+    pub(crate) async fn reopen_ordinary_compaction_plan(&self, options: &CompactionOptions,
+            original: &OrdinaryCompactionDescriptor) -> Result<OrdinaryCompactionPlan> {
+        let candidate = self.plan_ordinary_compaction(options).await?;
+        if candidate.descriptor() != original {
+            return Err(invalid("Reopened ordinary SDK plan differs from its original immutable descriptor"));
+        }
+        Ok(candidate)
+    }
+
+    fn require_planned_rewrite(&self, task: &CompactionTask) -> Result<OriginalGroupFacts> {
         if task.read_version != self.manifest.version
             || task.task.kind != CompactionTaskKind::RewriteFragments || task.task.fragments.is_empty()
             || task.task.output_clustering_id.is_some() || !task.task.output_metadata.is_empty() {
             return Err(invalid("SDK plan is not an original ordinary rewrite group"));
         }
+        let mut inventory = Sha256::new();
+        inventory.update(b"pangrova.lance.ordinary-input-inventory.v1\0");
+        inventory.update(self.manifest.version.to_be_bytes());
+        inventory.update(self.manifest_sha256);
+        hash_frame(&mut inventory, self.membership.id().as_bytes());
         let mut rows = 0u64;
         let mut bytes = 0u64;
         let mut files = HashSet::new();
@@ -428,6 +455,8 @@ impl SnapshotReadSession {
             if !ids.insert(fragment.id) || !self.manifest.fragments.iter().any(|original| original == fragment) {
                 return Err(invalid("SDK rewrite group differs from original fragment metadata"));
             }
+            inventory.update(fragment.id.to_be_bytes());
+            inventory.update((fragment.files.len() as u64).to_be_bytes());
             rows = rows.checked_add(fragment.physical_rows
                 .ok_or_else(|| invalid("Rewrite lacks physical row count"))? as u64)
                 .ok_or_else(|| invalid("Rewrite input row count overflow"))?;
@@ -436,12 +465,37 @@ impl SnapshotReadSession {
                 if !files.insert(object.location().clone()) {
                     return Err(invalid("Rewrite input carrier was selected twice"));
                 }
+                let original = object.original_metadata();
+                hash_frame(&mut inventory, object.location().as_ref().as_bytes());
+                inventory.update(object.size().to_be_bytes());
+                if let Some(version) = original.version.as_ref() {
+                    hash_frame(&mut inventory, b"provider-version");
+                    hash_frame(&mut inventory, version.as_bytes());
+                } else {
+                    // The existing local SDK fixture may have only an exact
+                    // ETag observation. It is not a production version/hash.
+                    hash_frame(&mut inventory, b"local-observation");
+                    hash_frame(&mut inventory, original.e_tag.as_ref()
+                        .ok_or_else(|| invalid("Original file lacks its exact observation"))?.as_bytes());
+                }
                 bytes = bytes.checked_add(object.size()).ok_or_else(|| invalid("Rewrite input byte overflow"))?;
             }
         }
         if rows > self.row_budget || bytes > task.options.max_source_bytes.unwrap_or(0)
             || task.task.fragments.len() > task.options.max_source_fragments.unwrap_or(0) {
             return Err(invalid("Rewrite group exceeds original input grant"));
+        }
+        Ok(OriginalGroupFacts { inventory_sha256: inventory.finalize().into(),
+            files: files.len() as u64, bytes, rows })
+    }
+
+    fn require_original_group(&self, plan: &OrdinaryCompactionPlan, ordinal: usize, task: &CompactionTask)
+            -> Result<()> {
+        let facts = self.require_planned_rewrite(task)?;
+        let group = plan.descriptor.groups.get(ordinal).ok_or_else(|| invalid("Absent original plan descriptor"))?;
+        if group.ordinal != ordinal as u64 || group.input_inventory_sha256 != facts.inventory_sha256
+            || group.input_files != facts.files || group.input_bytes != facts.bytes || group.physical_rows != facts.rows {
+            return Err(invalid("Original SDK group differs from its exact retained physical selection"));
         }
         Ok(())
     }
@@ -455,7 +509,7 @@ impl SnapshotReadSession {
             return Err(invalid("Rewrite requires its original plan and allocated attempt limits"));
         }
         let task = plan.sdk.compaction_tasks().nth(ordinal).ok_or_else(|| invalid("Absent planned rewrite task"))?;
-        self.require_planned_rewrite(&task)?;
+        self.require_original_group(plan, ordinal, &task)?;
         if task.options.max_bytes_per_file.unwrap_or(0) as u64 > output_bytes {
             return Err(invalid("Rewrite output bound is below its original planned file limit"));
         }
@@ -525,7 +579,7 @@ impl SnapshotReadSession {
             });
         }
         Ok(OrdinaryRewriteStage {
-            source_hash: self.manifest_sha256, ordinal, attempt, result, outputs, owner: output,
+            stage_anchor: plan.descriptor.stage_anchor(ordinal)?, ordinal, attempt, result, outputs, owner: output,
             output_files, output_bytes,
         })
     }
@@ -538,7 +592,7 @@ impl SnapshotReadSession {
             -> Result<ReopenedOrdinaryRewriteStage> {
         let task = plan.sdk.compaction_tasks().nth(receipt.ordinal)
             .ok_or_else(|| invalid("Absent planned rewrite task"))?;
-        self.require_planned_rewrite(&task)?;
+        self.require_original_group(plan, receipt.ordinal, &task)?;
         let result_path = ordinary_rewrite_result_relative(receipt.attempt);
         let base = self.objects.root(None)?;
         let object_path = |relative: &str| -> Result<Path> {
@@ -567,7 +621,8 @@ impl SnapshotReadSession {
             return Err(invalid("Original SDK result is not one ordinary rewrite group"));
         }
         let group = groups.into_iter().next().expect("one exact group");
-        let canonical = stage_transaction(self.manifest.version, receipt.attempt, self.manifest_sha256,
+        let canonical = stage_transaction(self.manifest.version, receipt.attempt,
+            plan.descriptor.stage_anchor(receipt.ordinal)?,
             &group.old_fragments, &group.new_fragments);
         if pb::Transaction::try_from(&canonical)? != proto || group.old_fragments != task.task.fragments
             || group.new_fragments.is_empty() || group.new_fragments.iter().any(|fragment|
@@ -598,6 +653,7 @@ impl SnapshotReadSession {
         }
         Ok(ReopenedOrdinaryRewriteStage {
             authority: self.objects.authority.clone(), source_hash: self.manifest_sha256,
+            plan_sha256: plan.descriptor.plan_sha256,
             ordinal: receipt.ordinal, attempt: receipt.attempt, group, data,
         })
     }
@@ -614,7 +670,8 @@ impl SnapshotReadSession {
         let mut groups = Vec::with_capacity(stages.len());
         for (ordinal, (task, stage)) in plan.sdk.compaction_tasks().zip(stages).enumerate() {
             if stage.ordinal != ordinal || stage.authority != self.objects.authority
-                || stage.source_hash != self.manifest_sha256 || !attempts.insert(stage.attempt)
+                || stage.source_hash != self.manifest_sha256 || stage.plan_sha256 != plan.descriptor.plan_sha256
+                || !attempts.insert(stage.attempt)
                 || stage.data.is_empty() || stage.group.old_fragments != task.task.fragments {
                 return Err(invalid("Rewrite receipt differs from its original ordered attempt"));
             }

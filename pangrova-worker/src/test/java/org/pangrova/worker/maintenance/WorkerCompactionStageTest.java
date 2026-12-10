@@ -131,6 +131,8 @@ class WorkerCompactionStageTest {
         var request = request(work);
         var enteredStage = new CountDownLatch(1);
         var leaseCancelled = new CountDownLatch(1);
+        var stageThread = new java.util.concurrent.atomic.AtomicReference<Thread>();
+        var interruptBeforeStop = new java.util.concurrent.atomic.AtomicBoolean();
 
         var resources = new CompactionWorkerResources() {
             @Override public boolean supports(TaskRequest selected, CompactionStageCodec.Work planned) {
@@ -141,20 +143,22 @@ class WorkerCompactionStageTest {
                     CompactionStageCodec.Work planned) {
                 return new CompactionWorkerResources.Lease() {
                     @Override public void requireActive() { }
-                    @Override public void cancel() { leaseCancelled.countDown(); }
+                    @Override public void cancel() {
+                        if (stageThread.get().isInterrupted()) interruptBeforeStop.set(true);
+                        leaseCancelled.countDown();
+                    }
 
                     @Override public CompactionStage.Receipt stage(CompactionStage.Attempt attempt,
                             Runnable active) {
+                        stageThread.set(Thread.currentThread());
                         enteredStage.countDown();
-                        // Clear the host interrupt so this wait is real rather than throwing on entry.
-                        Thread.interrupted();
                         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
                         boolean delivered = false;
                         while (!delivered && System.nanoTime() < deadline) {
                             try {
                                 delivered = leaseCancelled.await(100, TimeUnit.MILLISECONDS);
                             } catch (InterruptedException ignored) {
-                                Thread.interrupted();
+                                if (leaseCancelled.getCount() != 0) interruptBeforeStop.set(true);
                             }
                         }
                         if (!delivered) {
@@ -176,6 +180,7 @@ class WorkerCompactionStageTest {
             backend.cancel(handle);
             assertThat(leaseCancelled.await(10, TimeUnit.SECONDS))
                     .as("Worker cancellation reached the provider lease").isTrue();
+            assertThat(interruptBeforeStop).as("Provider stop precedes host interrupt").isFalse();
             assertThat(backend.awaitFinished(handle, 10_000)).isTrue();
             var status = org.pangrova.protocol.v2.TaskReport.parseFrom(backend.getTaskStatus(handle));
             assertThat(status.getState()).isEqualTo(org.pangrova.protocol.v2.TaskState.TASK_STATE_CANCELLED);

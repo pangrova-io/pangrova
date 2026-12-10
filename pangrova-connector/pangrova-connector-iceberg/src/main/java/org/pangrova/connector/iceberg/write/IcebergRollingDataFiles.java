@@ -88,6 +88,19 @@ final class IcebergRollingDataFiles implements AutoCloseable {
     void write(Record row) {
         // Preserve order across rolling file boundaries, including equal transformed keys.
         if (sortedOutput != null) sortedOutput.requireNext(row);
+        writeRow(row);
+    }
+
+    /** The actual Native sorted owner carries the original stable physical ordinal. */
+    void writeSorted(Record row, long physicalOrdinal) {
+        if (sortedOutput == null || physicalOrdinal < 0) {
+            throw new IllegalArgumentException("The original sorted output order and physical ordinal are required");
+        }
+        sortedOutput.requireNext(row, physicalOrdinal);
+        writeRow(row);
+    }
+
+    private void writeRow(Record row) {
         try {
             if (current == null) {
                 if (files.size() >= maxFiles || completedBytes >= maxBytes) {
@@ -119,6 +132,9 @@ final class IcebergRollingDataFiles implements AutoCloseable {
             writer.close();
             current = null;
             var file = writer.toDataFile();
+            if (sortedOutput != null && !java.util.Objects.equals(file.sortOrderId(), order.orderId())) {
+                throw new IllegalStateException("Iceberg SDK output differs from its original sort metadata");
+            }
             if (file.fileSizeInBytes() > maxBytes - completedBytes) {
                 throw new IllegalStateException("Iceberg compaction exceeds its admitted stage output bytes");
             }

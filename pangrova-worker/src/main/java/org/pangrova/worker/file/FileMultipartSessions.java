@@ -113,14 +113,10 @@ final class FileMultipartSessions implements AutoCloseable {
                             break;
                         }
                     } catch (InterruptedException ignored) {
-                        // An interrupted shutdown thread cannot wait any longer: every later await throws
-                        // on entry, so continuing the loop would spin at full CPU without draining.
+                        // awaitTermination cleared this interruption. Preserve the caller's status
+                        // after the actual join, not a successful close of an unfinished executor.
                         interrupted = true;
-                        break;
                     }
-                }
-                if (!maintenance.isTerminated()) {
-                    LOG.warn("event=file_multipart_shutdown_drain_unconfirmed interrupted={}", interrupted);
                 }
                 synchronized (this) {
                     cursor = Collections.emptyIterator();
