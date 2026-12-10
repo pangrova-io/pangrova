@@ -38,15 +38,25 @@ public final class WorkerCompactionRuntimeBootstrap {
         }
         var stageControl = new PaimonStageControlClient(settings.origin(), credential, settings.concurrent(),
                 org.pangrova.transport.http.tls.PemTlsTrust.context(settings.rootCa()));
+        // A Native rewrite role transfers its staged output through the Worker's own object-store
+        // accessors, so this deployment owns one factory and retires it with the backend.
+        var accessors = org.pangrova.worker.file.ObjectStoreAccessorFactory.discover();
+        Runnable closeDeployment = () -> {
+            try {
+                stageControl.close();
+            } finally {
+                accessors.close();
+            }
+        };
         try {
             var resources = catalogs.compactionResources(PaimonCatalogFormat.class,
                     (declaration, tenant) -> stageControl.access(declaration),
                     settings.directory(), settings.fileLimit(), settings.spoolLimit());
             // The HTTP owner joins after stage leases and before the shared catalog inventory closes.
             bootstrap.installCompactionResources(List.of(resources), settings.concurrent(), settings.queue(),
-                    stageControl::close);
+                    closeDeployment, () -> accessors);
         } catch (RuntimeException | Error failure) {
-            org.pangrova.common.lifecycle.ResourceCloser.closeAll(failure, stageControl::close);
+            org.pangrova.common.lifecycle.ResourceCloser.closeAll(failure, closeDeployment);
             throw failure;
         }
     }

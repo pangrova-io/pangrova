@@ -258,14 +258,17 @@ public final class WorkerBootstrap {
     /**
      * Installs explicitly trusted, deployment-qualified compaction resources into the existing
      * Worker task owner before startup. No ordinary connector discovery activates this capability.
+     * The Native rewrite role transfers output through the deployment's own object-store accessors,
+     * so the factory is supplied rather than defaulted; a backend without it cannot stage bytes.
      */
     public void installCompactionResources(
             java.util.Collection<? extends org.pangrova.protocol.maintenance.CompactionWorkerResources> providers,
-            int maxConcurrent, int queueCapacity, Runnable closeDeployment) {
+            int maxConcurrent, int queueCapacity, Runnable closeDeployment,
+            java.util.function.Supplier<org.pangrova.worker.file.ObjectStoreAccessorFactory> objectStores) {
         var backend = new org.pangrova.worker.maintenance.WorkerCompactionTaskBackend(
                 providers, maxConcurrent, queueCapacity, closeDeployment,
                 refs::memoryArbitrator, refs::nodeMemoryPool,
-                () -> config.resourceConfig().spillDirectory());
+                () -> config.resourceConfig().spillDirectory(), objectStores);
         try {
             registerWorkerExecutedTaskBackend(backend);
         } catch (RuntimeException | Error failure) {

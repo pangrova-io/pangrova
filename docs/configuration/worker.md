@@ -50,6 +50,13 @@ published. Delivery is cooperative: the Worker reports `CANCELLED` only after th
 lease has actually closed, and a cancellation request is safe to repeat or to
 deliver while the lease is already being retired.
 
+A Native rewrite role transfers its staged output through the object-store accessor
+providers installed in this Worker process. The deployment therefore owns one accessor
+factory, hands it to the stage backend, and retires it with that backend. Only the
+exact accepted source receipts cross the JNI boundary; no provider credential or second
+storage owner does. A role that needs a storage type this Worker does not install fails
+its output transfer instead of selecting another route.
+
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `worker.compaction.stage.enabled` | bool | `false` | Install the qualified stage resources before Worker startup |
