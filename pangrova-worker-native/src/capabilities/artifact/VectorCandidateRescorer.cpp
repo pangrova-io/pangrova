@@ -17,7 +17,11 @@
 namespace pangrova::artifact {
 
 ExactVectorReadCursor::ExactVectorReadCursor(const std::string& path, uint64_t rawBytes, size_t rowElements)
-    : input_(path, std::ios::binary), raw_bytes_(rawBytes), row_bytes_(rowElements * sizeof(float)) {
+    : raw_bytes_(rawBytes), row_bytes_(rowElements * sizeof(float)) {
+  // Adjacent selected rows already read in bounded owner-backed runs. Do
+  // not buffer a second window of unselected bytes after each sparse seek.
+  input_.rdbuf()->pubsetbuf(nullptr, 0);
+  input_.open(path, std::ios::binary);
   if (!input_ || rowElements == 0 || rowElements > 65'536 || raw_bytes_ == 0 ||
       raw_bytes_ % row_bytes_ != 0 ||
       raw_bytes_ > static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max()) ||

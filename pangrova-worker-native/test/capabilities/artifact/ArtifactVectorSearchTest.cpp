@@ -18,6 +18,7 @@
 #include "capabilities/artifact/RowLocatorIndex.h"
 #include "capabilities/artifact/VectorCandidateRescorer.h"
 #include "engine/resource/TaskObjectReadBudget.h"
+#include "vector/ann/RawVectorSidecar.h"
 #include "vector/diskann/DiskAnnBuilder.h"
 #include "engine/resource/ParsedArtifactCache.h"
 #include "vector/diskann/DiskAnnIndexCache.h"
@@ -215,6 +216,35 @@ TEST_F(ArtifactVectorSearchTest, FilteredExactRankingAcrossSeveralRescoreRuns) {
     EXPECT_EQ(usage.expanded, rows);
     EXPECT_EQ(usage.rescored, expected.size());
     EXPECT_EQ(usage.candidate_shortfall, 0);
+    EXPECT_EQ(pool_->usedBytes(), retained);
+  }
+}
+
+TEST_F(ArtifactVectorSearchTest, SharedExactCursorReadsSelectedRunsAcrossRepositions) {
+  for (const auto& [row_count, dimension] :
+      {std::pair<size_t, size_t>{600, 32}, {4, 32768}}) {
+    const auto path = directory_ / ("selected-" + std::to_string(dimension) + ".vecs");
+    std::vector<float> values(row_count * dimension);
+    for (size_t i = 0; i < values.size(); ++i) {
+      values[i] = static_cast<float>(static_cast<int64_t>(i % 65521) - 32760) * 0.125f;
+    }
+    vector::ann::writeRawVectorSidecar(path.string(), values);
+    const auto retained = pool_->usedBytes();
+    {
+      ExactVectorReadCursor cursor(path.string(), values.size() * sizeof(float), dimension);
+      resource::OwnerVector<float> selected(resource_.get());
+      // One raw sidecar reopened, first sparse, then a sequential pair,
+      // a multi-chunk run, an immediate adjacent read and backward seeks.
+      const std::array<std::pair<size_t, size_t>, 7> windows{{
+          {row_count - 1, 1}, {0, 1}, {1, 1}, {0, row_count - 1},
+          {row_count - 1, 1}, {row_count / 2, 1}, {0, 1}}};
+      for (const auto& [first, count] : windows) {
+        selected.resize(count * dimension);
+        cursor.read(first, selected);
+        EXPECT_TRUE(std::equal(selected.begin(), selected.end(),
+            values.begin() + first * dimension));
+      }
+    }
     EXPECT_EQ(pool_->usedBytes(), retained);
   }
 }
