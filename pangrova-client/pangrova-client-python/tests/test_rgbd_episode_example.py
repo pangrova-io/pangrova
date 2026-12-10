@@ -191,7 +191,8 @@ class RGBDEpisodeTest(unittest.TestCase):
                     self.assertEqual(first.next_position, 4)
                     self.assertEqual(first, load())
                     self.assertEqual(store.ranges, [(36, 46)])
-                    self.assertEqual(flight_server.calls, [(3, 5)])
+                    self.assertEqual(flight_server.calls, [(3, 4)])
+                    self.assertEqual(rest.range_observations, [("fixture-read-1", "FINISHED")])
                     self.assertEqual(rest.events[-1], ("DELETE", "/v1/training-datasets/reads/fixture-read-1"))
                 # Fresh FILE client and a freshly deserialized durable checkpoint.
                 with Client(url, allow_insecure=True) as client:
@@ -202,18 +203,87 @@ class RGBDEpisodeTest(unittest.TestCase):
                     self.assertEqual(completed, load())
                     self.assertEqual(store.ranges, [(36, 46), (46, 56), (56, 66)])
                     self.assertEqual(store.bytes_served, 30)
-                    self.assertEqual(flight_server.calls, [(3, 5), (4, 5), (5, 6)])
+                    self.assertEqual(flight_server.calls, [(3, 4), (4, 5), (5, 6)])
                     self.assertEqual(consume_frame_range(rest.client, files, space, completed, request,
                                                          transaction, frame_budget=1), completed)
-                    self.assertEqual(flight_server.calls, [(3, 5), (4, 5), (5, 6)])
+                    self.assertEqual(flight_server.calls, [(3, 4), (4, 5), (5, 6)])
                     self.assertEqual(store.bytes_served, 30)
+                    self.assertEqual(rest.range_observations, [("fixture-read-1", "FINISHED"),
+                                                               ("fixture-read-2", "FINISHED"),
+                                                               ("fixture-read-3", "FINISHED")])
             with database() as connection:
                 self.assertEqual(connection.execute("SELECT * FROM observations ORDER BY ordinal").fetchall(),
                                  [(i, timestamps[i], colors[i], depths[i]) for i in range(3, count)])
             opens = [event[2] for event in rest.events if event[1] == "/v1/training-datasets/open-range"]
             self.assertTrue(all(page["columns"] == list(COLUMNS) for page in opens))
             self.assertEqual([(page["start"], page["stop"]) for page in opens],
-                             [(3, 5), (4, 5), (5, 6)])
+                             [(3, 4), (4, 5), (5, 6)])
+
+    def test_repeated_frame_budgets_never_read_or_reopen_unassigned_descriptors(self):
+        count = 128
+        space = FileSpace("volumes", "lake", "robot", "sensors")
+        location = FileLocation(space.kind, space.catalog, space.schema, space.space, "robot/recording.rgbd")
+        colors = [bytes([i, i + 1, i + 2, i + 3, i + 4, i + 5]) for i in range(count)]
+        depths = [struct.pack("<HH", 5000 + i, 6000 + i) for i in range(count)]
+        timestamps = [19_000_000_000_000_000 + i for i in range(count)]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "recording.rgbd"
+            path.write_bytes(b"HEADER" + b"".join(a + b for a, b in zip(colors, depths)) + b"END")
+            store = SparseRangeFixture(path, location)
+            descriptors = [dict(zip(COLUMNS, ("long-episode", timestamps[i], 2, 1, location.path,
+                                store.version, store.size, store.etag, 6 + i * 10,
+                                hashlib.sha256(colors[i] + depths[i]).hexdigest()))) for i in range(count)]
+            server = DescriptorFlight(descriptors)
+            thread = Thread(target=server.serve)
+            thread.start()
+            self.addCleanup(thread.join)
+            self.addCleanup(server.shutdown)
+            rest = FixtureRest(server)
+            self.addCleanup(rest.close)
+            rest.manifest.update(columns=list(COLUMNS), splitRowCounts={"all": count})
+            # Physical metadata pages (48MiB each) and frame budget do not align.
+            rest.segments = [(0, 47, 48 << 20), (47, 91, 48 << 20), (91, 128, 48 << 20)]
+            with rest.client() as client:
+                manifest = get_materialized_dataset_manifest(client, "lake", "training", "samples", 7)
+            request = DatasetRangeRequest(manifest, 0, count, COLUMNS)
+            committed = DatasetRangeCheckpoint.begin(request)
+            actual = []
+
+            @contextmanager
+            def transaction(before, after):
+                nonlocal committed
+                self.assertEqual(before, committed)
+                self.assertEqual(before.request, request)
+                def consume(ordinal, frame):
+                    actual.append((ordinal, frame.timestamp_ns, bytes(frame.rgb8), bytes(frame.depth_mm_le)))
+                yield consume
+                # This fixture reconstructs the exact application checkpoint on
+                # every invocation; durable SQLite commit is tested separately.
+                committed = DatasetRangeCheckpoint.from_dict(after.to_dict())
+
+            stops = [(0, 16), (16, 32), (32, 47), (47, 48), (48, 64),
+                     (64, 80), (80, 91), (91, 96), (96, 112), (112, 128)]
+            with store.worker() as origin, coordinator(store.coordinator(origin)) as url:
+                for start in range(0, count, 16):
+                    # New application FILE Client on every independent resume.
+                    with Client(url, allow_insecure=True) as client:
+                        files = FileClient(client, worker_origins=[origin], allow_insecure=True)
+                        checkpoint = consume_frame_range(rest.client, files, space, committed, request,
+                                                         transaction, frame_budget=16)
+                        self.assertEqual(checkpoint, committed)
+                        self.assertEqual(checkpoint.next_position, start + 16)
+                        self.assertEqual(checkpoint.request, request)
+                        self.assertEqual(server.calls[-1][1], start + 16)
+                        self.assertEqual(rest.range_observations[-1][1], "FINISHED")
+            self.assertTrue(committed.complete)
+            self.assertEqual(server.calls, stops)
+            self.assertEqual(actual, [(i, timestamps[i], colors[i], depths[i]) for i in range(count)])
+            self.assertEqual(store.ranges, [(6 + i * 10, 16 + i * 10) for i in range(count)])
+            self.assertEqual(store.bytes_served, count * 10)
+            self.assertEqual(rest.range_observations, [
+                (f"fixture-read-{i + 1}", "FINISHED") for i in range(len(stops))
+            ])
+            self.assertEqual(len([event for event in rest.events if event[0] == "DELETE"]), len(stops))
 
     def test_invalid_extents_rejected_before_io(self):
         space = FileSpace("stages", "lake", "robot", "recordings")

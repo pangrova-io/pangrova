@@ -453,6 +453,38 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         });
     }
 
+    @Override
+    public IcebergCompactionAdmission.StageSource openIcebergCompactionStage(CompactionStageRequest request) {
+        Objects.requireNonNull(request);
+        var expected = currentOwner.apply(request.attempt().plan().run().runId().toString());
+        var selected = transaction(c -> {
+            requireExecutionOwner(c, expected);
+            return JdbcIcebergRetainedSnapshots.openCompactionStage(c, deployment, request, expected);
+        });
+        var original = selected.original();
+        var scope = original.admission().parent().plan().scope();
+        var transactions = new JdbcMaintenanceObjectSlots.Transactions() {
+            @Override
+            public <T> T run(JdbcMaintenanceObjectSlots.Operation<T> operation) {
+                return transaction(c -> {
+                    requireExecutionOwner(c, expected);
+                    JdbcIcebergRetainedSnapshots.requireCompactionStageCurrent(c, original, request, expected);
+                    return operation.run(c);
+                });
+            }
+        };
+        return new IcebergCompactionAdmission.StageSource(original, selected.declaration(), request,
+                selected.metadata(), () -> transactions.run(c -> null), sdkGroup -> {
+                    var members = transaction(c -> {
+                        requireExecutionOwner(c, expected);
+                        return JdbcIcebergRetainedSnapshots.projectCompactionGroup(c, original, request,
+                                expected, sdkGroup);
+                    });
+                    return new IcebergCompactionAdmission.StageObjects(members,
+                            new JdbcMaintenanceObjectSlots(request, scope, transactions));
+                });
+    }
+
     private record PreparedIcebergCompaction(IcebergCompactionAdmission.Reference reference,
             JdbcIcebergRetainedSnapshots.ReferenceSelection selected) {
         IcebergCompactionAdmission materialize(Connection c) throws SQLException {

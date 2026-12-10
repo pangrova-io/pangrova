@@ -129,6 +129,18 @@ public final class JdbcIcebergRetainedSnapshots {
     static Map<String, CatalogObjectMembership.Receipt> projectCompactionGroup(Connection c,
             IcebergCompactionAdmission.RecordedReference recorded, CompactionStageRequest request,
             ExecutionAnchor owner, List<CatalogObjectMembership.Required> sdkGroup) throws SQLException {
+        var parent = recorded.admission().parent();
+        var current = requireCompactionStageCurrent(c, recorded, request, owner);
+        var exact = exactGroupMembers(parent, request, sdkGroup);
+        return JdbcIcebergCatalogPublication.projectRetained(c, parent.plan(), current.accepted(), exact);
+    }
+
+    record AcceptedParent(SourceCatalogDeclaration declaration, JdbcIcebergCatalogPublication.Accepted accepted) {}
+
+    /** Reopens the same actual V249 issuance, original run and accepted parent on every physical operation. */
+    static AcceptedParent requireCompactionStageCurrent(Connection c,
+            IcebergCompactionAdmission.RecordedReference recorded, CompactionStageRequest request,
+            ExecutionAnchor owner) throws SQLException {
         var admission = recorded.admission();
         var parent = admission.parent();
         var original = parent.plan();
@@ -142,7 +154,6 @@ public final class JdbcIcebergRetainedSnapshots {
                 || !original.scope().tableRoot().equals(plan.table().location())) {
             throw new IllegalArgumentException("Iceberg projected group differs from its original recorded admission");
         }
-        var exact = exactGroupMembers(parent, request, sdkGroup);
         JdbcCatalogWriteGuard.requireCatalog(c, request.key().tenant(), request.deployment());
         var declaration = JdbcCatalogWriteGuard.currentDeclaration(c, request.deployment());
         request.requireDeployment(declaration);
@@ -150,14 +161,31 @@ public final class JdbcIcebergRetainedSnapshots {
                 request.principal(), plan, owner);
         JdbcIcebergCompactionAdmissions.requireRecorded(c, recorded);
         JdbcMaintenanceObjectSlots.requireOriginalIssuance(c, request);
-        var accepted = requireAcceptedParent(c, declaration, parent);
-        return JdbcIcebergCatalogPublication.projectRetained(c, original, accepted, exact);
+        return new AcceptedParent(declaration, requireAcceptedParent(c, declaration, parent));
     }
 
-    record PlanningParent(SourceCatalogDeclaration declaration, JdbcIcebergCatalogPublication.Accepted accepted) {}
+    record StageSelection(IcebergCompactionAdmission.RecordedReference original,
+            SourceCatalogDeclaration declaration, CatalogObjectMembership.Receipt metadata) {}
+
+    /** One exact original metadata point; no stage-member inventory or new admission is materialized. */
+    static StageSelection openCompactionStage(Connection c, SourceCatalogDeployment deployment,
+            CompactionStageRequest request, ExecutionAnchor owner) throws SQLException {
+        if (!deployment.equals(request.deployment())) {
+            throw new IllegalArgumentException("Iceberg stage belongs to another catalog deployment");
+        }
+        var selected = selectParent(c, deployment, request.key(), OptionalLong.empty()).orElseThrow();
+        var admission = new IcebergCompactionAdmission.Reference(request.principal(), request.attempt().plan().run(),
+                selected.parent());
+        var recorded = JdbcIcebergCompactionAdmissions.reopen(c, admission);
+        var current = requireCompactionStageCurrent(c, recorded, request, owner);
+        var metadataUri = selected.parent().metadataUri();
+        var metadata = JdbcIcebergCatalogPublication.projectRetained(c, selected.parent().plan(),
+                current.accepted(), List.of(new CatalogObjectMembership.Required(metadataUri, -1))).get(metadataUri);
+        return new StageSelection(recorded, current.declaration(), metadata);
+    }
 
     /** Original run-level planning is before V249 group issuance; Java host remains the existing authority. */
-    static PlanningParent requirePlanningCurrent(Connection c, SourceCatalogDeployment deployment,
+    static AcceptedParent requirePlanningCurrent(Connection c, SourceCatalogDeployment deployment,
             IcebergCompactionAdmission.RecordedReference recorded, CompactionPlanningRequest request,
             ExecutionAnchor owner) throws SQLException {
         var admission = recorded.admission();
@@ -179,7 +207,7 @@ public final class JdbcIcebergRetainedSnapshots {
         }
         JdbcCatalogMaintenanceFence.requirePlanningCurrent(c, deployment, request, owner);
         JdbcIcebergCompactionAdmissions.requireRecorded(c, recorded);
-        return new PlanningParent(declaration, requireAcceptedParent(c, declaration, parent));
+        return new AcceptedParent(declaration, requireAcceptedParent(c, declaration, parent));
     }
 
     /** The official SDK metadata FileIO may request only exact original retained metadata members. */

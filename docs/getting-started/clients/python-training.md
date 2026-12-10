@@ -561,12 +561,17 @@ successfully. Persist the exact FILE space, packed layout revision
 with application outputs. On restart, restore the saved cursor and independently
 load the same Dataset version and assigned range. Reading a Flight descriptor,
 opening a FILE range or converting arrays is not consumption acknowledgement.
+One descriptor row represents exactly one frame, so each invocation requests
+only the next `frame_budget` rows (or the remaining shorter interval),
+draining those reads to successful terminal EOF. It does not request a
+larger range and discard prefetched descriptors. The immutable checkpoint
+still covers the application's entire original assignment.
 
 The component regression uses actual PyArrow Flight, disk-backed HTTP FILE
-ranges and a real SQLite application transaction. A stop mid-page followed by
-a fresh client and restored checkpoint reads only the remaining media. An
-optional external NumPy qualification reuses the same flow with actual
-array views; run it in an application environment that supplies NumPy:
+ranges and a real SQLite application transaction. A bounded interval followed by
+a fresh client and restored checkpoint reads only the remaining media and
+descriptors. An optional external NumPy qualification reuses the same flow
+with actual array views; run it in an application environment that supplies NumPy:
 
 ```bash
 python pangrova-client/pangrova-client-python/tests/qualification/rgbd_numpy_consumer.py

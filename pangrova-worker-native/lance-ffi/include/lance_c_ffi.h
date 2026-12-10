@@ -335,6 +335,11 @@ typedef struct LanceCOrdinaryRewriteProfile {
   uint64_t io_buffer_bytes, data_cache_bytes, max_source_fragments, max_source_rows, max_source_bytes;
   uint32_t deletion_threshold_bits;
 } LanceCOrdinaryRewriteProfile;
+// Read-only actual official plan identity, including a valid zero-group plan.
+typedef struct LanceCOrdinaryRewriteSummary {
+  uint8_t plan_sha256[32];
+  uint64_t groups;
+} LanceCOrdinaryRewriteSummary;
 typedef struct LanceCOrdinaryRewriteGroup {
   uint8_t plan_sha256[32], sdk_task_sha256[32], input_inventory_sha256[32];
   uint64_t ordinal, input_files, input_bytes, physical_rows;
@@ -357,6 +362,8 @@ LanceCOrdinaryRewriteTask* lance_ffi_ordinary_rewrite_open(
     const uint8_t* complete_digest, LanceCJoinedReadOwner* owners,
     const LanceCOrdinaryRewriteProfile* profile, uint64_t deadline_epoch_ms,
     uint64_t row_bound, uint64_t metadata_bytes, uint64_t decoded_bytes);
+int32_t lance_ffi_ordinary_rewrite_summary(const LanceCOrdinaryRewriteTask* task,
+    LanceCOrdinaryRewriteSummary* output);
 int32_t lance_ffi_ordinary_rewrite_group_count(const LanceCOrdinaryRewriteTask* task, size_t* output);
 int32_t lance_ffi_ordinary_rewrite_group(const LanceCOrdinaryRewriteTask* task, size_t ordinal,
     LanceCOrdinaryRewriteGroup* output);

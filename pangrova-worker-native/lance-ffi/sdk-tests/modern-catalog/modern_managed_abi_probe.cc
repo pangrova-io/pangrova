@@ -288,14 +288,24 @@ void verify_ordinary_rewrite(const std::filesystem::path& root) {
   size_t groups = 0;
   require(lance_ffi_ordinary_rewrite_group_count(planner.get(), &groups) == 0 && groups > 1,
       "Official original ordinary plan requires independent groups");
+  LanceCOrdinaryRewriteSummary summary{};
+  require(lance_ffi_ordinary_rewrite_summary(planner.get(), &summary) == 0 && summary.groups == groups &&
+      std::any_of(std::begin(summary.plan_sha256), std::end(summary.plan_sha256), [](auto b) { return b != 0; }),
+      "Actual official original plan summary differs");
   LanceCOrdinaryRewriteGroup original_group{};
   require(lance_ffi_ordinary_rewrite_group(planner.get(), 0, &original_group) == 0 &&
       original_group.ordinal == 0 && original_group.input_files > 0 &&
       original_group.input_bytes > 0 && original_group.physical_rows > 0,
       "Original SDK plan group lacks actual physical facts");
+  require(std::equal(std::begin(summary.plan_sha256), std::end(summary.plan_sha256), original_group.plan_sha256),
+      "Original actual SDK plan summary and first group differ");
   require(lance_ffi_ordinary_rewrite_close(planner.release()) == 0 && closed.load() == count,
       "Original planning owner did not join");
   auto worker = open();
+  LanceCOrdinaryRewriteSummary independent{};
+  require(lance_ffi_ordinary_rewrite_summary(worker.get(), &independent) == 0 &&
+      independent.groups == summary.groups && std::equal(std::begin(summary.plan_sha256),
+          std::end(summary.plan_sha256), independent.plan_sha256), "Original official plan summary changed");
   LanceCOrdinaryRewriteGroup replay{};
   require(lance_ffi_ordinary_rewrite_group(worker.get(), 0, &replay) == 0 &&
       original_group.ordinal == replay.ordinal && original_group.input_files == replay.input_files &&

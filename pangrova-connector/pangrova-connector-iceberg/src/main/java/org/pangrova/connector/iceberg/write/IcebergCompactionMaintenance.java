@@ -19,6 +19,7 @@ import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.metadata.table.TableVersionToken;
 import org.pangrova.connector.iceberg.handle.IcebergTableIdentity;
+import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
 import org.pangrova.protocol.maintenance.CompactionWorkerResources.NativeSortResources;
 import org.pangrova.protocol.task.CanonicalTaskRequests;
@@ -286,7 +287,23 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
 
     private record PreparedStage(IcebergCompactionDataStage stage, PartitionSpec spec) {}
 
+    private record OriginalStageInput(Table table, long snapshot, List<FileScanTask> tasks,
+            IcebergCompactionDataStage.Limits limits) {}
+
+    /** Exact original SDK codec, interpreted against the actual retained metadata before any physical read. */
+    public List<CatalogObjectMembership.Required> verifiedInputMembers(CompactionStage.Attempt attempt) {
+        var input = readStageInput(attempt);
+        return input.tasks().stream().map(task -> new CatalogObjectMembership.Required(
+                task.file().location(), task.file().fileSizeInBytes())).toList();
+    }
+
     private PreparedStage prepareStage(CompactionStage.Attempt attempt) {
+        var input = readStageInput(attempt);
+        return new PreparedStage(new IcebergCompactionDataStage(input.table(), input.snapshot(), input.tasks(),
+                attempt.attemptId(), input.limits(), discardUnsubmitted), input.table().spec());
+    }
+
+    private OriginalStageInput readStageInput(CompactionStage.Attempt attempt) {
         var plan = attempt.plan();
         var admitted = limits.forAdmission(plan.budget());
         var group = attempt.group();
@@ -309,8 +326,7 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
         } else {
             IcebergCompactionDataStage.verifyInput(table, snapshot, tasks, admitted);
         }
-        return new PreparedStage(new IcebergCompactionDataStage(table, snapshot, tasks, attempt.attemptId(),
-                admitted, discardUnsubmitted), table.spec());
+        return new OriginalStageInput(table, snapshot, tasks, admitted);
     }
 
     /**

@@ -9,7 +9,6 @@ import org.pangrova.connector.api.compaction.CompactionPlanPage;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
-import org.pangrova.connector.iceberg.handle.IcebergTableIdentity;
 import org.pangrova.connector.iceberg.write.IcebergCompactionMaintenance;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.protocol.catalog.IcebergCompactionAdmission;
@@ -48,16 +47,7 @@ final class IcebergRetainedCompactionPlanning implements RecordedCompactionPlann
         var io = IcebergRetainedFileIO.openPlanning(plan.scope().tableRoot(), location, stores.get(), source.members(),
                 IcebergExactInputFile.MAX_WINDOW_BYTES, 4);
         try {
-            var metadata = IcebergPublicationMetadata.read(io, parent.metadataUri());
-            if (metadata.formatVersion() != 2 || !IcebergTableIdentity.of(metadata).equals(source.table())
-                    || !metadata.metadataFileLocation().equals(parent.metadataUri())
-                    || metadata.currentSnapshot() == null
-                    || metadata.currentSnapshot().snapshotId() != parent.snapshot()
-                    || metadata.currentSnapshot().sequenceNumber() != parent.sequence()
-                    || !IcebergTableIdentity.currentVersion(metadata).token()
-                            .equals(source.original().admission().run().versionBefore())) {
-                throw new IllegalStateException("Iceberg planning metadata differs from its original accepted parent");
-            }
+            var metadata = IcebergCompactionParent.readHeader(source.original().admission(), source.table(), io);
             var table = new BaseTable(new StaticTableOperations(metadata, io), plan.qualifiedTable());
             var planner = IcebergCompactionMaintenance.configuredRetainedPlanning(table);
             return new IcebergRetainedCompactionPlanning(source, io, planner);

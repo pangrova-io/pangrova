@@ -69,6 +69,12 @@ impl LanceCOrdinaryRewriteProfile {
 }
 
 #[repr(C)]
+pub(crate) struct LanceCOrdinaryRewriteSummary {
+    pub(crate) plan_sha256: [u8; 32],
+    pub(crate) groups: u64,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LanceCOrdinaryRewriteGroup {
     pub(crate) plan_sha256: [u8; 32], pub(crate) sdk_task_sha256: [u8; 32],
@@ -184,6 +190,20 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_rewrite_open(
         };
         Ok(Box::into_raw(Box::new(LanceCOrdinaryRewriteTask { source, plan, joined, runtime, deadline,
             metadata_bytes, stage: None })))
+    })
+}
+
+/// Actual pinned SDK plan digest is available even when no group needs a rewrite.
+#[no_mangle]
+pub(crate) unsafe extern "C" fn lance_ffi_ordinary_rewrite_summary(task: *const LanceCOrdinaryRewriteTask,
+        output: *mut LanceCOrdinaryRewriteSummary) -> i32 {
+    ffi(-1, || {
+        let task = unsafe { task.as_ref() }.ok_or("Missing original rewrite owner")?;
+        let output = unsafe { output.as_mut() }.ok_or("Missing original rewrite summary output")?;
+        task.active()?;
+        let groups = u64::try_from(task.plan.task_count()).map_err(|_| "Original group count exceeds range")?;
+        *output = LanceCOrdinaryRewriteSummary { plan_sha256: task.plan.descriptor().plan_sha256, groups };
+        Ok(0)
     })
 }
 

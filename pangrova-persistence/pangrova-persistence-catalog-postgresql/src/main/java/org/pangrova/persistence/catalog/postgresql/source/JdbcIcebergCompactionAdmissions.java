@@ -34,6 +34,15 @@ final class JdbcIcebergCompactionAdmissions {
         return readRecorded(c, admission, fingerprint);
     }
 
+    /** A Worker can only reopen the existing immutable run admission; never insert a replacement. */
+    static IcebergCompactionAdmission.RecordedReference reopen(Connection c,
+            IcebergCompactionAdmission.Reference admission) throws SQLException {
+        if (c.getAutoCommit()) {
+            throw new IllegalArgumentException("Original Iceberg admission requires its catalog transaction");
+        }
+        return readRecorded(c, admission, admission.plan().fingerprint());
+    }
+
     /** Read only: a projected Worker group must retain the same original admission timestamp. */
     static void requireRecorded(Connection c, IcebergCompactionAdmission.RecordedReference original)
             throws SQLException {

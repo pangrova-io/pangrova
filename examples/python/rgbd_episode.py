@@ -18,7 +18,7 @@ Example (install pangrova[arrow], set PANGROVA_URL and PANGROVA_TOKEN):
 
 import argparse
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import os
 import re
@@ -125,9 +125,11 @@ def frames(factory, files, space, manifest):
 def consume_frame_range(factory, files, space, checkpoint, request, transaction, *, frame_budget):
     """Consume at most one caller-selected frame budget from a saved range.
 
-    The application transaction receives the original and proposed immutable
-    ordinal checkpoint and yields a sink (ordinal, frame). It must commit
-    output and checkpoint together; reading or decoding never advances it.
+    Request only the exact bounded descriptor extent for this invocation and
+    drain it through successful terminal EOF. The application transaction
+    receives the original and proposed immutable ordinal checkpoint and yields
+    a sink (ordinal, frame). It must commit output and checkpoint together;
+    reading or decoding never advances it.
     The application also persists its fixed FileSpace and FRAME_LAYOUT as part
     of its job identity. No training state, shuffle, or automatic retry lives
     in Pangrova. Restore the application's saved checkpoint after a failure.
@@ -139,8 +141,13 @@ def consume_frame_range(factory, files, space, checkpoint, request, transaction,
     remaining = checkpoint.remaining_request(request)
     if remaining is None:
         return checkpoint
-    with frames_in_range(factory, files, space, remaining) as indexed:
-        for number, (ordinal, frame) in enumerate(indexed, 1):
+    # Every retained row is one synchronized frame. Request only this invocation's
+    # exact consumption extent, rather than abandoning a larger admitted read
+    # after the last allowed frame. Do not replace the application's full
+    # immutable checkpoint assignment with this transient read interval.
+    portion = replace(remaining, stop=min(remaining.stop, remaining.start + frame_budget))
+    with frames_in_range(factory, files, space, portion) as indexed:
+        for ordinal, frame in indexed:
             candidate = checkpoint.advance(ordinal, ordinal + 1)
             consumed = False
             with transaction(checkpoint, candidate) as sink:
@@ -150,8 +157,6 @@ def consume_frame_range(factory, files, space, checkpoint, request, transaction,
                 raise RuntimeError("Application transaction did not finish consuming the frame")
             checkpoint = candidate
             del frame
-            if number == frame_budget:
-                break
     return checkpoint
 
 

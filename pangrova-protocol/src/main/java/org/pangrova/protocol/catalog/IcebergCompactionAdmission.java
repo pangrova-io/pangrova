@@ -15,6 +15,7 @@ import java.security.MessageDigest;
 import java.time.Instant;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -176,7 +177,53 @@ public record IcebergCompactionAdmission(String principal, ConnectorMaintenanceR
         public CompactionPlan.Budget budget() { return request.budget(); }
     }
 
-    /** The catalog host's maintenance input port; neither method opens a provider or physical write slot. */
+    /** Exact current accepted parent metadata, before decoding the original issued SDK group. */
+    public record StageSource(RecordedReference original, SourceCatalogDeclaration declaration,
+            CompactionStageRequest request, CatalogObjectMembership.Receipt metadata, Runnable requireActive,
+            GroupMembers groups) {
+        public StageSource {
+            Objects.requireNonNull(original);
+            Objects.requireNonNull(declaration);
+            Objects.requireNonNull(request);
+            Objects.requireNonNull(metadata);
+            Objects.requireNonNull(requireActive);
+            Objects.requireNonNull(groups);
+            var admission = original.admission();
+            var parent = admission.parent();
+            var scope = parent.plan().scope();
+            if (!declaration.deployment().equals(request.deployment())
+                    || !declaration.deployment().equals(parent.plan().deployment())
+                    || !"iceberg".equals(declaration.provider())
+                    || !admission.run().equals(request.attempt().plan().run())
+                    || !admission.principal().equals(request.principal())
+                    || !request.key().equals(new SourceTableKey(parent.plan().tenant(),
+                            new SchemaTableName(parent.plan().schema(), parent.plan().table())))
+                    || !"ICEBERG".equals(request.attempt().plan().table().format())
+                    || !parent.plan().tableUuid().toString().equals(request.attempt().plan().table().formatTableUuid())
+                    || !scope.tableRoot().equals(request.attempt().plan().table().location())
+                    || !parent.metadataUri().equals(metadata.uri())
+                    || !scope.namespaceId().equals(metadata.namespaceId())) {
+                throw new IllegalArgumentException("Iceberg stage source differs from the original retained admission");
+            }
+        }
+    }
+
+    /** The installed trusted SDK owner supplies only its decoded exact original canonical group. */
+    @FunctionalInterface
+    public interface GroupMembers {
+        StageObjects open(List<CatalogObjectMembership.Required> sdkGroup);
+    }
+
+    /** The exact selected original inputs and its existing original physical stage object session. */
+    public record StageObjects(Map<String, CatalogObjectMembership.Receipt> members,
+            MaintenanceStageObjectAuthority.Session objects) {
+        public StageObjects {
+            members = Map.copyOf(members);
+            Objects.requireNonNull(objects);
+        }
+    }
+
+    /** The catalog host's maintenance input port; never substitutes a provider or logical owner. */
     public interface Provider {
         /** Read-only preview; an empty result means the table is not enrolled in the retained cohort. */
         Optional<IcebergCompactionAdmission> prepareIcebergCompaction(
@@ -195,5 +242,8 @@ public record IcebergCompactionAdmission(String principal, ConnectorMaintenanceR
 
         /** Internal SDK metadata source for the exact unchanged original Worker planning request. */
         PlanningSource openIcebergCompactionPlanning(RecordedReference original, CompactionPlanningRequest request);
+
+        /** Original canonical V249 stage; read existing parent admission before any physical output. */
+        StageSource openIcebergCompactionStage(CompactionStageRequest request);
     }
 }

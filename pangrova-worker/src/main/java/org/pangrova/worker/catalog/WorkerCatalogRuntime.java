@@ -262,6 +262,14 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
         return new CatalogCompactionResources<>(catalogs, plugins, service, authorities, drafts, fileLimit, spoolLimit);
     }
 
+    /** Explicit trusted installation of the original read-only Lance maintenance planner, never a default role. */
+    @Internal
+    public CatalogLancePlanningResources lancePlanningResources(
+            java.util.function.BiFunction<org.pangrova.connector.api.metadata.SourceCatalogDeclaration, String,
+                    org.pangrova.connector.api.metadata.ManagedSourceCatalog> authorities) {
+        return new CatalogLancePlanningResources(catalogs, plugins, authorities);
+    }
+
     public int cachedCatalogRevisionCount() {
         return catalogs.size();
     }

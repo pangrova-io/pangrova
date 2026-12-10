@@ -98,6 +98,9 @@ public final class IcebergReservedFileIO implements IcebergOriginalFileIO, Icebe
             this.windowBytes = windowBytes;
             this.readStreams = readStreams;
         }
+
+        int windowBytes() { return windowBytes; }
+        int readStreams() { return readStreams; }
     }
 
     /** Internal host-only construction. A bound physical journal authority is required. */

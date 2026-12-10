@@ -1,0 +1,117 @@
+package org.pangrova.protocol.catalog;
+
+import com.google.protobuf.ByteString;
+import org.junit.jupiter.api.Test;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.connector.api.compaction.CompactionPlan;
+import org.pangrova.connector.api.compaction.CompactionStage;
+import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.connector.api.metadata.table.TableIdentity;
+import org.pangrova.protocol.v2.CatalogExecutionBinding;
+import org.pangrova.protocol.v2.Checksum;
+import org.pangrova.protocol.v2.SecurityContext;
+
+import java.util.HexFormat;
+import java.util.List;
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+class LanceOrdinaryPlanResultTest {
+    private static final String ROOT = "s3://bucket/warehouse/table.lance";
+    private static final String SCOPE = "a".repeat(64);
+    private static final String SCHEMA = "b".repeat(64);
+    private static final String MEMBERSHIP = "c".repeat(64);
+    private static final String MANIFEST = "641cc814774f66e591b91638c0b6373b85a0bd31eaf6115264d88032ac20c671";
+    private static final String PLAN = "0c21f67873ba7258cc0e16a2f35c1eb05ae40bca1d53e6810ba8e90ab1220ccf";
+    private static final long MIB = 1024L * 1024;
+
+    @Test
+    void originalOrdinarySdkGroupFactsFreezeRepeatedV300PagesAndV249InputReferences() {
+        var fixture = sourceFixture();
+        var profile = profile();
+        // The two ordinary groups captured from the independent official SDK15 normal local plan.
+        // The catalog receipt values below are a codec fixture, not live provider or Native proof.
+        var actual = new LanceOrdinaryPlanResult(PLAN, List.of(
+                new LanceOrdinaryPlanResult.GroupFact(0,
+                        "f852eb936f327a29e9dfce5775501963d527e502175cad6d3f9ba60b64e11710",
+                        "2d543af52a86bd59aa615b61740f9a4c47a4b181d9610f1f523023ce994b11b3", 3, 1707, 6),
+                new LanceOrdinaryPlanResult.GroupFact(1,
+                        "1536db733b3b786487a8d7a2ac0e47bca09715876151d55aabfe4c5aaac7eb85",
+                        "6e6537a1c3730f09cbc68c25d55b21feea0b9d5d9b5c6029506d26882b2b8fb5", 2, 1138, 4)));
+        var pages = actual.pages(fixture.request(), fixture.source(), profile);
+        assertThat(pages).hasSize(2).isEqualTo(actual.pages(fixture.request(), fixture.source(), profile));
+        assertThat(pages.get(0).next()).contains(pages.get(1).cursor());
+        assertThat(pages.get(1).next()).isEmpty();
+        for (int index = 0; index < pages.size(); index++) {
+            var page = pages.get(index);
+            var group = page.groups().get(0);
+            var attempt = new CompactionStage.Attempt(page.cursor().plan(), group, UUID.randomUUID());
+            var frozen = LanceOrdinaryRewriteGroup.fromAttempt(attempt);
+            var observed = actual.groups().get(index);
+            assertThat(frozen.sdkTaskSha256()).isEqualTo(observed.taskSha256());
+            assertThat(frozen.inventorySha256()).isEqualTo(observed.inventorySha256());
+            assertThat(frozen.profile()).isEqualTo(profile);
+            assertThat(frozen.physicalRows()).isEqualTo(observed.physicalRows());
+        }
+    }
+
+    @Test
+    void genuineZeroGroupShapeRetainsItsPlanIdentityInOneTerminalPage() {
+        var fixture = sourceFixture();
+        var result = new LanceOrdinaryPlanResult(PLAN, new LanceOrdinaryPlanResult.GroupFact[0]);
+        var pages = result.pages(fixture.request(), fixture.source(), profile());
+        assertThat(pages).hasSize(1);
+        assertThat(pages.get(0).groups()).isEmpty();
+        assertThat(pages.get(0).next()).isEmpty();
+        assertThat(pages.get(0).cursor().plan().fingerprint()).isEqualTo(PLAN);
+    }
+
+    private static LanceOrdinaryRewriteGroup.Profile profile() {
+        return new LanceOrdinaryRewriteGroup.Profile(64, 8 * MIB, 8 * MIB, 4, 2, MIB, 0, 2, MIB, MIB,
+                64, 64, 8 * MIB, Float.floatToRawIntBits(0.1F));
+    }
+
+    private record Fixture(CompactionPlanningRequest request, LanceCompactionAuthority.StageSource source) {}
+
+    private static Fixture sourceFixture() {
+        var deployment = new SourceCatalogDeployment("source", "instance", 1);
+        var binding = CatalogExecutionBinding.newBuilder().setCatalogName(deployment.catalog())
+                .setCatalogIncarnationId(deployment.incarnation()).setCatalogRevision(deployment.revision())
+                .setConnectorProvider("lance").setConfigurationFingerprint(Checksum.newBuilder()
+                        .setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
+                        .setDigest(ByteString.copyFrom(HexFormat.of().parseHex(SCOPE)))).build();
+        var version = LanceCompactionAuthority.version("table-id", 4, 5);
+        var request = new CompactionPlanningRequest(new ConnectorMaintenanceRun(UUID.randomUUID(), UUID.randomUUID(),
+                "owner", 1, version.token()), new SourceTableKey("tenant", new SchemaTableName("schema", "table")),
+                new TableIdentity("LANCE", "table-id", ROOT, SCHEMA),
+                new CompactionPlan.Budget(1, 4096, 64, 8 * MIB, 32 * MIB, 8, 8 * MIB), binding,
+                SecurityContext.newBuilder().setTenantId("tenant").setPrincipal("reader").build(), 1);
+        var source = new AcceptedSourceSnapshot(deployment, "tenant", "table-id", 1, ROOT, 4,
+                "_pangrova/prepared/" + MEMBERSHIP + ".manifest", HexFormat.of().parseHex(MANIFEST),
+                HexFormat.of().parseHex(SCHEMA), 256, "V2", MEMBERSHIP, 1, SCOPE);
+        var scope = new CatalogObjectMembership.Scope(SCOPE, ROOT);
+        var manifest = exact(source.manifestRelativePath(), 256, MANIFEST);
+        var data = List.of(exact("data/a.lance", 569, "d".repeat(64)),
+                exact("data/b.lance", 569, "e".repeat(64)), exact("data/c.lance", 569, "f".repeat(64)),
+                exact("data/d.lance", 569, "a".repeat(64)), exact("data/e.lance", 569, "b".repeat(64)));
+        var seal = CatalogObjectMembership.verifyExact(scope, data.stream()
+                .map(v -> new CatalogObjectMembership.Required(v.uri(), v.revision().sizeBytes())).iterator(),
+                data.iterator());
+        var closure = new AcceptedSourceClosure(SourceRetentionIdentity.from(source), manifest,
+                data.size(), seal.digest(scope));
+        return new Fixture(request, LanceCompactionAuthority.StageSource.complete(source, request, closure, data));
+    }
+
+    private static CatalogObjectMembership.ExactReceipt exact(String relative, long bytes, String digest) {
+        return new CatalogObjectMembership.ExactReceipt(ROOT + "/" + relative,
+                new ExactObjectRevision(StorageType.S3, SCOPE, "warehouse/table.lance/" + relative,
+                        "version", bytes), digest);
+    }
+}

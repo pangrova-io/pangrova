@@ -6,6 +6,7 @@ import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
 import org.pangrova.protocol.catalog.CompactionStageRequest;
+import org.pangrova.protocol.catalog.CompactionPlanningRequest;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
 import org.pangrova.protocol.catalog.LanceCompactionCatalogFormat;
 import org.pangrova.protocol.catalog.LanceOrdinaryRewriteGroup;
@@ -25,6 +26,17 @@ import java.util.concurrent.atomic.AtomicBoolean;
 /** Original ordinary SDK maintenance resources. This class has no provider credentials, publication or dispatch. */
 @Internal
 public final class LanceSdkCompactionCatalogFormat implements LanceCompactionCatalogFormat {
+    @Override public LanceCompactionAuthority.StageSource openPlanningSource(SourceCatalogDeclaration declaration,
+            CompactionPlanningRequest request, PlanningAccess original) {
+        if (!"lance".equals(declaration.provider()) || !request.matchesDeployment(declaration)
+                || (!declaration.allowedTenants().isEmpty() && !declaration.allowedTenants().contains(request.tenant()))
+                || !request.table().location().startsWith("s3://")
+                || !declaration.properties().getOrDefault("warehouse", "").startsWith("s3://")) {
+            throw new IllegalArgumentException("Original ordinary Lance metadata planning is unavailable");
+        }
+        return Objects.requireNonNull(original.open(request));
+    }
+
     @Override public boolean supportsWorkerCompaction(SourceCatalogDeclaration declaration, TaskRequest request,
             CompactionStageCodec.Work work, long spoolLimit) {
         try {
