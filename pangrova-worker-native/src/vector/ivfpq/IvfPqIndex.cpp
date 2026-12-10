@@ -407,32 +407,53 @@ resource::OwnerVector<IvfPqCandidate> IvfPqIndex::search(
   for (int64_t selected = 0; selected < probes; ++selected) {
     checkpoint();
     const int64_t cluster = coarse[static_cast<size_t>(selected)].second;
-    for (int64_t subvector = 0; subvector < config_.pq_subvectors; ++subvector) {
+    const uint64_t begin = list_offsets_[static_cast<size_t>(cluster)];
+    const uint64_t end = list_offsets_[static_cast<size_t>(cluster + 1)];
+    if (begin == end) continue;
+
+    const auto fill_lookup = [&](int64_t subvector, int64_t code) {
+      checkpoint();
       const int64_t offset = subvector * subvector_dimension_;
-      for (int64_t code = 0; code < codebook_size_; ++code) {
-        checkpoint();
-        const float* centroid = pq_codebooks_.data() +
-            (subvector * codebook_size_ + code) * subvector_dimension_;
-        double value = 0;
-        double norm = 0;
-        for (int64_t dim = 0; dim < subvector_dimension_; ++dim) {
-          const double reconstructed = static_cast<double>(centroid[dim]) +
-              coarse_centroids_[static_cast<size_t>(
-                  cluster * config_.dimension + offset + dim)];
-          const double query_value = query[offset + dim];
-          if (config_.metric == DistanceMetric::L2) {
-            const double delta = query_value - reconstructed;
-            value += delta * delta;
-          } else {
-            value += query_value * reconstructed;
-            norm += reconstructed * reconstructed;
-          }
+      const float* centroid = pq_codebooks_.data() +
+          (subvector * codebook_size_ + code) * subvector_dimension_;
+      double value = 0;
+      double norm = 0;
+      for (int64_t dim = 0; dim < subvector_dimension_; ++dim) {
+        const double reconstructed = static_cast<double>(centroid[dim]) +
+            coarse_centroids_[static_cast<size_t>(
+                cluster * config_.dimension + offset + dim)];
+        const double query_value = query[offset + dim];
+        if (config_.metric == DistanceMetric::L2) {
+          const double delta = query_value - reconstructed;
+          value += delta * delta;
+        } else {
+          value += query_value * reconstructed;
+          norm += reconstructed * reconstructed;
         }
-        const size_t ordinal = static_cast<size_t>(subvector * codebook_size_ + code);
-        lookup[ordinal] = config_.metric == DistanceMetric::INNER_PRODUCT
-            ? -value : value;
-        if (config_.metric == DistanceMetric::COSINE) {
-          norms[ordinal] = norm;
+      }
+      const size_t ordinal = static_cast<size_t>(subvector * codebook_size_ + code);
+      lookup[ordinal] = config_.metric == DistanceMetric::INNER_PRODUCT ? -value : value;
+      if (config_.metric == DistanceMetric::COSINE) {
+        norms[ordinal] = norm;
+      }
+    };
+
+    // A short list needs only the codes its rows actually use. Even with
+    // duplicates, this evaluates at most one quarter of a complete lookup.
+    // Every code read by the rank loop is refreshed for this list; unused
+    // scratch cells are never consulted. Retain the same task owner.
+    if (end - begin <= static_cast<uint64_t>(codebook_size_ / 4)) {
+      for (uint64_t position = begin; position < end; ++position) {
+        for (int64_t subvector = 0; subvector < config_.pq_subvectors; ++subvector) {
+          const uint8_t code = codes_[static_cast<size_t>(
+              position * config_.pq_subvectors + subvector)];
+          fill_lookup(subvector, code);
+        }
+      }
+    } else {
+      for (int64_t subvector = 0; subvector < config_.pq_subvectors; ++subvector) {
+        for (int64_t code = 0; code < codebook_size_; ++code) {
+          fill_lookup(subvector, code);
         }
       }
     }

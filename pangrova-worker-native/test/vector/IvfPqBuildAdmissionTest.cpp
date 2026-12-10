@@ -177,6 +177,64 @@ TEST(IvfPqBuildAdmissionTest, LimitedCandidatesAreCanonicalPrefixOfSameProbedLis
   }
 }
 
+TEST(IvfPqBuildAdmissionTest, ShortEmptyAndDenseListsPreserveExactApproximateRankAfterReopen) {
+  pangrova::test::TestTempDirectory directory;
+  // A valid small tail index can have fewer rows than coarse centroids.
+  // Duplicate vectors create occupied lists of 4, 8 and 20 rows, with
+  // residuals exactly zero, and the remaining coarse lists are empty.
+  constexpr int64_t count = 32;
+  constexpr int64_t dimension = 4;
+  const float rows[3][4] = {{1, 2, 3, 4}, {-2, 1, -3, 2}, {4, 4, 2, 1}};
+  std::vector<float> values(count * dimension);
+  for (int64_t row = 0; row < count; ++row) {
+    std::copy_n(rows[row < 4 ? 0 : row < 12 ? 1 : 2], dimension,
+        values.data() + row * dimension);
+  }
+  const std::vector<std::vector<float>> queries{{0, 0, 0, 0}, {2, -3, 1, 4}, {1, 2, 3, 4}};
+  for (const auto metric : {DistanceMetric::L2, DistanceMetric::COSINE, DistanceMetric::INNER_PRODUCT}) {
+    const IvfPqConfig config{dimension, 64, 2, 5, 1, count, metric};
+    const auto grant = IvfPqIndex::estimatePeakBuildBytes(count, dimension, config);
+    IvfPqIndex built(config);
+    built.build(values.data(), count, dimension, {[] {}, grant, 0, 1});
+    const auto path = (directory.path() / ("mixed-" + std::to_string(static_cast<int>(metric)))).string();
+    ASSERT_TRUE(built.save(path));
+    IvfPqIndex restored(config);
+    ASSERT_TRUE(restored.load(path, grant));
+
+    CountingOwner owner;
+    for (const auto& query : queries) {
+      std::vector<IvfPqCandidate> expected;
+      for (int64_t row = 0; row < count; ++row) {
+        expected.push_back({row, metricDistance(metric, query.data(), values.data() + row * dimension,
+                                                 dimension)});
+      }
+      std::sort(expected.begin(), expected.end(), [](const auto& left, const auto& right) {
+        return left.distance < right.distance ||
+            (left.distance == right.distance && left.node_id < right.node_id);
+      });
+      size_t callbacks = 0;
+      {
+        const auto actual = restored.search(query.data(), count, 64, owner, [&] { ++callbacks; });
+        ASSERT_EQ(actual.size(), expected.size());
+        for (size_t i = 0; i < actual.size(); ++i) {
+          EXPECT_EQ(actual[i].node_id, expected[i].node_id);
+          EXPECT_NEAR(actual[i].distance, expected[i].distance, 1e-12);
+        }
+      }
+      // Only occupied codes in the short lists and the full codebook in
+      // the long list are computed. The previous path evaluates all 4096
+      // lookup cells, including the 61 empty lists.
+      EXPECT_LT(callbacks, 512);
+      EXPECT_EQ(owner.live, 0);
+      size_t visited = 0;
+      EXPECT_THROW(restored.search(query.data(), count, 64, owner, [&] {
+        if (++visited == callbacks / 2) throw std::runtime_error("cancel mixed scan");
+      }), std::runtime_error);
+      EXPECT_EQ(owner.live, 0);
+    }
+  }
+}
+
 TEST(IvfPqBuildAdmissionTest, TaskOwnedSaveObservesBoundedChunksAndReopensExactIndex) {
   pangrova::test::TestTempDirectory directory;
   constexpr int64_t count = 16'385;
