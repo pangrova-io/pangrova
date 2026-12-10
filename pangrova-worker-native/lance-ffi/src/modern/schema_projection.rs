@@ -107,48 +107,53 @@ fn plan_fragment(
     if !fragment.overlays.is_empty() {
         return Err(invalid("Schema projection rejects unsupported overlays"));
     }
-    let physical: Vec<Schema> = fragment
-        .files
-        .iter()
-        .map(|file| file.schema(&manifest.schema))
-        .collect();
+    // Verify the requested schema is an exact top-level projection of the
+    // accepted manifest before handing only those field trees to the SDK.
+    // The official DataFile::schema projects each top-level tree
+    // independently, including structural headers and partial children.
+    let accepted: HashMap<_, _> = manifest.schema.fields.iter()
+        .map(|field| (field.id, field)).collect();
+    let requested: HashMap<_, _> = schema.fields.iter().enumerate()
+        .map(|(position, field)| (field.id, position)).collect();
+    if schema.metadata != manifest.schema.metadata || requested.len() != schema.fields.len()
+        || accepted.len() != manifest.schema.fields.len()
+        || schema.fields.iter().any(|field| accepted.get(&field.id).copied() != Some(field))
+    {
+        return Err(invalid("Projection is not an exact accepted schema selection"));
+    }
+    // Index original owner claims once instead of cloning the full manifest
+    // schema for every sidecar and searching each carrier per requested field.
+    // A raw declared ID without an SDK-projected field is never a null fallback.
+    let mut owners = vec![None; schema.fields.len()];
+    let mut declared = HashSet::new();
+    for (index, file) in fragment.files.iter().enumerate() {
+        declared.extend(file.fields.iter().copied().filter(|id| requested.contains_key(id)));
+        let physical = file.schema(schema);
+        for field in physical.fields {
+            let position = *requested.get(&field.id)
+                .ok_or_else(|| invalid("SDK carrier returned an unrelated projected field"))?;
+            if field != schema.fields[position] || owners[position].replace(index).is_some() {
+                return Err(invalid("Partial nested or ambiguous field carrier is not qualified"));
+            }
+        }
+    }
+
     let mut groups = BTreeMap::<usize, Vec<(usize, Field)>>::new();
     let mut absent = Vec::new();
     for (position, expected) in schema.fields.iter().enumerate() {
-        let mut carriers = physical.iter().enumerate().filter_map(|(index, physical)| {
-            physical
-                .fields
-                .iter()
-                .find(|field| field.id == expected.id)
-                .map(|field| (index, field))
-        });
-        match carriers.next() {
-            Some((index, field)) if field == expected && carriers.next().is_none() => {
-                groups
-                    .entry(index)
-                    .or_default()
-                    .push((position, expected.clone()));
+        match owners[position] {
+            Some(index) => {
+                groups.entry(index).or_default().push((position, expected.clone()));
             }
-            Some(_) => {
-                return Err(invalid(
-                    "Partial nested or ambiguous field carrier is not qualified",
-                ))
-            }
-            None if expected.nullable
-                && expected.children.is_empty()
-                && !fragment
-                    .files
-                    .iter()
-                    .any(|file| file.fields.contains(&expected.id)) =>
+            None if expected.nullable && expected.children.is_empty()
+                && !declared.contains(&expected.id) =>
             {
                 // Only an actual metadata-only absent nullable scalar can
                 // become typed null; no same-name old field or bad map fallback.
                 absent.push(position);
             }
             None => {
-                return Err(invalid(
-                    "Required or declared physical field has no exact carrier",
-                ))
+                return Err(invalid("Required or declared physical field has no exact carrier"))
             }
         }
     }
