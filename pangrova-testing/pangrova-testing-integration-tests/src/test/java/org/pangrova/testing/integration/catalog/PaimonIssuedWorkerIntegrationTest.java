@@ -20,13 +20,18 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.pangrova.batch.api.page.Page;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
+import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.paimon.PaimonIssuedPageSink;
 import org.pangrova.connector.paimon.handle.PaimonOutputHandleCodec;
 import org.pangrova.connector.paimon.handle.PaimonOutputTableHandle;
@@ -47,6 +52,9 @@ import org.pangrova.metadata.api.enums.CatalogType;
 import org.pangrova.persistence.ai.postgresql.embedding.JdbcCurrentModelAuthority;
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonRetainedPublications;
+import org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonServingCatalog;
+import org.pangrova.persistence.coordination.postgresql.lease.JdbcDistributedLease;
+import org.pangrova.persistence.table.postgresql.control.JdbcTableControlStore;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.persistence.query.api.commit.WriteCommitFingerprint;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
@@ -171,6 +179,93 @@ public class PaimonIssuedWorkerIntegrationTest {
                     "native.storage.s3.access-key", "fixture", "native.storage.s3.secret-key", "fixture");
             verifyFixedStorage(db, scratch, properties, () -> fixture.wire().requests().size(), false);
         });
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = StorageType.class, names = {"S3", "OSS"})
+    @Timeout(360)
+    void fixedRetainedAppendCompactsThroughIndependentWorker(StorageType provider) throws Exception {
+        var db = MigratedPostgres.create();
+        org.flywaydb.core.Flyway.configure().dataSource(db).schemas("shuffle").defaultSchema("shuffle")
+                .locations("classpath:org/pangrova/shuffle/migration").load().migrate();
+        exerciseFixedCompaction(db, directory, provider);
+    }
+
+    static void exerciseFixedCompaction(DataSource db, Path scratch, StorageType provider) throws Exception {
+        PaimonCatalogAuthorityIntegrationTest.installSecurity(db);
+        switch (provider) {
+            case S3 -> S3SdkWireFixture.exercise(scratch, "session-test", fixture -> {
+                var storage = new S3FormatSdkWireIntegrationTest.OfficialS3(fixture);
+                var trust = scratch.resolve("s3-fixed-worker-trust.jks");
+                fixture.wire().writeTrustStore(trust, "test-fixture".toCharArray());
+                verifyFixedCompaction(db, scratch, storage, fixture.wire().endpoint(), "us-west-1", trust,
+                        () -> fixture.wire().requests().size());
+            });
+            case OSS -> OssSdkWireFixture.exerciseDefaultTrust(scratch, "fixed-compact-wire", fixture -> {
+                var storage = new PaimonOssSdkWireTest.OfficialOss(fixture);
+                verifyFixedCompaction(db, scratch, storage, fixture.wire().endpoint(), "cn-hangzhou", fixture.root(),
+                        () -> fixture.wire().requests().size());
+            });
+            default -> throw new IllegalArgumentException("Unsupported fixed compaction fixture storage");
+        }
+    }
+
+    private static void verifyFixedCompaction(DataSource db, Path scratch, PaimonSdkStorageProbe storage,
+            String endpoint, String region, Path trust, java.util.function.IntSupplier providerRequests)
+            throws Exception {
+        String scheme = storage.storageType().name().toLowerCase(java.util.Locale.ROOT);
+        String prefix = "native.storage." + scheme + ".";
+        var properties = Map.of("warehouse", scheme + "://session-test/wh",
+                prefix + "endpoint", endpoint, prefix + "region", region, prefix + "path-style-access", "true",
+                prefix + "tls-enabled", "true", prefix + "access-key", "fixture", prefix + "secret-key", "fixture");
+        var fixed = verifyFixedStorage(db, scratch, properties, providerRequests, false);
+        var source = fixed.publication();
+        var root = source.root();
+        var location = ObjectLocation.forRoot(ExactSourceReadContract.PAIMON_REVISION_PROFILE, storage.storageType(),
+                root.scope().tableRoot(), endpoint, region,
+                Map.of("access-key-id", "fixture", "secret-access-key", "fixture"), Map.of("path-style-access", "true"));
+        var key = new SourceTableKey(root.tenant(), new SchemaTableName(root.schema(), root.table()));
+        var selected = new JdbcPaimonServingCatalog(db, root.deployment()).select(key, java.util.OptionalLong.empty())
+                .orElseThrow();
+        assertThat(selected.publication()).isEqualTo(source);
+        var schema = org.apache.paimon.schema.TableSchema.fromJson(selected.seed().json());
+        var options = new org.apache.paimon.CoreOptions(org.apache.paimon.options.Options.fromMap(schema.options()));
+        assertThat(options.bucket()).isEqualTo(2);
+        int filesPerGroup = 3;
+        long workingSet = Math.multiplyExact((long) filesPerGroup, options.targetFileSize(false));
+        var budget = new CompactionPlan.Budget(1, 65_536, filesPerGroup, 16_000_000,
+                workingSet, 8, 16_000_000);
+        var table = new JdbcTableControlStore(db).find(root.deployment().catalog(), root.schema(), root.table())
+                .orElseThrow();
+        var leases = new JdbcDistributedLease(db);
+        String leaseKey = "table-maintenance:" + table.tableId();
+        var lease = leases.tryAcquire(leaseKey, "stage-owner", Duration.ofMinutes(5)).orElseThrow();
+        PaimonRetainedPublication compact;
+        try {
+            var drafts = Files.createDirectory(scratch.resolve("compact-drafts"));
+            var input = new PaimonSdkSessionTests.PublishedCompactionInput(fixed.declaration(), table, source,
+                    storage, location, drafts, trust, budget, 2, filesPerGroup);
+            compact = PaimonSdkSessionTests.compactPublished(db, input, lease).publication();
+        } finally {
+            leases.release(leaseKey, lease.holderId(), lease.epoch());
+        }
+        var catalog = discover(db).open(root.deployment());
+        assertThat(compact.snapshot()).isEqualTo(source.snapshot() + 1);
+        var expected = new ArrayList<>(java.util.stream.LongStream.range(0, 16).boxed().toList());
+        var repeated = java.util.stream.LongStream.range(16, 32).boxed().toList();
+        expected.addAll(repeated);
+        expected.addAll(repeated);
+        for (var version : List.of(source, compact)) {
+            var pin = new SnapshotPinOwner(UUID.randomUUID().toString(), 0, "fixed-compact-read");
+            catalog.pin(version, pin);
+            try {
+                var actual = new ArrayList<Long>();
+                catalog.read(version.reference(), pin, row -> actual.add(row.getLong("id")));
+                assertThat(actual).containsExactlyInAnyOrderElementsOf(expected);
+            } finally {
+                catalog.revoke(version, pin);
+            }
+        }
     }
 
     private static void exercise(DataSource db, Path scratch, boolean dispatch, boolean fixed) throws Exception {
@@ -416,7 +511,9 @@ public class PaimonIssuedWorkerIntegrationTest {
                         .create(Optional.of(db)).control()).orElseThrow();
     }
 
-    private static void verifyFixedStorage(DataSource db, Path scratch, Map<String, String> properties,
+    private record FixedPublished(PaimonRetainedPublication publication, SourceCatalogDeclaration declaration) {}
+
+    private static FixedPublished verifyFixedStorage(DataSource db, Path scratch, Map<String, String> properties,
             java.util.function.IntSupplier providerRequests, boolean dispatch)
             throws Exception {
         var serving = new java.util.HashMap<>(properties);
@@ -432,19 +529,23 @@ public class PaimonIssuedWorkerIntegrationTest {
                         + "('file.format'='parquet','manifest.merge-min-count'='1000','bucket'='2','bucket-key'='id')");
         var retained = new JdbcPaimonRetainedPublications(db);
         var drafts = Files.createDirectory(scratch.resolve("fixed-drafts"));
+        PaimonRetainedPublication latest;
         try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 100, 16,
                 Math.toIntExact(Duration.ofDays(1).toHours()), 1024));
                 var endpoint = new OriginalCatalogEndpoint(db)) {
-            fixedGenerations(db, created.root().tableUuid(), catalog, journal, endpoint, retained, drafts,
+            latest = fixedGenerations(db, created.root().tableUuid(), catalog, journal, endpoint, retained, drafts,
                     providerRequests, dispatch, descriptor);
         }
         try (var remaining = Files.list(drafts)) {
             assertThat(remaining).isEmpty();
         }
+        return new FixedPublished(latest, new SourceCatalogDeclaration(deployment, "paimon", descriptor.properties(),
+                descriptor.allowedTenants()));
     }
 
     /** Actual SQL registration, durable original issuance, real Arrow page sessions, exact SDK publication/reads. */
-    private static void fixedGenerations(DataSource db, UUID table, Catalog catalog, JdbcQueryStateJournal journal,
+    private static PaimonRetainedPublication fixedGenerations(DataSource db, UUID table, Catalog catalog,
+            JdbcQueryStateJournal journal,
             OriginalCatalogEndpoint endpoint, JdbcPaimonRetainedPublications retained, Path drafts,
             java.util.function.IntSupplier providerRequests, boolean dispatch, CatalogDescriptor descriptor)
             throws Exception {
@@ -499,6 +600,7 @@ public class PaimonIssuedWorkerIntegrationTest {
             assertThat(values).containsExactlyInAnyOrderElementsOf(expected);
             catalog.revoke(versions.get(i), pins.get(i));
         }
+        return versions.get(versions.size() - 1);
     }
 
     private static Planned servingAppend(DataSource db, CatalogDescriptor descriptor, Catalog catalog, UUID table) {

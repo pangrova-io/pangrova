@@ -236,7 +236,11 @@ final class PaimonIndependentCompactionWorker implements AutoCloseable {
                 }));
         var actual = reports.stream().filter(report -> report.taskId().equals(request.getAttempt().getTaskId())
                 && report.terminalEvidence() != null && report.terminalEvidence().report().hasCompactionStageReceipt())
-                .findFirst().orElseThrow(() -> new AssertionError(diagnostic(directory)));
+                .findFirst().orElseThrow(() -> new AssertionError(reports.stream()
+                        .filter(report -> report.taskId().equals(request.getAttempt().getTaskId())
+                                && report.terminalEvidence() != null)
+                        .map(report -> report.terminalEvidence().report().getError().getMessage()).toList()
+                        + "\n" + diagnostic(directory)));
         assertThat(actual.workerId()).isEqualTo(endpoint.workerId());
         return actual.terminalEvidence().report();
     }

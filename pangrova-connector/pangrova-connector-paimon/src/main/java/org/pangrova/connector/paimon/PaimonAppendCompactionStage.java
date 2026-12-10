@@ -7,6 +7,7 @@ import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.disk.IOManagerImpl;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.operation.BaseAppendFileStoreWrite;
+import org.apache.paimon.operation.FileSystemWriteRestore;
 import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.sink.CommitMessage;
@@ -99,6 +100,13 @@ final class PaimonAppendCompactionStage implements AutoCloseable {
                     ? table.copy(Map.of(CoreOptions.WRITE_ONLY.key(), "false")) : table;
             writer = writerTable.newWrite(commitUser);
             writer.withCompactExecutor(compactExecutor).withIOManager(spill);
+            if (table.bucketMode() == BucketMode.HASH_FIXED) {
+                // SDK default restore searches mutable filesystem snapshots.
+                // The admitted catalog-backed source exposes the exact parent only.
+                writer.withWriteRestore(new FileSystemWriteRestore(writerTable.coreOptions(),
+                        writerTable.snapshotManager(), writerTable.store().newScan(),
+                        writerTable.store().newIndexFileHandler(), parent.id()));
+            }
             if (!(writer.getWrite() instanceof BaseAppendFileStoreWrite append)) {
                 throw new IOException("Paimon SDK writer differs from the plain append stage");
             }

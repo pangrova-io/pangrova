@@ -28,6 +28,7 @@ import org.pangrova.connector.paimon.PaimonSdkCatalogFormat;
 import org.pangrova.connector.paimon.PaimonSnapshotCommitPolicy;
 import org.pangrova.connector.paimon.enums.PaimonSystemTableView;
 import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
+import org.pangrova.coordination.api.lease.LeaseEntry;
 import org.pangrova.coordinator.query.statement.CompactionAdmissionTestRequests;
 import org.pangrova.coordinator.query.statement.WorkerCompactionRunAdmission;
 import org.pangrova.filesystem.api.object.ObjectLocation;
@@ -469,103 +470,13 @@ final class PaimonSdkSessionTests {
         var latest = servingLatest.select(key, OptionalLong.empty()).orElseThrow();
         var stageLease = leaseStore.tryAcquire(leaseKey, "stage-owner", Duration.ofMinutes(5)).orElseThrow();
         try {
-            var latestVersion = PaimonCompactionAuthority.version(latest.publication()).token();
-            var runId = UUID.randomUUID();
-            var anchor = new JdbcExecutionAnchorStore(db).tryAcquireQuery(runId.toString(),
-                    "leader", "coordinator-incarnation", Duration.ofMinutes(5), root.tenant()).orElseThrow().anchor();
-            var binding = CatalogExecutionBinding.newBuilder().setCatalogName(root.deployment().catalog())
-                    .setConnectorProvider("paimon").setCatalogIncarnationId(root.deployment().incarnation())
-                    .setCatalogRevision(root.deployment().revision())
-                    .setConfigurationFingerprint(org.pangrova.protocol.catalog.CatalogDeploymentFingerprint
-                            .checksum(declaration)).build();
-            var stageSecurity = SecurityContext.newBuilder().setTenantId(root.tenant()).setPrincipal("alice").build();
-            var admitted = WorkerCompactionRunAdmission.capture(
-                    budget, Instant.now().plus(Duration.ofMinutes(5)), binding,
-                    new org.pangrova.connector.api.metadata.table.TableIdentity("PAIMON", root.tableUuid().toString(),
-                            root.scope().tableRoot(), root.schemaFingerprint()), root.schema(), root.table(), anchor,
-                    stageSecurity);
-            var run = TableMaintenanceRun.running(runId, table, MaintenanceOperation.COMPACT, "MANUAL", latestVersion,
-                    "alice", Instant.now(), admitted.details(root.tenant(), stageLease));
-            var history = new JdbcTableControlMaintenanceStore(db);
-            history.createRun(run);
-            var storedRun = history.findRun(runId).orElseThrow();
-            var storedAdmission = WorkerCompactionRunAdmission.reopen(storedRun);
-            assertThat(storedAdmission).isEqualTo(admitted);
-            var context = storedAdmission.requireOriginal(storedRun, stageLease, binding, anchor, stageSecurity);
+            var compacted = compactPublished(db, new PublishedCompactionInput(declaration, table,
+                    latest.publication(), objects, location, drafts, workerTrustMaterial, budget,
+                    expectedGroups, minimum), stageLease);
+            var publishedCompact = compacted.publication();
+            var originalStage = compacted.recorded();
             var authority = new JdbcPaimonCompactionAuthority(db, root.deployment());
-            var originalStage = authority.admit(key, "alice", context);
-            int before = objects.puts();
-            var workerDirectory = drafts.resolveSibling("worker");
-            PaimonRetainedPublication publishedCompact;
-            try (var worker = workerTrustMaterial == null ? null
-                    : PaimonIndependentCompactionWorker.start(db, workerDirectory, workerTrustMaterial,
-                            objects.storageType(), workingSet)) {
-                if (worker != null) registerCompactionWorker(db, worker.endpoint());
-                publishedCompact = PaimonRetainedCompactionStageProbe.execute(db, authority, originalStage,
-                    location, objects::provider, drafts, worker, budget, anchor, stageLease, (page, endpoint) -> {
-                        var issued = new JdbcCompactionPageAuthority(db).issue(page).issued();
-                        var work = new CompactionStageCodec.Work(binding,
-                                root.schema(), root.table(), page.cursor().ordinal(), issued.attempts().get(0));
-                        if (worker == null) registerCompactionWorker(db, endpoint);
-                        var grant = StageResourceGrant.newBuilder().setCpuSlots(1)
-                                .setJvmHeapBytes(storedAdmission.budget().maxWorkingSetBytesPerGroup())
-                                .setSpillBytes(128_000_000).setObjectStoreReadBytes(16_000_000)
-                                .setObjectStoreWriteBytes(16_000_000).build();
-                        var request = CompactionAdmissionTestRequests.create(work, anchor, stageSecurity,
-                                storedAdmission.deadline().toEpochMilli(), 1, endpoint.identity(), grant);
-                        if (worker != null) {
-                            int beforeProbePuts = objects.puts();
-                            int beforeProbeReads = objects.ranges();
-                            worker.preflight(request);
-                            assertThat(objects.puts()).isEqualTo(beforeProbePuts);
-                            assertThat(objects.ranges()).isEqualTo(beforeProbeReads);
-                        }
-                        var seal = CanonicalTaskAdmissionSeals.create(request);
-                        var event = new TaskStateEvent(new JournalEventContext(work.attempt().attemptId(),
-                                System.currentTimeMillis(), anchor.ownerId()), run.runId().toString(),
-                                request.getAttempt().getTaskId(),
-                                endpoint.workerId(), "SCHEDULED", 0, 0,
-                                new TaskIssuance(endpoint.host(), endpoint.port(),
-                                anchor.ownerIncarnation(), anchor.fencingToken(), seal.toByteArray(), null, null,
-                                    new TaskIssuance.DrainIdentity(
-                                            Sha256Digests.sha256Hex(seal.getAttempt().toByteArray()), false)));
-                        var issuance = new JdbcCompactionWorkerAuthority(db);
-                        assertThat(issuance.enroll(event, request.toByteArray())).isTrue();
-                        var retainedRequest = issuance.originalRequest(runId, work.pageOrdinal(),
-                                work.attempt().group().ordinal(), work.attempt().attemptId()).orElseThrow();
-                        assertThat(retainedRequest.bytes()).isEqualTo(request.toByteArray());
-                        return new PaimonRetainedCompactionStageProbe.Issued(issued, request, event);
-                    });
-            }
-            assertThat(objects.puts()).isGreaterThan(before);
-            try (var c = db.getConnection(); var q = c.prepareStatement("""
-                    SELECT output_object_count,output_file_count,output_bytes,sealed_at
-                      FROM paimon_compaction_stage_executions WHERE fingerprint=?
-                    """)) {
-                q.setString(1, originalStage.admission().fingerprint());
-                try (var rows = q.executeQuery()) {
-                    for (int group = 0; group < expectedGroups; group++) {
-                        assertThat(rows.next()).isTrue();
-                        assertThat(rows.getInt(1)).isPositive();
-                        assertThat(rows.getInt(2)).isOne();
-                        assertThat(rows.getLong(3)).isPositive();
-                        assertThat(rows.getTimestamp(4)).isNotNull();
-                    }
-                    assertThat(rows.next()).isFalse();
-                }
-            }
             var serving = new JdbcPaimonServingCatalog(db, root.deployment());
-            assertThat(serving.select(key, OptionalLong.empty()).orElseThrow().publication()).isEqualTo(publishedCompact);
-            assertThat(publishedCompact.snapshot()).isEqualTo(latest.publication().snapshot() + 1);
-            assertThat(serving.select(key, OptionalLong.of(latest.publication().snapshot())).orElseThrow())
-                    .isEqualTo(latest);
-            assertThat(new JdbcPaimonCompactionAuthority(db, root.deployment()).published(originalStage))
-                    .contains(publishedCompact);
-            var terminal = new JdbcTableControlMaintenanceStore(db).listRuns(table.tableId(), 1).get(0);
-            assertThat(terminal.state()).isEqualTo(MaintenanceRunState.SUCCEEDED);
-            var publishedCounts = CompactionPublicationMetrics.fromDetails(terminal.details()).orElseThrow();
-            assertThat(publishedCounts.outputFilesPublished()).isEqualTo(expectedGroups);
-            assertThat(publishedCounts.inputFilesReplaced()).isEqualTo((long) minimum * expectedGroups);
             // A later ordinary APPEND must inherit the exact compact owner, not
             // assume every accepted parent had an ordinary write receipt.
             var compactHead = new PaimonSnapshotCommitPolicy.Head(root.tableUuid(), root.branch(),
@@ -615,6 +526,134 @@ final class PaimonSdkSessionTests {
             }
         } finally {
             leaseStore.release(leaseKey, stageLease.holderId(), stageLease.epoch());
+        }
+    }
+
+    record PublishedCompactionInput(SourceCatalogDeclaration declaration, TableControlRecord table,
+            PaimonRetainedPublication source, PaimonSdkStorageProbe objects, ObjectLocation location,
+            Path drafts, Path workerTrustMaterial, CompactionPlan.Budget budget, int expectedGroups, int filesPerGroup) {}
+
+    record Compacted(PaimonRetainedPublication publication, PaimonCompactionAuthority.Recorded recorded) {}
+
+    /** Reuse the actual persisted run, original exact pages, and real independent SDK Worker. */
+    static Compacted compactPublished(DataSource db, PublishedCompactionInput input, LeaseEntry stageLease)
+            throws Exception {
+        var declaration = input.declaration();
+        var table = input.table();
+        var root = input.source().root();
+        var key = new SourceTableKey(root.tenant(), new SchemaTableName(root.schema(), root.table()));
+        var latest = new JdbcPaimonServingCatalog(db, root.deployment()).select(key, OptionalLong.empty()).orElseThrow();
+        assertThat(latest.publication()).isEqualTo(input.source());
+        var objects = input.objects();
+        var location = input.location();
+        var drafts = input.drafts();
+        var workerTrustMaterial = input.workerTrustMaterial();
+        var budget = input.budget();
+        long workingSet = budget.maxWorkingSetBytesPerGroup();
+        int expectedGroups = input.expectedGroups();
+        int filesPerGroup = input.filesPerGroup();
+        var latestVersion = PaimonCompactionAuthority.version(latest.publication()).token();
+        var runId = UUID.randomUUID();
+        var anchor = new JdbcExecutionAnchorStore(db).tryAcquireQuery(runId.toString(),
+                "leader", "coordinator-incarnation", Duration.ofMinutes(5), root.tenant()).orElseThrow().anchor();
+        var binding = CatalogExecutionBinding.newBuilder().setCatalogName(root.deployment().catalog())
+                .setConnectorProvider("paimon").setCatalogIncarnationId(root.deployment().incarnation())
+                .setCatalogRevision(root.deployment().revision())
+                .setConfigurationFingerprint(org.pangrova.protocol.catalog.CatalogDeploymentFingerprint
+                        .checksum(declaration)).build();
+        var stageSecurity = SecurityContext.newBuilder().setTenantId(root.tenant()).setPrincipal("alice").build();
+        var admitted = WorkerCompactionRunAdmission.capture(
+                budget, Instant.now().plus(Duration.ofMinutes(5)), binding,
+                new org.pangrova.connector.api.metadata.table.TableIdentity("PAIMON", root.tableUuid().toString(),
+                        root.scope().tableRoot(), root.schemaFingerprint()), root.schema(), root.table(), anchor,
+                stageSecurity);
+        var run = TableMaintenanceRun.running(runId, table, MaintenanceOperation.COMPACT, "MANUAL", latestVersion,
+                "alice", Instant.now(), admitted.details(root.tenant(), stageLease));
+        var history = new JdbcTableControlMaintenanceStore(db);
+        history.createRun(run);
+        var storedRun = history.findRun(runId).orElseThrow();
+        var storedAdmission = WorkerCompactionRunAdmission.reopen(storedRun);
+        assertThat(storedAdmission).isEqualTo(admitted);
+        var context = storedAdmission.requireOriginal(storedRun, stageLease, binding, anchor, stageSecurity);
+        var authority = new JdbcPaimonCompactionAuthority(db, root.deployment());
+        var originalStage = authority.admit(key, "alice", context);
+        int before = objects.puts();
+        var workerDirectory = drafts.resolveSibling("worker");
+        PaimonRetainedPublication publishedCompact;
+        try (var worker = workerTrustMaterial == null ? null
+                : PaimonIndependentCompactionWorker.start(db, workerDirectory, workerTrustMaterial,
+                        objects.storageType(), workingSet)) {
+            if (worker != null) registerCompactionWorker(db, worker.endpoint());
+            publishedCompact = PaimonRetainedCompactionStageProbe.execute(db, authority, originalStage,
+                location, objects::provider, drafts, worker, budget, anchor, stageLease, (page, endpoint) -> {
+                    var issued = new JdbcCompactionPageAuthority(db).issue(page).issued();
+                    var work = new CompactionStageCodec.Work(binding,
+                            root.schema(), root.table(), page.cursor().ordinal(), issued.attempts().get(0));
+                    if (worker == null) registerCompactionWorker(db, endpoint);
+                    var grant = StageResourceGrant.newBuilder().setCpuSlots(1)
+                            .setJvmHeapBytes(storedAdmission.budget().maxWorkingSetBytesPerGroup())
+                            .setSpillBytes(128_000_000).setObjectStoreReadBytes(16_000_000)
+                            .setObjectStoreWriteBytes(16_000_000).build();
+                    var request = CompactionAdmissionTestRequests.create(work, anchor, stageSecurity,
+                            storedAdmission.deadline().toEpochMilli(), 1, endpoint.identity(), grant);
+                    if (worker != null) {
+                        int beforeProbePuts = objects.puts();
+                        int beforeProbeReads = objects.ranges();
+                        worker.preflight(request);
+                        assertThat(objects.puts()).isEqualTo(beforeProbePuts);
+                        assertThat(objects.ranges()).isEqualTo(beforeProbeReads);
+                    }
+                    var seal = CanonicalTaskAdmissionSeals.create(request);
+                    var event = new TaskStateEvent(new JournalEventContext(work.attempt().attemptId(),
+                            System.currentTimeMillis(), anchor.ownerId()), run.runId().toString(),
+                            request.getAttempt().getTaskId(),
+                            endpoint.workerId(), "SCHEDULED", 0, 0,
+                            new TaskIssuance(endpoint.host(), endpoint.port(),
+                            anchor.ownerIncarnation(), anchor.fencingToken(), seal.toByteArray(), null, null,
+                                new TaskIssuance.DrainIdentity(
+                                        Sha256Digests.sha256Hex(seal.getAttempt().toByteArray()), false)));
+                    var issuance = new JdbcCompactionWorkerAuthority(db);
+                    assertThat(issuance.enroll(event, request.toByteArray())).isTrue();
+                    var retainedRequest = issuance.originalRequest(runId, work.pageOrdinal(),
+                            work.attempt().group().ordinal(), work.attempt().attemptId()).orElseThrow();
+                    assertThat(retainedRequest.bytes()).isEqualTo(request.toByteArray());
+                    return new PaimonRetainedCompactionStageProbe.Issued(issued, request, event);
+                });
+        }
+        assertThat(objects.puts()).isGreaterThan(before);
+        assertProducedCompactionFiles(db, originalStage, expectedGroups);
+        var serving = new JdbcPaimonServingCatalog(db, root.deployment());
+        assertThat(serving.select(key, OptionalLong.empty()).orElseThrow().publication()).isEqualTo(publishedCompact);
+        assertThat(publishedCompact.snapshot()).isEqualTo(latest.publication().snapshot() + 1);
+        assertThat(serving.select(key, OptionalLong.of(latest.publication().snapshot())).orElseThrow())
+                .isEqualTo(latest);
+        assertThat(new JdbcPaimonCompactionAuthority(db, root.deployment()).published(originalStage))
+                .contains(publishedCompact);
+        var terminal = new JdbcTableControlMaintenanceStore(db).listRuns(table.tableId(), 1).get(0);
+        assertThat(terminal.state()).isEqualTo(MaintenanceRunState.SUCCEEDED);
+        var publishedCounts = CompactionPublicationMetrics.fromDetails(terminal.details()).orElseThrow();
+        assertThat(publishedCounts.outputFilesPublished()).isEqualTo(expectedGroups);
+        assertThat(publishedCounts.inputFilesReplaced()).isEqualTo((long) filesPerGroup * expectedGroups);
+        return new Compacted(publishedCompact, originalStage);
+    }
+
+    private static void assertProducedCompactionFiles(DataSource db, PaimonCompactionAuthority.Recorded originalStage,
+            int expectedGroups) throws SQLException {
+        try (var c = db.getConnection(); var q = c.prepareStatement("""
+                SELECT output_object_count,output_file_count,output_bytes,sealed_at
+                  FROM paimon_compaction_stage_executions WHERE fingerprint=?
+                """)) {
+            q.setString(1, originalStage.admission().fingerprint());
+            try (var rows = q.executeQuery()) {
+                for (int group = 0; group < expectedGroups; group++) {
+                    assertThat(rows.next()).isTrue();
+                    assertThat(rows.getInt(1)).isPositive();
+                    assertThat(rows.getInt(2)).isOne();
+                    assertThat(rows.getLong(3)).isPositive();
+                    assertThat(rows.getTimestamp(4)).isNotNull();
+                }
+                assertThat(rows.next()).isFalse();
+            }
         }
     }
 

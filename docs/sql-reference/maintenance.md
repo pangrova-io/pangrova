@@ -167,6 +167,11 @@ SDK writer, including when ingestion retains the table's `write-only = true`
 setting. The table setting is unchanged; the maintenance call does not enable
 background compaction in ingestion or change snapshot expiration.
 
+For admitted fixed-bucket distributed compaction, the SDK restores the files
+from the plan's exact input snapshot rather than a mutable filesystem latest
+pointer. The same original snapshot and physical before/after effects are
+verified before publication; this does not qualify additional table layouts.
+
 For ordinary append-only Paimon tables using `bucket = -1`, the connector uses
 Paimon's dedicated append compaction planner and tasks rather than its bucketed
 writer. Candidate eligibility and grouping follow the table's SDK compaction
