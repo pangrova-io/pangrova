@@ -191,7 +191,7 @@ class ReleaseDistributionTest(unittest.TestCase):
             (directory / "classpath.list").write_text("\n".join(entries) + "\n")
         for name in ("bin/pangrova.sh", "bin/pangrova-coordinator.sh", "bin/pangrova-worker.sh",
                      "bin/pangrova-standalone.sh", "bin/pangrova-shuffle.sh", "bin/pangrova-cli.sh",
-                     "bin/pangrova-classpath.sh", "etc/coordinator.yml", "etc/worker.yml",
+                     "bin/pangrova-classpath.sh", "bin/pangrova-java-options.sh", "etc/coordinator.yml", "etc/worker.yml",
                      "etc/standalone.yml", "etc/shuffle.yml.example", "LICENSE", "NOTICE"):
             path = distribution / name
             path.parent.mkdir(parents=True, exist_ok=True)

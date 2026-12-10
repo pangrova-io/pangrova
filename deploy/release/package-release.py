@@ -189,7 +189,7 @@ def validate_distribution(distribution, bundle_name, bundle_sha):
         fail("Flat role closure contains a different Native classifier")
     for name in ("bin/pangrova.sh", "bin/pangrova-coordinator.sh", "bin/pangrova-worker.sh",
                  "bin/pangrova-standalone.sh", "bin/pangrova-shuffle.sh", "bin/pangrova-cli.sh",
-                 "bin/pangrova-classpath.sh", "etc/coordinator.yml", "etc/worker.yml",
+                 "bin/pangrova-classpath.sh", "bin/pangrova-java-options.sh", "etc/coordinator.yml", "etc/worker.yml",
                  "etc/standalone.yml", "etc/shuffle.yml.example", "LICENSE", "NOTICE"):
         check_file(distribution / name)
 
