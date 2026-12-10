@@ -45,6 +45,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.LongStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -272,9 +275,29 @@ class IcebergCompactionExecutorTest {
         assertThat(second.sha256()).isEqualTo(encoded.sha256());
         assertThat(second.bytes()).isEqualTo(encoded.bytes());
         IcebergCompactionDataStage.Result result;
+        var workers = Executors.newFixedThreadPool(2);
+        var started = new CountDownLatch(1);
+        var requestedClose = new CountDownLatch(1);
         try (var stage = new IcebergCompactionDataStage(table, snapshot, decoded, attempt, limits,
                 () -> unusedDiscard.set(true))) {
-            result = stage.execute(attempts::incrementAndGet);
+            var work = workers.submit(() -> stage.execute(() -> {
+                if (attempts.incrementAndGet() == 1) {
+                    started.countDown();
+                    awaitOwner(requestedClose);
+                }
+            }));
+            assertThat(started.await(30, TimeUnit.SECONDS)).isTrue();
+            var close = workers.submit(() -> {
+                requestedClose.countDown();
+                stage.close();
+                return null;
+            });
+            result = work.get(30, TimeUnit.SECONDS);
+            close.get(30, TimeUnit.SECONDS);
+        } finally {
+            requestedClose.countDown();
+            workers.shutdownNow();
+            assertThat(workers.awaitTermination(30, TimeUnit.SECONDS)).isTrue();
         }
         assertThat(attempts.get()).isGreaterThan(3);
         assertThat(unusedDiscard).isFalse();
@@ -298,6 +321,17 @@ class IcebergCompactionExecutorTest {
         }
         try (var files = table.newScan().planFiles()) {
             assertThat(files).hasSize(2);
+        }
+    }
+
+    private static void awaitOwner(CountDownLatch requested) {
+        try {
+            if (!requested.await(30, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("Ordinary SDK joined owner did not request close");
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Ordinary SDK owner interrupted", interrupted);
         }
     }
 

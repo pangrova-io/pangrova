@@ -158,20 +158,23 @@ public final class IcebergCompactionDataStage implements AutoCloseable {
         order.requireTable(table);
         long expectedRows = verifyPlainInput(table, sourceSnapshot, input, limits);
         var sort = table.sortOrder();
-        sortedRows = new IcebergCompactionArrowRows(table, input, sort, expectedRows, resources.budget(), active);
+        var rows = new IcebergCompactionArrowRows(table, input, sort, expectedRows, resources.budget(), active);
+        sortedRows = rows;
         var sample = input.get(0);
-        output = new IcebergRollingDataFiles(table, table.schema(), table.spec(), sample.file().partition(),
+        var writer = new IcebergRollingDataFiles(table, table.schema(), table.spec(), sample.file().partition(),
                 limits.targetFileBytes(), sort, table.location() + "/data/compact-" + attempt + "-",
                 IcebergCompactionOutputPolicy.configuredFormat(table),
                 IcebergRollingDataFiles.OutputBudget.limited(limits.maxOutputFiles(), limits.maxOutputBytes(), active));
+        output = writer;
         try {
-            resources.sort(sortedRows.layout(), sortedRows::next,
-                    batch -> sortedRows.consume(batch, output::writeSorted), active);
-            sortedRows.requireComplete();
+            // A joined Native call may invoke callbacks on a different thread. Borrow the stable local
+            // resources; the enclosing synchronized stage alone owns its retained lifecycle references.
+            resources.sort(rows.layout(), rows::next, batch -> rows.consume(batch, writer::writeSorted), active);
+            rows.requireComplete();
             // Only a successfully joined Native call may release the SDK input.
-            sortedRows.close();
+            rows.close();
             sortedRows = null;
-            var files = output.finish();
+            var files = writer.finish();
             IcebergCompactionRows.requireFinalizedRows(files, expectedRows);
             active.run();
             return new Result(expectedRows, files);

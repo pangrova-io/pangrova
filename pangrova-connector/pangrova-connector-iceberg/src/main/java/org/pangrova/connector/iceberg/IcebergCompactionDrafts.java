@@ -41,6 +41,7 @@ final class IcebergCompactionDrafts implements AutoCloseable {
     private final String dataPrefix;
     private long bytes;
     private boolean sealed;
+    private boolean transferring;
     private List<CatalogObjectMembership.Receipt> verifiedMembers;
 
     IcebergCompactionDrafts(CompactionStageRequest original, CatalogObjectMembership.Scope scope,
@@ -78,7 +79,7 @@ final class IcebergCompactionDrafts implements AutoCloseable {
     }
 
     /** The official SDK descriptor manifest must account for every actual completed data draft. */
-    byte[] requireSdkReceipt(CompactionStage.Receipt sdk, PartitionSpec spec) {
+    synchronized byte[] requireSdkReceipt(CompactionStage.Receipt sdk, PartitionSpec spec) {
         var expected = original.attempt().identity();
         byte[] result = sdk.receiptReference().getBytes(StandardCharsets.UTF_8);
         var budget = original.attempt().plan().budget();
@@ -100,13 +101,32 @@ final class IcebergCompactionDrafts implements AutoCloseable {
 
     /** Entire result object plus data files are reserved together before any provider submission. */
     CompactionStage.Receipt transferAll(Runnable active) throws IOException {
-        if (sealed || !drafts.containsKey(resultUri) || drafts.size() < 2) {
-            throw new IllegalStateException("Iceberg stage requires its complete unsubmitted output and result");
+        List<Draft> frozen;
+        long frozenBytes;
+        // Freeze the canonical order and accounting under the draft owner's monitor, not during physical I/O.
+        synchronized (this) {
+            if (sealed || !drafts.containsKey(resultUri) || drafts.size() < 2) {
+                throw new IllegalStateException("Iceberg stage requires its complete unsubmitted output and result");
+            }
+            frozen = List.copyOf(drafts.values());
+            frozenBytes = bytes;
+            sealed = true;
+            transferring = true;
         }
-        sealed = true;
+        try {
+            return transferFrozen(frozen, frozenBytes, active);
+        } finally {
+            synchronized (this) {
+                transferring = false;
+            }
+        }
+    }
+
+    private CompactionStage.Receipt transferFrozen(List<Draft> frozen, long frozenBytes, Runnable active)
+            throws IOException {
         active.run();
         session.requireActive();
-        var outputs = drafts.values().stream().map(Draft::output).toList();
+        var outputs = frozen.stream().map(Draft::output).toList();
         var slots = session.reserveAll(outputs);
         if (slots.size() != outputs.size()) {
             throw new IllegalStateException("Iceberg V306 stage slots differ from the original complete inventory");
@@ -122,8 +142,8 @@ final class IcebergCompactionDrafts implements AutoCloseable {
         }
         // Validate the entire immutable original reservation before any physical submission.
         var verified = new ArrayList<CatalogObjectMembership.ExactReceipt>(slots.size());
-        for (var slot : slots) {
-            verified.add(submit(slot, drafts.get(slot.slot().output().uri()), active));
+        for (int i = 0; i < slots.size(); i++) {
+            verified.add(submit(slots.get(i), frozen.get(i), active));
         }
         active.run();
         if (!verified.equals(session.verifiedOutputs())) {
@@ -133,8 +153,10 @@ final class IcebergCompactionDrafts implements AutoCloseable {
         var members = verified.stream().map(receipt -> receipt.toMembershipReceipt(scope)).toList();
         String digest = CatalogObjectMembership.retained(scope, members.iterator()).digest(scope);
         var receipt = new CompactionStage.Receipt(original.attempt().identity(), digest,
-                MaintenanceStageObjectAuthority.resultReference(result), verified.size(), bytes);
-        verifiedMembers = List.copyOf(members);
+                MaintenanceStageObjectAuthority.resultReference(result), verified.size(), frozenBytes);
+        synchronized (this) {
+            verifiedMembers = List.copyOf(members);
+        }
         return receipt;
     }
 
@@ -193,15 +215,17 @@ final class IcebergCompactionDrafts implements AutoCloseable {
         }
     }
 
-    boolean completed() { return verifiedMembers != null; }
+    synchronized boolean completed() { return verifiedMembers != null; }
 
-    List<CatalogObjectMembership.Receipt> verifiedMembers() {
+    synchronized List<CatalogObjectMembership.Receipt> verifiedMembers() {
         if (verifiedMembers == null) throw new IllegalStateException("Iceberg stage is not physically complete");
         return verifiedMembers;
     }
 
     /** Retires only invocation-local spool files after actual stage work; never deletes provider objects. */
-    @Override public void close() throws IOException {
+    @Override public synchronized void close() throws IOException {
+        if (transferring) throw new IOException("Iceberg stage physical transfer has not joined");
+        sealed = true;
         IOException failure = null;
         for (var it = drafts.entrySet().iterator(); it.hasNext();) {
             var draft = it.next().getValue();

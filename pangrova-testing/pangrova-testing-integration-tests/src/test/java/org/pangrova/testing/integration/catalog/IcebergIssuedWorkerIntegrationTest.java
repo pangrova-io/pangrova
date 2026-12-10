@@ -15,6 +15,7 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.batch.api.page.Page;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.iceberg.IcebergWriteCandidate;
 import org.pangrova.connector.iceberg.IcebergIssuedPageSink;
 import org.pangrova.connector.iceberg.IcebergReservedFileIO;
@@ -59,6 +60,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.function.Supplier;
 import java.util.function.Consumer;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -210,11 +212,14 @@ public class IcebergIssuedWorkerIntegrationTest {
                 (intent, declaration, authority, originalBase, admitted) -> {
                     throw new AssertionError("Unadopted original Worker ACK must not reach SDK staging");
                 })).hasMessageContaining("no independently verified original adopted ACK");
+        var interrupted = interruptFinalConfirmation(fixture, base, stores, spool);
+        assertThat(journal.getReceipt(planned.owner().executionId())).isEmpty();
         installJournalFailure(db);
         try {
             assertThatThrownBy(() -> write(fixture, base, stores, spool))
                     .hasMessageContaining("transaction is unconfirmed");
             assertAdopted(db, winner.eventId(), receipt);
+            assertRecovered(fixture, interrupted);
             assertThat(journal.getReceipt(planned.owner().executionId())).isEmpty();
         } finally {
             removeJournalFailure(db);
@@ -303,10 +308,13 @@ public class IcebergIssuedWorkerIntegrationTest {
                 (intent, declaration, authority, originalBase, admitted) -> {
                     throw new AssertionError("Unadopted overwrite ACK reached SDK staging");
                 })).hasMessageContaining("no independently verified original adopted ACK");
+        var interrupted = interruptFinalConfirmation(fixture, base, stores, spool);
+        assertThat(journal.getReceipt(planned.owner().executionId())).isEmpty();
         installJournalFailure(db);
         try {
             assertThatThrownBy(() -> write(fixture, base, stores, spool)).hasMessageContaining("transaction is unconfirmed");
             assertAdopted(db, winner.eventId(), receipt);
+            assertRecovered(fixture, interrupted);
             assertThat(journal.getReceipt(planned.owner().executionId())).isEmpty();
         } finally {
             removeJournalFailure(db);
@@ -332,6 +340,79 @@ public class IcebergIssuedWorkerIntegrationTest {
                     throw new AssertionError("Accepted Worker overwrite restaged");
                 })).isEqualTo(outcome);
         assertThat(write(parent.fixture(), parent.initialBase(), stores, spool)).isEqualTo(parent.outcome());
+    }
+
+    private record Acknowledged(CatalogWriteObjectReservation slot, ExactObjectRevision revision) {}
+
+    private static Acknowledged interruptFinalConfirmation(IcebergWriteObjectAuthorityIntegrationTest.Fixture fixture,
+            String base, Supplier<ObjectStoreAccessorProvider> stores, Path spool) throws IOException {
+        var interrupted = new AtomicReference<Acknowledged>();
+        assertThatThrownBy(() -> fixture.authority().writeIssuedIceberg(fixture.owner(), fixture.plan(), base,
+                (authority, slot) -> IcebergReservedFileIO.recoverAcknowledged(authority, slot,
+                        fixture.location(), stores.get()),
+                (intent, declaration, authority, originalBase, admitted) -> IcebergWriteCandidate.prepare(intent,
+                        declaration, new InterruptedMetadata(authority, interrupted), originalBase, admitted,
+                        stores.get(), spool, limits())))
+                .isInstanceOf(org.apache.iceberg.exceptions.RuntimeIOException.class)
+                .hasRootCauseMessage("Ordinary issued metadata confirmation interrupted");
+        var original = interrupted.get();
+        assertThat(original).isNotNull();
+        assertThat(recorded(fixture, original.slot()).state()).isEqualTo(CatalogWriteObjectState.ACKNOWLEDGED);
+        assertThat(recorded(fixture, original.slot()).original()).contains(original.revision());
+        return original;
+    }
+
+    private static void assertRecovered(IcebergWriteObjectAuthorityIntegrationTest.Fixture fixture,
+            Acknowledged interrupted) throws IOException {
+        var state = recorded(fixture, interrupted.slot());
+        assertThat(state.state()).isEqualTo(CatalogWriteObjectState.VERIFIED);
+        assertThat(state.original()).contains(interrupted.revision());
+    }
+
+    private static CatalogWriteObjectReservation.Recorded recorded(
+            IcebergWriteObjectAuthorityIntegrationTest.Fixture fixture, CatalogWriteObjectReservation slot)
+            throws IOException {
+        var authority = fixture.authority().bind(fixture.owner(), fixture.plan());
+        UUID after = null;
+        while (true) {
+            var page = authority.recoverPage(after, 32);
+            if (page.isEmpty()) throw new IllegalStateException("Original acknowledged metadata is absent");
+            for (var record : page) {
+                if (record.slot().equals(slot)) return record;
+            }
+            after = page.get(page.size() - 1).slot().id();
+        }
+    }
+
+    /** Ordinary interruption after the real provider PUT and exact original durable ACK. */
+    private static final class InterruptedMetadata implements CatalogWriteObjectReservation.Authority {
+        private final CatalogWriteObjectReservation.Authority original;
+        private final AtomicReference<Acknowledged> interrupted;
+
+        InterruptedMetadata(CatalogWriteObjectReservation.Authority original,
+                AtomicReference<Acknowledged> interrupted) {
+            this.original = original;
+            this.interrupted = interrupted;
+        }
+        @Override public CatalogWriteObjectReservation.Plan plan() { return original.plan(); }
+        @Override public List<CatalogWriteObjectReservation.Recorded> recoverPage(UUID after, int maximum)
+                throws IOException { return original.recoverPage(after, maximum); }
+        @Override public CatalogWriteObjectReservation reserve(String uri, long bytes, String digest)
+                throws IOException { return original.reserve(uri, bytes, digest); }
+        @Override public void start(CatalogWriteObjectReservation slot) throws IOException { original.start(slot); }
+        @Override public void acknowledge(CatalogWriteObjectReservation slot, ExactObjectRevision revision)
+                throws IOException { original.acknowledge(slot, revision); }
+        @Override public ExactObjectRevision acknowledged(CatalogWriteObjectReservation slot)
+                throws IOException { return original.acknowledged(slot); }
+        @Override public CatalogObjectMembership.Receipt confirm(CatalogWriteObjectReservation slot,
+                ExactObjectRevision revision, String digest) throws IOException {
+            if (slot.uri().contains(plan().fingerprint())
+                    && interrupted.compareAndSet(null, new Acknowledged(slot, revision))) {
+                assertThat(original.acknowledged(slot)).isEqualTo(revision);
+                throw new IOException("Ordinary issued metadata confirmation interrupted");
+            }
+            return original.confirm(slot, revision, digest);
+        }
     }
 
     private static org.pangrova.connector.api.commit.NativeWriteFinalization write(
