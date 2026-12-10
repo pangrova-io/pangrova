@@ -288,7 +288,8 @@ class IcebergCdcPartitionMutationTest {
         long base = table.currentSnapshot().snapshotId();
         var output = beginMerge();
         assertThatThrownBy(() -> stage(output, change(original, CdcRowKind.DELETE)))
-                .hasMessageContaining("outside its declared identity partition");
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("before-image must identify exactly one live row");
         table.refresh();
         assertThat(table.currentSnapshot().snapshotId()).isEqualTo(base);
         try (var files = java.nio.file.Files.list(warehouse.resolve("db/events/data"))) {

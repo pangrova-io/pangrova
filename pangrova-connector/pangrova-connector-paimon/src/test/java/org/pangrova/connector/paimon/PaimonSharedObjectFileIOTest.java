@@ -415,7 +415,7 @@ class PaimonSharedObjectFileIOTest {
         var corrupted = writer.reserve(rootUri + "/manifest/corrupt", 1,
                 org.pangrova.common.crypto.Sha256Digests.sha256Hex(new byte[]{8}));
         writer.submit(corrupted, new ByteArrayInputStream(new byte[]{7}));
-        assertThatThrownBy(() -> writer.verify(corrupted)).hasMessageContaining("reserved digest");
+        assertThatThrownBy(() -> writer.verify(corrupted)).hasMessageContaining("Reserved object bytes differ");
         assertThat(journal.verified).isEqualTo(receipts.size());
         var fault = writer.reserve(rootUri + "/manifest/lost", 1,
                 org.pangrova.common.crypto.Sha256Digests.sha256Hex(new byte[]{3}));

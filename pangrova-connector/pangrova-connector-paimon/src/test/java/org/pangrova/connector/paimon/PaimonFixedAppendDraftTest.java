@@ -57,7 +57,7 @@ class PaimonFixedAppendDraftTest {
         var schema = TableSchema.create(0, declared);
         String fingerprint = PaimonTableIdentity.schemaFingerprint(schema);
         var provider = new PaimonSharedObjectFileIOTest.Owner(StorageType.S3, true);
-        String tableRoot = "s3://bucket/root";
+        String tableRoot = "s3://bucket/warehouse/root";
         var location = org.pangrova.filesystem.api.object.ObjectLocation.forRoot(
                 org.pangrova.protocol.source.ExactSourceReadContract.PAIMON_REVISION_PROFILE,
                 StorageType.S3, tableRoot, "https://storage.example", "region",
@@ -113,7 +113,12 @@ class PaimonFixedAppendDraftTest {
 
     private static void requireRetainedOwner(PaimonAppendSelection selected) throws Exception {
         var declaration = new org.pangrova.connector.api.metadata.SourceCatalogDeclaration(
-                selected.root().deployment(), "paimon", java.util.Map.of(), Set.of(selected.root().tenant()));
+                selected.root().deployment(), "paimon",
+                java.util.Map.of("warehouse", "s3://bucket/warehouse", "metastore", "pangrova",
+                        "native.storage.s3.endpoint", "https://storage.example", "native.storage.s3.region", "region",
+                        "native.storage.s3.path-style-access", "false", "native.storage.s3.tls-enabled", "true",
+                        "native.storage.s3.access-key", "fixture", "native.storage.s3.secret-key", "secret"),
+                Set.of(selected.root().tenant()));
         var format = new PaimonSdkCatalogFormat();
         var wire = org.pangrova.protocol.v2.WriteOutputBinding.parseFrom(format.planOutput(declaration, selected));
         var handle = PaimonWriteLifecycle.boundHandle(wire);
