@@ -566,6 +566,60 @@ TEST(Bm25SegmentTest, QualifiedEligibilityPrecedesTopKAndPreservesGlobalScoreBit
       std::vector<uint8_t>{0, 1}), std::invalid_argument);
 }
 
+TEST(Bm25SegmentTest, CancellationDuringPostingTraversalOrFinalRankReleasesOwnerAndReplays) {
+  constexpr size_t rows = 8193;
+  Bm25SegmentBuilder builder;
+  for (size_t i = 0; i < rows; ++i) {
+    builder.addDocument(i % 5 == 0 ? "alpha beta gamma delta epsilon alpha" : "alpha beta gamma delta");
+  }
+  TestFile file, statistics;
+  builder.write(file.path());
+  builder.writeStatistics(statistics.path());
+  auto segment = Bm25Segment::load(file.path(), Bm25Segment::residentBytesFromDisk(file.path()));
+  auto corpus = std::make_shared<Bm25CorpusStats>(Bm25CorpusStats::load(
+      statistics.path(), Bm25CorpusStats::residentBytesFromDisk(statistics.path())));
+  std::vector<uint64_t> positions(rows);
+  std::iota(positions.begin(), positions.end(), 100);
+  std::vector<uint8_t> mask(rows, 1);
+  for (size_t i = 0; i < rows; i += 3) mask[i] = 0;
+  struct Cancelled {};
+  for (const auto& terms : {std::vector<std::string>{"alpha"},
+                            std::vector<std::string>{"alpha", "beta", "gamma", "delta", "epsilon"}}) {
+    for (const bool filtered : {false, true}) {
+      auto prepared = Bm25PreparedQuery::prepare(terms, 1.2, 0.75, corpus);
+      pangrova::velox::ArtifactInputMemory owner(resource::standaloneHeapResource(), 2 << 20);
+      const auto run = [&](const std::function<void()>& checkpoint) {
+        return filtered ? segment.searchEligiblePhysicalRows(prepared, 1024, positions, mask, owner, checkpoint)
+                        : segment.searchPhysicalRows(prepared, 1024, positions, owner, checkpoint);
+      };
+      const auto expected = segment.searchPhysicalRows(terms, rows, 1.2, 0.75, *corpus, positions);
+      size_t checkpoints = 0;
+      {
+        const auto actual = run([&] { ++checkpoints; });
+        size_t matched = 0;
+        for (const auto& row : expected) {
+          if (filtered && !mask[row.document]) continue;
+          if (matched == actual.size()) break;
+          EXPECT_EQ(actual[matched].document, row.document);
+          EXPECT_EQ(std::bit_cast<uint64_t>(actual[matched].score), std::bit_cast<uint64_t>(row.score));
+          ++matched;
+        }
+        EXPECT_EQ(matched, 1024);
+      }
+      EXPECT_EQ(owner.liveBytes(), 0);
+      ASSERT_GT(checkpoints, 32);
+      for (const auto stop : {size_t{1}, checkpoints / 2, checkpoints}) {
+        size_t observed = 0;
+        EXPECT_THROW(run([&] { if (++observed == stop) throw Cancelled{}; }), Cancelled);
+        EXPECT_EQ(observed, stop);
+        EXPECT_EQ(owner.liveBytes(), 0);
+      }
+      EXPECT_EQ(run([] {}).size(), 1024);
+      EXPECT_EQ(owner.liveBytes(), 0);
+    }
+  }
+}
+
 TEST(Bm25SegmentTest, RejectsLoadBeforeExceedingResidentQuota) {
   Bm25SegmentBuilder builder;
   builder.addDocument("bounded immutable segment");

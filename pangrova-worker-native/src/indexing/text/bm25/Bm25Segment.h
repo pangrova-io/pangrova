@@ -78,7 +78,8 @@ class Bm25PreparedQuery final {
       const std::vector<std::string>& query_tokens,
       double k1,
       double b,
-      std::shared_ptr<const Bm25CorpusStats> corpus_stats);
+      std::shared_ptr<const Bm25CorpusStats> corpus_stats,
+      const std::function<void()>& checkpoint = {});
 
   Bm25PreparedQuery(Bm25PreparedQuery&&) noexcept = default;
   Bm25PreparedQuery& operator=(Bm25PreparedQuery&&) noexcept = default;
@@ -123,14 +124,15 @@ class Bm25Segment final {
   static uint64_t residentBytesFromDisk(const std::string& path);
 
   // The query owner outlives returned results. Native operators supply their
-  // existing task resource; standalone scoring uses the explicit heap owner.
+  // existing task resource and checkpoint; standalone scoring uses the explicit heap owner.
   resource::OwnerVector<Bm25SearchResult> search(
       const std::vector<std::string>& query_tokens,
       uint64_t limit,
       double k1,
       double b,
       const Bm25CorpusStats& corpus_stats,
-      resource::OwnerMemoryResource& owner = resource::standaloneHeapResource()) const;
+      resource::OwnerMemoryResource& owner = resource::standaloneHeapResource(),
+      const std::function<void()>& checkpoint = {}) const;
 
   // Rank source-object candidates by score, then signed physical row position,
   // before bounded Top-K truncation. The immutable locator order may differ
@@ -142,7 +144,8 @@ class Bm25Segment final {
       double b,
       const Bm25CorpusStats& corpus_stats,
       std::span<const uint64_t> row_positions,
-      resource::OwnerMemoryResource& owner = resource::standaloneHeapResource()) const;
+      resource::OwnerMemoryResource& owner = resource::standaloneHeapResource(),
+      const std::function<void()>& checkpoint = {}) const;
 
   // Reuse the exact corpus-scoped query weights across independent source
   // objects. Every segment still verifies local corpus/postings consistency.
@@ -150,7 +153,8 @@ class Bm25Segment final {
       Bm25PreparedQuery& query,
       uint64_t limit,
       std::span<const uint64_t> row_positions,
-      resource::OwnerMemoryResource& owner = resource::standaloneHeapResource()) const;
+      resource::OwnerMemoryResource& owner = resource::standaloneHeapResource(),
+      const std::function<void()>& checkpoint = {}) const;
 
   // Qualified filter-before-Top-K: one explicit 0/1 membership byte for
   // every indexed document ordinal from the exact source eligibility owner.
@@ -160,7 +164,8 @@ class Bm25Segment final {
       uint64_t limit,
       std::span<const uint64_t> row_positions,
       std::span<const uint8_t> document_eligibility,
-      resource::OwnerMemoryResource& owner = resource::standaloneHeapResource()) const;
+      resource::OwnerMemoryResource& owner = resource::standaloneHeapResource(),
+      const std::function<void()>& checkpoint = {}) const;
 
   uint64_t documentCount() const;
   uint64_t residentBytes() const;
@@ -172,7 +177,8 @@ class Bm25Segment final {
       uint64_t limit,
       std::span<const uint64_t> row_positions,
       std::span<const uint8_t> document_eligibility,
-      resource::OwnerMemoryResource& owner) const;
+      resource::OwnerMemoryResource& owner,
+      const std::function<void()>& checkpoint) const;
 
   resource::OwnerVector<Bm25SearchResult> searchRanked(
       const std::vector<std::string>& query_tokens,
@@ -181,7 +187,8 @@ class Bm25Segment final {
       double b,
       const Bm25CorpusStats& corpus_stats,
       std::span<const uint64_t> row_positions,
-      resource::OwnerMemoryResource& owner) const;
+      resource::OwnerMemoryResource& owner,
+      const std::function<void()>& checkpoint) const;
 
   std::vector<uint32_t> document_lengths_;
   std::vector<TermEntry> terms_;

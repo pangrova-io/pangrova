@@ -529,7 +529,9 @@ ArtifactRetrievalPlanner::prepare(
               pangrova::capability::bm25ArtifactFormat().SerializeAsString()) {
         throw std::runtime_error("BM25 retrieval binding is incomplete");
       }
+      if (checkpoint) checkpoint();
       Bm25Query query = parseBm25Query(detail.invocation());
+      if (checkpoint) checkpoint();
       requireBm25ArtifactProperties(artifact);
       auto bm25_artifacts = buildBm25Artifacts(artifact);
       uint64_t remaining = max_object_store_read_bytes -
@@ -547,9 +549,10 @@ ArtifactRetrievalPlanner::prepare(
       std::optional<text::bm25::Bm25PreparedQuery> prepared_query;
       if (bundles.size() > 1) {
         prepared_query.emplace(text::bm25::Bm25PreparedQuery::prepare(
-            query.tokens, query.k1, query.b, corpus_stats));
+            query.tokens, query.k1, query.b, corpus_stats, checkpoint));
       }
       for (const auto& ranges : groups) {
+        if (checkpoint) checkpoint();
         const auto& split = node_splits[ranges.front()];
         auto bundle_it = bundles.find(split.data_object_id);
         if (bundle_it == bundles.end()) {
@@ -577,20 +580,22 @@ ArtifactRetrievalPlanner::prepare(
             locators.local_path, bundle.locators->row_count(), ranking_owner, checkpoint);
         auto candidates = prepared_query
             ? segment->searchPhysicalRows(
-                *prepared_query, detail.exact_rescore_limit(), row_positions, ranking_owner)
+                *prepared_query, detail.exact_rescore_limit(), row_positions, ranking_owner, checkpoint)
             : segment->searchPhysicalRows(
                 query.tokens, detail.exact_rescore_limit(), query.k1, query.b,
-                *corpus_stats, row_positions, ranking_owner);
+                *corpus_stats, row_positions, ranking_owner, checkpoint);
         std::vector<uint64_t> positions;
         split::RetrievalCandidateRows::Scores scores;
         positions.reserve(candidates.size());
         scores.reserve(candidates.size());
         for (const auto& candidate : candidates) {
+          if (checkpoint && positions.size() % 256 == 0) checkpoint();
           if (candidate.document >= row_positions.size()) throw std::runtime_error("BM25 candidate has no row locator");
           auto position = row_positions[candidate.document];
           positions.push_back(position);
           scores.emplace(position, candidate.score);
         }
+        if (checkpoint) checkpoint();
         shareCandidates(node_splits, ranges, std::move(positions), std::move(scores));
         preparation->leases.push_back(std::move(postings));
         preparation->leases.push_back(std::move(locators));
@@ -600,6 +605,7 @@ ArtifactRetrievalPlanner::prepare(
         throw std::runtime_error(
             "BM25 binding contains objects outside this task partition");
       }
+      if (checkpoint) checkpoint();
       preparation->leases.push_back(std::move(corpus_file));
       preparation->split_overrides.emplace(
           detail.plan_node_id(), std::move(node_splits));
