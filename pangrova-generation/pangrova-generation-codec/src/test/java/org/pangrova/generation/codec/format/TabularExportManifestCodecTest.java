@@ -109,7 +109,7 @@ class TabularExportManifestCodecTest {
         assertThatThrownBy(() -> TabularExportManifestCodec.verifyAndOrder(newManifest, List.of(substituted)))
                 .hasMessageContaining("manifest differs");
         var index = TabularReadIndex.build(newManifest.manifestSha256(), newManifest, List.of(typed));
-        var proof = index.segments().get(0);
+        var proof = index.proofAt(0);
         var changed = new TabularReadIndex.ProvenSegment(new TabularReadIndex.Segment(0, 0, 3, substituted),
                 proof.proof());
         assertThatThrownBy(() -> TabularReadIndex.verify(newManifest.manifestSha256(), index.root(), 1, changed))
@@ -200,11 +200,11 @@ class TabularExportManifestCodecTest {
         var outputs = List.of(B, ZERO, A);
         var manifest = manifest(TabularExportManifestCodec.summarize(IDENTITY, outputs));
         var index = TabularReadIndex.build(manifest.manifestSha256(), manifest, outputs);
-        assertThat(index.segments()).hasSize(2);
+        assertThat(index).hasSize(2);
         assertThat(index.root()).isEqualTo(TabularReadIndex.build(manifest.manifestSha256(),
                 manifest, List.of(A, B, ZERO)).root());
-        var first = index.segments().get(0);
-        var second = index.segments().get(1);
+        var first = index.proofAt(0);
+        var second = index.proofAt(1);
         assertThat(TabularReadIndex.verify(manifest.manifestSha256(), index.root(), 2, first))
                 .isEqualTo(new TabularReadIndex.Segment(0, 0, 3, A));
         assertThat(TabularReadIndex.verify(manifest.manifestSha256(), index.root(), 2, second))
@@ -227,15 +227,15 @@ class TabularExportManifestCodecTest {
     void readIndexHandlesSingleOddAndAllEmptyCohorts() {
         var one = manifest(TabularExportManifestCodec.summarize(IDENTITY, List.of(A)));
         var single = TabularReadIndex.build(one.manifestSha256(), one, List.of(A));
-        assertThat(single.segments().get(0).proof()).isEmpty();
-        assertThat(TabularReadIndex.verify(one.manifestSha256(), single.root(), 1, single.segments().get(0)))
+        assertThat(single.proofAt(0).proof()).isEmpty();
+        assertThat(TabularReadIndex.verify(one.manifestSha256(), single.root(), 1, single.proofAt(0)))
                 .isEqualTo(new TabularReadIndex.Segment(0, 0, 3, A));
         var third = output("zz", "object-third", "s3://fixture/third", 14, 5, "d");
         var outputs = List.of(A, B, third);
         var manifest = manifest(TabularExportManifestCodec.summarize(IDENTITY, outputs));
         var odd = TabularReadIndex.build(manifest.manifestSha256(), manifest, outputs);
-        assertThat(odd.segments()).hasSize(3);
-        for (var proven : odd.segments()) {
+        assertThat(odd).hasSize(3);
+        for (var proven : odd) {
             assertThat(proven.proof()).hasSize(64);
             assertThat(TabularReadIndex.verify(manifest.manifestSha256(), odd.root(), 3, proven))
                     .isEqualTo(proven.segment());
@@ -244,8 +244,45 @@ class TabularExportManifestCodecTest {
         }
         var empty = manifest(TabularExportManifestCodec.summarize(IDENTITY, List.of(ZERO)));
         var index = TabularReadIndex.build(empty.manifestSha256(), empty, List.of(ZERO));
-        assertThat(index.segments()).isEmpty();
+        assertThat(index).isEmpty();
         assertThat(index.root()).hasSize(64);
+    }
+
+    @Test
+    void indexedProofSequenceRetainsTypedMultiSourceManifestAndStableOrderAcrossRepeatedReads() {
+        var vector = GenerationDependencySet.sourceSnapshotsWithOutputSchema(
+                java.util.Map.of("cat.db.source", "snapshot-5", "paimon.db.sample", "17"), "f".repeat(64));
+        var identity = new TabularExportManifestCodec.Identity(IDENTITY.tenantId(), IDENTITY.artifactId(),
+                IDENTITY.artifactType(), IDENTITY.generation(), IDENTITY.sourceId(), IDENTITY.sourceSnapshot(),
+                IDENTITY.executionKind(), vector, IDENTITY.emptyPartitionPolicy(), IDENTITY.formatId(),
+                IDENTITY.formatMajor(), IDENTITY.formatMinor(), IDENTITY.schemaSha256(), IDENTITY.writerBuildId());
+        var outputs = IntStream.range(0, 1025)
+                .mapToObj(i -> new GenerationOutput("object-" + i, "s3://fixture/result/" + i, "TABULAR_DATA",
+                        "partition-" + i, 0, GenerationOutputScope.WORK_UNIT, 17L,
+                        i % 4 == 0 ? 0 : i + 1, "a".repeat(64), "", "v" + i)
+                        .withExactRevision(new ExactObjectRevision(StorageType.S3, "8".repeat(64),
+                                "result/" + i, "v" + i, 17)))
+                .toList();
+        var manifest = manifest(identity, TabularExportManifestCodec.summarize(identity, outputs));
+        var index = TabularReadIndex.build(manifest.manifestSha256(), manifest, outputs);
+        var reordered = new ArrayList<>(outputs);
+        Collections.reverse(reordered);
+        var reopened = TabularReadIndex.build(manifest.manifestSha256(), manifest, reordered);
+        assertThat(reopened.root()).isEqualTo(index.root());
+        long offset = 0;
+        for (var proven : index) {
+            var again = reopened.proofAt(proven.segment().index());
+            assertThat(proven.segment().start()).isEqualTo(offset);
+            assertThat(proven.segment()).isEqualTo(again.segment());
+            assertThat(proven.proof()).containsExactly(again.proof());
+            assertThat(TabularReadIndex.verify(manifest.manifestSha256(), index.root(), index.segmentCount(), proven))
+                    .isEqualTo(proven.segment());
+            offset = proven.segment().stop();
+        }
+        assertThat(offset).isEqualTo(manifest.rowCount());
+        var cursor = index.iterator();
+        cursor.next();
+        assertThatThrownBy(cursor::remove).isInstanceOf(UnsupportedOperationException.class);
     }
 
     private static GenerationOutput output(String workUnit, String object, String uri, long bytes,

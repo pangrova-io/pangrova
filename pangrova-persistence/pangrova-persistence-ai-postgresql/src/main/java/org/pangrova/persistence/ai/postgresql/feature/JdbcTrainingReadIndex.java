@@ -260,7 +260,8 @@ final class JdbcTrainingReadIndex {
                 """)) {
             bind(insert, version);
             int pending = 0;
-            for (var proven : index.segments()) {
+            // Only one proof is materialized per segment; executeBatch releases at most this SQL batch.
+            for (var proven : index) {
                 var segment = proven.segment();
                 insert.setInt(3, segment.index());
                 insert.setLong(4, segment.start());
@@ -278,7 +279,7 @@ final class JdbcTrainingReadIndex {
                 insert.executeBatch();
             }
         }
-        return new Header(index.root(), index.segments().size());
+        return new Header(index.root(), index.segmentCount());
     }
 
     static void recordHeader(Connection connection, Version version, Header header) throws SQLException {
