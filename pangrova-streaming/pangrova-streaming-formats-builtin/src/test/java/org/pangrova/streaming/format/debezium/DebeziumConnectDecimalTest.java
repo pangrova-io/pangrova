@@ -72,6 +72,36 @@ class DebeziumConnectDecimalTest {
         return encode(row, null, value, "c", "BASE64");
     }
 
+    @Test
+    void officialConnectInt64KeepsCompleteIntegralValuesForDecimalDestinations() {
+        for (long id : new long[]{2L, 3L}) {
+            var event = new DebeziumJsonConverter().decode(new SourceRecord("fixture", 0, 1, new byte[]{1},
+                    integralPublicationMessage(id), 0)).envelopes().get(0);
+            assertThat(((Number) event.after().get("amount")).longValue())
+                    .isEqualTo(id == 2L ? 42L : Long.MIN_VALUE);
+            var weights = (Map<?, ?>) event.after().get("weights");
+            assertThat(weights).hasSize(2);
+            assertThat(((Number) weights.get(4)).longValue()).isEqualTo(Long.MAX_VALUE);
+            assertThat(weights.containsKey(9)).isTrue();
+            assertThat(weights.get(9)).isNull();
+            assertThat(event.after().get("declared_decimal")).isEqualTo(new BigDecimal("1.230000"));
+        }
+    }
+
+    /** Generates ordinary official INT64 inputs for exact target DECIMAL coercion. */
+    static byte[] integralPublicationMessage(long id) {
+        Schema row = SchemaBuilder.struct().optional().field("id", Schema.INT64_SCHEMA)
+                .field("amount", Schema.INT64_SCHEMA)
+                .field("weights", SchemaBuilder.map(Schema.INT32_SCHEMA, Schema.OPTIONAL_INT64_SCHEMA).build())
+                .field("declared_decimal", FIXED).build();
+        var weights = new LinkedHashMap<Integer, Long>();
+        weights.put(4, Long.MAX_VALUE);
+        weights.put(9, null);
+        var value = new Struct(row).put("id", id).put("amount", id == 2L ? 42L : Long.MIN_VALUE)
+                .put("weights", weights).put("declared_decimal", new BigDecimal("1.230000"));
+        return encode(row, null, value, "c", "BASE64");
+    }
+
     private static Struct row(Schema schema, Schema nested, BigDecimal amount, BigDecimal variable) {
         var weights = new LinkedHashMap<String, BigDecimal>();
         weights.put("front", amount);

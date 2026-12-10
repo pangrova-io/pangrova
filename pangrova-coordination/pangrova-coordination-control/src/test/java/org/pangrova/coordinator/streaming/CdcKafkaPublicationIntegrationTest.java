@@ -104,4 +104,18 @@ class CdcKafkaPublicationIntegrationTest extends ContainerTestBase {
         CdcFloatMapPublicationIntegrationTest.verifyIceberg((PGSimpleDataSource) MigratedPostgres.create(),
                 warehouse, Optional.of(KAFKA.getBootstrapServers()), reject);
     }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void officialIntegralDecimalKafkaPublishesPaimonAndRecoversCheckpoint(boolean reject) throws Exception {
+        CdcIntegralDecimalPublicationIntegrationTest.verifyPaimon((PGSimpleDataSource) MigratedPostgres.create(),
+                warehouse, Optional.of(KAFKA.getBootstrapServers()), reject);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void officialIntegralDecimalKafkaPublishesIcebergAndRecoversCheckpoint(boolean reject) throws Exception {
+        CdcIntegralDecimalPublicationIntegrationTest.verifyIceberg((PGSimpleDataSource) MigratedPostgres.create(),
+                warehouse, Optional.of(KAFKA.getBootstrapServers()), reject);
+    }
 }

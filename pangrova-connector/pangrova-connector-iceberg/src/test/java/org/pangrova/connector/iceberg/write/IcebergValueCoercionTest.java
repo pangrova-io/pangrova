@@ -84,6 +84,22 @@ class IcebergValueCoercionTest {
     }
 
     @Test
+    void exactIntegersBecomeSdkDecimalsWithoutChangingFloatingOrFractionalPolicy() {
+        var type = Types.DecimalType.of(24, 2);
+        for (Object integral : List.of((byte) 42, (short) 42, 42, 42L, java.math.BigInteger.valueOf(42))) {
+            assertThat(IcebergValueCoercion.coerceValue(integral, type, "amount"))
+                    .isEqualTo(new BigDecimal("42.00"));
+        }
+        assertThat(IcebergValueCoercion.coerceValue(Long.MIN_VALUE, type, "amount"))
+                .isEqualTo(new BigDecimal("-9223372036854775808.00"));
+        assertThat(IcebergValueCoercion.coerceValue(new java.math.BigInteger("18446744073709551615"), type, "amount"))
+                .isEqualTo(new BigDecimal("18446744073709551615.00"));
+        assertThat(IcebergValueCoercion.coerceValue(0.1d, type, "amount")).isEqualTo(0.1d);
+        var fraction = new BigDecimal("0.125");
+        assertThat(IcebergValueCoercion.coerceValue(fraction, type, "amount")).isSameAs(fraction);
+    }
+
+    @Test
     void nestedListsOfStructsCoerceValuesAndPreserveNullElements() {
         Types.StructType item = Types.StructType.of(
                 Types.NestedField.optional(2, "quantity", Types.LongType.get()),

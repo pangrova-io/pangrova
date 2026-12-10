@@ -8,6 +8,8 @@ import org.apache.iceberg.types.Types;
 import org.pangrova.connector.api.write.ExactValueCoercion;
 import org.pangrova.protocol.function.declaration.FunctionBindingDeclarations;
 
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -70,7 +72,15 @@ final class IcebergValueCoercion {
      * fail loud in the writer — silent precision loss is never acceptable.
      */
     private static Object coerceDecimal(Object value, Types.DecimalType type) {
-        if (value instanceof java.math.BigDecimal bd && bd.scale() != type.scale()) {
+        // An exact integral source can be represented in the SDK decimal domain
+        // without rewriting its value. Do not apply a new policy to floating inputs.
+        if (value instanceof BigInteger integer) {
+            value = new BigDecimal(integer);
+        } else if (value instanceof Byte || value instanceof Short
+                || value instanceof Integer || value instanceof Long) {
+            value = BigDecimal.valueOf(((Number) value).longValue());
+        }
+        if (value instanceof BigDecimal bd && bd.scale() != type.scale()) {
             try {
                 return bd.setScale(type.scale());
             } catch (ArithmeticException lossy) {
