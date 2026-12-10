@@ -35,6 +35,10 @@ class WorkerCapabilityMatcherTest {
     private static final ByteString FORMAT_SCHEMA = ByteString.copyFrom(
             new byte[] {1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+    /** An exact serving deployment digest, distinct from the model signature by contract. */
+    private static final ByteString DEPLOYMENT_BINDING = ByteString.copyFrom(
+            new byte[] {2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
 
     @Test
     void matchesSemanticSignatureAndExactArtifactFormat() {
@@ -127,7 +131,7 @@ class WorkerCapabilityMatcherTest {
                         .addCapabilityContracts(ModelCapabilityContract.newBuilder()
                                 .setCapability(capability.getRef())
                                 .setOutputType(outputType())
-                                .setBindingContractSha256(FORMAT_SCHEMA)))
+                                .setBindingContractSha256(DEPLOYMENT_BINDING)))
                 .build();
         WorkerInfo worker = workerWith(capability, inventory);
         OperatorBinding binding = OperatorBinding.newBuilder()

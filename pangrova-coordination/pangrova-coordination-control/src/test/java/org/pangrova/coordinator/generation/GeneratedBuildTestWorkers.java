@@ -59,8 +59,10 @@ final class GeneratedBuildTestWorkers {
                         .addCapabilityContracts(ModelCapabilityContract.newBuilder()
                                 .setCapability(ai)
                                 .setOutputType(VectorLogicalType.create(768))
+                                // An exact serving deployment digest, distinct from the model signature.
                                 .setBindingContractSha256(ByteString.copyFrom(
-                                        new byte[32])))
+                                        new byte[] {2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0})))
                         .setLimits(CapabilityLimits.newBuilder()
                                 .setMaxBatchItems(32)
                                 .setMaxInputBytes(1024 * 1024)

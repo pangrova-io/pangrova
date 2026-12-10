@@ -370,6 +370,18 @@ public final class IndexBuildCoordinator implements AutoCloseable {
                     runtimeException);
             recordError(System.currentTimeMillis() - startedAt, IndexBuildError.UNKNOWN);
             attempt.fail(runtimeException);
+        } catch (Error fatal) {
+            // The caller's future must settle even when a fatal linkage/runtime error escapes
+            // the build path; otherwise the attempt hangs until the caller's own deadline.
+            LOG.error(
+                    "event=index_build_fatal indexId={} error={}",
+                    attempt.request.descriptor().indexId(),
+                    fatal.getMessage(),
+                    fatal);
+            recordError(System.currentTimeMillis() - startedAt, IndexBuildError.UNKNOWN);
+            attempt.fail(new IllegalStateException(
+                    "Index build task failed fatally: " + attempt.request.descriptor().indexId(), fatal));
+            throw fatal;
         } finally {
             buildFinished();
             releaseCapacity(attempt);
