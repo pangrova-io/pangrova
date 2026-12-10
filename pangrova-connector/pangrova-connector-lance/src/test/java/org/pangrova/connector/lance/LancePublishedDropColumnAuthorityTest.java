@@ -297,8 +297,13 @@ class LancePublishedDropColumnAuthorityTest {
 
     private static String storedIntent(DataSource source, String executionId, boolean historical) throws Exception {
         String table = historical ? "managed_source_schema_evolution_intents" : "managed_source_mutation_intents";
+        // The current table carries additional field-level columns absent from the historical table.
+        // Exclude them so a preserved intent compares equal across both schemas.
+        String exclusions = historical
+                ? "'target_row_count'-'selected_row_ids'"
+                : "'target_row_count'-'selected_row_ids'-'field_arrow_schema'-'field_allocation_id'";
         try (var connection = source.getConnection(); var query = connection.prepareStatement(
-                "SELECT (to_jsonb(i)-'target_row_count'-'selected_row_ids')::text FROM " + table
+                "SELECT (to_jsonb(i)-" + exclusions + ")::text FROM " + table
                         + " i WHERE execution_id=?")) {
             query.setString(1, executionId);
             try (var row = query.executeQuery()) {
