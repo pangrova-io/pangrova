@@ -383,6 +383,14 @@
             <scope>test</scope>
         </dependency>
         <dependency>
+            <groupId>org.pangrova</groupId>
+            <artifactId>pangrova-connector-paimon</artifactId>
+            <version>${project.version}</version>
+            <type>test-jar</type>
+            <classifier>tests</classifier>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
             <groupId>org.apache.paimon</groupId>
             <artifactId>paimon-lance</artifactId>
             <version>${paimon.version}</version>
