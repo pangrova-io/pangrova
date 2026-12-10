@@ -129,6 +129,7 @@ class WorkerResourceVersionCheckTest {
         try (var authentication = new AuthenticationManager(List.of());
                 var client = HttpClientFactory.createDefault()) {
             var config = new ResourceConfig().register(resource).register(JacksonFeature.class)
+                    .register(CoordinatorExceptionMapper.class)
                     .register(new RequestLimitFilter(RequestLimitConfig.defaults()))
                     .register(new AuthenticationFilter(authentication, INTERNAL_SECRET));
             var handler = new ServletContextHandler(ServletContextHandler.NO_SESSIONS);
@@ -208,7 +209,10 @@ class WorkerResourceVersionCheckTest {
         String path = "/v1/workers/" + old.workerId();
         assertThat(requestOverHttp("DELETE", path, old.workerExecutionIdentity(), INTERNAL_SECRET).statusCode()).isEqualTo(200);
         assertThat(workerManager.getWorker(old.workerId()).workerExecutionIdentity()).isEqualTo(replacement.workerExecutionIdentity());
-        assertThat(requestOverHttp("DELETE", path, null, INTERNAL_SECRET).statusCode()).isEqualTo(400);
+        var missingIdentity = requestOverHttp("DELETE", path, null, INTERNAL_SECRET);
+        assertThat(missingIdentity.statusCode()).isEqualTo(400);
+        assertThat(JsonMapperFactory.reader().readTree(missingIdentity.body()).get("error_code").textValue())
+                .isEqualTo("REST_BAD_REQUEST");
         assertThat(requestOverHttp("DELETE", path, replacement.workerExecutionIdentity(), "wrong-secret").statusCode()).isEqualTo(401);
         assertThat(workerManager.getWorker(old.workerId())).isNotNull();
         assertThat(requestOverHttp("DELETE", path, replacement.workerExecutionIdentity(), INTERNAL_SECRET).statusCode()).isEqualTo(200);

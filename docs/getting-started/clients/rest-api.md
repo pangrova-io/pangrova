@@ -403,7 +403,12 @@ reports paging through response headers:
 | `X-Total-Count` | Number of queries owned by the calling principal. |
 | `X-Next-Page-Token` | Offset of the next page; absent on the last page. |
 
-Both listings reject a `pageToken` outside `0..10000` with HTTP 400. The Coordinator
+Both listings reject a `pageToken` outside `0..10000` with HTTP 400, and
+`GET /api/queries/{queryId}/profile` answers `503` when the profiling service is not
+wired and `404` when no stored profile is visible to the caller. Each of these
+rejections carries the same flat `error_code`/`error_type`/`message` body as every
+other Coordinator route (`REST_BAD_REQUEST`, `REST_SERVICE_UNAVAILABLE`,
+`REST_NOT_FOUND`), so a Web UI client needs no separate error parser. The Coordinator
 retains only `pageToken + pageSize` candidates while projecting a page, so a listing
 request never materializes the whole registry.
 

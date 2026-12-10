@@ -55,6 +55,7 @@ class WebUiResourceQueryPagingTest {
 
         ResourceConfig config = new ResourceConfig();
         config.register(new WebUiResource(queryManager, null, null, null));
+        config.register(CoordinatorExceptionMapper.class);
         config.register(JacksonFeature.class);
 
         ServletContextHandler handler = new ServletContextHandler(ServletContextHandler.NO_SESSIONS);
@@ -113,8 +114,32 @@ class WebUiResourceQueryPagingTest {
 
     @Test
     void pageTokensOutsideTheBoundedProjectionAreRejected() throws Exception {
-        assertThat(sendGet("/api/queries?pageToken=-1").statusCode()).isEqualTo(400);
-        assertThat(sendGet("/api/queries?pageToken=10001").statusCode()).isEqualTo(400);
+        assertThat(flatError(sendGet("/api/queries?pageToken=-1"), 400).get("error_code").textValue())
+                .isEqualTo("REST_BAD_REQUEST");
+        assertThat(flatError(sendGet("/api/queries?pageToken=10001"), 400).get("error_code").textValue())
+                .isEqualTo("REST_BAD_REQUEST");
+    }
+
+    /** The profile route reports an unavailable service as a readable failure, not an empty body. */
+    @Test
+    void profileWithoutServiceIsAFlatContractFailure() throws Exception {
+        assertThat(flatError(sendGet("/api/queries/any-query/profile"), 503)
+                .get("error_code").textValue()).isEqualTo("REST_SERVICE_UNAVAILABLE");
+    }
+
+    /**
+     * Every {@code /api} rejection must use the one flat body the rest of the coordinator emits,
+     * otherwise a client needs a second classifier for the Web UI routes.
+     */
+    private static com.fasterxml.jackson.databind.JsonNode flatError(HttpResponse<String> response, int status)
+            throws Exception {
+        assertThat(response.statusCode()).isEqualTo(status);
+        var node = MAPPER.readTree(response.body());
+        assertThat(node.has("error")).isFalse();
+        assertThat(node.get("error_code").textValue()).isNotBlank();
+        assertThat(node.get("error_type").textValue()).isNotBlank();
+        assertThat(node.get("message").textValue()).isNotBlank();
+        return node;
     }
 
     private static HttpResponse<String> sendGet(String path) throws Exception {

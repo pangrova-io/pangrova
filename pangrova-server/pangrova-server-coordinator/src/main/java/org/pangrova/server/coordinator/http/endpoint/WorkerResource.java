@@ -124,8 +124,7 @@ public final class WorkerResource {
                                      @Context ContainerRequestContext context) {
         AuthenticationFilter.requireInternalServiceIdentity(context);
         if (identity == null) {
-            return Response.status(Response.Status.BAD_REQUEST)
-                    .entity(Map.of("message", "Worker withdrawal requires execution identity")).build();
+            throw new IllegalArgumentException("Worker withdrawal requires execution identity");
         }
         workerManager.removeWorker(new org.pangrova.coordination.api.membership.WorkerRegistrationIdentity(
                 workerId, identity.admissionDomainId(), identity.incarnationId()));

@@ -56,7 +56,10 @@ this body, using the values from that Worker's original registration:
 }
 ```
 
-Missing identity is rejected. An already absent or replaced incarnation can be
+Missing identity is rejected with HTTP 400 and the flat `error_code` body used by every
+other Coordinator route (`REST_BAD_REQUEST`), so a Worker can distinguish a malformed
+withdrawal from an authentication failure without a special parser. An already absent or
+replaced incarnation can be
 acknowledged as deregistered without removing the replacement. The real Worker
 registration client retains its attempted identity and sends this body after its
 existing task-owner shutdown sequence. The persistence port requires an atomic
