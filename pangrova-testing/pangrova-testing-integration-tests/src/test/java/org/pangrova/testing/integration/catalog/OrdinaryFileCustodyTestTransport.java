@@ -67,6 +67,9 @@ final class OrdinaryFileCustodyTestTransport implements AutoCloseable {
                 publication(message, receiver::reopenPublication));
         server.createContext("/v1/task/ordinary-publication/complete", message ->
                 publication(message, receiver::completePublication));
+        server.createContext("/v1/task/scalar-index/proof", message -> publication(message,
+                (peer, body) -> org.pangrova.protocol.v2.RuntimeCommand.parseFrom(
+                        receiver.proveScalarIndex(peer, body))));
         String origin = "https://localhost:" + server.getAddress().getPort();
         worker = new RemoteTaskStatusReporter(origin, new NoOpTracingProvider(), new NoOpMetricsProvider(),
                 "fixture-task-service", workerTls);

@@ -84,6 +84,11 @@ public final class S3VersionedMultipartFixture implements AutoCloseable {
     /** Actual trusted local HTTPS origin. */
     public String endpoint() { return "https://localhost:" + server.getAddress().getPort(); }
 
+    /** Copy the actual fixture public CA for an isolated process using the official Native trust verifier. */
+    public void copyTrustAnchor(Path destination) throws IOException {
+        Files.copy(ca.root(), destination);
+    }
+
     /** Test CA trust only; callers create and own their official SDK clients. */
     public TrustManager[] trustManagers() { return managers.getTrustManagers().clone(); }
 

@@ -471,7 +471,7 @@ public final class OrdinaryPublicationNativeQualification {
     }
 
     /** Trusted catalog deployment transport fixture; the Worker loads its actual registered connector and local lease. */
-    private static final class Deployment implements AutoCloseable {
+    static final class Deployment implements AutoCloseable {
         private final HttpServer server;
         private final WorkerCatalogRuntime catalogs;
         private final NativeWriteExecutor writer;
@@ -512,6 +512,9 @@ public final class OrdinaryPublicationNativeQualification {
                 throw failure;
             }
         }
+
+        WorkerCatalogRuntime catalogs() { return catalogs; }
+        NativeWriteExecutor writer() { return writer; }
 
         @Override public void close() {
             try {

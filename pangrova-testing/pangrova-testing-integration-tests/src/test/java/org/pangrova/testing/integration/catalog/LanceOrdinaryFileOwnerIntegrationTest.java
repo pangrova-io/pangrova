@@ -753,7 +753,7 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
                 columns, StorageType.OSS);
     }
 
-    private static Original original(DataSource db, String endpoint, Worker worker,
+    static Original original(DataSource db, String endpoint, Worker worker,
             java.util.function.Function<CatalogDescriptor, byte[]> schemaFence,
             io.substrait.proto.Plan plan, long nativeMemory,
             org.pangrova.coordinator.metadata.OrdinaryPublicationStorage finalStorage, Duration ownerLease,
@@ -836,8 +836,10 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
                 "INSERT", reopened.snapshot().reference(), null,
                 reopened.manifest().revision(), prior.output().ordinaryLimits());
         assertThat(output.nativeDatasetFileSource().orElseThrow().payload()).containsExactly(current.payload());
+        var provider = org.pangrova.common.file.StorageObjectScope.requireRemoteProvider(base.datasetUri());
+        String endpointKey = "native.storage." + provider.name().toLowerCase(java.util.Locale.ROOT) + ".endpoint";
         return issueOriginal(db, descriptor, deployment, catalog, output, owner, worker, plan, nativeMemory,
-                descriptor.properties().get("native.storage.oss.endpoint"), finalTransfer);
+                descriptor.properties().get(endpointKey), finalTransfer);
     }
 
     private static Original issueOriginal(DataSource db, CatalogDescriptor descriptor,

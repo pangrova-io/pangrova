@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.testing.integration.catalog.OrdinaryPublicationNativeQualification;
+import org.pangrova.testing.integration.catalog.S3OrdinaryPublicationNativeQualification;
 import org.pangrova.testing.testkit.E2ETest;
 
 import java.io.File;
@@ -37,6 +38,10 @@ class IndependentLanceOrdinaryPublicationE2ETest {
         run(directory, "utf8");
     }
 
+    @Test void actualS3OrdinaryNativeCreateAndAppendPreserveExactHistory(@TempDir Path directory) throws Exception {
+        run(directory, "s3");
+    }
+
     private static void run(Path directory, String scenario) throws Exception {
         var roles = LocalRuntimeArtifacts.fromRequiredProperties();
         String test = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
@@ -46,9 +51,15 @@ class IndependentLanceOrdinaryPublicationE2ETest {
                 "--add-opens=java.base/java.nio=ALL-UNNAMED", "--add-opens=java.base/java.lang=ALL-UNNAMED",
                 "--add-opens=java.base/java.util=ALL-UNNAMED", "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED",
                 "-cp", roles.workerClasspath() + File.pathSeparator + test,
-                OrdinaryPublicationNativeQualification.class.getName(), directory.toRealPath().toString(),
+                ("s3".equals(scenario) ? S3OrdinaryPublicationNativeQualification.class
+                        : OrdinaryPublicationNativeQualification.class).getName(), directory.toRealPath().toString(),
                 roles.nativeSha256(), scenario).redirectErrorStream(true).redirectOutput(log.toFile());
-        child.environment().put("PANGROVA_NATIVE_OSS_CA_BUNDLE", directory.resolve("oss-test-ca.pem").toString());
+        if ("s3".equals(scenario)) {
+            // Official rustls native-certs on the isolated Linux Worker; keep standard TLS verification enabled.
+            child.environment().put("SSL_CERT_FILE", directory.resolve("s3-test-ca.pem").toString());
+        } else {
+            child.environment().put("PANGROVA_NATIVE_OSS_CA_BUNDLE", directory.resolve("oss-test-ca.pem").toString());
+        }
         var process = child.start();
         try {
             assertThat(process.waitFor(8, TimeUnit.MINUTES)).as("linked original Worker completed").isTrue();
