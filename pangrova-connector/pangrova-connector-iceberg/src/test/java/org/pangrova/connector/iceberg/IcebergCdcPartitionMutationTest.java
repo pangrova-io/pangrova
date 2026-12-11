@@ -45,6 +45,11 @@ import org.pangrova.types.value.TypedRow;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.nio.file.Path;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -133,6 +138,10 @@ class IcebergCdcPartitionMutationTest {
             fixture.exactDecimalImagesMutateAndReplayWithoutChangingHistoricalRows(false);
             fixture.coordinatorCatalog.dropTable(IDENTIFIER, true);
             fixture.exactDecimalImagesMutateAndReplayWithoutChangingHistoricalRows(true);
+            fixture.coordinatorCatalog.dropTable(IDENTIFIER, true);
+            fixture.exactTemporalImagesKeepWallTimeAndInstantIdentity(false);
+            fixture.coordinatorCatalog.dropTable(IDENTIFIER, true);
+            fixture.exactTemporalImagesKeepWallTimeAndInstantIdentity(true);
         } finally {
             fixture.closeCatalogs();
         }
@@ -524,6 +533,90 @@ class IcebergCdcPartitionMutationTest {
     private record DecimalRow(long id, BigDecimal amount, String note) {
         TypedRow typed() {
             return TypedRow.builder().putLong("id", id).putRaw("amount", amount).putString("note", note).build();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void exactTemporalImagesKeepWallTimeAndInstantIdentity(boolean partitioned) throws IOException {
+        var schema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()),
+                Types.NestedField.optional(2, "day", Types.DateType.get()),
+                Types.NestedField.optional(3, "clock", Types.TimeType.get()),
+                Types.NestedField.optional(4, "wall", Types.TimestampType.withoutZone()),
+                Types.NestedField.optional(5, "event", Types.TimestampType.withZone()));
+        var spec = partitioned ? PartitionSpec.builderFor(schema).identity("day").identity("clock")
+                .identity("wall").identity("event").build() : PartitionSpec.unpartitioned();
+        var table = coordinatorCatalog.createTable(IDENTIFIER, schema, spec, Map.of("format-version", "2"));
+        var original = temporalRow(1, "1969-12-31", "23:59:59.999999", "1969-12-31T23:59:59.999999",
+                "2026-11-24T08:12:31.000001");
+        var removed = temporalRow(2, "2026-11-24", "08:12:31.000001", "2026-11-24T10:12:31.123456",
+                "1969-12-31T23:59:59.999999");
+        var retained = new TemporalRow(3, null, null, null, null);
+        var initial = List.of(original, removed, retained);
+        var insert = metadata.beginInsert(SESSION, metadata.getTableHandle(SESSION, NAME));
+        byte[] inserted;
+        try (var sink = worker.getPageSinkProvider().createPageSink(TX, SESSION, insert)) {
+            sink.appendPage(new Page(List.of("id", "day", "clock", "wall", "event"),
+                    initial.stream().map(TemporalRow::typed).toList()));
+            inserted = sink.finishWithMetadata();
+        }
+        metadata.finishDistributedWrite(SESSION, insert, List.of(inserted));
+        table.refresh();
+        long base = table.currentSnapshot().snapshotId();
+        assertThat(readTemporals(table, base)).containsExactlyInAnyOrderElementsOf(initial);
+        var updated = temporalRow(1, "2026-12-01", "00:00:00.000001", "2026-12-01T02:30:01.100002",
+                "1970-01-01T00:00:00.000001");
+        var added = temporalRow(4, "1970-01-01", "00:00:00", "1970-01-01T00:00", "1969-12-31T23:59:59");
+        var output = roundTrip(beginMerge());
+        byte[] fragment;
+        try (var sink = worker.getPageSinkProvider().createCdcPageSink(TX, SESSION, output)) {
+            sink.appendRow(original.typed(), CdcRowKind.UPDATE_BEFORE);
+            sink.appendRow(updated.typed(), CdcRowKind.UPDATE_AFTER);
+            sink.appendRow(removed.typed(), CdcRowKind.DELETE);
+            sink.appendRow(added.typed(), CdcRowKind.INSERT);
+            fragment = sink.finishWithMetadata();
+        }
+        var staged = IcebergFragmentParser.collectAllFragments(table, output, List.of(fragment));
+        assertDeleteFilePartitions(table, base, staged.deleteFiles(), 2);
+        var receipt = context(output, List.of(fragment), "temporal-images", 0, 3);
+        metadata.finishDistributedWrite(SESSION, output, List.of(fragment), receipt);
+        table.refresh();
+        long published = table.currentSnapshot().snapshotId();
+        assertThat(table.currentSnapshot().parentId()).isEqualTo(base);
+        assertThat(readTemporals(table, published)).containsExactlyInAnyOrder(updated, retained, added);
+        assertThat(readTemporals(table, base)).containsExactlyInAnyOrderElementsOf(initial);
+        new IcebergMetadata(coordinatorCatalog, CATALOG).finishDistributedWrite(
+                SESSION, roundTrip(output), List.of(fragment), receipt);
+        table.refresh();
+        assertThat(table.currentSnapshot().snapshotId()).isEqualTo(published);
+        assertThat(readTemporals(table, published)).containsExactlyInAnyOrder(updated, retained, added);
+    }
+
+    private static TemporalRow temporalRow(long id, String day, String clock, String wall, String instant) {
+        return new TemporalRow(id, LocalDate.parse(day), LocalTime.parse(clock), LocalDateTime.parse(wall),
+                LocalDateTime.parse(instant));
+    }
+
+    private static List<TemporalRow> readTemporals(Table table, long snapshot) throws IOException {
+        var result = new ArrayList<TemporalRow>();
+        try (var records = IcebergGenerics.read(table).useSnapshot(snapshot).build()) {
+            for (var row : records) {
+                var event = (OffsetDateTime) row.getField("event");
+                result.add(new TemporalRow(((Number) row.getField("id")).longValue(),
+                        (LocalDate) row.getField("day"), (LocalTime) row.getField("clock"),
+                        (LocalDateTime) row.getField("wall"),
+                        event == null ? null : event.withOffsetSameInstant(ZoneOffset.UTC).toLocalDateTime()));
+            }
+        }
+        return result;
+    }
+
+    // Pangrova's existing neutral TIMESTAMP WITH TIME ZONE contract is the UTC instant,
+    // while the separate without-zone column keeps its original wall time.
+    private record TemporalRow(long id, LocalDate day, LocalTime clock, LocalDateTime wall, LocalDateTime instant) {
+        TypedRow typed() {
+            return TypedRow.builder().putLong("id", id).putRaw("day", day).putRaw("clock", clock)
+                    .putRaw("wall", wall).putRaw("event", instant).build();
         }
     }
 

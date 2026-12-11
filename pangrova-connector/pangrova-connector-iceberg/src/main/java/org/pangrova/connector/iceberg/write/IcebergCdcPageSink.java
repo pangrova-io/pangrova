@@ -11,9 +11,11 @@ import org.apache.iceberg.PartitionKey;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.SchemaParser;
 import org.apache.iceberg.data.Record;
+import org.apache.iceberg.data.InternalRecordWrapper;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.util.StructLikeWrapper;
+import org.apache.iceberg.util.DateTimeUtil;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.types.Type.TypeID;
 import org.apache.iceberg.types.Types.NestedField;
@@ -28,6 +30,10 @@ import org.pangrova.types.value.TypedRow;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -42,7 +48,8 @@ import java.util.function.Consumer;
 /** Stages ordered before/after images as a single Iceberg v2 position-delete and append fragment. */
 public final class IcebergCdcPageSink implements ConnectorCdcPageSink {
     private static final Set<TypeID> TYPES = Set.of(
-            TypeID.BOOLEAN, TypeID.INTEGER, TypeID.LONG, TypeID.STRING, TypeID.DECIMAL);
+            TypeID.BOOLEAN, TypeID.INTEGER, TypeID.LONG, TypeID.STRING, TypeID.DECIMAL,
+            TypeID.DATE, TypeID.TIME, TypeID.TIMESTAMP);
     private static final long MAX_SCAN_BYTES = 64L * 1024 * 1024;
     private static final long MAX_SCAN_ROWS = 100_000;
     private static final int MAX_SCAN_FILES = 1_024;
@@ -70,7 +77,7 @@ public final class IcebergCdcPageSink implements ConnectorCdcPageSink {
                 || table.schema().columns().stream().anyMatch(field -> !TYPES.contains(field.type().typeId()))) {
             throw new UnsupportedOperationException(
                     "Iceberg CDC mutations require unpartitioned or stable identity-partitioned v2 tables "
-                            + "with boolean, integer, bigint, string or exact decimal columns");
+                            + "with boolean, integer, bigint, string, exact decimal or microsecond temporal columns");
         }
         if (!handle.schemaJson().equals(SchemaParser.toJson(table.schema()))
                 || !handle.partitionSpecJson().equals(org.apache.iceberg.PartitionSpecParser.toJson(table.spec()))) {
@@ -126,6 +133,9 @@ public final class IcebergCdcPageSink implements ConnectorCdcPageSink {
             case LONG -> raw == null ? invalidValue(field.name()) : ExactValueCoercion.toLong(raw, field.name());
             case STRING -> raw instanceof String value ? value : invalidValue(field.name());
             case DECIMAL -> decimalImage(field, raw);
+            case DATE -> dateImage(field, raw);
+            case TIME -> timeImage(field, raw);
+            case TIMESTAMP -> timestampImage(field, raw);
             default -> throw new IllegalStateException("Unsupported Iceberg CDC column: " + field.name());
         };
     }
@@ -138,6 +148,41 @@ public final class IcebergCdcPageSink implements ConnectorCdcPageSink {
             return invalidValue(field.name());
         }
         return decimal;
+    }
+
+    // SDK expression predicates accept the internal epoch units, while SDK records use
+    // the generic Java temporal types. Canonicalize both observations exactly once here.
+    private static Object dateImage(NestedField field, Object raw) {
+        Object value = IcebergValueCoercion.coerceValue(raw, field.type(), field.name());
+        if (value instanceof LocalDate date) {
+            return Math.toIntExact(date.toEpochDay());
+        }
+        return invalidValue(field.name());
+    }
+
+    private static Object timeImage(NestedField field, Object raw) {
+        Object value = IcebergValueCoercion.coerceValue(raw, field.type(), field.name());
+        if (value instanceof LocalTime time) {
+            return DateTimeUtil.microsFromTime(time);
+        }
+        return invalidValue(field.name());
+    }
+
+    private static Object timestampImage(NestedField field, Object raw) {
+        var type = (org.apache.iceberg.types.Types.TimestampType) field.type();
+        // A neutral UTC LocalDateTime may represent a declared zoned source instant. A
+        // zoned SDK observation, however, must never be reinterpreted as naive wall time.
+        if (!type.shouldAdjustToUTC() && raw instanceof OffsetDateTime) {
+            return invalidValue(field.name());
+        }
+        Object value = IcebergValueCoercion.coerceValue(raw, type, field.name());
+        if (type.shouldAdjustToUTC() && value instanceof OffsetDateTime time) {
+            return DateTimeUtil.microsFromTimestamptz(time);
+        }
+        if (!type.shouldAdjustToUTC() && value instanceof LocalDateTime time) {
+            return DateTimeUtil.microsFromTimestamp(time);
+        }
+        return invalidValue(field.name());
     }
 
     private static Object invalidValue(String column) {
@@ -310,8 +355,9 @@ public final class IcebergCdcPageSink implements ConnectorCdcPageSink {
         var key = new PartitionKey(table.spec(), schema);
         var lookup = StructLikeWrapper.forType(table.spec().partitionType());
         var expected = lookup.copyFor(source.partition());
+        var internalRow = new InternalRecordWrapper(schema.asStruct());
         return row -> {
-            key.partition(row);
+            key.partition(internalRow.wrap(row));
             if (!expected.equals(lookup.set(key))) {
                 throw new IllegalStateException("Iceberg CDC base row is outside its declared identity partition");
             }

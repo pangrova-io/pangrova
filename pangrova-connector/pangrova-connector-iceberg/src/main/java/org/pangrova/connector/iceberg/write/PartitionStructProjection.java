@@ -5,13 +5,14 @@ import org.apache.iceberg.StructLike;
 import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
+import org.apache.iceberg.util.DateTimeUtil;
 
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.time.OffsetDateTime;
 import java.time.Instant;
 import java.time.ZoneOffset;
-import java.time.temporal.ChronoUnit;
 import java.math.BigDecimal;
 
 /**
@@ -26,8 +27,6 @@ import java.math.BigDecimal;
  * {@code InternalRecordWrapper}.</p>
  */
 final class PartitionStructProjection implements StructLike {
-
-    private static final LocalDate EPOCH_DATE = LocalDate.ofEpochDay(0);
 
     private final Schema schema;
     private GenericRecord delegate;
@@ -67,9 +66,14 @@ final class PartitionStructProjection implements StructLike {
                 return javaClass.cast(units);
             }
         }
-        if (typeId == Type.TypeID.DATE && value instanceof LocalDate ld) {
-            int epochDays = (int) ChronoUnit.DAYS.between(EPOCH_DATE, ld);
-            return javaClass.cast(epochDays);
+        if (typeId == Type.TypeID.DATE && value instanceof LocalDate date) {
+            return javaClass.cast(Math.toIntExact(date.toEpochDay()));
+        }
+        if (typeId == Type.TypeID.TIME && value instanceof LocalTime time) {
+            if (time.getNano() % 1_000 != 0) {
+                throw new ArithmeticException("Iceberg TIME partition requires exact microsecond precision");
+            }
+            return javaClass.cast(DateTimeUtil.microsFromTime(time));
         }
         return javaClass.cast(value);
     }
