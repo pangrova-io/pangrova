@@ -146,6 +146,10 @@ class IcebergCdcPartitionMutationTest {
             fixture.exactBinaryImagesPreserveByteContentAndReplay(false);
             fixture.coordinatorCatalog.dropTable(IDENTIFIER, true);
             fixture.exactBinaryImagesPreserveByteContentAndReplay(true);
+            fixture.coordinatorCatalog.dropTable(IDENTIFIER, true);
+            fixture.exactFloatingImagesKeepTypedIeeeValues(false);
+            fixture.coordinatorCatalog.dropTable(IDENTIFIER, true);
+            fixture.exactFloatingImagesKeepTypedIeeeValues(true);
         } finally {
             fixture.closeCatalogs();
         }
@@ -537,6 +541,81 @@ class IcebergCdcPartitionMutationTest {
     private record DecimalRow(long id, BigDecimal amount, String note) {
         TypedRow typed() {
             return TypedRow.builder().putLong("id", id).putRaw("amount", amount).putString("note", note).build();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void exactFloatingImagesKeepTypedIeeeValues(boolean partitioned) throws IOException {
+        var schema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()),
+                Types.NestedField.optional(2, "measure", Types.FloatType.get()),
+                Types.NestedField.optional(3, "precision", Types.DoubleType.get()),
+                Types.NestedField.required(4, "note", Types.StringType.get()));
+        var spec = partitioned ? PartitionSpec.builderFor(schema).identity("measure").identity("precision").build()
+                : PartitionSpec.unpartitioned();
+        var table = coordinatorCatalog.createTable(IDENTIFIER, schema, spec, Map.of("format-version", "2"));
+        var original = new FloatingRow(1, 0.1f, 0.1d, "before");
+        var removed = new FloatingRow(2, -0.0f, -0.0d, "delete");
+        var retained = new FloatingRow(3, 0.0f, 0.0d, "unchanged");
+        var nulls = new FloatingRow(4, null, null, "null");
+        var previous = List.of(original, removed, retained, nulls);
+        var insert = metadata.beginInsert(SESSION, metadata.getTableHandle(SESSION, NAME));
+        byte[] inserted;
+        try (var sink = worker.getPageSinkProvider().createPageSink(TX, SESSION, insert)) {
+            sink.appendPage(new Page(List.of("id", "measure", "precision", "note"),
+                    previous.stream().map(FloatingRow::typed).toList()));
+            inserted = sink.finishWithMetadata();
+        }
+        metadata.finishDistributedWrite(SESSION, insert, List.of(inserted));
+        table.refresh();
+        long base = table.currentSnapshot().snapshotId();
+        assertThat(readFloating(table, base)).containsExactlyInAnyOrderElementsOf(previous);
+
+        var updated = new FloatingRow(1, 123.125f, -63.75d, "after");
+        var added = new FloatingRow(5, -0.0f, 0.1d, "inserted");
+        var output = roundTrip(beginMerge());
+        byte[] fragment;
+        try (var sink = worker.getPageSinkProvider().createCdcPageSink(TX, SESSION, output)) {
+            sink.appendRow(original.typed(), CdcRowKind.UPDATE_BEFORE);
+            sink.appendRow(updated.typed(), CdcRowKind.UPDATE_AFTER);
+            sink.appendRow(removed.typed(), CdcRowKind.DELETE);
+            sink.appendRow(added.typed(), CdcRowKind.INSERT);
+            fragment = sink.finishWithMetadata();
+        }
+        var staged = IcebergFragmentParser.collectAllFragments(table, output, List.of(fragment));
+        assertThat(staged.deleteFiles()).hasSize(partitioned ? 2 : 1);
+        assertThat(staged.dataFiles()).hasSize(partitioned ? 2 : 1);
+        assertDeleteFilePartitions(table, base, staged.deleteFiles(), 2);
+        var receipt = context(output, List.of(fragment), "floating-images", 0, 3);
+        metadata.finishDistributedWrite(SESSION, output, List.of(fragment), receipt);
+        table.refresh();
+        long published = table.currentSnapshot().snapshotId();
+        assertThat(table.currentSnapshot().parentId()).isEqualTo(base);
+        assertThat(readFloating(table, published)).containsExactlyInAnyOrder(updated, retained, nulls, added);
+        assertThat(readFloating(table, base)).containsExactlyInAnyOrderElementsOf(previous);
+        new IcebergMetadata(coordinatorCatalog, CATALOG).finishDistributedWrite(
+                SESSION, roundTrip(output), List.of(fragment), receipt);
+        table.refresh();
+        assertThat(table.currentSnapshot().snapshotId()).isEqualTo(published);
+        assertThat(readFloating(table, published)).containsExactlyInAnyOrder(updated, retained, nulls, added);
+    }
+
+    private static List<FloatingRow> readFloating(Table table, long snapshot) throws IOException {
+        var result = new ArrayList<FloatingRow>();
+        try (var records = IcebergGenerics.read(table).useSnapshot(snapshot).build()) {
+            for (var row : records) {
+                result.add(new FloatingRow(((Number) row.getField("id")).longValue(),
+                        (Float) row.getField("measure"), (Double) row.getField("precision"),
+                        row.getField("note").toString()));
+            }
+        }
+        return result;
+    }
+
+    private record FloatingRow(long id, Float measure, Double precision, String note) {
+        TypedRow typed() {
+            return TypedRow.builder().putLong("id", id).putRaw("measure", measure)
+                    .putRaw("precision", precision).putString("note", note).build();
         }
     }
 

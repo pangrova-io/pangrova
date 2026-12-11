@@ -29,6 +29,8 @@ import org.pangrova.types.value.TypedRow;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
@@ -50,7 +52,8 @@ import java.util.function.Consumer;
 public final class IcebergCdcPageSink implements ConnectorCdcPageSink {
     private static final Set<TypeID> TYPES = Set.of(
             TypeID.BOOLEAN, TypeID.INTEGER, TypeID.LONG, TypeID.STRING, TypeID.DECIMAL,
-            TypeID.DATE, TypeID.TIME, TypeID.TIMESTAMP, TypeID.BINARY, TypeID.FIXED);
+            TypeID.DATE, TypeID.TIME, TypeID.TIMESTAMP, TypeID.BINARY, TypeID.FIXED,
+            TypeID.FLOAT, TypeID.DOUBLE);
     private static final long MAX_SCAN_BYTES = 64L * 1024 * 1024;
     private static final long MAX_SCAN_ROWS = 100_000;
     private static final int MAX_SCAN_FILES = 1_024;
@@ -78,8 +81,8 @@ public final class IcebergCdcPageSink implements ConnectorCdcPageSink {
                 || table.schema().columns().stream().anyMatch(field -> !TYPES.contains(field.type().typeId()))) {
             throw new UnsupportedOperationException(
                     "Iceberg CDC mutations require unpartitioned or stable identity-partitioned v2 tables "
-                            + "with boolean, integer, bigint, string, exact decimal, microsecond temporal "
-                            + "or byte columns");
+                            + "with boolean, integer, bigint, string, exact decimal, finite floating-point, "
+                            + "microsecond temporal or byte columns");
         }
         if (!handle.schemaJson().equals(SchemaParser.toJson(table.schema()))
                 || !handle.partitionSpecJson().equals(org.apache.iceberg.PartitionSpecParser.toJson(table.spec()))) {
@@ -121,7 +124,14 @@ public final class IcebergCdcPageSink implements ConnectorCdcPageSink {
             if (!row.containsColumn(field.name())) {
                 throw new IllegalArgumentException("Iceberg CDC row image lacks " + field.name());
             }
-            return normalizeValue(field, row.getRaw(field.name()));
+            Object raw = row.getRaw(field.name());
+            Object normalized = normalizeValue(field, raw);
+            if (normalized instanceof Float value) {
+                requireExactFloating(field, raw, value.doubleValue());
+            } else if (normalized instanceof Double value) {
+                requireExactFloating(field, raw, value);
+            }
+            return normalized;
         }).toList();
     }
 
@@ -133,6 +143,8 @@ public final class IcebergCdcPageSink implements ConnectorCdcPageSink {
             // Source declarations may legitimately carry an integral decimal or binary number.
             case INTEGER -> raw == null ? invalidValue(field.name()) : ExactValueCoercion.toInt(raw, field.name());
             case LONG -> raw == null ? invalidValue(field.name()) : ExactValueCoercion.toLong(raw, field.name());
+            case FLOAT -> raw == null ? invalidValue(field.name()) : ExactValueCoercion.toFloat(raw, field.name());
+            case DOUBLE -> raw == null ? invalidValue(field.name()) : ExactValueCoercion.toDouble(raw, field.name());
             case STRING -> raw instanceof String value ? value : invalidValue(field.name());
             case DECIMAL -> decimalImage(field, raw);
             case DATE -> dateImage(field, raw);
@@ -141,6 +153,34 @@ public final class IcebergCdcPageSink implements ConnectorCdcPageSink {
             case BINARY, FIXED -> binaryImage(field, raw);
             default -> throw new IllegalStateException("Unsupported Iceberg CDC column: " + field.name());
         };
+    }
+
+    // Source images must already have a finite, exactly representable destination value.
+    // SDK rows may contain ordinary NaN or infinity written outside CDC; retain their own typed
+    // identity for scanning without admitting these values as a CDC before or after image.
+    private static void requireExactFloating(NestedField field, Object raw, double value) {
+        if (!Double.isFinite(value)) {
+            invalidValue(field.name());
+        }
+        if (raw instanceof Float || raw instanceof Double) {
+            if (Double.doubleToRawLongBits(((Number) raw).doubleValue()) != Double.doubleToRawLongBits(value)) {
+                invalidValue(field.name());
+            }
+            return;
+        }
+        BigDecimal exact = exactDecimal(raw);
+        if (exact == null || exact.compareTo(new BigDecimal(value)) != 0) {
+            invalidValue(field.name());
+        }
+    }
+
+    private static BigDecimal exactDecimal(Object raw) {
+        if (raw instanceof BigDecimal decimal) return decimal;
+        if (raw instanceof BigInteger integer) return new BigDecimal(integer);
+        if (raw instanceof Byte || raw instanceof Short || raw instanceof Integer || raw instanceof Long) {
+            return BigDecimal.valueOf(((Number) raw).longValue());
+        }
+        return null;
     }
 
     private static Object decimalImage(NestedField field, Object raw) {
