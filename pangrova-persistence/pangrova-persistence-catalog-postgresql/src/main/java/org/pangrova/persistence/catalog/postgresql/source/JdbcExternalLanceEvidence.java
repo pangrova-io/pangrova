@@ -14,6 +14,7 @@ import javax.sql.DataSource;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.file.ExactObjectRevision;
@@ -74,12 +75,11 @@ public final class JdbcExternalLanceEvidence {
         public ObservationIntent {
             Objects.requireNonNull(key);
             Objects.requireNonNull(location);
+            var provider = StorageObjectScope.requireRemoteProvider(datasetUri);
             if (registrationId == null || registrationId.isBlank() || version <= 0 || byteBudget <= 0
-                    || deadlineEpochMs <= 0 || location.profile().type() != StorageType.S3
-                    || datasetUri == null || !datasetUri.startsWith("s3://")) {
-                throw new IllegalArgumentException("External observation requires an exact original S3 version");
+                    || deadlineEpochMs <= 0 || location.profile().type() != provider) {
+                throw new IllegalArgumentException("External observation requires its exact original provider version");
             }
-            org.pangrova.common.file.StorageObjectScope.canonical("s3", datasetUri);
         }
     }
 
@@ -121,6 +121,10 @@ public final class JdbcExternalLanceEvidence {
             Runnable requireOwner, Optional<OriginalRegistrationOwner> owner) throws IOException {
         Objects.requireNonNull(observer);
         Objects.requireNonNull(requireOwner);
+        var profile = intent.location().profile();
+        if (profile.type() == StorageType.OSS && owner.isEmpty()) {
+            throw new IllegalArgumentException("External OSS observation requires its original durable DDL owner");
+        }
         Runnable requireCurrent = () -> {
             requireDeadline(intent);
             requireOwner.run();
@@ -132,8 +136,9 @@ public final class JdbcExternalLanceEvidence {
         var replay = requireOriginalRoute(intent, owner.isPresent());
         var loader = JdbcExternalLanceEvidence.class.getClassLoader();
         ExternalLanceObservation observation;
-        try (var provider = ObjectStoreProviders.open(StorageType.S3, loader)) {
-            var source = provider.accessor(intent.location().profile());
+        try (var provider = profile.type() == StorageType.OSS ? ObjectStoreProviders.openExplicit(profile)
+                : ObjectStoreProviders.open(StorageType.S3, loader)) {
+            var source = provider.accessor(profile);
             if (!source.supportsExactVersionReads()) {
                 throw new IllegalStateException("External observation requires exact provider version reads");
             }
@@ -333,7 +338,7 @@ public final class JdbcExternalLanceEvidence {
     }
 
     private static Receipt receipt(ObservationIntent intent, String path, ExactObjectRevision revision, String sha) {
-        if (!path.equals(intent.location().requireRevisionPath(StorageType.S3, revision))) {
+        if (!path.equals(intent.location().requireRevisionPath(intent.location().profile().type(), revision))) {
             throw new IllegalStateException("External receipt differs from its observed path");
         }
         return new Receipt(revision.scopeSha256(), intent.datasetUri() + "/" + path, revision.versionId(),

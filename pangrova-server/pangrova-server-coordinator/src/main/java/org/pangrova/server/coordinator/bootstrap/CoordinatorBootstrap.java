@@ -167,7 +167,7 @@ public final class CoordinatorBootstrap {
                 || releasePolicies.retainedRealtimeHistory().isPresent()
                 || releasePolicies.realtimeEvents().present()
                 || releasePolicies.generatedSource().isPresent()
-                || releasePolicies.externalRegistration().isPresent()) && !config.role().isQuery()) {
+                || !releasePolicies.externalRegistrations().isEmpty()) && !config.role().isQuery()) {
             throw new IllegalArgumentException("Qualified query releases require the query owner");
         }
         if ((ordinaryWrites != null || icebergWrites != null) && !config.role().isQuery()) {
@@ -302,7 +302,7 @@ public final class CoordinatorBootstrap {
     }
 
     private QueryBootstrap buildQueryBootstrap() {
-        releasePolicies.externalRegistration().ifPresent(role ->
+        releasePolicies.externalRegistrations().forEach(role ->
                 role.requireDeployment(config, hasDurableExternalRegistrationOwner()));
         releasePolicies.externalMetadata().requireDurableOwner(hasDurableExternalRegistrationOwner());
         if (releasePolicies.retainedRealtimeHistory().isPresent()) {
@@ -509,7 +509,7 @@ public final class CoordinatorBootstrap {
 
     private void startMetadata() {
         if (!config.metadataEnabled()) {
-            if (releasePolicies.realtimeEvents().present() || releasePolicies.externalRegistration().isPresent()) {
+            if (releasePolicies.realtimeEvents().present() || !releasePolicies.externalRegistrations().isEmpty()) {
                 throw new IllegalStateException("Qualified realtime event roles require the durable metadata owner");
             }
             if (releasePolicies.generatedSource().isPresent()) {
@@ -543,7 +543,7 @@ public final class CoordinatorBootstrap {
                             : compactionDeployment.paimonMow()).catalogPolicy());
             releasePolicies.realtimeEvents().install(nativeDatasetControl);
             releasePolicies.generatedSource().ifPresent(role -> role.install(nativeDatasetControl));
-            releasePolicies.externalRegistration().ifPresent(role -> role.install(nativeDatasetControl,
+            releasePolicies.externalRegistrations().forEach(role -> role.install(nativeDatasetControl,
                     java.time.Duration.ofSeconds(config.queryTimeoutSeconds()), externalRegistrationDependencies(),
                     java.time.Clock.systemUTC()));
             nativeReadReceiptPorts.bind(nativeDatasetControl::receiptPortForCatalog);

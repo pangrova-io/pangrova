@@ -1,6 +1,7 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.connector.api.metadata.ExternalSourceRegistration;
 import org.pangrova.connector.api.metadata.SourceTableKey;
@@ -15,18 +16,20 @@ import org.pangrova.scheduler.api.exception.NoAvailableWorkerException;
 
 import java.time.Clock;
 import java.time.Duration;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 
-/** Exact S3 external metadata observation under a separately accepted release and the original DDL owner. */
+/** Exact external metadata observation under its separately accepted storage role and original DDL owner. */
 final class ExternalLanceReleaseAuthority implements ExternalLanceRegistry.ReleaseAuthority {
     record Qualification(String coordinatorArtifactSha256, String acceptanceEvidenceSha256,
-            String nativeInventorySha256) {
+            String nativeInventorySha256, StorageType storage) {
         Qualification {
-            if (!Sha256Digests.isSha256Hex(coordinatorArtifactSha256)
+            if ((storage != StorageType.S3 && storage != StorageType.OSS)
+                    || !Sha256Digests.isSha256Hex(coordinatorArtifactSha256)
                     || !Sha256Digests.isSha256Hex(acceptanceEvidenceSha256)
                     || !Sha256Digests.isSha256Hex(nativeInventorySha256)) {
                 throw new IllegalArgumentException("External Lance registration requires exact independent evidence");
@@ -77,7 +80,11 @@ final class ExternalLanceReleaseAuthority implements ExternalLanceRegistry.Relea
             ConnectorSession session, SourceTableKey key, String location, long version) {
         var original = original(catalog, session, key);
         original.requireRegister(location, version);
-        StorageObjectScope.object("s3", catalog.properties().get("external_read_root"), location);
+        String root = catalog.properties().get("external_read_root");
+        if (StorageObjectScope.requireRemoteProvider(root) != proof.storage()) {
+            throw new SecurityException("External observation differs from its original release storage role");
+        }
+        StorageObjectScope.object(proof.storage().name().toLowerCase(Locale.ROOT), root, location);
         var placement = dependencies.placement().get().bindStagePlacement(key.tenant());
         var selected = placement.selectMatching(key.tenant(), candidate -> qualified(candidate)
                 && fits(placement, candidate));
@@ -95,6 +102,9 @@ final class ExternalLanceReleaseAuthority implements ExternalLanceRegistry.Relea
             ConnectorSession session, ExternalSourceRegistration registration) {
         var original = original(catalog, session, registration.key());
         original.requireUnregister();
+        if (StorageObjectScope.requireRemoteProvider(registration.datasetUri()) != proof.storage()) {
+            throw new SecurityException("External retirement differs from its original release storage role");
+        }
         original.requireCurrent().run();
         return owner(original);
     }

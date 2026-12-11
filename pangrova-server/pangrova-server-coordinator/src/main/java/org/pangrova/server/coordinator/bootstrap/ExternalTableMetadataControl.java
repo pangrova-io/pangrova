@@ -3,7 +3,6 @@ package org.pangrova.server.coordinator.bootstrap;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.StorageObjectScope;
-import org.pangrova.connector.api.metadata.ConnectorCatalogProperties;
 import org.pangrova.connector.api.metadata.ExternalSourceRegistrationService;
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
@@ -29,12 +28,9 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Function;
 import java.util.function.Supplier;
-import java.util.regex.Pattern;
 
 /** Host-owned fixed-format external metadata registration; separate from the Native data-plane role. */
 final class ExternalTableMetadataControl {
-    private static final Pattern EXTERNAL_OSS_SECRET = Pattern.compile("\\$\\{[A-Z]+:[^{}]+\\}");
-
     record Cohort(String provider, StorageType storage) {
         Cohort {
             if (provider == null || provider.isBlank() || (storage != StorageType.S3 && storage != StorageType.OSS)) {
@@ -223,25 +219,9 @@ final class ExternalTableMetadataControl {
 
     private ObjectLocation ossRoute(CatalogDescriptor catalog, SourceTableKey key, String externalRoot,
             String metadataUri) {
-        var properties = catalog.properties();
         StorageObjectScope.object("oss", externalRoot, metadataUri);
-        var route = CatalogStorageRoutingContract.externalOssMetadataRoute(properties);
-        var credentials = new HashMap<String, String>();
-        credentials.put("access-key-id", externalOssSecret(properties.get(
-                ConnectorCatalogProperties.EXTERNAL_OSS_ACCESS_KEY), key.tenant()));
-        credentials.put("secret-access-key", externalOssSecret(properties.get(
-                ConnectorCatalogProperties.EXTERNAL_OSS_SECRET_KEY), key.tenant()));
-        String token = properties.getOrDefault(ConnectorCatalogProperties.EXTERNAL_OSS_SECURITY_TOKEN, "");
-        if (!token.isEmpty()) credentials.put("session-token", externalOssSecret(token, key.tenant()));
-        return ObjectLocation.forRoot(JdbcExternalTableMetadata.PROFILE, StorageType.OSS, externalRoot,
-                route.endpoint(), route.region(), credentials, route.options());
-    }
-
-    private String externalOssSecret(String template, String tenant) {
-        if (template == null || !EXTERNAL_OSS_SECRET.matcher(template).matches()) {
-            throw new IllegalArgumentException("External OSS metadata requires an original tenant secret reference");
-        }
-        return secret(template, tenant);
+        return ExternalOssMetadataLocation.forRoot(catalog.properties(), dependencies.secrets(), key.tenant(),
+                externalRoot, JdbcExternalTableMetadata.PROFILE);
     }
 
     private String secret(String template, String tenant) {

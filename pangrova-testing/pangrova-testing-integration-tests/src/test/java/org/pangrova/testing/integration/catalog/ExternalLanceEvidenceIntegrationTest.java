@@ -17,7 +17,6 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.function.IntSupplier;
 import java.util.function.Supplier;
-import javax.net.ssl.SSLContext;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -49,7 +48,6 @@ import org.pangrova.protocol.catalog.CatalogObjectMembership.Receipt;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope.ModelSnapshot;
 import org.pangrova.testing.testkit.MinioContainer;
-import org.pangrova.testing.testkit.file.S3VersionedMultipartFixture;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
@@ -96,30 +94,29 @@ class ExternalLanceEvidenceIntegrationTest {
     @Test
     @Timeout(180)
     void observedOssRegistrationUsesDistinctExternalRootAndOfficialVersionedProvider() throws Exception {
-        OssSdkWireFixture.exercise(temporary, "lance-observed", fixture ->
+        OssSdkWireFixture.exerciseMetadataDiscoveryDefaultTrust(temporary, "lance-observed", fixture ->
                 exerciseObservedOssRegistration(MigratedPostgres.create(), fixture));
     }
 
     static void exerciseObservedRegistration(DataSource db, S3SdkWireFixture.Session fixture) throws Exception {
         exerciseObservedRegistration(db, new ObservedStorage(StorageType.S3, fixture.wire().endpoint(),
-                fixture::provider, () -> fixture.wire().currentObjects().size(), fixture.wire()::requests));
+                fixture::provider, () -> fixture.wire().currentObjects().size(), () ->
+                        fixture.wire().requests().stream().map(request ->
+                        new ObservedRequest(request.method(), request.path(), request.query())).toList()));
     }
 
     static void exerciseObservedOssRegistration(DataSource db, OssSdkWireFixture.Session fixture) throws Exception {
-        // The production SPI uses its normal system trust owner. Install only this isolated test CA.
-        var previous = SSLContext.getDefault();
-        try {
-            SSLContext.setDefault(fixture.tls());
-            exerciseObservedRegistration(db, new ObservedStorage(StorageType.OSS, fixture.wire().endpoint(),
-                    fixture::provider, () -> fixture.wire().currentObjects().size(), List::of));
-        } finally {
-            SSLContext.setDefault(previous);
-        }
+        exerciseObservedRegistration(db, new ObservedStorage(StorageType.OSS, fixture.wire().endpoint(),
+                fixture::provider, () -> fixture.wire().currentObjects().size(), () ->
+                        fixture.wire().requests().stream().map(request ->
+                        new ObservedRequest(request.method(), request.path(), request.query())).toList()));
     }
+
+    private record ObservedRequest(String method, String path, String query) {}
 
     private record ObservedStorage(StorageType type, String endpoint,
             Supplier<ObjectStoreAccessorProvider> provider, IntSupplier objectCount,
-            Supplier<List<S3VersionedMultipartFixture.Request>> requests) {
+            Supplier<List<ObservedRequest>> requests) {
         String region() { return type == StorageType.S3 ? "us-east-1" : "cn-hangzhou"; }
 
         String externalRoot() {
@@ -205,9 +202,7 @@ class ExternalLanceEvidenceIntegrationTest {
         reopened.revoke(b, second);
         assertThat(registry.loadExternal(next.registration().key())).isEmpty();
         assertThat(storage.objectCount().getAsInt()).isEqualTo(receipts.size());
-        if (storage.type() == StorageType.S3) {
-            exerciseNativeObservationJoin(db, deployment, storage, input, receipts);
-        }
+        exerciseNativeObservationJoin(db, deployment, storage, input, receipts);
     }
 
     /** Positive provider/DB contract using the original official SDK captured manifest/member inventory.
@@ -269,7 +264,9 @@ class ExternalLanceEvidenceIntegrationTest {
         var retirement = anchors.tryAcquire(UUID.randomUUID().toString(), "fixture-coordinator", "fixture-instance",
                 Duration.ofMinutes(2)).orElseThrow();
         var retirementChecks = new java.util.concurrent.atomic.AtomicInteger();
+        int beforeRetirement = storage.requests().get().size();
         registry.unregisterExternal(verified, retirement, retirementChecks::incrementAndGet);
+        assertThat(storage.requests().get()).hasSize(beforeRetirement);
         assertThat(retirementChecks.get()).isEqualTo(2);
         assertThat(anchors.release(retirement)).isTrue();
         assertThat(registry.loadExternal(verified.key())).isEmpty();

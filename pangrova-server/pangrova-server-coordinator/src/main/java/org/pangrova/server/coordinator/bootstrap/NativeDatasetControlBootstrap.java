@@ -43,7 +43,8 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
     private boolean closed;
     private org.pangrova.coordinator.metadata.WorkerRealtimeEventPublisher realtimeEvents;
     private org.pangrova.coordinator.metadata.WorkerRealtimeEventInitializer realtimeInitializer;
-    private ExternalLanceRegistry.ReleaseAuthority externalRegistrations;
+    private final java.util.Map<StorageType, ExternalLanceRegistry.ReleaseAuthority> externalRegistrations =
+            new java.util.EnumMap<>(StorageType.class);
     private WorkerNativeDatasetControl.OriginalOssBlobReader originalOssBlobReader;
     private LanceGeneratedSourceQualification generatedSourceQualification;
     private java.util.List<WorkerNativeDatasetControl.OfficialIndexWorkerEnrollment> officialIndexRoles =
@@ -79,10 +80,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
         }
         var source = sourceCatalog(catalog);
         Optional<org.pangrova.connector.api.metadata.ExternalSourceRegistrationService> external =
-                Optional.ofNullable(externalRegistrations).map(release ->
-                    new ExternalLanceRegistry(catalog, source, release, this::observeExternalLance,
-                            (registration, owner) -> source.unregisterExternal(registration, owner.anchor(),
-                                    owner.requireLocal()), () -> requireExternalRelease(release)));
+                externalRegistrationFor(catalog, source);
         return Optional.of(new WorkerNativeDatasetControl(catalog, dependencies, client, source, secrets,
                 Optional.ofNullable(realtimeEvents), external, Optional.ofNullable(realtimeInitializer),
                 this::currentOriginalOssBlobReadRelease, this::currentOfficialIndexQualification));
@@ -102,11 +100,21 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
     }
 
     /** Only the independent trusted release owner may install the qualified metadata registration role. */
-    synchronized void installExternalRegistration(ExternalLanceRegistry.ReleaseAuthority release) {
-        if (closed || externalRegistrations != null) {
+    synchronized void installExternalRegistration(StorageType storage, ExternalLanceRegistry.ReleaseAuthority release) {
+        if (closed || (storage != StorageType.S3 && storage != StorageType.OSS)
+                || externalRegistrations.putIfAbsent(storage, java.util.Objects.requireNonNull(release)) != null) {
             throw new IllegalStateException("Original external registration release cannot be replaced");
         }
-        externalRegistrations = java.util.Objects.requireNonNull(release);
+    }
+
+    private Optional<org.pangrova.connector.api.metadata.ExternalSourceRegistrationService> externalRegistrationFor(
+            CatalogDescriptor catalog, JdbcManagedSourceCatalog source) {
+        if (externalRegistrations.isEmpty() || !"lance".equals(catalog.provider())) return Optional.empty();
+        var storage = StorageObjectScope.remoteProvider(catalog.properties().get("external_read_root"));
+        return storage.flatMap(provider -> Optional.ofNullable(externalRegistrations.get(provider)).map(release ->
+                new ExternalLanceRegistry(catalog, source, release, this::observeExternalLance,
+                        (registration, owner) -> source.unregisterExternal(registration, owner.anchor(),
+                                owner.requireLocal()), () -> requireExternalRelease(provider, release))));
     }
 
     private org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification paimonOssLogicalRead;
@@ -193,8 +201,9 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
         return dependencies.workers().get();
     }
 
-    private synchronized void requireExternalRelease(ExternalLanceRegistry.ReleaseAuthority expected) {
-        if (closed || externalRegistrations != expected) {
+    private synchronized void requireExternalRelease(StorageType storage,
+            ExternalLanceRegistry.ReleaseAuthority expected) {
+        if (closed || externalRegistrations.get(storage) != expected) {
             throw new IllegalStateException("Original external registration release is not current");
         }
     }
@@ -203,7 +212,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
      * Private original host role. Its caller must establish the existing table authorization and
      * independent same-version external registration qualification; ordinary startup never calls this method.
      */
-    ExternalSourceRegistration observeExternalLance(CatalogDescriptor catalog, ConnectorSession session,
+    private ExternalSourceRegistration observeExternalLance(CatalogDescriptor catalog, ConnectorSession session,
             ExternalLanceRegistration registration, ExternalLanceRegistry.OriginalOwner owner) throws IOException {
         Runnable requireCurrent = owner.requireCurrent();
         requireCurrent.run();
@@ -251,7 +260,13 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
 
     private ObjectLocation externalLanceRoute(CatalogDescriptor catalog, ExternalLanceRegistration intent) {
         var properties = catalog.properties();
-        StorageObjectScope.object("s3", properties.get("external_read_root"), intent.datasetUri());
+        String root = properties.get("external_read_root");
+        if (StorageObjectScope.requireRemoteProvider(root) == StorageType.OSS) {
+            StorageObjectScope.object("oss", root, intent.datasetUri());
+            return ExternalOssMetadataLocation.forRoot(properties, secrets, intent.key().tenant(),
+                    intent.datasetUri(), ExternalLanceObservation.PROFILE);
+        }
+        StorageObjectScope.object("s3", root, intent.datasetUri());
         // PostgreSQL independently rechecks distinct roots and this exact route before provider I/O.
         CatalogStorageRoutingContract.requireS3Routing(properties);
         String prefix = "native.storage.s3.";

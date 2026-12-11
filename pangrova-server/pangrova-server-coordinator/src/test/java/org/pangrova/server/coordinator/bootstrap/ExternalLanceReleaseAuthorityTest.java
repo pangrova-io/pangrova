@@ -2,6 +2,7 @@ package org.pangrova.server.coordinator.bootstrap;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StorageType;
 import org.pangrova.connector.api.metadata.ExternalSourceRegistration;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
@@ -63,7 +64,7 @@ class ExternalLanceReleaseAuthorityTest {
         String artifact = Sha256Digests.sha256Hex("fixture-artifact");
         var evidence = new ExternalLanceReleaseAuthority.Qualification(artifact,
                 Sha256Digests.sha256Hex("fixture-acceptance"),
-                Sha256Digests.sha256Hex(second.capabilityInventory().toByteArray()));
+                Sha256Digests.sha256Hex(second.capabilityInventory().toByteArray()), StorageType.S3);
         var catalogChecks = new AtomicInteger();
         var fenceChecks = new AtomicInteger();
         var retirement = query("retirement", "UNREGISTER TABLE lake.db.assets");

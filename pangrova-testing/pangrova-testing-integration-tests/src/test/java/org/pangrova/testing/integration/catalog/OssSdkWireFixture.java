@@ -10,6 +10,7 @@ import org.pangrova.testing.testkit.security.TestTlsAuthority;
 
 import javax.net.ssl.SSLContext;
 import java.nio.file.Path;
+import java.util.function.ToLongFunction;
 
 /** Owns the real official provider factory for one isolated test TLS endpoint. */
 final class OssSdkWireFixture {
@@ -20,20 +21,38 @@ final class OssSdkWireFixture {
     }
 
     static void exercise(Path directory, String identity, Exercise exercise) throws Exception {
-        try (var ca = new TestTlsAuthority(directory);
-                var wire = new OssVersionedObjectFixture(TestHttpsEndpoint.serverContext(
-                        ca.root(), ca.issue(identity, "localhost", false)), bytes -> {
-                    var crc = new CRC64();
-                    crc.update(bytes, 0, bytes.length);
-                    return crc.getValue();
-                })) {
-            exercise.run(new Session(wire, TestHttpsEndpoint.trustContext(ca.root()), ca.root()));
+        exercise(directory, identity, false, exercise);
+    }
+
+    private static void exercise(Path directory, String identity, boolean discovery, Exercise exercise)
+            throws Exception {
+        ToLongFunction<byte[]> checksum = bytes -> {
+            var crc = new CRC64();
+            crc.update(bytes, 0, bytes.length);
+            return crc.getValue();
+        };
+        try (var ca = new TestTlsAuthority(directory)) {
+            var tls = TestHttpsEndpoint.serverContext(ca.root(), ca.issue(identity, "localhost", false));
+            try (var wire = discovery ? OssVersionedObjectFixture.metadataDiscovery(tls, checksum)
+                    : new OssVersionedObjectFixture(tls, checksum)) {
+                exercise.run(new Session(wire, TestHttpsEndpoint.trustContext(ca.root()), ca.root()));
+            }
         }
     }
 
     /** Actual SDK discovery path in a JUnit-isolated default trust context, restored on close. */
     static void exerciseDefaultTrust(Path directory, String identity, Exercise exercise) throws Exception {
-        exercise(directory, identity, fixture -> {
+        exerciseDefaultTrust(directory, identity, false, exercise);
+    }
+
+    static void exerciseMetadataDiscoveryDefaultTrust(Path directory, String identity, Exercise exercise)
+            throws Exception {
+        exerciseDefaultTrust(directory, identity, true, exercise);
+    }
+
+    private static void exerciseDefaultTrust(Path directory, String identity, boolean discovery, Exercise exercise)
+            throws Exception {
+        exercise(directory, identity, discovery, fixture -> {
             Path trust = directory.resolve("oss-wire-trust.jks");
             TestHttpsEndpoint.writeTrustStore(trust, fixture.root(), "test-fixture".toCharArray());
             var keys = java.util.List.of("javax.net.ssl.trustStore", "javax.net.ssl.trustStorePassword",

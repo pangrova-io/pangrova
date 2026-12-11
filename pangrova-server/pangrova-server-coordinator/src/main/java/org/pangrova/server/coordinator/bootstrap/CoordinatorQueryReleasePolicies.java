@@ -5,6 +5,7 @@ import org.pangrova.coordinator.feature.DatasetPhysicalServingPolicy;
 import org.pangrova.coordinator.feature.TrainingDatasetReadService.HistoryReadRole;
 import org.pangrova.protocol.catalog.LanceGeneratedSourceQualification;
 
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -13,7 +14,7 @@ record CoordinatorQueryReleasePolicies(Optional<SynchronousGeneratedWritePolicy>
         Optional<DatasetPhysicalServingPolicy> datasetPhysicalServing,
         Optional<HistoryReadRole> retainedRealtimeHistory,
         TrustedRealtimeEventRelease.Roles realtimeEvents, Optional<GeneratedSourceRole> generatedSource,
-        Optional<TrustedExternalLanceRegistration.Enrollment> externalRegistration,
+        List<TrustedExternalLanceRegistration.Enrollment> externalRegistrations,
         TrustedExternalTableMetadataRelease.Roles externalMetadata) {
     CoordinatorQueryReleasePolicies {
         Objects.requireNonNull(synchronousGeneratedWrites);
@@ -21,7 +22,7 @@ record CoordinatorQueryReleasePolicies(Optional<SynchronousGeneratedWritePolicy>
         Objects.requireNonNull(retainedRealtimeHistory);
         Objects.requireNonNull(realtimeEvents);
         Objects.requireNonNull(generatedSource);
-        Objects.requireNonNull(externalRegistration);
+        externalRegistrations = List.copyOf(externalRegistrations);
         Objects.requireNonNull(externalMetadata);
     }
 
@@ -31,7 +32,7 @@ record CoordinatorQueryReleasePolicies(Optional<SynchronousGeneratedWritePolicy>
             TrustedRealtimeEventRelease.Roles realtimeEvents, Optional<GeneratedSourceRole> generatedSource,
             Optional<TrustedExternalLanceRegistration.Enrollment> externalRegistration) {
         this(synchronousGeneratedWrites, datasetPhysicalServing, retainedRealtimeHistory, realtimeEvents,
-                generatedSource, externalRegistration,
+                generatedSource, externalRegistration.stream().toList(),
                 TrustedExternalTableMetadataRelease.unavailable().resolve(java.util.stream.Stream.empty()));
     }
 
