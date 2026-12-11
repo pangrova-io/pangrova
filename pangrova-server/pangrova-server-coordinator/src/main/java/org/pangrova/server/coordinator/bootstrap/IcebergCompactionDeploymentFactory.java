@@ -12,6 +12,7 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 /** Independent retained ordinary Iceberg deployment. No Paimon stage or recovery capability is implied. */
 public final class IcebergCompactionDeploymentFactory implements CoordinatorCompactionDeploymentFactory {
@@ -34,8 +35,10 @@ public final class IcebergCompactionDeploymentFactory implements CoordinatorComp
             throw new IllegalArgumentException("Iceberg Worker read budget must also cover the original output");
         }
         var sorted = manifest.provisionedSort();
+        var deleteAware = manifest.provisionedDeleteAware();
         var scopes = manifest.catalogs().stream().map(scope -> new IcebergCompactionQualification(
-                scope.binding(ConnectorFormat.ICEBERG), scope.tenant(), metadata, sorted)).toList();
+                scope.binding(ConnectorFormat.ICEBERG), scope.tenant(), metadata, sorted,
+                deleteAware.getOrDefault(scope, Set.of()))).toList();
         var lease = StaticCompactionTransport.millis(manifest.run().leaseTtlMs());
         return new CoordinatorCompactionDeployment(admission::qualify, admission::grant,
                 manifest.run().maxActiveRuns(), lease, roles -> {
@@ -48,7 +51,13 @@ public final class IcebergCompactionDeploymentFactory implements CoordinatorComp
 
     record Manifest(int version, StaticCompactionTransport.Listener listener, StaticCompactionTransport.Run run,
             Metadata metadata, List<StaticCompactionAdmission.CatalogScope> catalogs,
-            List<StaticCompactionAdmission.PeerResources> workers, List<SortPeer> nativeSort) {
+            List<StaticCompactionAdmission.PeerResources> workers, List<SortPeer> nativeSort,
+            List<DeleteAwarePeer> deleteAware) {
+        Manifest(int version, StaticCompactionTransport.Listener listener, StaticCompactionTransport.Run run,
+                Metadata metadata, List<StaticCompactionAdmission.CatalogScope> catalogs,
+                List<StaticCompactionAdmission.PeerResources> workers, List<SortPeer> nativeSort) {
+            this(version, listener, run, metadata, catalogs, workers, nativeSort, List.of());
+        }
         Manifest {
             java.util.Objects.requireNonNull(listener);
             java.util.Objects.requireNonNull(run);
@@ -56,11 +65,34 @@ public final class IcebergCompactionDeploymentFactory implements CoordinatorComp
             catalogs = List.copyOf(catalogs);
             workers = List.copyOf(workers);
             nativeSort = nativeSort == null ? List.of() : List.copyOf(nativeSort);
+            deleteAware = deleteAware == null ? List.of() : List.copyOf(deleteAware);
             if (version != 1 || catalogs.size() > StaticCompactionTransport.MAX_PEERS
-                    || workers.size() > StaticCompactionTransport.MAX_PEERS || nativeSort.size() > workers.size()) {
+                    || workers.size() > StaticCompactionTransport.MAX_PEERS || nativeSort.size() > workers.size()
+                    || deleteAware.size() > StaticCompactionTransport.MAX_PEERS) {
                 throw new IllegalArgumentException("Invalid Iceberg manifest version or deployment bound");
             }
         }
+        Map<StaticCompactionAdmission.CatalogScope, Set<IcebergCompactionQualification.Peer>> provisionedDeleteAware() {
+            var result = new java.util.HashMap<StaticCompactionAdmission.CatalogScope,
+                    Set<IcebergCompactionQualification.Peer>>();
+            var existing = workers.stream().collect(java.util.stream.Collectors.toMap(
+                    worker -> new IcebergCompactionQualification.Peer(worker.workerId(), worker.key().identity()),
+                    java.util.function.Function.identity()));
+            for (var entry : deleteAware) {
+                var peer = new IcebergCompactionQualification.Peer(entry.workerId(),
+                        new WorkerExecutionIdentity(entry.admissionDomainId(), entry.incarnationId()));
+                var actual = existing.get(peer);
+                var catalog = entry.catalog();
+                if (actual == null || !catalogs.contains(catalog) || !actual.tenants().contains(catalog.tenant())
+                        || !result.computeIfAbsent(catalog, ignored -> new java.util.HashSet<>()).add(peer)) {
+                    throw new IllegalArgumentException("Delete-aware compaction requires an exact original"
+                            + " Worker and catalog qualification");
+                }
+            }
+            return result.entrySet().stream().collect(java.util.stream.Collectors.toUnmodifiableMap(
+                    Map.Entry::getKey, entry -> Set.copyOf(entry.getValue())));
+        }
+
         Map<IcebergCompactionQualification.Peer, NativeSortBudget> provisionedSort() {
             var result = new java.util.HashMap<IcebergCompactionQualification.Peer, NativeSortBudget>();
             var existing = workers.stream().collect(java.util.stream.Collectors.toMap(
@@ -80,6 +112,9 @@ public final class IcebergCompactionDeploymentFactory implements CoordinatorComp
             return Map.copyOf(result);
         }
     }
+
+    record DeleteAwarePeer(String workerId, String admissionDomainId, String incarnationId,
+            StaticCompactionAdmission.CatalogScope catalog) {}
 
     record SortPeer(String workerId, String admissionDomainId, String incarnationId, NativeSortBudget budget) {}
 

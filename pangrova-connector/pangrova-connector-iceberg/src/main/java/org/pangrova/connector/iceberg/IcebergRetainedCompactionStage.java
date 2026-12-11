@@ -87,6 +87,10 @@ final class IcebergRetainedCompactionStage implements AutoCloseable {
                     requireActive.run();
                     source.requireActive().run();
                 });
+        if (deleteAware) {
+            requireDeleteHeapReservation(request, source.request().attempt().group().workingSetBytes(),
+                    limits.windowBytes(), limits.readStreams(), group.input().deletePayloadBytes());
+        }
         var access = source.groups().open(group.input().members());
         var io = IcebergReservedFileIO.openCompactionStage(request, access.objects(), scope, location, stores.get(),
                 spool, limits, access.members());
@@ -145,6 +149,20 @@ final class IcebergRetainedCompactionStage implements AutoCloseable {
             var members = planning.verifiedInput(attempt);
             requireActive.run();
             return new VerifiedGroup(metadata, members);
+        }
+    }
+
+    /** All known simultaneously live components must fit the same original Worker grant before SDK loading. */
+    static void requireDeleteHeapReservation(TaskRequest request, long baseBytes, int windowBytes, int readStreams,
+            long deletePayloadBytes) {
+        if (baseBytes <= 0 || windowBytes <= 0 || readStreams <= 0 || deletePayloadBytes < 0) {
+            throw new IllegalArgumentException("Invalid original Iceberg heap components");
+        }
+        long scanBytes = Math.multiplyExact((long) windowBytes, readStreams);
+        long reserved = Math.addExact(Math.addExact(baseBytes, scanBytes), deletePayloadBytes);
+        if (reserved > request.getResourceGrant().getJvmHeapBytes()) {
+            throw new IllegalArgumentException(
+                    "Iceberg delete payload and scan windows exceed the original Worker heap");
         }
     }
 

@@ -74,18 +74,20 @@ record IcebergOriginalStageTransportFixture(TestTlsAuthority ca,
 
     CompactionWorkerResources resources(SourceCatalogDeclaration declaration, String tenant,
             java.util.Map<String, String> resolved, java.nio.file.Path drafts, long fileLimit, long spoolLimit,
-            Optional<CompactionWorkerResources.NativeSortBudget> nativeSort) {
+            Optional<CompactionWorkerResources.NativeSortBudget> nativeSort, boolean deleteAware) {
         var authority = new IcebergStageControlClient(channel).access(declaration);
-        return workerFormat.call(format -> nativeSort.map(format::withNativeSort).orElse(format)
-                .workerCompactionResources(declaration, tenant, resolved,
-                authority, drafts, fileLimit, spoolLimit));
+        return workerFormat.call(format -> {
+            var role = deleteAware ? format.withDeleteAware() : nativeSort.map(format::withNativeSort).orElse(format);
+            return role.workerCompactionResources(declaration, tenant, resolved,
+                    authority, drafts, fileLimit, spoolLimit);
+        });
     }
 
     synchronized void register(String worker, WorkerExecutionIdentity identity,
-            Optional<CompactionWorkerResources.NativeSortBudget> nativeSort) {
+            Optional<CompactionWorkerResources.NativeSortBudget> nativeSort, boolean deleteAware) {
         if (host.get() != null) throw new IllegalStateException("Original Worker was already registered");
         host.set(IcebergStageDeploymentTestSupport.start(directory, port, ca.root(), server, credential,
-                worker, identity, request, operations, nativeSort));
+                worker, identity, request, operations, nativeSort, deleteAware));
     }
 
     @Override

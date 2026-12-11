@@ -27,6 +27,14 @@ public final class IcebergStageDeploymentTestSupport {
             TestTlsAuthority.Identity server, Path credential, String worker, WorkerExecutionIdentity identity,
             CompactionPlanningRequest original, IcebergWorkerStageOperations operations,
             java.util.Optional<org.pangrova.protocol.maintenance.CompactionWorkerResources.NativeSortBudget> nativeSort) {
+        return start(directory, port, ca, server, credential, worker, identity, original, operations, nativeSort, false);
+    }
+
+    public static CoordinatorCompactionDeployment.StageControlLifetime start(Path directory, int port, Path ca,
+            TestTlsAuthority.Identity server, Path credential, String worker, WorkerExecutionIdentity identity,
+            CompactionPlanningRequest original, IcebergWorkerStageOperations operations,
+            java.util.Optional<org.pangrova.protocol.maintenance.CompactionWorkerResources.NativeSortBudget> nativeSort,
+            boolean deleteAware) {
         var binding = original.catalog();
         var scope = new StaticCompactionAdmission.CatalogScope(binding.getCatalogName(), binding.getCatalogIncarnationId(),
                 binding.getCatalogRevision(), HexFormat.of().formatHex(binding.getConfigurationFingerprint()
@@ -41,7 +49,9 @@ public final class IcebergStageDeploymentTestSupport {
         var metadata = new IcebergCompactionDeploymentFactory.Metadata(directory.toString(), 2 * MIB, 4 * MIB, 4096, 4);
         var manifest = new IcebergCompactionDeploymentFactory.Manifest(1, listener, run, metadata,
                 List.of(scope), List.of(peer), nativeSort.stream().map(b -> new IcebergCompactionDeploymentFactory.SortPeer(
-                        worker, identity.getAdmissionDomainId(), identity.getIncarnationId(), b)).toList());
+                        worker, identity.getAdmissionDomainId(), identity.getIncarnationId(), b)).toList(),
+                deleteAware ? List.of(new IcebergCompactionDeploymentFactory.DeleteAwarePeer(
+                        worker, identity.getAdmissionDomainId(), identity.getIncarnationId(), scope)) : List.of());
         var path = directory.resolve("iceberg-compaction.json");
         try {
             JsonMapperFactory.writer().writeValue(path.toFile(), manifest);
@@ -54,7 +64,7 @@ public final class IcebergStageDeploymentTestSupport {
         var deployment = CoordinatorCompactionDeployments.prepare(configured,
                 CoordinatorBootstrapConfig.withDefaults("test-coordinator", 0)).orElseThrow();
         var expected = new IcebergCompactionQualification(binding, original.tenant(), metadata.resources(),
-                manifest.provisionedSort());
+                manifest.provisionedSort(), manifest.provisionedDeleteAware().getOrDefault(scope, Set.of()));
         if (!deployment.ordinaryIceberg().equals(List.of(expected)) || deployment.preparedRecovery().isPresent()) {
             throw new IllegalStateException("Configured Iceberg deployment differs from the original single format");
         }

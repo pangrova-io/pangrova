@@ -67,6 +67,9 @@ final class IcebergRetainedCompactionPlanningFixture {
     private static final int METADATA_STREAMS = 4;
     private static final CompactionPlan.Budget BUDGET = new CompactionPlan.Budget(PAGE_GROUPS,
             512 * 1024, GROUP_FILES, IO_BYTES, WORKING_BYTES, GROUP_FILES, IO_BYTES);
+    // Same provisioned Worker heap; a smaller legal V3 output target reserves concurrent scan/delete memory.
+    private static final CompactionPlan.Budget DELETE_BUDGET = new CompactionPlan.Budget(PAGE_GROUPS,
+            512 * 1024, GROUP_FILES, IO_BYTES, WORKING_BYTES, GROUP_FILES, IO_BYTES / 2);
 
     private IcebergRetainedCompactionPlanningFixture() {}
 
@@ -83,6 +86,65 @@ final class IcebergRetainedCompactionPlanningFixture {
         try {
             return verifyWithArtifact(db, first, retained, wire, expectedFiles, nativeRuntime, finalSpool, inventory);
         } finally {
+            inventory.shutdown();
+        }
+    }
+
+    /** Actual accepted deleted parent: role-qualified planner, one original V3 group and registered Worker/CAS. */
+    static IcebergRetainedCompactionWorkerFixture.FinalRun verifyDeleteAware(DataSource db,
+            IcebergWriteObjectAuthorityIntegrationTest.Fixture first,
+            IcebergCatalogPublication.Retained retained, S3SdkWireFixture.Session wire, Path spool) throws Exception {
+        var inventory = new PluginConnectorHandleFactory(IcebergRetainedCompactionPlanningFixture.class.getClassLoader(),
+                secret -> "fixture", descriptor -> Optional.empty());
+        var incarnation = org.pangrova.common.lifecycle.ProcessIncarnationStore.open(
+                java.nio.file.Files.createDirectory(spool.resolve("delete-aware-worker")));
+        boolean handedToWorker = false;
+        try {
+            var identity = incarnation.identity();
+            var peer = new IcebergCompactionQualification.Peer(IcebergRetainedCompactionWorkerFixture.WORKER,
+                    new org.pangrova.protocol.execution.identity.WorkerExecutionIdentity(
+                            identity.ownershipDomainId(), identity.incarnationId()));
+            var resolved = new HashMap<>(first.declaration().properties());
+            resolved.put("native.storage.s3.access-key", "fixture");
+            resolved.put("native.storage.s3.secret-key", "fixture");
+            var finalSpool = java.nio.file.Files.createDirectory(spool.resolve("delete-aware-final"));
+            var artifact = new IcebergCompactionFinalizationArtifact(inventory, resolved,
+                    new IcebergCompactionFinalizationFormat.MetadataResources(finalSpool, 2 * MIB, 4 * MIB,
+                            METADATA_WINDOW, METADATA_STREAMS));
+            var context = planningSource(db, first, retained, Optional.of(artifact), DELETE_BUDGET);
+            var source = context.source();
+            var catalogs = qualifiedCatalogs(db, inventory, finalSpool, context, java.util.Set.of(peer));
+            var target = new WorkerCompactionRunHost.Target(new JdbcTableControlStore(db)
+                    .findById(retained.plan().controlTableId()).orElseThrow(), MaintenanceOperation.COMPACT, "MANUAL",
+                    source.request().run().versionBefore(), source.request().table(), source.request().catalog(),
+                    source.request().security(), ignored -> Optional.empty(), source.requireActive());
+            var request = source.request();
+            var pages = new JdbcCompactionPageAuthority(db);
+            try (var planner = catalogs.policy(candidate -> Optional.of(new WorkerCompactionRunHost.Limits(
+                    DELETE_BUDGET, Duration.ofMinutes(10), 1, 2, Duration.ofSeconds(2), Duration.ofMillis(5))))
+                    .recordedPlanner(target).orElseThrow().open(request, source.requireActive())) {
+                var plan = planner.plan(request.run(), request.table(), request.budget(), source.requireActive());
+                try (var preparation = new CompactionPlanPreparation(plan, planner, pages)) {
+                    while (preparation.prepareVisit(CompactionPlanPage.Cursor.start(plan), 8,
+                            Duration.ofSeconds(30), source.requireActive())) {
+                        // Actual original durable page traversal.
+                    }
+                }
+                var prepared = pages.planPreparation(plan).orElseThrow();
+                assertThat(prepared.sealed()).isTrue();
+                var page = prepared.page(CompactionPlanPage.Cursor.start(plan));
+                assertThat(page.next()).isEmpty();
+                assertThat(page.groups()).singleElement().satisfies(group -> {
+                    assertThat(group.inputFiles()).isEqualTo(2);
+                    assertThat(IcebergCompactionAdmission.isDeleteAwareReference(group)).isTrue();
+                });
+                handedToWorker = true;
+                return IcebergRetainedCompactionWorkerFixture.verify(db, first, retained, wire, context, page,
+                        resolved, Optional.empty(), Optional.of(new IcebergRetainedCompactionWorkerFixture.FinalizationCall(
+                                artifact, planner, catalogs)), Optional.of(incarnation)).orElseThrow();
+            }
+        } finally {
+            if (!handedToWorker) incarnation.closeAfterDrain(() -> {});
             inventory.shutdown();
         }
     }
@@ -235,10 +297,15 @@ final class IcebergRetainedCompactionPlanningFixture {
 
     private static IcebergCompactionCatalogs qualifiedCatalogs(DataSource db, PluginConnectorHandleFactory inventory,
             Path spool, PlanningContext context) {
+        return qualifiedCatalogs(db, inventory, spool, context, java.util.Set.of());
+    }
+
+    private static IcebergCompactionCatalogs qualifiedCatalogs(DataSource db, PluginConnectorHandleFactory inventory,
+            Path spool, PlanningContext context, java.util.Set<IcebergCompactionQualification.Peer> deleteAware) {
         var request = context.source().request();
         var exact = new IcebergCompactionQualification(request.catalog(), request.tenant(),
                 new IcebergCompactionFinalizationFormat.MetadataResources(spool, 2 * MIB, 4 * MIB,
-                        METADATA_WINDOW, METADATA_STREAMS));
+                        METADATA_WINDOW, METADATA_STREAMS), java.util.Map.of(), deleteAware);
         var ownership = new PostgresTableControlWriteAuthority(new MetadataTableControlPolicyProjections());
         return new IcebergCompactionCatalogs(java.util.List.of(exact),
                 new PostgresCatalogDeploymentRepository(db)::getCatalogDescriptor, inventory,
@@ -257,6 +324,12 @@ final class IcebergRetainedCompactionPlanningFixture {
     private static PlanningContext planningSource(DataSource db,
             IcebergWriteObjectAuthorityIntegrationTest.Fixture first, IcebergCatalogPublication.Retained retained,
             Optional<IcebergCompactionFinalizationArtifact> finalArtifact) {
+        return planningSource(db, first, retained, finalArtifact, BUDGET);
+    }
+
+    private static PlanningContext planningSource(DataSource db,
+            IcebergWriteObjectAuthorityIntegrationTest.Fixture first, IcebergCatalogPublication.Retained retained,
+            Optional<IcebergCompactionFinalizationArtifact> finalArtifact, CompactionPlan.Budget selectedBudget) {
         var declaration = first.declaration();
         var identity = IcebergTableIdentity.of(first.metadata());
         String version = IcebergServingReadFixture.observeVersion(db, first);
@@ -283,7 +356,7 @@ final class IcebergRetainedCompactionPlanningFixture {
         var key = new SourceTableKey(actor.getTenantId(),
                 new SchemaTableName(retained.plan().schema(), retained.plan().table()));
         var deadline = now.plus(Duration.ofMinutes(10));
-        var admitted = WorkerCompactionRunAdmission.capture(BUDGET, deadline, catalog, identity,
+        var admitted = WorkerCompactionRunAdmission.capture(selectedBudget, deadline, catalog, identity,
                 key.table().schema(), key.table().table(), anchor, actor);
         new JdbcTableControlMaintenanceStore(db).createRun(new TableMaintenanceRun(runId, tableId,
                 MaintenanceOperation.COMPACT, "MANUAL", MaintenanceRunState.RUNNING, version, "",
@@ -299,6 +372,6 @@ final class IcebergRetainedCompactionPlanningFixture {
         assertThat(original.admission().parent().digest()).isEqualTo(retained.digest());
         assertThat(original.admission().parent().memberCount()).isEqualTo(retained.members().size());
         return new PlanningContext(host.openIcebergCompactionPlanning(original, new CompactionPlanningRequest(run,
-                key, identity, BUDGET, catalog, actor, deadline.toEpochMilli())), host, anchor);
+                key, identity, selectedBudget, catalog, actor, deadline.toEpochMilli())), host, anchor);
     }
 }

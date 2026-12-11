@@ -97,7 +97,7 @@ import static org.awaitility.Awaitility.await;
 
 /** Actual same-host Worker and original PostgreSQL source, with no deployed remote Iceberg qualification. */
 final class IcebergRetainedCompactionWorkerFixture {
-    private static final String WORKER = "iceberg-retained-local-worker";
+    static final String WORKER = "iceberg-retained-local-worker";
     private static final long MIB = 1024 * 1024;
     private static final long NODE_BYTES = 64 * MIB;
     private static final NativeSortBudget NATIVE = new NativeSortBudget(4 * MIB, 32 * MIB, 4 * MIB, 64 * MIB, 1);
@@ -121,22 +121,32 @@ final class IcebergRetainedCompactionWorkerFixture {
             Map<String, String> resolved, Optional<ActualNativeTaskFixture> nativeRuntime,
             Optional<FinalizationCall> finalArtifact)
             throws Exception {
+        return verify(db, first, retained, wire, context, page, resolved, nativeRuntime, finalArtifact,
+                Optional.empty());
+    }
+
+    static Optional<FinalRun> verify(DataSource db, IcebergWriteObjectAuthorityIntegrationTest.Fixture first,
+            IcebergCatalogPublication.Retained retained, S3SdkWireFixture.Session wire,
+            IcebergRetainedCompactionPlanningFixture.PlanningContext context, CompactionPlanPage page,
+            Map<String, String> resolved, Optional<ActualNativeTaskFixture> nativeRuntime,
+            Optional<FinalizationCall> finalArtifact, Optional<ProcessIncarnationStore> prequalified)
+            throws Exception {
         if (finalArtifact.isPresent()) {
             try (var remote = IcebergOriginalStageTransportFixture.start(db, context, finalArtifact.orElseThrow())) {
                 return verifyOnWorker(db, first, retained, wire, context, page, resolved, nativeRuntime, finalArtifact,
-                        Optional.of(remote));
+                        Optional.of(remote), prequalified);
             }
         }
         return verifyOnWorker(db, first, retained, wire, context, page, resolved, nativeRuntime, finalArtifact,
-                Optional.empty());
+                Optional.empty(), prequalified);
     }
 
     private static Optional<FinalRun> verifyOnWorker(DataSource db, IcebergWriteObjectAuthorityIntegrationTest.Fixture first,
             IcebergCatalogPublication.Retained retained, S3SdkWireFixture.Session wire,
             IcebergRetainedCompactionPlanningFixture.PlanningContext context, CompactionPlanPage page,
             Map<String, String> resolved, Optional<ActualNativeTaskFixture> nativeRuntime,
-            Optional<FinalizationCall> finalArtifact, Optional<IcebergOriginalStageTransportFixture> remote)
-            throws Exception {
+            Optional<FinalizationCall> finalArtifact, Optional<IcebergOriginalStageTransportFixture> remote,
+            Optional<ProcessIncarnationStore> prequalified) throws Exception {
         Optional<FinalRun> published = Optional.empty();
         var original = context.source().request();
         var pages = new JdbcCompactionPageAuthority(db);
@@ -147,12 +157,14 @@ final class IcebergRetainedCompactionWorkerFixture {
         Path directory = Files.createTempDirectory("iceberg-retained-ordinary-worker-");
         Path drafts = Files.createDirectory(directory.resolve("drafts"));
         boolean sorted = nativeRuntime.isPresent();
+        boolean deleteAware = IcebergCompactionAdmission.isDeleteAwareReference(attempt.group());
+        if (deleteAware && prequalified.isEmpty()) throw new IllegalStateException("Expected exact V3 Worker peer");
         var sortBudget = nativeRuntime.map(ignored -> NATIVE);
         var sdk = remote.map(transport -> transport.resources(context.source().declaration(), original.tenant(),
-                resolved, drafts, 1024 * MIB, 4L * 1024 * MIB, sortBudget)).orElseGet(() -> new IcebergCompactionWorkerResources(
+                resolved, drafts, 1024 * MIB, 4L * 1024 * MIB, sortBudget, deleteAware)).orElseGet(() -> new IcebergCompactionWorkerResources(
                         context.source().declaration(), original.tenant(), resolved,
                         context.host()::openIcebergCompactionStage,
-                        drafts, new IcebergReservedFileIO.Limits(2 * MIB, 4 * MIB, 4096, 4), sortBudget));
+                        drafts, new IcebergReservedFileIO.Limits(2 * MIB, 4 * MIB, 4096, 4), sortBudget, deleteAware));
         var node = nativeRuntime.map(ActualNativeTaskFixture::nodePool)
                 .orElseGet(() -> new RootMemoryPool(WORKER, NODE_BYTES).createNodePool(WORKER, NODE_BYTES));
         var tenants = new TenantResourceTracker();
@@ -162,7 +174,7 @@ final class IcebergRetainedCompactionWorkerFixture {
         long beforeShared = arbitrator.getUsedMemory();
         var resources = new ResourceManager(arbitrator, new ThreadBudgetTracker(8, 4, 2), new SpillManager());
         var incarnation = sorted ? nativeRuntime.orElseThrow().admissionIncarnation()
-                : ProcessIncarnationStore.open(directory.resolve("worker-admission"));
+                : prequalified.orElseGet(() -> ProcessIncarnationStore.open(directory.resolve("worker-admission")));
         Path spill = Files.createDirectory(directory.resolve("native-spill"));
         var backend = sorted ? new WorkerCompactionTaskBackend(List.of(sdk), 1, 1, () -> {},
                 () -> arbitrator, () -> node, spill::toString) : new WorkerCompactionTaskBackend(sdk, 1, 1);
@@ -186,8 +198,20 @@ final class IcebergRetainedCompactionWorkerFixture {
             try (AutoCloseable serverOwner = server::stop) {
                 var identity = manager.workerExecutionIdentity().toProto();
                 register(db, identity, server.getPort());
-                remote.ifPresent(transport -> transport.register(WORKER, identity, sortBudget));
+                remote.ifPresent(transport -> transport.register(WORKER, identity, sortBudget, deleteAware));
                 var task = request(original, work, context, identity, sortBudget);
+                if (deleteAware) {
+                    var actualWorker = new org.pangrova.coordinator.worker.WorkerInfo(WORKER, "127.0.0.1",
+                            server.getPort(), 8082, 0, org.pangrova.scheduler.api.enums.HealthState.ACTIVE,
+                            org.pangrova.common.enums.MemoryPressure.NONE, 0, 0, NODE_BYTES, java.time.Instant.now(),
+                            1, null, 2, null, List.of(), null,
+                            org.pangrova.testing.testkit.function.ActualNativeCatalogue.inventory(),
+                            manager.workerExecutionIdentity());
+                    var originalGrant = task.getResourceGrant();
+                    var qualified = finalArtifact.orElseThrow().catalogs().grants(
+                            (worker, security, candidate) -> Optional.of(originalGrant));
+                    assertThat(qualified.grant(actualWorker, original.security(), work)).contains(originalGrant);
+                }
                 assertThat(manager.qualifiesCompactionStage(task)).isTrue();
                 assertThat(send(client, server.getPort(), secret, "POST", "/compaction-preflight", task.toByteArray())
                         .statusCode()).isEqualTo(204);
@@ -207,7 +231,7 @@ final class IcebergRetainedCompactionWorkerFixture {
                 assertThat(terminal.workerId()).isEqualTo(WORKER);
                 var report = terminal.terminalEvidence().report();
                 var receipt = CompactionStageCodec.requireStageReport(task, report);
-                assertThat(receipt.outputFiles()).isEqualTo(2);
+                assertThat(receipt.outputFiles()).isEqualTo(deleteAware ? 1 : 2);
                 assertThat(report.getExecutionDrainState()).isEqualTo(ExecutionDrainState.EXECUTION_DRAIN_STATE_UNSPECIFIED);
                 var exactOutputs = physicalReceipts(db, retained, context, exact);
                 var compact = joinedDrain(client, server.getPort(), secret, task);
@@ -229,10 +253,10 @@ final class IcebergRetainedCompactionWorkerFixture {
                 assertThat(finalSource.settlementSha256()).hasSize(64);
                 assertThat(context.host().openIcebergCompactionSettlements(finalInput, settledPages)
                         .settlementSha256()).isEqualTo(finalSource.settlementSha256());
-                verifyPhysical(first, retained, wire, context, attempt, settled, reopened, directory, sorted);
+                verifyPhysical(first, retained, wire, context, attempt, settled, reopened, directory, sorted, deleteAware);
                 if (finalArtifact.isPresent()) {
                     published = Optional.of(publish(db, retained, wire, context.host(), finalInput, settledPages,
-                            finalArtifact.orElseThrow()));
+                            finalArtifact.orElseThrow(), deleteAware));
                 }
                 try (var files = Files.list(drafts)) {
                     assertThat(files).isEmpty();
@@ -248,7 +272,7 @@ final class IcebergRetainedCompactionWorkerFixture {
     private static FinalRun publish(DataSource db, IcebergCatalogPublication.Retained retained,
             S3SdkWireFixture.Session wire, JdbcManagedSourceCatalog host,
             IcebergCompactionAdmission.PublicationInput input, CompactionMaintenance.SettlementSource settlements,
-            FinalizationCall finalization) throws Exception {
+            FinalizationCall finalization, boolean deleteAware) throws Exception {
         var artifact = finalization.artifact();
         var source = host.openIcebergCompactionFinalMetadata(input, settlements);
         var interrupted = new InterruptedFinalConfirmation(source.metadata());
@@ -278,7 +302,7 @@ final class IcebergRetainedCompactionWorkerFixture {
         // The actual existing CompactionMaintenance.publish bridge runs the original host-owned finalization.
         assertThat(finalization.planner().settlesDurableNoRewrite()).isTrue();
         var publication = finalization.planner().publish(input.plan(), settlements, source.settled().requireActive());
-        assertThat(publication).isEqualTo(new CompactionMaintenance.Publication(2, 1, false));
+        assertThat(publication).isEqualTo(new CompactionMaintenance.Publication(2, deleteAware ? 0 : 1, false));
         var terminal = prepared.terminal();
         assertThat(pointer(db)).isEqualTo(prepared.request().metadataUri());
         var result = new FinalRun(host, input, settlements, prepared.request(), terminal);
@@ -461,9 +485,9 @@ final class IcebergRetainedCompactionWorkerFixture {
             IcebergCatalogPublication.Retained retained, S3SdkWireFixture.Session wire,
             IcebergRetainedCompactionPlanningFixture.PlanningContext context, CompactionStage.Attempt attempt,
             MaintenanceStageObjectAuthority.Settled settled, List<CatalogObjectMembership.ExactReceipt> outputs,
-            Path directory, boolean sorted) throws Exception {
+            Path directory, boolean sorted, boolean deleteAware) throws Exception {
         var receipt = settled.receipt();
-        assertThat(outputs).hasSize(2);
+        assertThat(outputs).hasSize(deleteAware ? 1 : 2);
         var scope = retained.plan().scope();
         var location = IcebergReservedWritePlan.location(context.source().declaration(), scope.tableRoot());
         assertThat(CatalogObjectMembership.retained(scope, outputs.stream()
@@ -501,6 +525,19 @@ final class IcebergRetainedCompactionWorkerFixture {
                     }
                 }
             }
+        }
+        if (deleteAware) {
+            assertThat(values).isEmpty();
+            assertThat(data).isNull();
+            assertThat(result).isNotNull();
+            assertThat(descriptor).isNotNull();
+            assertThat(settled.result()).isEqualTo(result);
+            assertThat(settled.data()).isEmpty();
+            assertThat(IcebergCompactionResult.reopen(attempt, scope, settled, descriptor,
+                    first.metadata().spec(), () -> {})).isEmpty();
+            var measured = new String(descriptor, StandardCharsets.UTF_8).lines().findFirst().orElseThrow();
+            assertThat(measured).endsWith("\t1\t0");
+            return;
         }
         if (sorted) {
             assertThat(values).containsExactly(9L, 7L);

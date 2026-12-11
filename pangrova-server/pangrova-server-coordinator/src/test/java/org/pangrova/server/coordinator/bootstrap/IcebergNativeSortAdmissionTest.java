@@ -45,8 +45,22 @@ class IcebergNativeSortAdmissionTest {
                     peer -> assertThat(peer).isNotBlank());
             var original = new IcebergCompactionQualification.Peer("worker",
                     new WorkerExecutionIdentity(worker.admissionDomainId(), worker.incarnationId()));
-            assertThat(deployment.ordinaryIceberg()).singleElement().satisfies(qualified ->
-                    assertThat(qualified.nativeSort()).containsExactlyEntriesOf(Map.of(original, budget)));
+            assertThat(deployment.ordinaryIceberg()).singleElement().satisfies(qualified -> {
+                assertThat(qualified.nativeSort()).containsExactlyEntriesOf(Map.of(original, budget));
+                assertThat(qualified.deleteAware()).isEmpty();
+            });
+            var explicit = new IcebergCompactionDeploymentFactory.Manifest(1, listener, run, metadata,
+                    List.of(scope), List.of(worker), List.of(), List.of(
+                            new IcebergCompactionDeploymentFactory.DeleteAwarePeer(worker.workerId(),
+                                    worker.admissionDomainId(), worker.incarnationId(), scope)));
+            JsonMapperFactory.writer().writeValue(path.toFile(), explicit);
+            var deleteDeployment = new IcebergCompactionDeploymentFactory().prepare(
+                    Map.of("manifest-file", path.toString()), peer -> assertThat(peer).isNotBlank());
+            assertThat(deleteDeployment.ordinaryIceberg()).singleElement().satisfies(qualified -> {
+                assertThat(qualified.deleteAware()).containsExactly(original);
+                assertThat(qualified.nativeSort()).isEmpty();
+            });
+            assertThat(deleteDeployment.preparedRecovery()).isEmpty();
             assertThat(deployment.preparedRecovery()).isEmpty();
         }
     }

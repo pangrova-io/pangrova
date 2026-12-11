@@ -96,12 +96,12 @@ public final class IcebergCompactionWorkerResources implements CompactionWorkerR
             var plan = attempt.plan();
             if (!"ICEBERG".equals(plan.table().format())
                     || !matchesGroup(attempt.group(), nativeSort.isPresent(), deleteAware)
-                    || !fitsGrant(request, attempt, spoolBytes, windowBytes, readStreams, nativeSort)) {
+                    || !fitsGrant(request, attempt, spoolBytes, windowBytes, readStreams, nativeSort, deleteAware)) {
                 return false;
             }
             IcebergReservedWritePlan.location(declaration, plan.table().location());
             return declaration.allowedTenants().isEmpty() || declaration.allowedTenants().contains(tenant);
-        } catch (IllegalArgumentException | IllegalStateException unsupported) {
+        } catch (IllegalArgumentException | IllegalStateException | ArithmeticException unsupported) {
             return false;
         }
     }
@@ -114,7 +114,7 @@ public final class IcebergCompactionWorkerResources implements CompactionWorkerR
     }
 
     private static boolean fitsGrant(TaskRequest request, CompactionStage.Attempt attempt, long spoolBytes,
-            int windowBytes, int readStreams, Optional<NativeSortBudget> nativeSort) {
+            int windowBytes, int readStreams, Optional<NativeSortBudget> nativeSort, boolean deleteAware) {
         var budget = attempt.plan().budget();
         var grant = request.getResourceGrant();
         if (nativeSort.isPresent() != grant.hasCompactionNativeSort()
@@ -125,6 +125,10 @@ public final class IcebergCompactionWorkerResources implements CompactionWorkerR
         long input = attempt.group().inputBytes();
         long read = grant.getObjectStoreReadBytes();
         long effectiveSpool = IcebergReservedFileIO.Limits.boundedSpool(spoolBytes, grant.getSpillBytes());
+        if (deleteAware) {
+            IcebergRetainedCompactionStage.requireDeleteHeapReservation(
+                    request, attempt.group().workingSetBytes(), windowBytes, readStreams, 0);
+        }
         return budget.maxOutputFilesPerGroup() >= 2 && output <= effectiveSpool
                 && output <= grant.getObjectStoreWriteBytes()
                 && input <= read && output <= read - input

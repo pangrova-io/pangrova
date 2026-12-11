@@ -18,7 +18,7 @@ import java.util.TreeMap;
 final class IcebergCompactionDeleteInputs {
     private IcebergCompactionDeleteInputs() {}
 
-    record Selection(long physicalRows, long uniqueInputBytes, long plannedReadBytes,
+    record Selection(long physicalRows, long uniqueInputBytes, long plannedReadBytes, long deletePayloadBytes,
             List<CatalogObjectMembership.Required> objects) {
         Selection {
             objects = List.copyOf(objects);
@@ -38,6 +38,7 @@ final class IcebergCompactionDeleteInputs {
         var deletes = new HashSet<String>();
         long rows = 0;
         long readBytes = 0;
+        long deletePayload = 0;
         for (var task : tasks) {
             var file = task.file();
             if (!IcebergCompactionDataStage.isWholeFile(task, spec.specId())
@@ -50,6 +51,10 @@ final class IcebergCompactionDeleteInputs {
             readBytes = Math.addExact(readBytes, file.fileSizeInBytes());
             long deletionBytes = verifyDeletes(table, task, objects, deletes);
             readBytes = Math.addExact(readBytes, deletionBytes);
+            // Data transfer closes this file's SDK reader and deletion predicate before the next task.
+            // Reserve the largest simultaneous typed delete payload; never amortize across Worker slots.
+            deletePayload = Math.max(deletePayload,
+                    IcebergCompactionDeleteSelection.reservedDeletePayload(table.schema(), task.deletes()));
             if (objects.size() > limits.maxInputFiles() || readBytes > limits.maxInputBytes()) {
                 throw new IllegalArgumentException("Delete-aware Iceberg group exceeds its original input budget");
             }
@@ -58,7 +63,7 @@ final class IcebergCompactionDeleteInputs {
             throw new IllegalArgumentException("Delete-aware Iceberg group needs real attached distinct deletes");
         }
         long bytes = objects.values().stream().reduce(0L, Math::addExact);
-        return new Selection(rows, bytes, readBytes, objects.entrySet().stream()
+        return new Selection(rows, bytes, readBytes, deletePayload, objects.entrySet().stream()
                 .map(entry -> new CatalogObjectMembership.Required(entry.getKey(), entry.getValue())).toList());
     }
 

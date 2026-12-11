@@ -87,7 +87,10 @@ class IcebergCompactionDeleteCoverageTest {
             for (var group : groups) {
                 var attempt = new org.pangrova.connector.api.compaction.CompactionStage.Attempt(plan, group,
                         UUID.randomUUID());
-                assertThat(worker.verifiedInput(attempt).members()).hasSize(3);
+                var originalInput = worker.verifiedInput(attempt);
+                assertThat(originalInput.members()).hasSize(3);
+                // Each physical file owns the actual one fixed-width equality key and its 3 or 10 positions.
+                assertThat(originalInput.deletePayloadBytes()).isIn(64L, 176L);
                 var receipt = worker.stage(attempt, () -> {});
                 var measured = IcebergCompactionResult.deleteEffect(receipt.receiptReference());
                 assertThat(measured.inputRows()).isEqualTo(10L);
@@ -96,6 +99,7 @@ class IcebergCompactionDeleteCoverageTest {
             var selection = IcebergCompactionDeleteInputs.verify(table, snapshot, tasks, limits);
             assertThat(selection.physicalRows()).isEqualTo(20L);
             assertThat(selection.objects()).hasSize(5);
+            assertThat(selection.deletePayloadBytes()).isEqualTo(176L);
             assertThat(selection.plannedReadBytes()).isEqualTo(selection.uniqueInputBytes()
                     + equality.fileSizeInBytes());
             var wire = IcebergCompactionGroupCodec.encodeDeleteAware(table, snapshot, tasks, limits);

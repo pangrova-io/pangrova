@@ -324,8 +324,12 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
     }
 
     /** Exact original physical input and the already admitted hard byte budget. */
-    public record VerifiedInput(List<CatalogObjectMembership.Required> members, long maxReadBytes) {
-        public VerifiedInput { members = List.copyOf(members); }
+    public record VerifiedInput(List<CatalogObjectMembership.Required> members, long maxReadBytes,
+            long deletePayloadBytes) {
+        public VerifiedInput {
+            members = List.copyOf(members);
+            if (deletePayloadBytes < 0) throw new IllegalArgumentException("Invalid original delete payload");
+        }
     }
 
     /** Exact original SDK codec, interpreted against the actual retained metadata before any physical read. */
@@ -339,11 +343,16 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
     }
 
     private static VerifiedInput verifiedInput(OriginalStageInput input) {
-        var members = input.deleteAware() ? IcebergCompactionDeleteInputs.verify(input.table(), input.snapshot(),
-                input.tasks(), input.limits()).objects() : input.tasks().stream()
-                        .map(task -> new CatalogObjectMembership.Required(task.file().location(),
-                                task.file().fileSizeInBytes())).toList();
-        return new VerifiedInput(members, input.limits().maxInputBytes());
+        if (input.deleteAware()) {
+            var selection = IcebergCompactionDeleteInputs.verify(input.table(), input.snapshot(),
+                    input.tasks(), input.limits());
+            return new VerifiedInput(selection.objects(), input.limits().maxInputBytes(),
+                    selection.deletePayloadBytes());
+        }
+        var members = input.tasks().stream()
+                .map(task -> new CatalogObjectMembership.Required(task.file().location(),
+                        task.file().fileSizeInBytes())).toList();
+        return new VerifiedInput(members, input.limits().maxInputBytes(), 0);
     }
 
     /** Original SDK descriptors and independently settled output; attached deletes are not removal authority. */

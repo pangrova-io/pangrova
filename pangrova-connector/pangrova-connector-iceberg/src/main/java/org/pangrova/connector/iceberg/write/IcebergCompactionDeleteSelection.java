@@ -57,7 +57,7 @@ record IcebergCompactionDeleteSelection(PositionDeleteIndex positions, Predicate
     }
 
     /** Limits original metadata cardinality, raw fixed-width keys and encoded delete-file bytes. */
-    static void requireBoundedKeys(Schema schema, List<DeleteFile> files) {
+    static long requireBoundedKeys(Schema schema, List<DeleteFile> files) {
         long records = 0;
         long keyBytes = 0;
         long fileBytes = 0;
@@ -77,6 +77,31 @@ record IcebergCompactionDeleteSelection(PositionDeleteIndex positions, Predicate
             keyBytes = Math.addExact(keyBytes, Math.multiplyExact(width, file.recordCount()));
             if (keyBytes > MAX_EQUALITY_KEY_BYTES) throw unsupported();
         }
+        return keyBytes;
+    }
+
+    /**
+     * Reserve the exact typed payload floor simultaneously owned by the official SDK delete loaders.
+     * Iceberg materializes the equality file rows before merging their StructLikeSet and independently
+     * constructs and merges position indexes. Count both typed representations and actual DV input
+     * byte arrays. This is a checked reservation of known payload, not a measurement of JVM objects,
+     * codec allocations, or a representation-specific upper bound on the entire Java heap.
+     */
+    static long reservedDeletePayload(Schema schema, List<DeleteFile> files) {
+        var equality = files.stream().filter(file -> file.content() == FileContent.EQUALITY_DELETES).toList();
+        long keyBytes = requireBoundedKeys(schema, equality);
+        long bytes = Math.multiplyExact(2L, keyBytes);
+        for (var file : files) {
+            if (file.content() == FileContent.POSITION_DELETES) {
+                // The official loader retains per-file and merged original position sets.
+                long positions = Math.multiplyExact(2L * Long.BYTES, file.recordCount());
+                bytes = Math.addExact(bytes, positions);
+                if (file.contentSizeInBytes() != null) {
+                    bytes = Math.addExact(bytes, file.contentSizeInBytes());
+                }
+            }
+        }
+        return bytes;
     }
 
     private static long fixedWidth(Type type) {

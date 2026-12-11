@@ -278,6 +278,71 @@ public class IcebergIssuedWorkerIntegrationTest {
                         empty ? CdcCase.EMPTY_INSERT : CdcCase.INSERT_ONLY));
     }
 
+    @Test
+    @Timeout(180)
+    void acceptedCdcDeleteThenOriginalDeleteAwareCompaction() throws Exception {
+        exerciseAcceptedCdcDeleteThenCompaction(MigratedPostgres.create(), directory);
+    }
+
+    public static void exerciseAcceptedCdcDeleteThenCompaction(DataSource db, Path directory) throws Exception {
+        S3SdkWireFixture.exercise(directory, "fixture-bucket", wire -> {
+            Path spool = Files.createDirectory(directory.resolve("spool"));
+            var accepted = exerciseOriginalCdcRole(db, StorageType.S3, wire.wire().endpoint(), wire::provider,
+                    spool, CdcCase.DELETE);
+            var first = accepted.fixture();
+            var retained = retained(db, first, accepted.publication().publishedVersion());
+            org.apache.iceberg.TableMetadata current;
+            try (var io = fileIo(first, wire::provider, spool, retained.members()); var catalog = catalog(first, io)) {
+                current = ((HasTableOperations) catalog.loadTable(TABLE)).operations().current();
+            }
+            var currentFixture = new IcebergWriteObjectAuthorityIntegrationTest.Fixture(first.owner(), first.intent(),
+                    current, first.location(), first.plan(), first.authority(), first.declaration());
+            var compacted = IcebergRetainedCompactionPlanningFixture.verifyDeleteAware(
+                    db, currentFixture, retained, wire, spool);
+            var finalVersion = retained(db, currentFixture, compacted.terminal().snapshotId());
+            try (var io = fileIo(first, wire::provider, spool, finalVersion.members()); var catalog = catalog(first, io)) {
+                var table = catalog.loadTable(TABLE);
+                assertThat(table.currentSnapshot().operation()).isEqualTo(DataOperations.REPLACE);
+                assertThat(table.currentSnapshot().parentId()).isEqualTo(retained.snapshot());
+                assertCdcRows(table, finalVersion.snapshot());
+                try (var tasks = table.newScan().planFiles()) {
+                    assertThat(tasks).isEmpty();
+                }
+            }
+            var historical = retained(db, first, first.metadata().currentSnapshot().snapshotId());
+            assertRetainedCdcRows(first, wire::provider, spool, historical, 7L);
+            assertRetainedCdcRows(first, wire::provider, spool, retained);
+        });
+    }
+
+    private static void assertRetainedCdcRows(IcebergWriteObjectAuthorityIntegrationTest.Fixture first,
+            Supplier<ObjectStoreAccessorProvider> stores, Path spool,
+            org.pangrova.protocol.catalog.IcebergCatalogPublication.Retained receipt, Long... expected)
+            throws Exception {
+        // Reopen each accepted historical cohort independently, not via the latest snapshot's admitted members.
+        try (var io = fileIo(first, stores, spool, receipt.members())) {
+            var table = new org.apache.iceberg.BaseTable(
+                    new org.apache.iceberg.StaticTableOperations(receipt.metadataUri(), io), TABLE.toString());
+            assertThat(table.currentSnapshot().snapshotId()).isEqualTo(receipt.snapshot());
+            assertCdcRows(table, receipt.snapshot(), expected);
+        }
+    }
+
+    private static org.pangrova.protocol.catalog.IcebergCatalogPublication.Retained retained(DataSource db,
+            IcebergWriteObjectAuthorityIntegrationTest.Fixture first, long snapshot) throws SQLException {
+        var plan = first.plan();
+        try (var connection = db.getConnection()) {
+            connection.setAutoCommit(false);
+            var selected = org.pangrova.persistence.catalog.postgresql.source.JdbcIcebergRetainedSnapshots.load(
+                    connection, first.declaration(), plan.tenant(), plan.controlTableId(), plan.tableUuid(), snapshot);
+            connection.commit();
+            return selected;
+        }
+    }
+
+    private record CdcAccepted(IcebergWriteObjectAuthorityIntegrationTest.Fixture fixture,
+            org.pangrova.connector.api.commit.NativeWriteFinalization publication) {}
+
     /** DATA-only remains a MERGE-declared stream; it does not claim the separate INSERT-only public contract. */
     private enum CdcCase {
         UPDATE(List.of("UPDATE"), 2, DataOperations.OVERWRITE, List.of(9L)),
@@ -343,7 +408,7 @@ public class IcebergIssuedWorkerIntegrationTest {
     }
 
     /** Exercise the same original task tracker, real registered TLS and immutable accepted SDK parent. */
-    private static void exerciseOriginalCdcRole(DataSource db, StorageType provider, String endpoint,
+    private static CdcAccepted exerciseOriginalCdcRole(DataSource db, StorageType provider, String endpoint,
             Supplier<ObjectStoreAccessorProvider> stores, Path spool, CdcCase scenario) throws Exception {
         boolean empty = scenario.empty();
         var parent = appendParent(db, provider, endpoint, stores, spool, null);
@@ -534,6 +599,7 @@ public class IcebergIssuedWorkerIntegrationTest {
         }
         commit.commit(intent);
         assertThat(offsets.loadOffsets(stream.streamName())).isEqualTo(Map.of(partition, 11L));
+        return new CdcAccepted(fixture, published.get());
     }
 
     private static void assertOriginalInsertSlot(DataSource db, String execution, boolean empty) throws SQLException {
