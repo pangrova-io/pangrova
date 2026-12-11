@@ -1936,13 +1936,25 @@ executor::WriteConfigInfo parseWriteOptions(
   if (lance.has_ordinary_file()) {
     const auto& file = lance.ordinary_file();
     const auto name = "attempt-" + hex(sha256(serialized_attempt.data(), serialized_attempt.size()));
-    if (originalInput || !create || !lance.dataset_uri().starts_with("oss://")
+    const bool ordinaryAppend = lance.operation() == proto::LANCE_WRITE_OPERATION_APPEND &&
+        lance.has_base_snapshot() && file.has_base_manifest() &&
+        file.base_manifest().relative_path() == lance.base_snapshot().manifest_relative_path() &&
+        file.base_manifest().content_sha256().SerializeAsString() ==
+            lance.base_snapshot().manifest_sha256().SerializeAsString() &&
+        file.base_manifest().has_revision() &&
+        file.base_manifest().revision().provider() == proto::ExactObjectRevisionRef::PROVIDER_OSS &&
+        file.base_manifest().revision().scope_sha256() == lance.base_snapshot().exact_revision_scope_sha256() &&
+        file.base_manifest().revision().has_size_bytes() &&
+        file.base_manifest().revision().size_bytes() == lance.base_snapshot().size_bytes() &&
+        file.base_manifest().revision().size_bytes() > 0 && file.base_manifest().revision().size_bytes() <= 8 * 1024 * 1024;
+    if (originalInput || !(create ? !file.has_base_manifest() : ordinaryAppend) ||
+        !lance.dataset_uri().starts_with("oss://")
         || !file.has_task_attempt() || file.task_attempt().SerializeAsString() != serialized_attempt
         || file.data_uri() != lance.dataset_uri() + "/data/" + name + ".lance"
         || !file.maximum_file_bytes() || file.maximum_file_bytes() > 64ULL * 1024 * 1024
         || !file.maximum_transaction_bytes() || file.maximum_transaction_bytes() > 1024 * 1024
         || !file.writer_cache_bytes() || file.writer_cache_bytes() > file.maximum_file_bytes()) {
-      throw std::invalid_argument("Ordinary initial write requires its exact original bounded allocation");
+      throw std::invalid_argument("Ordinary write requires its exact original bounded allocation");
     }
     binding.ordinary_file = lance.SerializeAsString();
   }

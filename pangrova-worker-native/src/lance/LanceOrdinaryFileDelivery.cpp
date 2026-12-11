@@ -144,8 +144,13 @@ pb::LanceWriteFragment deliverOriginalOrdinaryWrite(
   const auto& file = original.ordinary_file();
   const auto& policy = storage.ordinary_oss_write_policy();
   if (!pool || !readBudget || !checkpoint || !original.has_ordinary_file()
-      || !file.has_task_attempt() || original.operation() != pb::LANCE_WRITE_OPERATION_CREATE
-      || original.expected_read_version() != 0 || original.has_base_snapshot()
+      || !file.has_task_attempt() || !(
+          (original.operation() == pb::LANCE_WRITE_OPERATION_CREATE && original.expected_read_version() == 0 &&
+              !original.has_base_snapshot() && !file.has_base_manifest()) ||
+          (original.operation() == pb::LANCE_WRITE_OPERATION_APPEND && original.expected_read_version() > 0 &&
+              original.has_base_snapshot() && file.has_base_manifest() &&
+              original.base_snapshot().version() == original.expected_read_version() &&
+              file.base_manifest().revision().scope_sha256() == policy.scope_sha256()))
       || !storage.has_ordinary_oss_write_policy() || file.maximum_file_bytes() > writeBytes
       || file.maximum_transaction_bytes() > writeBytes - file.maximum_file_bytes()
       || file.maximum_file_bytes() > OssVersionedPutBody::kMaximumBytes
@@ -170,7 +175,7 @@ pb::LanceWriteFragment deliverOriginalOrdinaryWrite(
   requireCurrent();
   const auto facts = stage.finish();
   if (!facts.rows || !facts.bytes || facts.bytes > file.maximum_file_bytes()) {
-    throw std::runtime_error("Ordinary initial nonempty DATA receipt required");
+    throw std::runtime_error("Ordinary nonempty DATA receipt required");
   }
   const FileContentIdentity content{
       {reinterpret_cast<const char*>(facts.sha256), sizeof(facts.sha256)}, facts.bytes};

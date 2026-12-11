@@ -61,7 +61,8 @@ public final class ConnectorWriteBindingFactory {
             }
             if (ordinaryFile.isPresent()) {
                 return output.toBuilder().setLance(output.getLance().toBuilder().setOrdinaryFile(
-                        LanceOrdinaryFilePlan.template(ordinaryFile.orElseThrow()))).build();
+                        LanceOrdinaryFilePlan.template(ordinaryFile.orElseThrow(), output.getLance(),
+                                outputHandle.nativeDatasetFileBaseRevision()))).build();
             }
             return output;
         }

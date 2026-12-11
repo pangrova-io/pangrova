@@ -81,9 +81,9 @@ final class JdbcLanceOrdinaryFinalSlots implements LanceOrdinaryFinalObjects.Ses
     }
 
     static void requireSealed(Connection c, AcceptedSourceSnapshot reference) throws SQLException {
-        if (!reference.datasetUri().startsWith("oss://") || reference.version() != 1
+        if (!reference.datasetUri().startsWith("oss://") || reference.version() <= 0
                 || reference.exactRevisionScopeSha256().isEmpty()) {
-            throw new IllegalArgumentException("Not an original initial ordinary snapshot");
+            throw new IllegalArgumentException("Not an original ordinary snapshot");
         }
         try (var read = c.prepareStatement("""
                 SELECT p.*,s.data_count FROM managed_source_publications p
@@ -107,7 +107,20 @@ final class JdbcLanceOrdinaryFinalSlots implements LanceOrdinaryFinalObjects.Ses
                 JOIN managed_source_objects x ON x.fingerprint=p.fingerprint
                     AND x.relative_path=ordinary_final_transaction_relative(p.fingerprint)
                     AND x.purpose='SOURCE' AND x.size_bytes=t.bytes
-                WHERE p.fingerprint=? AND p.base_version=0 AND p.published_version=1
+                WHERE p.fingerprint=? AND p.published_version=p.base_version+1
+                    AND ((p.base_version=0 AND p.inherited_membership IS NULL)
+                        OR (p.base_version>0 AND EXISTS (
+                            SELECT 1 FROM managed_source_publications b
+                            JOIN managed_source_exact_closure_seals bs ON bs.fingerprint=b.fingerprint
+                            JOIN iceberg_object_owners bo ON bo.ordinary_publication_fingerprint=b.fingerprint
+                            WHERE b.fingerprint=p.inherited_membership AND b.state='ACCEPTED'
+                                AND b.published_version=p.base_version AND b.table_id=p.table_id
+                                AND b.tenant_id=p.tenant_id AND b.catalog_name=p.catalog_name
+                                AND b.catalog_incarnation=p.catalog_incarnation
+                                AND b.catalog_revision=p.catalog_revision
+                                AND b.generation=p.generation AND b.dataset_uri=p.dataset_uri
+                                AND b.exact_revision_scope_sha256=p.exact_revision_scope_sha256
+                                AND b.schema_sha256=p.schema_sha256)))
                     AND p.state IN ('PREPARED','ACCEPTED')
                     AND (SELECT count(*) FROM write_commit_reserved_objects x WHERE x.fingerprint=p.fingerprint)=2
                     AND (SELECT count(*) FROM managed_source_prepare_invocations x WHERE x.fingerprint=p.fingerprint)=1
@@ -122,6 +135,7 @@ final class JdbcLanceOrdinaryFinalSlots implements LanceOrdinaryFinalObjects.Ses
                         || !reference.tenant().equals(row.getString("tenant_id"))
                         || !reference.tableId().equals(row.getString("table_id"))
                         || reference.generation() != row.getLong("generation")
+                        || reference.version() != row.getLong("published_version")
                         || !reference.datasetUri().equals(row.getString("dataset_uri"))
                         || !reference.exactRevisionScopeSha256().equals(row.getString("exact_revision_scope_sha256"))
                         || !reference.manifestRelativePath().equals(row.getString("manifest_relative_path"))
@@ -129,7 +143,7 @@ final class JdbcLanceOrdinaryFinalSlots implements LanceOrdinaryFinalObjects.Ses
                         || !java.util.Arrays.equals(reference.manifestSha256(), row.getBytes("manifest_sha256"))
                         || !java.util.Arrays.equals(reference.schemaSha256(), row.getBytes("schema_sha256"))
                         || reference.manifestSize() != row.getLong("manifest_size") || row.getLong("data_count") <= 0) {
-                    throw new IllegalStateException("Ordinary initial snapshot lacks its original complete final seal");
+                    throw new IllegalStateException("Ordinary snapshot lacks its original complete final seal");
                 }
                 if (row.next()) throw new IllegalStateException("Ambiguous original ordinary final seal");
             }
@@ -262,11 +276,12 @@ final class JdbcLanceOrdinaryFinalSlots implements LanceOrdinaryFinalObjects.Ses
                                     SourceObjectPage.ObjectReference::relativePath)).toList();
             var page = new SourceObjectPage(0, "", objects, SourceObjectPage.digest(objects), true);
             var reference = new AcceptedSourceSnapshot(deployment, base.key().tenant(), base.tableId(),
-                    base.generation(), base.datasetUri(), 1, reservation.manifestRelativePath(),
+                    base.generation(), base.datasetUri(), Math.addExact(base.version(), 1),
+                    reservation.manifestRelativePath(),
                     HexFormat.of().parseHex(manifest.sha256()), base.schemaSha256(), manifest.revision().sizeBytes(),
                     "V2", reservation.fingerprint(), deployment.revision(), reservation.exactRevisionScopeSha256());
             var prepared = new PreparedSourcePublication(reference, publication.rows(), objects.size(),
-                    page.sha256(), "");
+                    page.sha256(), reservation.baseSnapshot().map(AcceptedSourceSnapshot::membershipId).orElse(""));
             JdbcSourceObjectRegistrar.register(connection, deployment, reservation, prepared, page);
             // These are the actual joined SDK candidate bytes received before final provider transfer.
             // The two final provider receipts remain independent, durable original V192 evidence.

@@ -15,6 +15,7 @@ import org.pangrova.protocol.http.OrdinaryInitialCandidate;
 import org.pangrova.protocol.http.OriginalOrdinaryPublicationProof;
 import org.pangrova.protocol.http.OriginalOrdinaryPublicationWinner;
 import org.pangrova.protocol.storage.ObjectRevisionCodec;
+import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.LanceReadObjectReceipt;
 import org.pangrova.protocol.v2.PrepareDistributedWriteRequest;
@@ -64,6 +65,7 @@ public final class OrdinaryPublicationWire {
                 .setSourcePayload(ByteString.copyFrom(base.payload()))
                 .setExactRevisionScopeSha256(digestBytes(reservation.exactRevisionScopeSha256()))
                 .setTimestampMs(original.timestampMs());
+        original.baseManifest().ifPresent(receipt -> proof.setBaseManifest(encodeReceipt(base.datasetUri(), receipt)));
         for (var winner : original.winners()) {
             proof.addWinners(OriginalOrdinaryPublicationWinner.newBuilder().setAttempt(winner.attempt())
                     .setData(encodeReceipt(base.datasetUri(), winner.data()))
@@ -97,14 +99,27 @@ public final class OrdinaryPublicationWire {
         }
         var source = new SourceTableState(new SourceTableKey(proof.getTenantId(),
                 new SchemaTableName(proof.getSchemaName(), proof.getTableName())), proof.getTableId(),
-                proof.getDatasetUri(), proof.getGeneration(), proof.getBaseRevision(), 0, proof.getBaseRows(),
+                proof.getDatasetUri(), proof.getGeneration(), proof.getBaseRevision(),
+                request.getOutputBinding().getLance().getExpectedReadVersion(), proof.getBaseRows(),
                 proof.getSchemaSha256().toByteArray(), proof.getSourcePayload().toByteArray());
+        var output = request.getOutputBinding().getLance();
+        var baseReference = request.getReservation().hasBaseSnapshot()
+                ? Optional.of(SourceSnapshotCodec.decode(
+                        request.getReservation().getBaseSnapshot(), output.getCatalog()))
+                : Optional.<org.pangrova.connector.api.metadata.AcceptedSourceSnapshot>empty();
+        if (proof.hasBaseManifest() != output.getOrdinaryFile().hasBaseManifest()
+                || (proof.hasBaseManifest()
+                        && !proof.getBaseManifest().equals(output.getOrdinaryFile().getBaseManifest()))) {
+            throw new IllegalArgumentException("Ordinary proof differs from its original APPEND manifest");
+        }
         var reservation = new SourcePublicationReservation(source, proof.getExecutionId(), proof.getCommitFingerprint(),
-                request.getReservation().getManifestRelativePath(), Optional.empty(),
+                request.getReservation().getManifestRelativePath(), baseReference,
                 HexFormat.of().formatHex(proof.getExactRevisionScopeSha256().toByteArray()),
                 SourcePublicationReservation.WINNER_CHECKSUM_V3);
         var winners = proof.getWinnersList().stream().map(value -> winner(source.datasetUri(), value)).toList();
-        var publication = new LanceOrdinaryPublication(reservation, winners, proof.getTimestampMs());
+        var publication = new LanceOrdinaryPublication(reservation, winners, proof.getTimestampMs(),
+                proof.hasBaseManifest() ? Optional.of(decodeReceipt(source.datasetUri(), proof.getBaseManifest()))
+                        : Optional.empty());
         var issue = new SourcePrepareInvocation(proof.getExecutionId(), proof.getCommitFingerprint(),
                 proof.getInvocationId(), request.getObjectPageIndex(), request.getAfterObjectPath(),
                 proof.getWorkerEndpoint(), requestSha);

@@ -114,6 +114,14 @@ final class LanceCatalogStore {
         var snapshot = authority.snapshot(state(selector));
         return new Snapshot(decode(snapshot.table()), snapshot.reference());
     }
+    org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority.AppendBase ordinaryAppendBase(LanceTableHandle base) {
+        requireCatalog(base.catalog());
+        if (!(authority instanceof org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority ordinary)) {
+            throw new UnsupportedOperationException("Original ordinary APPEND requires its catalog authority");
+        }
+        return ordinary.reopenOrdinaryAppendBase(state(base));
+    }
+
     Optional<SourceSchemaEvolutionIntent> reopenSchemaEvolutionIntent(String executionId, Snapshot snapshot) {
         requireCatalog(snapshot.table().catalog());
         return authority.reopenSchemaEvolutionIntent(executionId,

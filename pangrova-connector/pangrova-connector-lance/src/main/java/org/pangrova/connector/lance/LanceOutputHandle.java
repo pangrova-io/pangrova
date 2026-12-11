@@ -6,6 +6,8 @@ import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.metadata.NativeWriteAllocation;
 import org.pangrova.connector.api.metadata.NativeDatasetFileLimits;
 import org.pangrova.common.file.StorageObjectScope;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.common.enums.StorageType;
 import org.pangrova.connector.api.metadata.NativeOriginalArrowInputAllocation;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import java.util.Optional;
@@ -14,11 +16,17 @@ import java.util.OptionalLong;
 /** Connector allocation pinned to the table incarnation, tenant, schema and visible version. */
 public record LanceOutputHandle(LanceTableHandle table, NativeWriteAllocation allocation, String mode,
         org.pangrova.connector.api.metadata.AcceptedSourceSnapshot acceptedBase,
-        @JsonInclude(JsonInclude.Include.NON_NULL) NativeOriginalArrowInputAllocation originalInput)
+        @JsonInclude(JsonInclude.Include.NON_NULL) NativeOriginalArrowInputAllocation originalInput,
+        @JsonInclude(JsonInclude.Include.NON_NULL) ExactObjectRevision ordinaryBaseManifestRevision)
         implements ConnectorOutputTableHandle {
     public LanceOutputHandle(LanceTableHandle table, NativeWriteAllocation allocation, String mode,
             org.pangrova.connector.api.metadata.AcceptedSourceSnapshot acceptedBase) {
-        this(table, allocation, mode, acceptedBase, null);
+        this(table, allocation, mode, acceptedBase, null, null);
+    }
+    public LanceOutputHandle(LanceTableHandle table, NativeWriteAllocation allocation, String mode,
+            org.pangrova.connector.api.metadata.AcceptedSourceSnapshot acceptedBase,
+            NativeOriginalArrowInputAllocation originalInput) {
+        this(table, allocation, mode, acceptedBase, originalInput, null);
     }
     public LanceOutputHandle {
         if (!table.datasetUri().equals(allocation.datasetUri()) || table.version() != allocation.readVersion()
@@ -35,6 +43,18 @@ public record LanceOutputHandle(LanceTableHandle table, NativeWriteAllocation al
                 || acceptedBase.version() != table.version() || acceptedBase.generation() != 1
                 || !java.util.Arrays.equals(acceptedBase.schemaSha256(), table.schemaFence()))) {
             throw new IllegalArgumentException("Dataset allocation accepted base differs");
+        }
+        if (ordinaryBaseManifestRevision != null) {
+            if (acceptedBase == null || originalInput != null || !table.datasetUri().startsWith("oss://")
+                    || allocation.operation() != NativeWriteOperation.APPEND
+                    || LanceManagedBlobDeclaration.declared(table.properties())
+                    || ordinaryBaseManifestRevision.provider() != StorageType.OSS
+                    || !ordinaryBaseManifestRevision.scopeSha256().equals(acceptedBase.exactRevisionScopeSha256())
+                    || ordinaryBaseManifestRevision.sizeBytes() != acceptedBase.manifestSize()
+                    || !("/" + ordinaryBaseManifestRevision.objectKey()).equals(java.net.URI.create(
+                            table.datasetUri() + "/" + acceptedBase.manifestRelativePath()).getRawPath())) {
+                throw new IllegalArgumentException("Ordinary APPEND base receipt differs from its accepted manifest");
+            }
         }
         validateMode(allocation, mode);
         if (originalInput != null) {
@@ -57,11 +77,16 @@ public record LanceOutputHandle(LanceTableHandle table, NativeWriteAllocation al
                 || !table.datasetUri().startsWith("oss://")
                 || (allocation.operation() != NativeWriteOperation.CREATE
                         && allocation.operation() != NativeWriteOperation.APPEND)
-                || !"INSERT".equals(mode)) {
+                || !"INSERT".equals(mode)
+                || (allocation.operation() == NativeWriteOperation.APPEND && ordinaryBaseManifestRevision == null)) {
             return Optional.empty();
         }
         StorageObjectScope.canonical("oss", table.datasetUri());
         return Optional.of(new NativeDatasetFileLimits(64L * 1024 * 1024, 1024 * 1024, 4L * 1024 * 1024));
+    }
+
+    @Override public Optional<ExactObjectRevision> nativeDatasetFileBaseRevision() {
+        return Optional.ofNullable(ordinaryBaseManifestRevision);
     }
 
     @Override

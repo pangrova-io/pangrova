@@ -6,6 +6,7 @@
 #include "engine/resource/StorageReadLease.h"
 #include "engine/resource/oss/OssProviderSession.h"
 #include "lance/LanceOriginalReadOwners.h"
+#include "lance/LanceOrdinaryAcceptedManifest.h"
 #include "pangrova/protocol/v2/runtime.pb.h"
 #include "lance_c_ffi.h"
 #include <algorithm>
@@ -50,7 +51,7 @@ struct CandidateBuffer {
 #endif
 
 OrdinaryInitialCandidate prepareOrdinaryInitialCandidate(const std::string& originalRequest,
-    const std::string& localStorage, std::span<const OrdinaryInitialInput> inputs, uint64_t timestampMs) {
+    const std::string& localStorage, std::span<const OrdinaryInitialInput> inputs, uint64_t timestampMs, uint64_t expectedTotalRows) {
 #ifndef PANGROVA_LINK_OSS_READER
   throw std::logic_error("Original ordinary publication requires the linked OSS provider owner");
 #else
@@ -70,8 +71,14 @@ OrdinaryInitialCandidate prepareOrdinaryInitialCandidate(const std::string& orig
   const auto& scope = reservation.exact_revision_scope_sha256();
   const auto& tenant = request.security().tenant_id();
   require(binding.has_ordinary_file() && !binding.ordinary_file().has_task_attempt() &&
-      binding.ordinary_file().data_uri().empty() && binding.operation() == pb::LANCE_WRITE_OPERATION_CREATE &&
-      binding.expected_read_version() == 0 && !binding.has_base_snapshot() && !reservation.has_base_snapshot() &&
+      binding.ordinary_file().data_uri().empty() &&
+      ((binding.operation() == pb::LANCE_WRITE_OPERATION_CREATE && binding.expected_read_version() == 0 &&
+          !binding.has_base_snapshot() && !reservation.has_base_snapshot() && !binding.ordinary_file().has_base_manifest()) ||
+       (binding.operation() == pb::LANCE_WRITE_OPERATION_APPEND && binding.expected_read_version() > 0 &&
+          binding.has_base_snapshot() && reservation.has_base_snapshot() && binding.ordinary_file().has_base_manifest() &&
+          binding.base_snapshot().version() == binding.expected_read_version() &&
+          binding.base_snapshot().SerializeAsString() == reservation.base_snapshot().SerializeAsString() &&
+          binding.ordinary_file().base_manifest().revision().scope_sha256() == scope)) &&
       binding.has_catalog() && binding.catalog().SerializeAsString() == storage.catalog().SerializeAsString() &&
       !tenant.empty() && storage.tenant_id() == tenant && reservation.tenant_id() == tenant &&
       scope.size() == 32 && scope == policy.scope_sha256() &&
@@ -98,7 +105,8 @@ OrdinaryInitialCandidate prepareOrdinaryInitialCandidate(const std::string& orig
     pb::LanceWriteFragment fragment;
     require(fragment.ParseFromString(winner->second->commit_metadata()) && fragment.has_transaction() &&
         fragment.task_attempt().SerializeAsString() == input.attempt && fragment.rows_written() == input.rows &&
-        fragment.rows_written() > 0 && fragment.dataset_uri() == root && fragment.write_id() == binding.write_id());
+        fragment.rows_written() > 0 && fragment.dataset_uri() == root && fragment.write_id() == binding.write_id() &&
+        fragment.operation() == binding.operation() && fragment.read_version() == binding.expected_read_version());
     elected.erase(winner);
     pb::LanceReadObjectReceipt data, transaction;
     require(data.ParseFromString(input.data) && transaction.ParseFromString(input.transaction) &&
@@ -140,6 +148,13 @@ OrdinaryInitialCandidate prepareOrdinaryInitialCandidate(const std::string& orig
     wires.push_back(wire);
   }
   require(elected.empty());
+  const auto append = binding.operation() == pb::LANCE_WRITE_OPERATION_APPEND;
+  require(append ? expectedTotalRows > expectedRows : expectedTotalRows == expectedRows);
+  if (append) {
+    const auto bytes = binding.ordinary_file().base_manifest().revision().size_bytes();
+    require(bytes > 0 && bytes <= kMaxMetadataBytes && readBytes <= std::numeric_limits<uint64_t>::max() - bytes);
+    readBytes += bytes;
+  }
 
   const auto firstUri = root + "/" + receipts.front().relative_path();
   const auto originalCatalog = binding.catalog().SerializeAsString();
@@ -165,11 +180,18 @@ OrdinaryInitialCandidate prepareOrdinaryInitialCandidate(const std::string& orig
               revision.size_bytes(), encryption);
         });
     auto slots = owners.slots();
+    std::string baseManifest, baseReference;
+    if (append) {
+      baseReference = binding.base_snapshot().SerializeAsString();
+      baseManifest = lance::readOrdinaryAcceptedManifest(binding.base_snapshot(),
+          binding.ordinary_file().base_manifest(), storage, tenant, budget, request.deadline_epoch_ms());
+    }
     const auto result = lance_ffi_ordinary_initial_prepare(root.c_str(),
         reinterpret_cast<const uint8_t*>(scope.data()),
         reinterpret_cast<const uint8_t*>(binding.schema_fence_sha256().digest().data()),
         request.commit_fingerprint().c_str(), timestampMs, request.deadline_epoch_ms(), kMaxMetadataBytes,
-        wires.data(), wires.size(), slots.data(), slots.size(),
+        wires.data(), wires.size(), reinterpret_cast<const uint8_t*>(baseReference.data()), baseReference.size(),
+        reinterpret_cast<const uint8_t*>(baseManifest.data()), baseManifest.size(), slots.data(), slots.size(),
         &transaction.value, &manifest.value, &actualRows);
     if (result != 0) {
       // Never treat failure as a successful candidate or a publication witness.
@@ -183,7 +205,7 @@ OrdinaryInitialCandidate prepareOrdinaryInitialCandidate(const std::string& orig
   }
   lease->revokeAndDrain();
   budget->stopAndDrain();
-  require(actualRows == expectedRows && transaction.value.data && manifest.value.data &&
+  require(actualRows == expectedTotalRows && transaction.value.data && manifest.value.data &&
       transaction.value.len > 0 && manifest.value.len > 0 && transaction.value.len <= kMaxMetadataBytes &&
       manifest.value.len <= kMaxMetadataBytes - transaction.value.len);
   return {{reinterpret_cast<const char*>(transaction.value.data), transaction.value.len},

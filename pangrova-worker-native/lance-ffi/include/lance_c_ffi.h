@@ -51,6 +51,8 @@ typedef struct LanceCOrdinaryFileOptions {
   uint64_t object_read_bytes;
   uint64_t object_write_bytes;
   uint64_t deadline_epoch_ms;
+  const uint8_t* base_manifest;
+  size_t base_manifest_len;
 } LanceCOrdinaryFileOptions;
 typedef struct LanceCOrdinaryFileFacts {
   uint64_t rows;
@@ -341,6 +343,8 @@ int32_t lance_ffi_ordinary_initial_prepare(const char* dataset_uri,
     const uint8_t* scope, const uint8_t* schema_fence, const char* fingerprint,
     uint64_t timestamp_ms, uint64_t deadline, uint64_t metadata_budget,
     const LanceCOrdinaryInitialInput* inputs, size_t count,
+    const uint8_t* base_reference, size_t base_reference_len,
+    const uint8_t* base_manifest, size_t base_manifest_len,
     LanceCJoinedReadOwner* owners, size_t owner_count, LanceCBuffer* out_transaction,
     LanceCBuffer* out_manifest, uint64_t* out_rows);
 

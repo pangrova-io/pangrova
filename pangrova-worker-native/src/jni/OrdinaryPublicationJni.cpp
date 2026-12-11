@@ -44,9 +44,9 @@ jbyteArray outgoing(JNIEnv* env, const std::string& bytes) {
 extern "C" JNIEXPORT jobjectArray JNICALL
 Java_org_pangrova_worker_jni_NativeRuntime_nativePrepareOrdinaryInitialCandidate0(
     JNIEnv* env, jclass, jbyteArray request, jbyteArray storage, jobjectArray data,
-    jobjectArray transaction, jobjectArray attempts, jlongArray rows, jlong timestampMs) {
+    jobjectArray transaction, jobjectArray attempts, jlongArray rows, jlong timestampMs, jlong expectedTotalRows) {
   try {
-    require(env && request && storage && data && transaction && attempts && rows && timestampMs > 0);
+    require(env && request && storage && data && transaction && attempts && rows && timestampMs > 0 && expectedTotalRows > 0);
     pangrova::jni::JniLocalFrameGuard frame(env, 8);
     require(frame.valid());
     const auto count = env->GetArrayLength(data);
@@ -74,7 +74,7 @@ Java_org_pangrova_worker_jni_NativeRuntime_nativePrepareOrdinaryInitialCandidate
     }
     const auto result = pangrova::resource::prepareOrdinaryInitialCandidate(
         incoming(env, request, 2 * 1024 * 1024), incoming(env, storage, 64 * 1024),
-        inputs, static_cast<uint64_t>(timestampMs));
+        inputs, static_cast<uint64_t>(timestampMs), static_cast<uint64_t>(expectedTotalRows));
     auto byteArrayClass = env->FindClass("[B");
     check(env);
     require(byteArrayClass != nullptr);

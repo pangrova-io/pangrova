@@ -8,6 +8,8 @@ import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.execution.api.ownership.PhysicalWriteIssuance;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.storage.ObjectRevisionCodec;
+import org.pangrova.protocol.source.SourceSnapshotCodec;
+import org.pangrova.protocol.v2.AcceptedSourceSnapshotRef;
 import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.LanceWriteBinding;
@@ -56,20 +58,42 @@ public final class LanceOrdinaryTerminalWinners {
     public static List<Winner> require(Intent intent, SourcePublicationReservation reservation) {
         var lance = binding(intent);
         var base = reservation.base();
-        if (!ordinary(intent) || lance.getOperation() != LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE
-                || !"INSERT".equals(intent.writeMode()) || intent.baseSnapshotId() != 0 || base.version() != 0
-                || lance.getExpectedReadVersion() != 0 || lance.hasBaseSnapshot() || lance.hasOriginalInputAllocation()
+        var expectedBase = reservation.baseSnapshot().map(value -> SourceSnapshotCodec.encode(value,
+                lance.getCatalog())).orElse(AcceptedSourceSnapshotRef.getDefaultInstance());
+        var operation = base.version() == 0 ? LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE
+                : LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND;
+        if (!ordinary(intent) || lance.getOperation() != operation
+                || !"INSERT".equals(intent.writeMode()) || intent.baseSnapshotId() != base.version()
+                || lance.getExpectedReadVersion() != base.version() || !lance.getBaseSnapshot().equals(expectedBase)
+                || lance.hasBaseSnapshot() != reservation.baseSnapshot().isPresent()
+                || lance.getOrdinaryFile().hasBaseManifest() != reservation.baseSnapshot().isPresent()
+                || lance.hasOriginalInputAllocation()
                 || lance.hasOriginalInputTask() || lance.getOrdinaryFile().hasTaskAttempt()
                 || !lance.getOrdinaryFile().getDataUri().isEmpty() || !lance.getDatasetUri().equals(base.datasetUri())
                 || !Arrays.equals(base.schemaSha256(), lance.getSchemaFenceSha256().getDigest().toByteArray())
                 || intent.fragments().isEmpty() || intent.fragments().size() > LanceOrdinaryPublication.MAX_WINNERS) {
-            throw new IllegalStateException("Ordinary finalizer requires its bounded original initial CREATE");
+            throw new IllegalStateException("Ordinary finalizer requires its bounded original CREATE or APPEND");
         }
         return intent.fragments().stream().map(bytes -> {
             var fragment = parse(bytes);
             requireFragment(intent, lance, fragment);
             return new Winner(intent, lance, fragment);
         }).toList();
+    }
+
+    /** Compare the original logical APPEND receipt to the separately reopened accepted catalog member. */
+    public static void requireBaseReceipt(Intent intent, ExactReceipt original) {
+        var lance = binding(intent);
+        var receipt = lance.getOrdinaryFile().getBaseManifest();
+        if (!lance.hasBaseSnapshot() || !lance.getOrdinaryFile().hasBaseManifest()
+                || !receipt.getRelativePath().equals(lance.getBaseSnapshot().getManifestRelativePath())
+                || !receipt.getContentSha256().equals(lance.getBaseSnapshot().getManifestSha256())
+                || !original.uri().equals(lance.getDatasetUri() + "/" + receipt.getRelativePath())
+                || !original.sha256().equals(HexFormat.of().formatHex(
+                        receipt.getContentSha256().getDigest().toByteArray()))
+                || !original.revision().equals(ObjectRevisionCodec.decode(receipt.getRevision()))) {
+            throw new IllegalStateException("Original ordinary APPEND manifest differs from accepted membership");
+        }
     }
 
     private static LanceWriteFragment parse(byte[] bytes) {
@@ -99,7 +123,8 @@ public final class LanceOrdinaryTerminalWinners {
                 || attempt.getExecutionOwner().getFencingToken() != intent.executionFencingToken()
                 || !winner.getWriteId().equals(lance.getWriteId())
                 || !winner.getDatasetUri().equals(lance.getDatasetUri())
-                || winner.getOperation() != lance.getOperation() || winner.getReadVersion() != 0
+                || winner.getOperation() != lance.getOperation()
+                || winner.getReadVersion() != lance.getExpectedReadVersion()
                 || !winner.getSchemaFenceSha256().equals(lance.getSchemaFenceSha256().getDigest())
                 || winner.getRowsWritten() <= 0 || winner.getInputBytes() < 0
                 || !winner.hasTransaction() || !reference.hasExactRevision() || !reference.getS3VersionId().isEmpty()
@@ -109,7 +134,7 @@ public final class LanceOrdinaryTerminalWinners {
                 || reference.getSha256().getAlgorithm() != Checksum.Algorithm.ALGORITHM_SHA256
                 || reference.getSha256().getDigest().size() != 32 || reference.getSizeBytes() <= 0
                 || reference.getSizeBytes() > lance.getOrdinaryFile().getMaximumTransactionBytes()) {
-            throw new IllegalStateException("Ordinary winner differs from its durable original CREATE");
+            throw new IllegalStateException("Ordinary winner differs from its durable original write");
         }
     }
 
@@ -157,7 +182,7 @@ public final class LanceOrdinaryTerminalWinners {
                         intent.catalogName() + "." + intent.tableName(),
                         HexFormat.of().formatHex(
                                 lance.getOutputHandle().getPayloadChecksum().getDigest().toByteArray()),
-                        0, lance.getWriteId(), lance.getGeneration(), dataUri(),
+                        lance.getExpectedReadVersion(), lance.getWriteId(), lance.getGeneration(), dataUri(),
                         Sha256Digests.sha256Hex(file.toByteArray()), List.of(),
                         new PhysicalWriteIssuance.OrdinaryTransaction(datasetUri() + "/" + prefix,
                                 file.getMaximumTransactionBytes()));

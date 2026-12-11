@@ -589,9 +589,16 @@ public final class LanceMetadata implements ConnectorMetadata {
 
     private LanceOutputHandle newOutput(LanceTableHandle table, NativeWriteOperation operation, String mode) {
         String writeId = UUID.randomUUID().toString();
-        return new LanceOutputHandle(table, new NativeWriteAllocation(table.datasetUri(), operation, table.version(),
+        var allocation = new NativeWriteAllocation(table.datasetUri(), operation, table.version(),
                 table.schemaFence(), writeId, "_pangrova/write-staging/" + writeId, UUID.randomUUID().toString(),
-                table.columns().stream().map(LanceColumn::name).toList()), mode,
+                table.columns().stream().map(LanceColumn::name).toList());
+        if (table.version() > 0 && operation == NativeWriteOperation.APPEND
+                && table.datasetUri().startsWith("oss://")) {
+            var original = store.get().ordinaryAppendBase(table);
+            return new LanceOutputHandle(table, allocation, mode, original.snapshot().reference(), null,
+                    original.manifest().revision());
+        }
+        return new LanceOutputHandle(table, allocation, mode,
                 table.version() == 0 ? null : store.get().loadSnapshot(table).reference());
     }
     private record LanceColumnHandle(String columnName) implements ColumnHandle {}

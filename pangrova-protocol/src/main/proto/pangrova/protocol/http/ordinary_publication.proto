@@ -36,6 +36,8 @@ message OriginalOrdinaryPublicationProof {
   bytes exact_revision_scope_sha256 = 16;
   uint64 timestamp_ms = 17;
   repeated OriginalOrdinaryPublicationWinner winners = 18;
+  // Exact manifest receipt from the original accepted base for APPEND only.
+  pangrova.protocol.v2.LanceReadObjectReceipt base_manifest = 19;
 }
 
 message OriginalOrdinaryPublicationWinner {

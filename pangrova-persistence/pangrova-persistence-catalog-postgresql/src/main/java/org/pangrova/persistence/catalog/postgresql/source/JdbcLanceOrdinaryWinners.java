@@ -18,6 +18,7 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HexFormat;
+import java.util.Optional;
 
 /** Read-only terminal V156/V192 join. The finalizer receives only the original elected exact versions. */
 final class JdbcLanceOrdinaryWinners {
@@ -41,7 +42,15 @@ final class JdbcLanceOrdinaryWinners {
         }
         result.sort(Comparator.comparingInt((LanceOrdinaryPublication.Winner value) ->
                 value.attempt().getStageId()).thenComparingInt(value -> value.attempt().getPartitionId()));
-        return new LanceOrdinaryPublication(reservation, result, intent.timestampMs());
+        var baseManifest = Optional.<ExactReceipt>empty();
+        if (reservation.baseSnapshot().isPresent()) {
+            var accepted = reservation.baseSnapshot().orElseThrow();
+            JdbcLanceOrdinaryFinalSlots.requireSealed(c, accepted);
+            var original = JdbcSourceExactClosures.accepted(c, accepted).orElseThrow().manifest();
+            LanceOrdinaryTerminalWinners.requireBaseReceipt(project(intent), original);
+            baseManifest = Optional.of(original);
+        }
+        return new LanceOrdinaryPublication(reservation, result, intent.timestampMs(), baseManifest);
     }
 
     static void enrollPublication(Connection c, LanceOrdinaryPublication publication) throws SQLException {

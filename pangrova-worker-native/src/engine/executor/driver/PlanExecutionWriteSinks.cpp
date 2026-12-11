@@ -22,6 +22,7 @@
 #include "jni/RuntimeInitializer.h"
 #include "lance/LanceBatchWriter.h"
 #include "lance/LanceOrdinaryFileStage.h"
+#include "lance/LanceOrdinaryAcceptedManifest.h"
 #include "lance/LanceOrdinaryFileDelivery.h"
 #include "engine/resource/TaskObjectReadBudget.h"
 #include "lance/LanceBlobInputWriter.h"
@@ -384,6 +385,18 @@ void drainOutputToOrdinaryLance(OutputQueue* queue, const TaskExecutorConfig& ta
   options.object_read_bytes = static_cast<uint64_t>(task.resource_limit.max_object_store_read_bytes);
   options.object_write_bytes = static_cast<uint64_t>(task.resource_limit.max_object_store_write_bytes);
   options.deadline_epoch_ms = static_cast<uint64_t>(task.deadline_epoch_ms);
+  pb::LanceWriteBinding original;
+  if (!original.ParseFromString(binding)) throw std::invalid_argument("Malformed original ordinary binding");
+  std::string baseManifest;
+  if (original.operation() == pb::LANCE_WRITE_OPERATION_APPEND) {
+    if (!original.has_base_snapshot() || !original.ordinary_file().has_base_manifest()) {
+      throw std::invalid_argument("Ordinary APPEND requires original accepted manifest");
+    }
+    baseManifest = lance::readOrdinaryAcceptedManifest(original.base_snapshot(),
+        original.ordinary_file().base_manifest(), storage, task.tenant_id, readBudget, options.deadline_epoch_ms);
+    options.base_manifest = reinterpret_cast<const uint8_t*>(baseManifest.data());
+    options.base_manifest_len = baseManifest.size();
+  }
   stageOwner = std::make_shared<lance::LanceOrdinaryFileStage>(options, schema.schema);
 
   const auto checkpoint = [&] {

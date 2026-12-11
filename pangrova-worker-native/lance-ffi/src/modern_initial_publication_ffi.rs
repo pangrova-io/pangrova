@@ -1,16 +1,17 @@
-//! Private original initial ordinary SDK producer. The actual Native host owns
+//! Private original ordinary CREATE/APPEND SDK producer. The actual Native host owns
 //! every joined V4 read, original invocation, resource grant and credentials.
 //! This command generates only bounded immutable candidate bytes, never PUTs
 //! or publishes a table.
 use std::{collections::HashSet, ffi::{c_char, CStr}, ptr, sync::Arc};
 use prost::Message;
 use crate::{
-    canonical::pangrova::protocol::v2::{LanceReadObjectReceipt, exact_object_revision_ref::Provider},
+    canonical::pangrova::protocol::v2::{AcceptedSourceSnapshotRef, LanceReadObjectReceipt, exact_object_revision_ref::Provider},
     exact_object::ExactObject,
     joined_owner::{native_owner::{take_joined_source, LanceCJoinedReadOwner}, JoinedReadTask, JOINED_RANGE_BYTES},
     managed_reference::{exact_digest32, remaining_commit_time},
     modern_read_ffi::{ffi, runtime},
-    modern_snapshot_change::{OriginalInitialWinner, prepare_initial_from_original_winners},
+    modern_snapshot_change::{OriginalInitialWinner, prepare_initial_from_original_winners,
+        prepare_append_from_original_winners, read_original_ordinary_base},
     modern_storage_ffi::{LanceCBuffer, into_c_buffer},
 };
 
@@ -84,6 +85,8 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_initial_prepare(
     dataset_uri: *const c_char, scope: *const u8, schema_fence: *const u8,
     fingerprint: *const c_char, timestamp_ms: u64, deadline: u64, metadata_budget: u64,
     inputs: *const LanceCOrdinaryInitialInput, count: usize,
+    base_reference: *const u8, base_reference_len: usize,
+    base_manifest: *const u8, base_manifest_len: usize,
     owners: *mut LanceCJoinedReadOwner, owner_count: usize,
     out_transaction: *mut LanceCBuffer, out_manifest: *mut LanceCBuffer, out_rows: *mut u64,
 ) -> i32 {
@@ -117,6 +120,24 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_initial_prepare(
         let fingerprint_bytes = (0..64).step_by(2).map(|i| u8::from_str_radix(&fingerprint[i..i+2], 16))
             .collect::<std::result::Result<Vec<_>, _>>().map_err(|error| error.to_string())?;
         let final_uuid = uuid_from_digest(&fingerprint_bytes)?;
+        let original_base = if base_reference_len == 0 && base_manifest_len == 0 {
+            None
+        } else {
+            if base_reference.is_null() || base_manifest.is_null() || base_reference_len == 0
+                || base_reference_len > MAX_WIRE || base_manifest_len == 0
+                || base_manifest_len as u64 > metadata_budget {
+                return Err("Missing bounded original APPEND base".into());
+            }
+            let wire = unsafe { std::slice::from_raw_parts(base_reference, base_reference_len) };
+            let reference = AcceptedSourceSnapshotRef::decode(wire).map_err(|error| error.to_string())?;
+            if reference.encode_to_vec().as_slice() != wire || reference.dataset_uri != uri
+                || reference.exact_revision_scope_sha256 != scope
+                || exact_digest32(reference.physical_schema_sha256.as_ref())? != schema_fence {
+                return Err("Original APPEND differs from its allocated accepted source".into());
+            }
+            let bytes = unsafe { std::slice::from_raw_parts(base_manifest, base_manifest_len) };
+            Some((reference, bytes))
+        };
         let inputs = unsafe { std::slice::from_raw_parts(inputs, count) };
         let mut wire_bytes = 0usize;
         let mut decoded = Vec::with_capacity(count);
@@ -156,9 +177,16 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_initial_prepare(
                     rows: input.rows,
                 });
             }
-            let prepared = prepare_initial_from_original_winners(&root, &winners, schema_fence, fingerprint,
-                final_uuid, u128::from(timestamp_ms) * 1_000_000, metadata_budget)
-                .await.map_err(|error| error.to_string())?;
+            let (prepared, rows) = if let Some((reference, bytes)) = original_base {
+                let base = read_original_ordinary_base(bytes, &reference).await.map_err(|error| error.to_string())?;
+                prepare_append_from_original_winners(&root, &base, exact_digest32(reference.manifest_sha256.as_ref())?,
+                    bytes.len() as u64, &winners, schema_fence, fingerprint, final_uuid,
+                    u128::from(timestamp_ms) * 1_000_000, metadata_budget).await.map_err(|error| error.to_string())?
+            } else {
+                (prepare_initial_from_original_winners(&root, &winners, schema_fence, fingerprint,
+                    final_uuid, u128::from(timestamp_ms) * 1_000_000, metadata_budget)
+                    .await.map_err(|error| error.to_string())?, rows)
+            };
             let frozen = prepared.freeze_in_memory(metadata_budget).await.map_err(|error| error.to_string())?;
             Ok::<_, String>((frozen, rows))
         });

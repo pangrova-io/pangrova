@@ -1,4 +1,4 @@
-//! A bounded private ordinary CREATE encoder of the original dataset file.
+//! A bounded private ordinary CREATE/APPEND encoder of the original dataset file.
 //! No provider I/O or catalog publication. The original task/custody owner
 //! supplies the immutable allocation and grants before opening this child.
 use std::{
@@ -45,6 +45,8 @@ pub(crate) struct LanceCOrdinaryFileOptions {
     pub(crate) object_read_bytes: u64,
     pub(crate) object_write_bytes: u64,
     pub(crate) deadline_epoch_ms: u64,
+    pub(crate) base_manifest: *const u8,
+    pub(crate) base_manifest_len: usize,
 }
 
 #[repr(C)]
@@ -61,6 +63,7 @@ pub(crate) struct LanceCOrdinaryFileStage {
     writer: ModernStagedWriter,
     binding: LanceWriteBinding,
     schema: lance_core::datatypes::Schema,
+    base: Option<lance_table::format::Manifest>,
     reader: Option<File>,
     facts: Option<LanceCOrdinaryFileFacts>,
     deadline: u64,
@@ -100,14 +103,19 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_file_open(
         }).map_err(|error| error.to_string())?;
         let attempt = parse_task_attempt(options.task_attempt, options.task_attempt_len)?;
         let file = binding.ordinary_file.as_ref().ok_or("Missing original ordinary file allocation")?;
-        if binding.operation != LanceWriteOperation::Create as i32
-            || binding.expected_read_version != 0 || binding.base_snapshot.is_some()
+        let create = binding.operation == LanceWriteOperation::Create as i32;
+        let append = binding.operation == LanceWriteOperation::Append as i32;
+        if !(create && binding.expected_read_version == 0 && binding.base_snapshot.is_none()
+                && file.base_manifest.is_none() && options.base_manifest_len == 0
+            || append && binding.expected_read_version > 0 && binding.base_snapshot.is_some()
+                && file.base_manifest.is_some() && !options.base_manifest.is_null()
+                && options.base_manifest_len > 0 && options.base_manifest_len <= 8 * 1024 * 1024)
             || binding.original_input_allocation.is_some() || binding.original_input_task.is_some()
             || binding.catalog.is_none() || binding.write_id.is_empty() || binding.generation.is_empty()
             || file.task_attempt.as_ref() != Some(&attempt)
             || !binding.dataset_uri.starts_with("oss://")
         {
-            return Err("Only original ordinary initial Dataset staging is admitted here".into());
+            return Err("Only original ordinary CREATE/APPEND Dataset staging is admitted here".into());
         }
         let name = format!("attempt-{}", crate::write_identity::hex_digest(&Sha256::digest(attempt.encode_to_vec())));
         if binding.allocation_staging_prefix.is_empty()
@@ -121,8 +129,12 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_file_open(
         }
         let total = file.maximum_file_bytes.checked_add(file.maximum_transaction_bytes)
             .ok_or("Ordinary file resource overflow")?;
-        if file.maximum_file_bytes > options.spill_bytes || file.writer_cache_bytes > options.native_memory_bytes
-            || total > options.object_read_bytes || total > options.object_write_bytes
+        let read = total.checked_add(options.base_manifest_len as u64).ok_or("Ordinary file read overflow")?;
+        let memory = (options.base_manifest_len as u64).checked_mul(2)
+            .and_then(|base_bytes| file.writer_cache_bytes.checked_add(base_bytes))
+            .ok_or("Ordinary file local decode memory overflow")?;
+        if file.maximum_file_bytes > options.spill_bytes || memory > options.native_memory_bytes
+            || read > options.object_read_bytes || total > options.object_write_bytes
         {
             return Err("Original ordinary file exceeds its actual task grant".into());
         }
@@ -134,15 +146,31 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_file_open(
         {
             return Err("Ordinary initial schema differs from its original allocation".into());
         }
-        // Reuse the exact existing official initial Dataset field identity.
-        let lance = ModernStagedWriter::initial_dataset_schema(&arrow).map_err(|error| error.to_string())?;
-        let spill = parse_required_string(options.spill_directory, "spill_directory", 8192)?;
         let runtime = runtime()?;
+        let base = if append {
+            let reference = binding.base_snapshot.as_ref().ok_or("Missing original APPEND snapshot")?;
+            let receipt = file.base_manifest.as_ref().ok_or("Missing original APPEND receipt")?;
+            if reference.version != binding.expected_read_version || reference.catalog != binding.catalog
+                || reference.dataset_uri != binding.dataset_uri || reference.physical_schema_sha256.as_ref() != Some(fence)
+                || receipt.relative_path != reference.manifest_relative_path
+                || receipt.content_sha256 != reference.manifest_sha256 {
+                return Err("Original APPEND differs from its accepted allocation".into());
+            }
+            let bytes = unsafe { std::slice::from_raw_parts(options.base_manifest, options.base_manifest_len) };
+            Some(runtime.block_on(crate::modern_snapshot_change::read_original_ordinary_base(bytes, reference))
+                .map_err(|error| error.to_string())?)
+        } else { None };
+        // APPEND retains the official accepted field IDs, CREATE allocates them once.
+        let lance = match &base {
+            Some(value) => value.schema.clone(),
+            None => ModernStagedWriter::initial_dataset_schema(&arrow).map_err(|error| error.to_string())?,
+        };
+        let spill = parse_required_string(options.spill_directory, "spill_directory", 8192)?;
         let writer = ModernStagedWriter::open_for_accepted_schema(Path::new(&spill),
             file.maximum_file_bytes, file.writer_cache_bytes, ConcreteFileVersion::V2_0, &lance)
             .map_err(|error| error.to_string())?;
         Ok(Box::into_raw(Box::new(LanceCOrdinaryFileStage {
-            runtime, writer, binding, schema: lance, reader: None, facts: None,
+            runtime, writer, binding, schema: lance, base, reader: None, facts: None,
             deadline: options.deadline_epoch_ms, failed: false,
         })))
     })
@@ -255,17 +283,21 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_file_prepare_transaction(
         // reconstructed Arrow field map. The unchanged original attempt selects
         // one deterministic transaction id so recovery cannot reserve another key.
         use lance_table::transaction::{Operation, TransactionBuilder, validate_operation};
-        let operation = Operation::Overwrite {
-            fragments: vec![fragment], schema: stage.schema.clone(),
-            config_upsert_values: None, initial_bases: None,
+        let operation = if stage.base.is_some() {
+            Operation::Append { fragments: vec![fragment] }
+        } else {
+            Operation::Overwrite {
+                fragments: vec![fragment], schema: stage.schema.clone(),
+                config_upsert_values: None, initial_bases: None,
+            }
         };
-        validate_operation(None, &operation).map_err(|error| error.to_string())?;
+        validate_operation(stage.base.as_ref(), &operation).map_err(|error| error.to_string())?;
         let attempt = file.task_attempt.as_ref().ok_or("Missing original ordinary attempt")?;
         let hash = Sha256::digest(attempt.encode_to_vec());
         let mut uuid_bytes: [u8; 16] = hash[..16].try_into().map_err(|_| "Missing attempt identity")?;
         uuid_bytes[6] = (uuid_bytes[6] & 0x0f) | 0x40;
         uuid_bytes[8] = (uuid_bytes[8] & 0x3f) | 0x80;
-        let transaction = TransactionBuilder::new(0, operation)
+        let transaction = TransactionBuilder::new(stage.binding.expected_read_version, operation)
             .uuid(uuid::Uuid::from_bytes(uuid_bytes).hyphenated().to_string()).build();
         let bytes = lance_table::format::pb::Transaction::try_from(&transaction)
             .map_err(|error| error.to_string())?.encode_to_vec();

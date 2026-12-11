@@ -16,7 +16,7 @@ class LanceOrdinaryFileStage;
 
 // Complete two original immutable slots in order under the exact same issued
 // task. The returned official *uncommitted* fragment never publishes the table.
-// The current private cohort is nonempty initial CREATE only; its empty
+// The current private cohort is nonempty CREATE/APPEND only; its empty
 // transaction has a separate official proof path and cannot invent DATA.
 protocol::v2::LanceWriteFragment deliverOriginalOrdinaryWrite(
     LanceOrdinaryFileStage& stage, const std::string& serializedOriginalBinding,

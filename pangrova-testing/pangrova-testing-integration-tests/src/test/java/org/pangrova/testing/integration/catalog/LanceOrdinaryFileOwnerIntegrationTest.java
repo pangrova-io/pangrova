@@ -309,7 +309,7 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
                 .setExactRevision(ObjectRevisionCodec.encode(transaction.revision())).build();
         var fragment = LanceWriteFragment.newBuilder().setContractVersion(2).setDatasetUri(binding.getDatasetUri())
                 .setWriteId(binding.getWriteId()).setTaskAttempt(attempt).setOperation(binding.getOperation())
-                .setReadVersion(0).setSchemaFenceSha256(binding.getSchemaFenceSha256().getDigest())
+                .setReadVersion(binding.getExpectedReadVersion()).setSchemaFenceSha256(binding.getSchemaFenceSha256().getDigest())
                 .setRowsWritten(rows).setInputBytes(data.revision().sizeBytes()).setTransaction(reference).build();
         var issued = prepareOriginal(db, original, task, fragment, control);
         assertThat(issued.proof().publication().winners()).singleElement().satisfies(winner -> {
@@ -336,22 +336,23 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
         var winners = List.of(fragment.toByteArray());
         var auth = original.task().authority();
         byte[] output = original.task().logicalOutput();
+        long baseVersion = original.task().source().version();
         String fingerprint = WriteCommitFingerprint.compute(new WriteCommitFingerprint.Intent(execution,
-                "tenant", "lake", "db.docs", "INSERT", 0, output, "alice", auth, null), winners);
+                "tenant", "lake", "db.docs", "INSERT", baseVersion, output, "alice", auth, null), winners);
         var intent = new WriteCommitEntry(execution, "lake", "db.docs", WriteCommitState.PENDING,
-                System.currentTimeMillis(), winners, "INSERT", fingerprint, "tenant", "alice", auth, 0,
+                System.currentTimeMillis(), winners, "INSERT", fingerprint, "tenant", "alice", auth, baseVersion,
                 output, fingerprint, owner.getOwnerId(), owner.getOwnerIncarnation(), owner.getFencingToken(),
                 null, null, null);
         var commitJournal = new JdbcWriteCommitJournal(db);
         assertThat(commitJournal.recordIntent(intent)).isEqualTo(WriteCommitState.PENDING);
         assertThat(commitJournal.tryBeginPublication(intent, owner.getFencingToken())).isTrue();
-        var context = new DistributedWriteCommitContext(execution, "tenant", 0, output, fingerprint,
+        var context = new DistributedWriteCommitContext(execution, "tenant", baseVersion, output, fingerprint,
                 "alice", auth, null, null);
         var reservation = original.catalog().reserve(original.task().source(), winners, context);
         var elected = original.catalog().reopenOrdinaryPublication(reservation);
         assertThat(elected.reservation().exactRevisionScopeSha256())
                 .isEqualTo(original.location().revisionScopeSha256());
-        assertThat(elected.rows()).isEqualTo(fragment.getRowsWritten());
+        assertThat(elected.rows()).isEqualTo(Math.addExact(original.task().source().rows(), fragment.getRowsWritten()));
         assertThat(elected.timestampMs()).isEqualTo(intent.timestampMs());
         assertThat(elected.winners()).singleElement().satisfies(winner -> {
             assertThat(winner.attempt()).isEqualTo(attempt);
@@ -413,7 +414,11 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
                         .setTaskAttempt(fragment.getTaskAttempt()).setCommitMetadata(fragment.toByteString())
                         .setSha256(ProtocolChecksums.sha256(fragment.toByteArray())));
         try {
-            requestBuilder.setOutputBinding(WriteOutputBinding.parseFrom(original.task().logicalOutput()));
+            var logical = WriteOutputBinding.parseFrom(original.task().logicalOutput());
+            requestBuilder.setOutputBinding(logical);
+            if (logical.getLance().hasBaseSnapshot()) {
+                requestBuilder.getReservationBuilder().setBaseSnapshot(logical.getLance().getBaseSnapshot());
+            }
         } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
             throw new IllegalStateException("Malformed original fixture binding", malformed);
         }
@@ -515,6 +520,50 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
         // Isolated original managed metadata fixture. Public OSS definition CREATE remains unqualified.
         provisionDefinition(db, deployment, output.nativeDatasetFileSource().orElseThrow());
         registerTable(db, deployment, tableId, root);
+        registerWorker(db, worker);
+        return issueOriginal(db, descriptor, deployment, catalog, output, owner, worker, plan, nativeMemory, endpoint,
+                finalStorage);
+    }
+
+    /** A new genuine issue/owner over the same durable accepted ordinary table. */
+    static Original appendOriginal(DataSource db, Original prior,
+            org.pangrova.connector.api.metadata.AcceptedSourceSnapshot accepted, Worker worker,
+            io.substrait.proto.Plan plan, long nativeMemory,
+            org.pangrova.coordinator.metadata.OrdinaryPublicationStorage finalStorage) throws Exception {
+        if (!prior.worker().equals(worker)) throw new IllegalArgumentException("Original Worker process differs");
+        var descriptor = prior.descriptor();
+        var deployment = prior.catalog().deployment();
+        var execution = UUID.randomUUID().toString();
+        var owner = new JdbcExecutionAnchorStore(db).tryAcquire(execution, "coordinator", "instance",
+                Duration.ofMinutes(10)).orElseThrow();
+        var catalog = new JdbcManagedSourceCatalog(db, deployment, ignored -> owner,
+                new JdbcExecutionTransactionFence(), new JdbcCurrentModelAuthority(),
+                new PostgresTableControlWriteAuthority(new MetadataTableControlPolicyProjections()));
+        var previous = prior.output().table();
+        var current = catalog.load(prior.task().source().key()).orElseThrow();
+        var reopened = catalog.reopenOrdinaryAppendBase(current);
+        var binding = org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory.from(descriptor);
+        assertThat(org.pangrova.protocol.source.SourceSnapshotCodec.encode(reopened.snapshot().reference(), binding))
+                .isEqualTo(org.pangrova.protocol.source.SourceSnapshotCodec.encode(accepted, binding));
+        var base = new LanceTableHandle(previous.catalog(), previous.tenantId(), previous.table(), previous.tableId(),
+                previous.datasetUri(), previous.columns(), previous.properties(), current.schemaSha256(),
+                current.version(), current.revision(), current.rows());
+        String writeId = UUID.randomUUID().toString();
+        var output = new LanceOutputHandle(base, new NativeWriteAllocation(base.datasetUri(), NativeWriteOperation.APPEND,
+                base.version(), base.schemaFence(), writeId, "_pangrova/write-staging/" + writeId,
+                UUID.randomUUID().toString(), List.of("id")), "INSERT", reopened.snapshot().reference(), null,
+                reopened.manifest().revision());
+        assertThat(output.nativeDatasetFileSource().orElseThrow().payload()).containsExactly(current.payload());
+        return issueOriginal(db, descriptor, deployment, catalog, output, owner, worker, plan, nativeMemory,
+                descriptor.properties().get("native.storage.oss.endpoint"), finalStorage);
+    }
+
+    private static Original issueOriginal(DataSource db, CatalogDescriptor descriptor,
+            SourceCatalogDeployment deployment, JdbcManagedSourceCatalog catalog, LanceOutputHandle output,
+            ExecutionAnchor owner, Worker worker, io.substrait.proto.Plan plan, long nativeMemory, String endpoint,
+            org.pangrova.coordinator.metadata.OrdinaryPublicationStorage finalStorage) throws Exception {
+        String execution = owner.executionId();
+        String root = output.table().datasetUri();
         var logical = ConnectorWriteBindingFactory.create(new ConnectorCatalogHandle(descriptor, codecConnector()),
                 output);
         var declaration = WriteDeclarationSnapshot.capture(TARGET, new ConnectorTableMetadata(TABLE, List.of("id"),
@@ -529,7 +578,6 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
                 "UTC", null, Map.of(), "tenant", null, execution));
         tracker.registerWriteContext(execution, "lake", output, session, logical.toByteArray(), authorization,
                 new WriteAllocationIntent("INSERT", Map.of()), null, null);
-        registerWorker(db, worker);
         var task = task(logical, owner, worker, plan.toByteString(), nativeMemory);
         var original = tracker.originalOrdinaryFile(task);
         issue(db, owner, worker, LanceOrdinaryFileAuthority.Issued.require(original));
@@ -635,7 +683,7 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
 
     private static TaskRequest task(WriteOutputBinding original, ExecutionAnchor owner, Worker worker,
             com.google.protobuf.ByteString plan, long nativeMemory) {
-        var id = TaskAttemptId.newBuilder().setQueryOrJobId(owner.executionId()).setTaskId("ordinary-task")
+        var id = TaskAttemptId.newBuilder().setQueryOrJobId(owner.executionId()).setTaskId("ordinary-task-" + owner.executionId())
                 .setPlanEpoch(1).setControlEpoch(1).setFencingToken(owner.fencingToken())
                 .setWorkerExecutionIdentity(worker.identity())
                 .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId(owner.ownerId())
@@ -647,7 +695,9 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
                 .setSecurity(SecurityContext.newBuilder().setTenantId("tenant").setPrincipal("alice"))
                 .setResourceGrant(StageResourceGrant.newBuilder().setGrantId("original-ordinary").setCpuSlots(1)
                         .setNativeMemoryBytes(nativeMemory).setSpillBytes(64 * MIB)
-                        .setObjectStoreReadBytes(65 * MIB).setObjectStoreWriteBytes(65 * MIB))
+                        .setObjectStoreReadBytes(Math.addExact(65 * MIB,
+                                original.getLance().getOrdinaryFile().getBaseManifest().getRevision().getSizeBytes()))
+                        .setObjectStoreWriteBytes(65 * MIB))
                 .setExecutionOptions(TaskExecutionOptions.newBuilder().setWrite(WriteTaskOptions.newBuilder()
                         .setTargetTable(TARGET.toString()).setWriteMode("INSERT")
                         .setFileFormat(org.pangrova.protocol.v2.FileFormat.FILE_FORMAT_LANCE)
@@ -658,8 +708,8 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
             LanceOrdinaryFileAuthority.Issued issued) {
         var config = new StateJournalConfig("JDBC", "", 50, 20, 24, 50000);
         try (var journal = new JdbcQueryStateJournal(db, config)) {
-            var acceptance = QueryAcceptance.pending(new QueryAcceptanceRequest("alice", "a".repeat(64),
-                    "b".repeat(64)), owner.executionId(), QueryAcceptance.DEFAULT_RETENTION_MS);
+            var acceptance = QueryAcceptance.pending(new QueryAcceptanceRequest("alice", Sha256Digests.sha256Hex(
+                    owner.executionId().getBytes(java.nio.charset.StandardCharsets.UTF_8)), "b".repeat(64)), owner.executionId(), QueryAcceptance.DEFAULT_RETENTION_MS);
             journal.acceptFencedQuerySync(new QueryStateEvent(JournalEventContext.create(System.currentTimeMillis(),
                     owner.ownerId()), owner.executionId(), "INSERT ordinary", "{}", "QUEUED", null, acceptance), owner);
             var event = new TaskStateEvent(JournalEventContext.create(System.currentTimeMillis(), owner.ownerId()),

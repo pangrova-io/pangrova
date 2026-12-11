@@ -36,10 +36,12 @@ final class LanceCommitFragments {
         if (output.nativeOriginalArrowInputAllocation().isPresent()) {
             return validateOriginalInput(output, binding, fragments, context);
         }
-        boolean ordinaryInitial = binding.hasOrdinaryFile() && binding.getDatasetUri().startsWith("oss://")
-                && binding.getOperation() == org.pangrova.protocol.v2.LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE
-                && binding.getExpectedReadVersion() == 0 && !binding.hasBaseSnapshot();
-        if (ordinaryInitial && fragments.size() > org.pangrova.protocol.catalog.LanceOrdinaryPublication.MAX_WINNERS) {
+        boolean ordinary = binding.hasOrdinaryFile() && output.nativeDatasetFileLimits().isPresent();
+        if (ordinary && !binding.getOrdinaryFile().equals(org.pangrova.protocol.write.LanceOrdinaryFilePlan.template(
+                output.nativeDatasetFileLimits().orElseThrow(), binding, output.nativeDatasetFileBaseRevision()))) {
+            throw new IllegalArgumentException("Original ordinary winner differs from its exact output allocation");
+        }
+        if (ordinary && fragments.size() > org.pangrova.protocol.catalog.LanceOrdinaryPublication.MAX_WINNERS) {
             throw new IllegalArgumentException("Ordinary original winner cohort exceeds its bounded metadata contract");
         }
         Set<String> workUnits = new HashSet<>();
@@ -49,7 +51,7 @@ final class LanceCommitFragments {
                 throw new IllegalArgumentException("Lance fragment exceeds metadata size limit");
             }
             LanceWriteFragment fragment = parse(bytes);
-            validateFragment(output, fragment, context, binding, ordinaryInitial);
+            validateFragment(output, fragment, context, binding, ordinary);
             var attempt = fragment.getTaskAttempt();
             if (!workUnits.add(attempt.getStageId() + ":" + attempt.getPartitionId())) {
                 throw new IllegalArgumentException("Lance winner fragments repeat a logical work unit");
@@ -126,11 +128,11 @@ final class LanceCommitFragments {
     }
 
     private static void validateFragment(LanceOutputHandle output, LanceWriteFragment fragment,
-            DistributedWriteCommitContext context, LanceWriteBinding binding, boolean ordinaryInitial) {
+            DistributedWriteCommitContext context, LanceWriteBinding binding, boolean ordinary) {
         var allocation = output.allocation();
         validateAllocation(allocation, fragment);
         validateReferenceIdentity(allocation, fragment, context);
-        validateReferenceLocation(allocation, fragment, binding, ordinaryInitial);
+        validateReferenceLocation(allocation, fragment, binding, ordinary);
     }
 
     private static void validateAllocation(NativeWriteAllocation allocation, LanceWriteFragment fragment) {
@@ -158,9 +160,9 @@ final class LanceCommitFragments {
     }
 
     private static void validateReferenceLocation(NativeWriteAllocation allocation, LanceWriteFragment fragment,
-            LanceWriteBinding binding, boolean ordinaryInitial) {
+            LanceWriteBinding binding, boolean ordinary) {
         LanceTransactionReference reference = fragment.getTransaction();
-        if (ordinaryInitial) {
+        if (ordinary) {
             validateOrdinaryReference(binding, fragment, reference);
         } else {
             SourceWinnerWireShape.requireLegacy(reference);
@@ -187,12 +189,12 @@ final class LanceCommitFragments {
         if (!reference.hasExactRevision() || !reference.getS3VersionId().isEmpty()
                 || !reference.getUnknownFields().asMap().isEmpty() || fragment.getRowsWritten() <= 0
                 || reference.getSizeBytes() > binding.getOrdinaryFile().getMaximumTransactionBytes()) {
-            throw new IllegalArgumentException("Ordinary initial winner requires its exact original typed receipt");
+            throw new IllegalArgumentException("Ordinary winner requires its exact original typed receipt");
         }
         var revision = org.pangrova.protocol.storage.ObjectRevisionCodec.decode(reference.getExactRevision());
         if (revision.provider() != org.pangrova.common.enums.StorageType.OSS
                 || revision.sizeBytes() != reference.getSizeBytes()) {
-            throw new IllegalArgumentException("Ordinary initial winner differs from its original provider version");
+            throw new IllegalArgumentException("Ordinary winner differs from its original provider version");
         }
         new org.pangrova.connector.api.metadata.SourceWinnerReceipt(reference.getRelativeObjectKey(), revision,
                 HexFormat.of().formatHex(reference.getSha256().getDigest().toByteArray()))

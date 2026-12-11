@@ -1,6 +1,11 @@
 package org.pangrova.protocol.write;
 
 import org.pangrova.common.file.StorageObjectScope;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.protocol.storage.ObjectRevisionCodec;
+import org.pangrova.protocol.source.SourceSnapshotCodec;
+import org.pangrova.protocol.v2.LanceReadObjectReceipt;
 import org.pangrova.connector.api.metadata.NativeDatasetFileLimits;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.execution.api.ownership.PhysicalWriteIssuance;
@@ -13,6 +18,7 @@ import org.pangrova.protocol.v2.TaskRequest;
 
 import java.util.Objects;
 import java.util.HexFormat;
+import java.util.Optional;
 
 /** Original ordinary managed Dataset allocation. No storage or task admission authority. */
 public final class LanceOrdinaryFilePlan {
@@ -27,6 +33,46 @@ public final class LanceOrdinaryFilePlan {
         return OrdinaryDatasetFileIssuance.newBuilder().setMaximumFileBytes(limits.maximumFileBytes())
                 .setMaximumTransactionBytes(limits.maximumTransactionBytes())
                 .setWriterCacheBytes(limits.writerCacheBytes()).build();
+    }
+
+    /** Original logical APPEND includes one exact accepted manifest receipt, not credentials. */
+    public static OrdinaryDatasetFileIssuance template(NativeDatasetFileLimits limits, LanceWriteBinding binding,
+            Optional<ExactObjectRevision> baseRevision) {
+        var file = template(limits).toBuilder();
+        if (baseRevision.isPresent()) {
+            var accepted = binding.getBaseSnapshot();
+            file.setBaseManifest(LanceReadObjectReceipt.newBuilder().setRelativePath(accepted.getManifestRelativePath())
+                    .setRevision(ObjectRevisionCodec.encode(baseRevision.orElseThrow()))
+                    .setContentSha256(accepted.getManifestSha256()));
+        }
+        requireBaseManifest(binding, file.build());
+        return file.build();
+    }
+
+    private static void requireBaseManifest(LanceWriteBinding binding, OrdinaryDatasetFileIssuance file) {
+        if (binding.getOperation() == LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE) {
+            if (file.hasBaseManifest() || binding.hasBaseSnapshot()) {
+                throw new IllegalArgumentException("Original CREATE cannot carry an APPEND manifest");
+            }
+            return;
+        }
+        if (binding.getOperation() != LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND
+                || !binding.hasBaseSnapshot() || !file.hasBaseManifest()) {
+            throw new IllegalArgumentException("Ordinary APPEND requires its exact original accepted manifest");
+        }
+        var accepted = SourceSnapshotCodec.decode(binding.getBaseSnapshot(), binding.getCatalog());
+        var manifest = file.getBaseManifest();
+        var receipt = ObjectRevisionCodec.decode(manifest.getRevision());
+        if (!manifest.getUnknownFields().asMap().isEmpty() || !manifest.hasRevision()
+                || !manifest.getRelativePath().equals(accepted.manifestRelativePath())
+                || !manifest.getContentSha256().equals(binding.getBaseSnapshot().getManifestSha256())
+                || receipt.provider() != StorageType.OSS || receipt.sizeBytes() != accepted.manifestSize()
+                || receipt.sizeBytes() > 8L * 1024 * 1024
+                || !receipt.scopeSha256().equals(accepted.exactRevisionScopeSha256())
+                || !("/" + receipt.objectKey()).equals(java.net.URI.create(
+                        accepted.datasetUri() + "/" + accepted.manifestRelativePath()).getRawPath())) {
+            throw new IllegalArgumentException("Ordinary APPEND manifest differs from its exact accepted base");
+        }
     }
 
     /** The original fenced attempt assigns the unique file; template limits cannot be enlarged. */
@@ -93,6 +139,7 @@ public final class LanceOrdinaryFilePlan {
             throw new IllegalArgumentException("Ordinary Dataset file requires its original connector allocation");
         }
         requireOutput(lance);
+        requireBaseManifest(lance, file);
         requireLimits(file);
         requireGrant(request, file);
     }
@@ -122,9 +169,12 @@ public final class LanceOrdinaryFilePlan {
     private static void requireGrant(TaskRequest request, OrdinaryDatasetFileIssuance file) {
         var grant = request.getResourceGrant();
         long total = Math.addExact(file.getMaximumFileBytes(), file.getMaximumTransactionBytes());
+        long baseBytes = file.hasBaseManifest() ? file.getBaseManifest().getRevision().getSizeBytes() : 0;
+        long read = Math.addExact(total, baseBytes);
+        long localMemory = Math.addExact(file.getWriterCacheBytes(), Math.multiplyExact(2L, baseBytes));
         if (grant.getSpillBytes() < file.getMaximumFileBytes()
-                || grant.getNativeMemoryBytes() < file.getWriterCacheBytes()
-                || grant.getObjectStoreReadBytes() < total || grant.getObjectStoreWriteBytes() < total) {
+                || grant.getNativeMemoryBytes() < localMemory
+                || grant.getObjectStoreReadBytes() < read || grant.getObjectStoreWriteBytes() < total) {
             throw new IllegalArgumentException("Ordinary Dataset file exceeds its existing task resource grant");
         }
     }

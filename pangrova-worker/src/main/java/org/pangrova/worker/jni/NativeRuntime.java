@@ -332,7 +332,8 @@ public final class NativeRuntime {
                 rows[index] = winner.getRows();
             }
             byte[][] candidate = nativePrepareOrdinaryInitialCandidate0(requestBytes, storage,
-                    data, transaction, attempts, rows, confirmed.publication().timestampMs());
+                    data, transaction, attempts, rows, confirmed.publication().timestampMs(),
+                    confirmed.publication().rows());
             if (candidate == null || candidate.length != 2) {
                 throw new IllegalStateException("Original SDK returned no joined candidate");
             }
@@ -344,7 +345,8 @@ public final class NativeRuntime {
     }
 
     private static native byte[][] nativePrepareOrdinaryInitialCandidate0(byte[] request, byte[] storage,
-            byte[][] data, byte[][] transaction, byte[][] attempts, long[] rows, long timestampMs);
+            byte[][] data, byte[][] transaction, byte[][] attempts, long[] rows, long timestampMs,
+            long expectedTotalRows);
 
     private static native long nativeCreateTaskExecutor0(byte[] taskRequestProto);
     private static native long nativeCreateTaskExecutorWithTrace0(byte[] taskRequestProto, String traceId);

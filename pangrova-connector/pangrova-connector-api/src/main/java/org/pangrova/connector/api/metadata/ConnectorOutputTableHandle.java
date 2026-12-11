@@ -1,6 +1,7 @@
 package org.pangrova.connector.api.metadata;
 
 import org.pangrova.common.api.annotation.Experimental;
+import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 
 import java.util.Optional;
@@ -65,6 +66,11 @@ public interface ConnectorOutputTableHandle {
 
     /** Opt-in to one bounded ordinary file, distinct from the private original-input producer. */
     default Optional<NativeDatasetFileLimits> nativeDatasetFileLimits() {
+        return Optional.empty();
+    }
+
+    /** Exact accepted manifest version for an original ordinary APPEND, never a new storage authority. */
+    default Optional<ExactObjectRevision> nativeDatasetFileBaseRevision() {
         return Optional.empty();
     }
 

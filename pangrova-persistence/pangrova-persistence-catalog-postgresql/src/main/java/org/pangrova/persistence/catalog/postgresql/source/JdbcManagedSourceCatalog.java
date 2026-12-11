@@ -186,6 +186,13 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         }
         guard.requireOrdinaryFileAuthority(c, issued);
         requireBase(head(c, source.key(), false), source);
+        if (source.version() > 0) {
+            var accepted = exactSnapshot(c, source, true);
+            var manifest = JdbcSourceExactClosures.accepted(c, accepted.reference()).orElseThrow().manifest();
+            if (!issued.baseManifest().equals(Optional.of(manifest))) {
+                throw new IllegalArgumentException("Ordinary APPEND differs from the original accepted manifest");
+            }
+        }
         var location = JdbcSourceNamespace.projectManagedOssWriteLocation(c, deployment,
                 source.key().tenant(), source.datasetUri());
         return JdbcLanceOrdinaryFileSlots.requireActive(c, issued,
@@ -1717,7 +1724,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                 JdbcSourceNamespace.requireCurrent(connection, deployment, base.datasetUri());
             }
             var baseSnapshot = base.version() == 0 ? Optional.<AcceptedSourceSnapshot>empty()
-                : Optional.of(exactSnapshot(connection, base).reference());
+                : Optional.of(exactSnapshot(connection, base, JdbcLanceOrdinaryWinners.ordinary(intent)).reference());
             var authority = JdbcSourceRevisionReceipts.findAuthority(connection, context.commitFingerprint());
             var originalAuthority = authority.orElse(null);
             if (originalAuthority == null) {
@@ -1745,6 +1752,20 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             }
             requireExecutionOwner(connection, expected);
             return original;
+        });
+    }
+
+    @Override
+    public LanceOrdinaryFileAuthority.AppendBase reopenOrdinaryAppendBase(SourceTableState original) {
+        if (!original.datasetUri().startsWith("oss://") || original.version() <= 0) {
+            throw new IllegalArgumentException("Ordinary APPEND requires its original accepted OSS head");
+        }
+        return transaction(connection -> {
+            guard.requireCatalog(connection, original.key().tenant());
+            requireBase(head(connection, original.key(), false), original);
+            var accepted = exactSnapshot(connection, original, true);
+            var closure = JdbcSourceExactClosures.accepted(connection, accepted.reference()).orElseThrow();
+            return new LanceOrdinaryFileAuthority.AppendBase(accepted, closure.manifest());
         });
     }
 
@@ -1809,7 +1830,9 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         var authority = JdbcSourceRevisionReceipts.requireAuthority(c, original.fingerprint());
         var reservation = new SourcePublicationReservation(base, original.executionId(),
                 original.fingerprint(), "_pangrova/prepared/" + original.fingerprint()
-                    + ".manifest", Optional.empty(), authority.scope(), authority.protocol());
+                    + ".manifest", base.version() == 0 ? Optional.empty()
+                            : Optional.of(exactSnapshot(c, base, true).reference()),
+                authority.scope(), authority.protocol());
         requireReservationIntent(reservation, intent);
         requireProvenanceOwner(intent, expected);
         guard.requireWriteAuthority(c, intent);
@@ -2163,7 +2186,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             throw new SecurityException("Exact closure belongs to another catalog deployment");
         }
         guard.requireCatalog(connection, reference.tenant());
-        if (reference.datasetUri().startsWith("oss://") && reference.version() == 1
+        if (reference.datasetUri().startsWith("oss://") && reference.version() > 0
                 && !reference.exactRevisionScopeSha256().isEmpty()) {
             // The private ordinary accepted closure uses the actual original managed OSS write scope.
             JdbcLanceOrdinaryFinalSlots.requireSealed(connection, reference);
@@ -2402,7 +2425,8 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                 throw new IllegalStateException("Published source intent cannot be aborted");
             }
             if (reservation.base().version() > 0) {
-                var acceptedBase = exactSnapshot(connection, reservation.base()).reference();
+                var acceptedBase = exactSnapshot(connection, reservation.base(),
+                        JdbcLanceOrdinaryWinners.ordinary(intent)).reference();
                 if (!sameReference(acceptedBase, reservation.baseSnapshot().orElseThrow())) {
                     throw new IllegalArgumentException("Abort accepted base differs from historical membership");
                 }
@@ -2444,6 +2468,11 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     }
 
     private SourceSnapshot exactSnapshot(Connection connection, SourceTableState selector) throws SQLException {
+        return exactSnapshot(connection, selector, false);
+    }
+
+    private SourceSnapshot exactSnapshot(Connection connection, SourceTableState selector, boolean originalOrdinary)
+            throws SQLException {
         try (var statement = connection.prepareStatement("SELECT * FROM managed_source_publications WHERE "
             + "catalog_name=? AND catalog_incarnation=? AND tenant_id=? AND table_id=? "
             + "AND published_version=? AND state='ACCEPTED'")) {
@@ -2453,7 +2482,11 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             try (var result = statement.executeQuery()) {
                 if (!result.next()) throw new IllegalStateException("Exact accepted source membership is absent");
                 var snapshot = mapSnapshot(result);
-                requireSnapshotScope(connection, snapshot);
+                if (originalOrdinary) {
+                    requireExactClosureRead(connection, snapshot.reference());
+                } else {
+                    requireSnapshotScope(connection, snapshot);
+                }
                 return snapshot;
             }
         }

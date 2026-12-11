@@ -764,12 +764,15 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         throw new IllegalStateException("SDK object registration exceeds its admitted page bound");
     }
 
-    /** Ordinary initial metadata uses the original terminal elected writer and separately verified final owner. */
+    /** Ordinary metadata uses the original terminal elected writer and separately verified final owner. */
     private NativeWritePreparation prepareOrdinaryInitial(PrepareDistributedWriteRequest request,
             SourcePublicationReservation reservation, DistributedWriteCommitContext context, long deadline) {
+        var binding = request.getOutputBinding().getLance();
         if (!(sourceCatalog instanceof org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority ordinary)
-                || reservation.base().version() != 0 || reservation.baseSnapshot().isPresent()) {
-            throw new IllegalStateException("Original ordinary initial source authority is not installed");
+                || (reservation.base().version() == 0) != reservation.baseSnapshot().isEmpty()
+                || binding.getExpectedReadVersion() != reservation.base().version()
+                || binding.getOrdinaryFile().hasBaseManifest() != reservation.baseSnapshot().isPresent()) {
+            throw new IllegalStateException("Original ordinary source authority is not installed");
         }
         var retained = ordinary.preparedOrdinaryPublication(reservation);
         if (retained.isPresent()) return new NativeWritePreparation(NativeWritePreparationOutcome.PREPARED, retained);

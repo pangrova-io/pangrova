@@ -153,7 +153,7 @@ int main(int argc, char** argv) {
         std::chrono::system_clock::now().time_since_epoch()).count() + 60000;
     const LanceCOrdinaryFileOptions ordinary_options{ordinary.data(), ordinary.size(),
         attempt_bytes.data(), attempt_bytes.size(), spill.c_str(), 1u << 20u,
-        1u << 20u, 2u << 20u, 2u << 20u, static_cast<uint64_t>(deadline)};
+        1u << 20u, 2u << 20u, 2u << 20u, static_cast<uint64_t>(deadline), nullptr, 0};
     pangrova::lance::LanceOrdinaryFileStage ordinary_stage(ordinary_options, schema);
     std::atomic<unsigned> ordinary_arrays_released{0};
     auto ordinary_array = make_rows(ordinary_arrays_released);

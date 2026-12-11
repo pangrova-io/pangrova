@@ -358,6 +358,8 @@ message OrdinaryDatasetFileIssuance {
   uint64 writer_cache_bytes = 3;
   TaskAttemptId task_attempt = 4;
   string data_uri = 5;
+  // For APPEND only: the original accepted exact manifest, independently reopened.
+  LanceReadObjectReceipt base_manifest = 6;
 }
 
 // Private original Arrow producer allocation. The ordinary LanceWriteBinding

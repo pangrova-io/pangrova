@@ -6,6 +6,8 @@ import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.rest.task.OrdinaryPublicationWire;
+import org.pangrova.protocol.source.SourceSnapshotCodec;
+import org.pangrova.protocol.v2.AcceptedSourceSnapshotRef;
 import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
 import org.pangrova.protocol.v2.LanceWriteFragment;
 import org.pangrova.protocol.v2.PrepareDistributedWriteRequest;
@@ -90,8 +92,14 @@ public final class LanceOrdinaryPreparationRequest {
             throw new SecurityException("Ordinary preparation differs from its original pending write and owner");
         }
         WorkerExecutionIdentity.from(request.getOrdinaryTargetWorker());
+        var expectedBase = reservation.baseSnapshot().map(value -> SourceSnapshotCodec.encode(value,
+                output.getLance().getCatalog())).orElse(AcceptedSourceSnapshotRef.getDefaultInstance());
         if (!selected.getTenantId().equals(base.key().tenant()) || !selected.getTableId().equals(base.tableId())
-                || selected.getTableGeneration() != base.generation() || selected.hasBaseSnapshot()
+                || selected.getTableGeneration() != base.generation()
+                || selected.hasBaseSnapshot() != reservation.baseSnapshot().isPresent()
+                || output.getLance().hasBaseSnapshot() != selected.hasBaseSnapshot()
+                || !selected.getBaseSnapshot().equals(expectedBase)
+                || !output.getLance().getBaseSnapshot().equals(expectedBase)
                 || !selected.getManifestRelativePath().equals(reservation.manifestRelativePath())
                 || !HexFormat.of().formatHex(selected.getExactRevisionScopeSha256().toByteArray())
                         .equals(reservation.exactRevisionScopeSha256())) {

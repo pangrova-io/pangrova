@@ -9,6 +9,7 @@ import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.connector.api.metadata.SourceTableState;
+import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.execution.api.ownership.PhysicalWriteIssuance;
 import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
@@ -29,6 +30,25 @@ import java.util.UUID;
 public interface LanceOrdinaryFileAuthority {
     /** Only the original host supplies its retained connector output and authority, before its Worker submits. */
     Session openOrdinaryFile(Original original);
+
+    /** Reopen the original accepted ordinary base before allocating a private APPEND. */
+    AppendBase reopenOrdinaryAppendBase(SourceTableState original);
+
+    record AppendBase(SourceSnapshot snapshot, CatalogObjectMembership.ExactReceipt manifest) {
+        public AppendBase {
+            Objects.requireNonNull(snapshot);
+            Objects.requireNonNull(manifest);
+            var ref = snapshot.reference();
+            if (!ref.datasetUri().startsWith("oss://") || ref.version() <= 0
+                    || !manifest.uri().equals(ref.datasetUri() + "/" + ref.manifestRelativePath())
+                    || manifest.revision().sizeBytes() != ref.manifestSize()
+                    || !manifest.sha256().equals(java.util.HexFormat.of().formatHex(ref.manifestSha256()))) {
+                throw new IllegalArgumentException("Ordinary APPEND differs from the original accepted base");
+            }
+            manifest.toMembershipReceipt(new CatalogObjectMembership.Scope(
+                    ref.exactRevisionScopeSha256(), ref.datasetUri()));
+        }
+    }
 
     /** Reopen the original elected terminal cohort; this neither creates slots nor publishes the source. */
     LanceOrdinaryPublication reopenOrdinaryPublication(
@@ -95,6 +115,7 @@ public interface LanceOrdinaryFileAuthority {
         private final SourceTableState source;
         private final WriteAuthorizationReceipt authority;
         private final PhysicalWriteIssuance inventory;
+        private final Optional<CatalogObjectMembership.ExactReceipt> baseManifest;
 
         private Issued(TaskRequest request, SourceTableState source, WriteAuthorizationReceipt authority) {
             this.source = source;
@@ -103,8 +124,15 @@ public interface LanceOrdinaryFileAuthority {
             inventory = LanceOrdinaryFilePlan.inventory(request);
             principal = request.getSecurity().getPrincipal();
             maximumFileBytes = LanceOrdinaryFilePlan.require(request).getMaximumFileBytes();
-            catalogFingerprint = request.getExecutionOptions().getWrite().getOutputBinding().getLance()
-                    .getCatalog().getConfigurationFingerprint();
+            var lance = request.getExecutionOptions().getWrite().getOutputBinding().getLance();
+            catalogFingerprint = lance.getCatalog().getConfigurationFingerprint();
+            var base = lance.getOrdinaryFile().getBaseManifest();
+            baseManifest = lance.getOrdinaryFile().hasBaseManifest()
+                    ? Optional.of(new CatalogObjectMembership.ExactReceipt(
+                            lance.getDatasetUri() + "/" + base.getRelativePath(),
+                            org.pangrova.protocol.storage.ObjectRevisionCodec.decode(base.getRevision()),
+                            java.util.HexFormat.of().formatHex(base.getContentSha256().getDigest().toByteArray())))
+                    : Optional.empty();
             requireSource(request);
         }
 
@@ -157,6 +185,7 @@ public interface LanceOrdinaryFileAuthority {
                     && catalogFingerprint.equals(CatalogDeploymentFingerprint.checksum(declaration));
         }
 
+        public Optional<CatalogObjectMembership.ExactReceipt> baseManifest() { return baseManifest; }
         public SourceTableState source() { return source; }
         public WriteAuthorizationReceipt authority() { return authority; }
         public PhysicalWriteIssuance inventory() { return inventory; }

@@ -23,6 +23,6 @@ struct OrdinaryInitialCandidate {
 
 OrdinaryInitialCandidate prepareOrdinaryInitialCandidate(const std::string& originalRequest,
     const std::string& localStorage, std::span<const OrdinaryInitialInput> originalInputs,
-    uint64_t timestampMs);
+    uint64_t timestampMs, uint64_t expectedTotalRows);
 
 }  // namespace pangrova::resource

@@ -10,7 +10,6 @@ import org.pangrova.protocol.rest.task.TaskFileCustodyWire;
 import org.pangrova.protocol.storage.ObjectRevisionCodec;
 import org.pangrova.protocol.task.ValidatedTaskSubmission;
 import org.pangrova.protocol.v2.ExactObjectRevisionRef;
-import org.pangrova.protocol.v2.LanceWriteOperation;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.protocol.write.LanceOrdinaryFilePlan;
 import org.pangrova.worker.task.report.RemoteTaskStatusReporter;
@@ -39,9 +38,9 @@ public final class NativeOrdinaryFileCallbacks {
             RemoteTaskStatusReporter reporter) {
         original = Objects.requireNonNull(admission).submission().taskRequest();
         var bound = LanceOrdinaryFilePlan.require(original);
-        if (original.getExecutionOptions().getWrite().getOutputBinding().getLance().getOperation()
-                != LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE || localScope.size() != SHA256_BYTES) {
-            throw new IllegalArgumentException("Expected the original initial ordinary file and qualified route");
+        if (localScope.size() != SHA256_BYTES || (bound.hasBaseManifest()
+                && !localScope.equals(bound.getBaseManifest().getRevision().getScopeSha256()))) {
+            throw new IllegalArgumentException("Expected the original ordinary file and qualified exact route");
         }
         dataKey = URI.create(bound.getDataUri()).getRawPath().substring(1);
         transactionPrefix = URI.create(LanceOrdinaryFilePlan.inventory(original).ordinaryTransaction().prefix())

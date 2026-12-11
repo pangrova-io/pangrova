@@ -79,6 +79,48 @@ pub(crate) fn build_initial_snapshot(
     Ok((transaction, transaction_bytes, manifest))
 }
 
+/// Decode the official immutable accepted manifest after the host's exact OSS
+/// version read. Only the stable ordinary V2.0 append cohort is admitted.
+#[cfg(feature = "official-candidate")]
+pub(crate) async fn read_original_ordinary_base(
+    bytes: &[u8],
+    reference: &crate::canonical::pangrova::protocol::v2::AcceptedSourceSnapshotRef,
+) -> Result<Manifest> {
+    use lance_file::version::ConcreteFileVersion;
+    use object_store::{memory::InMemory, path::Path, ObjectStoreExt};
+    use sha2::{Digest, Sha256};
+    use std::sync::Arc;
+    let expected = crate::managed_reference::exact_digest32(reference.manifest_sha256.as_ref())
+        .map_err(Error::invalid_input)?;
+    let schema_fence = crate::managed_reference::exact_digest32(reference.physical_schema_sha256.as_ref())
+        .map_err(Error::invalid_input)?;
+    if bytes.is_empty() || bytes.len() > 8 * 1024 * 1024 || bytes.len() as u64 != reference.size_bytes
+        || <[u8; 32]>::from(Sha256::digest(bytes)) != expected || reference.version == 0
+        || !reference.dataset_uri.starts_with("oss://") || reference.exact_revision_scope_sha256.len() != 32
+        || reference.naming_scheme != "V2" || reference.membership_id.len() != 64 {
+        return Err(invalid("Original APPEND manifest differs from its exact accepted bytes"));
+    }
+    let path = Path::from("accepted.manifest");
+    let storage = Arc::new(InMemory::new());
+    storage.put(&path, bytes.to_vec().into()).await?;
+    let sdk = crate::storage_sdk::scoped_lance_store(storage);
+    let original = lance_table::io::manifest::read_manifest(&sdk, &path, Some(reference.size_bytes)).await?;
+    let arrow = arrow_schema::Schema::from(&original.schema);
+    if original.version != reference.version || original.tag.as_ref() != Some(&reference.membership_id)
+        || crate::physical_file::legacy_digest(&arrow)? != schema_fence
+        || original.data_storage_format.lance_file_format() != ConcreteFileVersion::V2_0
+        || !original.uses_stable_row_ids() || !original.uses_non_reusable_field_ids()
+        || original.branch.is_some() || original.index_section.is_some() || !original.base_paths.is_empty()
+        || original.fragments.is_empty() || original.fragments.iter().any(|fragment| {
+            fragment.deletion_file.is_some() || !fragment.overlays.is_empty()
+                || fragment.physical_rows.is_none() || fragment.row_id_meta.is_none()
+                || fragment.files.len() != 1
+        }) {
+        return Err(invalid("Original APPEND requires its unchanged ordinary V2.0 lineage"));
+    }
+    Ok(original)
+}
+
 /// The original, independently selected DATA and TRANSACTION objects. The
 /// caller supplies the exact immutable handles from its joined storage owner,
 /// not a latest lookup. This is only SDK input metadata, not an authority.
@@ -93,7 +135,7 @@ pub(crate) struct OriginalInitialWinner {
 }
 
 #[cfg(feature = "official-candidate")]
-async fn read_original_initial_transaction(winner: &OriginalInitialWinner, max_bytes: u64)
+async fn read_original_transaction(winner: &OriginalInitialWinner, max_bytes: u64, read_version: u64)
         -> Result<Transaction> {
     use futures::TryStreamExt;
     use sha2::{Digest, Sha256};
@@ -114,7 +156,7 @@ async fn read_original_initial_transaction(winner: &OriginalInitialWinner, max_b
     let message = pb::Transaction::decode(bytes.as_slice())
         .map_err(|error| Error::invalid_input(error.to_string()))?;
     let transaction = Transaction::try_from(message)?;
-    if transaction.read_version != 0 || winner.expected_uuid.is_nil()
+    if transaction.read_version != read_version || winner.expected_uuid.is_nil()
         || transaction.uuid != winner.expected_uuid.hyphenated().to_string() || transaction.tag.is_some()
     {
         return Err(invalid("Original initial transaction identity differs from its elected attempt"));
@@ -202,7 +244,7 @@ pub(crate) async fn prepare_initial_from_original_winners(
         if retained_transaction_bytes > metadata_budget {
             return Err(invalid("Original initial transactions exceed the original metadata budget"));
         }
-        let original = read_original_initial_transaction(winner, metadata_budget).await?;
+        let original = read_original_transaction(winner, metadata_budget, 0).await?;
         validate_operation(None, &original.operation)?;
         let Operation::Overwrite { fragments: original_files, schema: original_schema,
             config_upsert_values: None, initial_bases: None } = original.operation
@@ -241,6 +283,58 @@ pub(crate) async fn prepare_initial_from_original_winners(
         #[cfg(feature = "qualification")]
         files: Vec::new(),
     })
+}
+
+/// Official APPEND aggregation of the actual independently reopened elected
+/// DATA+TRANSACTION versions. The base supplies every existing field/row ID.
+#[cfg(feature = "official-candidate")]
+pub(crate) async fn prepare_append_from_original_winners(
+    root: &object_store::path::Path,
+    base: &Manifest,
+    source_manifest_sha256: [u8; 32],
+    base_manifest_bytes: u64,
+    winners: &[OriginalInitialWinner],
+    schema_fence: [u8; 32],
+    intent_id: &str,
+    transaction_id: Uuid,
+    timestamp_nanos: u128,
+    metadata_budget: u64,
+) -> Result<(PreparedSnapshotChange, u64)> {
+    if winners.is_empty() || winners.len() > 256 || metadata_budget == 0 || metadata_budget > 8 * 1024 * 1024 {
+        return Err(invalid("Original APPEND exceeds its bounded metadata grant"));
+    }
+    let mut fragments = Vec::with_capacity(winners.len());
+    let mut retained = base_manifest_bytes;
+    let mut rows = 0u64;
+    for winner in winners {
+        retained = retained.checked_add(winner.transaction.size())
+            .ok_or_else(|| invalid("Original APPEND metadata extent overflow"))?;
+        if retained > metadata_budget {
+            return Err(invalid("Original APPEND metadata exceeds its admitted extent"));
+        }
+        let transaction = read_original_transaction(winner, metadata_budget, base.version).await?;
+        validate_operation(Some(base), &transaction.operation)?;
+        let Operation::Append { fragments: original_files } = transaction.operation else {
+            return Err(invalid("Original APPEND winner is not its official one-file append"));
+        };
+        if original_files.len() != 1 {
+            return Err(invalid("Original APPEND winner must own exactly one ordinary DATA file"));
+        }
+        require_original_initial_data(root, winner, &base.schema, &original_files[0], schema_fence,
+            metadata_budget).await?;
+        rows = rows.checked_add(winner.rows).ok_or_else(|| invalid("Original APPEND row count overflow"))?;
+        fragments.extend(original_files);
+    }
+    let base_rows = base.fragments.iter().try_fold(0u64, |total, fragment| {
+        let count = fragment.physical_rows.ok_or_else(|| invalid("Original APPEND lacks its base row count"))?;
+        total.checked_add(count as u64).ok_or_else(|| invalid("Original APPEND base row count overflow"))
+    })?;
+    if base_rows != base.next_row_id {
+        return Err(invalid("Original APPEND differs from its stable ordinary row domain"));
+    }
+    let candidate = prepare_append_fragments(base, source_manifest_sha256, fragments, rows,
+        intent_id, transaction_id, timestamp_nanos, metadata_budget)?;
+    Ok((candidate, base_rows.checked_add(rows).ok_or_else(|| invalid("Original APPEND total row count overflow"))?))
 }
 
 #[cfg(all(test, feature = "official-candidate"))]
@@ -320,6 +414,65 @@ mod initial_ordinary_tests {
             assert_eq!(frozen.source_manifest_sha256, [0; 32]);
             assert!(!frozen.manifest_bytes.is_empty());
             assert!(!frozen.transaction_bytes.is_empty());
+            // Reopen the actual immutable SDK output as the next accepted base.
+            // This is SDK-only lineage qualification; the Catalog CAS has its own integration test.
+            use crate::canonical::pangrova::protocol::v2::{AcceptedSourceSnapshotRef, Checksum, checksum};
+            let exact = AcceptedSourceSnapshotRef {
+                dataset_uri: "oss://bucket/original".into(), version: 1,
+                membership_id: "a".repeat(64), naming_scheme: "V2".into(),
+                manifest_sha256: Some(Checksum { algorithm: checksum::Algorithm::Sha256 as i32,
+                    digest: frozen.candidate_manifest_sha256.to_vec() }),
+                physical_schema_sha256: Some(Checksum { algorithm: checksum::Algorithm::Sha256 as i32,
+                    digest: schema_fence.to_vec() }),
+                size_bytes: frozen.manifest_bytes.len() as u64, exact_revision_scope_sha256: vec![7; 32],
+                ..Default::default()
+            };
+            let base = read_original_ordinary_base(&frozen.manifest_bytes, &exact).await.unwrap();
+            let mut writer = ModernStagedWriter::open_for_accepted_schema(&std::env::temp_dir(),
+                1024 * 1024, 64 * 1024, ConcreteFileVersion::V2_0, &base.schema).unwrap();
+            let batch = RecordBatch::try_new(arrow.clone(), vec![
+                Arc::new(Int64Array::from(vec![7, 8, 9])),
+                Arc::new(StringArray::from(vec![Some("delta"), Some("epsilon"), None])),
+            ]).unwrap();
+            writer.write(&batch).await.unwrap();
+            writer.finish().await.unwrap().unwrap();
+            let mut bytes = Vec::new();
+            writer.closed_stage().unwrap().transfer_into(&mut bytes, &mut [0; 257]).unwrap();
+            let data_sha256: [u8; 32] = Sha256::digest(&bytes).into();
+            let name = "append-attempt.lance";
+            let data_path = root.clone().join("data").join(name);
+            let fragment = writer.closed_facts().unwrap().fragment_after_readback(&base.schema,
+                ConcreteFileVersion::V2_0, name, data_sha256).unwrap();
+            store.put(&data_path, bytes.into()).await.unwrap();
+            let data = crate::exact_object::ExactObject::new(store.clone(),
+                crate::control_metadata::observe(store.as_ref(), &data_path, None).await.unwrap(),
+                64 * 1024).unwrap();
+            let expected_uuid = Uuid::new_v4();
+            let transaction = TransactionBuilder::new(1, Operation::Append { fragments: vec![fragment] })
+                .uuid(expected_uuid.hyphenated().to_string()).build();
+            let bytes = pb::Transaction::try_from(&transaction).unwrap().encode_to_vec();
+            let transaction_sha256: [u8; 32] = Sha256::digest(&bytes).into();
+            let transaction_path = root.clone().join("append-attempt.pb");
+            store.put(&transaction_path, bytes.into()).await.unwrap();
+            let transaction = crate::exact_object::ExactObject::new(store.clone(),
+                crate::control_metadata::observe(store.as_ref(), &transaction_path, None).await.unwrap(),
+                64 * 1024).unwrap();
+            writer.close_completed_stage().unwrap();
+            let appended = OriginalInitialWinner { data, transaction, data_sha256, transaction_sha256,
+                expected_uuid, rows: 3 };
+            let next_id = Uuid::new_v4();
+            let (next, total) = prepare_append_from_original_winners(&root, &base,
+                frozen.candidate_manifest_sha256, frozen.manifest_bytes.len() as u64, &[appended], schema_fence,
+                &"b".repeat(64), next_id, 1_765_000_000_001_000_000, 8 * 1024 * 1024).await.unwrap();
+            assert_eq!(total, 9);
+            assert_eq!(next.manifest.version, 2);
+            assert_eq!(next.manifest.next_row_id, 9);
+            assert_eq!(next.transaction.read_version, 1);
+            assert_eq!(next.manifest.fragments[..2], base.fragments[..]);
+            assert_eq!(next.manifest.fragments.len(), 3);
+            let actual = next.freeze_in_memory(8 * 1024 * 1024).await.unwrap();
+            assert_eq!(actual.transaction_file, format!("1-{next_id}.txn"));
+            assert_eq!(actual.source_manifest_sha256, frozen.candidate_manifest_sha256);
         });
     }
 }
@@ -834,7 +987,6 @@ pub(crate) fn prepare_append_many(
     metadata_budget: u64,
 ) -> Result<PreparedSnapshotChange> {
     use lance_file::version::ConcreteFileVersion;
-    use std::collections::HashSet;
     use crate::modern_staged_writer::MAX_ORDINARY_STAGED_FILES;
     let format = original.data_storage_format.lance_file_format();
     if !matches!(format, ConcreteFileVersion::V2_0 | ConcreteFileVersion::V2_2)
@@ -844,20 +996,41 @@ pub(crate) fn prepare_append_many(
     {
         return Err(invalid("Unqualified ordinary append base or data files"));
     }
-    let mut names = HashSet::with_capacity(files.len());
     let mut fragments = Vec::with_capacity(files.len());
     let mut rows = 0u64;
     for file in files {
         let fragment = file.fragment();
-        let path = &fragment.files[0].path;
-        if !names.insert(path.as_str()) {
-            return Err(invalid("Ordinary append data file allocations repeat"));
-        }
         let count = fragment.physical_rows
             .ok_or_else(|| invalid("Closed append stage lacks a physical row count"))?;
         rows = rows.checked_add(count as u64)
             .ok_or_else(|| invalid("Ordinary append row count overflow"))?;
         fragments.push(fragment.clone());
+    }
+    let mut candidate = prepare_append_fragments(original, source_manifest_sha256, fragments, rows,
+        intent_id, transaction_id, timestamp_nanos, metadata_budget)?;
+    candidate.files = files.to_vec();
+    Ok(candidate)
+}
+
+/// Shared official append lineage invariant, independent of how the host
+/// reopened the verified physical files.
+#[cfg(any(feature = "official-candidate", all(feature = "ordinary-append", feature = "qualification")))]
+fn prepare_append_fragments(
+    original: &Manifest,
+    source_manifest_sha256: [u8; 32],
+    fragments: Vec<lance_table::format::Fragment>,
+    rows: u64,
+    intent_id: &str,
+    transaction_id: Uuid,
+    timestamp_nanos: u128,
+    metadata_budget: u64,
+) -> Result<PreparedSnapshotChange> {
+    use std::collections::HashSet;
+    let mut names = HashSet::with_capacity(fragments.len());
+    if fragments.is_empty() || fragments.iter().any(|fragment| {
+        fragment.files.len() != 1 || !names.insert(fragment.files[0].path.as_str())
+    }) {
+        return Err(invalid("Ordinary append data file allocations repeat"));
     }
     if original.fragments.iter().any(|fragment| {
         fragment.deletion_file.is_some()
@@ -868,13 +1041,13 @@ pub(crate) fn prepare_append_many(
     }
     let previous_fragment_id = original.max_fragment_id
         .ok_or_else(|| invalid("Ordinary append requires an existing fragment ID"))?;
-    let next_fragment_id = previous_fragment_id.checked_add(files.len() as u32)
+    let next_fragment_id = previous_fragment_id.checked_add(fragments.len() as u32)
         .ok_or_else(|| invalid("Ordinary append exhausted fragment IDs"))?;
     let next_row_id = original.next_row_id.checked_add(rows)
         .ok_or_else(|| invalid("Ordinary append exhausted the stable row-ID range"))?;
     let expected_fragments = original.fragments.len().checked_add(fragments.len())
         .ok_or_else(|| invalid("Ordinary append fragment count overflow"))?;
-    let mut candidate = build_ordinary_change(
+    let candidate = build_ordinary_change(
         original,
         source_manifest_sha256,
         Operation::Append { fragments: fragments.clone() },
@@ -903,6 +1076,5 @@ pub(crate) fn prepare_append_many(
     {
         return Err(invalid("Official append candidate changed inherited objects or row identity"));
     }
-    candidate.files = files.to_vec();
     Ok(candidate)
 }
