@@ -11,8 +11,8 @@ use uuid::Uuid;
 use crate::{canonical::pangrova::protocol::v2::AcceptedSourceSnapshotRef,
     managed_reference, modern_read_ffi::{ffi, runtime},
     modern_storage_ffi::{into_c_buffer, scoped_storage, LanceCBuffer, LanceCStorage},
-    realtime_event_memwal::{event_table_schema, observe_admitted_event_store, publish_admitted_events,
-        OriginalFragmentExtent},
+    realtime_event_memwal::{event_table_schema, observe_admitted_event_store, observe_admitted_event_version,
+        publish_admitted_events, OriginalFragmentExtent},
     storage::StorageContext, write_identity::parse_required_string};
 
 const MAX_REFERENCE_BYTES: usize = 1024 * 1024;
@@ -29,6 +29,8 @@ pub struct LanceCRealtimeEventOptions {
     expected_rows: u64,
     first_offset: i64,
     last_offset_exclusive: i64,
+    retained_shard_version: u64,
+    retained_writer_epoch: u64,
 }
 
 #[repr(C)]
@@ -94,7 +96,7 @@ pub unsafe extern "C" fn lance_ffi_realtime_event_store_observe(storage: *const 
 }
 
 /// Synchronously publishes one exact original partition-local staged IPC batch,
-/// then returns the positive frozen/independently reopened official SDK facts.
+/// or independently reopens the already terminal exact historical version without a writer.
 #[no_mangle]
 pub unsafe extern "C" fn lance_ffi_realtime_events_publish(storage: *const LanceCStorage,
     options: *const LanceCRealtimeEventOptions, ipc: *const u8, ipc_len: usize,
@@ -124,8 +126,14 @@ pub unsafe extern "C" fn lance_ffi_realtime_events_publish(storage: *const Lance
             first_offset: options.first_offset,
             last_offset_exclusive: options.last_offset_exclusive,
         };
-        let facts = runtime()?.block_on(publish_admitted_events(&context, &accepted, &directory,
-            Uuid::from_bytes(options.shard), batch, extent, memory_bytes))?;
+        let shard = Uuid::from_bytes(options.shard);
+        let facts = match (options.retained_shard_version, options.retained_writer_epoch) {
+            (0, 0) => runtime()?.block_on(publish_admitted_events(&context, &accepted, &directory,
+                shard, batch, extent, memory_bytes))?,
+            (version, epoch) if version > 0 && epoch > 0 => runtime()?.block_on(observe_admitted_event_version(
+                &context, &accepted, &directory, shard, batch, extent, memory_bytes, version, epoch))?,
+            _ => return Err("Retained event observation requires both original shard version and epoch".into()),
+        };
         let receipt = LanceCRealtimeEventReceipt {
             base_version: facts.base_version,
             shard_version: facts.shard_version,

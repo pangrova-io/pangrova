@@ -56,7 +56,6 @@ import javax.sql.DataSource;
 import java.io.ByteArrayInputStream;
 import java.nio.file.Path;
 import java.time.Duration;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -78,6 +77,14 @@ class JdbcRealtimeEventStageAuthorityTest {
     }
 
     static void verify(DataSource db, Path directory) throws Exception {
+        verify(db, directory, false);
+    }
+
+    static void verifyContiguous(DataSource db, Path directory) throws Exception {
+        verify(db, directory, true);
+    }
+
+    private static void verify(DataSource db, Path directory, boolean contiguous) throws Exception {
         try (var fixture = new S3VersionedMultipartFixture(directory, "bucket", "");
                 var trusted = fixture.trustInIsolatedJvm();
                 var stores = new S3ObjectStoreAccessorProvider(
@@ -86,7 +93,7 @@ class JdbcRealtimeEventStageAuthorityTest {
             var location = ObjectLocation.forRoot(AcceptedSourceSnapshot.REVISION_PROFILE, StorageType.S3, ROOT,
                     fixture.endpoint(), "us-east-1", Map.of(), Map.of("path-style-access", "true"));
             assertThat(base.exactRevisionScopeSha256()).isEqualTo(location.revisionScopeSha256());
-            var request = issue(db, base);
+            var request = issue(db, base, contiguous);
             var peer = WorkerExecutionIdentity.from(request.getAttempt().getWorkerExecutionIdentity());
             var scope = new CatalogObjectMembership.Scope(location.revisionScopeSha256(), ROOT);
             var authority = new JdbcRealtimeEventStageAuthority(db);
@@ -99,7 +106,7 @@ class JdbcRealtimeEventStageAuthorityTest {
             var fragments = new java.util.ArrayList<byte[]>();
             for (int ordinal = 0; ordinal < payloads.size(); ordinal++) {
                 byte[] payload = payloads.get(ordinal);
-                long offset = 10 + ordinal * 3;
+                long offset = 10 + ordinal * (contiguous ? 1 : 3);
                 var fragment = new RealtimeCdcEventStage.Batch(source, "orders", 0, shard,
                         offset, offset + 1, 1, payload);
                 var template = RealtimeEventStageReceipts.template(request, fragment);
@@ -140,18 +147,19 @@ class JdbcRealtimeEventStageAuthorityTest {
                 assertThat(rows.getLong(1)).isZero();
                 assertThat(rows.getLong(2)).isEqualTo(1);
             }
-            verifyOriginalPublication(db, base, request, fragments);
+            verifyOriginalPublication(db, base, request, fragments, contiguous);
         }
     }
 
     /** Uses the original durable prepared cohort, exact journal and actual previously staged provider versions. */
     private static void verifyOriginalPublication(DataSource db, AcceptedSourceSnapshot base,
-            TaskRequest request, List<byte[]> fragments) throws Exception {
+            TaskRequest request, List<byte[]> fragments, boolean contiguous) throws Exception {
         var anchor = new JdbcExecutionAnchorStore(db).current(request.getAttempt().getQueryOrJobId()).orElseThrow();
         var original = RealtimeEventTaskContract.requireTask(request);
         var receipt = authorization();
+        long second = contiguous ? 11 : 13;
         var ranges = List.of(new org.pangrova.connector.api.commit.CdcSourceCommitIdentity.OffsetRange("orders", 0, 10, 11),
-                new org.pangrova.connector.api.commit.CdcSourceCommitIdentity.OffsetRange("orders", 0, 13, 14));
+                new org.pangrova.connector.api.commit.CdcSourceCommitIdentity.OffsetRange("orders", 0, second, second + 1));
         var observed = new org.pangrova.connector.api.commit.CdcCommitEventTimeEvidence("fixture",
                 ranges.stream().map(range -> new org.pangrova.connector.api.commit.CdcCommitEventTimeEvidence.RangeEvidence(
                         range, 1, 0, 1, 1, java.util.Optional.empty(), java.util.Optional.empty())).toList());
@@ -206,15 +214,74 @@ class JdbcRealtimeEventStageAuthorityTest {
         });
         authority.requireObservation(new org.pangrova.protocol.catalog.RealtimeEventPublicationAuthority.Observation(
                 base, "writer", receipt));
-        var verified = authority.requireVerifiedStages(
-                new org.pangrova.protocol.catalog.RealtimeEventPublicationAuthority.Claim(anchor, original, context));
+        var claim = new org.pangrova.protocol.catalog.RealtimeEventPublicationAuthority.Claim(anchor, original, context);
+        var verified = authority.requireVerifiedStages(claim);
         assertThat(verified).hasSize(2);
         for (int ordinal = 0; ordinal < verified.size(); ordinal++) {
             assertThat(verified.get(ordinal).stage().encoded()).containsExactly(fragments.get(ordinal));
             assertThat(verified.get(ordinal).originalObjectReadBytes()).isEqualTo(128);
+            assertThat(verified.get(ordinal).terminal()).isEmpty();
         }
         assertThat(journal.getEntry(anchor.executionId()).orElseThrow().state())
                 .isEqualTo(org.pangrova.persistence.query.api.enums.WriteCommitState.PENDING);
+
+        verifyTerminalReceipt(db, request, claim, authority, verified, journal, intent);
+    }
+
+    private static void verifyTerminalReceipt(DataSource db, TaskRequest request,
+            org.pangrova.protocol.catalog.RealtimeEventPublicationAuthority.Claim claim,
+            JdbcRealtimeEventPublicationAuthority authority,
+            List<org.pangrova.protocol.catalog.RealtimeEventPublicationAuthority.VerifiedStage> verified,
+            org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal journal,
+            org.pangrova.persistence.query.api.commit.WriteCommitEntry intent) throws Exception {
+        var anchor = claim.owner();
+        var original = claim.allocation();
+        var base = original.acceptedBase();
+        String fingerprint = claim.context().commitFingerprint();
+        // The storage fixture supplies exact joined Native terminal facts; this
+        // test qualifies the PostgreSQL receipt boundary, not actual SDK execution.
+        var peer = WorkerExecutionIdentity.from(request.getAttempt().getWorkerExecutionIdentity());
+        String worker;
+        try (var c = db.getConnection(); var read = c.prepareStatement("""
+                SELECT worker_id FROM worker_registry WHERE admission_domain_id=? AND incarnation_id=?
+                """)) {
+            read.setString(1, peer.admissionDomainId());
+            read.setString(2, peer.incarnationId());
+            try (var row = read.executeQuery()) {
+                assertThat(row.next()).isTrue();
+                worker = row.getString(1);
+            }
+        }
+        for (int ordinal = 0; ordinal < verified.size(); ordinal++) {
+            var stage = verified.get(ordinal).stage();
+            var nativeObservation = new org.pangrova.protocol.catalog.RealtimeEventPublicationAuthority.NativeObservation(
+                    anchor.ownerId(), anchor.ownerIncarnation(), anchor.fencingToken(), worker,
+                    peer.admissionDomainId(), peer.incarnationId(), Sha256Digests.sha256Hex(stage.encoded()), 1);
+            var terminal = new org.pangrova.protocol.catalog.RealtimeEventPublicationAuthority.TerminalReceipt(
+                    fingerprint, stage.taskId(), Sha256Digests.sha256Hex(stage.encoded()),
+                    stage.original().contentSha256(), original.eventStoreIncarnation(), stage.original().shardHex(),
+                    base.version(), 2 + ordinal, 1 + ordinal, 1, nativeObservation);
+            authority.recordTerminal(claim, terminal);
+            authority.recordTerminal(claim, terminal);
+        }
+        var terminal = authority.requireVerifiedStages(claim);
+        assertThat(terminal).extracting(item -> item.terminal().orElseThrow().shardVersion())
+                .containsExactly(2L, 3L);
+        assertThat(terminal).extracting(item -> item.terminal().orElseThrow().writerEpoch())
+                .containsExactly(1L, 2L);
+        assertThat(journal.recordTerminalOutcome(intent, anchor.fencingToken(),
+                org.pangrova.persistence.query.api.enums.WriteCommitState.COMMITTED)).isTrue();
+        try (var c = db.getConnection(); var read = c.prepareStatement("""
+                SELECT realtime_event_terminal_cohort(query_id,commit_fingerprint,base_snapshot_id,
+                    cdc_event_time_evidence,NULL) AS exact FROM write_commit_receipts
+                WHERE query_id=? AND state='COMMITTED'
+                """)) {
+            read.setString(1, anchor.executionId());
+            try (var row = read.executeQuery()) {
+                assertThat(row.next()).isTrue();
+                assertThat(row.getBoolean("exact")).isTrue();
+            }
+        }
     }
 
     private static org.pangrova.connector.api.commit.WriteAuthorizationReceipt authorization() {
@@ -263,9 +330,12 @@ class JdbcRealtimeEventStageAuthorityTest {
                     """); var name = c.prepareStatement("""
                     INSERT INTO table_control_name_reservation(catalog_name,schema_name,table_name,table_id)
                     VALUES('scope','db','records',?)
-                    """)) {
-                registry.setObject(1, controlTable); registry.setString(2, ROOT); registry.executeUpdate();
-                name.setObject(1, controlTable); name.executeUpdate();
+                        """)) {
+                registry.setObject(1, controlTable);
+                registry.setString(2, ROOT);
+                registry.executeUpdate();
+                name.setObject(1, controlTable);
+                name.executeUpdate();
             }
             s.execute("""
                     INSERT INTO ingestion_stream_state(stream_name,tenant_id,lifecycle_state,target_table,
@@ -288,7 +358,7 @@ class JdbcRealtimeEventStageAuthorityTest {
         }
     }
 
-    private static TaskRequest issue(DataSource db, AcceptedSourceSnapshot base) throws Exception {
+    private static TaskRequest issue(DataSource db, AcceptedSourceSnapshot base, boolean contiguous) throws Exception {
         var owner = new JdbcExecutionAnchorStore(db)
                 .tryAcquire("cdc-events-1", "coordinator", "process", Duration.ofMinutes(5)).orElseThrow();
         var peer = new WorkerExecutionIdentity(UUID.randomUUID().toString(), UUID.randomUUID().toString());
@@ -298,9 +368,12 @@ class JdbcRealtimeEventStageAuthorityTest {
                     registered_at_ms,admission_domain_id,incarnation_id,capability_inventory_proto)
                 VALUES (?,'worker',8081,8082,?,?,?,?,?)
                 """)) {
-            register.setString(1, worker); register.setLong(2, System.currentTimeMillis());
-            register.setLong(3, System.currentTimeMillis()); register.setString(4, peer.admissionDomainId());
-            register.setString(5, peer.incarnationId()); register.setString(6, REGISTRY_ONLY_INVENTORY);
+            register.setString(1, worker);
+            register.setLong(2, System.currentTimeMillis());
+            register.setLong(3, System.currentTimeMillis());
+            register.setString(4, peer.admissionDomainId());
+            register.setString(5, peer.incarnationId());
+            register.setString(6, REGISTRY_ONLY_INVENTORY);
             register.executeUpdate();
         }
         var catalog = CatalogExecutionBinding.newBuilder().setCatalogName("scope").setCatalogIncarnationId("instance")
@@ -313,6 +386,7 @@ class JdbcRealtimeEventStageAuthorityTest {
                 .addAllWriteColumnNames(RealtimeCdcEventSchema.names());
         var output = WriteOutputBinding.newBuilder().setConnector(ConnectorWriteBinding.newBuilder()
                 .setCatalog(catalog).setOutputHandle(handle));
+        long second = contiguous ? 11 : 13;
         var binding = CdcIngestBinding.newBuilder().setStreamId("events").setTenantId("tenant")
                 .setSourceOwnershipEpoch("1").setSourceProvider("fixture")
                 .setSourceIncarnation("actual-source-incarnation").setFormatId("fixture")
@@ -322,7 +396,8 @@ class JdbcRealtimeEventStageAuthorityTest {
                 .setRealtimeOutput(RealtimeEventTaskContract.encode(allocation, catalog, "scope.db.records",
                         "event-checkpoint", authorization().authorizationScope()))
                 .addRanges(CdcSourceRange.newBuilder().setTopic("orders").setPartition(0).setStartOffset(10).setEndOffset(11))
-                .addRanges(CdcSourceRange.newBuilder().setTopic("orders").setPartition(0).setStartOffset(13).setEndOffset(14));
+                .addRanges(CdcSourceRange.newBuilder().setTopic("orders").setPartition(0)
+                        .setStartOffset(second).setEndOffset(second + 1));
         var attempt = TaskAttemptId.newBuilder().setQueryOrJobId(owner.executionId()).setTaskId("real-event-task")
                 .setPlanEpoch(1).setControlEpoch(1).setFencingToken(owner.fencingToken()).setWorkerExecutionIdentity(peer.toProto())
                 .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId(owner.ownerId())
@@ -331,7 +406,7 @@ class JdbcRealtimeEventStageAuthorityTest {
                 .setTaskKind(TaskKind.TASK_KIND_CDC_INGEST).setCdcIngest(binding)
                 .setSecurity(SecurityContext.newBuilder().setTenantId("tenant").setPrincipal("writer"))
                 .setResourceGrant(StageResourceGrant.newBuilder().setGrantId("event-grant").setCpuSlots(1)
-                        .setJvmHeapBytes(64L*1024*1024).setNativeMemoryBytes(64L*1024*1024)
+                        .setJvmHeapBytes(64L * 1024 * 1024).setNativeMemoryBytes(64L * 1024 * 1024)
                         .setObjectStoreReadBytes(128).setObjectStoreWriteBytes(128))
                 .setDeadlineEpochMs(owner.expiresAt().minusSeconds(1).toEpochMilli()).build();
         var seal = CanonicalTaskAdmissionSeals.create(request);
@@ -341,7 +416,9 @@ class JdbcRealtimeEventStageAuthorityTest {
                         RealtimeEventTaskContract.inventory(request), null,
                         new TaskIssuance.DrainIdentity(Sha256Digests.sha256Hex(seal.getAttempt().toByteArray()), false)));
         try (var c = db.getConnection()) {
-            c.setAutoCommit(false); JdbcTaskIssuanceTransaction.append(c, event); c.commit();
+            c.setAutoCommit(false);
+            JdbcTaskIssuanceTransaction.append(c, event);
+            c.commit();
         }
         return request;
     }

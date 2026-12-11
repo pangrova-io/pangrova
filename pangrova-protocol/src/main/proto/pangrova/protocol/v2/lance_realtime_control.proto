@@ -42,6 +42,10 @@ message LanceRealtimeEventPublishRequest {
   uint64 deadline_epoch_ms = 10;
   uint64 native_memory_bytes = 11;
   uint64 original_object_read_bytes = 12;
+  // Both zero only for an initial publication. Existing terminal ownership can only
+  // reopen these exact historical SDK versions; it cannot acquire a new writer epoch.
+  uint64 retained_shard_version = 13;
+  uint64 retained_writer_epoch = 14;
 }
 
 message LanceRealtimeEventPublishResult {

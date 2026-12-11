@@ -3887,6 +3887,8 @@ file {
     field { name: "deadline_epoch_ms" number: 10 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "deadlineEpochMs" }
     field { name: "native_memory_bytes" number: 11 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "nativeMemoryBytes" }
     field { name: "original_object_read_bytes" number: 12 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "originalObjectReadBytes" }
+    field { name: "retained_shard_version" number: 13 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "retainedShardVersion" }
+    field { name: "retained_writer_epoch" number: 14 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "retainedWriterEpoch" }
   }
   message_type {
     name: "LanceRealtimeEventPublishResult"

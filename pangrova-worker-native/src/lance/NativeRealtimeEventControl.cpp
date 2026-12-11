@@ -135,7 +135,9 @@ void requirePublication(const pb::LanceRealtimeEventPublishRequest& request) {
       request.original_object_read_bytes() >= revision.size_bytes() &&
       request.original_object_read_bytes() <= kMaximumReadGrant &&
       request.native_memory_bytes() >= revision.size_bytes() &&
-      request.native_memory_bytes() <= kMaximumMemory);
+      request.native_memory_bytes() <= kMaximumMemory &&
+      ((request.retained_shard_version() == 0 && request.retained_writer_epoch() == 0) ||
+          (request.retained_shard_version() > 0 && request.retained_writer_epoch() > 0)));
   const auto path = "_pangrova/realtime-staging/" + output.allocation_id() + "/attempt-" +
       hex(fragment.canonical_request_sha256()) + "/fragment-" + hex(fragment.content_sha256()) + ".arrow";
   require(fragment.relative_path() == path);
@@ -422,13 +424,18 @@ pb::RuntimeCommandResponse NativeRealtimeEventControl::publish(
     options.expected_rows = static_cast<uint64_t>(fragment.rows());
     options.first_offset = fragment.first_offset();
     options.last_offset_exclusive = fragment.last_offset_exclusive();
+    options.retained_shard_version = request.retained_shard_version();
+    options.retained_writer_epoch = request.retained_writer_epoch();
     LanceCRealtimeEventReceipt actual{};
     requireSdk(lance_ffi_realtime_events_publish(storage.get(), &options,
         reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), &actual));
     // A late joined SDK result is still a durable fact, but is not a successful current owner operation.
     require(request.deadline_epoch_ms() > nowMillis() && actual.base_version == accepted.version() &&
         actual.shard_version > 0 && actual.writer_epoch > 0 && actual.matched_rows == fragment.rows() &&
-        actual.inserted_rows <= actual.matched_rows && fragment.content_sha256() ==
+        actual.inserted_rows <= actual.matched_rows &&
+        (request.retained_shard_version() == 0 || (actual.shard_version == request.retained_shard_version() &&
+            actual.writer_epoch == request.retained_writer_epoch() && actual.inserted_rows == 0)) &&
+        fragment.content_sha256() ==
             std::string_view(reinterpret_cast<const char*>(actual.fragment_sha256), sizeof(actual.fragment_sha256)));
     pb::LanceRealtimeEventPublishResult result;
     result.set_request_sha256(digest(request.SerializeAsString()));

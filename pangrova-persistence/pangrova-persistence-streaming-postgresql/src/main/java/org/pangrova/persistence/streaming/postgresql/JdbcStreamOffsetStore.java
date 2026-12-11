@@ -81,6 +81,9 @@ public final class JdbcStreamOffsetStore {
                 WITH ORDINALITY AS part(value,ordinal)
             WHERE receipt.commit_fingerprint=? AND receipt.tenant_id=? AND receipt.cdc_stream_id=?
                 AND receipt.cdc_source_epoch=? AND receipt.cdc_write AND receipt.state='COMMITTED'
+                AND (receipt.write_mode<>'CDC_EVENT_APPEND' OR realtime_event_terminal_cohort(
+                    receipt.query_id,receipt.commit_fingerprint,receipt.base_snapshot_id,
+                    receipt.cdc_event_time_evidence,NULL))
             ORDER BY part.ordinal
             FOR SHARE OF receipt
             """;

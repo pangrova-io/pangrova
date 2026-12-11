@@ -308,6 +308,50 @@ pub(crate) async fn publish_admitted_events(storage: &StorageContext,
     }).await.map_err(|error| error.to_string())
 }
 
+/// Reobserve an already terminal source fragment at the exact immutable SDK shard
+/// version. This path never opens a writer or moves the source partition epoch.
+pub(crate) async fn observe_admitted_event_version(storage: &StorageContext,
+    reference: &AcceptedSourceSnapshotRef, original_dir: &str, shard: Uuid,
+    expected: RecordBatch, extent: OriginalFragmentExtent, memory_bytes: usize,
+    retained_version: u64, retained_epoch: u64) -> std::result::Result<EventPublication, String> {
+    if memory_bytes == 0 || memory_bytes > MAX_EVENT_BYTES || retained_version == 0 || retained_epoch == 0 {
+        return Err("Invalid original historical MemWAL observation grant".into());
+    }
+    let original = modern_managed::open_for_uncommitted_write(storage, reference).await?;
+    let reader = Arc::new(modern_managed::open_for_uncommitted_write(storage, reference).await?);
+    let (_, base) = LanceStore::from_uri_and_params(Arc::new(ObjectStoreRegistry::default()),
+        &reference.dataset_uri, &storage.static_params()).await.map_err(|error| error.to_string())?;
+    observe_retained_events(&original, reader, &base, original_dir, shard, expected, extent,
+        memory_bytes, retained_version, retained_epoch).await.map_err(|error| error.to_string())
+}
+
+async fn observe_retained_events(original: &Dataset, reader: Arc<Dataset>, base: &Path,
+    original_dir: &str, shard: Uuid, expected: RecordBatch, extent: OriginalFragmentExtent,
+    memory_bytes: usize, retained_version: u64, retained_epoch: u64) -> Result<EventPublication> {
+    if event_store_incarnation(original).await? != original_dir {
+        return Err(invalid("Historical event store differs from its original Native observation"));
+    }
+    require_table(original, &expected)?;
+    extent.require_batch(&expected)?;
+    let keys = event_positions(&expected, memory_bytes, shard)?;
+    let lookup = EventLookup {
+        original, base_path: base, shard, dir_id: original_dir,
+        epoch: retained_epoch, expected: &expected, expected_keys: &keys, memory_bytes,
+    };
+    let store = lookup.open_store(reader.as_ref()).await?;
+    let (_, observation) = lookup.observe_version(reader, &store, retained_version, None).await?;
+    if observation.found.len() != keys.len() {
+        return Err(invalid("Original retained shard version lacks its complete historical stage"));
+    }
+    Ok(EventPublication {
+        base_version: observation.base_version,
+        shard_version: observation.shard_version,
+        writer_epoch: retained_epoch,
+        matched_rows: observation.found.len(),
+        inserted_rows: 0,
+    })
+}
+
 fn column<'a, T: Array + 'static>(batch: &'a RecordBatch, name: &str) -> Result<&'a T> {
     batch.column_by_name(name)
         .and_then(|array| array.as_any().downcast_ref::<T>())
@@ -668,6 +712,12 @@ mod tests {
             assert_eq!(observation.base_version, first.base_version);
             assert_eq!(observation.shard_version, first.shard_version);
             assert_eq!(observation.found, ids.into_iter().map(str::to_owned).collect::<HashSet<_>>());
+            let retained = observe_retained_events(&dataset, reader.clone(), &root, &details.dir_id,
+                shard, events, extent, 4 << 20, first.shard_version, first.writer_epoch).await.unwrap();
+            assert_eq!(retained.base_version, first.base_version);
+            assert_eq!(retained.shard_version, first.shard_version);
+            assert_eq!(retained.writer_epoch, first.writer_epoch);
+            assert_eq!((retained.matched_rows, retained.inserted_rows), (2, 0));
             let current = EventLookup { epoch: later.writer_epoch, ..historical };
             let current_observation = current.observe(reader).await.unwrap();
             assert_eq!(current_observation.found.len(), 3);

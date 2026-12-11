@@ -190,6 +190,7 @@ public final class NativeRealtimeEventControl implements AutoCloseable {
         if (!request.getUnknownFields().asMap().isEmpty() || !request.hasOutput() || !request.hasStage()
                 || !request.hasCurrentOwner() || !request.hasSecurity() || stage.getEmpty()
                 || !stage.hasOriginalRevision()
+                || !validRetainedVersion(request)
                 || size <= 0 || size > MAX_FRAGMENT || request.getOriginalObjectReadBytes() < size
                 || request.getOriginalObjectReadBytes() > MAX_READ_GRANT
                 || request.getNativeMemoryBytes() < size || request.getNativeMemoryBytes() > MAX_MEMORY) {
@@ -216,8 +217,9 @@ public final class NativeRealtimeEventControl implements AutoCloseable {
                     || !request.getStage().getContentSha256().equals(result.getFragmentSha256())
                     || request.getOutput().getAcceptedBase().getVersion() != result.getBaseVersion()
                     || request.getStage().getRows() != result.getMatchedRows()
-                    || result.getInsertedRows() > result.getMatchedRows() || result.getShardVersion() <= 0
-                    || result.getWriterEpoch() <= 0) {
+                    || result.getInsertedRows() < 0 || result.getInsertedRows() > result.getMatchedRows()
+                    || result.getShardVersion() <= 0 || result.getWriterEpoch() <= 0
+                    || !matchesRetainedVersion(request, result)) {
                 throw new IllegalStateException("Official event publication did not prove the original complete stage");
             }
             requireFence(request);
@@ -225,6 +227,18 @@ public final class NativeRealtimeEventControl implements AutoCloseable {
         } finally {
             if (granted > 0) allocation.unreserve(granted);
         }
+    }
+
+    private static boolean validRetainedVersion(LanceRealtimeEventPublishRequest request) {
+        return (request.getRetainedShardVersion() == 0 && request.getRetainedWriterEpoch() == 0)
+                || (request.getRetainedShardVersion() > 0 && request.getRetainedWriterEpoch() > 0);
+    }
+
+    private static boolean matchesRetainedVersion(LanceRealtimeEventPublishRequest request,
+            LanceRealtimeEventPublishResult result) {
+        return request.getRetainedShardVersion() == 0
+                || (request.getRetainedShardVersion() == result.getShardVersion()
+                    && request.getRetainedWriterEpoch() == result.getWriterEpoch() && result.getInsertedRows() == 0);
     }
 
     private CatalogControlLease lease(AcceptedSourceSnapshotRef base, SecurityContext security) {

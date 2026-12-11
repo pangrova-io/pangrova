@@ -29,9 +29,10 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.stream.Collectors;
 
-/** Observes only original immutable stage and successful Worker facts under the same existing publication owner. */
+/** Retains original immutable stage and terminal Native facts under the same existing publication owner. */
 public final class JdbcRealtimeEventPublicationAuthority implements RealtimeEventPublicationAuthority {
     private final DataSource dataSource;
     private final CurrentModelAuthority models;
@@ -74,6 +75,49 @@ public final class JdbcRealtimeEventPublicationAuthority implements RealtimeEven
 
     @Override
     public List<VerifiedStage> requireVerifiedStages(Claim claim) {
+        return withVerifiedCohort(claim, (connection, verified) -> verified);
+    }
+
+    @Override
+    public void recordTerminal(Claim claim, TerminalReceipt terminal) {
+        Objects.requireNonNull(terminal);
+        withVerifiedCohort(claim, (connection, verified) -> {
+            var selected = verified.stream().filter(stage -> !stage.stage().empty()
+                    && Sha256Digests.matchesSha256(stage.stage().encoded(), terminal.stageSha256()))
+                    .findFirst().orElseThrow(() ->
+                            new IllegalStateException("Terminal event stage is not in its cohort"));
+            terminal.requireStage(claim, selected.stage());
+            if (selected.terminal().isPresent()) {
+                if (!selected.terminal().orElseThrow().equals(terminal)) {
+                    throw new IllegalStateException("Original terminal event receipt cannot be replaced");
+                }
+                return null;
+            }
+            terminal.observation().requireOwner(claim.owner());
+            try (var update = connection.prepareStatement("""
+                    UPDATE write_commit_reserved_objects SET realtime_event_terminal=CAST(? AS jsonb)
+                    WHERE execution_id=? AND uri=? AND state='VERIFIED' AND realtime_event_slot IS NOT NULL
+                        AND realtime_event_terminal IS NULL
+                    """)) {
+                update.setString(1, CanonicalJsonMapper.writeValueAsStringUnchecked(terminal));
+                update.setString(2, claim.context().executionId());
+                update.setString(3, claim.allocation().acceptedBase().datasetUri() + "/"
+                        + selected.stage().original().relativePath());
+                if (update.executeUpdate() != 1) {
+                    throw new IllegalStateException(
+                            "Original verified event slot no longer accepts its terminal receipt");
+                }
+            }
+            return null;
+        });
+    }
+
+    @FunctionalInterface
+    private interface CohortAction<T> {
+        T apply(Connection connection, List<VerifiedStage> stages) throws SQLException;
+    }
+
+    private <T> T withVerifiedCohort(Claim claim, CohortAction<T> action) {
         try (var connection = dataSource.getConnection()) {
             connection.setAutoCommit(false);
             try {
@@ -88,9 +132,9 @@ public final class JdbcRealtimeEventPublicationAuthority implements RealtimeEven
                 guard.requireRealtimeEventAuthority(connection, intent.principal(), intent.tenantId(),
                         intent.catalogName(), intent.tableName(), intent.authorizationReceipt());
                 requireCurrentBase(connection, base, intent.tableName());
-                var verified = requireCohort(connection, claim, intent);
+                T result = action.apply(connection, requireCohort(connection, claim, intent));
                 connection.commit();
-                return verified;
+                return result;
             } catch (SQLException | RuntimeException | Error failure) {
                 try {
                     connection.rollback();
@@ -228,6 +272,7 @@ public final class JdbcRealtimeEventPublicationAuthority implements RealtimeEven
         var target = intent.catalogName() + "." + intent.tableName();
         var output = RealtimeEventTaskContract.publication(claim, target);
         var ranges = new HashSet<OffsetRange>();
+        var terminals = new LinkedHashMap<String, TerminalReceipt>();
         for (var task : tasks.entrySet()) {
             var prepared = task.getValue();
             var i = prepared.inventory();
@@ -239,7 +284,7 @@ public final class JdbcRealtimeEventPublicationAuthority implements RealtimeEven
                 }
             }
             var group = groups.get(task.getKey());
-            requireSlots(c, claim, prepared, group);
+            requireSlots(c, claim, prepared, group, terminals);
         }
         if (!ranges.equals(new HashSet<>(intent.cdcSource().ranges()))) {
             throw new IllegalStateException("Original event cohort differs from the frozen complete source range");
@@ -249,7 +294,8 @@ public final class JdbcRealtimeEventPublicationAuthority implements RealtimeEven
         // Preserve the immutable original journal order, not database or arrival order.
         var readBudgets = tasks.entrySet().stream().collect(Collectors.toMap(Map.Entry::getKey,
                 item -> item.getValue().inventory().realtimeEventExtent().maximumBytes()));
-        return all.stream().map(stage -> new VerifiedStage(stage, readBudgets.get(stage.taskId()))).toList();
+        return all.stream().map(stage -> new VerifiedStage(stage, readBudgets.get(stage.taskId()),
+                Optional.ofNullable(terminals.get(Sha256Digests.sha256Hex(stage.encoded()))))).toList();
     }
 
     private static void requireAllocation(Claim claim, String target,
@@ -279,8 +325,8 @@ public final class JdbcRealtimeEventPublicationAuthority implements RealtimeEven
         }
     }
 
-    private static void requireSlots(Connection c, Claim claim, Prepared prepared, List<PublicationStage> group)
-            throws SQLException {
+    private static void requireSlots(Connection c, Claim claim, Prepared prepared, List<PublicationStage> group,
+            Map<String, TerminalReceipt> terminals) throws SQLException {
         var actual = new LinkedHashMap<String, PublicationStage>();
         long bytes = 0;
         long budget = prepared.inventory().realtimeEventExtent().maximumBytes();
@@ -315,10 +361,26 @@ public final class JdbcRealtimeEventPublicationAuthority implements RealtimeEven
                     if (stage == null || !matchesSlot(rows, stage)) {
                         throw new IllegalStateException("Original event slot is not an exact VERIFIED member");
                     }
+                    var stored = rows.getString("realtime_event_terminal");
+                    if (stored != null) {
+                        var terminal = readTerminal(stored);
+                        terminal.requireStage(claim, stage);
+                        if (terminals.putIfAbsent(terminal.stageSha256(), terminal) != null) {
+                            throw new IllegalStateException("Ambiguous original event terminal receipt");
+                        }
+                    }
                 }
             }
         }
         if (!actual.isEmpty()) throw new IllegalStateException("Original event intent lacks durable VERIFIED slots");
+    }
+
+    private static TerminalReceipt readTerminal(String stored) {
+        try {
+            return CanonicalJsonMapper.readValue(stored, TerminalReceipt.class);
+        } catch (com.fasterxml.jackson.core.JsonProcessingException malformed) {
+            throw new IllegalStateException("Invalid original terminal event receipt", malformed);
+        }
     }
 
     private static boolean matchesSlot(java.sql.ResultSet row, PublicationStage stage) throws SQLException {

@@ -14,6 +14,8 @@ import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.coordinator.exception.NativeDatasetWorkerUnavailableException;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.protocol.catalog.RealtimeEventPublicationAuthority;
+import org.pangrova.protocol.catalog.RealtimeEventPublicationAuthority.NativeObservation;
+import org.pangrova.protocol.catalog.RealtimeEventPublicationAuthority.TerminalReceipt;
 import org.pangrova.protocol.catalog.RealtimeEventTaskContract;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
@@ -130,12 +132,24 @@ public final class WorkerRealtimeEventPublisher {
             if (!prepared.stage().empty()) {
                 requireCurrent(owner);
                 rows = Math.addExact(rows,
-                        publishStage(security, owner, context.commitFingerprint(), output, prepared));
+                        publishStage(security, claim, output, prepared));
             }
         }
         requireCurrent(owner);
         // Reobserve all exact immutable source evidence and current authority before the ordinary journal can ACK.
-        requireSameFragments(authority.requireVerifiedStages(claim), fragments);
+        var terminal = authority.requireVerifiedStages(claim);
+        requireSameFragments(terminal, fragments);
+        long terminalRows = 0;
+        for (var prepared : terminal) {
+            if (!prepared.stage().empty()) {
+                terminalRows = Math.addExact(terminalRows, prepared.terminal().orElseThrow(() ->
+                        new IllegalStateException("Original event publication lacks its complete terminal cohort"))
+                        .matchedRows());
+            }
+        }
+        if (terminalRows != rows) {
+            throw new IllegalStateException("Original terminal event cohort differs from its observed rows");
+        }
         if (!allocation.eventStoreIncarnation().equals(observe(catalog, security, allocation.acceptedBase(),
                 context.authorizationReceipt()))) {
             throw new IllegalStateException("Original event store incarnation changed during publication");
@@ -144,24 +158,29 @@ public final class WorkerRealtimeEventPublisher {
         return CommittedWrite.append(rows);
     }
 
-    private long publishStage(SecurityContext security, ExecutionAnchor owner, String fingerprint,
+    private long publishStage(SecurityContext security, RealtimeEventPublicationAuthority.Claim claim,
             org.pangrova.protocol.v2.RealtimeEventOutputAllocation output,
             RealtimeEventPublicationAuthority.VerifiedStage prepared) {
+        var owner = claim.owner();
+        String fingerprint = claim.context().commitFingerprint();
         var worker = select();
         long deadline = Math.min(deadline(), owner.expiresAt().toEpochMilli());
         if (deadline <= System.currentTimeMillis()) {
             throw new IllegalStateException("Original event publication deadline expired");
         }
         var stage = prepared.stage();
-        var request = LanceRealtimeEventPublishRequest.newBuilder().setOutput(output).setStage(stage.wire())
+        var builder = LanceRealtimeEventPublishRequest.newBuilder().setOutput(output).setStage(stage.wire())
                 .setSecurity(security).setExecutionId(owner.executionId())
                 .setCommitFingerprint(ByteString.copyFrom(HexFormat.of().parseHex(fingerprint)))
                 .setCurrentOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId(owner.ownerId())
                         .setOwnerIncarnation(owner.ownerIncarnation()).setFencingToken(owner.fencingToken()))
                 .setControlEpoch(dependencies.controlEpoch().getAsLong()).setTargetWorkerId(worker.workerId())
                 .setTargetWorker(worker.workerExecutionIdentity().toProto()).setDeadlineEpochMs(deadline)
-                .setNativeMemoryBytes(NATIVE_EVENT_BYTES).setOriginalObjectReadBytes(prepared.originalObjectReadBytes())
-                .build();
+                .setNativeMemoryBytes(NATIVE_EVENT_BYTES)
+                .setOriginalObjectReadBytes(prepared.originalObjectReadBytes());
+        prepared.terminal().ifPresent(terminal -> builder.setRetainedShardVersion(terminal.shardVersion())
+                .setRetainedWriterEpoch(terminal.writerEpoch()));
+        var request = builder.build();
         try {
             var result = client.call(endpoint(worker),
                     command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_REALTIME_EVENT_PUBLISH, request), deadline)
@@ -170,13 +189,39 @@ public final class WorkerRealtimeEventPublisher {
                     || !request.getStage().getContentSha256().equals(result.getFragmentSha256())
                     || output.getAcceptedBase().getVersion() != result.getBaseVersion()
                     || prepared.stage().original().rows() != result.getMatchedRows() || result.getWriterEpoch() <= 0
-                    || result.getShardVersion() <= 0 || result.getInsertedRows() > result.getMatchedRows()) {
+                    || result.getShardVersion() <= 0 || result.getInsertedRows() < 0
+                    || result.getInsertedRows() > result.getMatchedRows()) {
                 throw new IllegalStateException("Original official Native event freeze remains unconfirmed");
+            }
+            if (prepared.terminal().isPresent()) {
+                var retained = prepared.terminal().orElseThrow();
+                if (result.getShardVersion() != retained.shardVersion()
+                        || result.getWriterEpoch() != retained.writerEpoch() || result.getInsertedRows() != 0) {
+                    throw new IllegalStateException(
+                            "Original terminal event requires its exact historical Native read");
+                }
+            } else {
+                requireCurrent(owner);
+                authority.recordTerminal(claim, terminalReceipt(claim, worker, stage, result));
             }
             return result.getMatchedRows();
         } catch (InvalidProtocolBufferException malformed) {
             throw new IllegalStateException("Original Native event publication is unconfirmed", malformed);
         }
+    }
+
+    private static TerminalReceipt terminalReceipt(RealtimeEventPublicationAuthority.Claim claim, WorkerInfo worker,
+            org.pangrova.protocol.catalog.RealtimeEventStageReceipts.PublicationStage stage,
+            LanceRealtimeEventPublishResult result) {
+        var owner = claim.owner();
+        var workerIdentity = worker.workerExecutionIdentity();
+        var observation = new NativeObservation(owner.ownerId(), owner.ownerIncarnation(), owner.fencingToken(),
+                worker.workerId(), workerIdentity.admissionDomainId(), workerIdentity.incarnationId(),
+                HexFormat.of().formatHex(result.getRequestSha256().toByteArray()), result.getInsertedRows());
+        return new TerminalReceipt(claim.context().commitFingerprint(), stage.taskId(),
+                Sha256Digests.sha256Hex(stage.encoded()), stage.original().contentSha256(),
+                claim.allocation().eventStoreIncarnation(), stage.original().shardHex(), result.getBaseVersion(),
+                result.getShardVersion(), result.getWriterEpoch(), result.getMatchedRows(), observation);
     }
 
     /** Existing registered mTLS endpoint verifies the same original command before any local Native I/O. */
@@ -241,10 +286,16 @@ public final class WorkerRealtimeEventPublisher {
             throw new IllegalArgumentException("Original event control differs from its exact immutable intent");
         }
         var verified = authority.requireVerifiedStages(claim);
-        if (verified.stream().noneMatch(stage -> !stage.stage().empty()
+        var selected = verified.stream().filter(stage -> !stage.stage().empty()
                 && stage.stage().wire().equals(request.getStage())
-                && stage.originalObjectReadBytes() == request.getOriginalObjectReadBytes())) {
-            throw new IllegalStateException("Original event stage has no exact durable VERIFIED receipt");
+                && stage.originalObjectReadBytes() == request.getOriginalObjectReadBytes()).findFirst()
+                .orElseThrow(() -> new IllegalStateException(
+                        "Original event stage has no exact durable VERIFIED receipt"));
+        var retained = selected.terminal();
+        if (retained.isPresent() ? request.getRetainedShardVersion() != retained.orElseThrow().shardVersion()
+                || request.getRetainedWriterEpoch() != retained.orElseThrow().writerEpoch()
+                : request.getRetainedShardVersion() != 0 || request.getRetainedWriterEpoch() != 0) {
+            throw new IllegalStateException("Original terminal event request differs from its exact retained version");
         }
         requireCurrent(owner);
     }

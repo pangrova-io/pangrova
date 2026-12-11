@@ -146,7 +146,7 @@ int32_t lance_ffi_blob_stage_retire(LanceCBlobStage* stage);
 void lance_ffi_blob_stage_close(LanceCBlobStage* stage);
 
 /** ABI implemented by the pinned Rust crate and required by Native. */
-#define PANGROVA_LANCE_C_FFI_ABI_VERSION 35u
+#define PANGROVA_LANCE_C_FFI_ABI_VERSION 36u
 #define PANGROVA_LANCE_C_FFI_MAX_BLOB_FACTS 4096u
 #define PANGROVA_LANCE_C_FFI_MAX_BATCH_ROWS 1048576u
 
@@ -173,6 +173,8 @@ typedef struct LanceCRealtimeEventOptions {
   uint64_t expected_rows;
   int64_t first_offset;
   int64_t last_offset_exclusive;
+  uint64_t retained_shard_version;
+  uint64_t retained_writer_epoch;
 } LanceCRealtimeEventOptions;
 typedef struct LanceCRealtimeEventReceipt {
   uint64_t base_version;
@@ -188,7 +190,8 @@ int32_t lance_ffi_realtime_event_table_schema(const struct ArrowSchema* input,
 /* Output contains the actual observed official MemWAL directory identity. */
 int32_t lance_ffi_realtime_event_store_observe(const LanceCStorage* storage,
     const uint8_t* accepted, size_t accepted_len, LanceCBuffer* output);
-/* Receives exactly one complete original bounded standard Arrow IPC batch. */
+/* Receives exactly one original bounded IPC batch. Retained version and epoch are both
+ * zero only for publication; otherwise the exact historical read cannot acquire a writer. */
 int32_t lance_ffi_realtime_events_publish(const LanceCStorage* storage,
     const LanceCRealtimeEventOptions* options, const uint8_t* ipc, size_t ipc_len,
     LanceCRealtimeEventReceipt* output);
