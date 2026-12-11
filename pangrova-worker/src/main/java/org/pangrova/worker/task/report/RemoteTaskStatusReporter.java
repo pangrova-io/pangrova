@@ -397,6 +397,26 @@ public class RemoteTaskStatusReporter implements TaskStatusReporter, AutoCloseab
                 (path, body) -> postRequest(file.origin() + path, body)));
     }
 
+    /** Scalar proof uses only the already installed private mTLS process identity, never the status fallback. */
+    public java.util.Optional<org.pangrova.worker.dataset.NativeScalarIndexControl.OriginalProof> scalarIndexProof() {
+        var file = fileTransport;
+        if (progressClosed || file == null || internalAuthSecret == null || internalAuthSecret.isBlank()) {
+            return java.util.Optional.empty();
+        }
+        return java.util.Optional.of((command, deadline) -> {
+            byte[] original = command.toByteArray();
+            byte[] confirmed = OriginalTaskControlExchange.exchange(file.client().httpClient(),
+                    () -> !progressClosed && fileTransport == file,
+                    (path, body) -> postRequest(file.origin() + path, body), "/v1/task/scalar-index/proof",
+                    original, org.pangrova.worker.dataset.NativeDatasetControlService.MAX_REQUEST_BYTES,
+                    original.length, deadline);
+            if (progressClosed || fileTransport != file
+                    || !java.security.MessageDigest.isEqual(original, confirmed)) {
+                throw new IllegalStateException("Original durable scalar proof did not confirm its exact command");
+            }
+        });
+    }
+
     /**
      * One synchronous metadata exchange on the original task transport, without progress/terminal retries.
      * The deployment must present its authenticated Worker peer identity; a shared service token is not one.

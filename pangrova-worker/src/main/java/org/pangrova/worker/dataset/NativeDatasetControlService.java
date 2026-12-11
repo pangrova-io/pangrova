@@ -72,6 +72,7 @@ public final class NativeDatasetControlService implements AutoCloseable {
     private final NativeDatasetControlAdmission admission = new NativeDatasetControlAdmission();
     private final NativeLanceStageControl blobStages;
     private final OrdinaryPublicationControl ordinaryPublication;
+    private final NativeScalarIndexControl scalarIndex;
 
     /** Creates the synchronous control service with the production catalog authority. */
     public NativeDatasetControlService(TaskManager tasks, WorkerCatalogRuntime catalogs) {
@@ -87,6 +88,14 @@ public final class NativeDatasetControlService implements AutoCloseable {
     /** Includes the private original-publication service only when explicitly assembled on this Worker. */
     public NativeDatasetControlService(TaskManager tasks, WorkerCatalogRuntime catalogs,
             AllocationListener nativeAllocationListener, OrdinaryPublicationControl ordinaryPublication) {
+        this(tasks, catalogs, nativeAllocationListener, ordinaryPublication, null);
+    }
+
+    /** Installs only the independently qualified private scalar stage owner; normal discovery remains absent. */
+    public NativeDatasetControlService(TaskManager tasks, WorkerCatalogRuntime catalogs,
+            AllocationListener nativeAllocationListener, OrdinaryPublicationControl ordinaryPublication,
+            NativeScalarIndexControl scalarIndex) {
+        this.scalarIndex = scalarIndex;
         this.ordinaryPublication = ordinaryPublication;
         this.tasks = Objects.requireNonNull(tasks, "tasks");
         this.catalogs = Objects.requireNonNull(catalogs, "catalogs");
@@ -104,6 +113,10 @@ public final class NativeDatasetControlService implements AutoCloseable {
                         "Native dataset control body exceeds metadata limits");
             }
             RuntimeCommand command = parse(bytes);
+            if (NativeScalarIndexControl.isCommand(command.getCommandType())) {
+                if (scalarIndex == null) throw new IllegalStateException("No qualified original scalar stage owner");
+                return scalarIndex.execute(command);
+            }
             Intent intent = validate(command);
             if (LanceBlobStageControlCodec.isStageCommand(command.getCommandType())) {
                 return blobStages.execute(command);
@@ -859,9 +872,13 @@ public final class NativeDatasetControlService implements AutoCloseable {
     public void close() {
         admission.close();
         try {
-            if (ordinaryPublication != null) ordinaryPublication.close();
+            if (scalarIndex != null) scalarIndex.close();
         } finally {
-            blobStages.close();
+            try {
+                if (ordinaryPublication != null) ordinaryPublication.close();
+            } finally {
+                blobStages.close();
+            }
         }
     }
 
