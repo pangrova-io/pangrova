@@ -399,6 +399,10 @@ void LanceDatasetPublication::validateSchemaRequest(const proto::DatasetSchemaFi
       schema.struct_().types_size() > 0 && schema.struct_().types_size() <= 4096 &&
       schema.names_size() <= 65536 && request.column_types_size() == schema.struct_().types_size(),
       "Dataset schema requires bounded physical and logical column types");
+  require(request.schema_profile() == proto::LANCE_DATASET_SCHEMA_PROFILE_STANDARD ||
+      (request.schema_profile() == proto::LANCE_DATASET_SCHEMA_PROFILE_REALTIME_EVENT &&
+       request.managed_blob_columns().empty()),
+      "Invalid Native dataset schema profile");
   if (!request.managed_blob_columns().empty()) {
     require(request.include_input_arrow_schema() && request.managed_blob_columns_size() <= request.column_types_size(),
         "Managed Blob fields require a bounded logical input observation");
@@ -430,6 +434,18 @@ std::array<uint8_t, 32> LanceDatasetPublication::schemaFingerprint(const ArrowSc
   if (lance_ffi_schema_fingerprint(&schema, result.data(), result.size()) != 0) {
     const char* error = lance_ffi_last_error();
     throw std::runtime_error(std::string("Dataset physical schema fingerprint failed: ") +
+        (error ? error : "no FFI diagnostic"));
+  }
+  return result;
+}
+
+std::array<uint8_t, 32> LanceDatasetPublication::realtimeEventTableSchema(
+    const ArrowSchema& input, ArrowSchema& exact) {
+  ensureRuntime();
+  std::array<uint8_t, 32> result{};
+  if (lance_ffi_realtime_event_table_schema(&input, &exact, result.data(), result.size()) != 0) {
+    const char* error = lance_ffi_last_error();
+    throw std::invalid_argument(std::string("Realtime event schema observation failed: ") +
         (error ? error : "no FFI diagnostic"));
   }
   return result;

@@ -22,6 +22,7 @@
 #include "jni/JniEntryPoints.h"
 #include "jni/RuntimeInitializer.h"
 #include "lance/LanceBatchWriter.h"
+#include "lance/LanceDatasetPublication.h"
 #include "lance/LanceOrdinaryFileStage.h"
 #include "lance/LanceOrdinaryAcceptedManifest.h"
 #include "lance/LanceOrdinaryFileDelivery.h"
@@ -413,7 +414,17 @@ void drainOutputToOrdinaryLance(OutputQueue* queue, const TaskExecutorConfig& ta
     options.base_manifest = reinterpret_cast<const uint8_t*>(baseManifest.data());
     options.base_manifest_len = baseManifest.size();
   }
-  stageOwner = std::make_shared<lance::LanceOrdinaryFileStage>(options, schema.schema);
+  columnar::ArrowCData exact;
+  ArrowSchema* selected = &schema.schema;
+  if (output.realtime_event_schema) {
+    if (original.operation() != pb::LANCE_WRITE_OPERATION_CREATE ||
+        lance::LanceDatasetPublication::realtimeEventTableSchema(schema.schema, exact.schema)
+            != output.schema_fence_sha256) {
+      throw std::invalid_argument("Original realtime CREATE physical schema differs");
+    }
+    selected = &exact.schema;
+  }
+  stageOwner = std::make_shared<lance::LanceOrdinaryFileStage>(options, *selected);
 
   const auto checkpoint = [&] {
     if (outcome->load(std::memory_order_acquire) != WriteProducerOutcome::FINALIZING
@@ -427,6 +438,7 @@ void drainOutputToOrdinaryLance(OutputQueue* queue, const TaskExecutorConfig& ta
     drainWriteOutput(queue, outcome, std::chrono::milliseconds(100),
         [&](const facebook::velox::RowVectorPtr& batch) {
           if (!batch || batch->size() == 0) return;
+          if (output.realtime_event_schema) throw std::invalid_argument("Realtime event CREATE must be empty");
           if (!batch->type()->equivalent(*outputType)) {
             throw std::runtime_error("Ordinary writer batch differs from original output schema");
           }
@@ -508,6 +520,7 @@ void drainOutputToLance(
       throw std::invalid_argument("Unsupported Lance write operation");
   }
   config.expectedReadVersion = binding.expected_read_version;
+  config.realtimeEventSchema = binding.realtime_event_schema;
   config.acceptedBaseSnapshot = binding.accepted_base_snapshot;
   config.storageBinding = binding.storage_binding;
   config.schemaFenceSha256 = binding.schema_fence_sha256;

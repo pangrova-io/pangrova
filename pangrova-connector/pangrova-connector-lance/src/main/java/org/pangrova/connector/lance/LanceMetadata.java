@@ -229,7 +229,12 @@ public final class LanceMetadata implements ConnectorMetadata,
         String tenant = LanceSessionIdentity.tenant(session);
         requireManagedDeclaration(metadata);
         List<LanceColumn> columns = createColumns(metadata);
-        byte[] fence = nativeControl().schemaFingerprint(session, metadata.typedColumns());
+        var profile = LanceRealtimeTableDeclaration.profile(metadata.properties(), columns);
+        if (profile == org.pangrova.connector.api.metadata.NativeDatasetSchemaProfile.REALTIME_EVENT
+                && !nativeControl().supportsRealtimeEventTableCreate()) {
+            throw new UnsupportedOperationException("Formal realtime event CREATE is not qualified");
+        }
+        byte[] fence = nativeControl().schemaFingerprint(session, metadata.typedColumns(), profile);
         String tableId = UUID.randomUUID().toString();
         var table = new LanceTableHandle(catalog, tenant, metadata.table(), tableId,
                 warehouse + "/" + tableId + ".lance", columns, metadata.properties(), fence, 0, 1, 0);
@@ -275,6 +280,9 @@ public final class LanceMetadata implements ConnectorMetadata,
     /** Private deployment fixture and future qualified producer entry; not a public DDL route. */
     LanceOutputHandle createPrivateBlobDefinition(ConnectorSession session, ConnectorTableMetadata metadata,
             long rows, long objectBytes, long totalBytes, int objects) {
+        if (LanceRealtimeTableDeclaration.declared(metadata.properties())) {
+            throw new IllegalArgumentException("Realtime event CREATE does not declare managed Blob input");
+        }
         String tenant = LanceSessionIdentity.tenant(session);
         requireManagedLocation(metadata);
         List<LanceColumn> columns = createColumns(metadata);
@@ -396,6 +404,7 @@ public final class LanceMetadata implements ConnectorMetadata,
     SourceSnapshot publishQualifiedSchemaChange(ConnectorSession session, ConnectorTableHandle table,
             SourceSchemaEvolutionIntent.Change change, byte[] originalAuthorizationScope) {
         var selected = requireTable(session, table);
+        requireOrdinaryTable(selected);
         var owner = session.getQueryAuthority().orElseThrow();
         try (var ignored = owner.enterOperation()) {
             var catalogStore = store.get();
@@ -455,6 +464,7 @@ public final class LanceMetadata implements ConnectorMetadata,
     SourceSchemaEvolutionIntent reservePublishedNullableAddition(ConnectorSession session, ConnectorTableHandle table,
             ConnectorTableMetadata.Column column, OptionalInt proposedFieldId) {
         var selected = requireTable(session, table);
+        requireOrdinaryTable(selected);
         var owner = session.getQueryAuthority().orElseThrow();
         try (var ignored = owner.enterOperation()) {
             var catalogStore = store.get();
@@ -479,8 +489,15 @@ public final class LanceMetadata implements ConnectorMetadata,
         }
     }
 
+    private static void requireOrdinaryTable(LanceTableHandle table) {
+        if (LanceRealtimeTableDeclaration.declared(table.properties())) {
+            throw new UnsupportedOperationException("Realtime event table has a fixed typed event schema");
+        }
+    }
+
     private LanceTableHandle unpublished(ConnectorSession session, ConnectorTableHandle table) {
         var selected = requireTable(session, table);
+        requireOrdinaryTable(selected);
         if (selected.version() != 0 || selected.rowCount() != 0) {
             throw new UnsupportedOperationException(
                     "Lance published schema evolution requires a qualified Native commit");
@@ -509,7 +526,8 @@ public final class LanceMetadata implements ConnectorMetadata,
     @Override
     public boolean supportsRealtimeCdcEvents(ConnectorSession session, ConnectorTableHandle table) {
         var pinned = requireTable(session, table);
-        return pinned.version() > 0 && LanceRealtimeCdcOutputHandle.exactColumns(pinned)
+        return pinned.version() >= 2 && LanceRealtimeTableDeclaration.declared(pinned.properties())
+                && LanceRealtimeCdcOutputHandle.exactColumns(pinned)
                 && realtimeControl().filter(
                         RealtimeCdcPublicationControl::realtimeEventsQualified)
                         .isPresent();
@@ -557,17 +575,22 @@ public final class LanceMetadata implements ConnectorMetadata,
 
     @Override public ConnectorOutputTableHandle beginInsert(ConnectorSession session, ConnectorTableHandle table) {
         var pinned = requireTable(session, table);
+        if (LanceRealtimeTableDeclaration.declared(pinned.properties()) && pinned.version() != 0) {
+            throw new UnsupportedOperationException("Realtime event rows require the original CDC publication");
+        }
         return allocate(pinned, pinned.version() == 0
                 ? NativeWriteOperation.CREATE : NativeWriteOperation.APPEND, "INSERT");
     }
     @Override public ConnectorOutputTableHandle beginOverwrite(ConnectorSession session, ConnectorTableHandle table) {
         var pinned = requireTable(session, table);
+        requireOrdinaryTable(pinned);
         return allocate(pinned, pinned.version() == 0
                 ? NativeWriteOperation.CREATE : NativeWriteOperation.OVERWRITE, "OVERWRITE");
     }
 
     @Override public ConnectorOutputTableHandle beginDelete(ConnectorSession session, ConnectorTableHandle table) {
         var pinned = requireTable(session, table);
+        requireOrdinaryTable(pinned);
         if (pinned.version() == 0) {
             throw new UnsupportedOperationException("Lance DELETE requires a published dataset with stable row IDs");
         }
@@ -589,6 +612,11 @@ public final class LanceMetadata implements ConnectorMetadata,
             throw new SecurityException("Lance write intent tenant or base snapshot mismatch");
         }
         long rows = LanceCommitFragments.validate(lance, fragments, context);
+        if (LanceRealtimeTableDeclaration.declared(lance.table().properties())
+                && (lance.table().version() != 0 || rows != 0
+                    || lance.allocation().operation() != NativeWriteOperation.CREATE)) {
+            throw new IllegalArgumentException("Realtime event CREATE must publish an exactly empty original table");
+        }
         var accepted = store.get().accepted(lance, fragments, context);
         if (accepted.isEmpty()) {
             var reservation = store.get().reserve(lance, fragments, context);

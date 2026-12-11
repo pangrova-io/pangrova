@@ -140,7 +140,7 @@ int32_t lance_ffi_blob_stage_retire(LanceCBlobStage* stage);
 void lance_ffi_blob_stage_close(LanceCBlobStage* stage);
 
 /** ABI implemented by the pinned Rust crate and required by Native. */
-#define PANGROVA_LANCE_C_FFI_ABI_VERSION 27u
+#define PANGROVA_LANCE_C_FFI_ABI_VERSION 28u
 #define PANGROVA_LANCE_C_FFI_MAX_BLOB_FACTS 4096u
 #define PANGROVA_LANCE_C_FFI_MAX_BATCH_ROWS 1048576u
 
@@ -164,6 +164,9 @@ typedef struct LanceCRealtimeEventOptions {
   uint8_t shard[16];
   uint8_t fragment_sha256[32];
   uint64_t native_memory_bytes;
+  uint64_t expected_rows;
+  int64_t first_offset;
+  int64_t last_offset_exclusive;
 } LanceCRealtimeEventOptions;
 typedef struct LanceCRealtimeEventReceipt {
   uint64_t base_version;
@@ -173,6 +176,9 @@ typedef struct LanceCRealtimeEventReceipt {
   uint64_t inserted_rows;
   uint8_t fragment_sha256[32];
 } LanceCRealtimeEventReceipt;
+/* Borrows a standard ordered Arrow schema and transfers the official exact event schema. */
+int32_t lance_ffi_realtime_event_table_schema(const struct ArrowSchema* input,
+    struct ArrowSchema* output, uint8_t* output_sha256, size_t output_len);
 /* Output contains the actual observed official MemWAL directory identity. */
 int32_t lance_ffi_realtime_event_store_observe(const LanceCStorage* storage,
     const uint8_t* accepted, size_t accepted_len, LanceCBuffer* output);
@@ -421,7 +427,7 @@ typedef struct LanceCOrdinaryInitialInput {
 
 int32_t lance_ffi_ordinary_initial_prepare(const char* dataset_uri,
     const uint8_t* scope, const uint8_t* schema_fence, const char* fingerprint,
-    uint64_t timestamp_ms, uint64_t deadline, uint64_t metadata_budget,
+    uint64_t timestamp_ms, uint64_t deadline, uint64_t metadata_budget, uint32_t schema_profile,
     const LanceCOrdinaryInitialInput* inputs, size_t count,
     const uint8_t* base_reference, size_t base_reference_len,
     const uint8_t* base_manifest, size_t base_manifest_len,
@@ -472,7 +478,7 @@ int32_t lance_ffi_selected_partition_next(LanceCSelectedPartition* reader,
 // Release this cursor only, not the governing task or sibling cursor.
 void lance_ffi_selected_partition_close(LanceCSelectedPartition* reader);
 
-// Private ordinary maintenance role of the same official ABI27 candidate.
+// Private ordinary maintenance role of the same official ABI28 candidate.
 // Host holds complete original accepted source receipts, canonical plan and
 // V249 attempt authority, resource grants and actual retirement. No public
 // COMPACT admission, provider mutation, publication or terminal receipt.

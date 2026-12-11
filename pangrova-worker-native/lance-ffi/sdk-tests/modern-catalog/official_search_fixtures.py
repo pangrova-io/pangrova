@@ -203,6 +203,7 @@ def generate(root: Path) -> dict:
         "full_text_row_ids": [row["_rowid"] for row in text],
         "plans": [flat_plan, vector_plan, text_plan, both_vector_plan, reopened_plan],
     }
+    (root / "official-search-source.json").write_text(json.dumps(before, indent=2) + "\n")
     (root / "official-search-evidence.json").write_text(json.dumps(result, indent=2) + "\n")
     return result
 

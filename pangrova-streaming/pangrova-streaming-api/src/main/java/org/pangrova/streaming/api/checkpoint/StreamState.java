@@ -1,7 +1,7 @@
 package org.pangrova.streaming.api.checkpoint;
 
 import org.pangrova.streaming.api.enums.StreamLifecycleState;
-import org.pangrova.streaming.api.enums.CdcTargetKind;
+import org.pangrova.common.cdc.CdcTargetKind;
 
 import java.time.Instant;
 import java.util.Map;
@@ -62,7 +62,7 @@ public record StreamState(
     /** Hard upper bound and default for the admitted offset width of one partition per publication. */
     public static final int MAX_BATCH_OFFSETS_PER_PARTITION = 1_000;
     private static final String BATCH_SIZE_PROPERTY = "batch_size";
-    public static final String TARGET_KIND_PROPERTY = "cdc.target.kind";
+    public static final String TARGET_KIND_PROPERTY = CdcTargetKind.PROPERTY;
 
     public StreamState {
         Objects.requireNonNull(streamName, "streamName must not be null");
@@ -90,13 +90,7 @@ public record StreamState(
     }
 
     private static CdcTargetKind targetKind(Map<String, String> properties) {
-        String configured = properties.get(TARGET_KIND_PROPERTY);
-        if (configured == null) return CdcTargetKind.BUSINESS_ROWS;
-        try {
-            return CdcTargetKind.valueOf(configured.strip().toUpperCase(java.util.Locale.ROOT));
-        } catch (IllegalArgumentException invalid) {
-            throw new IllegalArgumentException(TARGET_KIND_PROPERTY + " must be BUSINESS_ROWS or EVENT_TABLE", invalid);
-        }
+        return CdcTargetKind.fromProperties(properties);
     }
 
     /**

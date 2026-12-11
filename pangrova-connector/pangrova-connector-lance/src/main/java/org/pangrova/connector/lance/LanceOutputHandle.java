@@ -4,6 +4,7 @@ import com.fasterxml.jackson.annotation.JsonInclude;
 import org.pangrova.connector.api.enums.NativeWriteOperation;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.metadata.NativeWriteAllocation;
+import org.pangrova.connector.api.metadata.NativeDatasetSchemaProfile;
 import org.pangrova.connector.api.metadata.NativeDatasetFileLimits;
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.common.file.ExactObjectRevision;
@@ -120,6 +121,10 @@ public record LanceOutputHandle(LanceTableHandle table, NativeWriteAllocation al
     @Override
     public Optional<org.pangrova.connector.api.metadata.SourceTableState> nativeDatasetFileSource() {
         return nativeDatasetFileLimits().map(ignored -> LanceCatalogStore.state(table));
+    }
+
+    @Override public NativeDatasetSchemaProfile nativeDatasetSchemaProfile() {
+        return LanceRealtimeTableDeclaration.profile(table.properties(), table.columns());
     }
 
     @Override public Optional<SchemaTableName> targetTable() { return Optional.of(table.table()); }

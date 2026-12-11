@@ -24,6 +24,7 @@
 
 #include "lance_c_ffi.h"
 #include "lance/LanceStorageContext.h"
+#include "lance/LanceDatasetPublication.h"
 #include "engine/observability/PangrovaLog.h"
 #include "engine/write/WriteArrowExport.h"
 
@@ -140,10 +141,19 @@ void LanceBatchWriter::exportSchemaToArrow() {
   options.flattenConstant = true;
   facebook::velox::exportToArrow(emptyVector, exported.schema, options);
 
+  columnar::ArrowCData exact;
+  ArrowSchema* selected = &exported.schema;
+  if (config_.realtimeEventSchema) {
+    if (config_.operation != LanceWriteOperation::kCreate ||
+        LanceDatasetPublication::realtimeEventTableSchema(exported.schema, exact.schema) != config_.schemaFenceSha256) {
+      throw std::invalid_argument("Original realtime CREATE physical schema differs");
+    }
+    selected = &exact.schema;
+  }
   LanceStorageContext storage(config_.storageBinding);
   auto* writer = lance_ffi_writer_open(storage.get(),
       config_.outputPath.c_str(),
-      &exported.schema,
+      selected,
       static_cast<int32_t>(config_.operation),
       config_.expectedReadVersion,
       reinterpret_cast<const uint8_t*>(config_.acceptedBaseSnapshot.data()),
@@ -172,6 +182,9 @@ void LanceBatchWriter::exportSchemaToArrow() {
 }
 
 void LanceBatchWriter::writeBatch(const facebook::velox::RowVectorPtr& batch) {
+  if (config_.realtimeEventSchema && batch && batch->size() != 0) {
+    throw std::invalid_argument("Realtime event CREATE must be empty");
+  }
   if (!batch) {
     throw std::runtime_error(
         "LanceBatchWriter::writeBatch: batch must not be null");

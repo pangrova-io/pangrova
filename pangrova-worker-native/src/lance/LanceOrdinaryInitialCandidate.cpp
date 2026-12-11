@@ -194,7 +194,7 @@ OrdinaryInitialCandidate prepareOrdinaryInitialCandidate(const std::string& orig
         reinterpret_cast<const uint8_t*>(scope.data()),
         reinterpret_cast<const uint8_t*>(binding.schema_fence_sha256().digest().data()),
         request.commit_fingerprint().c_str(), timestampMs, request.deadline_epoch_ms(), kMaxMetadataBytes,
-        wires.data(), wires.size(), reinterpret_cast<const uint8_t*>(baseReference.data()), baseReference.size(),
+        static_cast<uint32_t>(binding.schema_profile()), wires.data(), wires.size(), reinterpret_cast<const uint8_t*>(baseReference.data()), baseReference.size(),
         reinterpret_cast<const uint8_t*>(baseManifest.data()), baseManifest.size(), slots.data(), slots.size(),
         &transaction.value, &manifest.value, &actualRows);
     if (result != 0) {

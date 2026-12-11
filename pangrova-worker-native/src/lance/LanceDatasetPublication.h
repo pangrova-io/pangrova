@@ -41,6 +41,8 @@ class LanceDatasetPublication final {
   static void validateSchemaRequest(
       const protocol::v2::DatasetSchemaFingerprintRequest& request);
   static std::array<uint8_t, 32> schemaFingerprint(const ArrowSchema& schema);
+  static std::array<uint8_t, 32> realtimeEventTableSchema(
+      const ArrowSchema& input, ArrowSchema& exact);
   static std::array<uint8_t, 32> managedBlobInputSchema(
       const ArrowSchema& input, const std::vector<const char*>& columns, ArrowSchema& logical);
   /** Invalid input throws; an indeterminate FFI publication returns UNKNOWN. */

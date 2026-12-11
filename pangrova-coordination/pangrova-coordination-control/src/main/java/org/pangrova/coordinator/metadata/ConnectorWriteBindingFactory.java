@@ -54,7 +54,7 @@ public final class ConnectorWriteBindingFactory {
         }
         if (allocation.isPresent()) {
             var output = lance(catalogBinding(descriptor), serialized, allocation.orElseThrow(),
-                    outputHandle.acceptedWriteBaseSnapshot());
+                    outputHandle.acceptedWriteBaseSnapshot(), outputHandle.nativeDatasetSchemaProfile());
             if (originalInput.isPresent()) {
                 return output.toBuilder().setLance(output.getLance().toBuilder().setOriginalInputAllocation(
                         OriginalArrowInputAllocationCodec.encode(originalInput.orElseThrow()))).build();
@@ -83,7 +83,8 @@ public final class ConnectorWriteBindingFactory {
 
     private static WriteOutputBinding lance(CatalogExecutionBinding catalog,
             SerializedConnectorOutputHandle serialized, NativeWriteAllocation nativeOutput,
-            java.util.Optional<org.pangrova.connector.api.metadata.AcceptedSourceSnapshot> baseSnapshot) {
+            java.util.Optional<org.pangrova.connector.api.metadata.AcceptedSourceSnapshot> baseSnapshot,
+            org.pangrova.connector.api.metadata.NativeDatasetSchemaProfile profile) {
         if (!nativeOutput.writeColumnNames().equals(serialized.getWriteColumnNamesList())) {
             throw new IllegalArgumentException("Native allocation columns differ from connector handle");
         }
@@ -105,7 +106,12 @@ public final class ConnectorWriteBindingFactory {
             case DELETE -> throw new IllegalArgumentException(
                     "Row deletion uses the control-plane path, not distributed write binding");
         };
+        if (profile == org.pangrova.connector.api.metadata.NativeDatasetSchemaProfile.REALTIME_EVENT
+                && operation != LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE) {
+            throw new IllegalArgumentException("Realtime event schema is reserved for the original empty CREATE");
+        }
         var binding = LanceWriteBinding.newBuilder()
+                .setSchemaProfile(org.pangrova.protocol.catalog.NativeDatasetSchemaProfiles.encode(profile))
                 .setCatalog(catalog).setOutputHandle(serialized)
                 .setDatasetUri(nativeOutput.datasetUri())
                 .setOperation(operation)

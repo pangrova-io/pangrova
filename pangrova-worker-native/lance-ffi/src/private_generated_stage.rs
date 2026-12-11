@@ -19,7 +19,13 @@ use object_store::{
 const MAX_STAGE_OBJECTS: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OutputKind { ManagedBlob, OrdinaryRewrite, ScalarIndex(uuid::Uuid) }
+enum OutputKind {
+    ManagedBlob,
+    OrdinaryRewrite,
+    ScalarIndex(uuid::Uuid),
+    IvfFlatIndex(uuid::Uuid),
+    InvertedIndex(uuid::Uuid),
+}
 
 fn error(message: &'static str) -> object_store::Error {
     object_store::Error::Generic { store: "private generated SDK stage", source: std::io::Error::other(message).into() }
@@ -87,6 +93,20 @@ impl GeneratedStageStore {
         Self::new(parent, limit, object_limit, OutputKind::ScalarIndex(index))
     }
 
+    pub(crate) fn new_ivf_flat_index(parent: &FsPath, limit: u64, object_limit: usize, index: uuid::Uuid)
+        -> std::result::Result<Arc<Self>, String> {
+        if index.is_nil() || object_limit < 2 {
+            return Err("IVF_FLAT stage lacks its original two-member allocation".into());
+        }
+        Self::new(parent, limit, 2, OutputKind::IvfFlatIndex(index))
+    }
+
+    pub(crate) fn new_inverted_index(parent: &FsPath, limit: u64, object_limit: usize, index: uuid::Uuid)
+        -> std::result::Result<Arc<Self>, String> {
+        if index.is_nil() { return Err("Inverted stage lacks its allocated index ID".into()); }
+        Self::new(parent, limit, object_limit, OutputKind::InvertedIndex(index))
+    }
+
     fn new(parent: &FsPath, limit: u64, object_limit: usize, kind: OutputKind) -> std::result::Result<Arc<Self>, String> {
         if !parent.is_absolute() || limit == 0 || object_limit == 0 || object_limit > MAX_STAGE_OBJECTS {
             return Err("Generated stage requires its admitted absolute spill directory and byte grant".into());
@@ -97,6 +117,8 @@ impl GeneratedStageStore {
             OutputKind::ManagedBlob => "managed-blob",
             OutputKind::OrdinaryRewrite => "ordinary-compact",
             OutputKind::ScalarIndex(_) => "scalar-index",
+            OutputKind::IvfFlatIndex(_) => "ivf-flat-index",
+            OutputKind::InvertedIndex(_) => "inverted-index",
         };
         let directory = parent.join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
         let mut builder = std::fs::DirBuilder::new();
@@ -148,6 +170,21 @@ impl GeneratedStageStore {
             OutputKind::ScalarIndex(index) => relative
                 .strip_prefix(&format!("_indices/{}/", index.hyphenated()))
                 .is_some_and(|name| !name.is_empty() && !name.contains('/') && name.ends_with(".lance")),
+            // Pinned official Lance15 IVF_FLAT has exactly these two files.
+            // Do not let a typed vector stage write arbitrary .idx objects.
+            OutputKind::IvfFlatIndex(index) => relative
+                .strip_prefix(&format!("_indices/{}/", index.hyphenated()))
+                .is_some_and(|name| matches!(name, "index.idx" | "auxiliary.idx")),
+            OutputKind::InvertedIndex(index) => relative
+                .strip_prefix(&format!("_indices/{}/", index.hyphenated()))
+                .is_some_and(|name| {
+                    if name == "metadata.lance" { return true; }
+                    let Some(part) = name.strip_prefix("part_") else { return false; };
+                    let Some((ordinal, member)) = part.split_once('_') else { return false; };
+                    ordinal.as_bytes().first().is_some_and(|byte| matches!(byte, b'1'..=b'9'))
+                        && ordinal.bytes().all(|byte| byte.is_ascii_digit())
+                        && matches!(member, "docs.lance" | "invert.lance" | "tokens.lance")
+                }),
         }
     }
 
@@ -176,6 +213,46 @@ impl GeneratedStageStore {
             return Err(error("Scalar index has unjoined local output owners"));
         }
         self.seal()
+    }
+
+    pub(crate) fn seal_ivf_flat_index(&self, index: uuid::Uuid) -> Result<BTreeMap<Path, u64>> {
+        if self.kind != OutputKind::IvfFlatIndex(index) || Arc::strong_count(&self.directory) != 1 {
+            return Err(error("IVF_FLAT stage has unjoined local output owners"));
+        }
+        let members = self.seal()?;
+        // The role-specific write ledger has already restricted the names;
+        // both actual physical files must have closed.
+        if members.len() != 2 {
+            return Err(error("IVF_FLAT stage lacks its original two closed index members"));
+        }
+        Ok(members)
+    }
+
+    pub(crate) fn seal_inverted_index(&self, index: uuid::Uuid) -> Result<BTreeMap<Path, u64>> {
+        if self.kind != OutputKind::InvertedIndex(index) || Arc::strong_count(&self.directory) != 1 {
+            return Err(error("Inverted stage has unjoined local output owners"));
+        }
+        let inventory = self.seal()?;
+        let prefix = format!("_indices/{}/", index.hyphenated());
+        let mut metadata = false;
+        let mut partitions = BTreeMap::<String, u8>::new();
+        for path in inventory.keys() {
+            let relative = self.relative(path)?;
+            let name = relative.strip_prefix(&prefix)
+                .ok_or_else(|| error("Inverted stage member differs from its allocated index"))?;
+            if name == "metadata.lance" { metadata = true; continue; }
+            let (ordinal, member) = name.strip_prefix("part_").and_then(|part| part.split_once('_'))
+                .ok_or_else(|| error("Inverted stage member lacks its actual partition"))?;
+            let bit = match member {
+                "docs.lance" => 1, "invert.lance" => 2, "tokens.lance" => 4,
+                _ => return Err(error("Inverted stage member differs from its typed component")),
+            };
+            *partitions.entry(ordinal.to_owned()).or_default() |= bit;
+        }
+        if !metadata || partitions.is_empty() || partitions.values().any(|components| *components != 7) {
+            return Err(error("Inverted stage lacks its closed metadata and complete partition files"));
+        }
+        Ok(inventory)
     }
 
     /// This proves local spill cleanup only. Provider receipts and snapshot

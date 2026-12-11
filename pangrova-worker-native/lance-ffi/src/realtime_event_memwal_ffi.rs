@@ -3,6 +3,7 @@
 use std::{ffi::c_char, io::Cursor, ptr, slice};
 
 use arrow_ipc::reader::StreamReader;
+use arrow_schema::ffi::FFI_ArrowSchema;
 use prost::Message;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -10,7 +11,8 @@ use uuid::Uuid;
 use crate::{canonical::pangrova::protocol::v2::AcceptedSourceSnapshotRef,
     managed_reference, modern_read_ffi::{ffi, runtime},
     modern_storage_ffi::{into_c_buffer, scoped_storage, LanceCBuffer, LanceCStorage},
-    realtime_event_memwal::{observe_admitted_event_store, publish_admitted_events},
+    realtime_event_memwal::{event_table_schema, observe_admitted_event_store, publish_admitted_events,
+        OriginalFragmentExtent},
     storage::StorageContext, write_identity::parse_required_string};
 
 const MAX_REFERENCE_BYTES: usize = 1024 * 1024;
@@ -24,6 +26,9 @@ pub struct LanceCRealtimeEventOptions {
     shard: [u8; 16],
     fragment_sha256: [u8; 32],
     native_memory_bytes: u64,
+    expected_rows: u64,
+    first_offset: i64,
+    last_offset_exclusive: i64,
 }
 
 #[repr(C)]
@@ -50,6 +55,28 @@ fn reference(storage: *const LanceCStorage, bytes: *const u8, length: usize)
     let context = scoped_storage(storage, &reference.dataset_uri, Some(&reference.tenant_id))?;
     context.require_binding(reference.catalog.as_ref().ok_or("No original catalog")?, &reference.tenant_id)?;
     Ok((context, reference))
+}
+
+/// Returns the official exact event-table schema and its existing V1 shape
+/// digest; the caller owns and releases the transferred Arrow schema on success.
+#[no_mangle]
+pub unsafe extern "C" fn lance_ffi_realtime_event_table_schema(input: *const FFI_ArrowSchema,
+    output: *mut FFI_ArrowSchema, output_sha256: *mut u8, output_len: usize) -> i32 {
+    ffi(-1, || {
+        if input.is_null() || output.is_null() || output_sha256.is_null() || output_len != 32 {
+            return Err("Realtime CREATE schema requires complete original output slots".into());
+        }
+        let input = arrow_schema::Schema::try_from(unsafe { &*input }).map_err(|error| error.to_string())?;
+        let schema = event_table_schema(&input).map_err(|error| error.to_string())?;
+        let digest = crate::physical_schema_identity::try_fingerprint(&schema)
+            .map_err(|error| error.to_string())?;
+        let exported = FFI_ArrowSchema::try_from(&schema).map_err(|error| error.to_string())?;
+        unsafe {
+            output.write(exported);
+            ptr::copy_nonoverlapping(digest.as_ptr(), output_sha256, digest.len());
+        }
+        Ok(0)
+    })
 }
 
 /// Observes the exact original accepted schema and official MemWAL incarnation.
@@ -92,8 +119,13 @@ pub unsafe extern "C" fn lance_ffi_realtime_events_publish(storage: *const Lance
         if batch.num_rows() == 0 || batch.get_array_memory_size() > memory_bytes || reader.next().is_some() {
             return Err("Realtime event staged fragment must contain one complete bounded event batch".into());
         }
+        let extent = OriginalFragmentExtent {
+            rows: usize::try_from(options.expected_rows).map_err(|error| error.to_string())?,
+            first_offset: options.first_offset,
+            last_offset_exclusive: options.last_offset_exclusive,
+        };
         let facts = runtime()?.block_on(publish_admitted_events(&context, &accepted, &directory,
-            Uuid::from_bytes(options.shard), batch, memory_bytes))?;
+            Uuid::from_bytes(options.shard), batch, extent, memory_bytes))?;
         let receipt = LanceCRealtimeEventReceipt {
             base_version: facts.base_version,
             shard_version: facts.shard_version,

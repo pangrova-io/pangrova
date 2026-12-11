@@ -88,13 +88,17 @@ proto::RuntimeCommandResponse NativeDatasetControl::schemaFingerprint(
     const auto empty = facebook::velox::BaseVector::create(type, 0, pool.get());
     SchemaGuard schema;
     facebook::velox::exportToArrow(empty, schema.schema);
-    const auto fingerprint = lance::LanceDatasetPublication::schemaFingerprint(schema.schema);
+    SchemaGuard realtime;
+    const auto eventProfile = request.schema_profile() == proto::LANCE_DATASET_SCHEMA_PROFILE_REALTIME_EVENT;
+    const auto fingerprint = eventProfile
+        ? lance::LanceDatasetPublication::realtimeEventTableSchema(schema.schema, realtime.schema)
+        : lance::LanceDatasetPublication::schemaFingerprint(schema.schema);
     proto::DatasetSchemaFingerprintResult result;
     result.mutable_physical_schema_sha256()->set_algorithm(proto::Checksum::ALGORITHM_SHA256);
     result.mutable_physical_schema_sha256()->set_digest(fingerprint.data(), fingerprint.size());
     if (request.include_input_arrow_schema()) {
       SchemaGuard logical;
-      ArrowSchema* selected = &schema.schema;
+      ArrowSchema* selected = eventProfile ? &realtime.schema : &schema.schema;
       if (!request.managed_blob_columns().empty()) {
         std::vector<const char*> columns;
         columns.reserve(request.managed_blob_columns_size());

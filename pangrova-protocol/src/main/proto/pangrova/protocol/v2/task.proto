@@ -358,6 +358,7 @@ message LanceWriteBinding {
   // Ordinary bounded file metadata, never a Blob or Artifact authority.
   // The task attempt and data URI are assigned by the original dispatch owner.
   OrdinaryDatasetFileIssuance ordinary_file = 15;
+  LanceDatasetSchemaProfile schema_profile = 16;
 }
 
 // One ordinary V2.0 data-file allocation. Bounds are present in the original

@@ -2,14 +2,14 @@
 //! existing COMMITTING intent, exact dataset/partition lease and source range.
 //! This component neither issues tasks nor acknowledges source offsets.
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     future::Future,
     sync::Arc,
     time::Duration,
 };
 
 use arrow_array::{Array, BinaryArray, Int32Array, Int64Array, RecordBatch, StringArray, UInt32Array};
-use arrow_schema::{DataType, Schema};
+use arrow_schema::{DataType, Field, Schema};
 use arrow_select::take::take;
 use futures::TryStreamExt;
 use lance::{
@@ -17,7 +17,7 @@ use lance::{
         ShardWriterConfig},
     Dataset,
 };
-use lance_core::{Error, Result};
+use lance_core::{datatypes::LANCE_UNENFORCED_PRIMARY_KEY, Error, Result};
 use lance_io::object_store::{ObjectStore as LanceStore, ObjectStoreRegistry};
 use object_store::path::Path;
 use sha2::{Digest, Sha256};
@@ -46,6 +46,51 @@ pub(crate) struct EventPublication {
     pub(crate) inserted_rows: usize,
 }
 
+/// The immutable original stage extent. Every decoded source record remains whole,
+/// even when control records leave gaps between its offsets.
+#[derive(Clone, Copy)]
+pub(crate) struct OriginalFragmentExtent {
+    pub(crate) rows: usize,
+    pub(crate) first_offset: i64,
+    pub(crate) last_offset_exclusive: i64,
+}
+
+impl OriginalFragmentExtent {
+    fn require_batch(self, batch: &RecordBatch) -> Result<()> {
+        if self.rows == 0 || self.rows > MAX_EVENTS || batch.num_rows() != self.rows
+            || self.first_offset < 0 || self.last_offset_exclusive <= self.first_offset {
+            return Err(invalid("Original event fragment row extent differs from its journal"));
+        }
+        let offsets = column::<Int64Array>(batch, "offset")?;
+        let ordinals = column::<Int32Array>(batch, "decode_ordinal")?;
+        let mut previous_offset: Option<i64> = None;
+        let mut previous_ordinal: i32 = 0;
+        for row in 0..self.rows {
+            if offsets.is_null(row) || ordinals.is_null(row) {
+                return Err(invalid("Original event record position is absent"));
+            }
+            let offset = offsets.value(row);
+            let ordinal = ordinals.value(row);
+            if offset < self.first_offset || offset >= self.last_offset_exclusive {
+                return Err(invalid("Original event position differs from its staged extent"));
+            }
+            match previous_offset {
+                None if offset == self.first_offset && ordinal == 0 => {}
+                Some(previous) if offset == previous
+                    && previous_ordinal.checked_add(1) == Some(ordinal) => {}
+                Some(previous) if offset > previous && ordinal == 0 => {}
+                _ => return Err(invalid("Original event source record is incomplete or out of order")),
+            }
+            previous_offset = Some(offset);
+            previous_ordinal = ordinal;
+        }
+        if previous_offset.and_then(|offset| offset.checked_add(1)) != Some(self.last_offset_exclusive) {
+            return Err(invalid("Original event fragment final position differs from its journal"));
+        }
+        Ok(())
+    }
+}
+
 /// One bounded, already admitted source partition. A source event key is the
 /// canonical digest of its physical incarnation, topic, partition, offset and
 /// decode ordinal. The owning catalog assigns the same shard to every event of
@@ -55,6 +100,7 @@ pub(crate) async fn publish_events<F, Fut>(
     base_path: &Path,
     shard: Uuid,
     expected: RecordBatch,
+    extent: OriginalFragmentExtent,
     memory_bytes: usize,
     mut reopen: F,
 ) -> Result<EventPublication>
@@ -66,6 +112,7 @@ where
         return Err(invalid("Invalid admitted MemWAL memory grant"));
     }
     require_table(dataset, &expected)?;
+    extent.require_batch(&expected)?;
     let expected_keys = event_positions(&expected, memory_bytes, shard)?;
     let details = dataset.mem_wal_index_details().await?
         .ok_or_else(|| invalid("Realtime event table has no official MemWAL"))?;
@@ -152,14 +199,8 @@ fn same_fields(schema: &Schema, incoming: &Schema) -> bool {
                 && a.is_nullable() == b.is_nullable())
 }
 
-fn require_event_schema(dataset: &Dataset) -> Result<()> {
-    dataset.schema().verify_primary_key()?;
-    let keys = dataset.schema().unenforced_primary_key();
-    if keys.len() != 1 || keys[0].name != EVENT_KEY {
-        return Err(invalid("Realtime event dataset has no exact event identity key"));
-    }
-    let schema = Schema::from(dataset.schema());
-    let required = [
+fn event_fields() -> [(&'static str, DataType, bool); 13] {
+    [
         (EVENT_KEY, DataType::Utf8, false),
         ("source_provider", DataType::Utf8, false),
         ("source_incarnation", DataType::Utf8, false),
@@ -173,7 +214,52 @@ fn require_event_schema(dataset: &Dataset) -> Result<()> {
         ("source_table", DataType::Utf8, false),
         ("source_schema_sha256", DataType::Utf8, false),
         ("source_record_sha256", DataType::Utf8, false),
-    ];
+    ]
+}
+
+/// Apply the explicit declared event profile to an empty ordinary Native schema.
+/// Only the official Lance primary-key field annotation and the exact typed
+/// event nullability are introduced; the caller's ordered physical types match.
+pub(crate) fn event_table_schema(input: &Schema) -> Result<Schema> {
+    let required = event_fields();
+    if input.fields().len() != required.len()
+        || input.fields().iter().zip(required.iter()).any(|(actual, (name, kind, _))|
+            actual.name() != *name || actual.data_type() != kind) {
+        return Err(invalid("Realtime CREATE requires the original ordered physical event types"));
+    }
+    let schema = Schema::new(required.into_iter().map(|(name, kind, nullable)| {
+        let field = Field::new(name, kind, nullable);
+        if name == EVENT_KEY {
+            field.with_metadata(HashMap::from([
+                (LANCE_UNENFORCED_PRIMARY_KEY.to_string(), "true".to_string()),
+            ]))
+        } else {
+            field
+        }
+    }).collect::<Vec<_>>());
+    // Have the official schema implementation confirm the primary-key field;
+    // the preexisting physical fence deliberately excludes field metadata.
+    let lance = lance_core::datatypes::Schema::try_from(&schema)?;
+    lance.verify_primary_key()?;
+    let keys = lance.unenforced_primary_key();
+    if keys.len() != 1 || keys[0].name != EVENT_KEY {
+        return Err(invalid("Official Lance event schema has no exact primary key"));
+    }
+    Ok(schema)
+}
+
+pub(crate) fn require_event_schema(dataset: &Dataset) -> Result<()> {
+    require_event_lance_schema(dataset.schema())
+}
+
+pub(crate) fn require_event_lance_schema(original: &lance_core::datatypes::Schema) -> Result<()> {
+    original.verify_primary_key()?;
+    let keys = original.unenforced_primary_key();
+    if keys.len() != 1 || keys[0].name != EVENT_KEY {
+        return Err(invalid("Realtime event dataset has no exact event identity key"));
+    }
+    let schema = Schema::from(original);
+    let required = event_fields();
     if schema.fields().len() != required.len()
         || schema.fields().iter().zip(required).any(|(actual, (name, kind, nullable))|
             actual.name() != name || actual.data_type() != &kind || actual.is_nullable() != nullable) {
@@ -205,7 +291,8 @@ async fn event_store_incarnation(dataset: &Dataset) -> Result<String> {
 /// observation independently reopens that same original accepted manifest.
 pub(crate) async fn publish_admitted_events(storage: &StorageContext,
     reference: &AcceptedSourceSnapshotRef, original_dir: &str, shard: Uuid,
-    expected: RecordBatch, memory_bytes: usize) -> std::result::Result<EventPublication, String> {
+    expected: RecordBatch, extent: OriginalFragmentExtent, memory_bytes: usize)
+        -> std::result::Result<EventPublication, String> {
     let dataset = modern_managed::open_for_uncommitted_write(storage, reference).await?;
     if event_store_incarnation(&dataset).await.map_err(|error| error.to_string())? != original_dir {
         return Err("Realtime event store differs from its original Native observation".into());
@@ -214,7 +301,7 @@ pub(crate) async fn publish_admitted_events(storage: &StorageContext,
     // the accepted-manifest opener, not a mutable listing or new warehouse.
     let (_, base) = LanceStore::from_uri_and_params(Arc::new(ObjectStoreRegistry::default()),
         &reference.dataset_uri, &storage.static_params()).await.map_err(|error| error.to_string())?;
-    publish_events(&dataset, &base, shard, expected, memory_bytes, || async {
+    publish_events(&dataset, &base, shard, expected, extent, memory_bytes, || async {
         modern_managed::open_for_uncommitted_write(storage, reference).await.map(Arc::new)
             .map_err(|error| Error::invalid_input(error))
     }).await.map_err(|error| error.to_string())
@@ -416,8 +503,6 @@ mod tests {
     use arrow_ipc::writer::StreamWriter;
     use arrow_schema::Field;
     use lance::dataset::WriteParams;
-    use lance_core::datatypes::LANCE_UNENFORCED_PRIMARY_KEY;
-    use std::collections::HashMap;
 
     fn typed_image(amount: i64) -> Vec<u8> {
         let schema = Arc::new(Schema::new(vec![Field::new("amount", DataType::Int64, false)]));
@@ -433,28 +518,42 @@ mod tests {
     }
 
     #[test]
+    fn staged_source_extent_keeps_whole_records_across_control_record_gaps() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("offset", DataType::Int64, false),
+            Field::new("decode_ordinal", DataType::Int32, false),
+        ]));
+        let batch = RecordBatch::try_new(schema, vec![
+            Arc::new(Int64Array::from(vec![10, 10, 13, 13])),
+            Arc::new(Int32Array::from(vec![0, 1, 0, 1])),
+        ]).unwrap();
+        OriginalFragmentExtent { rows: 4, first_offset: 10, last_offset_exclusive: 14 }
+            .require_batch(&batch).unwrap();
+    }
+
+    #[test]
     fn official_memwal_reopens_the_same_events_and_replay_does_not_rewrite() {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         runtime.block_on(async {
             let directory = std::env::temp_dir().join(format!("pangrova-events-{}", Uuid::new_v4()));
             let uri = directory.to_string_lossy().into_owned();
-            let schema = Arc::new(Schema::new(vec![
-                Field::new(EVENT_KEY, DataType::Utf8, false).with_metadata(HashMap::from([
-                    (LANCE_UNENFORCED_PRIMARY_KEY.to_string(), "true".to_string()),
-                ])),
-                Field::new("source_provider", DataType::Utf8, false),
-                Field::new("source_incarnation", DataType::Utf8, false),
-                Field::new("topic", DataType::Utf8, false),
-                Field::new("partition", DataType::Int32, false),
-                Field::new("offset", DataType::Int64, false),
-                Field::new("decode_ordinal", DataType::Int32, false),
-                Field::new("operation", DataType::Utf8, false),
-                Field::new("before_image", DataType::Binary, true),
-                Field::new("after_image", DataType::Binary, true),
-                Field::new("source_table", DataType::Utf8, false),
-                Field::new("source_schema_sha256", DataType::Utf8, false),
-                Field::new("source_record_sha256", DataType::Utf8, false),
-            ]));
+            let ordinary = Schema::new(event_fields().into_iter()
+                .map(|(name, kind, _)| Field::new(name, kind, true)).collect::<Vec<_>>());
+            use arrow_schema::ffi::FFI_ArrowSchema;
+            let input = FFI_ArrowSchema::try_from(&ordinary).unwrap();
+            let mut output = FFI_ArrowSchema::empty();
+            let mut digest = [0u8; 32];
+            assert_eq!(unsafe {
+                crate::realtime_event_memwal_ffi::lance_ffi_realtime_event_table_schema(
+                    &input, &mut output, digest.as_mut_ptr(), digest.len())
+            }, 0);
+            let schema = Arc::new(Schema::try_from(&output).unwrap());
+            assert_eq!(schema.as_ref(), &event_table_schema(&ordinary).unwrap());
+            assert_eq!(digest, crate::physical_schema_identity::try_fingerprint(&schema).unwrap());
+            assert_eq!(schema.field(0).metadata().get(LANCE_UNENFORCED_PRIMARY_KEY),
+                Some(&"true".to_string()));
+            assert!(!schema.field(0).is_nullable());
+            assert!(schema.field(8).is_nullable());
             let empty = RecordBatch::new_empty(schema.clone());
             let mut dataset = Dataset::write(RecordBatchIterator::new([Ok(empty)], schema.clone()),
                 uri.as_str(), Some(WriteParams::default())).await.unwrap();
@@ -483,14 +582,15 @@ mod tests {
             let shard = source_shard("fixture", "fixture-physical-source", "orders", 0);
             assert_eq!(shard.to_string(), "967294a1-93b9-801f-81ae-1dbb76d29447");
             let root = Path::from_filesystem_path(&directory).unwrap();
-            let first = publish_events(&dataset, &root, shard, events.clone(), 4 << 20, || {
+            let extent = OriginalFragmentExtent { rows: 2, first_offset: 10, last_offset_exclusive: 11 };
+            let first = publish_events(&dataset, &root, shard, events.clone(), extent, 4 << 20, || {
                 let uri = uri.clone();
                 async move { Ok(Arc::new(Dataset::open(&uri).await?)) }
             })
                 .await.unwrap();
             assert_eq!((first.matched_rows, first.inserted_rows), (2, 2));
             let reopened = Dataset::open(&uri).await.unwrap();
-            let replay = publish_events(&reopened, &root, shard, events, 4 << 20,
+            let replay = publish_events(&reopened, &root, shard, events, extent, 4 << 20,
                 || {
                     let uri = uri.clone();
                     async move { Ok(Arc::new(Dataset::open(&uri).await?)) }

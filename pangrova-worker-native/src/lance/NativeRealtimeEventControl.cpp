@@ -247,6 +247,9 @@ pb::RuntimeCommandResponse NativeRealtimeEventControl::publish(
     std::copy_n(fragment.shard_id().data(), sizeof(options.shard), options.shard);
     std::copy_n(fragment.content_sha256().data(), sizeof(options.fragment_sha256), options.fragment_sha256);
     options.native_memory_bytes = request.native_memory_bytes();
+    options.expected_rows = static_cast<uint64_t>(fragment.rows());
+    options.first_offset = fragment.first_offset();
+    options.last_offset_exclusive = fragment.last_offset_exclusive();
     LanceCRealtimeEventReceipt actual{};
     requireSdk(lance_ffi_realtime_events_publish(storage.get(), &options,
         reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), &actual));

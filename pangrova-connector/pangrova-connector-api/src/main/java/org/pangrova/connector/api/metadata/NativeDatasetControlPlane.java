@@ -21,6 +21,23 @@ public interface NativeDatasetControlPlane {
      */
     byte[] schemaFingerprint(ConnectorSession session, List<ConnectorTableMetadata.Column> columns);
 
+    /** The formal original event CREATE and independent SDK initialization must both be installed. */
+    default boolean supportsRealtimeEventTableCreate() {
+        return false;
+    }
+
+    /**
+     * Returns the exact explicitly chosen format-owned physical schema. Ordinary
+     * callers retain the established standard fingerprint path.
+     */
+    default byte[] schemaFingerprint(ConnectorSession session, List<ConnectorTableMetadata.Column> columns,
+            NativeDatasetSchemaProfile profile) {
+        if (profile != NativeDatasetSchemaProfile.STANDARD) {
+            throw new UnsupportedOperationException("Native dataset schema profile is not qualified");
+        }
+        return schemaFingerprint(session, columns);
+    }
+
     /**
      * Private schema-only observation of the same Native input used by the physical fingerprint.
      * The caller must retain its exact table declaration. This grants no managed-media write.

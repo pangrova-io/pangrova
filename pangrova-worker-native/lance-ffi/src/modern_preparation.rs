@@ -819,6 +819,18 @@ pub(crate) async fn prepare(
         return Err("Reserved candidate contains a different canonical winning transaction".into());
     }
     let actual = managed_manifest_facts(candidate.manifest())?;
+    match wire::LanceDatasetSchemaProfile::try_from(inputs.binding.schema_profile) {
+        Ok(wire::LanceDatasetSchemaProfile::Standard) => {}
+        Ok(wire::LanceDatasetSchemaProfile::RealtimeEvent)
+            if inputs.operation == LanceWriteOperation::Create && actual.visible_rows == 0 => {
+            #[cfg(feature = "official-candidate")]
+            crate::realtime_event_memwal::require_event_schema(&candidate)
+                .map_err(|error| error.to_string())?;
+            #[cfg(not(feature = "official-candidate"))]
+            return Err("Official realtime event schema profile is not available".into());
+        }
+        _ => return Err("Invalid original empty realtime CREATE candidate".into()),
+    }
     let winners = operation_fragments(&transaction.operation)?;
     let mut expected_data = winner_data_objects(winners)?;
     let mut expected_rows = transaction_row_count(&transaction)?;

@@ -2985,6 +2985,11 @@ file {
     field { name: "original_revision" number: 14 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExactObjectRevisionRef" json_name: "originalRevision" }
     field { name: "content_sha256" number: 15 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "contentSha256" }
   }
+  enum_type {
+    name: "LanceDatasetSchemaProfile"
+    value { name: "LANCE_DATASET_SCHEMA_PROFILE_STANDARD" number: 0 }
+    value { name: "LANCE_DATASET_SCHEMA_PROFILE_REALTIME_EVENT" number: 1 }
+  }
   options { java_package: "org.pangrova.protocol.v2" java_multiple_files: true }
   syntax: "proto3"
 }
@@ -3252,6 +3257,7 @@ file {
     field { name: "original_input_allocation" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.OriginalArrowInputAllocation" json_name: "originalInputAllocation" }
     field { name: "original_input_task" number: 14 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.OriginalArrowInputTaskIssuance" json_name: "originalInputTask" }
     field { name: "ordinary_file" number: 15 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.OrdinaryDatasetFileIssuance" json_name: "ordinaryFile" }
+    field { name: "schema_profile" number: 16 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.LanceDatasetSchemaProfile" json_name: "schemaProfile" }
   }
   message_type {
     name: "OrdinaryDatasetFileIssuance"
@@ -4734,6 +4740,7 @@ file {
     field { name: "deadline_epoch_ms" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "deadlineEpochMs" }
     field { name: "include_input_arrow_schema" number: 6 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "includeInputArrowSchema" }
     field { name: "managed_blob_columns" number: 8 label: LABEL_REPEATED type: TYPE_STRING json_name: "managedBlobColumns" }
+    field { name: "schema_profile" number: 9 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.LanceDatasetSchemaProfile" json_name: "schemaProfile" }
     reserved_range { start: 7 end: 8 }
     reserved_name: "managed_blob_column"
   }

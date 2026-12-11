@@ -1,11 +1,13 @@
-//! Private official full BTree producer. An already admitted retained source
+//! Private official full stable-index producer for BTree and explicitly
+//! typed single-segment vector/full-text operations. An already admitted retained source
 //! owns all reads; an independent bounded local SDK stage owns only its
 //! allocated INDEX namespace. No provider write or catalog publication here.
 use super::*;
+use super::index_query::OfficialSearchKind;
 use async_trait::async_trait;
 use futures::{stream, StreamExt};
 use lance::{
-    dataset::builder::DatasetBuilder, index::DatasetIndexExt, session::Session, Dataset,
+    dataset::builder::DatasetBuilder, index::{DatasetIndexExt, vector::VectorIndexParams}, session::Session, Dataset,
 };
 use lance_file::reader::FileReaderOptions;
 use lance_index::{IndexType, scalar::{BuiltinIndexType, ScalarIndexParams}};
@@ -31,7 +33,7 @@ const MAX_INDEX_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_METADATA_BYTES: u64 = 8 * 1024 * 1024;
 const IO_CHUNK: usize = 64 * 1024;
 
-pub(crate) struct ScalarBuildGrant {
+pub(crate) struct IndexBuildGrant {
     pub(crate) rows: u64,
     pub(crate) field: i32,
     pub(crate) field_name: String,
@@ -45,27 +47,36 @@ pub(crate) struct ScalarBuildGrant {
     pub(crate) metadata_bytes: u64,
 }
 
-pub(crate) struct ScalarIndexOutput {
+/// The existing scalar command remains an explicit BTree caller of the same
+/// bounded physical owner. Its persisted typed wire is unchanged.
+pub(crate) type ScalarBuildGrant = IndexBuildGrant;
+
+#[derive(Clone, Copy)]
+enum IndexBuildKind { ScalarI64, Search(OfficialSearchKind) }
+
+pub(crate) struct OfficialIndexOutput {
     pub(crate) relative: String,
     pub(crate) sha256: [u8; 32],
     pub(crate) object: ExactObject,
 }
-impl ScalarIndexOutput {
+impl OfficialIndexOutput {
     pub(crate) fn size(&self) -> u64 { self.object.size() }
     pub(crate) async fn chunks(&self) -> Result<BoxStream<'static, object_store::Result<bytes::Bytes>>> {
         Ok(self.object.stream_range(0..self.object.size(), IO_CHUNK).await?)
     }
 }
 
-pub(crate) struct ScalarIndexStage {
+pub(crate) struct OfficialIndexStage {
     pub(crate) frozen: FrozenSnapshotCandidate,
     pub(crate) index: IndexMetadata,
     pub(crate) rows: u64,
-    outputs: Vec<ScalarIndexOutput>,
+    outputs: Vec<OfficialIndexOutput>,
     owner: Arc<GeneratedStageStore>,
 }
-impl ScalarIndexStage {
-    pub(crate) fn outputs(&self) -> &[ScalarIndexOutput] { &self.outputs }
+pub(crate) type ScalarIndexStage = OfficialIndexStage;
+
+impl OfficialIndexStage {
+    pub(crate) fn outputs(&self) -> &[OfficialIndexOutput] { &self.outputs }
 
     // Private spill ownership ends only after original transfers join.
     // This cannot acknowledge any destination or publish a version.
@@ -81,7 +92,7 @@ impl ScalarIndexStage {
 
 fn denied(message: &'static str) -> object_store::Error {
     object_store::Error::Generic {
-        store: "private official scalar index",
+        store: "private official index",
         source: std::io::Error::other(message).into(),
     }
 }
@@ -99,7 +110,7 @@ struct IndexBuildStore {
 }
 impl std::fmt::Display for IndexBuildStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("PrivateScalarIndexBuildStore")
+        f.write_str("PrivateOfficialIndexBuildStore")
     }
 }
 impl IndexBuildStore {
@@ -190,7 +201,7 @@ fn valid_identifier(value: &str) -> bool {
 }
 
 impl SnapshotReadSession {
-    pub(crate) async fn require_scalar_build(&self, grant: &ScalarBuildGrant) -> Result<Vec<u32>> {
+    async fn require_index_build(&self, grant: &IndexBuildGrant, kind: IndexBuildKind) -> Result<Vec<u32>> {
         use index_query::{MAX_QUERY_FRAGMENTS, MAX_QUERY_ROWS, STABLE_IDENTITY_ROW_BYTES};
         self.require_complete_mutation_scope()?;
         if grant.rows == 0 || grant.rows > self.row_budget.min(MAX_QUERY_ROWS)
@@ -217,8 +228,16 @@ impl SnapshotReadSession {
         }
         let field = self.manifest.schema.fields.iter().find(|field| field.id == grant.field)
             .ok_or_else(|| invalid("Scalar field is absent from the original accepted schema"))?;
-        if field.name != grant.field_name || self.schema().field_with_name(&field.name)?.data_type() != &DataType::Int64 {
-            return Err(invalid("Scalar build requires its original exact i64 field"));
+        if field.name != grant.field_name {
+            return Err(invalid("Official index field differs from its original stable field ID"));
+        }
+        let schema = self.schema();
+        let arrow = schema.field_with_name(&field.name)?;
+        match kind {
+            IndexBuildKind::ScalarI64 if arrow.data_type() != &DataType::Int64 =>
+                return Err(invalid("Scalar build requires its original exact i64 field")),
+            IndexBuildKind::Search(search) => search.require_field(arrow)?,
+            _ => {}
         }
         let mut rows = 0u64;
         let mut fragments = Vec::with_capacity(self.manifest.fragments.len());
@@ -239,7 +258,18 @@ impl SnapshotReadSession {
     /// receives actual immutable member facts and later performs publication.
     pub(crate) async fn prepare_scalar_index(&self, grant: &ScalarBuildGrant, spill: &FsPath)
         -> Result<ScalarIndexStage> {
-        let fragments = self.require_scalar_build(grant).await?;
+        self.prepare_index(grant, IndexBuildKind::ScalarI64, spill).await
+    }
+
+    pub(crate) async fn prepare_official_search_index(
+        &self, grant: &IndexBuildGrant, kind: OfficialSearchKind, spill: &FsPath,
+    ) -> Result<OfficialIndexStage> {
+        self.prepare_index(grant, IndexBuildKind::Search(kind), spill).await
+    }
+
+    async fn prepare_index(&self, grant: &IndexBuildGrant, kind: IndexBuildKind, spill: &FsPath)
+        -> Result<OfficialIndexStage> {
+        let fragments = self.require_index_build(grant, kind).await?;
         self.manifest_object.verify().await?;
         let mut sources = self.objects.receipts.values()
             .map(|object| (object.location().clone(), object.clone())).collect::<HashMap<_, _>>();
@@ -247,8 +277,16 @@ impl SnapshotReadSession {
         let selected = sources.keys().cloned().collect();
         let source = Arc::new(ExactReadOnlyStore::with_inventory(sources, self.metadata_budget)?);
         let base = self.objects.root(None)?.clone();
-        let output = GeneratedStageStore::new_scalar_index(spill, grant.output_bytes, grant.output_objects,
-            grant.index_uuid).map_err(invalid)?;
+        let output = match kind {
+            IndexBuildKind::ScalarI64 => GeneratedStageStore::new_scalar_index(
+                spill, grant.output_bytes, grant.output_objects, grant.index_uuid),
+            IndexBuildKind::Search(OfficialSearchKind::IvfFlatL2 { .. }) =>
+                GeneratedStageStore::new_ivf_flat_index(spill, grant.output_bytes, grant.output_objects,
+                    grant.index_uuid),
+            IndexBuildKind::Search(OfficialSearchKind::Utf8Bm25SimpleEnglishV15) =>
+                GeneratedStageStore::new_inverted_index(spill, grant.output_bytes, grant.output_objects,
+                    grant.index_uuid),
+        }.map_err(invalid)?;
         let index_root = base.clone().join("_indices").join(grant.index_uuid.to_string());
         let owner = Arc::new(IndexBuildStore {
             source: source.clone(), selected, base: base.clone(), index_root, output: output.clone(),
@@ -268,9 +306,35 @@ impl SnapshotReadSession {
             return Err(invalid("Scalar SDK build differs from its original accepted snapshot"));
         }
         source.allow_data_reads();
-        let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
-        let index = dataset.create_index_builder(&[grant.field_name.as_str()], IndexType::BTree, &params)
-            .name(grant.index_name.clone()).index_uuid(grant.index_uuid).execute_uncommitted().await?;
+        if let IndexBuildKind::Search(search) = kind {
+            // Prove the actual original admitted feature/UTF8 values before
+            // invoking the official writer. This owns the stable row domain;
+            // neither an index declaration nor a generic Artifact is a source.
+            self.read_official_search_source(&dataset, &grant.field_name, search, grant.rows).await?;
+        }
+        let index = match kind {
+            IndexBuildKind::ScalarI64 => {
+                let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
+                dataset.create_index_builder(&[grant.field_name.as_str()], IndexType::BTree, &params)
+                    .name(grant.index_name.clone()).index_uuid(grant.index_uuid).execute_uncommitted().await?
+            }
+            IndexBuildKind::Search(OfficialSearchKind::IvfFlatL2 { .. }) => {
+                let metric = "l2".try_into()
+                    .map_err(|error| invalid(format!("Official L2 metric unavailable: {error}")))?;
+                let params = VectorIndexParams::ivf_flat(1, metric);
+                dataset.create_index_builder(&[grant.field_name.as_str()], IndexType::Vector, &params)
+                    .name(grant.index_name.clone()).index_uuid(grant.index_uuid).execute_uncommitted().await?
+            }
+            IndexBuildKind::Search(OfficialSearchKind::Utf8Bm25SimpleEnglishV15) => {
+                let memory_limit_mb = (self.decoded_budget / 4 / (1024 * 1024)) as u64;
+                if memory_limit_mb == 0 {
+                    return Err(invalid("Official BM25 build lacks its original decoded memory grant"));
+                }
+                let params = OfficialSearchKind::bm25_params().num_workers(1).memory_limit_mb(memory_limit_mb);
+                dataset.create_index_builder(&[grant.field_name.as_str()], IndexType::Inverted, &params)
+                    .name(grant.index_name.clone()).index_uuid(grant.index_uuid).execute_uncommitted().await?
+            }
+        };
         drop(dataset);
         // Exact field data carriers must have actually been consumed by the
         // SDK; the complete source remains retained, not all unrelated fields.
@@ -283,11 +347,17 @@ impl SnapshotReadSession {
             }
             if !consumed { return Err(invalid("Scalar SDK did not consume its original field carrier")); }
         }
-        require_index(&index, grant, self.manifest.version, &fragments)?;
+        require_index(&index, grant, self.manifest.version, &fragments, kind)?;
         if Arc::strong_count(&output) != 1 {
             return Err(invalid("Scalar SDK output owner did not join"));
         }
-        let inventory = output.seal_scalar_index(grant.index_uuid)?;
+        let inventory = match kind {
+            IndexBuildKind::ScalarI64 => output.seal_scalar_index(grant.index_uuid)?,
+            IndexBuildKind::Search(OfficialSearchKind::IvfFlatL2 { .. }) =>
+                output.seal_ivf_flat_index(grant.index_uuid)?,
+            IndexBuildKind::Search(OfficialSearchKind::Utf8Bm25SimpleEnglishV15) =>
+                output.seal_inverted_index(grant.index_uuid)?,
+        };
         let mut expected = BTreeMap::new();
         let index_prefix = format!("_indices/{}/", grant.index_uuid.hyphenated());
         for member in index.files.as_ref().ok_or_else(|| invalid("Scalar SDK index has no closed files"))? {
@@ -314,31 +384,47 @@ impl SnapshotReadSession {
                 digest.update(chunk);
             }
             if seen != size { return Err(invalid("Closed scalar output is incomplete")); }
-            outputs.push(ScalarIndexOutput { relative: output.relative(&path)?, sha256: digest.finalize().into(), object: exact });
+            outputs.push(OfficialIndexOutput { relative: output.relative(&path)?, sha256: digest.finalize().into(), object: exact });
         }
-        let frozen = freeze_scalar_candidate(&self.manifest, self.manifest_sha256, &index, grant).await?;
-        Ok(ScalarIndexStage { frozen, index, rows: grant.rows, outputs, owner: output })
+        let frozen = freeze_index_candidate(&self.manifest, self.manifest_sha256, &index, grant).await?;
+        Ok(OfficialIndexStage { frozen, index, rows: grant.rows, outputs, owner: output })
     }
 }
 
-fn require_index(index: &IndexMetadata, grant: &ScalarBuildGrant, source_version: u64, fragments: &[u32])
-    -> Result<()> {
+fn require_index(index: &IndexMetadata, grant: &IndexBuildGrant, source_version: u64, fragments: &[u32],
+    kind: IndexBuildKind) -> Result<()> {
     let coverage = index.fragment_bitmap.as_ref().ok_or_else(|| invalid("Scalar SDK coverage is absent"))?;
     if index.uuid != grant.index_uuid || index.name != grant.index_name || index.fields.as_slice() != [grant.field]
         || !index.covering_fields.is_empty() || index.dataset_version != source_version || index.base_id.is_some()
-        || index.index_details.as_ref().is_none_or(|details| !matches!(details.type_url.as_str(),
-            "type.googleapis.com/lance.index.pb.BTreeIndexDetails" |
-            "type.googleapis.com/lance.table.BTreeIndexDetails"))
-        || !index.results_are_row_addrs() || index.clustering_id.is_some() || !index.metadata.is_empty()
+        || index.clustering_id.is_some() || !index.metadata.is_empty()
         || coverage.len() != fragments.len() as u64 || fragments.iter().any(|id| !coverage.contains(*id))
     {
-        return Err(invalid("Scalar SDK metadata differs from the exact original full index cohort"));
+        return Err(invalid("Official SDK metadata differs from its exact original full index cohort"));
+    }
+    match kind {
+        IndexBuildKind::ScalarI64 => {
+            if index.index_details.as_ref().is_none_or(|details| !matches!(details.type_url.as_str(),
+                "type.googleapis.com/lance.index.pb.BTreeIndexDetails" |
+                "type.googleapis.com/lance.table.BTreeIndexDetails"))
+                || !index.results_are_row_addrs() {
+                return Err(invalid("Scalar SDK metadata differs from its original BTree row domain"));
+            }
+        }
+        IndexBuildKind::Search(search) => search.require_metadata(index)?,
     }
     Ok(())
 }
 
-async fn freeze_scalar_candidate(original: &Manifest, original_sha256: [u8; 32], index: &IndexMetadata,
-    grant: &ScalarBuildGrant) -> Result<FrozenSnapshotCandidate> {
+fn expected_writer_flags(original: &Manifest, index: &IndexMetadata) -> u64 {
+    if index.results_are_row_addrs() {
+        original.writer_feature_flags | lance_table::feature_flags::FLAG_ROW_ADDR_INDICES
+    } else {
+        original.writer_feature_flags
+    }
+}
+
+async fn freeze_index_candidate(original: &Manifest, original_sha256: [u8; 32], index: &IndexMetadata,
+    grant: &IndexBuildGrant) -> Result<FrozenSnapshotCandidate> {
     let next_version = original.version.checked_add(1).filter(|version| !is_detached_version(*version))
         .ok_or_else(|| invalid("Scalar candidate version overflow"))?;
     let operation = Operation::CreateIndex { new_indices: vec![index.clone()], removed_indices: vec![] };
@@ -357,7 +443,7 @@ async fn freeze_scalar_candidate(original: &Manifest, original_sha256: [u8; 32],
         || candidate.max_allocated_field_id != original.max_allocated_field_id
         || candidate.reader_feature_flags != original.reader_feature_flags
         || candidate.writer_feature_flags !=
-            (original.writer_feature_flags | lance_table::feature_flags::FLAG_ROW_ADDR_INDICES)
+            expected_writer_flags(original, index)
         || candidate.branch != original.branch || candidate.base_paths != original.base_paths
         || candidate.config != original.config || candidate.table_metadata != original.table_metadata
         || candidate.data_storage_format != original.data_storage_format
@@ -419,8 +505,24 @@ pub(crate) async fn observe_scalar_candidate(
     original: &SnapshotReadSession, candidate: &SnapshotReadSession, transaction: &ExactObject,
     transaction_sha256: [u8; 32], grant: &ScalarBuildGrant,
 ) -> Result<u64> {
+    observe_index_candidate(original, candidate, transaction, transaction_sha256,
+        grant, IndexBuildKind::ScalarI64).await
+}
+
+pub(crate) async fn observe_official_search_candidate(
+    original: &SnapshotReadSession, candidate: &SnapshotReadSession, transaction: &ExactObject,
+    transaction_sha256: [u8; 32], grant: &IndexBuildGrant, kind: OfficialSearchKind,
+) -> Result<u64> {
+    observe_index_candidate(original, candidate, transaction, transaction_sha256,
+        grant, IndexBuildKind::Search(kind)).await
+}
+
+async fn observe_index_candidate(
+    original: &SnapshotReadSession, candidate: &SnapshotReadSession, transaction: &ExactObject,
+    transaction_sha256: [u8; 32], grant: &IndexBuildGrant, kind: IndexBuildKind,
+) -> Result<u64> {
     use lance_table::transaction::Transaction;
-    let fragments = original.require_scalar_build(grant).await?;
+    let fragments = original.require_index_build(grant, kind).await?;
     let base = &original.manifest;
     let manifest = &candidate.manifest;
     let expected_version = base.version.checked_add(1)
@@ -434,7 +536,6 @@ pub(crate) async fn observe_scalar_candidate(
         || manifest.fragments != base.fragments || manifest.next_row_id != base.next_row_id
         || manifest.max_fragment_id != base.max_fragment_id || manifest.max_allocated_field_id != base.max_allocated_field_id
         || manifest.reader_feature_flags != base.reader_feature_flags
-        || manifest.writer_feature_flags != (base.writer_feature_flags | lance_table::feature_flags::FLAG_ROW_ADDR_INDICES)
         || manifest.branch != base.branch || manifest.base_paths != base.base_paths
         || manifest.config != base.config || manifest.table_metadata != base.table_metadata
         || manifest.data_storage_format != base.data_storage_format
@@ -449,7 +550,10 @@ pub(crate) async fn observe_scalar_candidate(
         return Err(invalid("Scalar candidate contains more than its one original index segment"));
     }
     let index = &page.segments[0];
-    require_index(index, grant, base.version, &fragments)?;
+    require_index(index, grant, base.version, &fragments, kind)?;
+    if manifest.writer_feature_flags != expected_writer_flags(base, index) {
+        return Err(invalid("Observed official candidate writer flags differ from the actual index row domain"));
+    }
     let mut hash = Sha256::new();
     let mut bytes = Vec::new();
     let mut chunks = transaction.stream_range(0..transaction.size(), IO_CHUNK).await?;
@@ -471,7 +575,10 @@ pub(crate) async fn observe_scalar_candidate(
             if new_indices.as_slice() == [index.clone()] && removed_indices.is_empty()) {
         return Err(invalid("Observed scalar transaction differs from its exact original segment"));
     }
-    let paths = candidate.plan_indexed_i64(candidate.manifest_sha256, grant.field).await?;
+    let paths = match kind {
+        IndexBuildKind::ScalarI64 => candidate.plan_indexed_i64(candidate.manifest_sha256, grant.field).await?,
+        IndexBuildKind::Search(search) => candidate.plan_official_search(candidate.manifest_sha256, grant.field, search).await?,
+    };
     if paths.segment_uuid != grant.index_uuid || paths.rows != grant.rows
         || paths.objects.len() != candidate.objects.receipts.len() {
         return Err(invalid("Scalar candidate closure differs from the complete exact manifest dependencies"));
@@ -482,5 +589,10 @@ pub(crate) async fn observe_scalar_candidate(
             return Err(invalid("Observed scalar dependency differs from its immutable member"));
         }
     }
-    candidate.observe_scalar_i64_coverage(candidate.manifest_sha256, grant.field, grant.index_uuid).await
+    match kind {
+        IndexBuildKind::ScalarI64 => candidate.observe_scalar_i64_coverage(
+            candidate.manifest_sha256, grant.field, grant.index_uuid).await,
+        IndexBuildKind::Search(search) => candidate.observe_official_search_coverage(
+            candidate.manifest_sha256, grant.field, grant.index_uuid, search).await,
+    }
 }

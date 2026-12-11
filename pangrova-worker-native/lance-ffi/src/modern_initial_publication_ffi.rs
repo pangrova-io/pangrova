@@ -90,6 +90,7 @@ fn uuid_from_digest(digest: &[u8]) -> Result<uuid::Uuid> {
 pub(crate) unsafe extern "C" fn lance_ffi_ordinary_initial_prepare(
     dataset_uri: *const c_char, scope: *const u8, schema_fence: *const u8,
     fingerprint: *const c_char, timestamp_ms: u64, deadline: u64, metadata_budget: u64,
+    schema_profile: u32,
     inputs: *const LanceCOrdinaryInitialInput, count: usize,
     base_reference: *const u8, base_reference_len: usize,
     base_manifest: *const u8, base_manifest_len: usize,
@@ -101,7 +102,8 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_initial_prepare(
             || inputs.is_null() || owners.is_null() || out_transaction.is_null() || out_manifest.is_null()
             || out_rows.is_null() || count == 0 || count > MAX_WINNERS
             || owner_count < count || owner_count > count + MAX_WINNERS
-            || metadata_budget == 0 || metadata_budget > MAX_METADATA || timestamp_ms == 0 {
+            || metadata_budget == 0 || metadata_budget > MAX_METADATA || timestamp_ms == 0
+            || schema_profile > 1 || (schema_profile == 1 && base_reference_len != 0) {
             return Err("Missing bounded original ordinary final input".into());
         }
         remaining_commit_time(deadline)?;
@@ -221,6 +223,13 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_initial_prepare(
                         final_uuid, u128::from(timestamp_ms) * 1_000_000, metadata_budget)
                         .await.map_err(|error| error.to_string())?, rows)
                 };
+                if schema_profile == 1 {
+                    if rows != 0 {
+                        return Err("Realtime event CREATE must have no original winner rows".into());
+                    }
+                    crate::realtime_event_memwal::require_event_lance_schema(&prepared.manifest.schema)
+                        .map_err(|error| error.to_string())?;
+                }
                 let frozen = prepared.freeze_in_memory(metadata_budget).await.map_err(|error| error.to_string())?;
                 Ok::<_, String>((frozen, rows))
             }.await;

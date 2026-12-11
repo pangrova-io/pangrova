@@ -308,6 +308,7 @@ message DatasetSchemaFingerprintRequest {
   reserved "managed_blob_column";
   // Explicit top-level fields, in this exact schema's order. Not permission to publish.
   repeated string managed_blob_columns = 8;
+  LanceDatasetSchemaProfile schema_profile = 9;
 }
 
 message DatasetSchemaFingerprintResult {

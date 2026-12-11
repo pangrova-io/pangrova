@@ -304,6 +304,13 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     }
 
     @Override
+    public byte[] schemaFingerprint(ConnectorSession session, List<ConnectorTableMetadata.Column> columns,
+            org.pangrova.connector.api.metadata.NativeDatasetSchemaProfile profile) {
+        return schemaObservation(session, columns, false, List.of(), profile)
+                .getPhysicalSchemaSha256().getDigest().toByteArray();
+    }
+
+    @Override
     public org.pangrova.connector.api.metadata.NativeDatasetInputSchema inputSchema(
             ConnectorSession session, List<ConnectorTableMetadata.Column> columns) {
         return inputSchema(session, columns, List.of());
@@ -341,11 +348,23 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
 
     private DatasetSchemaFingerprintResult schemaObservation(ConnectorSession session,
             List<ConnectorTableMetadata.Column> columns, boolean includeInputSchema, List<String> managedBlobColumns) {
+        return schemaObservation(session, columns, includeInputSchema, managedBlobColumns,
+                org.pangrova.connector.api.metadata.NativeDatasetSchemaProfile.STANDARD);
+    }
+
+    private DatasetSchemaFingerprintResult schemaObservation(ConnectorSession session,
+            List<ConnectorTableMetadata.Column> columns, boolean includeInputSchema, List<String> managedBlobColumns,
+            org.pangrova.connector.api.metadata.NativeDatasetSchemaProfile profile) {
+        if (profile != org.pangrova.connector.api.metadata.NativeDatasetSchemaProfile.STANDARD
+                && !managedBlobColumns.isEmpty()) {
+            throw new IllegalArgumentException("Realtime event schema does not declare original Blob input");
+        }
         var schema = NativeDatasetSchemaCompiler.compile(columns);
         long deadline = deadline();
         var request = DatasetSchemaFingerprintRequest.newBuilder().setCatalog(catalogBinding())
                 .setSecurity(security(session)).setSchema(schema.schema()).addAllColumnTypes(schema.columnTypes())
                 .setDeadlineEpochMs(deadline).setIncludeInputArrowSchema(includeInputSchema)
+                .setSchemaProfile(org.pangrova.protocol.catalog.NativeDatasetSchemaProfiles.encode(profile))
                 .addAllManagedBlobColumns(managedBlobColumns).build();
         var response = client.call(endpoint(),
                 command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_DATASET_SCHEMA_FINGERPRINT, request), deadline);

@@ -391,7 +391,7 @@ final class JournaledCdcRuntime implements AutoCloseable {
             CdcSourceReader reader, Map<TopicPartitionOffset, Long> starts,
             CdcTaskPlanner.SourceOffsets observed, BatchOwner owner) {
         ExecutionAnchor anchor = owner.anchor();
-        boolean events = state.targetKind() == org.pangrova.streaming.api.enums.CdcTargetKind.EVENT_TABLE;
+        boolean events = state.targetKind() == org.pangrova.common.cdc.CdcTargetKind.EVENT_TABLE;
         if (events && (local != null || !eventIoBudget.enabled())) {
             throw new UnsupportedOperationException(
                     "Realtime event tables require admitted Native Workers and explicit object I/O budgets");

@@ -64,6 +64,11 @@ public interface ConnectorOutputTableHandle {
         return Optional.empty();
     }
 
+    /** Explicit Native physical schema contract; never inferred from ordinary column names. */
+    default NativeDatasetSchemaProfile nativeDatasetSchemaProfile() {
+        return NativeDatasetSchemaProfile.STANDARD;
+    }
+
     /** Private original input allocation from the connector's frozen media schema, if explicitly issued. */
     default Optional<NativeOriginalArrowInputAllocation> nativeOriginalArrowInputAllocation() {
         return Optional.empty();

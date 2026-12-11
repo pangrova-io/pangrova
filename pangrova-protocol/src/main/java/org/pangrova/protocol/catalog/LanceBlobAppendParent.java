@@ -128,7 +128,7 @@ public final class LanceBlobAppendParent {
         var snapshot = SourceSnapshotCodec.decode(wire.getSnapshot(), catalog);
         if (!SourceSnapshotCodec.encode(snapshot, catalog).equals(wire.getSnapshot())
                 || !snapshot.datasetUri().equals(datasetUri)
-                || !snapshot.exactRevisionScopeSha256().equals(scopeSha256)
+                || !Sha256Digests.equalSha256(snapshot.exactRevisionScopeSha256(), scopeSha256)
                 || !datasetUri.startsWith("s3://")) {
             throw new IllegalArgumentException("Blob APPEND parent differs from the original deployment");
         }

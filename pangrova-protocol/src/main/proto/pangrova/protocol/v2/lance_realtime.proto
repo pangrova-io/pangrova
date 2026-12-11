@@ -7,6 +7,12 @@ option java_multiple_files = true;
 import "pangrova/protocol/v2/common.proto";
 import "pangrova/protocol/v2/connector.proto";
 
+// Explicit Native schema semantics, never inferred from ordinary column names.
+enum LanceDatasetSchemaProfile {
+  LANCE_DATASET_SCHEMA_PROFILE_STANDARD = 0;
+  LANCE_DATASET_SCHEMA_PROFILE_REALTIME_EVENT = 1;
+}
+
 // Original connector-owned event allocation projected into the existing CDC task before its seal.
 message RealtimeEventOutputAllocation {
   AcceptedSourceSnapshotRef accepted_base = 1;

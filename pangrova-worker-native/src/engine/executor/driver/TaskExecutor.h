@@ -76,6 +76,7 @@ struct WriteConfigInfo {
     pangrova::protocol::v2::LanceWriteOperation operation =
         pangrova::protocol::v2::LANCE_WRITE_OPERATION_UNSPECIFIED;
     uint64_t expected_read_version = 0;
+    bool realtime_event_schema = false;
     std::string accepted_base_snapshot;
     std::array<uint8_t, 32> schema_fence_sha256{};
     std::string write_id;

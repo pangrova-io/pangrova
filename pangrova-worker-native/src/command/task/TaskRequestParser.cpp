@@ -1927,7 +1927,13 @@ executor::WriteConfigInfo parseWriteOptions(
         "Lance output operation does not match canonical write_mode");
   }
 
+  const auto eventProfile = lance.schema_profile() == proto::LANCE_DATASET_SCHEMA_PROFILE_REALTIME_EVENT;
+  if (lance.schema_profile() != proto::LANCE_DATASET_SCHEMA_PROFILE_STANDARD &&
+      (!eventProfile || !create || originalInput || config.write_mode != "INSERT")) {
+    throw std::invalid_argument("Realtime event schema is reserved for the original empty CREATE");
+  }
   executor::WriteConfigInfo::LanceWriteTarget binding;
+  binding.realtime_event_schema = eventProfile;
   binding.dataset_uri = lance.dataset_uri();
   binding.operation = lance.operation();
   binding.expected_read_version = lance.expected_read_version();
