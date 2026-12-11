@@ -1,26 +1,25 @@
 // Copyright (c) Pangrova contributors. All rights reserved.
 // Licensed under the Apache License, Version 2.0.
 
-#include "capabilities/artifact/GeneratedValueBatchRead.h"
-#include "capabilities/artifact/GeneratedValueSegment.h"
+#include "engine/resource/SelectedVectorBatchRead.h"
 
 #include <algorithm>
 #include <numeric>
 #include <stdexcept>
 
-namespace pangrova::artifact {
+namespace pangrova::resource {
 
-void GeneratedValueBatchRead::read(size_t rows, uint32_t dimension, std::span<float> output,
-    const std::function<GeneratedValueReadKey(size_t)>& keyAt,
-    const std::function<GeneratedValueSegmentReader&(size_t)>& openSource,
+void SelectedVectorBatchRead::read(size_t rows, uint32_t dimension, std::span<float> output,
+    const std::function<SelectedVectorReadKey(size_t)>& keyAt,
+    const std::function<SelectedFloatVectorReader&(size_t)>& openSource,
     const std::function<void(size_t, bool)>& validity,
-    resource::OwnerMemoryResource& owner, const std::function<void()>& checkpoint) {
+    OwnerMemoryResource& owner, const std::function<void()>& checkpoint) {
   if (rows == 0 || dimension == 0 || rows > output.size() / dimension ||
       output.size() != rows * dimension || !keyAt || !openSource || !validity || !checkpoint) {
     throw std::invalid_argument("Generated-value batch read differs from its selected row layout");
   }
 
-  const auto before = [](const GeneratedValueReadKey& a, const GeneratedValueReadKey& b) {
+  const auto before = [](const SelectedVectorReadKey& a, const SelectedVectorReadKey& b) {
     return a.source < b.source || (a.source == b.source && a.ordinal < b.ordinal);
   };
   // Long already contiguous runs are cheaper to read directly. Switch to
@@ -30,11 +29,11 @@ void GeneratedValueBatchRead::read(size_t rows, uint32_t dimension, std::span<fl
   constexpr size_t kDisorderedRunsBeforeSort = 4;
   size_t disorderedRuns = 0;
   size_t permutationStart = rows;
-  resource::OwnerVector<size_t> order(&owner);
+  OwnerVector<size_t> order(&owner);
   const auto outputRow = [&](size_t index) {
     return index < permutationStart ? index : order[index - permutationStart];
   };
-  resource::OwnerVector<float> scratch(&owner);
+  OwnerVector<float> scratch(&owner);
   for (size_t begin = 0; begin < rows;) {
     checkpoint();
     const auto source = keyAt(outputRow(begin)).source;
@@ -110,4 +109,4 @@ void GeneratedValueBatchRead::read(size_t rows, uint32_t dimension, std::span<fl
   checkpoint();
 }
 
-}  // namespace pangrova::artifact
+}  // namespace pangrova::resource

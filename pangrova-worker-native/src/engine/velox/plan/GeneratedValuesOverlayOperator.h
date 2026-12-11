@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -13,7 +14,7 @@
 #include <vector>
 
 #include "engine/resource/ImmutableArtifactCache.h"
-#include "capabilities/artifact/GeneratedValueSegment.h"
+#include "engine/resource/SelectedVectorBatchRead.h"
 #include "engine/resource/TaskObjectReadBudget.h"
 #include "velox/core/PlanNode.h"
 #include "velox/exec/Operator.h"
@@ -37,6 +38,10 @@ struct GeneratedValuesOverlayConfig final {
   int64_t deadline_epoch_ms{0};
   std::shared_ptr<resource::TaskObjectReadBudget> read_budget;
   std::unordered_map<std::string, GeneratedValuesForSource> sources;
+  // The format-aware converter selects the exact local reader factory. The
+  // execution core never opens or interprets a capability-specific payload.
+  std::function<std::unique_ptr<resource::SelectedFloatVectorReader>(
+      const resource::MaterializedArtifact&, uint64_t, uint32_t)> open_values;
 };
 
 struct GeneratedValueClaim final {
@@ -104,9 +109,9 @@ class GeneratedValuesOverlayNode final
  private:
   static std::shared_ptr<const GeneratedValuesOverlayConfig> requireConfig(
       std::shared_ptr<const GeneratedValuesOverlayConfig> config) {
-    if (!config) {
+    if (!config || !config->open_values) {
       throw std::invalid_argument(
-          "GeneratedValuesOverlayNode requires an immutable config");
+          "GeneratedValuesOverlayNode requires an immutable config and selected reader");
     }
     return config;
   }
@@ -147,7 +152,7 @@ class GeneratedValuesOverlayOperator final
   const std::shared_ptr<const GeneratedValuesOverlayConfig> config_;
   const std::shared_ptr<GeneratedValuesOverlayRuntimeState> runtime_;
   const GeneratedValuesForSource* opened_source_{nullptr};
-  std::unique_ptr<artifact::GeneratedValueSegmentReader> reader_;
+  std::unique_ptr<resource::SelectedFloatVectorReader> reader_;
   facebook::velox::RowVectorPtr output_;
 };
 

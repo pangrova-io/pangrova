@@ -11,6 +11,8 @@
 #include <string>
 #include <vector>
 
+#include "engine/resource/SelectedVectorBatchRead.h"
+
 namespace pangrova::artifact {
 
 /**
@@ -30,12 +32,12 @@ struct GeneratedValueSegmentData final {
 // Driver-local, seekable access to a checksum-pinned local companion.
 // No full vector payload or validity bitmap is retained. Validation and
 // each selected read use the existing exact layout and bounded scratch.
-class GeneratedValueSegmentReader final {
+class GeneratedValueSegmentReader final : public resource::SelectedFloatVectorReader {
  public:
   GeneratedValueSegmentReader(const std::string& path, uint64_t expected_rows,
       uint32_t expected_dimension, uint64_t max_bytes);
 
-  uint32_t dimension() const noexcept { return dimension_; }
+  uint32_t dimension() const noexcept override { return dimension_; }
   uint64_t rowCount() const noexcept { return rows_; }
 
   // Preserve the complete segment validation before publishing a shared
@@ -49,10 +51,10 @@ class GeneratedValueSegmentReader final {
 
   // A single adjacent run uses at most 64 KiB (or one naturally wider
   // vector) and writes directly to the caller's admitted output rows.
-  size_t maxRowsPerRead() const noexcept;
+  size_t maxRowsPerRead() const noexcept override;
   void readRows(uint64_t first, size_t count, std::span<float> destination,
       const std::function<void(size_t, bool)>& validity,
-      const std::function<void()>& checkpoint = {});
+      const std::function<void()>& checkpoint = {}) override;
 
  private:
   std::ifstream input_;

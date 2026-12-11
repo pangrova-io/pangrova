@@ -11,11 +11,11 @@
 #include <vector>
 
 #include "TestTempDirectory.h"
-#include "capabilities/artifact/GeneratedValueBatchRead.h"
+#include "engine/resource/SelectedVectorBatchRead.h"
 #include "capabilities/artifact/GeneratedValueSegment.h"
 #include "engine/velox/plan/ArtifactInputMemory.h"
 
-namespace pangrova::artifact::test {
+namespace pangrova::resource::test {
 namespace {
 
 constexpr size_t kRows = 8192;
@@ -32,21 +32,21 @@ void verify(const std::vector<Source>& sources, const std::vector<std::pair<size
     size_t maximumOpens, bool shouldOrder) {
   std::vector<float> output(selected.size() * kDimension);
   std::vector<uint8_t> validity(selected.size(), 2);
-  std::unique_ptr<GeneratedValueSegmentReader> reader;
+  std::unique_ptr<SelectedFloatVectorReader> reader;
   size_t opened = sources.size();
   size_t opens = 0, checkpoints = 0;
   const uint64_t scratchBytes = selected.size() * sizeof(size_t) + 64 * 1024;
-  pangrova::velox::ArtifactInputMemory owner(resource::standaloneHeapResource(), scratchBytes);
-  GeneratedValueBatchRead::read(selected.size(), kDimension, output,
+  pangrova::velox::ArtifactInputMemory owner(standaloneHeapResource(), scratchBytes);
+  SelectedVectorBatchRead::read(selected.size(), kDimension, output,
       [&](size_t row) {
         const auto& [source, ordinal] = selected[row];
-        return GeneratedValueReadKey{sources[source].name, ordinal};
+        return SelectedVectorReadKey{sources[source].name, ordinal};
       },
-      [&](size_t row) -> GeneratedValueSegmentReader& {
+      [&](size_t row) -> SelectedFloatVectorReader& {
         const auto source = selected[row].first;
         if (source != opened) {
           const auto& item = sources[source];
-          reader = std::make_unique<GeneratedValueSegmentReader>(
+          reader = std::make_unique<artifact::GeneratedValueSegmentReader>(
               item.path, kRows, kDimension, std::filesystem::file_size(item.path));
           opened = source;
           ++opens;
@@ -77,7 +77,7 @@ void verify(const std::vector<Source>& sources, const std::vector<std::pair<size
   }
 }
 
-TEST(GeneratedValueBatchReadTest, CoalescesImmutableSourcesAndRestoresOriginalOrder) {
+TEST(SelectedVectorBatchReadTest, CoalescesImmutableSourcesAndRestoresOriginalOrder) {
   pangrova::test::TestTempDirectory directory;
   std::vector<Source> sources;
   for (size_t source = 0; source < 3; ++source) {
@@ -95,8 +95,8 @@ TEST(GeneratedValueBatchReadTest, CoalescesImmutableSourcesAndRestoresOriginalOr
         }
       }
     }
-    GeneratedValueSegment::write(item.path, item.values, item.validity, kRows, kDimension);
-    GeneratedValueSegmentReader reader(item.path, kRows, kDimension, std::filesystem::file_size(item.path));
+    artifact::GeneratedValueSegment::write(item.path, item.values, item.validity, kRows, kDimension);
+    artifact::GeneratedValueSegmentReader reader(item.path, kRows, kDimension, std::filesystem::file_size(item.path));
     reader.validateAll();
   }
   std::vector<std::pair<size_t, uint64_t>> ordered;
@@ -125,4 +125,4 @@ TEST(GeneratedValueBatchReadTest, CoalescesImmutableSourcesAndRestoresOriginalOr
 }
 
 }  // namespace
-}  // namespace pangrova::artifact::test
+}  // namespace pangrova::resource::test

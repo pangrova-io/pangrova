@@ -2,7 +2,6 @@
 // Licensed under the Apache License, Version 2.0.
 
 #include "engine/velox/plan/GeneratedValuesOverlayOperator.h"
-#include "capabilities/artifact/GeneratedValueBatchRead.h"
 #include "engine/velox/plan/OperatorMemoryResource.h"
 
 #include <algorithm>
@@ -146,18 +145,19 @@ void GeneratedValuesOverlayOperator::addInput(
   auto* raw_nulls = nulls->asMutable<uint64_t>();
 
   OperatorMemoryResource scratchOwner(pool());
-  artifact::GeneratedValueBatchRead::read(claims.size(), dimension,
+  resource::SelectedVectorBatchRead::read(claims.size(), dimension,
       std::span<float>(raw_elements, static_cast<size_t>(rows) * dimension),
       [&](size_t row) {
-        return artifact::GeneratedValueReadKey{claims[row].source_object_id, claims[row].ordinal};
+        return resource::SelectedVectorReadKey{claims[row].source_object_id, claims[row].ordinal};
       },
-      [&](size_t row) -> artifact::GeneratedValueSegmentReader& {
+      [&](size_t row) -> resource::SelectedFloatVectorReader& {
         const auto& source = config_->sources.at(claims[row].source_object_id);
         if (opened_source_ != &source) {
           // The immutable plan keeps the exact local objects pinned. Each
           // driver still owns at most one selected segment reader.
-          reader_ = std::make_unique<artifact::GeneratedValueSegmentReader>(
-              source.values.local_path, source.row_count, source.dimension, source.values.size_bytes);
+          auto selected = config_->open_values(source.values, source.row_count, source.dimension);
+          VELOX_USER_CHECK(selected != nullptr, "GeneratedValuesOverlay reader is missing");
+          reader_ = std::move(selected);
           opened_source_ = &source;
         }
         return *reader_;

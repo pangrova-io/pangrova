@@ -302,6 +302,11 @@ VeloxPlanConverter::convertGeneratedValuesOverlay(
   }
 
   GeneratedValuesOverlayConfig config;
+  config.open_values = [](const resource::MaterializedArtifact& values, uint64_t rows, uint32_t dimension)
+      -> std::unique_ptr<resource::SelectedFloatVectorReader> {
+    return std::make_unique<artifact::GeneratedValueSegmentReader>(
+        values.local_path, rows, dimension, values.size_bytes);
+  };
   config.source_object_channel = channels.at("source_object_id");
   config.row_position_channel = channels.at("row_position");
   config.max_fill_keys = binding.resources().fill_keys();
