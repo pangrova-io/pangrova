@@ -43,10 +43,13 @@ public final class WorkerNativeStorageTasks {
         if (bindings.isEmpty()) return request;
         if (catalogs == null) throw new IllegalStateException("Native dataset task requires Worker catalog runtime");
         var local = request.toBuilder();
-        PhysicalProjection projection = request.getSplitsList().stream().anyMatch(split ->
-                split.hasFileDetail() && split.getFileDetail().hasScanPartition()
-                        && split.getFileDetail().getScanPartition().hasExactReadReceipts())
-                ? selectedProjection(request) : null;
+        boolean retainedTerminal = request.getTaskKind() == TaskKind.TASK_KIND_BACKGROUND_EXPORT;
+        PhysicalProjection projection = request.getSplitsList().stream().anyMatch(split -> {
+            if (!split.hasFileDetail() || !split.getFileDetail().hasScanPartition()) return false;
+            var partition = split.getFileDetail().getScanPartition();
+            return partition.hasExactReadReceipts() || (retainedTerminal && partition.hasAcceptedSnapshot()
+                    && !partition.getAcceptedSnapshot().getExactRevisionScopeSha256().isEmpty());
+        }) ? selectedProjection(request) : null;
         for (var entry : bindings.entrySet()) {
             var candidate = candidates.get(entry.getKey());
             try (var lease = candidate == null
@@ -205,7 +208,9 @@ public final class WorkerNativeStorageTasks {
             throw new IllegalArgumentException("Selected Lance receipt differs from its bound physical projection");
         }
         var source = partition.getAcceptedSnapshot();
-        if (request.getTaskKind() != TaskKind.TASK_KIND_READ
+        boolean readTask = request.getTaskKind() == TaskKind.TASK_KIND_READ;
+        boolean terminalExport = request.getTaskKind() == TaskKind.TASK_KIND_BACKGROUND_EXPORT;
+        if ((!readTask && !terminalExport)
                 || !"lance".equals(split.getConnectorId())
                 || split.getFileDetail().getFileFormat() != FileFormat.FILE_FORMAT_LANCE
                 || !source.getTenantId().equals(request.getSecurity().getTenantId())
@@ -222,6 +227,11 @@ public final class WorkerNativeStorageTasks {
     }
 
     private static PhysicalProjection selectedProjection(TaskRequest request) {
+        if (request.getTaskKind() == TaskKind.TASK_KIND_BACKGROUND_EXPORT) {
+            var projection = NativeDatasetReadPlanCodec.terminalExportProjection(request);
+            NativeDatasetReadPlanCodec.requireTerminalReadBudget(request, projection);
+            return projection;
+        }
         if (request.getOperatorBindingsCount() != 0 || request.getSubstraitPlan().isEmpty()) {
             throw new IllegalArgumentException("Selected Lance read requires its bound ordinary physical plan");
         }

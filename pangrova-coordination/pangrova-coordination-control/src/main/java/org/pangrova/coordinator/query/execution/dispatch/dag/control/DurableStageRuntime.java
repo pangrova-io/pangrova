@@ -260,8 +260,18 @@ public final class DurableStageRuntime {
                     taskPreparation(plan, input, now, placement));
             var tasks = prepared.stream().filter(PreparedTask.class::isInstance).map(PreparedTask.class::cast).toList();
             if (!tasks.isEmpty()) {
-                dependencies.sourceReads().revalidate(tasks.get(0).evidence().job(),
-                        tasks.stream().map(PreparedTask::request).toList());
+                var hydrated = dependencies.sourceReads().revalidate(tasks.get(0).evidence().job(),
+                        tasks.stream().map(PreparedTask::request).toList()).iterator();
+                // All original window claims committed. Only now consult the retained release policy and
+                // choose actual qualified Workers; no remote lookup is performed inside the claim transaction.
+                var support = new HashMap<WorkerExecutionIdentity, Double>();
+                return prepared.stream().map(partition -> {
+                    if (!(partition instanceof PreparedTask task)) return partition;
+                    var request = hydrated.next();
+                    if (!dependencies.sourceReads().requiresTerminalReader(request)) return task;
+                    var worker = reselectQualifiedWorker(task, request, placement, support);
+                    return (WindowPartition) new PreparedTask(task.evidence(), worker, request);
+                }).toList();
             }
             return prepared;
         };
@@ -288,6 +298,21 @@ public final class DurableStageRuntime {
             windowWork.merge(worker.workerExecutionIdentity(), (double) work, Double::sum);
             return new PreparedTask(evidence, worker, request);
         };
+    }
+
+    private WorkerInfo reselectQualifiedWorker(PreparedTask task, SubmitTaskRequest request,
+            TaskScheduler placement, Map<WorkerExecutionIdentity, Double> windowWork) {
+        long memory = execution.authority().dispatchSpec().maxMemoryBytes();
+        var support = dependencies.sourceReads().workerSupport(task.evidence().job(), request);
+        var eligible = placement.eligibleWorkersForTenant(memory, dependencies.workers().getActiveWorkers(),
+                job.tenantId()).stream().filter(worker -> support.test(worker.capabilityInventory())).toList();
+        long work = placementWork(request.taskRequest());
+        var leastLoaded = WorkerPlacementWork.leastLoaded(eligible, request.taskRequest().getOperatorBindingsList(),
+                work, windowWork, dependencies.localPlacementLoad());
+        var worker = placement.selectWorker(memory, leastLoaded).orElseThrow(() -> new IllegalStateException(
+                "No original qualified Native Worker satisfies the committed retained export grant"));
+        windowWork.merge(worker.workerExecutionIdentity(), (double) work, Double::sum);
+        return worker;
     }
 
     private static long placementWork(TaskRequest task) {

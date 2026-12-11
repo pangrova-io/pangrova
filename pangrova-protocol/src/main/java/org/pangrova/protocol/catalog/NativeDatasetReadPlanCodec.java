@@ -17,6 +17,8 @@ import org.pangrova.protocol.v2.ScanPartitionDetail;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.FileFormat;
+import org.pangrova.protocol.v2.TaskKind;
+import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.protocol.substrait.SubstraitProtocolVersion;
 import org.pangrova.protocol.substrait.SubstraitRelationLayout;
 import io.substrait.proto.Plan;
@@ -171,6 +173,54 @@ public final class NativeDatasetReadPlanCodec {
             return physicalProjection(plan.toBuilder().setRelations(0, input).build());
         } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
             throw new IllegalArgumentException("Malformed retained export sink", malformed);
+        }
+    }
+
+    /** Exact terminal retained export, separate from the ordinary READ and intermediate compute cohorts. */
+    public static PhysicalProjection terminalExportProjection(TaskRequest request) {
+        var attempt = request.getAttempt();
+        var owner = attempt.getExecutionOwner();
+        if (request.getTaskKind() != TaskKind.TASK_KIND_BACKGROUND_EXPORT || !request.hasAttempt()
+                || !attempt.hasExecutionOwner() || owner.getOwnerId().isBlank()
+                || owner.getOwnerIncarnation().isBlank() || owner.getFencingToken() <= 0
+                || attempt.getControlEpoch() <= 0 || attempt.getAttemptId() <= 0 || attempt.getFencingToken() <= 0
+                || request.getDeadlineEpochMs() <= 0 || request.getResourceGrant().getObjectStoreReadBytes() <= 0
+                || request.getResourceGrant().getNativeMemoryBytes() <= 0
+                || request.getExecutionOptions().getDirectResultOutput()) {
+            throw new IllegalArgumentException("Retained export requires the original bounded durable output task");
+        }
+        try {
+            return physicalExportProjection(org.pangrova.protocol.substrait.SubstraitPlanCodec.parse(
+                    request.getSubstraitPlan()), request.getOperatorBindingsList());
+        } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
+            throw new IllegalArgumentException("Retained terminal export plan is malformed", malformed);
+        }
+    }
+
+    /** Counts the originally admitted exact receipt closure without increasing its existing I/O grant. */
+    public static void requireTerminalReadBudget(TaskRequest request, PhysicalProjection projection) {
+        long bytes = 0;
+        for (var split : request.getSplitsList()) {
+            if (!split.hasFileDetail() || !split.getFileDetail().hasScanPartition()) continue;
+            var partition = split.getFileDetail().getScanPartition();
+            if (!partition.hasExactReadReceipts()) {
+                if (partition.hasAcceptedSnapshot()
+                        && !partition.getAcceptedSnapshot().getExactRevisionScopeSha256().isEmpty()) {
+                    throw new IllegalArgumentException("Retained export lacks its complete original receipt cohort");
+                }
+                continue;
+            }
+            var selection = NativeDatasetReadReceiptCodec.decodeOriginalSelection(partition);
+            if (!projection.requireSplit(split).equals(partition.getExactReadReceipts().getPhysicalProjectionList())) {
+                throw new IllegalArgumentException("Terminal export receipt differs from its exact source projection");
+            }
+            bytes = Math.addExact(bytes, selection.manifest().revision().sizeBytes());
+            for (var object : selection.objects()) {
+                bytes = Math.addExact(bytes, object.revision().sizeBytes());
+            }
+        }
+        if (bytes <= 0 || bytes > request.getResourceGrant().getObjectStoreReadBytes()) {
+            throw new IllegalArgumentException("Retained export exceeds its original bounded exact-read grant");
         }
     }
 

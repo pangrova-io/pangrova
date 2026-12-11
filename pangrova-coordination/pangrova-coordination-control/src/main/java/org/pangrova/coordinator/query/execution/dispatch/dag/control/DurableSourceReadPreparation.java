@@ -10,12 +10,16 @@ import org.pangrova.protocol.catalog.NativeDatasetReadReceiptCodec;
 import org.pangrova.protocol.substrait.SubstraitPlanCodec;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.v2.TaskKind;
+import org.pangrova.protocol.v2.CapabilityInventory;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 
 import java.time.Clock;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.function.Function;
 import java.util.function.Consumer;
 
 /** Reopens existing retained metadata only after the original claim has committed, before task issuance. */
@@ -24,6 +28,7 @@ public final class DurableSourceReadPreparation {
     private final Consumer<GenerationJob> snapshotValidator;
     private final Clock clock;
     private final CandidatePlanner receiptPlanner;
+    private final Function<GenerationJob, Optional<String>> terminalQualification;
 
     /** Exact metadata only, not the independent Native task admission. */
     @FunctionalInterface
@@ -45,17 +50,24 @@ public final class DurableSourceReadPreparation {
 
     public DurableSourceReadPreparation(Consumer<GenerationJob> snapshotValidator, Clock clock,
             CandidatePlanner receiptPlanner) {
+        this(snapshotValidator, clock, receiptPlanner, job -> Optional.empty());
+    }
+
+    /** Original receipt planning plus independent release qualification, absent by default. */
+    public DurableSourceReadPreparation(Consumer<GenerationJob> snapshotValidator, Clock clock,
+            CandidatePlanner receiptPlanner, Function<GenerationJob, Optional<String>> terminalQualification) {
+        this.terminalQualification = Objects.requireNonNull(terminalQualification, "terminal qualification");
         this.snapshotValidator = Objects.requireNonNull(snapshotValidator, "snapshotValidator");
         this.clock = Objects.requireNonNull(clock, "clock");
         this.receiptPlanner = Objects.requireNonNull(receiptPlanner, "receiptPlanner");
     }
 
     /** The original bounded task deadline is not renewed during metadata preparation. */
-    public void revalidate(GenerationJob job, List<SubmitTaskRequest> requests) {
+    public List<SubmitTaskRequest> revalidate(GenerationJob job, List<SubmitTaskRequest> requests) {
         if (!GenerationOutputTypeIds.TABULAR_EXPORT.equals(job.artifactType())
                 || job.dependencySet().tabularInputs().isEmpty()
                 || requests.stream().noneMatch(request -> request.taskRequest().getSplitsCount() != 0)) {
-            return;
+            return requests;
         }
         requireCurrentDeadlines(requests);
         // The existing lifecycle rechecks the original retained source vector,
@@ -65,16 +77,63 @@ public final class DurableSourceReadPreparation {
         requireCurrentDeadlines(requests);
         var candidates = new ArrayList<ReadCandidate>();
         for (var request : requests) collectReceiptCandidates(request, candidates);
-        if (candidates.isEmpty()) return;
+        if (candidates.isEmpty()) return requests;
         var selected = receiptPlanner.plan(job, List.copyOf(candidates));
         requireOriginalSelections(candidates, selected);
         requireCurrentDeadlines(requests);
-        // The cohort above is proven intact, so the remaining obstacle is structural: the ordinary
-        // Native reader gate is unchanged and metadata evidence alone cannot admit a materialized
-        // exact-read reader for a background export attempt. Retrying re-runs this remote planning and
-        // reaches the same verdict, so the condition is terminal for the job, not a deferred claim.
-        throw new GenerationSourceUnsupportedException("Durable export of exact retained receipts has no"
-                + " qualified Native materialized reader; the job cannot dispatch until one is admitted");
+        var qualified = terminalInventory(job);
+        if (qualified.isEmpty()) {
+            // Preserve the original private metadata-only qualification until the independent release is admitted.
+            throw new GenerationSourceUnsupportedException("Durable export of exact retained receipts has no"
+                    + " qualified Native materialized reader; the job cannot dispatch until one is admitted");
+        }
+        for (var request : requests) {
+            if (requiresTerminalReader(request)) {
+                NativeDatasetReadPlanCodec.terminalExportProjection(request.taskRequest());
+            }
+        }
+        var updated = new ArrayList<SubmitTaskRequest>(requests.size());
+        int cursor = 0;
+        for (var request : requests) {
+            if (!requiresTerminalReader(request)) {
+                updated.add(request);
+                continue;
+            }
+            var task = request.taskRequest().toBuilder();
+            var projection = NativeDatasetReadPlanCodec.terminalExportProjection(request.taskRequest());
+            for (int index = 0; index < task.getSplitsCount(); index++) {
+                if (needsExactManifest(task.getSplits(index))) task.setSplits(index, selected.get(cursor++));
+            }
+            var hydrated = task.build();
+            NativeDatasetReadPlanCodec.requireTerminalReadBudget(hydrated, projection);
+            updated.add(request.withBoundTask(hydrated));
+        }
+        if (cursor != selected.size() || !qualified.equals(terminalInventory(job))) {
+            throw new IllegalStateException("Retained terminal export changed its original qualification cohort");
+        }
+        requireCurrentDeadlines(updated);
+        return List.copyOf(updated);
+    }
+
+    /** Resolve the release proof after the original database claim; actual candidate filtering is purely local. */
+    public java.util.function.Predicate<CapabilityInventory> workerSupport(GenerationJob job,
+            SubmitTaskRequest request) {
+        if (!GenerationOutputTypeIds.TABULAR_EXPORT.equals(job.artifactType())
+                || job.dependencySet().tabularInputs().isEmpty() || !requiresTerminalReader(request)) {
+            return inventory -> true;
+        }
+        var digest = terminalInventory(job).orElseThrow(() -> new GenerationSourceUnsupportedException(
+                "Retained export no longer has its original same-release Native owner"));
+        return inventory -> Sha256Digests.matchesSha256(inventory.toByteArray(), digest);
+    }
+
+    public boolean requiresTerminalReader(SubmitTaskRequest request) {
+        return request.taskRequest().getSplitsList().stream()
+                .anyMatch(DurableSourceReadPreparation::needsExactManifest);
+    }
+
+    private Optional<String> terminalInventory(GenerationJob job) {
+        return terminalQualification.apply(job).filter(Sha256Digests::isSha256Hex);
     }
 
     private static boolean needsExactManifest(DataSplit split) {

@@ -35,14 +35,17 @@ public final class DatasetPhysicalServingPolicy {
     }
 
     private final Optional<Qualification> release;
+    private final Optional<Qualification> terminalExportRelease;
 
-    private DatasetPhysicalServingPolicy(Optional<Qualification> release) {
+    private DatasetPhysicalServingPolicy(Optional<Qualification> release,
+            Optional<Qualification> terminalExportRelease) {
         this.release = release;
+        this.terminalExportRelease = terminalExportRelease;
     }
 
     /** No public physical capability until independent release acceptance exists. */
     public static DatasetPhysicalServingPolicy unavailable() {
-        return new DatasetPhysicalServingPolicy(Optional.empty());
+        return new DatasetPhysicalServingPolicy(Optional.empty(), Optional.empty());
     }
 
     /** Consumed by a release owner only, with the independently observed current artifact identity. */
@@ -52,8 +55,34 @@ public final class DatasetPhysicalServingPolicy {
         if (!Sha256Digests.equalSha256(runningCoordinatorArtifactSha256, proof.coordinatorArtifactSha256())) {
             throw new IllegalArgumentException("Physical qualification belongs to another Coordinator artifact");
         }
-        return new DatasetPhysicalServingPolicy(Optional.of(proof));
+        return new DatasetPhysicalServingPolicy(Optional.of(proof), Optional.empty());
     }
+
+    /** A separate positive same-release terminal export observation; it never enables public physical reads. */
+    public DatasetPhysicalServingPolicy withQualifiedTerminalExport(String runningCoordinatorArtifactSha256,
+            Qualification proof) {
+        Objects.requireNonNull(proof);
+        if (!Sha256Digests.equalSha256(runningCoordinatorArtifactSha256, proof.coordinatorArtifactSha256())
+                || release.filter(original -> !Sha256Digests.equalSha256(original.coordinatorArtifactSha256(),
+                        runningCoordinatorArtifactSha256)).isPresent()) {
+            throw new IllegalArgumentException("Terminal export qualification belongs to another Coordinator artifact");
+        }
+        return new DatasetPhysicalServingPolicy(release, Optional.of(proof));
+    }
+
+    Optional<String> terminalExportInventory(List<TrainingDatasetStatementService.SourceVersion> sources) {
+        if (sources.size() < 2 || terminalExportRelease.isEmpty()) return Optional.empty();
+        try {
+            var formats = sources.stream().map(source -> ConnectorFormat.fromFormatName(source.format()))
+                    .collect(java.util.stream.Collectors.toUnmodifiableSet());
+            return terminalExportRelease.filter(proof -> proof.sourceCohorts().contains(formats))
+                    .map(Qualification::nativeInventorySha256);
+        } catch (IllegalArgumentException unsupported) {
+            return Optional.empty();
+        }
+    }
+
+    boolean terminalExportEnabled() { return terminalExportRelease.isPresent(); }
 
     /** Checks only the previously approved strict vector cohort, not individual read authority. */
     boolean approves(List<TrainingDatasetStatementService.SourceVersion> sources) {

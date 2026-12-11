@@ -673,7 +673,7 @@ final class QueryBootstrap {
                         artifactStores.exchanges(metadataDataSource),
                         artifactStores.multipart(metadataDataSource),
                         queryDispatcher.dagEngine(), this::validateArtifactSnapshot,
-                        this::prepareArtifactReadReceipts),
+                        this::prepareArtifactReadReceipts, this::terminalExportInventory),
                 new org.pangrova.coordinator.generation.DurableGenerationDispatcher.Settings(
                         config.artifactDispatchLease(), config.artifactDispatchRetryDelay(),
                         config.artifactDispatchMaxInFlight()),
@@ -712,6 +712,11 @@ final class QueryBootstrap {
             throw new IllegalStateException("Retained materialization has no existing Dataset lifecycle");
         }
         return training.prepareExportReadReceiptCandidates(job, candidates, nativeReadReceiptPorts);
+    }
+
+    private java.util.Optional<String> terminalExportInventory(org.pangrova.generation.api.job.GenerationJob job) {
+        var training = queryExecutionBootstrap.trainingDatasetService();
+        return training == null ? java.util.Optional.empty() : training.terminalExportInventory(job);
     }
 
     private void validateArtifactSnapshot(org.pangrova.generation.api.job.GenerationJob job) {

@@ -77,6 +77,8 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
     private final int maxInFlight;
     private final Clock clock;
     private final GenerationDispatchRequestFactory requestFactory;
+    private final org.pangrova.coordinator.query.execution.dispatch.dag.control
+            .DurableSourceReadPreparation sourceReads;
     private final org.pangrova.coordinator.generation.runtime.DurableGenerationGraphs graphs;
     private final org.pangrova.coordinator.query.execution.dispatch.dag.runtime.StagePartitionDispatcher partitions;
     private final ConcurrentHashMap<String, ActiveAttempt> active =
@@ -98,7 +100,24 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
             org.pangrova.coordinator.query.execution.dispatch.dag.DAGDispatchEngine dagEngine,
             Consumer<org.pangrova.generation.api.job.GenerationJob> snapshotValidator,
             org.pangrova.coordinator.query.execution.dispatch.dag.control.DurableSourceReadPreparation
-                    .CandidatePlanner receiptPlanner) {}
+                    .CandidatePlanner receiptPlanner,
+            java.util.function.Function<org.pangrova.generation.api.job.GenerationJob,
+                    Optional<String>> terminalQualification) {
+        public Dependencies(GenerationJobStore store, TaskScheduler scheduler, WorkerManager workerManager,
+                TaskDispatcher taskDispatcher, CoordinatorTaskTracker taskTracker, String coordinatorId,
+                LongSupplier epochSupplier, GenerationExecutionOwnership executionOwnership,
+                org.pangrova.persistence.generation.api.execution.GenerationStageExecutionStore stages,
+                org.pangrova.persistence.generation.api.exchange.GenerationStageExchangeStore exchanges,
+                GenerationMultipartJournal multipartJournal,
+                org.pangrova.coordinator.query.execution.dispatch.dag.DAGDispatchEngine dagEngine,
+                Consumer<org.pangrova.generation.api.job.GenerationJob> snapshotValidator,
+                org.pangrova.coordinator.query.execution.dispatch.dag.control.DurableSourceReadPreparation
+                        .CandidatePlanner receiptPlanner) {
+            this(store, scheduler, workerManager, taskDispatcher, taskTracker, coordinatorId, epochSupplier,
+                    executionOwnership, stages, exchanges, multipartJournal, dagEngine, snapshotValidator,
+                    receiptPlanner, job -> Optional.empty());
+        }
+    }
 
     /** Bounded lease and concurrency settings for durable artifact dispatch. */
     public record Settings(
@@ -153,8 +172,9 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
         }
         this.maxInFlight = settings.maxInFlight();
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
-        var sourceReads = new org.pangrova.coordinator.query.execution.dispatch.dag.control
-                .DurableSourceReadPreparation(snapshotValidator, clock, dependencies.receiptPlanner());
+        this.sourceReads = new org.pangrova.coordinator.query.execution.dispatch.dag.control
+                .DurableSourceReadPreparation(snapshotValidator, clock, dependencies.receiptPlanner(),
+                        dependencies.terminalQualification());
         this.requestFactory = new GenerationDispatchRequestFactory(dependencies.stages(), traceContexts, sourceReads);
         var runtime = new org.pangrova.coordinator.query.execution.dispatch.dag.control
                 .DurableStageRuntime.Dependencies(
@@ -378,9 +398,11 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
     private void dispatch(GenerationLease lease, Instant now) {
         GenerationDispatchRequestFactory.PreparedRequest prepared =
                 requestFactory.prepare(lease, now);
+        var support = sourceReads.workerSupport(prepared.job(), prepared.request());
         List<WorkerInfo> candidates = scheduler.eligibleWorkersForTenant(
                 prepared.maxMemoryBytes(), workerManager.getActiveWorkers(), lease.tenantId()).stream()
                 .filter(candidate -> hasUnreservedMemory(candidate, prepared.maxMemoryBytes()))
+                .filter(candidate -> support.test(candidate.capabilityInventory()))
                 .toList();
         WorkerInfo worker = scheduler.selectWorkerWithBindings(
                 prepared.maxMemoryBytes(), candidates,

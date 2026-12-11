@@ -1,5 +1,28 @@
 package org.pangrova.coordinator.feature;
 
+import com.google.protobuf.ByteString;
+import org.pangrova.coordinator.query.execution.dispatch.dag.control.DurableSourceReadPreparation;
+import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
+import org.pangrova.generation.api.dependency.GenerationDependencySet;
+import org.pangrova.generation.api.enums.GenerationEmptyPartitionPolicy;
+import org.pangrova.generation.api.enums.GenerationExecutionKind;
+import org.pangrova.generation.api.enums.GenerationJobState;
+import org.pangrova.generation.api.job.GenerationJob;
+import org.pangrova.planner.generation.TabularExportPlanBuilder;
+import org.pangrova.protocol.rest.task.SubmitTaskRequest;
+import org.pangrova.protocol.substrait.SubstraitRelationLayout;
+import org.pangrova.protocol.v2.ArtifactExecutionKind;
+import org.pangrova.protocol.v2.ArtifactWorkKind;
+import org.pangrova.protocol.v2.ArtifactWriteBinding;
+import org.pangrova.protocol.v2.CapabilityInventory;
+import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
+import org.pangrova.protocol.v2.OperatorBinding;
+import org.pangrova.protocol.v2.StageResourceGrant;
+import org.pangrova.protocol.v2.TaskAttemptId;
+import org.pangrova.protocol.v2.TaskKind;
+import org.pangrova.protocol.v2.TaskRequest;
+import java.time.Clock;
+import java.time.ZoneOffset;
 import io.substrait.proto.NamedStruct;
 import io.substrait.proto.Plan;
 import io.substrait.proto.PlanRel;
@@ -174,6 +197,55 @@ class DatasetNativePartitionPlanTest {
         org.pangrova.protocol.task.CanonicalTaskRequests.validateForAdmission(task);
     }
 
+    @Test
+    void qualifiedTerminalExportHydratesOnlyOriginalReceiptsWithinItsCommittedGrant() throws Exception {
+        var original = split(7);
+        var exported = TabularExportPlanBuilder.build(protectedPlan());
+        var binding = OperatorBinding.newBuilder().setPlanNodeId(exported.planNodeId())
+                .setCapability(exported.capability()).setOutputArtifact(ArtifactWriteBinding.newBuilder()
+                        .setArtifactType(GenerationOutputTypeIds.TABULAR_EXPORT).setFormat(exported.format())
+                        .setExecutionKind(ArtifactExecutionKind.ARTIFACT_EXECUTION_KIND_EXPORT)
+                        .setWorkKind(ArtifactWorkKind.ARTIFACT_WORK_KIND_RELATIONAL_PARTITION)
+                        .setTabularOutputSchema(SubstraitRelationLayout.rootSchema(
+                                Plan.parseFrom(protectedPlan()).getRelations(0).getRoot()))).build();
+        Instant now = Instant.now();
+        var task = TaskRequest.newBuilder().setTaskKind(TaskKind.TASK_KIND_BACKGROUND_EXPORT)
+                .setDeadlineEpochMs(now.plusSeconds(60).toEpochMilli())
+                .setAttempt(TaskAttemptId.newBuilder().setTaskId("original-task").setQueryOrJobId("original-job")
+                        .setAttemptId(1).setFencingToken(2).setControlEpoch(3).setPlanEpoch(4)
+                        .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId("owner")
+                                .setOwnerIncarnation("owner-incarnation").setFencingToken(5)))
+                .setSubstraitPlan(ByteString.copyFrom(exported.planBytes())).addOperatorBindings(binding)
+                .setResourceGrant(StageResourceGrant.newBuilder().setCpuSlots(1)
+                        .setNativeMemoryBytes(1024L * 1024 * 1024).setObjectStoreReadBytes(1024L * 1024 * 1024))
+                .addSplits(original).build();
+        var job = new GenerationJob("tenant", "original-job", "training-dataset/test",
+                GenerationOutputTypeIds.TABULAR_EXPORT, "generation", SOURCE, "3", GenerationExecutionKind.EXPORT,
+                GenerationDependencySet.sourceSnapshotsWithOutputSchema(
+                        Map.of(SOURCE, "3", "lake.db.other", "5"), "a".repeat(64)),
+                GenerationEmptyPartitionPolicy.ALLOW_ZERO_ROWS, "s3://bucket/exports", "format", 1, 0,
+                "b".repeat(64), "writer", "", "original-job", 1, 0, GenerationJobState.RUNNING, 0, now, now, now);
+        var inventory = CapabilityInventory.newBuilder().setNativeEngineVersion("protocol-fixture").build();
+        String inventoryDigest = Sha256Digests.sha256Hex(inventory.toByteArray());
+        var fixture = new ReceiptFixture(route, accepted, List.of("key"));
+        var observed = new java.util.ArrayList<GenerationJob>();
+        var preparation = new DurableSourceReadPreparation(observed::add, Clock.fixed(now, ZoneOffset.UTC),
+                (actor, candidates) -> {
+                    assertThat(actor).isEqualTo(job);
+                    return candidates.stream().map(candidate -> fixture.planReadSplit(session(), candidate.split(),
+                            candidate.projection(), new NativeDatasetReadReceiptPort.ReadPlanningLimits(
+                                    candidate.deadline(), 1024))).toList();
+                }, actor -> Optional.of(inventoryDigest));
+        var restored = preparation.revalidate(job, List.of(SubmitTaskRequest.from(task))).get(0);
+        var actual = restored.taskRequest();
+        assertThat(observed).containsExactly(job);
+        assertThat(actual.getSplits(0).getFileDetail().getScanPartition().getExactReadReceipts()
+                .getPhysicalProjectionList()).containsExactly("key");
+        assertThat(actual.toBuilder().setSplits(0, original).build()).isEqualTo(task);
+        assertThat(preparation.workerSupport(job, restored).test(inventory)).isTrue();
+        assertThat(actual.getResourceGrant()).isEqualTo(task.getResourceGrant());
+    }
+
     private DataSplit split(long id) {
         var reference = SourceSnapshotCodec.encode(accepted, catalog);
         var detail = FileSplitDetail.newBuilder().setFileFormat(FileFormat.FILE_FORMAT_LANCE)
@@ -217,8 +289,14 @@ class DatasetNativePartitionPlanTest {
         private final ExactReceipt second;
         private final AcceptedSourceClosure closure;
         private ReadPlanningLimits observedLimits;
+        private final List<String> expectedProjection;
 
         ReceiptFixture(ObjectLocation route, AcceptedSourceSnapshot accepted) {
+            this(route, accepted, List.of("key", "$pangrova$row_position"));
+        }
+
+        ReceiptFixture(ObjectLocation route, AcceptedSourceSnapshot accepted, List<String> expectedProjection) {
+            this.expectedProjection = List.copyOf(expectedProjection);
             identity = SourceRetentionIdentity.from(accepted);
             scope = new CatalogObjectMembership.Scope(route.revisionScopeSha256(), ROOT);
             var manifest = receipt(route, MANIFEST, "manifest-v1", "manifest");
@@ -236,7 +314,7 @@ class DatasetNativePartitionPlanTest {
             limits.requireCurrent();
             observedLimits = limits;
             assertThat(limits.metadataBytes()).isGreaterThanOrEqualTo(snapshot.manifestSize());
-            assertThat(projection).containsExactly("key", "$pangrova$row_position");
+            assertThat(projection).containsExactlyElementsOf(expectedProjection);
             var requirements = new Requirements(identity, partition.getPartitionId(), partition.getPhysicalRows(),
                     List.of(new ObjectRequirement("data/a.lance", 4), new ObjectRequirement("data/b.lance", 5)));
             return NativeDatasetReadPlanCodec.freezeProjection(

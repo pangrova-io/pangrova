@@ -59,6 +59,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import org.pangrova.protocol.source.enums.ExactSourceLocatorKind;
 import org.pangrova.coordinator.feature.enums.MaterializedReadAdmission;
 
@@ -75,6 +76,7 @@ public final class TrainingDatasetStatementService {
     private final TrainingDatasetSourceRetention retention;
     private final DatasetRetainedSourceAuthority.QualificationPlanner qualification;
     private final StorageAuthorityResolver storageAuthority;
+    private final DatasetPhysicalServingPolicy servingPolicy;
     private final PhysicalManifestPlanner physicalManifestPlanner;
     private final PartitionManifestPlanner partitionManifestPlanner;
     private final VectorManifestPlanner vectorManifestPlanner;
@@ -130,10 +132,16 @@ public final class TrainingDatasetStatementService {
     }
 
     /** Export configuration and its metadata-only current profile lookup, never provider credentials. */
-    public record ExportStorage(String artifactUri, CurrentStorageProfile profiles) {
+    public record ExportStorage(String artifactUri, CurrentStorageProfile profiles,
+            DatasetPhysicalServingPolicy servingPolicy) {
+        public ExportStorage(String artifactUri, CurrentStorageProfile profiles) {
+            this(artifactUri, profiles, DatasetPhysicalServingPolicy.unavailable());
+        }
+
         public ExportStorage {
             Objects.requireNonNull(artifactUri);
             Objects.requireNonNull(profiles);
+            Objects.requireNonNull(servingPolicy);
         }
     }
 
@@ -180,6 +188,7 @@ public final class TrainingDatasetStatementService {
         this.jobs = Objects.requireNonNull(jobs);
         this.access = Objects.requireNonNull(access);
         this.compiler = Objects.requireNonNull(compiler);
+        servingPolicy = storage.servingPolicy();
         planner = new DurableTabularExportPlanner(splitPlanner, storage.artifactUri(), catalogs, storage.profiles());
         retention = new TrainingDatasetSourceRetention(catalogs, paimonSourceAuthority);
         qualification = DatasetRetainedSourceAuthority.qualificationPlanner(catalogs, retention);
@@ -735,6 +744,30 @@ public final class TrainingDatasetStatementService {
         storageAuthority.requireCurrent(version);
         validateRetainedSource(version);
         return version;
+    }
+
+    /** Returns only the release's independently qualified Native inventory for the existing original job. */
+    @org.pangrova.common.api.annotation.Internal
+    public Optional<String> terminalExportInventory(GenerationJob job) {
+        if (!servingPolicy.terminalExportEnabled() || !job.artifactId().startsWith("training-dataset/")) {
+            return Optional.empty();
+        }
+        var version = requireExportVersion(job);
+        var members = lifecycle.sourceHolds(version.definition().key());
+        if (!version.definition().retainedMaterializedVector(members.size())) return Optional.empty();
+        var storage = storageAuthority.requireCurrent(version);
+        if (!storage.getRequireS3Version() || storage.getExactRevisionScopeSha256().size() != 32) {
+            return Optional.empty();
+        }
+        var sources = members.stream().map(member -> member.hold().source()).toList();
+        // Current terminal exact receipts serve the managed partition owner only. The distinct
+        // whole-file export reader keeps its separate existing readiness gate.
+        if (sources.stream().anyMatch(source -> org.pangrova.protocol.source.ExactSourceReadContract
+                .locatorKind(source.format()) != org.pangrova.protocol.source.enums.ExactSourceLocatorKind
+                        .MANIFEST_PARTITION || !"s3".equals(java.net.URI.create(source.location()).getScheme()))) {
+            return Optional.empty();
+        }
+        return servingPolicy.terminalExportInventory(sources.stream().map(SourceVersion::from).toList());
     }
 
     /** Metadata only for the original private retained materialized job, after its committed claim. */

@@ -39,17 +39,18 @@ final class GenerationDispatchRequestFactory {
                             List.of(), null, null, null), now, traceContexts.capture());
             var prepared = new PreparedRequest(request.taskRequest().getAttempt().getTaskId(),
                     evidence.authority().dispatchSpec().maxMemoryBytes(),
-                    request.taskRequest().getOperatorBindingsList(), request);
+                    request.taskRequest().getOperatorBindingsList(), request, evidence.job());
             return new ClaimedRequest(evidence.job(), prepared);
         });
-        sourceReads.revalidate(claimed.job(), List.of(claimed.request().request()));
-        return claimed.request();
+        var old = claimed.request();
+        var hydrated = sourceReads.revalidate(claimed.job(), List.of(old.request())).get(0);
+        return new PreparedRequest(old.taskId(), old.maxMemoryBytes(), old.bindings(), hydrated, claimed.job());
     }
 
     private record ClaimedRequest(GenerationJob job, PreparedRequest request) {}
 
     record PreparedRequest(String taskId, long maxMemoryBytes, List<OperatorBinding> bindings,
-            SubmitTaskRequest request) {
+            SubmitTaskRequest request, GenerationJob job) {
         PreparedRequest {
             bindings = List.copyOf(bindings);
         }
