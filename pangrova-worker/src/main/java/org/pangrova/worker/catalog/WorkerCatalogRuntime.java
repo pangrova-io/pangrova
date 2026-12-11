@@ -189,7 +189,7 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
 
     private void bindOrdinaryFile(String taskId, TaskRequest original, CatalogExecutionBinding catalog, String tenant) {
         if (!ordinaryFileTransport) throw new IllegalStateException("No enrolled ordinary-file Worker transport");
-        OrdinaryFileTaskLease.requireInitialCreate(original);
+        OrdinaryFileTaskLease.requireOriginal(original);
         var entry = catalogs.acquireCatalog(catalog, tenant, true);
         boolean bound = false;
         try {

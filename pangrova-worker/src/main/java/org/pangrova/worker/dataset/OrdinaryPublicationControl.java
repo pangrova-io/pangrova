@@ -93,6 +93,13 @@ public final class OrdinaryPublicationControl implements AutoCloseable {
             throw new IllegalArgumentException("Original preparation did not select this registered Worker process");
         }
         var confirmed = transport.reopen(request);
+        var originalOutput = request.getOutputBinding().getLance().getOrdinaryFile();
+        if (confirmed.publication().baseManifest().isPresent() != confirmed.wire().hasBaseManifest()
+                || originalOutput.hasBaseManifest() != confirmed.wire().hasBaseManifest()
+                || (originalOutput.hasBaseManifest()
+                        && !originalOutput.getBaseManifest().equals(confirmed.wire().getBaseManifest()))) {
+            throw new IllegalArgumentException("Original Coordinator proof differs from the admitted base receipt");
+        }
         requireFence.run();
         var lease = catalogs.leaseConfirmedOrdinaryPublication(registeredEndpoint.get(), confirmed.invocation(),
                 confirmed.publication(), request);
