@@ -13,12 +13,10 @@ import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
 
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
-import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.TreeSet;
 
@@ -107,26 +105,10 @@ final class PaimonRetainedMowMaintenance {
                 cursor.ordinal())) || cursor.ordinal() > groups.size()) {
             throw new IOException("MOW compaction cursor differs from its original plan");
         }
-        var page = new ArrayList<CompactionPlan.Group>();
-        long bytes = 0;
-        int position = Math.toIntExact(cursor.ordinal());
-        while (position < groups.size() && page.size() < admitted.budget().maxGroupsPerPage()) {
+        return PaimonCompactionPageWindow.page(cursor, groups.size(), ordinal -> {
             active.run();
-            var group = groups.get(position);
-            int encoded = group.inputReference().getBytes(StandardCharsets.UTF_8).length;
-            if (encoded > admitted.budget().maxReferenceBytesPerGroup()) {
-                throw new IOException("MOW group reference exceeds its original page budget");
-            }
-            if (encoded > admitted.budget().maxReferenceBytesPerPage() - bytes) break;
-            bytes += encoded;
-            page.add(group);
-            position++;
-        }
-        if (page.isEmpty() && position < groups.size()) throw new IOException("MOW page cannot fit its original group");
-        var next = position == groups.size() ? Optional.<CompactionPlanPage.Cursor>empty()
-                : Optional.of(PaimonCompactionMaintenance.issuedCursor(admitted, position));
-        active.run();
-        return new CompactionPlanPage(cursor, page, next);
+            return groups.get(ordinal);
+        }, active);
     }
 
     List<CatalogObjectMembership.ExactReceipt> retainedInputs(CompactionPlanPage page, CompactionPlan.Group issued,

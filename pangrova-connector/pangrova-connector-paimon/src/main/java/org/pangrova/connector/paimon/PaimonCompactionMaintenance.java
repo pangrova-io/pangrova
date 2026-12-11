@@ -56,7 +56,6 @@ import java.util.function.Supplier;
 @Internal
 public final class PaimonCompactionMaintenance implements CompactionMaintenance {
     private static final String FORMAT = "PAIMON";
-    private static final String TOKEN_SEP = "|";
 
     private final Supplier<FileStoreTable> tableSupplier;
     private final PaimonCompactionGroupBudget budget;
@@ -153,8 +152,7 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
     private CompactionPlanPage planPage(CompactionPlanPage.Cursor cursor, FileStoreTable table,
             Snapshot snapshot, Runnable requireAuthority) {
         var plan = cursor.plan();
-        if (cursor.ordinal() > 0 && !cursor.token().orElseThrow().equals(
-                continuationToken(plan.fingerprint(), cursor.ordinal()))) {
+        if (!cursor.equals(issuedCursor(plan, cursor.ordinal()))) {
             throw new IllegalArgumentException("Paimon cursor differs from its original plan position");
         }
         if (retained != null && retainedPage != null && retainedPage.cursor().equals(cursor)) {
@@ -169,16 +167,10 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
         retainedPage = null;
         var tasks = originalGroups(table, snapshot, plan.budget(), requireAuthority);
         requireAuthority.run();
-        var collected = new ArrayList<CompactionPlan.Group>();
-        var hasMore = planGroups(table, snapshot, tasks, cursor, collected, requireAuthority);
-        Optional<CompactionPlanPage.Cursor> next = Optional.empty();
-        if (hasMore) {
-            long nextOrdinal = cursor.ordinal() + collected.size();
-            String token = continuationToken(plan.fingerprint(), nextOrdinal);
-            next = Optional.of(new CompactionPlanPage.Cursor(plan, nextOrdinal, Optional.of(token)));
-        }
-        requireAuthority.run();
-        var page = new CompactionPlanPage(cursor, collected, next);
+        String layout = layoutFingerprint(table);
+        var page = PaimonCompactionPageWindow.page(cursor, tasks.groups().size(),
+                ordinal -> toSpiGroup(ordinal, table, snapshot, tasks.groups().get(ordinal), tasks.fixedKey(),
+                        layout, requireAuthority), requireAuthority);
         if (retained != null) retainedPage = page;
         return page;
     }
@@ -575,35 +567,6 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
         }
     }
 
-    private boolean planGroups(FileStoreTable table, Snapshot snapshot, PlannedGroups planned,
-            CompactionPlanPage.Cursor cursor, List<CompactionPlan.Group> collected, Runnable checkpoint) {
-        var tasks = planned.groups();
-        var plan = cursor.plan();
-        var spiBudget = plan.budget();
-        if (cursor.ordinal() >= tasks.size()) return false;
-        String layout = layoutFingerprint(table);
-        // The validated provider cursor and encoded group references are ASCII.
-        // Include the actual incoming AND outgoing continuation bytes; leaving
-        // either out can turn an otherwise valid first group into an unusable page.
-        long used = cursor.token().map(String::length).orElse(0);
-        for (int i = Math.toIntExact(cursor.ordinal()); i < tasks.size(); i++) {
-            if (collected.size() >= spiBudget.maxGroupsPerPage()) return true;
-            var group = toSpiGroup(i, table, snapshot, tasks.get(i), planned.fixedKey(), layout, checkpoint);
-            int referenceBytes = group.inputReference().length();
-            int nextTokenBytes = i + 1 < tasks.size() ? continuationToken(plan.fingerprint(), i + 1L).length() : 0;
-            if (used + referenceBytes + nextTokenBytes > spiBudget.maxReferenceBytesPerPage()) {
-                if (collected.isEmpty()) {
-                    throw new IllegalArgumentException(
-                            "One Paimon compaction group and its cursors exceed the page budget");
-                }
-                return true;
-            }
-            collected.add(group);
-            used += referenceBytes;
-        }
-        return false;
-    }
-
     private CompactionPlan.Group toSpiGroup(long ordinal, FileStoreTable table, Snapshot snapshot,
             PaimonCompactionInputGroup task, Optional<PaimonManifestClosure.FixedPrimaryKeySelection> fixed,
             String layoutFingerprint, Runnable checkpoint) {
@@ -723,19 +686,7 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
 
     /** The host-issued Worker page ordinal has already been bound to the exact durable task. */
     static CompactionPlanPage.Cursor issuedCursor(CompactionPlan plan, long ordinal) {
-        return ordinal == 0 ? CompactionPlanPage.Cursor.start(plan)
-                : new CompactionPlanPage.Cursor(plan, ordinal,
-                        Optional.of(continuationToken(plan.fingerprint(), ordinal)));
-    }
-
-    private static String continuationToken(String planFingerprint, long nextOrdinal) {
-        var digest = Sha256Digests.sha256();
-        for (String part : new String[] {
-            "pangrova-paimon-compaction-cursor-v1", planFingerprint, Long.toString(nextOrdinal)
-        }) {
-            Sha256Digests.updateUtf8Frame(digest, part);
-        }
-        return Long.toString(nextOrdinal) + TOKEN_SEP + HexFormat.of().formatHex(digest.digest());
+        return PaimonCompactionPageWindow.cursor(plan, ordinal);
     }
 
     private static byte[] decodeReference(String reference) {
