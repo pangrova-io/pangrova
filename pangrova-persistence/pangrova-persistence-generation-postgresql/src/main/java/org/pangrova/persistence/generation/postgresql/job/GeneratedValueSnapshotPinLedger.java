@@ -12,6 +12,7 @@ import org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueSnap
 import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec;
 
 import java.sql.Connection;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Instant;
@@ -22,11 +23,14 @@ import static org.pangrova.persistence.jdbc.operation.JdbcOperations.setInstant;
 /** Existing V121 owner ledger, with the independent V338 generated-value identity. */
 @Internal
 public final class GeneratedValueSnapshotPinLedger {
-    private static final String COLUMNS = "tenant_id,pin_owner,generated_artifact_id,generated_generation,"
-            + "generated_identity,source_id,source_snapshot,principal,authorization_scope_bytes,state,job_id,"
-            + "created_at";
-    private static final String SELECT = "SELECT " + COLUMNS + " FROM artifact_snapshot_pins "
-            + "WHERE owner_kind='GENERATED_VALUE' AND tenant_id=? AND ";
+    private static final String COLUMNS = "p.tenant_id,p.pin_owner,p.generated_artifact_id,p.generated_generation,"
+            + "p.generated_identity,p.source_id,p.source_snapshot,p.principal,p.authorization_scope_bytes,"
+            + "p.state,p.job_id,p.created_at";
+    private static final String SELECT = "SELECT " + COLUMNS + " FROM artifact_snapshot_pins p "
+            + "WHERE p.owner_kind='GENERATED_VALUE' AND p.tenant_id=? AND ";
+    private static final String SELECT_JOB = SELECT + "p.job_id=?";
+    private static final String SELECT_OWNER = SELECT + "p.pin_owner=?";
+    private static final String LOCK_OWNER = SELECT_OWNER + " FOR UPDATE";
 
     private static final String CLEANUP = """
             FROM artifact_snapshot_pins p JOIN artifact_build_jobs j
@@ -171,7 +175,7 @@ public final class GeneratedValueSnapshotPinLedger {
             String generation, String sourceId, String sourceSnapshot, String catalogDeploymentSha256,
             GenerationDependencySet.NativeSourceIdentity expected, String executionId) throws SQLException {
         GeneratedValueSnapshotPin held;
-        try (var statement = connection.prepareStatement(SELECT + "job_id=? FOR UPDATE")) {
+        try (var statement = connection.prepareStatement(SELECT_JOB + " FOR UPDATE")) {
             statement.setString(1, tenantId);
             statement.setString(2, jobId);
             try (var row = statement.executeQuery()) {
@@ -221,9 +225,7 @@ public final class GeneratedValueSnapshotPinLedger {
             int limit, Instant cutoff, Instant now) throws SQLException {
         if (limit <= 0 || limit > 100) throw new IllegalArgumentException("Invalid generated cleanup bound");
         var result = new java.util.ArrayList<GeneratedValueSnapshotPin>();
-        String columns = java.util.Arrays.stream(COLUMNS.split(",")).map(column -> "p." + column)
-                .collect(java.util.stream.Collectors.joining(","));
-        try (var statement = connection.prepareStatement("SELECT " + columns + " " + CLEANUP
+        try (var statement = connection.prepareStatement("SELECT " + COLUMNS + " " + CLEANUP
                 + " ORDER BY COALESCE(p.cleanup_retry_at,p.created_at),p.tenant_id,p.pin_owner LIMIT ?")) {
             setInstant(statement, 1, cutoff);
             setInstant(statement, 2, now);
@@ -281,22 +283,26 @@ public final class GeneratedValueSnapshotPinLedger {
 
     public static Optional<GeneratedValueSnapshotPin> findForJob(Connection connection, String tenant, String job)
             throws SQLException {
-        return select(connection, SELECT + "job_id=?", tenant, job);
+        try (var statement = connection.prepareStatement(SELECT_JOB)) {
+            return readOne(statement, tenant, job);
+        }
     }
 
     private static Optional<GeneratedValueSnapshotPin> find(Connection connection, String tenant, String owner,
             boolean lock) throws SQLException {
-        return select(connection, SELECT + "pin_owner=?" + (lock ? " FOR UPDATE" : ""), tenant, owner);
+        try (var statement = lock
+                ? connection.prepareStatement(LOCK_OWNER)
+                : connection.prepareStatement(SELECT_OWNER)) {
+            return readOne(statement, tenant, owner);
+        }
     }
 
-    private static Optional<GeneratedValueSnapshotPin> select(Connection connection, String sql, String tenant,
-            String key) throws SQLException {
-        try (var statement = connection.prepareStatement(sql)) {
-            statement.setString(1, tenant);
-            statement.setString(2, key);
-            try (var result = statement.executeQuery()) {
-                return result.next() ? Optional.of(map(result)) : Optional.empty();
-            }
+    private static Optional<GeneratedValueSnapshotPin> readOne(PreparedStatement statement, String tenant, String key)
+            throws SQLException {
+        statement.setString(1, tenant);
+        statement.setString(2, key);
+        try (var result = statement.executeQuery()) {
+            return result.next() ? Optional.of(map(result)) : Optional.empty();
         }
     }
 
