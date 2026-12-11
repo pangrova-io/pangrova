@@ -98,7 +98,10 @@ Guarantees:
   proves the commit or proves its absence settles the attempt. `DROP` settles
   every remaining attempt of the object, so a quarantined name can be recreated.
 - A replayed command id is scoped to the object that recorded it and re-checks
-  the caller's authority before returning the stored outcome.
+  the caller's authority before returning the stored outcome. If two calls
+  race to publish that same reserved attempt, only the winning transaction
+  moves the head. The other call can return that exact committed publication
+  after its transaction rolls back, without issuing another write.
 
 ### 2.3 Query Rewrite
 

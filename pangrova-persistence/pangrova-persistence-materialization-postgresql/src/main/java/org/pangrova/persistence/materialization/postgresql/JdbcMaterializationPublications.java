@@ -8,6 +8,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.materialization.api.domain.AttemptId;
 import org.pangrova.materialization.api.domain.ExecutionFence;
 import org.pangrova.materialization.api.domain.Generation;
@@ -108,14 +109,29 @@ final class JdbcMaterializationPublications {
     }
 
     public PublicationResult publish(PublishCommand command, MaterializationEvent event) {
-        Optional<AttemptCommandReceipt> receipt = repository.findAttemptCommand(
-                command.object().tenant(), command.attempt().commandId());
-        if (receipt.flatMap(AttemptCommandReceipt::publication).isPresent()) {
-            return replayPublication(command, receipt.orElseThrow());
+        var published = replayIfPublished(command);
+        if (published.isPresent()) {
+            return published.orElseThrow();
         }
         Instant now = canonicalInstant(event.occurredAt());
-        return sql.inTransaction("publish", connection ->
-                publishInTransaction(connection, command, event, now));
+        try {
+            return sql.inTransaction("publish", connection ->
+                    publishInTransaction(connection, command, event, now));
+        } catch (MaterializationException conflict) {
+            if (conflict.getErrorCode() != PangrovaErrorCode.MATERIALIZATION_CONCURRENT_PUBLICATION
+                    || conflict.getSuppressed().length != 0) {
+                throw conflict;
+            }
+            // A peer may have committed the same original command while we waited for the head lock.
+            // Observe only its exact durable result after rollback; never retry the publication write.
+            return replayIfPublished(command).orElseThrow(() -> conflict);
+        }
+    }
+
+    private Optional<PublicationResult> replayIfPublished(PublishCommand command) {
+        return repository.findAttemptCommand(command.object().tenant(), command.attempt().commandId())
+                .filter(receipt -> receipt.publication().isPresent())
+                .map(receipt -> replayPublication(command, receipt));
     }
 
     private PublicationResult publishInTransaction(Connection connection, PublishCommand command,

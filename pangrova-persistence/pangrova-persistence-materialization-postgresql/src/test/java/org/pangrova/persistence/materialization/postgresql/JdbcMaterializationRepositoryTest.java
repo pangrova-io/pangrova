@@ -27,6 +27,8 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -136,6 +138,140 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
     void reservesCommitsAndPublishesExactlyOnceWithIdempotentReplay(
             Throwable failure, SQLException rollbackFailure) throws Exception {
         exercisePublicationLifecycle(MigratedPostgres.create(), failure, rollbackFailure);
+    }
+
+    @Test
+    void concurrentSameCommandReturnsTheOriginalPublicationWithoutASecondWrite() throws Exception {
+        verifyConcurrentExactPublicationReplay(MigratedPostgres.create());
+    }
+
+    static void verifyConcurrentExactPublicationReplay(DataSource dataSource) throws Exception {
+        var repository = new JdbcMaterializationRepository(dataSource);
+        var now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+        var object = objectId(uniqueTenant());
+        var principal = new Principal("user:alice");
+        var source = new SourceRef("iceberg", "lake", "raw", "orders");
+        var snapshot = new SourceSnapshotRef("iceberg", "snap-1", "b".repeat(64), "c".repeat(64), now, true);
+        var vector = new SourceVector(Map.of(source, snapshot), 1);
+        var header = MaterializationObject.creating(object, MaterializationKind.DYNAMIC_TABLE,
+                IncarnationId.random(), principal, SecurityMode.DEFINER, RefreshMode.FULL, Optional.empty(), now);
+        var definition = definition(object, source, principal, now);
+        var schedule = Schedule.manual(object);
+        var command = CommandId.random();
+        repository.createObject(header, definition, schedule, command, definitionIntent(header, definition, schedule),
+                event(MaterializationEventType.OBJECT_CREATED, object, principal, principal, now));
+        var reserved = reserveRetentionAttempt(dataSource, repository, header, definition, vector,
+                command, TriggerKind.CREATION, now);
+        var attempt = reserved.attempt();
+        repository.markAttemptBuilding(attempt.id(), now);
+        var evidence = new CommitEvidence("iceberg", Sha256Digests.sha256Hex(attempt.id().value().toString()),
+                MANIFEST_HASH, "iceberg-v3", now);
+        seedCommittedJournal(dataSource, reserved.authority(), object.tenant().value(), principal,
+                attempt.candidateTable(), evidence, now);
+        repository.recordCommitEvidence(attempt.id(), evidence, now);
+        var publish = new PublishCommand(object, reserved.generation(), attempt, evidence, attempt.fence());
+        var audit = event(MaterializationEventType.GENERATION_PUBLISHED, object, principal, principal, now);
+        var results = publishAgainstSameLockedHead(dataSource, publish, audit);
+        assertThat(results).extracting(PublicationResult::newlyPublished).containsExactlyInAnyOrder(true, false);
+        assertThat(results).allSatisfy(result -> {
+            assertThat(result.generation().id()).isEqualTo(reserved.generation().id());
+            assertThat(result.generation().producingAttempt()).isEqualTo(attempt.id());
+            assertThat(result.generation().evidence()).contains(evidence);
+        });
+        assertThat(repository.findObject(object).orElseThrow().revision()).isEqualTo(header.revision() + 1);
+        assertThat(repository.findGenerations(object)).hasSize(1);
+        requireExactReplayIdentity(repository, publish, audit, header, definition, now);
+    }
+
+    private static void requireExactReplayIdentity(MaterializationRepository repository, PublishCommand original,
+            MaterializationEvent audit, MaterializationObject header, DefinitionRevision definition, Instant now) {
+        var attempt = original.attempt();
+        var object = original.object();
+        var command = attempt.commandId();
+        var receipt = repository.findAttemptCommand(object.tenant(), command).orElseThrow();
+        assertThat(receipt.publication()).hasValueSatisfying(result ->
+                assertThat(result.generation()).isEqualTo(original.generation().id()));
+
+        var anotherGeneration = Generation.candidate(GenerationId.random(), object, header.incarnation(),
+                definition.revision(), attempt.id(), Optional.empty(), attempt.candidateTable(),
+                RefreshKind.FULL, attempt.sourceVector(), now);
+        assertThatThrownBy(() -> repository.publish(new PublishCommand(object, anotherGeneration, attempt,
+                original.evidence(), attempt.fence()), audit)).isInstanceOf(MaterializationException.class)
+                .hasMessageContaining("different reserved attempt");
+
+        var other = RefreshAttempt.reserve(AttemptId.random(), command, header, definition, attempt.requesting(),
+                new RefreshAttempt.AttemptScope(Optional.empty(), RefreshKind.FULL, attempt.sourceVector(),
+                        TriggerKind.CREATION, attempt.fence(), candidateTable()), now);
+        var otherGeneration = Generation.candidate(GenerationId.random(), object, header.incarnation(),
+                definition.revision(), other.id(), Optional.empty(), other.candidateTable(), RefreshKind.FULL,
+                other.sourceVector(), now);
+        assertThatThrownBy(() -> repository.publish(new PublishCommand(object, otherGeneration, other,
+                original.evidence(), other.fence()), audit)).isInstanceOf(MaterializationException.class);
+        assertThat(repository.findAttemptCommand(object.tenant(), command)).contains(receipt);
+        assertThat(repository.findGenerations(object)).singleElement().satisfies(generation -> {
+            assertThat(generation.id()).isEqualTo(original.generation().id());
+            assertThat(generation.evidence()).contains(original.evidence());
+        });
+    }
+
+    private static List<PublicationResult> publishAgainstSameLockedHead(DataSource dataSource, PublishCommand publish,
+            MaterializationEvent audit) throws Exception {
+        var peers = Executors.newScheduledThreadPool(3);
+        try (var lock = dataSource.getConnection()) {
+            lock.setAutoCommit(false);
+            int blocker;
+            try (var statement = lock.createStatement();
+                    var rows = statement.executeQuery("SELECT pg_backend_pid()")) {
+                assertThat(rows.next()).isTrue();
+                blocker = rows.getInt(1);
+            }
+            try (var statement = lock.prepareStatement(
+                    "SELECT 1 FROM materialization.objects WHERE tenant_id=? AND object_name=? FOR UPDATE")) {
+                statement.setString(1, publish.object().tenant().value());
+                statement.setString(2, publish.object().name().toString());
+                try (var rows = statement.executeQuery()) {
+                    assertThat(rows.next()).isTrue();
+                }
+            }
+            var first = peers.submit(() -> new JdbcMaterializationRepository(dataSource).publish(publish, audit));
+            var second = peers.submit(() -> new JdbcMaterializationRepository(dataSource).publish(publish, audit));
+            awaitPublicationWaiters(dataSource, peers, blocker);
+            lock.commit();
+            return List.of(first.get(10, TimeUnit.SECONDS), second.get(10, TimeUnit.SECONDS));
+        } finally {
+            peers.shutdownNow();
+            assertThat(peers.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    private static void awaitPublicationWaiters(DataSource dataSource, ScheduledExecutorService executor, int blocker)
+            throws Exception {
+        var ready = new CompletableFuture<Void>();
+        var poll = executor.scheduleWithFixedDelay(() -> {
+            try (var connection = dataSource.getConnection(); var statement = connection.prepareStatement("""
+                    WITH RECURSIVE waiters(pid) AS (
+                      VALUES (?::integer)
+                      UNION
+                      SELECT activity.pid FROM pg_stat_activity activity JOIN waiters
+                        ON waiters.pid=ANY(pg_blocking_pids(activity.pid))
+                      WHERE activity.datname=current_database()
+                        AND activity.query LIKE '%FROM materialization.objects WHERE tenant_id=%FOR UPDATE%'
+                    )
+                    SELECT count(*) FROM waiters
+                    """)) {
+                statement.setInt(1, blocker);
+                try (var rows = statement.executeQuery()) {
+                    if (rows.next() && rows.getInt(1) == 3) ready.complete(null);
+                }
+            } catch (SQLException failure) {
+                ready.completeExceptionally(failure);
+            }
+        }, 0, 20, TimeUnit.MILLISECONDS);
+        try {
+            ready.get(10, TimeUnit.SECONDS);
+        } finally {
+            poll.cancel(false);
+        }
     }
 
     @Test
