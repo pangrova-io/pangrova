@@ -23,6 +23,23 @@ final class GeneratedWriteReadPermissions {
         return List.copyOf(merged.values());
     }
 
+    /** Each compiled projection must retain the exact observations of the original complete write scope. */
+    static boolean containsProjection(DeferredAuthorizationScope.TablePermission complete,
+            DeferredAuthorizationScope.TablePermission projection) {
+        if (!complete.table().equals(projection.table())
+                || complete.privilege() != Privilege.SELECT
+                || projection.privilege() != Privilege.SELECT
+                || complete.readMode() != AuthorizedReadMode.SECURITY_TRANSFORMED
+                || projection.readMode() != AuthorizedReadMode.SECURITY_TRANSFORMED
+                || !complete.columns().containsAll(projection.columns())
+                || !complete.observedPolicy().rowFilter().equals(projection.observedPolicy().rowFilter())) {
+            return false;
+        }
+        var completeMasks = complete.observedPolicy().columnMasks();
+        return projection.observedPolicy().columnMasks().entrySet().stream()
+                .allMatch(observation -> observation.getValue().equals(completeMasks.get(observation.getKey())));
+    }
+
     private static DeferredAuthorizationScope.TablePermission mergeTable(
             DeferredAuthorizationScope.TablePermission first, DeferredAuthorizationScope.TablePermission next) {
         var before = first.observedPolicy();

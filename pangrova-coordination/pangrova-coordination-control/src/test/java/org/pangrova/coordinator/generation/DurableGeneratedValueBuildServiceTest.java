@@ -163,6 +163,74 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
         assertFirstPinnedPage(jobId);
     }
 
+    @Test
+    void oneCommittedWriteSchedulesEachGeneratedColumnWithItsOriginalProjection() throws Exception {
+        verifyMultiColumnBuilds(SharedPostgresContainer.migratedDataSource("generated_multicolumn"));
+    }
+
+    static void verifyMultiColumnBuilds(javax.sql.DataSource db) throws Exception {
+        var original = definitions().getDefinitions(0);
+        var generated = GeneratedColumnSet.newBuilder().setSchemaVersion(1)
+                .addDefinitions(original.toBuilder().clearSourceColumns().addSourceColumns("title"))
+                .addDefinitions(original.toBuilder().setTargetColumn("body_embedding")
+                        .clearSourceColumns().addSourceColumns("body")).build();
+        var fields = new java.util.ArrayList<>(GeneratedBuildTestConnectors.sdkColumns());
+        fields.add(new org.pangrova.connector.api.metadata.table.ConnectorTableMetadata.Column("body_embedding",
+                org.pangrova.types.enums.PangrovaType.VARBINARY));
+        var connector = new SnapshotConnector(GeneratedColumnMetadataCodec.encode(generated), SNAPSHOT,
+                () -> {}, fields);
+        var handle = new ConnectorCatalogHandle(new CatalogDescriptor("lake", CatalogType.CONNECTOR, "test",
+                CatalogState.ACTIVE, Map.of(), "", Set.of()), connector);
+        var registry = new FixedCatalogRegistry(handle);
+        var jobs = ModelAuthorityFixtures.artifacts().builds(db);
+        var journal = new JdbcWriteCommitJournal(db);
+        GeneratedAuthorityTestFixtures.provisionModel(db);
+        var scope = GeneratedAuthorityTestFixtures.scope(db, TABLE,
+                handle.getMetadata(session()).getTableMetadata(session(), new SnapshotTableHandle("")), generated);
+        org.pangrova.metadata.testinfra.GenerationAuthorityFixtures.provision(db, TENANT, "alice", scope);
+        var buildService = new DurableGeneratedValueBuildService(jobs,
+                ModelAuthorityFixtures.artifacts().generatedSubmissions(db), new SnapshotGenerationSplitPlanner(registry),
+                new InventoryWorkerSelector(worker(true)), "s3://warehouse/system", registry,
+                new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory());
+        buildService.bindSourceCompiler((sql, actor) -> {
+            var selected = sql.startsWith("SELECT \"title\"") ? List.of("title") : List.of("body");
+            return GeneratedProtectedInputFixtures.compiled(selected, fields, selected);
+        });
+        var coordinator = new GeneratedValueMaterializationCoordinator(registry, buildService, db, journal,
+                ModelAuthorityFixtures.models(),
+                new org.pangrova.persistence.security.postgresql.tenant.PostgresDeferredTenantAuthority(),
+                org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate::lockPublication,
+                TableWriteAuthorityFixture.create());
+        coordinator.activateCatalogs(Set.of("lake"));
+        String fingerprint = GeneratedAuthorityTestFixtures.recordCommit(journal, scope);
+        var event = new CommitEvent(TENANT, "lake", "sales", "documents", List.of(), List.of(), Instant.now(),
+                SNAPSHOT, CommitEventType.APPEND, fingerprint);
+        coordinator.onCommit(event);
+        var first = jobs.listRunnableJobs(10, Instant.now());
+        assertThat(first).hasSize(2);
+        var actual = new java.util.HashMap<String, String>();
+        for (var key : first) {
+            var job = jobs.findJob(TENANT, key.jobId()).orElseThrow();
+            assertThat(job.sourceSnapshot()).isEqualTo(SNAPSHOT);
+            assertThat(job.expectedPages()).isEqualTo(2);
+            var dispatch = jobs.findDispatchSpec(TENANT, key.jobId()).orElseThrow();
+            assertThat(dispatch.authorizationScope()).isEqualTo(scope);
+            var bindings = OperatorBindingSet.parseFrom(dispatch.stageGraph().requireStage(0).bindingSetBytes());
+            assertThat(bindings.getBindingsCount()).isEqualTo(2);
+            assertThat(bindings.getBindings(0).getModel().getModel().getVersion()).isEqualTo("model-v7");
+            var values = bindings.getBindings(1).getOutputArtifact().getPropertiesList().stream()
+                    .filter(property -> property.getName().equals("target_column")
+                            || property.getName().equals("source_column.0"))
+                    .collect(java.util.stream.Collectors.toMap(org.pangrova.protocol.v2.NamedValue::getName,
+                            property -> property.getValue().getStringValue()));
+            actual.put(values.get("target_column"), values.get("source_column.0"));
+        }
+        assertThat(actual).containsExactlyInAnyOrderEntriesOf(Map.of("embedding", "title", "body_embedding", "body"));
+        assertThat(journal.isDeferredWorkAcknowledged(fingerprint)).isTrue();
+        coordinator.onCommit(event);
+        assertThat(jobs.listRunnableJobs(10, Instant.now())).containsExactlyInAnyOrderElementsOf(first);
+    }
+
     private void assertFirstPinnedPage(String jobId) {
         var firstPage = store.claimNextPage(
                 TENANT, jobId, executions.takeOwnership(TENANT, jobId, "coordinator-a", 3), 3,

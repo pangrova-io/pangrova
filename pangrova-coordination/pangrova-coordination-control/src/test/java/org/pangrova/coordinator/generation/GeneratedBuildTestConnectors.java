@@ -67,7 +67,12 @@ public final class GeneratedBuildTestConnectors {
         }
 
         public SnapshotConnector(Map<String, String> properties, String snapshot, Runnable beforeEnumeration) {
-            this.metadata = new SnapshotConnectorMetadata(properties, snapshot);
+            this(properties, snapshot, beforeEnumeration, sdkColumns());
+        }
+
+        SnapshotConnector(Map<String, String> properties, String snapshot, Runnable beforeEnumeration,
+                List<ConnectorTableMetadata.Column> columns) {
+            this.metadata = new SnapshotConnectorMetadata(properties, snapshot, columns);
             this.snapshot = snapshot;
             this.beforeEnumeration = beforeEnumeration;
         }
@@ -101,10 +106,13 @@ public final class GeneratedBuildTestConnectors {
                 new PhysicalSourceOwner("a".repeat(64));
         private final Map<String, String> properties;
         private final String snapshot;
+        private final List<ConnectorTableMetadata.Column> columns;
 
-        private SnapshotConnectorMetadata(Map<String, String> properties, String snapshot) {
+        private SnapshotConnectorMetadata(Map<String, String> properties, String snapshot,
+                List<ConnectorTableMetadata.Column> columns) {
             this.properties = Map.copyOf(properties);
             this.snapshot = snapshot;
+            this.columns = List.copyOf(columns);
         }
         @Override
         public ConnectorTableHandle getTableHandle(
@@ -117,8 +125,8 @@ public final class GeneratedBuildTestConnectors {
                 ConnectorSession session, ConnectorTableHandle table) {
             return new ConnectorTableMetadata(
                     new SchemaTableName("sales", "documents"),
-                    List.of("title", "body", "embedding"),
-                    sdkColumns(),
+                    columns.stream().map(ConnectorTableMetadata.Column::name).toList(),
+                    columns,
                     properties);
         }
 

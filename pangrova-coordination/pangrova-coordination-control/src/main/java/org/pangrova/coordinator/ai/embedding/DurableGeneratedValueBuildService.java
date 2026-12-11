@@ -274,7 +274,10 @@ public final class DurableGeneratedValueBuildService {
                 permission.table().equals(table)
                         && permission.privilege() == org.pangrova.security.api.enums.Privilege.SELECT)
                 .toList();
-        if (!declaredReads.contains(source.permission())) {
+        // The admitted write carries the union of its actual read observations. Every generated
+        // definition may compile a narrower projection, but may not change any recorded observation.
+        if (declaredReads.stream().noneMatch(complete -> GeneratedWriteReadPermissions.containsProjection(
+                complete, source.permission()))) {
             throw new org.pangrova.security.api.exception.AuthorizationDeniedException(
                     "Generated source policies changed since admission; securely resubmit the write intent");
         }
