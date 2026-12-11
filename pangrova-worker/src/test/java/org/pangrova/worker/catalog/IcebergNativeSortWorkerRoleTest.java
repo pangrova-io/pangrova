@@ -11,6 +11,14 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 class IcebergNativeSortWorkerRoleTest {
     @Test
+    void deleteAwareIsAnIndependentExplicitRoleAndDoesNotReplaceOrdinary() {
+        assertThat(WorkerCompactionStageRole.selected("iceberg-delete-aware"))
+                .singleElement().isInstanceOf(IcebergDeleteAwareWorkerRole.class);
+        assertThat(WorkerCompactionStageRole.selected("iceberg-ordinary"))
+                .singleElement().isInstanceOf(IcebergWorkerCompactionStageRole.class);
+    }
+
+    @Test
     void selectsTheIndependentRoleWithItsExactLocalAllocation() {
         var configuration = PangrovaConfiguration.fromYaml(Map.of(
                 WorkerOptions.COMPACTION_SORT_HOST_ARROW_BYTES.key(), "16384",

@@ -10,6 +10,7 @@ import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
 import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort;
+import org.pangrova.protocol.catalog.RealtimeEventHistoryAuthority;
 import org.pangrova.protocol.catalog.NativeScalarIndexReadCodec.OriginalEquality;
 import org.pangrova.query.api.session.QuerySession;
 
@@ -87,6 +88,12 @@ public final class NativeReadReceiptPorts {
         return current.resolve(query, snapshot, intent).filter(proof ->
                 proof.owner() == query.queryAuthority().orElseThrow() && !proof.owner().isClosed()
                         && proof.publication().equals(SourceRetentionIdentity.from(snapshot)));
+    }
+
+    /** Private metadata capability only; no public Native read qualification follows from its existence. */
+    Optional<RealtimeEventHistoryAuthority.ReadPlanner> realtimeHistoryForCatalog(CatalogDescriptor catalog) {
+        return forCatalog(catalog).filter(RealtimeEventHistoryAuthority.ReadPlanner.class::isInstance)
+                .map(RealtimeEventHistoryAuthority.ReadPlanner.class::cast);
     }
 
     public void bind(Function<CatalogDescriptor, Optional<NativeDatasetReadReceiptPort>> authority) {

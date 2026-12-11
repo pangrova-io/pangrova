@@ -75,6 +75,20 @@ class IcebergPlacementGrantsTest {
     }
 
     @Test
+    void deleteAwareUsesOnlyTheExactProvisionedPeerAndTheOriginalResourceGrant() {
+        var original = TestWorkerInfoBuilder.active("delete-aware", "localhost", 8080, 8181);
+        var peer = new IcebergCompactionQualification.Peer(original.workerId(), original.workerExecutionIdentity());
+        var group = new IcebergPlacementGrants.Group(GroupKind.DELETE_AWARE, Map.of(), java.util.Set.of(peer));
+        var policy = new IcebergPlacementGrants((worker, security, work) -> Optional.of(ORIGINAL),
+                (security, work) -> group);
+        var work = work("iceberg");
+        assertThat(policy.grant(original, TENANT, work)).contains(ORIGINAL);
+        assertThat(policy.forPlacement(TENANT, work).apply(original)).contains(ORIGINAL);
+        var ordinary = TestWorkerInfoBuilder.active("ordinary", "localhost", 8082, 8183);
+        assertThat(policy.grant(ordinary, TENANT, work)).isEmpty();
+    }
+
+    @Test
     void unrelatedFormatAndEmptyOriginalAdmissionNeverOpenTheIcebergRole() {
         var groupReads = new AtomicInteger();
         var worker = TestWorkerInfoBuilder.active("registered", "localhost", 8080, 8181);

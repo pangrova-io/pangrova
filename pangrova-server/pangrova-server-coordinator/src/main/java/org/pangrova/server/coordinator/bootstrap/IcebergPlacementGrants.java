@@ -11,6 +11,7 @@ import org.pangrova.protocol.v2.StageResourceGrant;
 
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -19,10 +20,16 @@ import static java.util.Objects.requireNonNull;
 
 /** Reuses only immutable, format-owned group classification during one synchronous placement. */
 final class IcebergPlacementGrants implements QualifiedGrantPolicy {
-    record Group(GroupKind kind, Map<IcebergCompactionQualification.Peer, NativeSortBudget> budgets) {
+    record Group(GroupKind kind, Map<IcebergCompactionQualification.Peer, NativeSortBudget> budgets,
+            Set<IcebergCompactionQualification.Peer> deleteAware) {
+        Group(GroupKind kind, Map<IcebergCompactionQualification.Peer, NativeSortBudget> budgets) {
+            this(kind, budgets, Set.of());
+        }
+
         Group {
             requireNonNull(kind);
             budgets = Map.copyOf(budgets);
+            deleteAware = Set.copyOf(deleteAware);
         }
 
         static Group unavailable() {
@@ -33,6 +40,9 @@ final class IcebergPlacementGrants implements QualifiedGrantPolicy {
             if (worker.workerExecutionIdentity() == null) return Optional.empty();
             return switch (kind) {
                 case ORDINARY -> Optional.of(original).filter(grant -> !grant.hasCompactionNativeSort());
+                case DELETE_AWARE -> Optional.of(original).filter(grant -> !grant.hasCompactionNativeSort()
+                        && deleteAware.contains(new IcebergCompactionQualification.Peer(
+                                worker.workerId(), worker.workerExecutionIdentity())));
                 case NATIVE_SORT -> IcebergCompactionCatalogs.sortedGrant(original, budgets.get(
                         new IcebergCompactionQualification.Peer(worker.workerId(), worker.workerExecutionIdentity())),
                         worker.availableMemoryBytes());

@@ -80,6 +80,9 @@ class IcebergCompactionDeleteCoverageTest {
             assertThat(groups).hasSize(2).allMatch(group -> group.inputFiles() == 3
                     && org.pangrova.protocol.catalog.IcebergCompactionAdmission.isDeleteAwareReference(group)
                     && !IcebergCompactionGroupCodec.isOrdinaryReference(group));
+            var role = new org.pangrova.connector.iceberg.IcebergSdkCompactionPlanningFormat();
+            assertThat(groups).allMatch(group -> role.groupKind(group)
+                    == org.pangrova.protocol.catalog.IcebergCompactionPlanningFormat.GroupKind.DELETE_AWARE);
             var worker = IcebergCompactionMaintenance.configuredRetainedPlanning(table);
             for (var group : groups) {
                 var attempt = new org.pangrova.connector.api.compaction.CompactionStage.Attempt(plan, group,

@@ -59,6 +59,7 @@ import org.pangrova.protocol.catalog.SourceMutationEvidence.Request;
 import org.pangrova.protocol.catalog.SourceMutationEvidence.Response;
 import org.pangrova.protocol.catalog.RealtimeEventInitializationEvidence;
 import org.pangrova.protocol.catalog.SourceRealtimeEventInitializationAuthority;
+import org.pangrova.protocol.catalog.RealtimeEventHistoryAuthority;
 import org.pangrova.connector.api.metadata.SourceRowDeletionIntent;
 import org.pangrova.protocol.catalog.LanceBlobStageAuthority;
 import org.pangrova.protocol.catalog.LanceBlobStageEvidence;
@@ -115,7 +116,8 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         org.pangrova.protocol.catalog.PaimonServingCatalog.Provider,
         org.pangrova.protocol.catalog.PaimonCompactionAuthority.Provider, IcebergCompactionAdmission.Provider,
         LanceCompactionAuthority, LanceCompactionAuthority.Provider, LanceOrdinaryFileAuthority,
-        LanceScalarIndexAuthority, LanceOfficialIndexAuthority, SourceRealtimeEventInitializationAuthority {
+        LanceScalarIndexAuthority, LanceOfficialIndexAuthority, SourceRealtimeEventInitializationAuthority,
+        RealtimeEventHistoryAuthority {
     private static final String HEAD_KEY = "catalog_name=? AND catalog_incarnation=? AND tenant_id=? "
         + "AND schema_name=? AND table_name=?";
     private static final int RESERVATION_GENERATION_PARAMETER = 11;
@@ -2882,6 +2884,37 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     @Override public void unpinRetainedSnapshot(SourceTableKey key, SourceRetentionIdentity identity,
             SnapshotPinOwner owner) {
         retainedPublication(key, identity, owner, RetainedSourceSnapshotOperation.RELEASE);
+    }
+
+    @Override
+    public RealtimeEventHistoryAuthority.Page readRetainedEventStagePage(
+            RealtimeEventHistoryAuthority.Selection selection, String afterStageSha256, int limit) {
+        var base = selection.base();
+        if (!base.deployment().equals(deployment)) {
+            throw new IllegalArgumentException("Realtime event history differs from its original catalog deployment");
+        }
+        return transaction(connection -> {
+            guard.requireCatalog(connection, selection.key().tenant());
+            var expected = SourceRetentionIdentity.from(base);
+            JdbcRetainedSourceSnapshotAuthority.byPublication(connection, deployment,
+                    new JdbcRetainedSourceSnapshotAuthority.Hold(selection.key(), selection.owner(),
+                            RetainedSourceSnapshotOperation.VALIDATE), expected, retainedReads());
+            var selected = new JdbcRetainedRealtimeEventStages.Selection(selection.key(), base, selection.owner(),
+                    selection.commitFingerprint(), selection.stream(), selection.checkpoint(), selection.source());
+            var page = JdbcRetainedRealtimeEventStages.read(connection, selected, afterStageSha256, limit);
+            return new RealtimeEventHistoryAuthority.Page(selection.commitFingerprint(), expected, selection.source(),
+                    selection.stream(), selection.checkpoint(), page.stages().stream()
+                        .map(JdbcManagedSourceCatalog::retainedEventStage).toList(), page.nextStageSha256());
+        });
+    }
+
+    private static RealtimeEventHistoryAuthority.Stage retainedEventStage(JdbcRetainedRealtimeEventStages.Stage stage) {
+        var terminal = stage.terminal();
+        var extent = stage.extent();
+        return new RealtimeEventHistoryAuthority.Stage(terminal.stageSha256(), terminal.fragmentSha256(),
+                terminal.eventStoreIncarnation(), terminal.shardId(), terminal.shardVersion(), terminal.writerEpoch(),
+                extent.topic(), extent.partition(), extent.firstOffset(), extent.lastOffsetExclusive(), extent.rows(),
+                stage.original(), stage.originalObjectReadBytes());
     }
 
     private SourceSnapshot retainedPublication(SourceTableKey key, SourceRetentionIdentity expected,

@@ -262,6 +262,19 @@ class JdbcRealtimeEventStageAuthorityTest {
                     .containsOnly(128L);
             connection.commit();
         }
+        var retained = new org.pangrova.protocol.catalog.RealtimeEventHistoryAuthority.Selection(key, base, owner,
+                fingerprint, "events", "event-checkpoint",
+                new CdcSourceIncarnation("fixture", "actual-source-incarnation"));
+        var page = catalog.readRetainedEventStagePage(retained, "", 2);
+        page.requireSelection(retained, "", 2,
+                org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.ReadPlanningLimits.standard());
+        assertThat(page.stages()).extracting(
+                org.pangrova.protocol.catalog.RealtimeEventHistoryAuthority.Stage::shardVersion)
+                .containsExactlyInAnyOrder(2L, 3L);
+        assertThat(page.stages()).extracting(
+                org.pangrova.protocol.catalog.RealtimeEventHistoryAuthority.Stage::writerEpoch)
+                .containsExactlyInAnyOrder(1L, 2L);
+        assertThat(page.nextStageSha256()).isEmpty();
         catalog.unpinRetainedSnapshot(key, identity, owner);
     }
 

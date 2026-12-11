@@ -35,22 +35,29 @@ public final class IcebergSdkCompactionPlanningFormat implements IcebergCompacti
                     return source.members().require(uri);
                 });
         return IcebergRetainedCompactionPlanning.openConfigured(original, input.windowBytes(), input.readStreams(),
-                () -> ObjectStoreProviders.openExplicit(profile));
+                () -> ObjectStoreProviders.openExplicit(profile), input.deleteAware());
     }
 
     @Override
     public GroupKind groupKind(CompactionPlan.Group group) {
         if (IcebergCompactionGroupCodec.isOrdinaryReference(group)) return GroupKind.ORDINARY;
         if (IcebergCompactionGroupCodec.isSortedReference(group)) return GroupKind.NATIVE_SORT;
+        if (IcebergCompactionAdmission.isDeleteAwareReference(group)) return GroupKind.DELETE_AWARE;
         return GroupKind.UNRECOGNIZED;
     }
 
     @Override
     public List<CatalogObjectMembership.Required> originalStageInputs(StageHeader original,
-            Map<String, String> resolved, int windowBytes, int readStreams, Runnable requireOwned) {
+            Map<String, String> resolved, int windowBytes, int readStreams, boolean deleteAware,
+            Runnable requireOwned) {
         var scope = original.original().admission().parent().plan().scope();
         var profile = IcebergReservedWritePlan.resolvedCompactionProfile(original.declaration(), scope, resolved);
+        boolean groupDeleteAware = IcebergCompactionAdmission.isDeleteAwareReference(
+                original.request().attempt().group());
+        if (groupDeleteAware && !deleteAware) {
+            throw new IllegalArgumentException("Original delete-aware metadata role is not qualified");
+        }
         return IcebergRetainedCompactionStage.readGroup(original, () -> ObjectStoreProviders.openExplicit(profile),
-                windowBytes, readStreams, original.request().nativeSort(), requireOwned).members();
+                windowBytes, readStreams, original.request().nativeSort(), groupDeleteAware, requireOwned).members();
     }
 }

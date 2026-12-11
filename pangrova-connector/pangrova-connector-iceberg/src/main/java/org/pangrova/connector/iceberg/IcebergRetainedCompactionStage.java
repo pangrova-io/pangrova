@@ -29,15 +29,18 @@ final class IcebergRetainedCompactionStage implements AutoCloseable {
     private final IcebergCompactionMaintenance maintenance;
     private final IcebergCompactionMaintenance.SortedStage sorted;
     private final IcebergCompactionMaintenance.VerifiedInput groupRead;
+    private final long groupReadLimit;
 
     private IcebergRetainedCompactionStage(TaskRequest request, IcebergCompactionAdmission.StageSource source,
-            IcebergReservedFileIO io, BaseTable table, boolean sortedStage, Runnable requireActive,
+            IcebergReservedFileIO io, BaseTable table, boolean sortedStage, boolean deleteAware, Runnable requireActive,
             IcebergCompactionMaintenance.VerifiedInput groupRead) {
         this.source = source;
         this.io = io;
         this.table = table;
         this.groupRead = groupRead;
-        maintenance = IcebergCompactionMaintenance.configuredRetainedPlanning(table);
+        this.groupReadLimit = deleteAware ? groupReadLimit(request, source, groupRead) : 0L;
+        maintenance = deleteAware ? IcebergCompactionMaintenance.configuredRetainedDeleteAwarePlanning(table)
+                : IcebergCompactionMaintenance.configuredRetainedPlanning(table);
         sorted = sortedStage ? maintenance.openSortedStage(request, CompactionStageCodec.decodeTask(request),
                 requireActive) : null;
     }
@@ -47,7 +50,15 @@ final class IcebergRetainedCompactionStage implements AutoCloseable {
             IcebergCompactionAdmission.StageSource source,
             Supplier<ObjectStoreAccessorProvider> stores, Path spool, IcebergReservedFileIO.Limits limits,
             Runnable requireActive) {
-        return open(request, source, stores, spool, limits, false, requireActive);
+        return open(request, source, stores, spool, limits, false, false, requireActive);
+    }
+
+    /** The independently installed delete-aware role uses the unchanged original V3 proof and physical grant. */
+    static IcebergRetainedCompactionStage openDeleteAware(TaskRequest request,
+            IcebergCompactionAdmission.StageSource source,
+            Supplier<ObjectStoreAccessorProvider> stores, Path spool, IcebergReservedFileIO.Limits limits,
+            Runnable requireActive) {
+        return open(request, source, stores, spool, limits, false, true, requireActive);
     }
 
     /** Explicit host Native owner only; the original immutable sort order is still verified by the SDK. */
@@ -55,13 +66,13 @@ final class IcebergRetainedCompactionStage implements AutoCloseable {
             IcebergCompactionAdmission.StageSource source,
             Supplier<ObjectStoreAccessorProvider> stores, Path spool, IcebergReservedFileIO.Limits limits,
             Runnable requireActive) {
-        return open(request, source, stores, spool, limits, true, requireActive);
+        return open(request, source, stores, spool, limits, true, false, requireActive);
     }
 
     private static IcebergRetainedCompactionStage open(TaskRequest request,
             IcebergCompactionAdmission.StageSource source,
             Supplier<ObjectStoreAccessorProvider> stores, Path spool, IcebergReservedFileIO.Limits limits,
-            boolean sortedStage, Runnable requireActive) {
+            boolean sortedStage, boolean deleteAware, Runnable requireActive) {
         Objects.requireNonNull(source);
         if (!source.request().matchesCanonicalBytes(request.toByteArray())) {
             throw new IllegalArgumentException("Iceberg stage requires its original canonical task");
@@ -71,10 +82,11 @@ final class IcebergRetainedCompactionStage implements AutoCloseable {
         var original = IcebergCompactionPlanningFormat.StageHeader.of(source);
         var scope = original.original().admission().parent().plan().scope();
         var location = IcebergReservedWritePlan.location(source.declaration(), scope.tableRoot());
-        var group = readGroup(original, stores, limits.windowBytes(), limits.readStreams(), sortedStage, () -> {
-            requireActive.run();
-            source.requireActive().run();
-        });
+        var group = readGroup(original, stores, limits.windowBytes(), limits.readStreams(),
+                sortedStage, deleteAware, () -> {
+                    requireActive.run();
+                    source.requireActive().run();
+                });
         var access = source.groups().open(group.input().members());
         var io = IcebergReservedFileIO.openCompactionStage(request, access.objects(), scope, location, stores.get(),
                 spool, limits, access.members());
@@ -82,7 +94,7 @@ final class IcebergRetainedCompactionStage implements AutoCloseable {
             return new IcebergRetainedCompactionStage(request, source, io,
                     new BaseTable(new StaticTableOperations(group.metadata(), io), original.original().admission()
                             .parent().plan().qualifiedTable()),
-                    sortedStage, () -> {
+                    sortedStage, deleteAware, () -> {
                         requireActive.run();
                         source.requireActive().run();
                     }, group.input());
@@ -101,11 +113,21 @@ final class IcebergRetainedCompactionStage implements AutoCloseable {
     static VerifiedGroup readGroup(IcebergCompactionPlanningFormat.StageHeader source,
             Supplier<ObjectStoreAccessorProvider> stores, int windowBytes, int readStreams, boolean sorted,
             Runnable requireActive) {
+        return readGroup(source, stores, windowBytes, readStreams, sorted, false, requireActive);
+    }
+
+    static VerifiedGroup readGroup(IcebergCompactionPlanningFormat.StageHeader source,
+            Supplier<ObjectStoreAccessorProvider> stores, int windowBytes, int readStreams, boolean sorted,
+            boolean deleteAware, Runnable requireActive) {
         requireActive.run();
         var original = source.original().admission();
         var scope = original.parent().plan().scope();
         var location = IcebergReservedWritePlan.location(source.declaration(), scope.tableRoot());
         var attempt = source.request().attempt();
+        if (deleteAware != IcebergCompactionAdmission.isDeleteAwareReference(attempt.group())
+                || deleteAware && sorted) {
+            throw new IllegalArgumentException("Iceberg group differs from its independently selected role");
+        }
         try (var header = IcebergRetainedFileIO.openPlanning(scope.tableRoot(), location, stores.get(), uri -> {
             if (!source.metadata().uri().equals(uri)) {
                 throw new IllegalArgumentException("Iceberg stage metadata is outside the original accepted header");
@@ -118,11 +140,24 @@ final class IcebergRetainedCompactionStage implements AutoCloseable {
             if (selected.sortOrder().isSorted() != sorted) {
                 throw new UnsupportedOperationException("Iceberg stage differs from its original execution owner");
             }
-            var planning = IcebergCompactionMaintenance.configuredRetainedPlanning(selected);
+            var planning = deleteAware ? IcebergCompactionMaintenance.configuredRetainedDeleteAwarePlanning(selected)
+                    : IcebergCompactionMaintenance.configuredRetainedPlanning(selected);
             var members = planning.verifiedInput(attempt);
             requireActive.run();
             return new VerifiedGroup(metadata, members);
         }
+    }
+
+    /** Reserve the original physical header and independent output readback before charging actual group ranges. */
+    private static long groupReadLimit(TaskRequest request, IcebergCompactionAdmission.StageSource source,
+            IcebergCompactionMaintenance.VerifiedInput input) {
+        long grant = request.getResourceGrant().getObjectStoreReadBytes();
+        long reserved = Math.addExact(source.metadata().bytes(),
+                source.request().attempt().plan().budget().maxOutputBytesPerGroup());
+        if (grant <= reserved || grant - reserved < source.request().attempt().group().inputBytes()) {
+            throw new IllegalArgumentException("Delete-aware ranges exceed the original Worker read allocation");
+        }
+        return Math.min(input.maxReadBytes(), grant - reserved);
     }
 
     CompactionStage.Receipt execute(Runnable requireActive) {
@@ -142,7 +177,7 @@ final class IcebergRetainedCompactionStage implements AutoCloseable {
         checkpoint.run();
         CompactionStage.Receipt sdk;
         if (IcebergCompactionAdmission.isDeleteAwareReference(source.request().attempt().group())) {
-            try (var reads = io.openGroupRead(groupRead.members(), groupRead.maxReadBytes(), checkpoint)) {
+            try (var reads = io.openGroupRead(groupRead.members(), groupReadLimit, checkpoint)) {
                 sdk = maintenance.stage(source.request().attempt(), checkpoint);
             }
         } else {

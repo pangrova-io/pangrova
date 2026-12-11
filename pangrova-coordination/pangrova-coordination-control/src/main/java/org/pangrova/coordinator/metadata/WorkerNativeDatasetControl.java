@@ -31,6 +31,7 @@ import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.protocol.catalog.SourceSchemaMutationAuthority;
 import org.pangrova.protocol.catalog.SourceRowDeletionAuthority;
 import org.pangrova.protocol.catalog.SourceRealtimeEventInitializationAuthority;
+import org.pangrova.protocol.catalog.RealtimeEventHistoryAuthority;
 import org.pangrova.connector.api.metadata.SourceRowDeletionIntent;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.LanceScalarIndexProposal;
@@ -135,7 +136,7 @@ import org.slf4j.LoggerFactory;
 
 /** Catalog-owner metadata control implemented by authenticated Native Worker RPC. */
 public final class WorkerNativeDatasetControl implements NativeDatasetControlPlane, NativeDatasetReadReceiptPort,
-        org.pangrova.connector.api.metadata.RealtimeCdcPublicationControl {
+        org.pangrova.connector.api.metadata.RealtimeCdcPublicationControl, RealtimeEventHistoryAuthority.ReadPlanner {
     private static final Logger LOG = LoggerFactory.getLogger(WorkerNativeDatasetControl.class);
 
     /** Late-bound process services, unavailable until query ownership and discovery have started. */
@@ -1192,6 +1193,29 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             return split;
         } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
             throw new NativeDatasetControlRpcException("Original scalar read plan is unconfirmed", malformed);
+        }
+    }
+
+    /** Private metadata planning only; the caller already owns the authorized frozen event selection. */
+    @Override
+    public RealtimeEventHistoryAuthority.Page planRetainedRealtimeEventPage(ConnectorSession session,
+            RealtimeEventHistoryAuthority.Selection selection, String afterStageSha256, int limit,
+            ReadPlanningLimits limits) {
+        var query = session.getQueryAuthority().orElseThrow();
+        limits.requireCurrent();
+        try (var ignored = query.enterOperation()) {
+            var context = retainedReadOwner(session, selection.key(), selection.owner(), selection.base());
+            var bounded = new ReadPlanningLimits(Math.min(context.deadline(), limits.deadlineEpochMs()),
+                    limits.metadataBytes());
+            bounded.requireCurrent();
+            if (!(sourceCatalog instanceof RealtimeEventHistoryAuthority authority)) {
+                throw new UnsupportedOperationException("Original retained event history metadata is unavailable");
+            }
+            var page = authority.readRetainedEventStagePage(selection, afterStageSha256, limit);
+            page.requireSelection(selection, afterStageSha256, limit, bounded);
+            requireOwner(context.fencer(), context.anchor(), query.queryId());
+            bounded.requireCurrent();
+            return page;
         }
     }
 

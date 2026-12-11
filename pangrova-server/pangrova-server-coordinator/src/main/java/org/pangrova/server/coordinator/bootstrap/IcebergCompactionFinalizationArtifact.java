@@ -43,6 +43,12 @@ public final class IcebergCompactionFinalizationArtifact
     /** Private policy hook for one previously qualified catalog, using the same original parent through publication. */
     public WorkerCompactionRunHost.RecordedPlanner recordedPlanner(SourceCatalogDeclaration declaration,
             IcebergCompactionAdmission.Provider authority) {
+        return recordedPlanner(declaration, authority, false);
+    }
+
+    /** Supply the explicit already qualified original V3 metadata route without changing publication. */
+    public WorkerCompactionRunHost.RecordedPlanner recordedPlanner(SourceCatalogDeclaration declaration,
+            IcebergCompactionAdmission.Provider authority, boolean deleteAware) {
         Objects.requireNonNull(declaration);
         Objects.requireNonNull(authority);
         return (request, requireOwned) -> {
@@ -86,7 +92,7 @@ public final class IcebergCompactionFinalizationArtifact
             var service = inventory.acquireService(declaration.provider(), IcebergCompactionPlanningFormat.class)
                     .orElseThrow(() -> new IllegalStateException("Original Iceberg planner is not installed"));
             var planning = new IcebergCompactionPlanningFormat.PlanningInput(bound,
-                    resources.windowBytes(), resources.readStreams());
+                    resources.windowBytes(), resources.readStreams(), deleteAware);
             return WorkerCompactionPlanningLease.open(service, request, planning, resolvedCatalog,
                     Optional.of(publishOriginal), Optional.of(completeOriginal), Optional.of(stageReads), requireOwned);
         };

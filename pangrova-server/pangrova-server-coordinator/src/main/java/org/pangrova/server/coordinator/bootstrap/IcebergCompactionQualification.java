@@ -10,14 +10,21 @@ import org.pangrova.protocol.v2.Checksum;
 
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 /** Independent opt-in for one ordinary Iceberg original, never inferred from a Worker or another format. */
 @Internal
 public record IcebergCompactionQualification(CatalogExecutionBinding catalog, String tenant,
-        IcebergCompactionFinalizationFormat.MetadataResources metadata, Map<Peer, NativeSortBudget> nativeSort) {
+        IcebergCompactionFinalizationFormat.MetadataResources metadata, Map<Peer, NativeSortBudget> nativeSort,
+        Set<Peer> deleteAware) {
     public IcebergCompactionQualification(CatalogExecutionBinding catalog, String tenant,
             IcebergCompactionFinalizationFormat.MetadataResources metadata) {
-        this(catalog, tenant, metadata, Map.of());
+        this(catalog, tenant, metadata, Map.of(), Set.of());
+    }
+
+    public IcebergCompactionQualification(CatalogExecutionBinding catalog, String tenant,
+            IcebergCompactionFinalizationFormat.MetadataResources metadata, Map<Peer, NativeSortBudget> nativeSort) {
+        this(catalog, tenant, metadata, nativeSort, Set.of());
     }
 
     public record Peer(String workerId, WorkerExecutionIdentity incarnation) {
@@ -32,6 +39,7 @@ public record IcebergCompactionQualification(CatalogExecutionBinding catalog, St
     public IcebergCompactionQualification {
         Objects.requireNonNull(metadata);
         nativeSort = Map.copyOf(nativeSort);
+        deleteAware = Set.copyOf(deleteAware);
         if (!ConnectorFormat.ICEBERG.connectorId().equals(catalog.getConnectorProvider())
                 || catalog.getCatalogName().isBlank()
                 || catalog.getCatalogRevision() <= 0 || catalog.getCatalogIncarnationId().isBlank()

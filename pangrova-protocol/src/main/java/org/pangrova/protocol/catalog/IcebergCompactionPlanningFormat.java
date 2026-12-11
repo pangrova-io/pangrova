@@ -13,7 +13,12 @@ import java.util.Objects;
 public interface IcebergCompactionPlanningFormat
         extends RecordedCompactionPlanningFactory<IcebergCompactionPlanningFormat.PlanningInput> {
     /** Read allowance from the original qualified coordinator, never an SDK-selected larger window. */
-    record PlanningInput(IcebergCompactionAdmission.PlanningSource source, int windowBytes, int readStreams) {
+    record PlanningInput(IcebergCompactionAdmission.PlanningSource source, int windowBytes, int readStreams,
+            boolean deleteAware) {
+        public PlanningInput(IcebergCompactionAdmission.PlanningSource source, int windowBytes, int readStreams) {
+            this(source, windowBytes, readStreams, false);
+        }
+
         public PlanningInput {
             Objects.requireNonNull(source);
             if (windowBytes <= 0 || readStreams <= 0 || (long) windowBytes * readStreams
@@ -47,12 +52,18 @@ public interface IcebergCompactionPlanningFormat
         }
     }
 
-    enum GroupKind { ORDINARY, NATIVE_SORT, UNRECOGNIZED }
+    enum GroupKind { ORDINARY, DELETE_AWARE, NATIVE_SORT, UNRECOGNIZED }
 
     /** The installed format, not generic scheduling code, interprets the immutable group descriptor. */
     GroupKind groupKind(CompactionPlan.Group group);
 
     /** Independently recover the admitted group's exact SDK inputs on the trusted metadata host. */
+    default List<CatalogObjectMembership.Required> originalStageInputs(StageHeader original,
+            Map<String, String> resolved,
+            int windowBytes, int readStreams, Runnable requireOwned) {
+        return originalStageInputs(original, resolved, windowBytes, readStreams, false, requireOwned);
+    }
+
     List<CatalogObjectMembership.Required> originalStageInputs(StageHeader original, Map<String, String> resolved,
-            int windowBytes, int readStreams, Runnable requireOwned);
+            int windowBytes, int readStreams, boolean deleteAware, Runnable requireOwned);
 }

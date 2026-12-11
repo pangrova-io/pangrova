@@ -30,6 +30,7 @@ public final class IcebergCompactionWorkerResources implements CompactionWorkerR
     private final Path drafts;
     private final IcebergReservedFileIO.Limits limits;
     private final Optional<NativeSortBudget> nativeSort;
+    private final boolean deleteAware;
 
     /** The already qualified host supplies the same original catalog and bounded stage resources. */
     public IcebergCompactionWorkerResources(SourceCatalogDeclaration declaration, String tenant,
@@ -42,7 +43,18 @@ public final class IcebergCompactionWorkerResources implements CompactionWorkerR
     public IcebergCompactionWorkerResources(SourceCatalogDeclaration declaration, String tenant,
             Map<String, String> resolved, IcebergCompactionAdmission.WorkerAccess stageAccess, Path drafts,
             IcebergReservedFileIO.Limits limits, Optional<NativeSortBudget> nativeSort) {
+        this(declaration, tenant, resolved, stageAccess, drafts, limits, nativeSort, false);
+    }
+
+    /** The original host installs exactly one physical role; no role confers an additional grant. */
+    public IcebergCompactionWorkerResources(SourceCatalogDeclaration declaration, String tenant,
+            Map<String, String> resolved, IcebergCompactionAdmission.WorkerAccess stageAccess, Path drafts,
+            IcebergReservedFileIO.Limits limits, Optional<NativeSortBudget> nativeSort, boolean deleteAware) {
         this.nativeSort = Objects.requireNonNull(nativeSort);
+        this.deleteAware = deleteAware;
+        if (deleteAware && nativeSort.isPresent()) {
+            throw new IllegalArgumentException("Iceberg delete-aware and Native sort roles are independent");
+        }
         if (nativeSort.isPresent() && limits.spoolBytes() > nativeSort.orElseThrow().sdkSpoolBytes()) {
             throw new IllegalArgumentException("Iceberg SDK drafts exceed the original Native sort spool allocation");
         }
@@ -62,12 +74,18 @@ public final class IcebergCompactionWorkerResources implements CompactionWorkerR
     @Override
     public boolean supports(TaskRequest request, CompactionStageCodec.Work work) {
         return supports(declaration, tenant, request, work, limits.spoolBytes(), limits.windowBytes(),
-                limits.readStreams(), nativeSort);
+                limits.readStreams(), nativeSort, deleteAware);
     }
 
     static boolean supports(SourceCatalogDeclaration declaration, String tenant, TaskRequest request,
             CompactionStageCodec.Work work, long spoolBytes, int windowBytes, int readStreams,
             Optional<NativeSortBudget> nativeSort) {
+        return supports(declaration, tenant, request, work, spoolBytes, windowBytes, readStreams, nativeSort, false);
+    }
+
+    static boolean supports(SourceCatalogDeclaration declaration, String tenant, TaskRequest request,
+            CompactionStageCodec.Work work, long spoolBytes, int windowBytes, int readStreams,
+            Optional<NativeSortBudget> nativeSort, boolean deleteAware) {
         try {
             CanonicalTaskRequests.validateForAdmission(request);
             if (!CompactionStageCodec.decodeTask(request).equals(work)
@@ -77,8 +95,7 @@ public final class IcebergCompactionWorkerResources implements CompactionWorkerR
             var attempt = work.attempt();
             var plan = attempt.plan();
             if (!"ICEBERG".equals(plan.table().format())
-                    || !(nativeSort.isPresent() ? IcebergCompactionGroupCodec.isSortedReference(attempt.group())
-                            : IcebergCompactionGroupCodec.isOrdinaryReference(attempt.group()))
+                    || !matchesGroup(attempt.group(), nativeSort.isPresent(), deleteAware)
                     || !fitsGrant(request, attempt, spoolBytes, windowBytes, readStreams, nativeSort)) {
                 return false;
             }
@@ -87,6 +104,13 @@ public final class IcebergCompactionWorkerResources implements CompactionWorkerR
         } catch (IllegalArgumentException | IllegalStateException unsupported) {
             return false;
         }
+    }
+
+    private static boolean matchesGroup(org.pangrova.connector.api.compaction.CompactionPlan.Group group,
+            boolean nativeSort, boolean deleteAware) {
+        if (nativeSort) return !deleteAware && IcebergCompactionGroupCodec.isSortedReference(group);
+        return deleteAware ? IcebergCompactionAdmission.isDeleteAwareReference(group)
+                : IcebergCompactionGroupCodec.isOrdinaryReference(group);
     }
 
     private static boolean fitsGrant(TaskRequest request, CompactionStage.Attempt attempt, long spoolBytes,
@@ -126,6 +150,8 @@ public final class IcebergCompactionWorkerResources implements CompactionWorkerR
         var taskLimits = limits.forGrant(request.getResourceGrant().getSpillBytes());
         var physical = nativeSort.isPresent()
                 ? IcebergRetainedCompactionStage.openSorted(request, source,
+                        () -> ObjectStoreProviders.openExplicit(profile), drafts, taskLimits, active)
+                : deleteAware ? IcebergRetainedCompactionStage.openDeleteAware(request, source,
                         () -> ObjectStoreProviders.openExplicit(profile), drafts, taskLimits, active)
                 : IcebergRetainedCompactionStage.openOrdinary(request, source,
                         () -> ObjectStoreProviders.openExplicit(profile), drafts, taskLimits, active);

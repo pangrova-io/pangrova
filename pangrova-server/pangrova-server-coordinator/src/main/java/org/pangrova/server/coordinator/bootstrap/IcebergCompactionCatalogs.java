@@ -98,7 +98,8 @@ public final class IcebergCompactionCatalogs {
             if (service.isEmpty()) return IcebergPlacementGrants.Group.unavailable();
             try (var owner = service.orElseThrow()) {
                 var kind = owner.call(format -> format.groupKind(work.attempt().group()));
-                return new IcebergPlacementGrants.Group(kind, fixed.qualification().nativeSort());
+                return new IcebergPlacementGrants.Group(kind, fixed.qualification().nativeSort(),
+                        fixed.qualification().deleteAware());
             }
         });
     }
@@ -143,7 +144,8 @@ public final class IcebergCompactionCatalogs {
                     var fixed = current(request.catalog(), request.tenant());
                     var artifact = artifact(fixed, request.tenant());
                     var authority = owner.apply(fixed.declaration().deployment(), artifact);
-                    return artifact.recordedPlanner(fixed.declaration(), authority).open(request, checkpoint);
+                    return artifact.recordedPlanner(fixed.declaration(), authority,
+                            !fixed.qualification().deleteAware().isEmpty()).open(request, checkpoint);
                 });
             }
         };
@@ -166,7 +168,7 @@ public final class IcebergCompactionCatalogs {
             }
             var budget = fixed.qualification().metadata();
             var groups = new IcebergOriginalStageGroups(plugins, resolved(fixed.descriptor(), tenant),
-                    budget.windowBytes(), budget.readStreams());
+                    budget.windowBytes(), budget.readStreams(), !fixed.qualification().deleteAware().isEmpty());
             return groups.open(source);
         });
     }

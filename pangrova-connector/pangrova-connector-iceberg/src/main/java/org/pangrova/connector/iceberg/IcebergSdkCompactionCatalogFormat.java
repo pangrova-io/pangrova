@@ -20,24 +20,31 @@ public final class IcebergSdkCompactionCatalogFormat implements IcebergCompactio
     private static final int STREAMS = 1;
 
     private final Optional<CompactionWorkerResources.NativeSortBudget> nativeSort;
+    private final boolean deleteAware;
 
     public IcebergSdkCompactionCatalogFormat() {
-        this.nativeSort = Optional.empty();
+        this(Optional.empty(), false);
     }
 
-    private IcebergSdkCompactionCatalogFormat(CompactionWorkerResources.NativeSortBudget budget) {
-        this.nativeSort = Optional.of(budget);
+    private IcebergSdkCompactionCatalogFormat(Optional<CompactionWorkerResources.NativeSortBudget> nativeSort,
+            boolean deleteAware) {
+        this.nativeSort = nativeSort;
+        this.deleteAware = deleteAware;
     }
 
     @Override public IcebergCompactionCatalogFormat withNativeSort(CompactionWorkerResources.NativeSortBudget budget) {
-        return new IcebergSdkCompactionCatalogFormat(budget);
+        return new IcebergSdkCompactionCatalogFormat(Optional.of(budget), false);
+    }
+
+    @Override public IcebergCompactionCatalogFormat withDeleteAware() {
+        return new IcebergSdkCompactionCatalogFormat(Optional.empty(), true);
     }
 
     @Override
     public boolean supportsWorkerCompaction(SourceCatalogDeclaration declaration, TaskRequest request,
             CompactionStageCodec.Work work, long spoolLimit) {
         return IcebergCompactionWorkerResources.supports(declaration, request.getSecurity().getTenantId(), request,
-                work, sdkSpool(spoolLimit), WINDOW_BYTES, STREAMS, nativeSort);
+                work, sdkSpool(spoolLimit), WINDOW_BYTES, STREAMS, nativeSort, deleteAware);
     }
 
     @Override
@@ -47,7 +54,7 @@ public final class IcebergSdkCompactionCatalogFormat implements IcebergCompactio
         long sdkSpool = sdkSpool(spoolLimit);
         return new IcebergCompactionWorkerResources(declaration, tenant, resolvedCatalog, stages, drafts,
                 new IcebergReservedFileIO.Limits(Math.min(fileLimit, sdkSpool), sdkSpool, WINDOW_BYTES, STREAMS),
-                nativeSort);
+                nativeSort, deleteAware);
     }
 
     private long sdkSpool(long configuredCeiling) {

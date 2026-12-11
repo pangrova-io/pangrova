@@ -37,6 +37,11 @@ final class IcebergRetainedCompactionPlanning implements RecordedCompactionPlann
     /** Actual frozen parent SDK policy; the installed format service owns this exact provider lifetime. */
     static IcebergRetainedCompactionPlanning openConfigured(IcebergCompactionAdmission.PlanningSource source,
             int windowBytes, int readStreams, Supplier<ObjectStoreAccessorProvider> stores) {
+        return openConfigured(source, windowBytes, readStreams, stores, false);
+    }
+
+    static IcebergRetainedCompactionPlanning openConfigured(IcebergCompactionAdmission.PlanningSource source,
+            int windowBytes, int readStreams, Supplier<ObjectStoreAccessorProvider> stores, boolean deleteAware) {
         source.requireActive().run();
         var parent = source.original().admission().parent();
         var plan = parent.plan();
@@ -49,7 +54,12 @@ final class IcebergRetainedCompactionPlanning implements RecordedCompactionPlann
         try {
             var metadata = IcebergCompactionParent.readHeader(source.original().admission(), source.table(), io);
             var table = new BaseTable(new StaticTableOperations(metadata, io), plan.qualifiedTable());
-            var planner = IcebergCompactionMaintenance.configuredRetainedPlanning(table);
+            // The exact SDK metadata, not a caller-supplied group or table name, determines this physical route.
+            boolean useDeleteAware = deleteAware && !table.sortOrder().isSorted()
+                    && table.currentSnapshot() != null && table.currentSnapshot().deleteManifests(io).stream()
+                            .anyMatch(manifest -> manifest.hasAddedFiles() || manifest.hasExistingFiles());
+            var planner = useDeleteAware ? IcebergCompactionMaintenance.configuredRetainedDeleteAwarePlanning(table)
+                    : IcebergCompactionMaintenance.configuredRetainedPlanning(table);
             return new IcebergRetainedCompactionPlanning(source, io, planner);
         } catch (RuntimeException | Error failure) {
             ResourceCloser.closeOnFailure(failure, io);

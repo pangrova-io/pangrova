@@ -16,10 +16,18 @@ public final class IcebergOriginalStageGroups {
     private final Map<String, String> resolved;
     private final int windowBytes;
     private final int readStreams;
+    private final boolean deleteAware;
 
     /** The already qualified host supplies its isolated artifacts and bounded metadata reader. */
     public IcebergOriginalStageGroups(ConnectorServiceAccess plugins, Map<String, String> resolved,
             int windowBytes, int readStreams) {
+        this(plugins, resolved, windowBytes, readStreams, false);
+    }
+
+    /** The existing bounded metadata role may be explicitly qualified for its original V3 group. */
+    public IcebergOriginalStageGroups(ConnectorServiceAccess plugins, Map<String, String> resolved,
+            int windowBytes, int readStreams, boolean deleteAware) {
+        this.deleteAware = deleteAware;
         this.plugins = Objects.requireNonNull(plugins);
         this.resolved = Map.copyOf(resolved);
         if (windowBytes <= 0 || readStreams <= 0) {
@@ -41,7 +49,7 @@ public final class IcebergOriginalStageGroups {
         try (var plugin = plugins.acquireService(header.declaration().provider(), IcebergCompactionPlanningFormat.class)
                 .orElseThrow(() -> new IllegalStateException("Original Iceberg group role is unavailable"))) {
             var members = plugin.call(format -> format.originalStageInputs(header, resolved, windowBytes,
-                    readStreams, host.callback(original.requireActive())));
+                    readStreams, deleteAware, host.callback(original.requireActive())));
             original.requireActive().run();
             return original.groups().open(members);
         }

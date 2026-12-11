@@ -94,8 +94,26 @@ final class LanceSnapshotResolver {
     }
 
     Selection select(ConnectorSession session, LanceTableHandle selector, SplitPlanningBudget budget) {
+        return select(session, selector, budget, false);
+    }
+
+    /** Data selection requires the actual read representation, not merely a verified metadata base. */
+    Selection selectData(ConnectorSession session, LanceTableHandle selector) {
+        return selectData(session, selector, SplitPlanningBudget.standard());
+    }
+
+    Selection selectData(ConnectorSession session, LanceTableHandle selector, SplitPlanningBudget budget) {
+        return select(session, selector, budget, true);
+    }
+
+    private Selection select(ConnectorSession session, LanceTableHandle selector, SplitPlanningBudget budget,
+            boolean dataSelection) {
         budget.check(0);
         var selection = exactCatalogSelection(session, selector);
+        if (dataSelection && LanceRealtimeTableDeclaration.declared(selection.table().properties())) {
+            throw new UnsupportedOperationException(
+                    "Realtime event data requires its immutable retained shard selection");
+        }
         if (selection.publication().isEmpty()) {
             return selection;
         }

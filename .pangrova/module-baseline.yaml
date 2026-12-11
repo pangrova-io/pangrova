@@ -5810,6 +5810,7 @@ artifacts:
         - org.pangrova.worker.catalog.PaimonWorkerCompactionStageRole
         - org.pangrova.worker.catalog.IcebergWorkerCompactionStageRole
         - org.pangrova.worker.catalog.IcebergNativeSortWorkerRole
+        - org.pangrova.worker.catalog.IcebergDeleteAwareWorkerRole
 unresolvedImports:
   main:
     []

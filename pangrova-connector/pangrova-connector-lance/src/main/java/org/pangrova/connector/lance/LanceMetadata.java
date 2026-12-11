@@ -159,7 +159,8 @@ public final class LanceMetadata implements ConnectorMetadata,
     public Set<RetainedSnapshotUse> retainedSnapshotUses(ConnectorSession session, ConnectorReadSelection selected) {
         // The exact manifest identity is owned by Lance. A general snapshot capability
         // or table UUID would not prove a retained Lance publication.
-        if (controlPlane.isPresent() && selected.handle() instanceof LanceTableHandle
+        if (controlPlane.isPresent() && selected.handle() instanceof LanceTableHandle table
+                && !LanceRealtimeTableDeclaration.declared(table.properties())
                 && selected.state() == ReadSnapshotState.SNAPSHOT
                 && selected.sourceIdentity().matches("lance-v1:[0-9a-f]{64}:[0-9a-f]{64}")) {
             return Set.of(RetainedSnapshotUse.DIRECT_READ);
@@ -173,7 +174,7 @@ public final class LanceMetadata implements ConnectorMetadata,
         if (!retainedSnapshotUses(session, selected).contains(RetainedSnapshotUse.DIRECT_READ)) {
             return Optional.empty();
         }
-        var observed = snapshots.select(session, requireTable(session, selected.handle()));
+        var observed = snapshots.selectData(session, requireTable(session, selected.handle()));
         LanceReadSelection.requireSame(observed, selected);
         return observed.publication();
     }
@@ -237,14 +238,14 @@ public final class LanceMetadata implements ConnectorMetadata,
         return java.util.Collections.unmodifiableMap(columns);
     }
     @Override public TableStatistics getTableStatistics(ConnectorSession session, ConnectorTableHandle table) {
-        return LanceReadSelection.statistics(snapshots.select(session, requireTable(session, table)));
+        return LanceReadSelection.statistics(snapshots.selectData(session, requireTable(session, table)));
     }
     @Override public ConnectorReadSelection bindRead(ConnectorSession session, ConnectorTableHandle table) {
-        return LanceReadSelection.capture(snapshots.select(session, requireTable(session, table)));
+        return LanceReadSelection.capture(snapshots.selectData(session, requireTable(session, table)));
     }
 
     @Override public void validateReadBinding(ConnectorSession session, ConnectorReadSelection binding) {
-        LanceReadSelection.requireSame(snapshots.select(session, requireTable(session, binding.handle())), binding);
+        LanceReadSelection.requireSame(snapshots.selectData(session, requireTable(session, binding.handle())), binding);
     }
 
     @Override public ConnectorOutputTableHandle createTable(ConnectorSession session, ConnectorTableMetadata metadata) {
