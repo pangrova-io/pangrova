@@ -4,6 +4,8 @@ import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
 import io.substrait.proto.Plan;
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.protocol.catalog.LanceOfficialIndexQualification;
+import org.pangrova.protocol.v2.CapabilityInventory;
 import org.pangrova.protocol.catalog.NativeOfficialIndexReadCodec;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
@@ -26,6 +28,12 @@ public final class NativeOfficialReadTaskQualification {
     private final TaskManager tasks;
     private final Predicate<LanceOfficialIndexSpec> profile;
 
+    /** Installs the original independent selected-read release role of this registered Worker. */
+    public NativeOfficialReadTaskQualification(TaskManager tasks, LanceOfficialIndexQualification qualification,
+            CapabilityInventory actualRegisteredInventory) {
+        this(tasks, qualifiedProfile(qualification, actualRegisteredInventory));
+    }
+
     /** The private host uses the actual running Worker and its loaded Native inventory. */
     public NativeOfficialReadTaskQualification(TaskManager tasks, Predicate<LanceOfficialIndexSpec> profile) {
         this.tasks = Objects.requireNonNull(tasks);
@@ -34,6 +42,17 @@ public final class NativeOfficialReadTaskQualification {
         if (!CanonicalProtocolIdentity.current().equals(actual.getProtocol())) {
             throw new IllegalStateException("Official ranked read requires the actual matching Native inventory");
         }
+    }
+
+    private static Predicate<LanceOfficialIndexSpec> qualifiedProfile(LanceOfficialIndexQualification qualification,
+            CapabilityInventory actualRegisteredInventory) {
+        var actual = NativeCapabilityLoader.loadInventory().inventory();
+        if (!actual.equals(actualRegisteredInventory)) {
+            throw new IllegalStateException("Official ranked read requires its actual registered Native inventory");
+        }
+        qualification.requireRole(LanceOfficialIndexQualification.Role.SELECTED_READ);
+        qualification.requireInventory(actual);
+        return qualification::supports;
     }
 
     public static boolean containsOfficial(TaskRequest request) {

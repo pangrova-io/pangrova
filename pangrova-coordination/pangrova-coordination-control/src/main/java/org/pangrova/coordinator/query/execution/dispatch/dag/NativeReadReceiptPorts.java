@@ -2,6 +2,7 @@ package org.pangrova.coordinator.query.execution.dispatch.dag;
 
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.BiPredicate;
 import java.util.function.Function;
 
 import org.pangrova.connector.api.index.SnapshotPinOwner;
@@ -79,6 +80,16 @@ public final class NativeReadReceiptPorts {
     public synchronized void bindPrivateOfficialQualification(OfficialQualificationResolver authority) {
         if (officialQualification != null) throw new IllegalStateException("Official ranked read already qualified");
         officialQualification = Objects.requireNonNull(authority);
+    }
+
+    /** Retains the original pin/owner resolver while checking its enrolled selected-read process. */
+    public synchronized void bindPrivateOfficialQualification(OfficialQualificationResolver authority,
+            BiPredicate<org.pangrova.protocol.v2.LanceOfficialIndexSpec,
+                    NativeDatasetReadReceiptPort.OfficialReadTarget> qualifiedTarget) {
+        Objects.requireNonNull(authority);
+        Objects.requireNonNull(qualifiedTarget);
+        bindPrivateOfficialQualification((query, snapshot, intent) -> authority.resolve(query, snapshot, intent)
+                .filter(proof -> qualifiedTarget.test(intent.getSpec(), proof.worker())));
     }
 
     Optional<OfficialQualification> officialQualification(QuerySession query, AcceptedSourceSnapshot snapshot,

@@ -43,6 +43,8 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
     private org.pangrova.coordinator.metadata.WorkerRealtimeEventInitializer realtimeInitializer;
     private ExternalLanceRegistry.ReleaseAuthority externalRegistrations;
     private WorkerNativeDatasetControl.OriginalOssBlobReader originalOssBlobReader;
+    private java.util.List<WorkerNativeDatasetControl.OfficialIndexWorkerEnrollment> officialIndexRoles =
+            java.util.List.of();
 
     NativeDatasetControlBootstrap(String secret, Supplier<QueryBootstrap> queries,
                                  Supplier<HighAvailabilityCoordinationService> coordination,
@@ -71,7 +73,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
                                     owner.requireLocal()), () -> requireExternalRelease(release)));
         return Optional.of(new WorkerNativeDatasetControl(catalog, dependencies, client, source, secrets,
                 Optional.ofNullable(realtimeEvents), external, Optional.ofNullable(realtimeInitializer),
-                Optional.ofNullable(originalOssBlobReader)));
+                Optional.ofNullable(originalOssBlobReader), this::currentOfficialIndexQualification));
     }
 
     /** Only the independent trusted release owner may install the qualified metadata registration role. */
@@ -95,6 +97,41 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
                         && worker.admittedInventory().equals(original.admittedInventory())).findFirst().orElseThrow();
         release.qualification().requireInventory(actual.capabilityInventory());
         originalOssBlobReader = release;
+    }
+
+    /** Existing trusted owner installs independently accepted roles for exact live registered processes. */
+    synchronized void installOfficialIndex(TrustedOfficialIndexCoordinatorRelease release,
+            org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts receiptPorts) {
+        if (closed || !officialIndexRoles.isEmpty()) {
+            throw new IllegalStateException("Original official index release cannot be replaced");
+        }
+        var enrolled = release.enrollments();
+        var current = dependencies.workers().get();
+        for (var role : enrolled) {
+            var spec = role.qualification().profiles().iterator().next();
+            if (current.stream().noneMatch(worker ->
+                    role.qualifies(worker, spec, role.qualification().role()))) {
+                throw new IllegalStateException("Official index role requires its current registered Worker");
+            }
+        }
+        release.originalReadOwner().ifPresent(owner -> receiptPorts.bindPrivateOfficialQualification(owner,
+                (spec, target) -> WorkerNativeDatasetControl.qualifiedOfficialReadTarget(
+                        enrolled, currentOfficialWorkers(), spec, target)));
+        officialIndexRoles = enrolled;
+    }
+
+    private synchronized Optional<WorkerNativeDatasetControl.OfficialIndexWorkerQualification>
+            currentOfficialIndexQualification() {
+        if (closed || officialIndexRoles.stream().noneMatch(role -> role.qualification().role()
+                == org.pangrova.protocol.catalog.LanceOfficialIndexQualification.Role.BUILD)) {
+            return Optional.empty();
+        }
+        return Optional.of(WorkerNativeDatasetControl.officialIndexQualification(officialIndexRoles));
+    }
+
+    private synchronized java.util.List<org.pangrova.coordinator.worker.WorkerInfo> currentOfficialWorkers() {
+        if (closed) return java.util.List.of();
+        return dependencies.workers().get();
     }
 
     private synchronized void requireExternalRelease(ExternalLanceRegistry.ReleaseAuthority expected) {
@@ -236,7 +273,8 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
         }
         return Optional.of(new WorkerNativeDatasetControl(
                 catalog, dependencies, client, sourceCatalog(catalog), secrets,
-                Optional.empty(), Optional.empty(), Optional.empty(), Optional.ofNullable(originalOssBlobReader)));
+                Optional.empty(), Optional.empty(), Optional.empty(), Optional.ofNullable(originalOssBlobReader),
+                this::currentOfficialIndexQualification));
     }
 
     synchronized Optional<org.pangrova.connector.api.metadata.ManagedSourceCatalog> sourceForCatalog(

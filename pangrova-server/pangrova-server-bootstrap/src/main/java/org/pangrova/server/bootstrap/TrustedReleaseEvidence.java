@@ -43,7 +43,10 @@ public final class TrustedReleaseEvidence {
         REALTIME_HISTORY_READ,
         REALTIME_EVENT_INITIALIZATION,
         REALTIME_EVENT_PUBLICATION,
-        OSS_RETAINED_BLOB_READ
+        OSS_RETAINED_BLOB_READ,
+        OFFICIAL_INDEX_BUILD,
+        OFFICIAL_INDEX_INDEPENDENT_OBSERVE,
+        OFFICIAL_INDEX_SELECTED_READ
     }
 
     /** Release identity observed by the deployment owner, and included in independent acceptance. */
@@ -96,6 +99,7 @@ public final class TrustedReleaseEvidence {
                         DATASET_PUBLIC_MATERIALIZED -> MAX_DATASET_COHORTS;
                 case REALTIME_HISTORY_READ, REALTIME_EVENT_INITIALIZATION, REALTIME_EVENT_PUBLICATION,
                         OSS_RETAINED_BLOB_READ -> 1;
+                case OFFICIAL_INDEX_BUILD, OFFICIAL_INDEX_INDEPENDENT_OBSERVE, OFFICIAL_INDEX_SELECTED_READ -> 2;
             };
             if (cohorts.isEmpty() || cohorts.size() > maximum || cohorts.stream().anyMatch(
                     cohort -> !validToken(cohort))) {

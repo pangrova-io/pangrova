@@ -73,7 +73,7 @@ public final class ScalarIndexNativeWorkerFixture implements AutoCloseable {
             RemoteTaskStatusReporter reporter, String secret, org.pangrova.protocol.v2.LanceOfficialIndexSpec spec) {
         var memory = NativeRuntime.activeAllocationListener();
         var official = new org.pangrova.worker.dataset.NativeOfficialIndexControl(workerId, tasks, catalogs, memory,
-                reporter.officialIndexProof().orElseThrow());
+                reporter.officialIndexProof().orElseThrow(), spec::equals, spec::equals);
         var read = new org.pangrova.worker.dataset.NativeOfficialIndexReadControl(workerId, tasks, catalogs, memory,
                 spec::equals);
         service = new NativeDatasetControlService(tasks, catalogs, memory, null, null, null, null, official, read);

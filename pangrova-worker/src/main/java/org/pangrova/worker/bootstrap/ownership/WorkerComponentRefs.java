@@ -124,10 +124,12 @@ public final class WorkerComponentRefs {
         return taskManager;
     }
 
+    /** Retains the original status reporter and its private proof transports. */
     public void retainStatusReporter(RemoteTaskStatusReporter reporter) {
         closeStatusReporter = reporter::close;
         publicationTransport = reporter.ordinaryPublicationTransport();
         eventProof = reporter.realtimeEventProof();
+        officialIndexProof = reporter.officialIndexProof();
     }
 
     public java.util.Optional<OrdinaryPublicationControl.Transport> ordinaryPublicationTransport() {
@@ -167,11 +169,53 @@ public final class WorkerComponentRefs {
         originalOssBlobReadQualification = java.util.Optional.of(qualification);
     }
 
+    private java.util.Map<org.pangrova.protocol.catalog.LanceOfficialIndexQualification.Role,
+            org.pangrova.protocol.catalog.LanceOfficialIndexQualification> officialIndexQualifications =
+                    java.util.Map.of();
+    private java.util.Optional<org.pangrova.worker.dataset.NativeOfficialIndexControl.OriginalProof>
+            officialIndexProof = java.util.Optional.empty();
+
+    public java.util.Optional<org.pangrova.worker.dataset.NativeOfficialIndexControl.OriginalProof>
+            officialIndexProof() {
+        return officialIndexProof;
+    }
+
+    public java.util.Optional<org.pangrova.protocol.catalog.LanceOfficialIndexQualification>
+            officialIndexQualification(org.pangrova.protocol.catalog.LanceOfficialIndexQualification.Role role) {
+        return java.util.Optional.ofNullable(officialIndexQualifications.get(role));
+    }
+
+    /** One explicit immutable role composition before Native startup and registration. */
+    public void installOfficialIndexQualifications(
+            java.util.List<org.pangrova.protocol.catalog.LanceOfficialIndexQualification> roles) {
+        if (!officialIndexQualifications.isEmpty() || roles.isEmpty()) {
+            throw new IllegalStateException("Missing or already installed independent official index roles");
+        }
+        var qualifications = new java.util.EnumMap<org.pangrova.protocol.catalog.LanceOfficialIndexQualification.Role,
+                org.pangrova.protocol.catalog.LanceOfficialIndexQualification>(
+                        org.pangrova.protocol.catalog.LanceOfficialIndexQualification.Role.class);
+        for (var role : roles) {
+            if (qualifications.putIfAbsent(role.role(), role) != null) {
+                throw new IllegalArgumentException("Duplicate official index role");
+            }
+        }
+        officialIndexQualifications = java.util.Map.copyOf(qualifications);
+    }
+
+    /** Prove the signed roles against the actual immutable inventory before registration. */
+    public void requireOfficialIndexInventory() {
+        if (officialIndexQualifications.isEmpty()) return;
+        var actual = org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec.decode(
+                nativeCapabilityInventory());
+        officialIndexQualifications.values().forEach(role -> role.requireInventory(actual));
+    }
+
     /** Stops both original status reporting and its private publication transport. */
     public void closeStatusReporter() {
         if (closeStatusReporter == null) return;
         publicationTransport = java.util.Optional.empty();
         eventProof = java.util.Optional.empty();
+        officialIndexProof = java.util.Optional.empty();
         closeStatusReporter.run();
         closeStatusReporter = null;
     }

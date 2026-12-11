@@ -778,6 +778,15 @@ public final class CoordinatorBootstrap {
         installOriginalOssBlobReadRelease(verifiedOriginalOssBlobReader(verified, worker));
     }
 
+    /** Installs the independent signed roles using the original live registration and private query pin owner. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installVerifiedOfficialIndexRoles(TrustedOfficialIndexCoordinatorRelease release) {
+        if (!lifecycle.isRunning() || nativeDatasetControl == null) {
+            throw new IllegalStateException("Official index qualification requires running Native control");
+        }
+        nativeDatasetControl.installOfficialIndex(release, nativeReadReceiptPorts);
+    }
+
     static WorkerNativeDatasetControl.OriginalOssBlobReader verifiedOriginalOssBlobReader(
             TrustedReleaseEvidence.VerifiedRole verified, WorkerInfo worker) {
         var acceptance = verified.acceptance();

@@ -120,6 +120,22 @@ public final class WorkerBootstrap {
         }
     }
 
+    /** Explicit independent original official index role injection; no inventory alone authorizes it. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedOfficialIndex(
+            java.util.List<org.pangrova.protocol.catalog.LanceOfficialIndexQualification> roles) {
+        lifecycle.beginConfiguration();
+        try {
+            if (config.transportSecurityConfig().fileCustodyTlsPort() == 0
+                    || !(refs.catalogResourceResolver() instanceof org.pangrova.worker.catalog.WorkerCatalogRuntime)) {
+                throw new IllegalStateException("Official index roles require the original registered mTLS catalog");
+            }
+            refs.installOfficialIndexQualifications(roles);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
     /** Executes the ordered startup sequence. */
     public void start() {
         lifecycle.beginStart();
@@ -162,6 +178,7 @@ public final class WorkerBootstrap {
         loadNativeCapabilities(refs, functionConfig);
         refs.realtimeHistoryQualification().ifPresent(qualification ->
                 qualification.requireInventory(refs.nativeCapabilityInventory()));
+        refs.requireOfficialIndexInventory();
         WorkerResourceBootstrap.startNativeMetrics(refs, observability);
         refs.setWorkerMetrics(WorkerResourceBootstrap.startWorkerMetrics(refs, observability));
         WorkerTaskBootstrap.startTaskManager(config, refs, observability);

@@ -121,6 +121,13 @@ public final class EmbeddedCoordinator implements AutoCloseable {
         bootstrap.installVerifiedOriginalOssBlobRead(verified, registeredWorker);
     }
 
+    /** Explicit independent original index role installation after the exact Workers have registered. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installVerifiedOfficialIndexRoles(
+            org.pangrova.server.coordinator.bootstrap.TrustedOfficialIndexCoordinatorRelease release) {
+        bootstrap.installVerifiedOfficialIndexRoles(release);
+    }
+
     /** Starts a coordinator from an already-built bootstrap configuration. */
     public static EmbeddedCoordinator start(CoordinatorBootstrapConfig config) {
         return start(config, new CoordinatorBootstrap(config));

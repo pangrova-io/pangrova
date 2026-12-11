@@ -37,6 +37,7 @@ import org.pangrova.connector.api.metadata.SourceRowDeletionIntent;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.LanceScalarIndexProposal;
 import org.pangrova.protocol.catalog.LanceOfficialIndexProposal;
+import org.pangrova.protocol.catalog.LanceOfficialIndexQualification;
 import org.pangrova.protocol.catalog.LanceOfficialIndexEvidence;
 import org.pangrova.protocol.catalog.LanceOfficialIndexAuthority;
 import org.pangrova.connector.api.metadata.SourceOfficialIndexIntent;
@@ -265,7 +266,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     private final Optional<OrdinaryPublicationStorage> ordinaryStorage;
     private final Optional<WorkerRealtimeEventPublisher> realtimeEvents;
     private final Optional<WorkerRealtimeEventInitializer> realtimeInitializer;
-    private final Optional<OfficialIndexWorkerQualification> officialIndexQualification;
+    private final Supplier<Optional<OfficialIndexWorkerQualification>> officialIndexQualification;
     private final Optional<ExternalSourceRegistrationService> externalRegistration;
     private final Optional<WorkerInfo> originalOssBlobReadWorker;
 
@@ -282,9 +283,63 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     }
 
     /** The original private installation must qualify each registered process for this exact SDK profile. */
-    interface OfficialIndexWorkerQualification {
+    public interface OfficialIndexWorkerQualification {
         boolean qualifies(WorkerInfo worker, SourceOfficialIndexIntent.Specification specification,
                 boolean independentObserver);
+    }
+
+    /** Seals one active registered process to its independently verified release role. */
+    @org.pangrova.common.api.annotation.Internal
+    public record OfficialIndexWorkerEnrollment(WorkerInfo worker, LanceOfficialIndexQualification qualification) {
+        public OfficialIndexWorkerEnrollment {
+            Objects.requireNonNull(worker);
+            Objects.requireNonNull(qualification);
+            if (!activeOfficialIndexWorker(worker)) {
+                throw new IllegalArgumentException("Official index requires an active registered Worker");
+            }
+            qualification.requireInventory(worker.capabilityInventory());
+        }
+
+        /** Rechecks the actual registered process, endpoint, role and full Native inventory at selection. */
+        public boolean qualifies(WorkerInfo current, LanceOfficialIndexSpec spec,
+                LanceOfficialIndexQualification.Role role) {
+            if (!activeOfficialIndexWorker(current) || qualification.role() != role
+                    || !qualification.supports(spec) || !worker.workerId().equals(current.workerId())
+                    || !worker.workerExecutionIdentity().equals(current.workerExecutionIdentity())
+                    || !worker.host().equals(current.host()) || worker.httpPort() != current.httpPort()
+                    || worker.transportPort() != current.transportPort()
+                    || worker.resultServerPort() != current.resultServerPort()
+                    || worker.copyTaskTlsPort() != current.copyTaskTlsPort()
+                    || !worker.capabilityInventory().equals(current.capabilityInventory())) {
+                return false;
+            }
+            qualification.requireInventory(current.capabilityInventory());
+            return true;
+        }
+    }
+
+    /** Builds the original per-process publication qualification from independently enrolled roles. */
+    public static OfficialIndexWorkerQualification officialIndexQualification(
+            List<OfficialIndexWorkerEnrollment> enrolled) {
+        var exact = List.copyOf(enrolled);
+        return (worker, specification, observer) -> {
+            var role = observer ? LanceOfficialIndexQualification.Role.INDEPENDENT_OBSERVE
+                    : LanceOfficialIndexQualification.Role.BUILD;
+            var spec = officialIndexSpec(specification);
+            return exact.stream().anyMatch(item -> item.qualifies(worker, spec, role));
+        };
+    }
+
+    /** Checks only the original retained query resolver's selected target; never selects a pin or Worker. */
+    public static boolean qualifiedOfficialReadTarget(List<OfficialIndexWorkerEnrollment> enrolled,
+            List<WorkerInfo> active, LanceOfficialIndexSpec spec,
+            NativeDatasetReadReceiptPort.OfficialReadTarget target) {
+        return active.stream().filter(worker -> activeOfficialIndexWorker(worker)
+                && worker.workerId().equals(target.workerId())
+                && worker.workerExecutionIdentity().toProto().equals(target.identity())
+                && worker.capabilityInventory().equals(target.inventory()))
+                .anyMatch(worker -> enrolled.stream().anyMatch(item -> item.qualifies(worker, spec,
+                        LanceOfficialIndexQualification.Role.SELECTED_READ)));
     }
 
     /** Pins the unresolved catalog deployment; the Worker resolves credentials locally. */
@@ -378,7 +433,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             Optional<WorkerRealtimeEventInitializer> realtimeInitializer,
             Optional<OriginalOssBlobReader> originalReader) {
         this(catalog, dependencies, client, sourceCatalog, Optional.of(new ManagedSourceMutationStorage(secrets)),
-                Optional.of(new OrdinaryPublicationStorage(secrets)), realtimeEvents, Optional.empty(),
+                Optional.of(new OrdinaryPublicationStorage(secrets)), realtimeEvents, Optional::empty,
                 externalRegistration, realtimeInitializer, originalReader);
     }
 
@@ -402,7 +457,21 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             Optional<ExternalSourceRegistrationService> externalRegistration,
             Optional<WorkerRealtimeEventInitializer> realtimeInitializer) {
         this(catalog, dependencies, client, sourceCatalog, mutationStorage, ordinaryStorage, realtimeEvents,
-                officialIndexQualification, externalRegistration, realtimeInitializer, Optional.empty());
+                () -> officialIndexQualification, externalRegistration, realtimeInitializer, Optional.empty());
+    }
+
+    /** Installs a late-bound exact signed role owner; catalog creation does not capture an old enrollment. */
+    public WorkerNativeDatasetControl(CatalogDescriptor catalog, Dependencies dependencies,
+            NativeDatasetControlClient client, ManagedSourceCatalog sourceCatalog,
+            org.pangrova.security.api.secret.SecretResolver secrets,
+            Optional<WorkerRealtimeEventPublisher> realtimeEvents,
+            Optional<ExternalSourceRegistrationService> externalRegistration,
+            Optional<WorkerRealtimeEventInitializer> realtimeInitializer,
+            Optional<OriginalOssBlobReader> originalReader,
+            Supplier<Optional<OfficialIndexWorkerQualification>> officialIndexQualification) {
+        this(catalog, dependencies, client, sourceCatalog, Optional.of(new ManagedSourceMutationStorage(secrets)),
+                Optional.of(new OrdinaryPublicationStorage(secrets)), realtimeEvents, officialIndexQualification,
+                externalRegistration, realtimeInitializer, originalReader);
     }
 
     private WorkerNativeDatasetControl(CatalogDescriptor catalog, Dependencies dependencies,
@@ -410,7 +479,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             Optional<ManagedSourceMutationStorage> mutationStorage,
             Optional<OrdinaryPublicationStorage> ordinaryStorage,
             Optional<WorkerRealtimeEventPublisher> realtimeEvents,
-            Optional<OfficialIndexWorkerQualification> officialIndexQualification,
+            Supplier<Optional<OfficialIndexWorkerQualification>> officialIndexQualification,
             Optional<ExternalSourceRegistrationService> externalRegistration,
             Optional<WorkerRealtimeEventInitializer> realtimeInitializer,
             Optional<OriginalOssBlobReader> originalReader) {
@@ -2044,7 +2113,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     @Override
     public SourceSnapshot publishOfficialIndex(ConnectorSession session,
             SourceOfficialIndexIntent intent, byte[] originalAuthorizationScope) {
-        var qualification = officialIndexQualification.orElseThrow(() ->
+        var qualification = officialIndexQualification.get().orElseThrow(() ->
                 new UnsupportedOperationException("Official index release is not qualified"));
         var query = session.getQueryAuthority().orElseThrow();
         try (var ignored = query.enterOperation()) {
@@ -2068,6 +2137,9 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             } else {
                 var selected = selectOfficialIndexWorker(
                         qualification, intent.specification(), false, Optional.empty());
+                // New work needs an independently qualified observer before issuing the original intent.
+                selectOfficialIndexWorker(qualification, intent.specification(), true,
+                        Optional.of(selected.worker()));
                 var lease = mutationLease(query, intent.executionId());
                 var now = java.time.Instant.now();
                 long timestamp = Math.addExact(Math.multiplyExact(now.getEpochSecond(), NANOS_PER_SECOND),
@@ -2113,7 +2185,8 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                         budget.metadataBytes()));
     }
 
-    private static LanceOfficialIndexSpec officialIndexSpec(SourceOfficialIndexIntent.Specification specification) {
+    /** Projects only the original already declared official index specification into its canonical typed value. */
+    public static LanceOfficialIndexSpec officialIndexSpec(SourceOfficialIndexIntent.Specification specification) {
         var builder = LanceOfficialIndexSpec.newBuilder()
                 .setRowDomain(LanceOfficialIndexRowDomain.LANCE_OFFICIAL_INDEX_ROW_DOMAIN_STABLE_ID);
         if (specification instanceof SourceOfficialIndexIntent.IvfFlatL2 vector) {

@@ -2,6 +2,8 @@ package org.pangrova.worker.dataset;
 
 import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.protocol.catalog.LanceOfficialIndexQualification;
+import org.pangrova.protocol.v2.CapabilityInventory;
 import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.protocol.catalog.NativeOfficialIndexReadCodec;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
@@ -36,6 +38,13 @@ public final class NativeOfficialIndexReadControl implements AutoCloseable {
     private final Predicate<LanceOfficialIndexSpec> profile;
     private CatalogControlLease unconfirmed;
 
+    /** Installs the original independent selected-read release role of this registered Worker. */
+    public NativeOfficialIndexReadControl(String workerId, TaskManager tasks, WorkerCatalogRuntime catalogs,
+            AllocationListener allocation, LanceOfficialIndexQualification qualification,
+            CapabilityInventory actualRegisteredInventory) {
+        this(workerId, tasks, catalogs, allocation, qualifiedProfile(qualification, actualRegisteredInventory));
+    }
+
     /** Must be installed only by the independent official ranked-read qualification host. */
     public NativeOfficialIndexReadControl(String workerId, TaskManager tasks, WorkerCatalogRuntime catalogs,
             AllocationListener allocation, Predicate<LanceOfficialIndexSpec> profile) {
@@ -50,6 +59,17 @@ public final class NativeOfficialIndexReadControl implements AutoCloseable {
             throw new IllegalStateException(
                     "Official ranked planner requires its actual same-version Native inventory");
         }
+    }
+
+    private static Predicate<LanceOfficialIndexSpec> qualifiedProfile(LanceOfficialIndexQualification qualification,
+            CapabilityInventory actualRegisteredInventory) {
+        var actual = NativeCapabilityLoader.loadInventory().inventory();
+        if (!actual.equals(actualRegisteredInventory)) {
+            throw new IllegalStateException("Official ranked read requires its actual registered Native inventory");
+        }
+        qualification.requireRole(LanceOfficialIndexQualification.Role.SELECTED_READ);
+        qualification.requireInventory(actual);
+        return qualification::supports;
     }
 
     synchronized byte[] plan(RuntimeCommand command) throws InvalidProtocolBufferException {

@@ -3,8 +3,11 @@ package org.pangrova.worker.dataset;
 import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.concurrency.ThreadSafe;
+import org.pangrova.protocol.catalog.LanceOfficialIndexQualification;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
+import org.pangrova.protocol.v2.CapabilityInventory;
+import org.pangrova.protocol.v2.LanceOfficialIndexSpec;
 import org.pangrova.protocol.v2.LanceOfficialIndexMemberPutRequest;
 import org.pangrova.protocol.v2.LanceOfficialIndexMemberPutResult;
 import org.pangrova.protocol.v2.LanceOfficialIndexObserveRequest;
@@ -22,11 +25,13 @@ import org.pangrova.worker.catalog.WorkerStorageRevisionScope;
 import org.pangrova.worker.exception.ControlAdmissionRejectedException;
 import org.pangrova.worker.exception.ControlDeadlineExceededException;
 import org.pangrova.worker.jni.NativeRuntime;
+import org.pangrova.worker.jni.NativeCapabilityLoader;
 import org.pangrova.worker.memory.AllocationListener;
 import org.pangrova.worker.task.TaskManager;
 
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Predicate;
 
 /** Private, independently enrolled official index stage control. Never installed by default. */
 @Internal
@@ -48,19 +53,48 @@ public final class NativeOfficialIndexControl implements AutoCloseable {
     private final WorkerCatalogRuntime catalogs;
     private final AllocationListener allocation;
     private final OriginalProof authority;
+    private final Predicate<LanceOfficialIndexSpec> buildProfile;
+    private final Predicate<LanceOfficialIndexSpec> observeProfile;
     private Active active;
     private Held unconfirmedObservation;
     private Retirement retired;
 
-    /** The host must install this with the original durable authority and independently qualified Worker. */
+    /** Installs the independently accepted build and observe profiles of this registered Worker. */
     public NativeOfficialIndexControl(String workerId, TaskManager tasks, WorkerCatalogRuntime catalogs,
-            AllocationListener allocation, OriginalProof authority) {
+            AllocationListener allocation, OriginalProof authority,
+            Optional<LanceOfficialIndexQualification> build, Optional<LanceOfficialIndexQualification> observe,
+            CapabilityInventory actualRegisteredInventory) {
+        this(workerId, tasks, catalogs, allocation, authority,
+                requireProfile(build, LanceOfficialIndexQualification.Role.BUILD, actualRegisteredInventory),
+                requireProfile(observe, LanceOfficialIndexQualification.Role.INDEPENDENT_OBSERVE,
+                        actualRegisteredInventory));
+    }
+
+    /** The isolated fixture also supplies explicitly independent exact profiles and original proof. */
+    public NativeOfficialIndexControl(String workerId, TaskManager tasks, WorkerCatalogRuntime catalogs,
+            AllocationListener allocation, OriginalProof authority, Predicate<LanceOfficialIndexSpec> buildProfile,
+            Predicate<LanceOfficialIndexSpec> observeProfile) {
         if (workerId == null || workerId.isBlank()) throw new IllegalArgumentException("Worker identity required");
         this.workerId = workerId;
         this.tasks = Objects.requireNonNull(tasks);
         this.catalogs = Objects.requireNonNull(catalogs);
         this.allocation = Objects.requireNonNull(allocation);
         this.authority = Objects.requireNonNull(authority);
+        this.buildProfile = Objects.requireNonNull(buildProfile);
+        this.observeProfile = Objects.requireNonNull(observeProfile);
+    }
+
+    private static Predicate<LanceOfficialIndexSpec> requireProfile(Optional<LanceOfficialIndexQualification> evidence,
+            LanceOfficialIndexQualification.Role role, CapabilityInventory actualRegisteredInventory) {
+        var actual = NativeCapabilityLoader.loadInventory().inventory();
+        if (!actual.equals(actualRegisteredInventory)) {
+            throw new IllegalStateException("Official index requires its actual registered Native inventory");
+        }
+        if (evidence.isEmpty()) return spec -> false;
+        var qualification = evidence.orElseThrow();
+        qualification.requireRole(role);
+        qualification.requireInventory(actual);
+        return qualification::supports;
     }
 
     static boolean isCommand(RuntimeCommandType type) {
@@ -275,6 +309,11 @@ public final class NativeOfficialIndexControl implements AutoCloseable {
                 || original.getMetadataBudgetBytes() <= 0 || original.getMetadataBudgetBytes() > METADATA_BYTES) {
             throw new IllegalArgumentException(
                     "Official index stage requires its exact qualified Worker and bounded cohort");
+        }
+        var profile = command.getCommandType() == RuntimeCommandType.RUNTIME_COMMAND_TYPE_OBSERVE_LANCE_OFFICIAL_INDEX
+                ? observeProfile : buildProfile;
+        if (!profile.test(original.getSpec())) {
+            throw new IllegalStateException("Original official index role is not independently qualified");
         }
         requireFence(original.getExecutionId(), owner, epoch, deadline);
         authority.requireOriginal(command, deadline);

@@ -93,11 +93,25 @@ public final class PangrovaWorkerMain {
             java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalIcebergRole> originalIceberg,
             java.util.Optional<TrustedReleaseEvidence.VerifiedRole> realtimeHistoryAcceptance,
             java.util.Optional<TrustedReleaseEvidence.VerifiedRole> ossBlobReadAcceptance) {
+        installConfiguredRoles(configuration, bootstrap, originalPaimon, originalIceberg,
+                realtimeHistoryAcceptance, ossBlobReadAcceptance, TrustedOfficialIndexWorkerRelease.unavailable());
+    }
+
+    /** Explicit trusted release composition retaining every independent original read and index owner. */
+    @org.pangrova.common.api.annotation.Internal
+    public static void installConfiguredRoles(PangrovaConfiguration configuration, WorkerBootstrap bootstrap,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalPaimonRole> originalPaimon,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalIcebergRole> originalIceberg,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> realtimeHistoryAcceptance,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> ossBlobReadAcceptance,
+            TrustedOfficialIndexWorkerRelease officialIndex) {
         var realtimeHistory = realtimeHistoryAcceptance.map(PangrovaWorkerMain::realtimeHistoryQualification);
         var ossBlobRead = ossBlobReadAcceptance.map(PangrovaWorkerMain::ossBlobReadQualification);
-        if (realtimeHistoryAcceptance.isPresent() && ossBlobReadAcceptance.isPresent()) {
-            requireSameWorkerRelease(realtimeHistoryAcceptance.orElseThrow(), ossBlobReadAcceptance.orElseThrow());
-        }
+        var officialQualifications = officialIndex.qualifications();
+        var proofs = java.util.stream.Stream.concat(
+                java.util.stream.Stream.of(realtimeHistoryAcceptance, ossBlobReadAcceptance)
+                        .flatMap(java.util.Optional::stream), officialIndex.proofs().stream()).toList();
+        if (!proofs.isEmpty()) proofs.forEach(proof -> requireSameWorkerRelease(proofs.get(0), proof));
         if (originalPaimon.isPresent() || originalIceberg.isPresent()) {
             bootstrap.installQualifiedOriginalSdkCatalogRuntime(originalPaimon, originalIceberg);
         } else {
@@ -107,6 +121,7 @@ public final class PangrovaWorkerMain {
         CdcWorkerRuntimeBootstrap.install(configuration, bootstrap);
         realtimeHistory.ifPresent(bootstrap::installQualifiedRealtimeHistoryRead);
         ossBlobRead.ifPresent(bootstrap::installQualifiedOriginalOssBlobRead);
+        if (!officialQualifications.isEmpty()) bootstrap.installQualifiedOfficialIndex(officialQualifications);
     }
 
     static LanceOssBlobReadQualification ossBlobReadQualification(TrustedReleaseEvidence.VerifiedRole verified) {

@@ -232,7 +232,28 @@ public final class WorkerHttpBootstrap {
                 new org.pangrova.worker.dataset.NativeRealtimeEventControl(config.workerId(), refs.taskManager(),
                         catalogs, memory, proof)).orElse(null);
         org.pangrova.worker.dataset.NativeRealtimeHistoryControl history = null;
+        org.pangrova.worker.dataset.NativeOfficialIndexControl officialIndex = null;
+        org.pangrova.worker.dataset.NativeOfficialIndexReadControl officialRead = null;
         try {
+            var build = refs.officialIndexQualification(
+                    org.pangrova.protocol.catalog.LanceOfficialIndexQualification.Role.BUILD);
+            var observe = refs.officialIndexQualification(
+                    org.pangrova.protocol.catalog.LanceOfficialIndexQualification.Role.INDEPENDENT_OBSERVE);
+            var read = refs.officialIndexQualification(
+                    org.pangrova.protocol.catalog.LanceOfficialIndexQualification.Role.SELECTED_READ);
+            if (build.isPresent() || observe.isPresent() || read.isPresent()) {
+                var actual = org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec.decode(
+                        refs.nativeCapabilityInventory());
+                if (build.isPresent() || observe.isPresent()) {
+                    officialIndex = new org.pangrova.worker.dataset.NativeOfficialIndexControl(config.workerId(),
+                            refs.taskManager(), catalogs, memory, refs.officialIndexProof().orElseThrow(),
+                            build, observe, actual);
+                }
+                if (read.isPresent()) {
+                    officialRead = new org.pangrova.worker.dataset.NativeOfficialIndexReadControl(config.workerId(),
+                            refs.taskManager(), catalogs, memory, read.orElseThrow(), actual);
+                }
+            }
             if (refs.realtimeHistoryQualification().isPresent()) {
                 var qualification = refs.realtimeHistoryQualification().orElseThrow();
                 var stores = org.pangrova.worker.file.ObjectStoreAccessorFactory.discover();
@@ -250,9 +271,9 @@ public final class WorkerHttpBootstrap {
                             qualification, org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec.decode(
                                     refs.nativeCapabilityInventory()))).orElse(null);
             return new NativeDatasetControlService(refs.taskManager(), catalogs, memory, ordinary, null, null,
-                    realtime, null, null, ossBlobRead, history);
+                    realtime, officialIndex, officialRead, ossBlobRead, history);
         } catch (RuntimeException | Error failure) {
-            closeAfterFailure(failure, history, realtime, ordinary);
+            closeAfterFailure(failure, history, officialRead, officialIndex, realtime, ordinary);
             throw failure;
         }
     }
