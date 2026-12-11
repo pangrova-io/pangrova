@@ -12,6 +12,9 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.pangrova.coordinator.ai.embedding.DurableGeneratedValueBuildService;
 import org.pangrova.coordinator.ai.embedding.GeneratedValueMaterializationCoordinator;
+import org.pangrova.coordinator.ai.embedding.GeneratedValueCleanupRecoveryFixture;
+import org.pangrova.connector.api.index.SnapshotPinOwner;
+import org.pangrova.persistence.generation.api.enums.SnapshotPinState;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.execution.task.DispatchResult;
@@ -188,7 +191,16 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
         verifyMultiColumnBuilds(SharedPostgresContainer.migratedDataSource("generated_multicolumn"));
     }
 
+    @Test
+    void recoversAnOriginalSourceReleaseAfterConnectorCompletionWithoutLedgerAck() throws Exception {
+        verifyMultiColumnBuilds(SharedPostgresContainer.migratedDataSource("generated_cleanup_recovery"), true);
+    }
+
     static void verifyMultiColumnBuilds(javax.sql.DataSource db) throws Exception {
+        verifyMultiColumnBuilds(db, false);
+    }
+
+    static void verifyMultiColumnBuilds(javax.sql.DataSource db, boolean interruptedRelease) throws Exception {
         var original = definitions().getDefinitions(0);
         var generated = GeneratedColumnSet.newBuilder().setSchemaVersion(1)
                 .addDefinitions(original.toBuilder().clearSourceColumns().addSourceColumns("title"))
@@ -274,13 +286,13 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
                 Instant.now()));
         assertThat(index.state()).isEqualTo(org.pangrova.persistence.generation.api.enums.SnapshotPinState.INTENDED);
         assertThat(jobs.findSnapshotPin(TENANT, index.pinOwner())).isPresent();
-        verifyRetainedReadAndCleanup(db, jobs, registry, buildService, first);
+        verifyRetainedReadAndCleanup(db, jobs, registry, buildService, first, interruptedRelease);
     }
 
     /** Ordinary real PG publication/retention and drain fixture, not actual Native object IO. */
     private static void verifyRetainedReadAndCleanup(javax.sql.DataSource db, PostgresGenerationJobStore jobs,
             FixedCatalogRegistry registry, DurableGeneratedValueBuildService service,
-            List<GenerationJobKey> keys) throws Exception {
+            List<GenerationJobKey> keys, boolean interruptedRelease) throws Exception {
         var selectedJob = jobs.findJob(TENANT, keys.get(0).jobId()).orElseThrow();
         var other = keys.stream().filter(key -> !key.jobId().equals(selectedJob.jobId())).findFirst().orElseThrow();
         var otherJob = jobs.findJob(TENANT, other.jobId()).orElseThrow();
@@ -352,11 +364,73 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
         assertThat(jobs.cancelOwnedGeneratedValueBuilds(target, otherJob.artifactId(),
                 Instant.now().minus(Duration.ofHours(2)))).isEqualTo(1);
         assertThat(jobs.cancelOwnedGeneratedValueBuilds(target, otherJob.artifactId(), Instant.now())).isZero();
-        service.cleanupDrainedSnapshotPins(() -> true);
+        if (interruptedRelease) {
+            recoverInterruptedSourceRelease(db, registry, jobs, otherJob.jobId());
+        } else {
+            service.cleanupDrainedSnapshotPins(() -> true);
+        }
         assertThat(jobs.loadAuthorizedGeneratedValueSnapshotPin(TENANT, otherJob.jobId()).orElseThrow().state())
-                .isEqualTo(org.pangrova.persistence.generation.api.enums.SnapshotPinState.RELEASED);
-        assertThat(jobs.loadAuthorizedGeneratedValueSnapshotPin(TENANT, selectedJob.jobId()).orElseThrow().state())
-                .isEqualTo(org.pangrova.persistence.generation.api.enums.SnapshotPinState.PINNED);
+                .isEqualTo(SnapshotPinState.RELEASED);
+        var published = jobs.loadAuthorizedGeneratedValueSnapshotPin(TENANT, selectedJob.jobId()).orElseThrow();
+        assertThat(published.state()).isEqualTo(SnapshotPinState.PINNED);
+        var owner = SnapshotPinOwner.forGeneratedValueGeneration(published.reservation().ownerDigest());
+        assertThat(fixtureSourcePins(registry)
+                .getSnapshotPinsForIndex(TABLE.catalog(), TABLE.schema(), TABLE.table(), owner.indexId())).hasSize(1);
+        assertThat(jobs.findPublishedGeneration(TENANT, selectedJob.artifactId(),
+                selectedJob.stagingGeneration(), selectedJob.sourceSnapshot())).isPresent();
+    }
+
+    private static org.pangrova.connector.api.index.SnapshotPinProvider fixtureSourcePins(FixedCatalogRegistry registry) {
+        return registry.getCatalog("lake").getMetadata(session()).getGeneratedValueSnapshotPinProvider(session())
+                .orElseThrow();
+    }
+
+    private static void recoverInterruptedSourceRelease(javax.sql.DataSource db, FixedCatalogRegistry registry,
+            PostgresGenerationJobStore jobs, String jobId) {
+        var held = jobs.loadAuthorizedGeneratedValueSnapshotPin(TENANT, jobId).orElseThrow();
+        var original = held.reservation();
+        var owner = SnapshotPinOwner.forGeneratedValueGeneration(original.ownerDigest());
+        Instant claimedAt = Instant.now();
+        Instant cutoff = claimedAt.minus(Duration.ofHours(1));
+        var claim = jobs.claimGeneratedValueSnapshotPinCleanup(TENANT, original.pinOwner(), cutoff, claimedAt)
+                .orElseThrow();
+        assertThat(claim.state()).isEqualTo(SnapshotPinState.RELEASING);
+        assertThat(claim.reservation()).isEqualTo(original);
+
+        var pins = fixtureSourcePins(registry);
+        assertThat(pins.getSnapshotPinsForIndex(TABLE.catalog(), TABLE.schema(), TABLE.table(), owner.indexId()))
+                .hasSize(1);
+        // The first maintenance pass completed the exact connector effect but stopped before ledger finalization.
+        GeneratedValueCleanupRecoveryFixture.releaseBeforeFinalization(original, registry);
+        assertThat(pins.getSnapshotPinsForIndex(TABLE.catalog(), TABLE.schema(), TABLE.table(), owner.indexId()))
+                .isEmpty();
+        assertThat(jobs.listGeneratedValueSnapshotPinCleanup(10, cutoff, claimedAt.plusSeconds(1))).isEmpty();
+        assertThat(jobs.loadAuthorizedGeneratedValueSnapshotPin(TENANT, jobId)).hasValueSatisfying(unsettled -> {
+            assertThat(unsettled.state()).isEqualTo(SnapshotPinState.RELEASING);
+            assertThat(unsettled.reservation()).isEqualTo(original);
+        });
+
+        var reopened = ModelAuthorityFixtures.artifacts().builds(db);
+        // Use the original durable operation's explicit clock: no sleeps, clock changes, or raw state updates.
+        assertThat(reopened.claimGeneratedValueSnapshotPinCleanup(TENANT, original.pinOwner(), cutoff,
+                claimedAt.plus(Duration.ofMinutes(14)))).isEmpty();
+        Instant successorAt = claimedAt.plus(Duration.ofMinutes(16));
+        assertThat(reopened.listGeneratedValueSnapshotPinCleanup(10, cutoff, successorAt))
+                .containsExactly(claim);
+        var resumed = reopened.claimGeneratedValueSnapshotPinCleanup(TENANT, original.pinOwner(), cutoff,
+                successorAt).orElseThrow();
+        assertThat(resumed.state()).isEqualTo(SnapshotPinState.RELEASING);
+        assertThat(resumed.reservation()).isEqualTo(original);
+        GeneratedValueCleanupRecoveryFixture.releaseBeforeFinalization(resumed.reservation(), registry);
+        assertThat(pins.getSnapshotPinsForIndex(TABLE.catalog(), TABLE.schema(), TABLE.table(), owner.indexId()))
+                .isEmpty();
+        assertThat(reopened.markGeneratedValueSnapshotPinReleased(TENANT, original.pinOwner(), successorAt)).isTrue();
+        var released = reopened.loadAuthorizedGeneratedValueSnapshotPin(TENANT, jobId).orElseThrow();
+        assertThat(released.state()).isEqualTo(SnapshotPinState.RELEASED);
+        assertThat(released.reservation()).isEqualTo(original);
+        assertThat(reopened.findJob(TENANT, jobId)).hasValueSatisfying(job ->
+                assertThat(job.state()).isEqualTo(GenerationJobState.CANCELLED));
+        assertThat(reopened.listGeneratedValueSnapshotPinCleanup(10, cutoff, successorAt)).isEmpty();
     }
 
     private static int readReferences(javax.sql.DataSource db, String execution) throws java.sql.SQLException {
