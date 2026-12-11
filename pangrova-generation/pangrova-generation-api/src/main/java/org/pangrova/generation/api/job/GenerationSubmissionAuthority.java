@@ -18,4 +18,9 @@ public record GenerationSubmissionAuthority(String tenantId, String principal,
         }
         authorizationScope = Objects.requireNonNull(authorizationScope, "authorizationScope");
     }
+
+    /** Compare the exact principal and scope of an already constructed generation dispatch. */
+    public boolean hasSamePrincipalAndScope(GenerationDispatchSpec dispatch) {
+        return principal.equals(dispatch.principal()) && authorizationScope.equals(dispatch.authorizationScope());
+    }
 }

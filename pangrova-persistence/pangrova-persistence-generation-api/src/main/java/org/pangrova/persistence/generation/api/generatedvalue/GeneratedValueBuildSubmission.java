@@ -27,8 +27,7 @@ public record GeneratedValueBuildSubmission(GenerationJob job, GenerationDispatc
                 || !job.stagingGeneration().equals(snapshot.generation())
                 || !job.sourceId().equals(snapshot.sourceId())
                 || !job.sourceSnapshot().equals(snapshot.sourceSnapshot())
-                || !dispatchSpec.principal().equals(snapshot.authority().principal())
-                || !dispatchSpec.authorizationScope().equals(snapshot.authority().authorizationScope())) {
+                || !snapshot.authority().hasSamePrincipalAndScope(dispatchSpec)) {
             throw new IllegalArgumentException("Generated descriptor differs from its canonical durable submission");
         }
     }
