@@ -93,8 +93,14 @@ class CdcRangeIngestorTest {
             positioned.addAll(records);
             return List.of(new byte[]{1});
         };
+        List<CdcOperation> scopedOperations = new ArrayList<>();
+        var scope = ScopedCdcRangeWriter.restrict(writer, operation -> {
+            scopedOperations.add(operation);
+            return operation == CdcOperation.INSERT;
+        });
         var result = new CdcRangeIngestor(spec(), reader, multiChangeConverter(),
-                writer, () -> false).ingest();
+                scope, () -> false).ingest();
+        assertThat(scopedOperations).hasSize(8).containsOnly(CdcOperation.INSERT);
 
         assertThat(positioned).extracting(CdcPositionedRecord::source).containsOnly(SOURCE);
         assertThat(positioned).extracting(CdcPositionedRecord::topic).containsOnly("orders");
@@ -156,8 +162,14 @@ class CdcRangeIngestorTest {
                 });
             }
         };
+        List<CdcOperation> scopedOperations = new ArrayList<>();
+        var scope = ScopedCdcRangeWriter.restrict(writer, operation -> {
+            scopedOperations.add(operation);
+            return operation == CdcOperation.INSERT;
+        });
         var result = new CdcRangeIngestor(orderedSpec(), reader, multiChangeConverter(),
-                writer, () -> false).ingest();
+                scope, () -> false).ingest();
+        assertThat(scopedOperations).hasSize(4).containsOnly(CdcOperation.INSERT);
 
         assertThat(staged).extracting(CdcPositionedRecord::offset).containsExactly(10L, 11L);
         assertThat(staged).allSatisfy(record -> assertThat(record.envelopes()).hasSize(2));
