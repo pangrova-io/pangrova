@@ -124,6 +124,23 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
                 WHEN EXISTS (SELECT 1 FROM transition) THEN 1
                 ELSE 0 END
             """;
+    // Only the independently idempotent event-table operation can resume the exact original started intent.
+    // The existing anchor and journal locks still require the current fencing token on every claim.
+    private static final String CLAIM_REALTIME_EVENT_PUBLICATION = LOCK_OWNED_INTENT + """
+            , transition AS (
+                UPDATE write_commit_journal journal SET publication_started = true
+                FROM target JOIN authority ON authority.execution_id = target.query_id
+                WHERE journal.query_id = target.query_id AND target.state = 'PENDING'
+                    AND journal.write_mode = 'CDC_EVENT_APPEND' AND journal.cdc_stream_id IS NOT NULL
+                    AND journal.cdc_source_provider IS NOT NULL AND journal.cdc_source_incarnation IS NOT NULL
+                    AND journal.published_version IS NULL AND journal.manifest_sha256 IS NULL
+                RETURNING journal.query_id
+            )
+            SELECT CASE
+                WHEN NOT EXISTS (SELECT 1 FROM authority) THEN -1
+                WHEN EXISTS (SELECT 1 FROM transition) THEN 1
+                ELSE -2 END
+            """;
     private static final String ABORT_UNSTARTED_PUBLICATION = LOCK_OWNED_INTENT + """
             , transition AS (
                 UPDATE write_commit_journal journal SET state = 'ABORTED', staging_drain_token = 0
@@ -537,6 +554,16 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
     @Override
     public boolean tryBeginPublication(WriteCommitEntry intent, long fencingToken) {
         return applyPublicationGate(BEGIN_PUBLICATION, intent, fencingToken);
+    }
+
+    @Override
+    public boolean claimRealtimeEventPublication(WriteCommitEntry intent, long fencingToken) {
+        if (intent.state() != WriteCommitState.PENDING || intent.cdcSource() == null
+                || intent.cdcSource().physicalSource().isEmpty() || intent.copyFile() != null
+                || !org.pangrova.connector.api.metadata.RealtimeCdcOutputHandle.MODE.equals(intent.writeMode())) {
+            throw new IllegalArgumentException("Realtime publication needs the original pending event intent");
+        }
+        return applyPublicationGate(CLAIM_REALTIME_EVENT_PUBLICATION, intent, fencingToken);
     }
 
     @Override

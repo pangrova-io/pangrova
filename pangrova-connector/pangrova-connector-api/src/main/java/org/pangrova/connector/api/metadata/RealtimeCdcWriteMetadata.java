@@ -19,9 +19,10 @@ public interface RealtimeCdcWriteMetadata {
 
     /**
      * Reopens and publishes the original staged events through the format's durable
-     * runtime. Must consume the existing publication claim before a first write,
-     * and prove the exact frozen events independently before returning. A replay
-     * may prove a prior publication, never acknowledge source offsets itself.
+     * runtime. Must consume the exact current-owner publication claim before
+     * any write, then independently observe and append only missing event keys.
+     * A replay proves the complete frozen original events before returning, and
+     * never acknowledges source offsets itself.
      */
     CommittedWrite finishRealtimeCdcEvents(ConnectorSession session, RealtimeCdcOutputHandle output,
             List<byte[]> fragments, DistributedWriteCommitContext context);

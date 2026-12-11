@@ -20,7 +20,7 @@ public final class RealtimeCdcPublication {
                 || !(metadata instanceof RealtimeCdcWriteMetadata publisher)) {
             throw new IllegalArgumentException("Realtime event publication needs its original CDC allocation");
         }
-        var context = journal.publicationContext(intent, token);
+        var context = journal.realtimeEventPublicationContext(intent, token);
         publisher.finishRealtimeCdcEvents(session, events, intent.fragments(), context);
     }
 }
