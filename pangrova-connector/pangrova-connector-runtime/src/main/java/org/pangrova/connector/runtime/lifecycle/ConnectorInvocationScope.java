@@ -243,6 +243,11 @@ final class ConnectorInvocationScope {
                 && method.getName().equals("visit")) {
             return hostVisitor(visitor, caller);
         }
+        if (delegate instanceof CompactionMaintenance.SettlementSource settlements
+                && method.getDeclaringClass() == CompactionMaintenance.class
+                && method.getName().equals("publish")) {
+            return hostCompactionSettlements(settlements, caller);
+        }
         return delegate;
     }
 
@@ -259,9 +264,17 @@ final class ConnectorInvocationScope {
         }
         if (owner != CompactionMaintenance.class) return false;
         return switch (method.getName()) {
-            case "plan", "nextPage", "planPages", "openPlanCursor" -> true;
+            case "plan", "nextPage", "planPages", "openPlanCursor", "stage", "completeNoRewrite", "publish" -> true;
             default -> false;
         };
+    }
+
+    private CompactionMaintenance.SettlementSource hostCompactionSettlements(
+            CompactionMaintenance.SettlementSource settlements, ClassLoader caller) {
+        // The host reopens the original ordered settlement pages. Their synchronous
+        // format-owned consumer must return to the private SDK before it reads them.
+        return visitor -> invokeCallback(caller, () -> settlements.visit(
+                settlement -> invokeCallback(loader, () -> visitor.accept(settlement))));
     }
 
     private ClusteringMaintenance.StageDispatcher hostClusteringDispatcher(

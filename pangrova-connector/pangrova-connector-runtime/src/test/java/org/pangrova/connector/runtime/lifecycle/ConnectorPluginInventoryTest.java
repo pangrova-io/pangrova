@@ -8,6 +8,7 @@ import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.connector.api.compaction.CompactionMaintenanceProvider;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
+import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.connector.api.enums.ClusteringMode;
 import org.pangrova.connector.api.enums.ConnectorRole;
 import org.pangrova.connector.api.enums.IndexEvalResult;
@@ -147,6 +148,63 @@ class ConnectorPluginInventoryTest {
                 verifyDeferredCompactionCursor(cursor, checkpoint, first, second);
                 assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(caller);
                 assertThat(checkpoints).hasValue(8);
+            } finally {
+                connector.shutdown();
+            }
+        }
+        assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(caller);
+    }
+
+    @Test
+    void compactionStageAndSettlementRestoreBothOriginalOwners() throws Exception {
+        writePluginJar("runtime", true);
+        ClassLoader caller = Thread.currentThread().getContextClassLoader();
+        try (var plugins = open(ConnectorRole.COORDINATOR)) {
+            var connector = plugins.registry().require("test-plugin").create("runtime", Map.of(), null);
+            try {
+                var metadata = connector.getMetadata(null);
+                var handle = metadata.getTableHandle(null, new SchemaTableName("schema", "table"));
+                var run = new ConnectorMaintenanceRun(UUID.randomUUID(), UUID.randomUUID(), "fixture", 1, "v1");
+                var table = new TableIdentity("test-plugin", "physical-table", "file:/warehouse/table", "");
+                var budget = new CompactionPlan.Budget(1, 4096, 2, 4096, 4096, 1, 4096);
+                var checkpoints = new AtomicInteger();
+                Runnable checkpoint = () -> {
+                    assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(caller);
+                    checkpoints.incrementAndGet();
+                };
+                var maintenance = CompactionMaintenanceProvider.resolve(metadata, null, handle, run).orElseThrow();
+                var plan = maintenance.plan(run, table, budget, checkpoint);
+                var first = maintenance.nextPage(CompactionPlanPage.Cursor.start(plan), checkpoint);
+                var second = maintenance.nextPage(first.next().orElseThrow(), checkpoint);
+                var settled = new ArrayList<CompactionMaintenance.Settlement>();
+                for (var page : List.of(first, second)) {
+                    var attempt = new CompactionStage.Attempt(plan, page.groups().get(0), UUID.randomUUID());
+                    var receipt = maintenance.stage(attempt, checkpoint);
+                    assertThat(receipt.identity()).isEqualTo(attempt.identity());
+                    assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(caller);
+                    settled.add(new CompactionMaintenance.Settlement(page, List.of(receipt)));
+                }
+                assertThat(checkpoints).hasValue(5);
+                var visits = new AtomicInteger();
+                var publication = maintenance.publish(plan, visitor -> {
+                    assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(caller);
+                    settled.forEach(page -> {
+                        visitor.accept(page);
+                        assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(caller);
+                        visits.incrementAndGet();
+                    });
+                }, checkpoint);
+                assertThat(publication).isEqualTo(new CompactionMaintenance.Publication(4, 2, false));
+                assertThat(visits).hasValue(2);
+                assertThat(checkpoints).hasValue(9);
+                var emptyRun = new ConnectorMaintenanceRun(run.tableId(), UUID.randomUUID(), "fixture", 1, "v1");
+                var emptyPlan = maintenance.plan(emptyRun, table, budget, checkpoint);
+                var emptyPage = new CompactionPlanPage(CompactionPlanPage.Cursor.start(emptyPlan),
+                        List.of(), Optional.empty());
+                assertThat(maintenance.settlesDurableNoRewrite()).isTrue();
+                maintenance.completeNoRewrite(emptyPlan, emptyPage, checkpoint);
+                assertThat(checkpoints).hasValue(11);
+                assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(caller);
             } finally {
                 connector.shutdown();
             }

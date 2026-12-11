@@ -183,7 +183,52 @@ final class RuntimeConnectorFixture implements Connector {
         }
 
         @Override public CompactionStage.Receipt stage(CompactionStage.Attempt attempt, Runnable requireActive) {
-            throw new UnsupportedOperationException("Metadata-only test fixture");
+            requireOwner();
+            requireActive.run();
+            requireOwner();
+            return new CompactionStage.Receipt(attempt.identity(), "6".repeat(64), "fixture-output", 1, 24);
+        }
+
+        @Override public boolean settlesDurableNoRewrite() {
+            requireOwner();
+            return true;
+        }
+
+        @Override public void completeNoRewrite(CompactionPlan plan, CompactionPlanPage page, Runnable checkpoint) {
+            requireOwner();
+            if (!page.cursor().plan().equals(plan) || !page.groups().isEmpty() || page.next().isPresent()) {
+                throw new AssertionError("Expected the original empty terminal fixture page");
+            }
+            checkpoint.run();
+            requireOwner();
+        }
+
+        @Override public Publication publish(CompactionPlan plan, SettlementSource settlements, Runnable checkpoint) {
+            requireOwner();
+            checkpoint.run();
+            var counts = new long[2];
+            settlements.visit(settled -> {
+                requireOwner();
+                checkpoint.run();
+                requireOwner();
+                if (!settled.page().cursor().plan().equals(plan)
+                        || settled.page().groups().size() != settled.receipts().size()) {
+                    throw new AssertionError("Incorrect original fixture settlement");
+                }
+                for (int index = 0; index < settled.receipts().size(); index++) {
+                    var group = settled.page().groups().get(index);
+                    var receipt = settled.receipts().get(index);
+                    if (receipt.identity().ordinal() != group.ordinal()) {
+                        throw new AssertionError("Incorrect original fixture group");
+                    }
+                    counts[0] += group.inputFiles();
+                    counts[1] += receipt.outputFiles();
+                }
+            });
+            requireOwner();
+            checkpoint.run();
+            requireOwner();
+            return new Publication(counts[0], counts[1], false);
         }
     }
 
