@@ -64,20 +64,12 @@ final class IcebergIssuedPositionDeletes {
                     .setAll(table.properties()).metricsConfig(MetricsConfig.forPositionDelete())
                     .withSpec(table.spec())
                     .buildPositionWriter();
-            try (writer) {
-                try {
-                    var row = PositionDelete.<Record>create();
-                    for (var removal : ordered) {
-                        for (long position : removal.positions()) {
-                            writer.write(row.set(removal.sourceUri(), position));
-                        }
-                    }
-                } catch (RuntimeException | Error failure) {
-                    org.pangrova.common.lifecycle.ResourceCloser.closeOnFailure(
-                            failure, discardUnsubmitted::run);
-                    throw failure;
-                }
+            if (writer == null) {
+                var failure = new NullPointerException("Official SDK returned no position-delete writer");
+                org.pangrova.common.lifecycle.ResourceCloser.closeOnFailure(failure, discardUnsubmitted::run);
+                throw failure;
             }
+            writeAndClose(writer, ordered, discardUnsubmitted);
             var expected = ordered.stream().map(Removal::sourceUri).toList();
             if (writer.referencedDataFiles().size() != expected.size()
                     || !expected.stream().allMatch(writer.referencedDataFiles()::contains)) {
@@ -87,6 +79,24 @@ final class IcebergIssuedPositionDeletes {
         } catch (IOException failure) {
             // No provider delete is inferred here; the existing task object owner retires only unsubmitted drafts.
             throw new UncheckedIOException("Cannot write the original Iceberg CDC position deletes", failure);
+        }
+    }
+
+    private static void writeAndClose(PositionDeleteWriter<Record> writer, List<Removal> ordered,
+            Runnable discardUnsubmitted) throws IOException {
+        try (writer) {
+            try {
+                var row = PositionDelete.<Record>create();
+                for (var removal : ordered) {
+                    for (long position : removal.positions()) {
+                        writer.write(row.set(removal.sourceUri(), position));
+                    }
+                }
+            } catch (RuntimeException | Error failure) {
+                // Stop a partial draft from being submitted by the writer's close.
+                org.pangrova.common.lifecycle.ResourceCloser.closeOnFailure(failure, discardUnsubmitted::run);
+                throw failure;
+            }
         }
     }
 
