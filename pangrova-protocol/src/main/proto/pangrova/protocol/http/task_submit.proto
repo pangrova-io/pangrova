@@ -247,14 +247,26 @@ message PaimonOriginalReadReply {
   }
 }
 
-// Iceberg may only request the one metadata member belonging to this exact original SDK task.
-// It uses the same already registered private task channel, with no caller-selected object URI.
+// Ordinary WRITE keeps its original metadata point. The qualified CDC task may reopen only
+// the server-owned bounded accepted member roster by ordinal on the same registered channel.
+message IcebergOriginalCdcPage {
+  bytes parent_membership_sha256 = 1;
+  uint32 start = 2;
+  uint32 limit = 3;
+}
+
 message IcebergOriginalReadRequest {
   string task_id = 1;
   bytes original_seal_sha256 = 2;
+  oneof cdc_operation {
+    bool cdc_parent = 3;
+    IcebergOriginalCdcPage cdc_members = 4;
+  }
 }
 
 message IcebergOriginalReadReply {
   bytes request_sha256 = 1;
   bytes parent = 2;
+  bytes cdc_parent = 3;
+  bytes cdc_members = 4;
 }

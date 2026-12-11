@@ -156,6 +156,136 @@ public class IcebergIssuedWorkerIntegrationTest {
                         Files.createDirectory(directory.resolve("spool"))));
     }
 
+    @Test
+    @Timeout(120)
+    void originalCdcOfficialS3WorkerRole() throws Exception {
+        exerciseOriginalCdcS3(MigratedPostgres.create(), directory);
+    }
+
+    public static void exerciseOriginalCdcS3(DataSource db, Path directory) throws Exception {
+        S3SdkWireFixture.exercise(directory, "fixture-bucket", fixture ->
+                exerciseOriginalCdcRole(db, StorageType.S3, fixture.wire().endpoint(), fixture::provider,
+                        Files.createDirectory(directory.resolve("spool"))));
+    }
+
+    @Test
+    @Timeout(120)
+    void originalCdcOfficialOssWorkerRole() throws Exception {
+        exerciseOriginalCdcOss(MigratedPostgres.create(), directory);
+    }
+
+    public static void exerciseOriginalCdcOss(DataSource db, Path directory) throws Exception {
+        OssSdkWireFixture.exerciseDefaultTrust(directory, "original-iceberg-cdc-role", fixture ->
+                exerciseOriginalCdcRole(db, StorageType.OSS, fixture.wire().endpoint(), fixture::provider,
+                        Files.createDirectory(directory.resolve("spool"))));
+    }
+
+    /** Exercise the same original task tracker, real registered TLS and immutable accepted SDK parent. */
+    private static void exerciseOriginalCdcRole(DataSource db, StorageType provider, String endpoint,
+            Supplier<ObjectStoreAccessorProvider> stores, Path spool) throws Exception {
+        var parent = appendParent(db, provider, endpoint, stores, spool, null);
+        var planned = IcebergWriteObjectAuthorityIntegrationTest.planAppend(
+                db, parent.fixture(), parent.metadata(), stores);
+        var meta = parent.metadata();
+        var handle = new IcebergOutputTableHandle("db", "docs", meta.uuid(), meta.location(),
+                org.apache.iceberg.SchemaParser.toJson(meta.schema()),
+                org.apache.iceberg.PartitionSpecParser.toJson(meta.spec()), 2, meta.currentSnapshot().snapshotId(),
+                "MERGE", org.pangrova.connector.iceberg.enums.IcebergOverwriteScope.NONE, Map.of(),
+                org.pangrova.connector.iceberg.handle.IcebergDeclarationProperties.capture(meta.properties()), true);
+        var codec = new IcebergOutputHandleCodec();
+        byte[] payload = codec.serialize(handle);
+        var supplied = WriteOutputBinding.parseFrom(planned.binding());
+        var serialized = supplied.getConnector().getOutputHandle().toBuilder()
+                .setCodecVersion(codec.codecVersion())
+                .setPayload(com.google.protobuf.ByteString.copyFrom(payload))
+                .setPayloadChecksum(org.pangrova.protocol.checksum.ProtocolChecksums.sha256(payload))
+                .clearWriteColumnNames().addAllWriteColumnNames(codec.writeColumnNames(handle));
+        var binding = supplied.toBuilder().setConnector(supplied.getConnector().toBuilder()
+                .setOutputHandle(serialized)).build();
+        var format = new org.pangrova.connector.iceberg.IcebergSdkOriginalWriteFormat();
+        var authority = new org.pangrova.persistence.catalog.postgresql.source.JdbcIcebergOriginalWriteReads(db);
+        var owner = planned.owner();
+        String taskId = "original-cdc";
+        var builder = CanonicalTaskRequestTestFixture.builder(taskId, owner.executionId(), 1, 0,
+                TaskKind.TASK_KIND_CDC_INGEST, new byte[0]).clearSubstraitPlanChecksum();
+        builder.setAttempt(builder.getAttempt().toBuilder().setExecutionOwner(ExecutionOwnerIdentity.newBuilder()
+                .setOwnerId(owner.ownerId()).setOwnerIncarnation(owner.ownerIncarnation())
+                .setFencingToken(owner.fencingToken())).setWorkerExecutionIdentity(WorkerExecutionIdentity.newBuilder()
+                        .setAdmissionDomainId(WORKER_DOMAIN).setIncarnationId(WORKER_INCARNATION)));
+        builder.setSecurity(SecurityContext.newBuilder().setTenantId("tenant").setPrincipal("alice"));
+        builder.setResourceGrant(org.pangrova.protocol.v2.StageResourceGrant.newBuilder()
+                .setGrantId("original-cdc-grant").setCpuSlots(1)
+                .setNativeMemoryBytes(64L * 1024 * 1024).setJvmHeapBytes(128L * 1024 * 1024)
+                .setSpillBytes(16L * 1024 * 1024).setObjectStoreWriteBytes(16L * 1024 * 1024)
+                .setObjectStoreReadBytes(32L * 1024 * 1024));
+        builder.setCdcIngest(org.pangrova.protocol.v2.CdcIngestBinding.newBuilder()
+                .setStreamId("original-cdc").setTenantId("tenant").setSourceOwnershipEpoch("1")
+                .setSourceProvider("kafka").setSourceIncarnation("original-cdc-source").setFormatId("debezium-json")
+                .setCommitIntentId("original-cdc-range").setTargetTableUuid(meta.uuid())
+                .setBaseSnapshotId(handle.baseSnapshotId())
+                .setCommitIdentitySha256(org.pangrova.protocol.checksum.ProtocolChecksums.sha256(new byte[] {1}))
+                .addAllowedOperations(org.pangrova.protocol.v2.CdcWriteOperation.CDC_WRITE_OPERATION_UPDATE)
+                .setWrite(binding).addRanges(org.pangrova.protocol.v2.CdcSourceRange.newBuilder()
+                        .setTopic("events").setPartition(0).setStartOffset(10).setEndOffset(11)));
+        var request = builder.build();
+        var original = format.reopenCdcWorker(request, planned.declaration());
+        var physical = org.pangrova.coordinator.task.TaskPhysicalWriteInventory.projectSdk(
+                request, original.allocation());
+        var context = JournalEventContext.create(System.currentTimeMillis(), owner.ownerId());
+        var issuance = new TaskIssuance("localhost", 8081, owner.ownerIncarnation(), owner.fencingToken(),
+                original.allocation().original().seal().toByteArray(), physical);
+        try (var taskJournal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 100, 16, 24, 1024))) {
+            taskJournal.appendTaskIssuancesSync(List.of(new TaskStateEvent(context, owner.executionId(), taskId,
+                    WORKER, "SCHEDULED", 1, 0, issuance)));
+            var registry = new org.pangrova.persistence.coordination.postgresql.membership.JdbcWorkerRegistry(db);
+            var worker = registerOriginalWorker(registry);
+            var exchange = new org.pangrova.coordinator.query.task.write.IcebergOriginalReadExchange(
+                    id -> taskId.equals(id) ? org.pangrova.protocol.rest.task.SubmitTaskRequest.from(request) : null,
+                    id -> WORKER, task -> format.reopenWorker(task, planned.declaration()), authority,
+                    java.util.Optional.of(task -> format.reopenCdcWorker(task, planned.declaration())));
+            var unrelated = new org.pangrova.coordinator.query.task.write.OrdinaryFileCustodyExchange(
+                    id -> null, new org.pangrova.coordinator.query.task.write.NativeWriteCommitTracker(), ignored -> {
+                        throw new AssertionError("Original Iceberg CDC cannot borrow another format write owner");
+                    });
+            var session = org.pangrova.worker.connector.session.TaskConnectorSession.from(
+                    request.getSecurity(), request.getAttempt(), "lake", Map.of());
+            var resolved = new HashMap<>(planned.declaration().properties());
+            String prefix = "native.storage." + provider.name().toLowerCase(java.util.Locale.ROOT) + ".";
+            resolved.put(prefix + "access-key", "fixture");
+            resolved.put(prefix + "secret-key", "fixture");
+            try (var ca = new org.pangrova.testing.testkit.security.TestTlsAuthority(
+                        Files.createTempDirectory(spool, "original-iceberg-cdc-tls-"));
+                    var control = new OrdinaryFileCustodyTestTransport(ca, registry, worker, unrelated,
+                            java.util.Optional.empty(), java.util.Optional.of(exchange))) {
+                var access = control.reporter().icebergOriginalReadAccess().orElseThrow();
+                var selected = access.cdcParent(original);
+                assertThat(selected.parent().identity().snapshot()).isEqualTo(handle.baseSnapshotId());
+                var real = format.cdcWorkerResources(request, planned.declaration(), resolved, session,
+                        access, spool, 16L * 1024 * 1024);
+                try (var sink = real.pageSinkProvider().createCdcPageSink(null, session, real.handle())) {
+                    sink.appendRow(TypedRow.builder().putLong("id", 7L).build(),
+                            org.pangrova.connector.api.enums.CdcRowKind.UPDATE_BEFORE);
+                    sink.appendRow(TypedRow.builder().putLong("id", 9L).build(),
+                            org.pangrova.connector.api.enums.CdcRowKind.UPDATE_AFTER);
+                    var receipt = org.pangrova.protocol.catalog.IcebergCdcWorkerWriteReceipt.decode(
+                            sink.finishWithMetadata());
+                    receipt.requireAllocation(original.allocation());
+                    assertThat(receipt.outputs()).extracting(row -> row.object().uri())
+                            .containsExactlyElementsOf(original.allocation().uris());
+                    assertThat(receipt.task()).isEqualTo(request);
+                }
+                taskJournal.appendTaskEventSync(new TaskStateEvent(JournalEventContext.create(
+                        System.currentTimeMillis(), owner.ownerId()), owner.executionId(), taskId, WORKER,
+                        "FINISHED", 1, 1, null, new TaskStateEvent.ReportAuthority(
+                                owner.ownerIncarnation(), owner.fencingToken())));
+            }
+        }
+        assertThat(authority.parent(planned.declaration().deployment(),
+                new org.pangrova.connector.api.metadata.SourceTableKey("tenant",
+                        new org.pangrova.connector.api.metadata.table.SchemaTableName("db", "docs")),
+                java.util.OptionalLong.empty()).parent().identity().snapshot()).isEqualTo(handle.baseSnapshotId());
+    }
+
     private static void exerciseOriginalRole(DataSource db, StorageType provider, String endpoint,
             Supplier<ObjectStoreAccessorProvider> stores, Path spool) throws Exception {
         var parent = appendParent(db, provider, endpoint, stores, spool, null);

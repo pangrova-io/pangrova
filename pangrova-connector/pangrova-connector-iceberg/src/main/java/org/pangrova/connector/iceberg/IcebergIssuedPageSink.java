@@ -100,7 +100,7 @@ public final class IcebergIssuedPageSink implements ColumnarPageSink {
                 HexFormat.of().formatHex(serialized.getPayloadChecksum().getDigest().toByteArray()));
     }
 
-    private static void requireNetworkHandle(org.pangrova.protocol.v2.ConnectorWriteBinding connector,
+    static void requireNetworkHandle(org.pangrova.protocol.v2.ConnectorWriteBinding connector,
             IcebergOutputTableHandle handle) {
         var serialized = connector.getOutputHandle();
         var codec = new IcebergOutputHandleCodec();
@@ -114,7 +114,7 @@ public final class IcebergIssuedPageSink implements ColumnarPageSink {
         }
     }
 
-    private static void requireNetworkDeployment(SourceCatalogDeclaration declaration,
+    static void requireNetworkDeployment(SourceCatalogDeclaration declaration,
             org.pangrova.protocol.v2.CatalogExecutionBinding catalog) {
         var deployment = declaration.deployment();
         if (!"iceberg".equals(declaration.provider()) || !"iceberg".equals(catalog.getConnectorProvider())

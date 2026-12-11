@@ -39,6 +39,20 @@ public interface IcebergOriginalSdkWriteFormat {
             Map<String, String> resolvedCatalog, ConnectorSession session, IcebergTaskReadAccess authority,
             Path drafts, long spoolLimit);
 
+    /** Only the separate explicitly qualified original CDC role can recognize a RowDelta task. */
+    default boolean recognizesCdc(TaskRequest request) { return false; }
+
+    default OriginalSdkWriteAdmission.IcebergCdc reopenCdcWorker(TaskRequest request,
+            SourceCatalogDeclaration declaration) {
+        throw new UnsupportedOperationException("Original Iceberg CDC SDK role is not installed");
+    }
+
+    default WorkerResources cdcWorkerResources(TaskRequest request, SourceCatalogDeclaration declaration,
+            Map<String, String> resolvedCatalog, ConnectorSession session, IcebergTaskReadAccess authority,
+            Path drafts, long spoolLimit) {
+        throw new UnsupportedOperationException("Original Iceberg CDC SDK role is not installed");
+    }
+
     void verifyPlan(IcebergOriginalWriteIntent intent, SourceCatalogDeclaration declaration,
             CatalogWriteObjectReservation.Plan plan, String objectUri);
 

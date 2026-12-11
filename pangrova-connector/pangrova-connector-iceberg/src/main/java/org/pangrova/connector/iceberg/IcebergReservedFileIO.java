@@ -16,6 +16,7 @@ import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CatalogWriteObjectReservation;
 import org.pangrova.protocol.catalog.IcebergIssuedWrite;
+import org.pangrova.protocol.catalog.IcebergCdcIssuedWrite;
 import org.pangrova.protocol.catalog.CompactionStageRequest;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority;
 import org.pangrova.protocol.v2.TaskRequest;
@@ -194,6 +195,27 @@ public final class IcebergReservedFileIO implements IcebergOriginalFileIO, Icebe
         }
     }
 
+    /** Original CDC task has only its server-owned exact roster and its two pre-issued output roles. */
+    static IcebergReservedFileIO openIssuedCdc(IcebergCdcIssuedWrite allocation, ObjectLocation location,
+            ObjectStoreAccessorProvider owner, Path spool, Limits limits,
+            Map<String, CatalogObjectMembership.Receipt> admitted, IcebergCdcTaskBudget budget) {
+        Objects.requireNonNull(owner);
+        try {
+            if (allocation.provider() != location.profile().type()
+                    || !Sha256Digests.equalSha256(allocation.scope().namespaceId(), location.revisionScopeSha256())
+                    || admitted.isEmpty() || allocation.uris().stream().anyMatch(admitted::containsKey)) {
+                throw new IllegalArgumentException("Original CDC file view differs from its exact storage route");
+            }
+            return new IcebergReservedFileIO(allocation.scope(), location, owner,
+                    (objects, accessor) -> new IcebergIssuedObjectWriter(allocation,
+                            new IcebergOriginalObjectTransfer(allocation.scope(), objects, location, accessor), budget),
+                    spool, limits, admitted, null);
+        } catch (RuntimeException | Error failure) {
+            ResourceCloser.closeOnFailure(failure, owner);
+            throw failure;
+        }
+    }
+
     /**
      * Private internal Worker stage only. The host already owns the original
      * V249 issuance and bound V306 session; this FileIO cannot create either.
@@ -314,6 +336,7 @@ public final class IcebergReservedFileIO implements IcebergOriginalFileIO, Icebe
         }
         // A host lease callback must not run while retaining the FileIO monitor.
         if (checkpoint != null) checkpoint.run();
+        if (writer != null) writer.chargeRange(amount);
     }
 
     private final class GroupReadScope implements

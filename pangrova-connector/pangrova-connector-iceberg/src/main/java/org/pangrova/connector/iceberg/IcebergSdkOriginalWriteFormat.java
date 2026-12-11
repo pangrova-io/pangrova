@@ -13,6 +13,11 @@ import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CatalogWriteObjectReservation;
 import org.pangrova.filesystem.api.object.ObjectStoreProviders;
 import org.pangrova.protocol.catalog.IcebergTaskReadAccess;
+import org.pangrova.protocol.catalog.IcebergIssuedWrite;
+import org.pangrova.protocol.catalog.IcebergCdcIssuedWrite;
+import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.v2.CdcWriteOperation;
+import org.pangrova.protocol.v2.SerializedConnectorOutputHandle;
 import org.pangrova.protocol.catalog.OriginalSdkWriteAdmission;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.v2.TaskKind;
@@ -20,6 +25,8 @@ import org.pangrova.protocol.v2.TaskRequest;
 
 import java.nio.file.Path;
 import java.util.Map;
+import java.util.HexFormat;
+import java.util.UUID;
 
 /** Actual SDK implementation of the independent private issued APPEND/OVERWRITE role. */
 @Internal
@@ -63,6 +70,65 @@ public final class IcebergSdkOriginalWriteFormat implements IcebergOriginalSdkWr
         var resource = new IcebergIssuedWorkerResources(request, allocation, handle, session, authority,
                 new ObjectLocation(profile, profile.prefix()), drafts, spoolLimit);
         return new WorkerResources(handle, new IcebergOutputHandleCodec().writeColumnNames(handle), resource);
+    }
+
+    @Override public boolean recognizesCdc(TaskRequest request) {
+        if (request.getTaskKind() != TaskKind.TASK_KIND_CDC_INGEST
+                || !request.getCdcIngest().getWrite().hasConnector()
+                || request.getCdcIngest().hasRealtimeOutput()) return false;
+        var binding = request.getCdcIngest().getWrite().getConnector();
+        if (!"iceberg".equals(binding.getCatalog().getConnectorProvider())) return false;
+        var codec = new IcebergOutputHandleCodec();
+        var wire = binding.getOutputHandle();
+        if (!codec.typeUrl().equals(wire.getTypeUrl()) || !codec.supportsDecodeVersion(wire.getCodecVersion())
+                || !ProtocolChecksums.sha256(wire.getPayload()).equals(wire.getPayloadChecksum())) return false;
+        var handle = decodeCdc(wire);
+        return handle.requiresOriginalSdkPublication()
+                && IcebergOutputTableHandle.MODE_MERGE.equals(handle.writeMode());
+    }
+
+    private static IcebergOutputTableHandle decodeCdc(SerializedConnectorOutputHandle wire) {
+        return (IcebergOutputTableHandle) new IcebergOutputHandleCodec().deserialize(
+                wire.getCodecVersion(), wire.getPayload().toByteArray());
+    }
+
+    @Override public OriginalSdkWriteAdmission.IcebergCdc reopenCdcWorker(
+            TaskRequest request, SourceCatalogDeclaration declaration) {
+        org.pangrova.protocol.task.CanonicalTaskRequests.validateForAdmission(request);
+        if (!recognizesCdc(request)) throw new IllegalArgumentException("Expected exact original Iceberg CDC output");
+        var source = request.getCdcIngest();
+        var binding = source.getWrite().getConnector();
+        var handle = decodeCdc(binding.getOutputHandle());
+        if (source.getRangesCount() != 1 || source.getBaseSnapshotId() != handle.baseSnapshotId()
+                || source.getAllowedOperationsList().stream().noneMatch(op ->
+                        op == CdcWriteOperation.CDC_WRITE_OPERATION_DELETE
+                                || op == CdcWriteOperation.CDC_WRITE_OPERATION_UPDATE)
+                || org.apache.iceberg.PartitionSpecParser.fromJson(
+                        org.pangrova.connector.iceberg.handle.IcebergTableHandleFactory.parseSchema(handle),
+                        handle.partitionSpecJson()).isPartitioned()) {
+            throw new IllegalArgumentException("Original Iceberg CDC requires one exact unpartitioned mutation range");
+        }
+        IcebergIssuedPageSink.requireNetworkHandle(binding, handle);
+        IcebergIssuedPageSink.requireNetworkDeployment(declaration, binding.getCatalog());
+        var location = IcebergReservedWritePlan.location(declaration, handle.tableLocation());
+        var original = new IcebergIssuedWrite(CanonicalTaskAdmissionSeals.create(request), declaration.deployment(),
+                request.getSecurity().getTenantId(), handle.schemaName(), handle.tableName(),
+                UUID.fromString(handle.tableUuid()), handle.baseSnapshotId(), location.profile().type(),
+                new CatalogObjectMembership.Scope(location.revisionScopeSha256(), handle.tableLocation()),
+                HexFormat.of().formatHex(binding.getOutputHandle().getPayloadChecksum().getDigest().toByteArray()));
+        return new OriginalSdkWriteAdmission.IcebergCdc(IcebergCdcIssuedWrite.forTask(original, request));
+    }
+
+    @Override public WorkerResources cdcWorkerResources(TaskRequest request, SourceCatalogDeclaration declaration,
+            Map<String, String> resolvedCatalog, ConnectorSession session, IcebergTaskReadAccess authority,
+            Path drafts, long spoolLimit) {
+        var original = reopenCdcWorker(request, declaration);
+        var handle = decodeCdc(request.getCdcIngest().getWrite().getConnector().getOutputHandle());
+        var profile = IcebergReservedWritePlan.resolvedCompactionProfile(
+                declaration, original.allocation().scope(), resolvedCatalog);
+        var resources = new IcebergCdcWorkerResources(request, original, handle, session, authority,
+                new ObjectLocation(profile, profile.prefix()), drafts, spoolLimit);
+        return new WorkerResources(handle, new IcebergOutputHandleCodec().writeColumnNames(handle), resources);
     }
 
     @Override

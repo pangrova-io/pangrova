@@ -17,6 +17,7 @@ final class IcebergOriginalObjectTransfer {
     interface Upload {
         CatalogObjectMembership.Receipt upload(String uri, InputStream input, long size, String sha256)
                 throws IOException;
+        default void chargeRange(long bytes) throws IOException { }
     }
 
     private final CatalogObjectMembership.Scope scope;
@@ -56,12 +57,17 @@ final class IcebergOriginalObjectTransfer {
 
     CatalogObjectMembership.Receipt verify(String uri, ExactObjectRevision original, long size, String sha256)
             throws IOException {
+        return verify(uri, original, size, sha256, () -> {});
+    }
+
+    CatalogObjectMembership.Receipt verify(String uri, ExactObjectRevision original, long size, String sha256,
+            Runnable active) throws IOException {
         requireTarget(uri, size);
         if (original == null) throw new IOException("Iceberg original acknowledged object is unavailable");
         String relative = objects.require(uri, original);
         if (size != original.sizeBytes()) throw new IOException("Iceberg acknowledged object size differs");
         var observed = ReservedObjectTransfer.verifyOriginal(storage, location, relative,
-                new ReservedObjectTransfer.Intent(location.exactTarget(relative, size), sha256), original, () -> {});
+                new ReservedObjectTransfer.Intent(location.exactTarget(relative, size), sha256), original, active);
         return new CatalogObjectMembership.Receipt(scope.namespaceId(), uri, observed.revision().versionId(),
                 observed.revision().sizeBytes(), observed.sha256());
     }

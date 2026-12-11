@@ -40,7 +40,7 @@ class CatalogSignatureIdentityTest {
                 "IcebergCompactionAdmission", "IcebergCompactionFinalizationFormat", "IcebergCompactionPlanningFormat",
                 "IcebergCompactionTerminalEvidence", "IcebergIssuedWrite",
                 "IcebergOriginalSdkWriteFormat", "IcebergOriginalWriteIntent",
-                "IcebergOriginalWriteParent", "IcebergTaskReadAccess",
+                "IcebergOriginalWriteParent", "IcebergTaskReadAccess", "IcebergCdcIssuedWrite", "IcebergCdcReadParent",
                 "LanceCompactionAuthority", "LanceCompactionCatalogFormat", "MaintenanceStageObjectAuthority",
                 "NativeLanceRewriteLease", "OriginalSdkWriteAdmission", "OriginalSdkWriteIssuance",
                 "PaimonAcceptedRequest", "PaimonAppendAuthority", "PaimonAppendSelection", "PaimonCatalogCommit",

@@ -100,6 +100,8 @@ public enum SharedPackagePolicy {
             "org.pangrova.protocol.catalog.CompactionPlanningRequest",
             "org.pangrova.protocol.catalog.CompactionStageRequest",
             "org.pangrova.protocol.catalog.IcebergCatalogPublication",
+            "org.pangrova.protocol.catalog.IcebergCdcIssuedWrite",
+            "org.pangrova.protocol.catalog.IcebergCdcReadParent",
             "org.pangrova.protocol.catalog.IcebergCompactionAdmission",
             "org.pangrova.protocol.catalog.IcebergCompactionFinalizationFormat",
             "org.pangrova.protocol.catalog.IcebergCompactionPlanningFormat",

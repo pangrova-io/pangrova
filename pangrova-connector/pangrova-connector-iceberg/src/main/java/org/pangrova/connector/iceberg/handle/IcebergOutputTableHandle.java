@@ -112,9 +112,10 @@ public record IcebergOutputTableHandle(
         staticPartitions.forEach((key, value) -> requireText(key, "static partition column"));
         declarationProperties = IcebergDeclarationProperties.requireCanonical(declarationProperties);
         if (originalPublication && (baseSnapshotId <= 0 || formatVersion != 2
-                || !MODE_INSERT.equals(writeMode) && !(MODE_OVERWRITE.equals(writeMode)
+                || !MODE_INSERT.equals(writeMode) && !MODE_MERGE.equals(writeMode)
+                    && !(MODE_OVERWRITE.equals(writeMode)
                         && overwriteScope == IcebergOverwriteScope.WHOLE_TABLE))) {
-            throw new IllegalArgumentException("Original Iceberg output requires accepted v2 APPEND or full OVERWRITE");
+            throw new IllegalArgumentException("Original Iceberg output requires its accepted v2 operation");
         }
     }
 

@@ -61,7 +61,11 @@ public final class JdbcIcebergRetainedSnapshots {
             throws SQLException {
         var selected = selectParent(c, deployment, key, snapshot);
         if (selected.isEmpty()) return Optional.empty();
-        var reference = selected.orElseThrow();
+        return Optional.of(originalWriteParent(c, selected.orElseThrow()));
+    }
+
+    private static JdbcIcebergOriginalWriteReads.Prepared originalWriteParent(
+            Connection c, ReferenceSelection reference) throws SQLException {
         var parent = reference.parent();
         var plan = parent.plan();
         var metadata = JdbcIcebergCatalogPublication.projectRetained(c, plan, reference.accepted(),
@@ -72,8 +76,63 @@ public final class JdbcIcebergRetainedSnapshots {
         var identity = new RetainedIcebergSnapshot.Identity(plan.tableUuid(), plan.scope().tableRoot(),
                 parent.metadataUri(), parent.snapshot(), parent.sequence(), parent.digest());
         var exact = new CatalogObjectMembership.ExactReceipt(metadata.uri(), revision, metadata.sha256());
-        return Optional.of(new JdbcIcebergOriginalWriteReads.Prepared(reference.declaration(), plan.controlTableId(),
-                new org.pangrova.protocol.catalog.IcebergOriginalWriteParent(identity, exact)));
+        return new JdbcIcebergOriginalWriteReads.Prepared(reference.declaration(), plan.controlTableId(),
+                new org.pangrova.protocol.catalog.IcebergOriginalWriteParent(identity, exact));
+    }
+
+    private static org.pangrova.protocol.catalog.IcebergCdcReadParent cdcParent(
+            Connection c, org.pangrova.protocol.catalog.IcebergCdcIssuedWrite allocation,
+            ReferenceSelection selected) throws SQLException {
+        var prepared = originalWriteParent(c, selected);
+        prepared.parent().requireAllocation(allocation.original());
+        return new org.pangrova.protocol.catalog.IcebergCdcReadParent(prepared.parent(),
+                Math.toIntExact(selected.accepted().count()));
+    }
+
+    private static ReferenceSelection cdcSelection(Connection c,
+            org.pangrova.protocol.catalog.IcebergCdcIssuedWrite allocation) throws SQLException {
+        var original = allocation.original();
+        var key = new SourceTableKey(original.tenant(), new SchemaTableName(original.schema(), original.table()));
+        return selectParent(c, original.deployment(), key, OptionalLong.empty()).orElseThrow(
+                () -> new IllegalStateException("Original Iceberg CDC accepted parent is unavailable"));
+    }
+
+    static org.pangrova.protocol.catalog.IcebergCdcReadParent originalCdcParent(Connection c,
+            org.pangrova.protocol.catalog.IcebergCdcIssuedWrite allocation) throws SQLException {
+        return cdcParent(c, allocation, cdcSelection(c, allocation));
+    }
+
+    /** Only the fixed original canonical order from the accepted catalog owner, never a requested path. */
+    static org.pangrova.protocol.catalog.IcebergCdcReadParent.Page originalCdcMembers(Connection c,
+            org.pangrova.protocol.catalog.IcebergCdcIssuedWrite allocation, String parentDigest,
+            int start, int limit) throws SQLException {
+        var selected = cdcSelection(c, allocation);
+        var parent = cdcParent(c, allocation, selected);
+        if (!Sha256Digests.equalSha256(parentDigest, parent.digest()) || start < 0
+                || start >= parent.memberCount() || limit <= 0
+                || limit > org.pangrova.protocol.catalog.IcebergCdcReadParent.PAGE_MEMBERS) {
+            throw new IllegalArgumentException("Original Iceberg CDC ordinal page differs from its accepted parent");
+        }
+        var exact = new ArrayList<CatalogObjectMembership.Required>();
+        try (var query = c.prepareStatement("""
+                SELECT s.uri FROM iceberg_catalog_publication_members m
+                JOIN write_commit_reserved_objects s ON s.reservation=m.reservation
+                WHERE m.fingerprint=? ORDER BY convert_to(s.uri,'UTF8') LIMIT ? OFFSET ?
+                """)) {
+            query.setString(1, selected.accepted().fingerprint());
+            query.setInt(2, limit);
+            query.setInt(3, start);
+            try (var rows = query.executeQuery()) {
+                while (rows.next()) exact.add(new CatalogObjectMembership.Required(rows.getString(1), -1));
+            }
+        }
+        if (exact.size() != Math.min(limit, parent.memberCount() - start)) {
+            throw new IllegalStateException("Original Iceberg CDC member page is incomplete");
+        }
+        var receipts = JdbcIcebergCatalogPublication.projectRetained(c, selected.parent().plan(),
+                selected.accepted(), exact);
+        return new org.pangrova.protocol.catalog.IcebergCdcReadParent.Page(start, parent.memberCount(),
+                exact.stream().map(member -> receipts.get(member.uri())).toList());
     }
 
     /** Header-only existing accepted owner path; independently checks the original metadata member. */

@@ -7,6 +7,7 @@ import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.persistence.jdbc.api.JdbcConnectionSource;
 import org.pangrova.protocol.catalog.IcebergOriginalWriteParent;
+import org.pangrova.protocol.catalog.IcebergCdcReadParent;
 import org.pangrova.protocol.catalog.IcebergTaskReadAccess;
 import org.pangrova.protocol.catalog.OriginalSdkWriteAdmission;
 
@@ -56,6 +57,25 @@ public final class JdbcIcebergOriginalWriteReads implements IcebergTaskReadAcces
                             () -> new IllegalStateException("Original issued Iceberg write parent is unavailable"));
             selected.parent().requireAllocation(allocation);
             return selected.parent();
+        });
+    }
+
+    @Override
+    public IcebergCdcReadParent cdcParent(OriginalSdkWriteAdmission.IcebergCdc original) {
+        return transaction(c -> {
+            var allocation = original.allocation();
+            JdbcOriginalWorkerIssuance.requireActive(c, allocation);
+            return JdbcIcebergRetainedSnapshots.originalCdcParent(c, allocation);
+        });
+    }
+
+    @Override
+    public IcebergCdcReadParent.Page cdcMembers(OriginalSdkWriteAdmission.IcebergCdc original,
+            String parentDigest, int start, int limit) {
+        return transaction(c -> {
+            var allocation = original.allocation();
+            JdbcOriginalWorkerIssuance.requireActive(c, allocation);
+            return JdbcIcebergRetainedSnapshots.originalCdcMembers(c, allocation, parentDigest, start, limit);
         });
     }
 
