@@ -4628,6 +4628,7 @@ artifacts:
         - pangrova-coordination-api
         - pangrova-coordination-control
         - pangrova-execution-api
+        - pangrova-execution-context
         - pangrova-file
         - pangrova-filesystem-api
         - pangrova-filesystem-oss
@@ -5799,6 +5800,7 @@ artifacts:
       "org.pangrova.worker.catalog.WorkerCompactionStageRole":
         - org.pangrova.worker.catalog.PaimonWorkerCompactionStageRole
         - org.pangrova.worker.catalog.IcebergWorkerCompactionStageRole
+        - org.pangrova.worker.catalog.IcebergNativeSortWorkerRole
 unresolvedImports:
   main:
     []
