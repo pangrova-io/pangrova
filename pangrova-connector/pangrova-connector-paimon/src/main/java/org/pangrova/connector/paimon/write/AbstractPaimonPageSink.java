@@ -44,7 +44,6 @@ abstract class AbstractPaimonPageSink implements ColumnarPageSink {
     private final PaimonRowConverter rowConverter;
     private final FileStoreTable table;
     private final PaimonOutputTableHandle output;
-    private final boolean dynamicBucket;
     private boolean finished;
     private boolean aborted;
     private boolean stopped;
@@ -61,7 +60,6 @@ abstract class AbstractPaimonPageSink implements ColumnarPageSink {
         this.table = context.table();
         this.output = context.output();
         this.rowConverter = new PaimonRowConverter(table.rowType());
-        this.dynamicBucket = context.dynamicBucket();
     }
 
     @Override
@@ -173,12 +171,8 @@ abstract class AbstractPaimonPageSink implements ColumnarPageSink {
     }
 
     private void writeConvertedRow(GenericRow row) throws Exception {
-        if (dynamicBucket) {
-            tableWrite.write(row, 0);
-        } else {
-            // The SDK extractor assigns fixed or postponed buckets from table options.
-            tableWrite.write(row);
-        }
+        // The already qualified ordinary SDK assigns the actual bucket from its original table layout.
+        tableWrite.write(row);
     }
 
     private void requireWriting() {

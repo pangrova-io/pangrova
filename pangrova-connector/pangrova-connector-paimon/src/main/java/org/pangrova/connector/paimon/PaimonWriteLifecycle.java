@@ -13,6 +13,7 @@ import org.pangrova.connector.paimon.handle.PaimonTableHandle;
 import org.pangrova.connector.paimon.handle.PaimonTableHandleFactory;
 import org.pangrova.connector.paimon.write.PaimonNativePhysicalWriteProvider;
 import org.pangrova.connector.paimon.write.PaimonObservedWriteStaging;
+import org.pangrova.connector.paimon.write.PaimonOrdinaryBucketWriteLayout;
 import org.pangrova.connector.paimon.write.PaimonPhysicalWriteAllocations;
 import org.pangrova.protocol.write.PhysicalFileWriteReceipts;
 import org.pangrova.protocol.v2.WriteOutputBinding;
@@ -93,7 +94,7 @@ final class PaimonWriteLifecycle {
     }
 
     PaimonOutputTableHandle insert(PaimonTableHandle handle) {
-        Table table = load(handle.schemaName(), handle.tableName());
+        Table table = ordinaryWriteTarget(handle);
         PaimonDdlOperations.warnCrossPartitionUpdateIfNeeded(table, handle);
         var output = PaimonTableHandleFactory.outputFromTable(handle.schemaName(), handle.tableName(), table, "INSERT");
         if (table instanceof FileStoreTable fileStore
@@ -105,7 +106,7 @@ final class PaimonWriteLifecycle {
     }
 
     PaimonOutputTableHandle merge(PaimonTableHandle handle) {
-        Table table = load(handle.schemaName(), handle.tableName());
+        Table table = ordinaryWriteTarget(handle);
         if (table.primaryKeys().isEmpty()) {
             throw new ConnectorException(PangrovaErrorCode.CONNECTOR_WRITE_ERROR,
                     "CDC MERGE requires a primary key table: "
@@ -117,21 +118,27 @@ final class PaimonWriteLifecycle {
 
     PaimonOutputTableHandle overwrite(PaimonTableHandle handle) {
         return PaimonTableHandleFactory.outputFromTable(handle.schemaName(), handle.tableName(),
-                load(handle.schemaName(), handle.tableName()), "OVERWRITE");
+                ordinaryWriteTarget(handle), "OVERWRITE");
     }
 
     PaimonOutputTableHandle overwrite(PaimonTableHandle handle, Map<String, String> partition) {
         return PaimonTableHandleFactory.outputFromTable(handle.schemaName(), handle.tableName(),
-                load(handle.schemaName(), handle.tableName()), partition);
+                ordinaryWriteTarget(handle), partition);
     }
 
     PaimonOutputTableHandle delete(PaimonTableHandle handle) {
-        Table table = load(handle.schemaName(), handle.tableName());
+        Table table = ordinaryWriteTarget(handle);
         if (table.primaryKeys().isEmpty()) {
             throw new ConnectorException(PangrovaErrorCode.CONNECTOR_WRITE_ERROR,
                     "DELETE requires a primary key table: " + handle.schemaName() + "." + handle.tableName());
         }
         return PaimonTableHandleFactory.outputFromTable(handle.schemaName(), handle.tableName(), table, "DELETE");
+    }
+
+    private Table ordinaryWriteTarget(PaimonTableHandle handle) {
+        Table table = load(handle.schemaName(), handle.tableName());
+        PaimonOrdinaryBucketWriteLayout.require(table);
+        return table;
     }
 
     CommittedWrite finish(ConnectorSession session, PaimonOutputTableHandle handle, List<byte[]> fragments,
@@ -160,6 +167,10 @@ final class PaimonWriteLifecycle {
                 () -> exactTable.snapshotManager().latestSnapshotOfUser(context.commitFingerprint());
         PaimonDistributedWriteFinisher.DeserializedFragments prepared;
         var allocation = journaled.nativePhysicalWriteAllocation();
+        if (allocation.isEmpty() && !PaimonOrdinaryBucketWriteLayout.supports(exactTable.bucketMode())
+                && existingPublication.get().isEmpty()) {
+            PaimonOrdinaryBucketWriteLayout.require(exactTable);
+        }
         if (allocation.isPresent()) {
             if (!binding.hasPhysical()) {
                 throw new IllegalArgumentException("Durable physical output binding is missing");
