@@ -150,17 +150,22 @@ class NativeIcebergSortedCompactionIntegrationTest {
 
     @Test
     void actualNativeSpillPreservesAllOfficialIcebergRowsAndJoins() throws Exception {
-        verifyLargeNativeSort(384 * MIB, true);
+        verifyLargeNativeSort(384 * MIB, true, 1);
     }
 
     @Test
     void originalFiniteSpillLimitKeepsTheAcceptedSnapshotWhenSortingCannotFinish() throws Exception {
-        verifyLargeNativeSort(1 * MIB, false);
+        verifyLargeNativeSort(1 * MIB, false, 1);
+    }
+
+    @Test
+    void independentOriginalNativeStagesSpillConcurrentlyWithinOneWorker() throws Exception {
+        verifyLargeNativeSort(384 * MIB, true, 2);
     }
 
     // 98,304 rows * 1024 bytes = 96 MiB plain payload alone, independently
     // generated in the SDK. Neither memory pressure nor spill counters are mocked.
-    private void verifyLargeNativeSort(long spillBytes, boolean succeeds) throws Exception {
+    private void verifyLargeNativeSort(long spillBytes, boolean succeeds, int stages) throws Exception {
         final int rows = 98_304;
         final long inputBytes = 256 * MIB;
         var schema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()),
@@ -179,45 +184,64 @@ class NativeIcebergSortedCompactionIntegrationTest {
             appendLarge(table, 0, rows / 2);
             appendLarge(table, rows / 2, rows);
             long snapshot = table.currentSnapshot().snapshotId();
-            var owner = IcebergCompactionMaintenance.forSortedWorker(() -> table,
-                    new IcebergCompactionDataStage.Limits(2, inputBytes, 2, inputBytes, 128 * MIB),
-                    new IcebergCompactionGroupPlanner.Window(2, 2, 64 * 1024, 128 * 1024, scratch), () -> {});
-            var work = work(table, owner, new CompactionPlan.Budget(1, 64 * 1024, 2,
-                    inputBytes, inputBytes, 2, inputBytes));
             assertThat((long) rows * 1024).isGreaterThan(budget.veloxMemoryBytes());
-            var physicalClosed = new AtomicBoolean();
             try (var fixture = new ActualNativeTaskFixture()) {
-                var request = fixture.bindWorker(request(work, budget, inputBytes));
                 long beforeNode = fixture.nodePool().getUsedBytes();
                 long beforeShared = fixture.arbitrator().getUsedMemory();
-                var provider = localOwner(owner, request, work, physicalClosed, budget);
-                try (var backend = new WorkerCompactionTaskBackend(List.of(provider), 1, 1, () -> {},
-                        fixture::arbitrator, fixture::nodePool, spill::toString)) {
-                    assertThat(backend.supportsRequest(request)).isTrue();
-                    long handle = backend.create(request);
-                    backend.start(handle);
-                    assertThat(backend.awaitFinished(handle, 180_000)).isTrue();
-                    assertThat(physicalClosed).isTrue();
-                    var report = TaskReport.parseFrom(backend.getTaskStatus(handle));
-                    if (succeeds) {
-                        var receipt = CompactionStageCodec.requireStageReport(request, report);
-                        var metrics = NativeTaskStats.parseFrom(backend.getTaskStats(handle));
-                        assertThat(metrics.getSpillBytes()).isPositive().isLessThanOrEqualTo(spillBytes);
-                        assertThat(metrics.getPeakMemoryBytes()).isPositive()
-                                .isLessThanOrEqualTo(budget.veloxMemoryBytes());
-                        assertThat(metrics.getOperatorStatsList()).anySatisfy(op -> {
-                            assertThat(op.getOperatorType()).isEqualTo("OrderBy");
-                            assertThat(op.getInputRows()).isEqualTo(rows);
-                            assertThat(op.getOutputRows()).isEqualTo(rows);
-                            assertThat(op.getSpillBytes()).isPositive();
-                        });
-                        requireLargeOutput(table, receipt, rows);
-                    } else {
-                        assertThat(report.getState()).isEqualTo(TaskState.TASK_STATE_FAILED);
-                        assertThat(report.hasCompactionStageReceipt()).isFalse();
+                var ready = new java.util.concurrent.CountDownLatch(stages);
+                Runnable beginSort = () -> {
+                    ready.countDown();
+                    try {
+                        assertThat(ready.await(30, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        throw new IllegalStateException(interrupted);
                     }
-                    assertThat(backend.release(handle)).isPresent();
-                    assertThat(backend.release(handle)).isEmpty();
+                    assertThat(fixture.nodePool().getUsedBytes())
+                            .isGreaterThanOrEqualTo(beforeNode + stages * budget.hostArrowBytes());
+                };
+                var requests = new ArrayList<TaskRequest>();
+                var providers = new ArrayList<CompactionWorkerResources>();
+                var closed = new ArrayList<AtomicBoolean>();
+                for (int i = 0; i < stages; i++) {
+                    var stageScratch = Files.createDirectory(scratch.resolve("stage-" + i));
+                    var owner = IcebergCompactionMaintenance.forSortedWorker(() -> table,
+                            new IcebergCompactionDataStage.Limits(2, inputBytes, 2, inputBytes, 128 * MIB),
+                            new IcebergCompactionGroupPlanner.Window(2, 2, 64 * 1024, 128 * 1024, stageScratch),
+                            () -> {});
+                    var work = work(table, owner, new CompactionPlan.Budget(1, 64 * 1024, 2,
+                            inputBytes, inputBytes, 2, inputBytes));
+                    var request = fixture.bindWorker(request(work, budget, inputBytes));
+                    var physicalClosed = new AtomicBoolean();
+                    requests.add(request);
+                    closed.add(physicalClosed);
+                    providers.add(localOwner(owner, request, work, physicalClosed, budget, beginSort));
+                }
+                assertThat(requests.stream().map(request -> request.getAttempt().getTaskId()).distinct().count())
+                        .isEqualTo(stages);
+                try (var backend = new WorkerCompactionTaskBackend(providers, stages, stages, () -> {},
+                        fixture::arbitrator, fixture::nodePool, spill::toString)) {
+                    var handles = new ArrayList<Long>();
+                    for (var request : requests) {
+                        assertThat(backend.supportsRequest(request)).isTrue();
+                        long handle = backend.create(request);
+                        handles.add(handle);
+                        backend.start(handle);
+                    }
+                    for (int i = 0; i < stages; i++) {
+                        long handle = handles.get(i);
+                        assertThat(backend.awaitFinished(handle, 180_000)).isTrue();
+                        assertThat(closed.get(i)).isTrue();
+                        var report = TaskReport.parseFrom(backend.getTaskStatus(handle));
+                        if (succeeds) {
+                            verifyLargeResult(table, rows, budget, backend, handle, requests.get(i), report);
+                        } else {
+                            assertThat(report.getState()).isEqualTo(TaskState.TASK_STATE_FAILED);
+                            assertThat(report.hasCompactionStageReceipt()).isFalse();
+                        }
+                        assertThat(backend.release(handle)).isPresent();
+                        assertThat(backend.release(handle)).isEmpty();
+                    }
                 }
                 assertThat(fixture.nodePool().getUsedBytes()).isEqualTo(beforeNode);
                 assertThat(fixture.arbitrator().getUsedMemory()).isEqualTo(beforeShared);
@@ -225,6 +249,22 @@ class NativeIcebergSortedCompactionIntegrationTest {
             table.refresh();
             assertThat(table.currentSnapshot().snapshotId()).isEqualTo(snapshot);
         }
+    }
+
+    private static void verifyLargeResult(Table table, int rows,
+            CompactionWorkerResources.NativeSortBudget budget, WorkerCompactionTaskBackend backend,
+            long handle, TaskRequest request, TaskReport report) throws IOException {
+        var receipt = CompactionStageCodec.requireStageReport(request, report);
+        var metrics = NativeTaskStats.parseFrom(backend.getTaskStats(handle));
+        assertThat(metrics.getSpillBytes()).isPositive().isLessThanOrEqualTo(budget.veloxSpillBytes());
+        assertThat(metrics.getPeakMemoryBytes()).isPositive().isLessThanOrEqualTo(budget.veloxMemoryBytes());
+        assertThat(metrics.getOperatorStatsList()).anySatisfy(op -> {
+            assertThat(op.getOperatorType()).isEqualTo("OrderBy");
+            assertThat(op.getInputRows()).isEqualTo(rows);
+            assertThat(op.getOutputRows()).isEqualTo(rows);
+            assertThat(op.getSpillBytes()).isPositive();
+        });
+        requireLargeOutput(table, receipt, rows);
     }
 
     private static void appendLarge(Table table, int start, int end) throws IOException {
@@ -306,6 +346,12 @@ class NativeIcebergSortedCompactionIntegrationTest {
     private static CompactionWorkerResources localOwner(IcebergCompactionMaintenance owner, TaskRequest original,
             CompactionStageCodec.Work work, AtomicBoolean closed,
             CompactionWorkerResources.NativeSortBudget nativeBudget) {
+        return localOwner(owner, original, work, closed, nativeBudget, () -> {});
+    }
+
+    private static CompactionWorkerResources localOwner(IcebergCompactionMaintenance owner, TaskRequest original,
+            CompactionStageCodec.Work work, AtomicBoolean closed,
+            CompactionWorkerResources.NativeSortBudget nativeBudget, Runnable beforeSort) {
         // Test-only one-table provider. The production catalog deployment and publication gates remain unchanged.
         return new CompactionWorkerResources() {
             @Override public boolean supports(TaskRequest request, CompactionStageCodec.Work selected) {
@@ -325,6 +371,7 @@ class NativeIcebergSortedCompactionIntegrationTest {
                     @Override public CompactionStage.Receipt stage(CompactionStage.Attempt attempt, Runnable active,
                             NativeSortResources resources) {
                         assertThat(attempt).isEqualTo(work.attempt());
+                        beforeSort.run();
                         return stage.execute(resources, active);
                     }
                     @Override public void close() {
