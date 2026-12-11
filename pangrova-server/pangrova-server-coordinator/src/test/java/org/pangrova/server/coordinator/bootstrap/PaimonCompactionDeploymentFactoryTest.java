@@ -266,6 +266,22 @@ class PaimonCompactionDeploymentFactoryTest {
     }
 
     @Test
+    void originalGroupBudgetIncludesIndependentOutputReadbackBeforeWorkerPlacement() {
+        var catalog = catalog();
+        var provisioned = worker(directory.resolve("provisioned"));
+        long read = BUDGET.maxInputBytesPerGroup();
+        var peer = new StaticCompactionAdmission.PeerResources(provisioned.workerId(),
+                provisioned.admissionDomainId(), provisioned.incarnationId(), provisioned.credentialFile(),
+                provisioned.tenants(), 1, provisioned.heapBytes(), provisioned.spoolBytes(),
+                read, provisioned.writeBytes());
+        var policy = new StaticCompactionAdmission(ConnectorFormat.PAIMON, RUN.limits(),
+                List.of(catalog), List.of(peer));
+        // It covers the configured input but not the actual group plus the
+        // separately observed output. Keep the original grant unchanged.
+        assertThat(policy.grant(peer.key(), HealthState.ACTIVE, 8_192, "tenant", work(catalog))).isEmpty();
+    }
+
+    @Test
     void deploymentCannotPrepareWhenPhysicalEnvelopeIsSmallerThanItsAdmittedBudget() {
         var worker = worker(directory.resolve("provisioned"));
         var smaller = new StaticCompactionAdmission.PeerResources(worker.workerId(),

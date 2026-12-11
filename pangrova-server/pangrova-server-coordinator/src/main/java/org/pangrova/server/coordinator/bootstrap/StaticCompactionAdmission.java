@@ -8,6 +8,7 @@ import org.pangrova.coordinator.query.statement.WorkerCompactionRunHost;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
+import org.pangrova.protocol.maintenance.CompactionStageReadBudget;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.SecurityContext;
@@ -74,7 +75,8 @@ final class StaticCompactionAdmission {
         if (worker == null || state != HealthState.ACTIVE || availableMemory < worker.heapBytes()
                 || !worker.tenants().contains(tenant) || !permits(work.catalog(), tenant)
                 || !format.formatName().equals(attempt.plan().table().format())
-                || !limits.budget().equals(attempt.plan().budget())) return Optional.empty();
+                || !limits.budget().equals(attempt.plan().budget())
+                || !new CompactionStageReadBudget(0).coveredBy(attempt, worker.readBytes())) return Optional.empty();
         // The actual Worker still runs its exact format/resource preflight before original
         // durable issuance. This is only the finite, provisioned per-operation envelope.
         return Optional.of(StageResourceGrant.newBuilder().setCpuSlots(worker.cpuSlots())

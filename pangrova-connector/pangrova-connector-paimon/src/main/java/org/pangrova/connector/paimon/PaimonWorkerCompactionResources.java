@@ -10,9 +10,11 @@ import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
+import org.pangrova.protocol.maintenance.CompactionStageReadBudget;
 import org.pangrova.protocol.maintenance.CompactionWorkerResources;
 import org.pangrova.protocol.task.CanonicalTaskRequests;
 import org.pangrova.protocol.v2.TaskRequest;
+import org.pangrova.protocol.v2.StageResourceGrant;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -92,8 +94,29 @@ public final class PaimonWorkerCompactionResources implements CompactionWorkerRe
                 && (declaration.allowedTenants().isEmpty()
                         || declaration.allowedTenants().contains(request.getSecurity().getTenantId()))
                 && "PAIMON".equals(plan.table().format())
-                && plan.budget().maxOutputBytesPerGroup() <= DraftBudget.effectiveSpool(spoolLimit,
-                        grant.getSpillBytes());
+                && coversTask(work.attempt(), grant, spoolLimit);
+    }
+
+    /** The original input includes aligned SDK sidecars; each output is also independently read back. */
+    static boolean coversTask(CompactionStage.Attempt attempt, StageResourceGrant grant, long spoolLimit) {
+        long output = attempt.plan().budget().maxOutputBytesPerGroup();
+        return output <= DraftBudget.effectiveSpool(spoolLimit, grant.getSpillBytes())
+                && output <= grant.getObjectStoreWriteBytes()
+                && attempt.group().workingSetBytes() <= grant.getJvmHeapBytes()
+                // The exact SDK schema is nonempty. Preflight admits no read envelope
+                // with zero bytes left for its required metadata.
+                && new CompactionStageReadBudget(1).coveredBy(attempt, grant.getObjectStoreReadBytes());
+    }
+
+    /** Tighten the existing exact SDK schema read by the remainder, never its other independent hard bounds. */
+    static PaimonManifestClosure.Budget schemaBudget(CompactionStage.Attempt attempt, long readBytes) {
+        if (!new CompactionStageReadBudget(1).coveredBy(attempt, readBytes)) {
+            throw new IllegalArgumentException("Paimon original read grant lacks its required metadata allowance");
+        }
+        long remainder = readBytes - attempt.group().inputBytes() - attempt.plan().budget().maxOutputBytesPerGroup();
+        var sdk = PaimonManifestClosure.Budget.maximum();
+        return new PaimonManifestClosure.Budget(Math.min(remainder, sdk.metadataBytes()),
+                sdk.metadataOpens(), sdk.records(), sdk.uniqueObjects(), sdk.pathBytes());
     }
 
     @Override
@@ -102,6 +125,7 @@ public final class PaimonWorkerCompactionResources implements CompactionWorkerRe
             throw new IllegalArgumentException("Worker request differs from its enrolled Paimon deployment or budget");
         }
         var attempt = work.attempt();
+        var schemaBudget = schemaBudget(attempt, request.getResourceGrant().getObjectStoreReadBytes());
         // Only the existing original issuance can supply a source and reservation session.
         var reservation = authority.openIssuedStage(request);
         var recorded = reservation.recorded();
@@ -116,7 +140,7 @@ public final class PaimonWorkerCompactionResources implements CompactionWorkerRe
                 PaimonManifestClosure.Budget.MAX_OBJECTS, budget.maxInputBytesPerGroup(),
                 PaimonManifestClosure.Budget.MAX_OBJECTS, budget.maxOutputBytesPerGroup());
         var task = host.forTask(request.getResourceGrant().getSpillBytes(), budget.maxOutputBytesPerGroup());
-        return new StageLease(reservation, location, physical, work, task);
+        return new StageLease(reservation, location, physical, work, task, schemaBudget);
     }
 
     /** Effective limits never exceed either the SDK's existing bounds or this original task's grant. */
@@ -152,12 +176,15 @@ public final class PaimonWorkerCompactionResources implements CompactionWorkerRe
         private final PaimonCompactionGroupBudget physical;
         private final CompactionStageCodec.Work work;
         private final DraftBudget task;
+        private final PaimonManifestClosure.Budget schemaBudget;
         private final PaimonRetainedCompactionPlanning.Opening opening = new PaimonRetainedCompactionPlanning.Opening();
         private Path local;
 
         StageLease(PaimonCompactionAuthority.StageReservations reservation, ObjectLocation location,
-                PaimonCompactionGroupBudget physical, CompactionStageCodec.Work work, DraftBudget task) {
+                PaimonCompactionGroupBudget physical, CompactionStageCodec.Work work, DraftBudget task,
+                PaimonManifestClosure.Budget schemaBudget) {
             this.task = task;
+            this.schemaBudget = schemaBudget;
             this.reservation = reservation;
             this.location = location;
             this.physical = physical;
@@ -181,7 +208,7 @@ public final class PaimonWorkerCompactionResources implements CompactionWorkerRe
                 // partial opening or close failure cannot lose the original owner.
                 var session = opening.open(reservation, location,
                         () -> providers.apply(location.profile()), physical,
-                        PaimonManifestClosure.Budget.maximum(), active);
+                        schemaBudget, active);
                 var cursor = PaimonCompactionMaintenance.issuedCursor(attempt.plan(), work.pageOrdinal());
                 var page = session.nextPage(cursor, active);
                 local = Files.createTempDirectory(drafts, "compact-");

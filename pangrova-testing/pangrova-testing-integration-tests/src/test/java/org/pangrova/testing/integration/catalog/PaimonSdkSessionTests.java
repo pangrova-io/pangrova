@@ -590,10 +590,7 @@ final class PaimonSdkSessionTests {
                     var work = new CompactionStageCodec.Work(binding,
                             root.schema(), root.table(), page.cursor().ordinal(), issued.attempts().get(0));
                     if (worker == null) registerCompactionWorker(db, endpoint);
-                    var grant = StageResourceGrant.newBuilder().setCpuSlots(1)
-                            .setJvmHeapBytes(storedAdmission.budget().maxWorkingSetBytesPerGroup())
-                            .setSpillBytes(128_000_000).setObjectStoreReadBytes(16_000_000)
-                            .setObjectStoreWriteBytes(16_000_000).build();
+                    var grant = originalCompactionGrant(storedAdmission.budget());
                     var request = CompactionAdmissionTestRequests.create(work, anchor, stageSecurity,
                             storedAdmission.deadline().toEpochMilli(), 1, endpoint.identity(), grant);
                     if (worker != null) {
@@ -655,6 +652,13 @@ final class PaimonSdkSessionTests {
                 assertThat(rows.next()).isFalse();
             }
         }
+    }
+
+    private static StageResourceGrant originalCompactionGrant(CompactionPlan.Budget budget) {
+        return StageResourceGrant.newBuilder().setCpuSlots(1)
+                .setJvmHeapBytes(budget.maxWorkingSetBytesPerGroup()).setSpillBytes(128_000_000)
+                .setObjectStoreReadBytes(Math.addExact(budget.maxInputBytesPerGroup(), budget.maxOutputBytesPerGroup()))
+                .setObjectStoreWriteBytes(budget.maxOutputBytesPerGroup()).build();
     }
 
     private static List<InternalRow> compactionRows(long value, boolean multiplePartitions) {
