@@ -116,11 +116,19 @@ final class PaimonManifestClosure {
     }
 
     /** A private fixed-key cohort carries the actual detached SDK metadata as well as exact object membership. */
-    record FixedPrimaryKeySelection(Selection physical, Map<String, DataFileMeta> sdkFiles) {
+    record FixedPrimaryKeySelection(String tableRoot, long snapshotId, long schemaId, Selection physical,
+            Map<String, DataFileMeta> sdkFiles) {
         FixedPrimaryKeySelection {
             sdkFiles = Map.copyOf(sdkFiles);
             if (!physical.dataFiles().keySet().equals(sdkFiles.keySet())) {
                 throw new IllegalArgumentException("Fixed primary-key manifest metadata differs from its objects");
+            }
+        }
+
+        void requireOriginal(FileStoreTable table, Snapshot snapshot) throws IOException {
+            if (!tableRoot.equals(table.location().toString()) || snapshotId != snapshot.id()
+                    || schemaId != snapshot.schemaId() || schemaId != table.schema().id()) {
+                throw new IOException("Fixed primary-key inventory differs from its original snapshot");
             }
         }
 
@@ -140,7 +148,8 @@ final class PaimonManifestClosure {
             default -> throw new UnsupportedOperationException("Unsupported fixed primary-key snapshot kind");
         };
         var walk = walk(table, snapshot, reader, budget, checkpoint, kind);
-        return new FixedPrimaryKeySelection(walk.selection(), walk.fixedPrimaryKeyFiles);
+        return new FixedPrimaryKeySelection(table.location().toString(), snapshot.id(), snapshot.schemaId(),
+                walk.selection(), walk.fixedPrimaryKeyFiles);
     }
 
     static Selection inspectAppendSelection(FileStoreTable table, Snapshot s, FileIO reader, Budget budget)

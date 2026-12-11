@@ -15,6 +15,7 @@ import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 /**
@@ -58,6 +59,45 @@ final class PaimonCompactionGroupCodec {
             BinaryRow partition, int bucket, int totalBuckets, List<DataFileMeta> files) throws IOException {
         PaimonCompactionStageMessage.requireOriginalInputs(table, parent, expected, partition, bucket, totalBuckets,
                 files);
+        return encodeWire(parent, partition, bucket, totalBuckets, files);
+    }
+
+    /** The same V2 bounded SDK wire, derived only from one original complete fixed-key bucket. */
+    static Encoded encodeFixedPrimaryKey(FileStoreTable table, Snapshot parent,
+            PaimonManifestClosure.FixedPrimaryKeySelection original, int bucket, Runnable checkpoint)
+            throws IOException {
+        original.requireOriginal(table, parent);
+        int totalBuckets = table.coreOptions().bucket();
+        if (!PaimonFixedPrimaryKeyCompaction.supports(table) || bucket < 0 || bucket >= totalBuckets) {
+            throw new IOException("Fixed primary-key group differs from its original stable bucket");
+        }
+        var input = original.completeBucket(bucket);
+        if (input.size() < 2
+                || input.size() > PaimonCompactionStageMessage.MAX_FILES) {
+            throw new IOException("Fixed primary-key bucket exceeds its original wire bound");
+        }
+        for (var file : input) {
+            checkpoint.run();
+            PaimonFixedPrimaryKeyCompaction.descriptor(table, BinaryRow.EMPTY_ROW, bucket, totalBuckets, file);
+        }
+        var result = encodeWire(parent, BinaryRow.EMPTY_ROW, bucket, totalBuckets, input);
+        checkpoint.run();
+        return result;
+    }
+
+    static Inputs decodeFixedPrimaryKey(FileStoreTable table, Snapshot parent,
+            PaimonManifestClosure.FixedPrimaryKeySelection original, byte[] wire, String digest, Runnable checkpoint)
+            throws IOException {
+        var decoded = decodeMetadata(parent, wire, digest);
+        var expected = encodeFixedPrimaryKey(table, parent, original, decoded.bucket(), checkpoint);
+        if (!Arrays.equals(expected.bytes(), wire)) {
+            throw new IOException("Fixed primary-key group differs from its original canonical complete bucket");
+        }
+        return decoded;
+    }
+
+    private static Encoded encodeWire(Snapshot parent, BinaryRow partition, int bucket, int totalBuckets,
+            List<DataFileMeta> files) throws IOException {
         // Preserve the original official planner's order. The SDK starts the
         // rewritten sequence from the first file's minSequenceNumber and
         // consumes the input list in that order; URI ordering belongs only

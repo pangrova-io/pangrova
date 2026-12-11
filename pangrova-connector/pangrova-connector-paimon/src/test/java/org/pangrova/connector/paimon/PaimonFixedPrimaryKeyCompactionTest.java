@@ -61,6 +61,13 @@ class PaimonFixedPrimaryKeyCompactionTest {
             assertThat(selected.completeBucket(0).stream().map(DataFileMeta::fileName))
                     .containsExactlyInAnyOrderElementsOf(source.stream().map(DataFileMeta::fileName).toList());
             assertThat(selected.physical().dataFiles()).hasSize(source.size());
+            var encoded = PaimonCompactionGroupCodec.encodeFixedPrimaryKey(table, parent, selected, 0, () -> {});
+            var reopened = PaimonManifestClosure.inspectFixedPrimaryKeySelection(
+                    table, parent, table.fileIO(), budget, () -> {});
+            var decoded = PaimonCompactionGroupCodec.decodeFixedPrimaryKey(
+                    table, parent, reopened, encoded.bytes(), encoded.sha256(), () -> {});
+            assertThat(decoded.files().stream().map(DataFileMeta::fileName))
+                    .containsExactlyElementsOf(selected.completeBucket(0).stream().map(DataFileMeta::fileName).toList());
             var compact = table.copy(Map.of(CoreOptions.WRITE_ONLY.key(), "false",
                     CoreOptions.COMPACTION_FORCE_REWRITE_ALL_FILES.key(), "true"));
             var user = "compact-" + UUID.randomUUID();
@@ -75,7 +82,8 @@ class PaimonFixedPrimaryKeyCompactionTest {
                 var proof = PaimonFixedPrimaryKeyCompaction.verify(table, parent, partition, 0, budget,
                         messages.get(0), io, 1024 * 1024, () -> {});
                 assertThat(proof.rows().count()).isEqualTo(2);
-                assertThat(proof.before()).hasSize(source.size());
+                assertThat(proof.before().stream().map(DataFileMeta::fileName))
+                        .containsExactlyInAnyOrderElementsOf(decoded.files().stream().map(DataFileMeta::fileName).toList());
                 assertThat(proof.after()).isNotEmpty();
                 commit.commit(messages);
             }
