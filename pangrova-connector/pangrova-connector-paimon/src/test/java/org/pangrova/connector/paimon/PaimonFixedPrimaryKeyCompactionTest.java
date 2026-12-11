@@ -20,6 +20,7 @@ import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
+import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
 import org.pangrova.protocol.catalog.PaimonCatalogProposal;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
@@ -98,21 +99,21 @@ class PaimonFixedPrimaryKeyCompactionTest {
             var group = page.groups().get(0);
             assertThat(group.inputInventorySha256()).isEqualTo(encoded.sha256());
             assertThat(Base64.getDecoder().decode(group.inputReference())).isEqualTo(encoded.bytes());
+            var attempt = new CompactionStage.Attempt(plan, group, UUID.randomUUID());
             PaimonAppendCompactionStage.Result result;
-            try (var stage = PaimonAppendCompactionStage.fixedPrimaryKey(table, parent, reopened,
-                    Base64.getDecoder().decode(group.inputReference()), group.inputInventorySha256(), user,
-                    Files.createDirectory(directory.resolve("spill")),
-                    physicalBudget, 1024 * 1024, () -> {})) {
+            try (var stage = maintenance.openFixedKeyStage(table, attempt,
+                    Files.createDirectory(directory.resolve("spill")), 1024 * 1024, () -> {})) {
                 result = stage.execute(() -> {});
                 assertThat(result.message().removed()).hasSize(decoded.files().size());
                 assertThat(result.message().produced()).isNotEmpty();
                 assertThat(result.output().physicalObjects()).isPositive();
             }
             // The original stage has joined its owned SDK executor before the separate publication.
-            var originalAgain = PaimonManifestClosure.inspectFixedPrimaryKeySelection(
-                    table, parent, table.fileIO(), budget, () -> {});
-            var settled = PaimonCompactionStageMessage.decodeFixedPrimaryKey(
-                    table, parent, originalAgain, 0, result.message().wire(), () -> {});
+            var reopenedMaintenance = PaimonCompactionMaintenance.fixedPrimaryKey(() -> table, physicalBudget,
+                    () -> directory.resolve("spill"), null);
+            var receipt = PaimonCompactionMaintenance.receiptFor(attempt, result);
+            var settled = reopenedMaintenance.verifyStagedPage(
+                    page, List.of(attempt), List.of(receipt), () -> {}).get(0);
             assertThat(settled.digest()).isEqualTo(result.message().digest());
             assertThat(settled.effect()).isEqualTo(result.message().effect());
             try (var commit = table.newCommit(user)) {
@@ -183,14 +184,16 @@ class PaimonFixedPrimaryKeyCompactionTest {
             assertThat(second.next()).isEmpty();
             assertThat(maintenance.nextPage(first.next().orElseThrow(), () -> {})).isEqualTo(second);
             String user = Sha256Digests.sha256Hex("fixed-bucket-one-" + UUID.randomUUID());
+            var attempt = new CompactionStage.Attempt(plan, group, UUID.randomUUID());
             PaimonAppendCompactionStage.Result result;
-            try (var stage = PaimonAppendCompactionStage.fixedPrimaryKey(table, parent, original,
-                    Base64.getDecoder().decode(group.inputReference()), group.inputInventorySha256(), user,
-                    Files.createDirectory(directory.resolve("multi-spill")), groupBudget, 1024 * 1024, () -> {})) {
+            try (var stage = maintenance.openFixedKeyStage(table, attempt,
+                    Files.createDirectory(directory.resolve("multi-spill")), 1024 * 1024, () -> {})) {
                 result = stage.execute(() -> {});
             }
-            var settled = PaimonCompactionStageMessage.decodeFixedPrimaryKey(
-                    table, parent, original, 1, result.message().wire(), () -> {});
+            var verifier = PaimonCompactionMaintenance.fixedPrimaryKey(() -> table, groupBudget,
+                    () -> directory.resolve("multi-spill"), null);
+            var receipt = PaimonCompactionMaintenance.receiptFor(attempt, result);
+            var settled = verifier.verifyStagedPage(second, List.of(attempt), List.of(receipt), () -> {}).get(0);
             try (var commit = table.newCommit(user)) {
                 commit.withOperation(Snapshot.Operation.WRITE);
                 commit.commit(List.of(settled.message()));

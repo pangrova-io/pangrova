@@ -265,6 +265,9 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
             throw new IOException("Paimon settled page differs from its original SDK plan");
         }
         var ordered = page.verifyStaged(issued, receipts);
+        var fixed = fixedPrimaryKey
+                ? originalGroups(original, originalParent, plan.budget(), requireAuthority).fixedKey().orElseThrow()
+                : null;
         var verified = new ArrayList<PaimonCompactionStageMessage.Verified>(ordered.size());
         var objects = new HashSet<String>();
         for (int i = 0; i < ordered.size(); i++) {
@@ -276,7 +279,8 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
             var expected = inputs.files().stream()
                     .map(file -> buildDataFile(table, inputs.partition(), inputs.bucket(), inputs.totalBuckets(), file))
                 .toList();
-            var message = verifyStageReceipt(table, parent, expected, inputs.files(), group, receipt, requireAuthority);
+            var message = verifyStageReceipt(table, parent, expected, inputs.files(), group, receipt,
+                    fixed, inputs.bucket(), requireAuthority);
             requireDisjointObjects(message.effect().removed(), objects);
             requireDisjointObjects(message.effect().produced(), objects);
             verified.add(message);
@@ -288,7 +292,8 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
 
     private PaimonCompactionStageMessage.Verified verifyStageReceipt(FileStoreTable table, Snapshot parent,
             List<PaimonManifestClosure.DataFile> expected, List<DataFileMeta> planned, CompactionPlan.Group group,
-            CompactionStage.Receipt receipt, Runnable requireAuthority) throws IOException {
+            CompactionStage.Receipt receipt, PaimonManifestClosure.FixedPrimaryKeySelection fixed,
+            int bucket, Runnable requireAuthority) throws IOException {
         String reference = receipt.receiptReference();
         if (!Sha256Digests.equalSha256(receipt.outputInventorySha256(), receiptDigest(reference))) {
             throw new IOException("Paimon compact receipt differs from its original wire digest");
@@ -297,7 +302,9 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
         if (!reference.equals(Base64.getEncoder().encodeToString(wire))) {
             throw new IOException("Paimon compact receipt is not canonical Base64");
         }
-        var message = PaimonCompactionStageMessage.decode(table, parent, expected, wire);
+        var message = fixed == null ? PaimonCompactionStageMessage.decode(table, parent, expected, wire)
+                : PaimonCompactionStageMessage.decodeFixedPrimaryKey(
+                        table, parent, fixed, bucket, wire, requireAuthority);
         if (algorithm == PaimonCompactionPlanAlgorithm.FIXED_SEQUENCE) {
             PaimonFixedSequenceCompaction.checked(planned, message.message());
         }
@@ -338,8 +345,36 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
     /** Transfers the stage owner to the retained session before any writer begins. */
     PaimonAppendCompactionStage openRetainedStage(FileStoreTable table, CompactionStage.Attempt attempt,
             Path spill, Runnable requireActive) throws IOException {
-        if (retained == null) throw new IllegalStateException("Expected a retained Paimon planning session");
+        if (retained == null || fixedPrimaryKey) {
+            throw new IllegalStateException("Expected an ordinary retained Paimon planning session");
+        }
         return openSdkStage(table, attempt, spill, requireActive);
+    }
+
+    /**
+     * Private original fixed-key stage factory. The caller must supply its already
+     * admitted table/I/O and explicit row bound; no production role is installed here.
+     */
+    PaimonAppendCompactionStage openFixedKeyStage(FileStoreTable table, CompactionStage.Attempt attempt,
+            Path spill, long maxRowBytes, Runnable requireActive) throws IOException {
+        if (!fixedPrimaryKey) throw new IOException("Paimon fixed primary-key stage has no original planner");
+        requireActive.run();
+        var plan = attempt.plan();
+        var group = attempt.group();
+        var original = readTable();
+        requireIdentity(plan, original);
+        var parent = requireSnapshotMatching(plan, original);
+        requireIdentity(plan, table);
+        requireSnapshotMatching(plan, table);
+        var selected = planPage(issuedCursor(plan, group.ordinal()), original, parent, requireActive);
+        if (selected.groups().isEmpty() || !selected.groups().get(0).equals(group)) {
+            throw new IOException("Paimon fixed primary-key stage differs from its original complete group");
+        }
+        var fixed = originalGroups(original, parent, plan.budget(), requireActive).fixedKey().orElseThrow();
+        String commitUser = table.coreOptions().createCommitUser() + "_compact_" + plan.run().runId();
+        return PaimonAppendCompactionStage.fixedPrimaryKey(table, parent, fixed,
+                decodeReference(group.inputReference()), group.inputInventorySha256(), commitUser,
+                spill.resolve(attempt.attemptId().toString()), budget, maxRowBytes, requireActive);
     }
 
     private PaimonAppendCompactionStage.Result executeStage(FileStoreTable table, CompactionStage.Attempt attempt,
