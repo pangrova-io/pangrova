@@ -49,23 +49,37 @@ import java.util.Set;
 import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Explicit separately installed official SDK role: original foreground CREATE then first actual issued write. */
 public final class IcebergInitialCreateIntegrationTest {
     private IcebergInitialCreateIntegrationTest() {}
 
     public static void exercise(DataSource db, Path scratch, Path plugins, StorageType provider) throws Exception {
+        exercise(db, scratch, plugins, provider, false);
+    }
+
+    public static void exerciseRestart(DataSource db, Path scratch, Path plugins, StorageType provider) throws Exception {
+        exercise(db, scratch, plugins, provider, true);
+    }
+
+    private static void exercise(DataSource db, Path scratch, Path plugins, StorageType provider,
+            boolean restart) throws Exception {
         if (provider == StorageType.S3) {
-            S3SdkWireFixture.exercise(scratch, "fixture-bucket", fixture ->
-                    verify(db, scratch, plugins, provider, fixture.wire().endpoint(), fixture::provider));
+            S3SdkWireFixture.exercise(scratch, "fixture-bucket", fixture -> verify(db, scratch, plugins, provider,
+                    fixture.wire().endpoint(), fixture::provider, restart, () -> fixture.wire().requests().stream()
+                            .filter(request -> "PUT".equals(request.method())).count()));
         } else {
-            OssSdkWireFixture.exerciseDefaultTrust(scratch, "iceberg-initial-create", fixture ->
-                    verify(db, scratch, plugins, provider, fixture.wire().endpoint(), fixture::provider));
+            OssSdkWireFixture.exerciseDefaultTrust(scratch, "iceberg-initial-create", fixture -> verify(db, scratch,
+                    plugins, provider, fixture.wire().endpoint(), fixture::provider, restart,
+                    () -> fixture.wire().requests().stream()
+                            .filter(request -> "PUT".equals(request.method())).count()));
         }
     }
 
     private static void verify(DataSource db, Path scratch, Path plugins, StorageType provider, String endpoint,
-            Supplier<ObjectStoreAccessorProvider> stores) throws Exception {
+            Supplier<ObjectStoreAccessorProvider> stores, boolean restart, java.util.function.LongSupplier puts)
+            throws Exception {
         PaimonCatalogAuthorityIntegrationTest.installSecurity(db);
         PaimonInitialRegistrationFixture.grantCreate(db);
         var descriptor = descriptor(db, provider, endpoint);
@@ -99,7 +113,8 @@ public final class IcebergInitialCreateIntegrationTest {
             try (var query = new PaimonInitialRegistrationFixture(db, "tenant", sql, true)) {
                 var context = query.context();
                 assertThat(original.supportsCreate(descriptor, "tenant", context)).isTrue();
-                original.create(descriptor, context);
+                if (restart) recoverInitial(db, descriptor, original, query, puts);
+                else original.create(descriptor, context);
                 var terminal = new JdbcWriteCommitJournal(db).getReceipt(context.queryId()).orElseThrow();
                 assertThat(terminal.publication()).isNull();
             }
@@ -140,16 +155,61 @@ public final class IcebergInitialCreateIntegrationTest {
             assertThat(output.requiresOriginalSdkPublication()).isTrue();
             assertThat(output.writeBaseSnapshotId().orElseThrow()).isEqualTo(-1);
             assertThat(output.tableIdentity().orElseThrow().formatTableUuid()).isEqualTo(empty.uuid());
+            var captured = IcebergOriginalEmptyReadFixture.capture(connector, session, key.table());
+            var scope = new CatalogObjectMembership.Scope(location.revisionScopeSha256(), seed.identity().tableRoot());
+            var plan = IcebergWriteObjectAuthorityIntegrationTest.planInitialAppend(
+                    db, declaration, parentSeed.controlTableId(), empty, stores);
+            IcebergIssuedWorkerIntegrationTest.originalInitialRoleWrite(db, plan, empty,
+                    Map.of(seed.metadata().uri(), seed.metadata().toMembershipReceipt(scope)), stores, drafts);
+            IcebergOriginalEmptyReadFixture.verifyAfterFirstAppend(connector, session, key.table(), captured);
         } finally {
             connector.shutdown();
         }
-        var scope = new CatalogObjectMembership.Scope(location.revisionScopeSha256(), seed.identity().tableRoot());
-        var plan = IcebergWriteObjectAuthorityIntegrationTest.planInitialAppend(
-                db, declaration, parentSeed.controlTableId(), empty, stores);
-        IcebergIssuedWorkerIntegrationTest.originalInitialRoleWrite(db, plan, empty,
-                Map.of(seed.metadata().uri(), seed.metadata().toMembershipReceipt(scope)), stores, drafts);
         assertThat(host.initialIcebergWriteSeed(key)).isEmpty();
         assertThat(host.retainedIcebergSnapshot(key, OptionalLong.empty()).orElseThrow().sequence()).isOne();
+    }
+
+    private static void recoverInitial(DataSource db, CatalogDescriptor descriptor,
+            org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime original,
+            PaimonInitialRegistrationFixture query, java.util.function.LongSupplier puts) throws Exception {
+        var context = query.context();
+        var journal = new JdbcWriteCommitJournal(db);
+        long before = puts.getAsLong();
+        try (var connection = db.getConnection(); var statement = connection.createStatement()) {
+            statement.execute("""
+                    CREATE FUNCTION test_abort_original_initial_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN
+                        IF NEW.state='COMMITTED' THEN RAISE EXCEPTION 'test initial transaction rollback'; END IF;
+                        RETURN NEW;
+                    END;
+                    $$
+                    """);
+            statement.execute("""
+                    CREATE TRIGGER test_abort_original_initial_commit BEFORE UPDATE ON write_commit_journal
+                    FOR EACH ROW EXECUTE FUNCTION test_abort_original_initial_commit()
+                    """);
+        }
+        try {
+            assertThatThrownBy(() -> original.create(descriptor, context)).isInstanceOf(RuntimeException.class);
+        } finally {
+            try (var connection = db.getConnection(); var statement = connection.createStatement()) {
+                statement.execute("DROP TRIGGER test_abort_original_initial_commit ON write_commit_journal");
+                statement.execute("DROP FUNCTION test_abort_original_initial_commit()");
+            }
+        }
+        var pending = journal.getEntry(context.queryId()).orElseThrow();
+        assertThat(pending.state()).isEqualTo(org.pangrova.persistence.query.api.enums.WriteCommitState.PENDING);
+        assertThat(puts.getAsLong() - before).isOne();
+        query.abandonPendingWrite();
+        var anchors = new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore(db);
+        var owner = anchors.claimExpired("recovery", java.util.UUID.randomUUID().toString(),
+                java.time.Duration.ofMinutes(2), 1).get(0);
+        assertThat(owner.executionId()).isEqualTo(context.queryId());
+        assertThat(owner.fencingToken()).isGreaterThan(pending.executionFencingToken());
+        assertThat(original.recoverCreate(descriptor, pending, owner.fencingToken()))
+                .isEqualTo(org.pangrova.coordinator.enums.WriteRecoveryOutcome.COMMITTED);
+        assertThat(puts.getAsLong() - before).isOne();
+        assertThat(journal.getReceipt(context.queryId())).isPresent();
     }
 
     private static CatalogDescriptor descriptor(DataSource db, StorageType provider, String endpoint) throws Exception {

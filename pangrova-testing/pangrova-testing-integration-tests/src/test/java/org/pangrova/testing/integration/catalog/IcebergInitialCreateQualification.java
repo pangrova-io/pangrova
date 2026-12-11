@@ -15,8 +15,8 @@ public final class IcebergInitialCreateQualification {
     private IcebergInitialCreateQualification() {}
 
     public static void main(String[] args) throws Exception {
-        if (args.length != 3) {
-            throw new IllegalArgumentException("Expected plugin root, fresh scratch path, provider");
+        if (args.length != 3 && (args.length != 4 || !"restart".equals(args[3]))) {
+            throw new IllegalArgumentException("Expected plugin root, fresh scratch path, provider [restart]");
         }
         Path plugins = Path.of(args[0]).toRealPath();
         Path scratch = Files.createDirectory(Path.of(args[1]));
@@ -27,7 +27,8 @@ public final class IcebergInitialCreateQualification {
         String url = System.getenv("PANGROVA_TEST_PG_URL");
         var db = url == null ? MigratedPostgres.create() : MigratedPostgres.create(url,
                 System.getenv("PANGROVA_TEST_PG_USER"), System.getenv("PANGROVA_TEST_PG_PASSWORD"));
-        IcebergInitialCreateIntegrationTest.exercise(db, scratch, plugins, provider);
+        if (args.length == 4) IcebergInitialCreateIntegrationTest.exerciseRestart(db, scratch, plugins, provider);
+        else IcebergInitialCreateIntegrationTest.exercise(db, scratch, plugins, provider);
         LOG.info("event=isolated_iceberg_initial_create_qualified provider={} sdk=1.12.0", provider);
     }
 }

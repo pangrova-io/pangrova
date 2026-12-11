@@ -215,6 +215,46 @@ final class IcebergAcceptedReads {
         }
     }
 
+    ConnectorReadDiscovery discoverInitial(ConnectorMetadata metadata, ConnectorSession session,
+            org.pangrova.connector.api.metadata.IcebergInitialWriteSeed seed) {
+        var handle = initialHandle(seed);
+        return new ConnectorReadDiscovery(metadata, handle, (caller, selected, check) -> {
+            if (!handle.schemaName().equals(((IcebergTableHandle) selected).schemaName())
+                    || !handle.tableName().equals(((IcebergTableHandle) selected).tableName())
+                    || !seed.key().tenant().equals(caller.getProperties().get("tenant_id"))
+                    || !session.getUser().equals(caller.getUser())
+                    || !session.getCatalog().equals(caller.getCatalog())) {
+                throw new SecurityException("Iceberg initial discovery belongs to another table or session");
+            }
+            requireSeedRetained(caller, seed);
+            return bindInitial(seed, handle, (IcebergTableHandle) selected, check);
+        }, (kind, ref) -> withInitialTable(seed,
+                table -> IcebergSnapshotResolver.resolveRefSnapshotId(table, kind, ref)));
+    }
+
+    private void requireSeedRetained(ConnectorSession caller,
+            org.pangrova.connector.api.metadata.IcebergInitialWriteSeed seed) {
+        var current = initialWriteSeed(caller, seed.key().table());
+        if (current.isPresent() && current.orElseThrow().equals(seed)) return;
+        var head = lookup(caller, seed.key().table(), OptionalLong.empty()).orElseThrow();
+        if (!head.tableUuid().equals(seed.tableUuid()) || !head.tableRoot().equals(seed.tableRoot())
+                || !head.catalog().deployment().equals(seed.catalog().deployment())
+                || !seed.metadata().equals(head.members().get(seed.metadataUri()))) {
+            throw new IllegalStateException("Original Iceberg empty view lost its retained seed");
+        }
+    }
+
+    ConnectorReadSelection bindInitial(org.pangrova.connector.api.metadata.IcebergInitialWriteSeed seed,
+            IcebergTableHandle discovered, IcebergTableHandle requested, Consumer<Optional<TableIdentity>> check) {
+        if (requested.snapshotId().isPresent() || requested.incrementalRange().isPresent()
+                || !IcebergTableHandle.READ_MODE_FULL.equals(requested.readMode())
+                || !seed.tableRoot().equals(requested.tableLocation())
+                || !seed.metadataUri().equals(requested.metadataFileLocation())) {
+            throw new IllegalArgumentException("Initial Iceberg view has only its exact empty selection");
+        }
+        return withInitialTable(seed, table -> IcebergReadBinder.bindDiscoveredData(table, discovered, requested, check));
+    }
+
     ConnectorReadDiscovery discover(ConnectorMetadata metadata, ConnectorSession session,
             RetainedIcebergSnapshot head) {
         var handle = retainedHandle(head);

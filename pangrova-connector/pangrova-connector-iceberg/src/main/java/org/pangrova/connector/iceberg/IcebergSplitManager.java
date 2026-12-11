@@ -147,6 +147,14 @@ public class IcebergSplitManager implements ConnectorSplitManager {
             }
             return acceptedSplits(selected, icebergTable, null, constraint, null);
         }
+        var initial = acceptedReads.initialWriteSeed(session, icebergTable);
+        if (initial.isPresent()) {
+            final var selected = icebergTable;
+            return acceptedReads.withInitialTable(initial.orElseThrow(), sdk -> {
+                IcebergReadBinder.validateSelected(sdk, selected);
+                return ConnectorSplitSource.fixed(List.of());
+            });
+        }
         Table icebergSdkTable = resolveTable(icebergTable);
         IcebergReadBinder.validateSelected(icebergSdkTable, icebergTable);
         return planBoundSplits(session, icebergTable, icebergSdkTable, constraint, null);

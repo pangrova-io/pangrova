@@ -37,6 +37,7 @@ final class PaimonInitialRegistrationFixture implements AutoCloseable {
     private final QueryStateMachine state;
     private final QuerySession session;
     private final ExecutionAnchor anchor;
+    private boolean abandoned;
 
     PaimonInitialRegistrationFixture(DataSource db, String tenant, String sql, boolean reserved) {
         String queryId = UUID.randomUUID().toString();
@@ -81,8 +82,20 @@ final class PaimonInitialRegistrationFixture implements AutoCloseable {
         state.bindSql(sql);
     }
 
+    /** Drains the test Coordinator and retains its real pending durable write for the original redo owner. */
+    void abandonPendingWrite() {
+        state.tryTransition(QueryState.CANCELLED);
+        tracker.sealQueryIssuance(session.queryId());
+        state.connectorAuthority().cleanupMetadata().requireSuccess();
+        tracker.retireQueryIssuance(session.queryId());
+        assertThat(anchors.releaseLocallyDrainedQuery(anchor)).isFalse();
+        abandoned = true;
+        journal.close();
+    }
+
     @Override
     public void close() {
+        if (abandoned) return;
         try {
             state.tryTransition(QueryState.CANCELLED);
             tracker.sealQueryIssuance(session.queryId());
