@@ -3,6 +3,10 @@ package org.pangrova.connector.lance;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.pangrova.connector.api.metadata.NativeDatasetInputSchema;
+import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
+import org.pangrova.connector.api.metadata.NativeDatasetSchemaProfile;
+import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.types.enums.PangrovaType;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.FileColumnDeclaration;
 import org.pangrova.protocol.write.OriginalArrowInputAllocationCodec;
@@ -94,6 +98,33 @@ final class LanceSchemaEvolutionPlan {
         var properties = new LinkedHashMap<>(current.properties());
         STRUCTURAL_COLUMN_PROPERTIES.forEach(prefix -> properties.remove(prefix + column));
         return new Declaration(columns, properties);
+    }
+
+    /** Keep the actual accepted physical profile when an ordinary scalar field changes beside declared VECTORs. */
+    static byte[] targetPhysicalFingerprint(ConnectorSession session, NativeDatasetControlPlane control,
+            LanceTableHandle accepted, Declaration target) {
+        var targetColumns = target.columns().stream().map(LanceColumn::metadata).toList();
+        var vectors = accepted.columns().stream().filter(column -> column.type() == PangrovaType.VECTOR).toList();
+        if (vectors.isEmpty()) {
+            return control.schemaFingerprint(session, targetColumns);
+        }
+        var targetVectors = target.columns().stream().filter(column -> column.type() == PangrovaType.VECTOR).toList();
+        if (!vectors.equals(targetVectors)) {
+            throw new UnsupportedOperationException("Published VECTOR field evolution requires its own exact contract");
+        }
+        var originalColumns = accepted.columns().stream().map(LanceColumn::metadata).toList();
+        var profile = NativeDatasetSchemaProfile.STANDARD;
+        var base = control.schemaFingerprint(session, originalColumns, profile);
+        if (!MessageDigest.isEqual(base, accepted.schemaFence())) {
+            // An explicit VECTOR declaration alone is not a physical profile. Legacy LIST
+            // and fixed-list storage remain distinct; resolve by the actual immutable fence.
+            profile = NativeDatasetSchemaProfile.ORDINARY_VECTOR;
+            base = control.schemaFingerprint(session, originalColumns, profile);
+            if (!MessageDigest.isEqual(base, accepted.schemaFence())) {
+                throw new IllegalArgumentException("Published VECTOR schema differs from its original physical fence");
+            }
+        }
+        return control.schemaFingerprint(session, targetColumns, profile);
     }
 
     /**

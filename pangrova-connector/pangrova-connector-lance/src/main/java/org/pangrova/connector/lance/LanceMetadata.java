@@ -459,13 +459,13 @@ public final class LanceMetadata implements ConnectorMetadata,
             SourceSchemaEvolutionIntent intent;
             if (change instanceof SourceSchemaEvolutionIntent.RenameColumn rename) {
                 var next = LanceSchemaEvolutionPlan.rename(accepted.table(), rename.sourceName(), rename.targetName());
-                var schema = control.schemaFingerprint(session, next.columns().stream().map(LanceColumn::metadata)
-                        .toList());
+                var schema = LanceSchemaEvolutionPlan.targetPhysicalFingerprint(session, control,
+                        accepted.table(), next);
                 intent = LanceSchemaEvolutionPlan.renameIntent(owner.queryId(), accepted, rename, schema);
             } else if (change instanceof SourceSchemaEvolutionIntent.DropColumn drop) {
                 var next = LanceSchemaEvolutionPlan.drop(accepted.table(), drop.sourceName());
-                var schema = control.schemaFingerprint(session, next.columns().stream().map(LanceColumn::metadata)
-                        .toList());
+                var schema = LanceSchemaEvolutionPlan.targetPhysicalFingerprint(session, control,
+                        accepted.table(), next);
                 intent = LanceSchemaEvolutionPlan.dropIntent(owner.queryId(), accepted, drop, schema);
             } else if (change instanceof SourceSchemaEvolutionIntent.AddNullableColumn addition) {
                 // Only the existing durable proposal can bind an addition's field identity and schema.
