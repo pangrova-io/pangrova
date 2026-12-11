@@ -76,6 +76,7 @@ public final class NativeDatasetControlService implements AutoCloseable {
     private final NativeLanceStageControl blobStages;
     private final OrdinaryPublicationControl ordinaryPublication;
     private final NativeScalarIndexControl scalarIndex;
+    private final NativeOfficialIndexControl officialIndex;
     private final NativeScalarIndexReadControl scalarRead;
     private final NativeRealtimeEventControl realtimeEvents;
 
@@ -115,6 +116,16 @@ public final class NativeDatasetControlService implements AutoCloseable {
             AllocationListener nativeAllocationListener, OrdinaryPublicationControl ordinaryPublication,
             NativeScalarIndexControl scalarIndex, NativeScalarIndexReadControl scalarRead,
             NativeRealtimeEventControl realtimeEvents) {
+        this(tasks, catalogs, nativeAllocationListener, ordinaryPublication, scalarIndex, scalarRead,
+                realtimeEvents, null);
+    }
+
+    /** Installs the separately enrolled original official index owner; never the default. */
+    public NativeDatasetControlService(TaskManager tasks, WorkerCatalogRuntime catalogs,
+            AllocationListener nativeAllocationListener, OrdinaryPublicationControl ordinaryPublication,
+            NativeScalarIndexControl scalarIndex, NativeScalarIndexReadControl scalarRead,
+            NativeRealtimeEventControl realtimeEvents, NativeOfficialIndexControl officialIndex) {
+        this.officialIndex = officialIndex;
         this.realtimeEvents = realtimeEvents;
         this.scalarRead = scalarRead;
         this.scalarIndex = scalarIndex;
@@ -144,6 +155,12 @@ public final class NativeDatasetControlService implements AutoCloseable {
             if (command.getCommandType() == RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_SCALAR_INDEX_READ_PLAN) {
                 if (scalarRead == null) throw new IllegalStateException("No qualified scalar retained read planner");
                 return scalarRead.plan(command);
+            }
+            if (NativeOfficialIndexControl.isCommand(command.getCommandType())) {
+                if (officialIndex == null) {
+                    throw new IllegalStateException("No qualified original official index owner");
+                }
+                return officialIndex.execute(command);
             }
             if (NativeScalarIndexControl.isCommand(command.getCommandType())) {
                 if (scalarIndex == null) throw new IllegalStateException("No qualified original scalar stage owner");
@@ -949,6 +966,7 @@ public final class NativeDatasetControlService implements AutoCloseable {
         org.pangrova.common.lifecycle.ResourceCloser.closeAll(null,
                 org.pangrova.common.lifecycle.ResourceCloser.present(realtimeEvents, NativeRealtimeEventControl::close),
                 org.pangrova.common.lifecycle.ResourceCloser.present(scalarRead, NativeScalarIndexReadControl::close),
+                org.pangrova.common.lifecycle.ResourceCloser.present(officialIndex, NativeOfficialIndexControl::close),
                 org.pangrova.common.lifecycle.ResourceCloser.present(scalarIndex, NativeScalarIndexControl::close),
                 org.pangrova.common.lifecycle.ResourceCloser.present(ordinaryPublication,
                         OrdinaryPublicationControl::close), blobStages::close);

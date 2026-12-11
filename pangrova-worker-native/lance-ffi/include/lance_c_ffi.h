@@ -146,7 +146,7 @@ int32_t lance_ffi_blob_stage_retire(LanceCBlobStage* stage);
 void lance_ffi_blob_stage_close(LanceCBlobStage* stage);
 
 /** ABI implemented by the pinned Rust crate and required by Native. */
-#define PANGROVA_LANCE_C_FFI_ABI_VERSION 30u
+#define PANGROVA_LANCE_C_FFI_ABI_VERSION 31u
 #define PANGROVA_LANCE_C_FFI_MAX_BLOB_FACTS 4096u
 #define PANGROVA_LANCE_C_FFI_MAX_BATCH_ROWS 1048576u
 
@@ -233,6 +233,23 @@ int32_t lance_ffi_scalar_index_stage_validate_retire(
 /** True local cleanup joins actual body owners before destroying the handle.
  * Failure retains the original handle. No durable provider object is deleted. */
 int32_t lance_ffi_scalar_index_stage_close(LanceCScalarIndexStage* stage);
+
+/** Distinct original typed official IVF_FLAT/BM25 stage. The existing
+ * low-level stage options describe only the actual local resource grants. */
+typedef struct LanceCOfficialIndexStage LanceCOfficialIndexStage;
+LanceCOfficialIndexStage* lance_ffi_official_index_stage_prepare(
+    const LanceCStorage* storage, const uint8_t* request, size_t request_len,
+    const LanceCScalarIndexStageOptions* options, LanceCBuffer* result);
+int32_t lance_ffi_official_index_stage_member_put(
+    LanceCOfficialIndexStage* stage, const LanceCStorage* storage,
+    const uint8_t* request, size_t request_len, LanceCNativePayload payload, LanceCBuffer* result);
+int32_t lance_ffi_official_index_observe(const LanceCStorage* storage,
+    const uint8_t* request, size_t request_len, uint64_t local_read_bytes,
+    uint64_t local_decoded_bytes, LanceCBuffer* result);
+int32_t lance_ffi_official_index_stage_validate_retire(
+    const LanceCOfficialIndexStage* stage, const uint8_t* request, size_t request_len);
+int32_t lance_ffi_official_index_stage_close(LanceCOfficialIndexStage* stage);
+
 
 /** Canonical allocation/attempt are metadata only. Disk and object bytes come
  * from actual task grants; encoder TOTAL buffer hint is frozen in the binding. */
@@ -488,7 +505,7 @@ int32_t lance_ffi_selected_partition_next(LanceCSelectedPartition* reader,
 // Release this cursor only, not the governing task or sibling cursor.
 void lance_ffi_selected_partition_close(LanceCSelectedPartition* reader);
 
-// Private ordinary maintenance role of the same official ABI30 candidate.
+// Private ordinary maintenance role of the same official ABI31 candidate.
 // Host holds complete original accepted source receipts, canonical plan and
 // V249 attempt authority, resource grants and actual retirement. No public
 // COMPACT admission, provider mutation, publication or terminal receipt.

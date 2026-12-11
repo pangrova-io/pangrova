@@ -3628,6 +3628,185 @@ file {
   syntax: "proto3"
 }
 file {
+  name: "pangrova/protocol/v2/lance_official_search.proto"
+  package: "pangrova.protocol.v2"
+  message_type {
+    name: "LanceIvfFlatL2Spec"
+    field { name: "dimensions" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "dimensions" }
+  }
+  message_type {
+    name: "LanceUtf8Bm25Spec"
+    field { name: "tokenizer_profile" number: 1 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.LanceBm25TokenizerProfile" json_name: "tokenizerProfile" }
+  }
+  message_type {
+    name: "LanceOfficialIndexSpec"
+    field { name: "vector" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceIvfFlatL2Spec" oneof_index: 0 json_name: "vector" }
+    field { name: "text" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceUtf8Bm25Spec" oneof_index: 0 json_name: "text" }
+    field { name: "row_domain" number: 3 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.LanceOfficialIndexRowDomain" json_name: "rowDomain" }
+    oneof_decl { name: "kind" }
+  }
+  message_type {
+    name: "LanceOfficialVectorL2Query"
+    field { name: "values" number: 1 label: LABEL_REPEATED type: TYPE_FLOAT json_name: "values" }
+    field { name: "k" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "k" }
+  }
+  message_type {
+    name: "LanceOfficialBm25MatchQuery"
+    field { name: "text" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "text" }
+    field { name: "limit" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "limit" }
+  }
+  message_type {
+    name: "LanceOfficialIndexQuery"
+    field { name: "vector" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceOfficialVectorL2Query" oneof_index: 0 json_name: "vector" }
+    field { name: "text" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceOfficialBm25MatchQuery" oneof_index: 0 json_name: "text" }
+    oneof_decl { name: "operation" }
+  }
+  enum_type {
+    name: "LanceOfficialIndexRowDomain"
+    value { name: "LANCE_OFFICIAL_INDEX_ROW_DOMAIN_UNSPECIFIED" number: 0 }
+    value { name: "LANCE_OFFICIAL_INDEX_ROW_DOMAIN_STABLE_ID" number: 1 }
+  }
+  enum_type {
+    name: "LanceBm25TokenizerProfile"
+    value { name: "LANCE_BM25_TOKENIZER_PROFILE_UNSPECIFIED" number: 0 }
+    value { name: "LANCE_BM25_TOKENIZER_PROFILE_SIMPLE_ENGLISH_15" number: 1 }
+  }
+  options { java_package: "org.pangrova.protocol.v2" java_multiple_files: true }
+  syntax: "proto3"
+}
+file {
+  name: "pangrova/protocol/v2/lance_official_index.proto"
+  package: "pangrova.protocol.v2"
+  dependency: "pangrova/protocol/v2/common.proto"
+  dependency: "pangrova/protocol/v2/connector.proto"
+  dependency: "pangrova/protocol/v2/task.proto"
+  dependency: "pangrova/protocol/v2/lance_official_search.proto"
+  message_type {
+    name: "LanceOfficialIndexPrepareRequest"
+    field { name: "catalog" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CatalogExecutionBinding" json_name: "catalog" }
+    field { name: "security" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.SecurityContext" json_name: "security" }
+    field { name: "execution_id" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "executionId" }
+    field { name: "execution_owner" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExecutionOwnerIdentity" json_name: "executionOwner" }
+    field { name: "control_epoch" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "controlEpoch" }
+    field { name: "deadline_epoch_ms" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "deadlineEpochMs" }
+    field { name: "accepted_source" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.AcceptedSourceSnapshotRef" json_name: "acceptedSource" }
+    field { name: "exact_receipts" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LancePartitionReadReceipts" json_name: "exactReceipts" }
+    field { name: "proposal_fingerprint" number: 9 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "proposalFingerprint" }
+    field { name: "index_uuid" number: 10 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "indexUuid" }
+    field { name: "transaction_uuid" number: 11 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "transactionUuid" }
+    field { name: "timestamp_epoch_nanos" number: 12 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "timestampEpochNanos" }
+    field { name: "stable_field_id" number: 13 label: LABEL_OPTIONAL type: TYPE_INT32 json_name: "stableFieldId" }
+    field { name: "field_name" number: 14 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "fieldName" }
+    field { name: "index_name" number: 15 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "indexName" }
+    field { name: "spec" number: 16 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceOfficialIndexSpec" json_name: "spec" }
+    field { name: "source_read_budget_bytes" number: 17 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "sourceReadBudgetBytes" }
+    field { name: "index_write_budget_bytes" number: 18 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "indexWriteBudgetBytes" }
+    field { name: "maximum_index_members" number: 19 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "maximumIndexMembers" }
+    field { name: "metadata_budget_bytes" number: 20 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "metadataBudgetBytes" }
+    field { name: "target_worker_id" number: 21 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "targetWorkerId" }
+    field { name: "target_worker" number: 22 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.WorkerExecutionIdentity" json_name: "targetWorker" }
+    field { name: "expected_rows" number: 23 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "expectedRows" }
+  }
+  message_type {
+    name: "LanceOfficialIndexMemberFact"
+    field { name: "relative_path" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "relativePath" }
+    field { name: "size_bytes" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "sizeBytes" }
+    field { name: "content_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "contentSha256" }
+  }
+  message_type {
+    name: "LanceOfficialIndexPrepareResult"
+    field { name: "proposal_fingerprint" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "proposalFingerprint" }
+    field { name: "prepare_request_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "prepareRequestSha256" }
+    field { name: "index_uuid" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "indexUuid" }
+    field { name: "transaction_uuid" number: 4 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "transactionUuid" }
+    field { name: "stable_field_id" number: 5 label: LABEL_OPTIONAL type: TYPE_INT32 json_name: "stableFieldId" }
+    field { name: "indexed_rows" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "indexedRows" }
+    field { name: "manifest_bytes" number: 7 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "manifestBytes" }
+    field { name: "manifest_sha256" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "manifestSha256" }
+    field { name: "transaction_bytes" number: 9 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "transactionBytes" }
+    field { name: "transaction_sha256" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "transactionSha256" }
+    field { name: "index_members" number: 11 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceOfficialIndexMemberFact" json_name: "indexMembers" }
+    field { name: "sdk_joined" number: 12 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "sdkJoined" }
+    field { name: "spec" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceOfficialIndexSpec" json_name: "spec" }
+    field { name: "index_details_sha256" number: 14 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "indexDetailsSha256" }
+  }
+  message_type {
+    name: "LanceOfficialIndexMemberPutRequest"
+    field { name: "original" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceOfficialIndexPrepareRequest" json_name: "original" }
+    field { name: "prepare_response_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "prepareResponseSha256" }
+    field { name: "reservation_id" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "reservationId" }
+    field { name: "ordinal" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "ordinal" }
+    field { name: "member" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceOfficialIndexMemberFact" json_name: "member" }
+    field { name: "execution_owner" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExecutionOwnerIdentity" json_name: "executionOwner" }
+    field { name: "control_epoch" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "controlEpoch" }
+    field { name: "deadline_epoch_ms" number: 8 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "deadlineEpochMs" }
+    field { name: "acknowledged_revision" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExactObjectRevisionRef" json_name: "acknowledgedRevision" }
+  }
+  message_type {
+    name: "LanceOfficialIndexMemberPutResult"
+    field { name: "proposal_fingerprint" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "proposalFingerprint" }
+    field { name: "prepare_response_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "prepareResponseSha256" }
+    field { name: "reservation_id" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "reservationId" }
+    field { name: "ordinal" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "ordinal" }
+    field { name: "revision" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExactObjectRevisionRef" json_name: "revision" }
+    field { name: "content_sha256" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "contentSha256" }
+    field { name: "sdk_joined" number: 7 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "sdkJoined" }
+  }
+  message_type {
+    name: "LanceOfficialIndexObserveRequest"
+    field { name: "original" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceOfficialIndexPrepareRequest" json_name: "original" }
+    field { name: "prepare_response_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "prepareResponseSha256" }
+    field { name: "manifest" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "manifest" }
+    field { name: "transaction" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "transaction" }
+    field { name: "index_members" number: 5 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "indexMembers" }
+    field { name: "execution_owner" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExecutionOwnerIdentity" json_name: "executionOwner" }
+    field { name: "control_epoch" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "controlEpoch" }
+    field { name: "deadline_epoch_ms" number: 8 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "deadlineEpochMs" }
+    field { name: "observer_worker_id" number: 9 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "observerWorkerId" }
+    field { name: "observer_worker" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.WorkerExecutionIdentity" json_name: "observerWorker" }
+    field { name: "object_read_budget_bytes" number: 11 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "objectReadBudgetBytes" }
+  }
+  message_type {
+    name: "LanceOfficialIndexObserveResult"
+    field { name: "proposal_fingerprint" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "proposalFingerprint" }
+    field { name: "observe_request_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "observeRequestSha256" }
+    field { name: "prepare_response_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "prepareResponseSha256" }
+    field { name: "index_uuid" number: 4 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "indexUuid" }
+    field { name: "transaction_uuid" number: 5 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "transactionUuid" }
+    field { name: "stable_field_id" number: 6 label: LABEL_OPTIONAL type: TYPE_INT32 json_name: "stableFieldId" }
+    field { name: "field_name" number: 7 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "fieldName" }
+    field { name: "index_name" number: 8 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "indexName" }
+    field { name: "spec" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceOfficialIndexSpec" json_name: "spec" }
+    field { name: "indexed_rows" number: 10 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "indexedRows" }
+    field { name: "complete_coverage" number: 11 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "completeCoverage" }
+    field { name: "manifest_sha256" number: 12 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "manifestSha256" }
+    field { name: "transaction_sha256" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "transactionSha256" }
+    field { name: "original_data_members" number: 14 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "originalDataMembers" }
+    field { name: "index_members" number: 15 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "indexMembers" }
+    field { name: "complete_membership_sha256" number: 16 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "completeMembershipSha256" }
+    field { name: "sdk_joined" number: 17 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "sdkJoined" }
+    field { name: "index_details_sha256" number: 18 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "indexDetailsSha256" }
+  }
+  message_type {
+    name: "LanceOfficialIndexRetireRequest"
+    field { name: "observation" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceOfficialIndexObserveRequest" json_name: "observation" }
+    field { name: "observed" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceOfficialIndexObserveResult" json_name: "observed" }
+    field { name: "observation_response_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "observationResponseSha256" }
+    field { name: "execution_owner" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExecutionOwnerIdentity" json_name: "executionOwner" }
+    field { name: "control_epoch" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "controlEpoch" }
+    field { name: "deadline_epoch_ms" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "deadlineEpochMs" }
+  }
+  message_type {
+    name: "LanceOfficialIndexRetireResult"
+    field { name: "proposal_fingerprint" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "proposalFingerprint" }
+    field { name: "prepare_response_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "prepareResponseSha256" }
+    field { name: "observation_response_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "observationResponseSha256" }
+    field { name: "sdk_retired" number: 4 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "sdkRetired" }
+  }
+  options { java_package: "org.pangrova.protocol.v2" java_multiple_files: true }
+  syntax: "proto3"
+}
+file {
   name: "pangrova/protocol/v2/lance_realtime_control.proto"
   package: "pangrova.protocol.v2"
   dependency: "pangrova/protocol/v2/common.proto"
@@ -4556,6 +4735,8 @@ file {
   dependency: "pangrova/protocol/v2/execution_binding.proto"
   dependency: "pangrova/protocol/v2/index.proto"
   dependency: "pangrova/protocol/v2/lance_index.proto"
+  dependency: "pangrova/protocol/v2/lance_official_index.proto"
+  dependency: "pangrova/protocol/v2/lance_official_search.proto"
   dependency: "pangrova/protocol/v2/lance_realtime.proto"
   dependency: "pangrova/protocol/v2/lance_realtime_control.proto"
   dependency: "pangrova/protocol/v2/model.proto"
@@ -4600,6 +4781,8 @@ file {
   public_dependency: 15
   public_dependency: 16
   public_dependency: 17
+  public_dependency: 18
+  public_dependency: 19
   syntax: "proto3"
 }
 file {
@@ -5496,6 +5679,11 @@ file {
     value { name: "RUNTIME_COMMAND_TYPE_DRAIN_LANCE_SCALAR_INDEX_LOCAL" number: 46 }
     value { name: "RUNTIME_COMMAND_TYPE_LANCE_SCALAR_INDEX_READ_PLAN" number: 47 }
     value { name: "RUNTIME_COMMAND_TYPE_LANCE_EXTERNAL_MANIFEST_OBSERVE" number: 48 }
+    value { name: "RUNTIME_COMMAND_TYPE_PREPARE_LANCE_OFFICIAL_INDEX" number: 51 }
+    value { name: "RUNTIME_COMMAND_TYPE_OBSERVE_LANCE_OFFICIAL_INDEX" number: 52 }
+    value { name: "RUNTIME_COMMAND_TYPE_PUT_LANCE_OFFICIAL_INDEX_MEMBER" number: 53 }
+    value { name: "RUNTIME_COMMAND_TYPE_RETIRE_LANCE_OFFICIAL_INDEX" number: 54 }
+    value { name: "RUNTIME_COMMAND_TYPE_DRAIN_LANCE_OFFICIAL_INDEX_LOCAL" number: 56 }
   }
   enum_type {
     name: "ExecutorCreationState"

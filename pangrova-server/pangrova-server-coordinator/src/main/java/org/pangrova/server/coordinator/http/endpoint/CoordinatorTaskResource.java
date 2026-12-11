@@ -20,6 +20,8 @@ import jakarta.ws.rs.core.Context;
 import jakarta.ws.rs.core.Response;
 import org.pangrova.coordinator.query.task.TaskStatusReceiver;
 import org.pangrova.coordinator.query.task.write.OrdinaryFileCustodyExchange;
+import org.pangrova.protocol.catalog.LanceOfficialIndexCommandProof;
+import org.pangrova.protocol.catalog.LanceOfficialIndexEvidence;
 import org.pangrova.protocol.catalog.LanceScalarIndexCommandProof;
 import org.pangrova.protocol.catalog.LanceScalarIndexEvidence;
 import org.pangrova.protocol.v2.RuntimeCommand;
@@ -147,6 +149,26 @@ public final class CoordinatorTaskResource {
             return exchange.proveScalarIndex(selected, original).toByteArray();
         }
 
+        /** Only the actual enrolled certificate may reopen an already issued official index SDK command. */
+        public byte[] proveOfficialIndex(X509Certificate peer, InputStream body) throws IOException {
+            if (!(verifiedPeers instanceof RegisteredWorkerCertificates registered)) {
+                throw new jakarta.ws.rs.ForbiddenException();
+            }
+            var identity = registered.registration(Objects.requireNonNull(peer))
+                    .orElseThrow(jakarta.ws.rs.ForbiddenException::new);
+            var payload = body.readNBytes(LanceOfficialIndexCommandProof.MAX_BODY_BYTES + 1);
+            if (payload.length > LanceOfficialIndexCommandProof.MAX_BODY_BYTES) {
+                throw new jakarta.ws.rs.WebApplicationException(Response.Status.REQUEST_ENTITY_TOO_LARGE);
+            }
+            var original = RuntimeCommand.parseFrom(payload);
+            if (!java.security.MessageDigest.isEqual(payload, original.toByteArray())) {
+                throw new IllegalArgumentException("Official index proof requires canonical command bytes");
+            }
+            var selected = new LanceOfficialIndexEvidence.Worker(identity.workerId(),
+                    identity.admissionDomainId(), identity.incarnationId());
+            return exchange.proveOfficialIndex(selected, original).toByteArray();
+        }
+
         /** The same trusted registered private mTLS port confirms only original event control. */
         public byte[] proveRealtimeEvent(X509Certificate peer, InputStream body) throws IOException {
             if (!(verifiedPeers instanceof RegisteredWorkerCertificates registered)) {
@@ -272,6 +294,28 @@ public final class CoordinatorTaskResource {
         }
         try {
             var reply = custody.orElseThrow().proveScalarIndex(chain[0], body);
+            return Response.ok(reply, TaskStatusWire.MEDIA_TYPE).build();
+        } catch (InvalidProtocolBufferException | IllegalArgumentException malformed) {
+            return Response.status(Response.Status.BAD_REQUEST).build();
+        } catch (SecurityException denied) {
+            return Response.status(Response.Status.FORBIDDEN).build();
+        } catch (IllegalStateException unavailable) {
+            return Response.status(Response.Status.CONFLICT).build();
+        }
+    }
+
+    @POST
+    @Path("/official-index/proof")
+    public Response officialIndexProof(InputStream body, @Context ContainerRequestContext context,
+            @Context HttpServletRequest transport) throws IOException {
+        AuthenticationFilter.requireInternalServiceIdentity(context);
+        if (custody.isEmpty()) return Response.status(Response.Status.SERVICE_UNAVAILABLE).build();
+        if (!transport.isSecure() || !(transport.getAttribute("jakarta.servlet.request.X509Certificate")
+                instanceof X509Certificate[] chain) || chain.length == 0) {
+            return Response.status(Response.Status.FORBIDDEN).build();
+        }
+        try {
+            var reply = custody.orElseThrow().proveOfficialIndex(chain[0], body);
             return Response.ok(reply, TaskStatusWire.MEDIA_TYPE).build();
         } catch (InvalidProtocolBufferException | IllegalArgumentException malformed) {
             return Response.status(Response.Status.BAD_REQUEST).build();

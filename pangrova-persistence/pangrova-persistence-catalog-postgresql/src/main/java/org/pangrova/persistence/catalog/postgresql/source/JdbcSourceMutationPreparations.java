@@ -2,8 +2,11 @@ package org.pangrova.persistence.catalog.postgresql.source;
 
 import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.protocol.catalog.LanceScalarIndexAuthority;
+import org.pangrova.protocol.catalog.LanceOfficialIndexAuthority;
 import org.pangrova.protocol.catalog.LanceScalarIndexEvidence;
+import org.pangrova.protocol.catalog.LanceOfficialIndexEvidence;
 import org.pangrova.protocol.catalog.LanceScalarIndexProposal;
+import org.pangrova.protocol.catalog.LanceOfficialIndexProposal;
 import org.pangrova.connector.api.metadata.SourceRowDeletionIntent;
 import org.pangrova.connector.api.metadata.SourceSchemaEvolutionIntent;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
@@ -46,6 +49,12 @@ final class JdbcSourceMutationPreparations {
     }
 
     static void insertIndex(Connection connection, LanceScalarIndexEvidence.Request request,
+            SourcePrepareInvocation invocation, byte[] scope) throws SQLException {
+        insert(connection, request.reservation(), invocation, request.proposal().principal(), scope, request.bytes(),
+                request.proposal().transactionId().toString(), request.timestampNanos());
+    }
+
+    static void insertIndex(Connection connection, LanceOfficialIndexEvidence.Request request,
             SourcePrepareInvocation invocation, byte[] scope) throws SQLException {
         insert(connection, request.reservation(), invocation, request.proposal().principal(), scope, request.bytes(),
                 request.proposal().transactionId().toString(), request.timestampNanos());
@@ -106,6 +115,14 @@ final class JdbcSourceMutationPreparations {
         @Override public byte[] authorizationScope() { return authorizationScope.clone(); }
     }
 
+    record OfficialIndexStored(LanceOfficialIndexAuthority.Issued issued, byte[] authorizationScope) {
+        OfficialIndexStored {
+            authorizationScope = authorizationScope.clone();
+        }
+
+        @Override public byte[] authorizationScope() { return authorizationScope.clone(); }
+    }
+
     static Optional<IndexStored> readIndex(Connection connection, LanceScalarIndexProposal proposal)
             throws SQLException {
         var wire = readWire(connection, proposal.reservation());
@@ -123,6 +140,26 @@ final class JdbcSourceMutationPreparations {
                     joined.orElseThrow().digest());
         }
         return Optional.of(new IndexStored(new LanceScalarIndexAuthority.Issued(
+                request, original.invocation(), joined, false), original.authorizationScope()));
+    }
+
+    static Optional<OfficialIndexStored> readIndex(Connection connection, LanceOfficialIndexProposal proposal)
+            throws SQLException {
+        var wire = readWire(connection, proposal.reservation());
+        if (wire.isEmpty()) return Optional.empty();
+        var original = wire.orElseThrow();
+        if (!"CREATE_OFFICIAL_INDEX".equals(original.operation())
+                || !proposal.principal().equals(original.principal())) {
+            throw new IllegalArgumentException("Expected original official index mutation");
+        }
+        var request = LanceOfficialIndexEvidence.reopenRequest(proposal, original.request());
+        var joined = Optional.ofNullable(original.response())
+                .map(bytes -> LanceOfficialIndexEvidence.reopenPrepared(request, bytes));
+        if (joined.isPresent()) {
+            JdbcSourcePreparationInvocations.requireJoinedResponse(connection, original.invocation(),
+                    joined.orElseThrow().digest());
+        }
+        return Optional.of(new OfficialIndexStored(new LanceOfficialIndexAuthority.Issued(
                 request, original.invocation(), joined, false), original.authorizationScope()));
     }
 
@@ -174,6 +211,11 @@ final class JdbcSourceMutationPreparations {
         join(connection, original.request().reservation(), original.invocation(), actual.bytes(), actual.digest());
     }
 
+    static void joinIndex(Connection connection, LanceOfficialIndexAuthority.Issued original,
+            LanceOfficialIndexEvidence.Prepared actual) throws SQLException {
+        join(connection, original.request().reservation(), original.invocation(), actual.bytes(), actual.digest());
+    }
+
     private static void join(Connection connection, SourcePublicationReservation reservation,
             SourcePrepareInvocation invocation, byte[] response, byte[] digest) throws SQLException {
         JdbcSourcePreparationInvocations.acknowledge(connection, reservation, invocation, digest);
@@ -194,12 +236,23 @@ final class JdbcSourceMutationPreparations {
 
     static boolean hasIndexObservation(Connection connection, LanceScalarIndexAuthority.Issued issued)
             throws SQLException {
+        return hasIndexObservation(connection, issued.request().reservation(), issued.invocation());
+    }
+
+    static boolean hasIndexObservation(Connection connection, LanceOfficialIndexAuthority.Issued issued)
+            throws SQLException {
+        return hasIndexObservation(connection, issued.request().reservation(), issued.invocation());
+    }
+
+    private static boolean hasIndexObservation(Connection connection, SourcePublicationReservation reservation,
+            SourcePrepareInvocation invocation)
+            throws SQLException {
         try (var query = connection.prepareStatement("""
                 SELECT index_observation_invocation_id FROM managed_source_mutation_preparations
                 WHERE fingerprint=? AND invocation_id=?
                 """)) {
-            query.setString(1, issued.request().reservation().fingerprint());
-            query.setString(2, issued.invocation().invocationId());
+            query.setString(1, reservation.fingerprint());
+            query.setString(2, invocation.invocationId());
             try (var row = query.executeQuery()) {
                 if (!row.next()) throw new IllegalStateException("Original index preparation is absent");
                 return row.getString(1) != null;
@@ -207,9 +260,53 @@ final class JdbcSourceMutationPreparations {
         }
     }
 
+    private record ObservationWire(SourcePrepareInvocation invocation, byte[] request, byte[] response) {
+        ObservationWire {
+            request = request.clone();
+            response = response == null ? null : response.clone();
+        }
+
+        @Override public byte[] request() { return request.clone(); }
+        @Override public byte[] response() { return response == null ? null : response.clone(); }
+    }
+
     static Optional<LanceScalarIndexAuthority.ObservationIssued> readIndexObservation(Connection connection,
             LanceScalarIndexAuthority.Issued issued, LanceScalarIndexEvidence.Verified verified) throws SQLException {
-        var reservation = issued.request().reservation();
+        var wire = readIndexObservation(connection, issued.request().reservation(), issued.invocation());
+        if (wire.isEmpty()) return Optional.empty();
+        var original = wire.orElseThrow();
+        var request = LanceScalarIndexEvidence.reopenObserve(issued.joined().orElseThrow(), verified,
+                original.request());
+        var response = Optional.ofNullable(original.response())
+                .map(bytes -> LanceScalarIndexEvidence.reopenObserved(request, bytes));
+        if (response.isPresent()) {
+            JdbcSourcePreparationInvocations.requireJoinedResponse(connection, original.invocation(),
+                    response.orElseThrow().digest());
+        }
+        return Optional.of(new LanceScalarIndexAuthority.ObservationIssued(request, original.invocation(), response,
+                false));
+    }
+
+    static Optional<LanceOfficialIndexAuthority.ObservationIssued> readIndexObservation(Connection connection,
+            LanceOfficialIndexAuthority.Issued issued, LanceOfficialIndexEvidence.Verified verified)
+            throws SQLException {
+        var wire = readIndexObservation(connection, issued.request().reservation(), issued.invocation());
+        if (wire.isEmpty()) return Optional.empty();
+        var original = wire.orElseThrow();
+        var request = LanceOfficialIndexEvidence.reopenObserve(issued.joined().orElseThrow(), verified,
+                original.request());
+        var response = Optional.ofNullable(original.response())
+                .map(bytes -> LanceOfficialIndexEvidence.reopenObserved(request, bytes));
+        if (response.isPresent()) {
+            JdbcSourcePreparationInvocations.requireJoinedResponse(connection, original.invocation(),
+                    response.orElseThrow().digest());
+        }
+        return Optional.of(new LanceOfficialIndexAuthority.ObservationIssued(request, original.invocation(), response,
+                false));
+    }
+
+    private static Optional<ObservationWire> readIndexObservation(Connection connection,
+            SourcePublicationReservation reservation, SourcePrepareInvocation issued) throws SQLException {
         try (var query = connection.prepareStatement("""
                 SELECT m.index_observation_invocation_id, m.index_observation_request,
                     m.index_observation_response,i.worker_endpoint,i.request_sha256
@@ -219,41 +316,44 @@ final class JdbcSourceMutationPreparations {
                 """)) {
             query.setString(1, reservation.executionId());
             query.setString(2, reservation.fingerprint());
-            query.setString(3, issued.invocation().invocationId());
+            query.setString(3, issued.invocationId());
             try (var row = query.executeQuery()) {
                 if (!row.next()) return Optional.empty();
-                var request = LanceScalarIndexEvidence.reopenObserve(issued.joined().orElseThrow(), verified,
-                        row.getBytes("index_observation_request"));
                 var invocation = new SourcePrepareInvocation(reservation.executionId(), reservation.fingerprint(),
                         row.getString("index_observation_invocation_id"), 1, reservation.manifestRelativePath(),
                         row.getString("worker_endpoint"), row.getBytes("request_sha256"));
-                var response = Optional.ofNullable(row.getBytes("index_observation_response"))
-                        .map(bytes -> LanceScalarIndexEvidence.reopenObserved(request, bytes));
-                if (response.isPresent()) {
-                    JdbcSourcePreparationInvocations.requireJoinedResponse(connection, invocation,
-                            response.orElseThrow().digest());
-                }
-                return Optional.of(new LanceScalarIndexAuthority.ObservationIssued(request, invocation, response,
-                        false));
+                return Optional.of(new ObservationWire(invocation, row.getBytes("index_observation_request"),
+                        row.getBytes("index_observation_response")));
             }
         }
     }
 
     static void issueIndexObservation(Connection connection, LanceScalarIndexAuthority.Issued issued,
             LanceScalarIndexAuthority.ObservationIssued observation) throws SQLException {
-        var reservation = issued.request().reservation();
+        issueIndexObservation(connection, issued.request().reservation(), issued.invocation(), observation.invocation(),
+                observation.request().bytes());
+    }
+
+    static void issueIndexObservation(Connection connection, LanceOfficialIndexAuthority.Issued issued,
+            LanceOfficialIndexAuthority.ObservationIssued observation) throws SQLException {
+        issueIndexObservation(connection, issued.request().reservation(), issued.invocation(), observation.invocation(),
+                observation.request().bytes());
+    }
+
+    private static void issueIndexObservation(Connection connection, SourcePublicationReservation reservation,
+            SourcePrepareInvocation issued, SourcePrepareInvocation observation, byte[] request) throws SQLException {
         try (var update = connection.prepareStatement("""
                 UPDATE managed_source_mutation_preparations
                 SET index_observation_invocation_id=?,index_observation_request=?
                 WHERE execution_id=? AND fingerprint=? AND invocation_id=? AND index_observation_invocation_id IS NULL
                 """)) {
-            update.setString(1, observation.invocation().invocationId());
-            update.setBytes(2, observation.request().bytes());
+            update.setString(1, observation.invocationId());
+            update.setBytes(2, request);
             update.setString(3, reservation.executionId());
             update.setString(4, reservation.fingerprint());
-            update.setString(5, issued.invocation().invocationId());
+            update.setString(5, issued.invocationId());
             if (update.executeUpdate() != 1) {
-                throw new IllegalStateException("Original scalar index observation was not issued");
+                throw new IllegalStateException("Original index observation was not issued");
             }
         }
     }
@@ -261,21 +361,34 @@ final class JdbcSourceMutationPreparations {
     static void joinIndexObservation(Connection connection, LanceScalarIndexAuthority.Issued issued,
             LanceScalarIndexAuthority.ObservationIssued observation, LanceScalarIndexEvidence.Observed actual)
             throws SQLException {
-        var reservation = issued.request().reservation();
-        JdbcSourcePreparationInvocations.acknowledge(connection, reservation, observation.invocation(),
-                actual.digest());
+        joinIndexObservation(connection, issued.request().reservation(), issued.invocation(), observation.invocation(),
+                actual.bytes(), actual.digest());
+    }
+
+    static void joinIndexObservation(Connection connection, LanceOfficialIndexAuthority.Issued issued,
+            LanceOfficialIndexAuthority.ObservationIssued observation, LanceOfficialIndexEvidence.Observed actual)
+            throws SQLException {
+        joinIndexObservation(connection, issued.request().reservation(), issued.invocation(), observation.invocation(),
+                actual.bytes(), actual.digest());
+    }
+
+    private static void joinIndexObservation(Connection connection, SourcePublicationReservation reservation,
+            SourcePrepareInvocation issued, SourcePrepareInvocation observation, byte[] response, byte[] digest)
+            throws SQLException {
+        JdbcSourcePreparationInvocations.acknowledge(connection, reservation, observation,
+                digest);
         try (var update = connection.prepareStatement("""
                 UPDATE managed_source_mutation_preparations SET index_observation_response=?
                 WHERE execution_id=? AND fingerprint=? AND invocation_id=? AND index_observation_invocation_id=?
                     AND index_observation_response IS NULL
                 """)) {
-            update.setBytes(1, actual.bytes());
+            update.setBytes(1, response);
             update.setString(2, reservation.executionId());
             update.setString(3, reservation.fingerprint());
-            update.setString(4, issued.invocation().invocationId());
-            update.setString(5, observation.invocation().invocationId());
+            update.setString(4, issued.invocationId());
+            update.setString(5, observation.invocationId());
             if (update.executeUpdate() != 1) {
-                throw new IllegalStateException("Original scalar index observation was not joined");
+                throw new IllegalStateException("Original index observation was not joined");
             }
         }
     }
@@ -328,6 +441,12 @@ final class JdbcSourceMutationPreparations {
     }
 
     static void retainIndexTransaction(Connection connection, LanceScalarIndexAuthority.Issued issued,
+            ExactReceipt receipt) throws SQLException {
+        retainTransaction(connection, issued.request().reservation(), issued.invocation(),
+                issued.request().proposal().transactionRelativePath(), receipt);
+    }
+
+    static void retainIndexTransaction(Connection connection, LanceOfficialIndexAuthority.Issued issued,
             ExactReceipt receipt) throws SQLException {
         retainTransaction(connection, issued.request().reservation(), issued.invocation(),
                 issued.request().proposal().transactionRelativePath(), receipt);

@@ -32,6 +32,15 @@ import org.pangrova.protocol.catalog.SourceRowDeletionAuthority;
 import org.pangrova.connector.api.metadata.SourceRowDeletionIntent;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.LanceScalarIndexProposal;
+import org.pangrova.protocol.catalog.LanceOfficialIndexProposal;
+import org.pangrova.protocol.catalog.LanceOfficialIndexEvidence;
+import org.pangrova.protocol.catalog.LanceOfficialIndexAuthority;
+import org.pangrova.connector.api.metadata.SourceOfficialIndexIntent;
+import org.pangrova.protocol.v2.LanceOfficialIndexSpec;
+import org.pangrova.protocol.v2.LanceOfficialIndexRowDomain;
+import org.pangrova.protocol.v2.LanceIvfFlatL2Spec;
+import org.pangrova.protocol.v2.LanceUtf8Bm25Spec;
+import org.pangrova.protocol.v2.LanceBm25TokenizerProfile;
 import org.pangrova.protocol.catalog.LanceScalarIndexEvidence;
 import org.pangrova.protocol.catalog.LanceScalarIndexAuthority;
 import org.pangrova.connector.api.metadata.SourceScalarIndexIntent;
@@ -224,6 +233,13 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     private final Optional<ManagedSourceMutationStorage> mutationStorage;
     private final Optional<OrdinaryPublicationStorage> ordinaryStorage;
     private final Optional<WorkerRealtimeEventPublisher> realtimeEvents;
+    private final Optional<OfficialIndexWorkerQualification> officialIndexQualification;
+
+    /** The original private installation must qualify each registered process for this exact SDK profile. */
+    interface OfficialIndexWorkerQualification {
+        boolean qualifies(WorkerInfo worker, SourceOfficialIndexIntent.Specification specification,
+                boolean independentObserver);
+    }
 
     /** Pins the unresolved catalog deployment; the Worker resolves credentials locally. */
     public WorkerNativeDatasetControl(CatalogDescriptor catalog, Dependencies dependencies,
@@ -263,6 +279,26 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             Optional<ManagedSourceMutationStorage> mutationStorage,
             Optional<OrdinaryPublicationStorage> ordinaryStorage,
             Optional<WorkerRealtimeEventPublisher> realtimeEvents) {
+        this(catalog, dependencies, client, sourceCatalog, mutationStorage, ordinaryStorage,
+                realtimeEvents, Optional.empty());
+    }
+
+    /** Only an already-qualified same-version deployment may explicitly install this private role. */
+    WorkerNativeDatasetControl(CatalogDescriptor catalog, Dependencies dependencies,
+            NativeDatasetControlClient client, ManagedSourceCatalog sourceCatalog,
+            org.pangrova.security.api.secret.SecretResolver secrets,
+            Optional<WorkerRealtimeEventPublisher> realtimeEvents, OfficialIndexWorkerQualification qualification) {
+        this(catalog, dependencies, client, sourceCatalog, Optional.of(new ManagedSourceMutationStorage(secrets)),
+                Optional.of(new OrdinaryPublicationStorage(secrets)), realtimeEvents, Optional.of(qualification));
+    }
+
+    private WorkerNativeDatasetControl(CatalogDescriptor catalog, Dependencies dependencies,
+            NativeDatasetControlClient client, ManagedSourceCatalog sourceCatalog,
+            Optional<ManagedSourceMutationStorage> mutationStorage,
+            Optional<OrdinaryPublicationStorage> ordinaryStorage,
+            Optional<WorkerRealtimeEventPublisher> realtimeEvents,
+            Optional<OfficialIndexWorkerQualification> officialIndexQualification) {
+        this.officialIndexQualification = Objects.requireNonNull(officialIndexQualification);
         this.realtimeEvents = Objects.requireNonNull(realtimeEvents);
         this.catalog = Objects.requireNonNull(catalog);
         this.dependencies = Objects.requireNonNull(dependencies);
@@ -1449,6 +1485,130 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         var identity = worker.workerExecutionIdentity();
         return new ScalarIndexDispatcher.Target(workerEndpoint(worker),
                 new LanceScalarIndexEvidence.Worker(worker.workerId(),
+                        identity.admissionDomainId(), identity.incarnationId()));
+    }
+
+    @Override
+    public SourceSnapshot publishOfficialIndex(ConnectorSession session,
+            SourceOfficialIndexIntent intent, byte[] originalAuthorizationScope) {
+        var qualification = officialIndexQualification.orElseThrow(() ->
+                new UnsupportedOperationException("Official index release is not qualified"));
+        var query = session.getQueryAuthority().orElseThrow();
+        try (var ignored = query.enterOperation()) {
+            var principal = security(session);
+            if (query.isClosed() || !query.queryId().equals(intent.executionId())
+                    || !principal.getTenantId().equals(intent.base().table().key().tenant())) {
+                throw new IllegalArgumentException("Official index differs from the original admitted query");
+            }
+            if (!(sourceCatalog instanceof LanceOfficialIndexAuthority authority)) {
+                throw new IllegalStateException("Original official index publication authority is unavailable");
+            }
+            var sources = readReceiptAuthority.orElseThrow();
+            var proposal = officialIndexProposal(intent, principal.getPrincipal(), sources);
+            var existing = authority.reopenIndex(proposal);
+            LanceOfficialIndexAuthority.Issued issued;
+            if (existing.isPresent()) {
+                issued = existing.orElseThrow();
+                if (!principal.equals(issued.request().wire().getSecurity())) {
+                    throw new IllegalArgumentException("Official index retry differs from its original principal");
+                }
+            } else {
+                var selected = selectOfficialIndexWorker(
+                        qualification, intent.specification(), false, Optional.empty());
+                var lease = mutationLease(query, intent.executionId());
+                var now = java.time.Instant.now();
+                long timestamp = Math.addExact(Math.multiplyExact(now.getEpochSecond(), NANOS_PER_SECOND),
+                        now.getNano());
+                var request = LanceOfficialIndexEvidence.request(proposal,
+                        catalogBinding(), principal, OfficialIndexDispatcher.evidenceLease(lease),
+                        selected.worker(), timestamp);
+                issued = authority.issueIndex(request, selected.endpoint().toString(), originalAuthorizationScope);
+            }
+            var original = issued.request().worker();
+            return mutationStorage.orElseThrow().execute(catalog, intent.base().reference(),
+                    (accessor, location) -> new OfficialIndexDispatcher(authority, client).complete(issued,
+                            accessor, location, () -> mutationLease(query, intent.executionId()),
+                            worker -> resolveOriginalOfficialIndexWorker(qualification, intent.specification(), worker),
+                            () -> selectOfficialIndexWorker(qualification, intent.specification(), true,
+                                    Optional.of(original)), intent.budget().observerReadBytes()));
+        } catch (java.io.IOException failure) {
+            throw new NativeDatasetControlRpcException("Official index publication or stage retirement is unconfirmed",
+                    failure);
+        }
+    }
+
+    private static LanceOfficialIndexProposal officialIndexProposal(
+            SourceOfficialIndexIntent intent, String principal,
+            SourceExactClosureAuthority sources) {
+        var closure = sources.acceptedExactClosure(intent.base().reference()).orElseThrow(() ->
+                new IllegalStateException("Official index requires its original accepted exact closure"));
+        if (closure.dataObjects() <= 0 || closure.dataObjects() > SourceExactClosureAuthority.MAX_SELECTED_MEMBERS) {
+            throw new IllegalArgumentException("First official index cohort exceeds its original member bound");
+        }
+        var members = new ArrayList<ExactReceipt>();
+        sources.visitAcceptedExactMembers(intent.base().reference(), member -> {
+            if (members.size() >= closure.dataObjects()) {
+                throw new IllegalStateException("Original official index source exceeds its retained seal");
+            }
+            members.add(member);
+        });
+        var budget = intent.budget();
+        return new LanceOfficialIndexProposal(intent.executionId(), principal,
+                intent.base(), intent.target(), closure, members, intent.fieldId(), intent.fieldName(),
+                intent.indexName(), officialIndexSpec(intent.specification()), new LanceOfficialIndexProposal.Budget(
+                        budget.sourceReadBytes(), budget.indexWriteBytes(), budget.maximumIndexMembers(),
+                        budget.metadataBytes()));
+    }
+
+    private static LanceOfficialIndexSpec officialIndexSpec(SourceOfficialIndexIntent.Specification specification) {
+        var builder = LanceOfficialIndexSpec.newBuilder()
+                .setRowDomain(LanceOfficialIndexRowDomain.LANCE_OFFICIAL_INDEX_ROW_DOMAIN_STABLE_ID);
+        if (specification instanceof SourceOfficialIndexIntent.IvfFlatL2 vector) {
+            return builder.setVector(LanceIvfFlatL2Spec.newBuilder().setDimensions(vector.dimensions())).build();
+        }
+        if (specification instanceof SourceOfficialIndexIntent.Utf8Bm25) {
+            return builder.setText(LanceUtf8Bm25Spec.newBuilder().setTokenizerProfile(
+                    LanceBm25TokenizerProfile.LANCE_BM25_TOKENIZER_PROFILE_SIMPLE_ENGLISH_15)).build();
+        }
+        throw new IllegalArgumentException("Unsupported original official index profile");
+    }
+
+    private OfficialIndexDispatcher.Target selectOfficialIndexWorker(OfficialIndexWorkerQualification qualification,
+            SourceOfficialIndexIntent.Specification specification, boolean observer,
+            Optional<LanceOfficialIndexEvidence.Worker> exclude) {
+        return dependencies.workers().get().stream().filter(WorkerNativeDatasetControl::activeOfficialIndexWorker)
+                .filter(worker -> qualification.qualifies(worker, specification, observer))
+                .filter(worker -> exclude.filter(original -> worker.workerId().equals(original.id())
+                        || sameOfficialIndexProcess(worker, original)).isEmpty())
+                .min(Comparator.comparingInt(WorkerInfo::inFlightTaskCount).thenComparing(WorkerInfo::workerId))
+                .map(WorkerNativeDatasetControl::officialIndexTarget)
+                .orElseThrow(NativeDatasetWorkerUnavailableException::new);
+    }
+
+    private OfficialIndexDispatcher.Target resolveOriginalOfficialIndexWorker(
+            OfficialIndexWorkerQualification qualification, SourceOfficialIndexIntent.Specification specification,
+            LanceOfficialIndexEvidence.Worker original) {
+        return dependencies.workers().get().stream().filter(WorkerNativeDatasetControl::activeOfficialIndexWorker)
+                .filter(worker -> qualification.qualifies(worker, specification, false))
+                .filter(worker -> worker.workerId().equals(original.id()) && sameOfficialIndexProcess(worker, original))
+                .findFirst().map(WorkerNativeDatasetControl::officialIndexTarget)
+                .orElseThrow(NativeDatasetWorkerUnavailableException::new);
+    }
+
+    private static boolean activeOfficialIndexWorker(WorkerInfo worker) {
+        return worker.healthState() == HealthState.ACTIVE && worker.workerExecutionIdentity() != null;
+    }
+
+    private static boolean sameOfficialIndexProcess(WorkerInfo worker,
+            LanceOfficialIndexEvidence.Worker original) {
+        return worker.workerExecutionIdentity().admissionDomainId().equals(original.admissionDomainId())
+                && worker.workerExecutionIdentity().incarnationId().equals(original.incarnationId());
+    }
+
+    private static OfficialIndexDispatcher.Target officialIndexTarget(WorkerInfo worker) {
+        var identity = worker.workerExecutionIdentity();
+        return new OfficialIndexDispatcher.Target(workerEndpoint(worker),
+                new LanceOfficialIndexEvidence.Worker(worker.workerId(),
                         identity.admissionDomainId(), identity.incarnationId()));
     }
 

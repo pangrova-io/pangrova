@@ -90,6 +90,15 @@ public interface NativeDatasetControlPlane {
     }
 
     /**
+     * Private originally admitted IVF_FLAT L2 / BM25 publication; separate official qualification
+     * is required and is not inferred from scalar or artifact availability.
+     */
+    default SourceSnapshot publishOfficialIndex(ConnectorSession session, SourceOfficialIndexIntent intent,
+            byte[] originalAuthorizationScope) {
+        throw new UnsupportedOperationException("Published official index is not qualified for this host");
+    }
+
+    /**
      * Private, already admitted exact scalar index operation. This port grants no public index DDL capability;
      * the host must retain the original producer and independent observation evidence before source adoption.
      */

@@ -19,6 +19,7 @@ import org.pangrova.protocol.catalog.NativeRowDeletionObservationCodec.Qualified
 import org.pangrova.protocol.catalog.SourceExactClosureAck;
 import org.pangrova.protocol.catalog.SourceExactClosureAuthority;
 import org.pangrova.protocol.catalog.LanceScalarIndexAuthority;
+import org.pangrova.protocol.catalog.LanceOfficialIndexAuthority;
 
 import java.security.MessageDigest;
 import java.sql.Connection;
@@ -407,43 +408,82 @@ final class JdbcSourceExactClosures {
     static void adoptIndexClosure(Connection connection, LanceScalarIndexAuthority.Issued issued,
             LanceScalarIndexAuthority.ObservationIssued observation, PreparedSourcePublication prepared)
             throws SQLException {
-        requireTransaction(connection);
-        var reservation = issued.request().reservation();
         var proposal = issued.request().proposal();
         var actual = observation.joined().orElseThrow();
-        var joined = issued.joined().orElseThrow();
+        var verified = observation.request().verified();
+        adoptIndexClosure(connection, prepared, new IndexAdoption(issued.request().reservation(),
+                proposal.source().reference(), proposal.closure(), proposal.sourceData(), issued.invocation(),
+                issued.joined().orElseThrow().digest(), observation.invocation(), actual.digest(),
+                verified.manifest(), verified.indexMembers(), actual.members(), actual.membershipSha256()));
+    }
+
+    static void adoptIndexClosure(Connection connection, LanceOfficialIndexAuthority.Issued issued,
+            LanceOfficialIndexAuthority.ObservationIssued observation, PreparedSourcePublication prepared)
+            throws SQLException {
+        var proposal = issued.request().proposal();
+        var actual = observation.joined().orElseThrow();
+        var verified = observation.request().verified();
+        adoptIndexClosure(connection, prepared, new IndexAdoption(issued.request().reservation(),
+                proposal.source().reference(), proposal.closure(), proposal.sourceData(), issued.invocation(),
+                issued.joined().orElseThrow().digest(), observation.invocation(), actual.digest(),
+                verified.manifest(), verified.indexMembers(), actual.members(), actual.membershipSha256()));
+    }
+
+    private record IndexAdoption(SourcePublicationReservation reservation, AcceptedSourceSnapshot base,
+            AcceptedSourceClosure closure, List<ExactReceipt> data, SourcePrepareInvocation preparation,
+            byte[] preparationDigest, SourcePrepareInvocation observation, byte[] observationDigest,
+            ExactReceipt manifest, List<ExactReceipt> index, List<ExactReceipt> members, String membershipDigest) {
+        IndexAdoption {
+            data = List.copyOf(data);
+            index = List.copyOf(index);
+            members = List.copyOf(members);
+            preparationDigest = preparationDigest.clone();
+            observationDigest = observationDigest.clone();
+        }
+
+        @Override public byte[] preparationDigest() { return preparationDigest.clone(); }
+        @Override public byte[] observationDigest() { return observationDigest.clone(); }
+    }
+
+    private static void adoptIndexClosure(Connection connection, PreparedSourcePublication prepared,
+            IndexAdoption evidence) throws SQLException {
+        requireTransaction(connection);
+        var reservation = evidence.reservation();
         String inheritance = requireReservation(connection, prepared.candidate().deployment(), reservation);
-        if (!inheritance.equals(proposal.source().reference().membershipId()) || !enrolled(connection, reservation)) {
+        if (!inheritance.equals(evidence.base().membershipId()) || !enrolled(connection, reservation)) {
             throw new IllegalStateException("Index closure requires the enrolled original exact accepted base");
         }
         JdbcSourceObjectRegistrar.requireHeader(connection, reservation, prepared, true);
-        JdbcSourcePreparationInvocations.requireJoinedResponse(connection, issued.invocation(), joined.digest());
-        JdbcSourcePreparationInvocations.requireJoinedResponse(connection, observation.invocation(), actual.digest());
-        var verified = observation.request().verified();
+        JdbcSourcePreparationInvocations.requireJoinedResponse(connection, evidence.preparation(),
+                evidence.preparationDigest());
+        JdbcSourcePreparationInvocations.requireJoinedResponse(connection, evidence.observation(),
+                evidence.observationDigest());
         var scope = scope(reservation);
-        var members = actual.members();
+        var members = evidence.members();
         var required = members.stream().map(member -> new Required(member.uri(), member.revision().sizeBytes()))
                 .toList();
-        verifyClosure(reservation, required.iterator(), members.iterator(), members.size(), actual.membershipSha256());
+        verifyClosure(reservation, required.iterator(), members.iterator(), members.size(),
+                evidence.membershipDigest());
         // The original closure is resolved independently. Every DATA version is inherited, never rewritten.
-        var selected = proposal.sourceData().stream()
+        var selected = evidence.data().stream()
                 .map(value -> new Required(value.uri(), value.revision().sizeBytes())).toList();
-        var original = selectAcceptedMembers(connection, proposal.source().reference(), selected);
-        if (!original.closure().equals(proposal.closure()) || !original.receipts().equals(proposal.sourceData())) {
+        var original = selectAcceptedMembers(connection, evidence.base(), selected);
+        if (!original.closure().equals(evidence.closure()) || !original.receipts().equals(evidence.data())) {
             throw new IllegalStateException("Index source differs from its original accepted exact DATA closure");
         }
-        if (alreadySealed(connection, reservation.fingerprint(), issued.invocation(), joined.digest())) {
+        if (alreadySealed(connection, reservation.fingerprint(), evidence.preparation(),
+                evidence.preparationDigest())) {
             throw new IllegalStateException("Original index adoption already sealed outside its atomic accept");
         }
         insertOwnedReceipt(connection, reservation.fingerprint(), reservation.manifestRelativePath(),
-                verified.manifest());
-        for (var data : proposal.sourceData()) {
+                evidence.manifest());
+        for (var data : evidence.data()) {
             String path = relativePath(scope.tableRoot(), data);
             String owner = inheritedOwner(connection, reservation, inheritance, path, data);
             if (owner == null) throw new IllegalStateException("Original index DATA cannot create a new receipt");
             insertMember(connection, reservation.fingerprint(), path, owner);
         }
-        for (var index : verified.indexMembers()) {
+        for (var index : evidence.index()) {
             String path = relativePath(scope.tableRoot(), index);
             if (inheritedOwner(connection, reservation, inheritance, path, index) != null) {
                 throw new IllegalStateException("Original newly built index cannot reuse an existing member");
@@ -451,8 +491,8 @@ final class JdbcSourceExactClosures {
             insertOwnedReceipt(connection, reservation.fingerprint(), path, index);
             insertMember(connection, reservation.fingerprint(), path, reservation.fingerprint());
         }
-        insertSeal(connection, reservation, issued.invocation(), joined.digest(), members.size(),
-                actual.membershipSha256(), actual.digest());
+        insertSeal(connection, reservation, evidence.preparation(), evidence.preparationDigest(), members.size(),
+                evidence.membershipDigest(), evidence.observationDigest());
     }
 
     private static void verifyClosure(SourcePublicationReservation reservation, Iterator<Required> selected,

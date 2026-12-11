@@ -27,6 +27,7 @@
 #include "jni/JniEntryPoints.h"
 #include "lance/NativeDatasetControl.h"
 #include "lance/NativeScalarIndexControl.h"
+#include "lance/NativeOfficialIndexControl.h"
 #include "lance/NativeRealtimeEventControl.h"
 #include "command/flight/FlightServerRegistry.h"
 #include "command/resource/NativeResourceDrainControl.h"
@@ -1104,6 +1105,17 @@ std::vector<uint8_t> dispatchParsedCommand(const proto::RuntimeCommand& cmd,
         break;
       }
       resp = lance::NativeScalarIndexControl::execute(cmd, globalVeloxMemoryGovernor());
+      break;
+    case proto::RUNTIME_COMMAND_TYPE_PREPARE_LANCE_OFFICIAL_INDEX:
+    case proto::RUNTIME_COMMAND_TYPE_OBSERVE_LANCE_OFFICIAL_INDEX:
+    case proto::RUNTIME_COMMAND_TYPE_PUT_LANCE_OFFICIAL_INDEX_MEMBER:
+    case proto::RUNTIME_COMMAND_TYPE_RETIRE_LANCE_OFFICIAL_INDEX:
+    case proto::RUNTIME_COMMAND_TYPE_DRAIN_LANCE_OFFICIAL_INDEX_LOCAL:
+      if (executor_handle != 0) {
+        resp = errorResponse("Official index control is not a generic task executor command");
+        break;
+      }
+      resp = lance::NativeOfficialIndexControl::execute(cmd, globalVeloxMemoryGovernor());
       break;
     case proto::RUNTIME_COMMAND_TYPE_REALTIME_EVENT_STORE_OBSERVE:
     case proto::RUNTIME_COMMAND_TYPE_REALTIME_EVENT_PUBLISH:

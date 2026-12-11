@@ -1,0 +1,150 @@
+syntax = "proto3";
+package pangrova.protocol.v2;
+
+option java_package = "org.pangrova.protocol.v2";
+option java_multiple_files = true;
+
+import "pangrova/protocol/v2/common.proto";
+import "pangrova/protocol/v2/connector.proto";
+import "pangrova/protocol/v2/task.proto";
+
+import "pangrova/protocol/v2/lance_official_search.proto";
+
+// Original immutable proposal. Exact receipts contain the complete accepted DATA cohort, not a subset.
+// The actual Worker and owner are fixed before the existing original preparation invocation is issued.
+message LanceOfficialIndexPrepareRequest {
+  CatalogExecutionBinding catalog = 1;
+  SecurityContext security = 2;
+  string execution_id = 3;
+  ExecutionOwnerIdentity execution_owner = 4;
+  uint64 control_epoch = 5;
+  uint64 deadline_epoch_ms = 6;
+  AcceptedSourceSnapshotRef accepted_source = 7;
+  LancePartitionReadReceipts exact_receipts = 8;
+  string proposal_fingerprint = 9;
+  string index_uuid = 10;
+  string transaction_uuid = 11;
+  uint64 timestamp_epoch_nanos = 12;
+  int32 stable_field_id = 13;
+  string field_name = 14;
+  string index_name = 15;
+  LanceOfficialIndexSpec spec = 16;
+  uint64 source_read_budget_bytes = 17;
+  uint64 index_write_budget_bytes = 18;
+  uint32 maximum_index_members = 19;
+  uint64 metadata_budget_bytes = 20;
+  string target_worker_id = 21;
+  WorkerExecutionIdentity target_worker = 22;
+  uint64 expected_rows = 23;
+}
+
+// Actual closed official stage member. This value does not authorize a provider write or carry index bytes.
+message LanceOfficialIndexMemberFact {
+  string relative_path = 1;
+  uint64 size_bytes = 2;
+  Checksum content_sha256 = 3;
+}
+
+// Official execute_uncommitted candidate. The original Worker retains the actual closed INDEX stage;
+// only bounded metadata bodies and member identities leave it. No version is published by this response.
+message LanceOfficialIndexPrepareResult {
+  string proposal_fingerprint = 1;
+  Checksum prepare_request_sha256 = 2;
+  string index_uuid = 3;
+  string transaction_uuid = 4;
+  int32 stable_field_id = 5;
+  uint64 indexed_rows = 6;
+  bytes manifest_bytes = 7;
+  Checksum manifest_sha256 = 8;
+  bytes transaction_bytes = 9;
+  Checksum transaction_sha256 = 10;
+  repeated LanceOfficialIndexMemberFact index_members = 11;
+  bool sdk_joined = 12;
+  LanceOfficialIndexSpec spec = 13;
+  // Domain-framed SHA256 of actual official index details type URL and payload.
+  // The SDK message itself never crosses the format-neutral runtime boundary.
+  Checksum index_details_sha256 = 14;
+}
+
+// One existing V192 original reserved/started member. The Worker transfers only its actual closed member
+// from the same stage. No caller-supplied storage profile, endpoint, key or credential is accepted.
+message LanceOfficialIndexMemberPutRequest {
+  LanceOfficialIndexPrepareRequest original = 1;
+  Checksum prepare_response_sha256 = 2;
+  string reservation_id = 3;
+  uint32 ordinal = 4;
+  LanceOfficialIndexMemberFact member = 5;
+  ExecutionOwnerIdentity execution_owner = 6;
+  uint64 control_epoch = 7;
+  uint64 deadline_epoch_ms = 8;
+  // Present only for an original durably acknowledged provider version. Reopen the same
+  // stage's actual receipt and join state; this branch must never submit a PUT.
+  ExactObjectRevisionRef acknowledged_revision = 9;
+}
+
+message LanceOfficialIndexMemberPutResult {
+  string proposal_fingerprint = 1;
+  Checksum prepare_response_sha256 = 2;
+  string reservation_id = 3;
+  uint32 ordinal = 4;
+  ExactObjectRevisionRef revision = 5;
+  Checksum content_sha256 = 6;
+  bool sdk_joined = 7;
+}
+
+// Independent official observation after each original output's actual version has been read back.
+// The observer independently reopens the candidate and original immutable base; it does not consult latest.
+message LanceOfficialIndexObserveRequest {
+  LanceOfficialIndexPrepareRequest original = 1;
+  Checksum prepare_response_sha256 = 2;
+  LanceReadObjectReceipt manifest = 3;
+  LanceReadObjectReceipt transaction = 4;
+  repeated LanceReadObjectReceipt index_members = 5;
+  ExecutionOwnerIdentity execution_owner = 6;
+  uint64 control_epoch = 7;
+  uint64 deadline_epoch_ms = 8;
+  string observer_worker_id = 9;
+  WorkerExecutionIdentity observer_worker = 10;
+  uint64 object_read_budget_bytes = 11;
+}
+
+message LanceOfficialIndexObserveResult {
+  string proposal_fingerprint = 1;
+  Checksum observe_request_sha256 = 2;
+  Checksum prepare_response_sha256 = 3;
+  string index_uuid = 4;
+  string transaction_uuid = 5;
+  int32 stable_field_id = 6;
+  string field_name = 7;
+  string index_name = 8;
+  LanceOfficialIndexSpec spec = 9;
+  uint64 indexed_rows = 10;
+  bool complete_coverage = 11;
+  Checksum manifest_sha256 = 12;
+  Checksum transaction_sha256 = 13;
+  repeated LanceReadObjectReceipt original_data_members = 14;
+  repeated LanceReadObjectReceipt index_members = 15;
+  Checksum complete_membership_sha256 = 16;
+  bool sdk_joined = 17;
+  Checksum index_details_sha256 = 18;
+}
+
+// Retire only the original local closed SDK stage after the host retained the actual
+// independently joined exact candidate observation and every original physical receipt.
+// This is not an object-store DELETE, a new writer, or a publication command.
+message LanceOfficialIndexRetireRequest {
+  LanceOfficialIndexObserveRequest observation = 1;
+  LanceOfficialIndexObserveResult observed = 2;
+  Checksum observation_response_sha256 = 3;
+  ExecutionOwnerIdentity execution_owner = 4;
+  uint64 control_epoch = 5;
+  uint64 deadline_epoch_ms = 6;
+}
+
+message LanceOfficialIndexRetireResult {
+  string proposal_fingerprint = 1;
+  Checksum prepare_response_sha256 = 2;
+  Checksum observation_response_sha256 = 3;
+  bool sdk_retired = 4;
+}
+

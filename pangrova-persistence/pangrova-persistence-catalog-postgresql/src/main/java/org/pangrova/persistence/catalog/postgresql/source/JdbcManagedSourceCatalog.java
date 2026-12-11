@@ -97,9 +97,13 @@ import org.pangrova.protocol.catalog.LanceOrdinaryPublicationInvocation;
 import org.pangrova.protocol.catalog.LanceOrdinaryPreparationRequest;
 import org.pangrova.protocol.catalog.LanceOrdinaryFinalObjects;
 import org.pangrova.protocol.catalog.LanceScalarIndexAuthority;
+import org.pangrova.protocol.catalog.LanceOfficialIndexAuthority;
 import org.pangrova.protocol.catalog.LanceScalarIndexEvidence;
+import org.pangrova.protocol.catalog.LanceOfficialIndexEvidence;
 import org.pangrova.protocol.catalog.LanceScalarIndexProposal;
+import org.pangrova.protocol.catalog.LanceOfficialIndexProposal;
 import org.pangrova.protocol.catalog.LanceScalarIndexCommandProof;
+import org.pangrova.protocol.catalog.LanceOfficialIndexCommandProof;
 
 /** Sole metadata authority for managed immutable source manifests and their durable write intents. */
 public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, SourceExactClosureAuthority,
@@ -107,7 +111,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         org.pangrova.protocol.catalog.PaimonServingCatalog.Provider,
         org.pangrova.protocol.catalog.PaimonCompactionAuthority.Provider, IcebergCompactionAdmission.Provider,
         LanceCompactionAuthority, LanceCompactionAuthority.Provider, LanceOrdinaryFileAuthority,
-        LanceScalarIndexAuthority {
+        LanceScalarIndexAuthority, LanceOfficialIndexAuthority {
     private static final String HEAD_KEY = "catalog_name=? AND catalog_incarnation=? AND tenant_id=? "
         + "AND schema_name=? AND table_name=?";
     private static final int RESERVATION_GENERATION_PARAMETER = 11;
@@ -1807,6 +1811,380 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     private PreparedSourcePublication registerIndexOutputs(Connection connection,
             SourcePublicationReservation reservation, AcceptedSourceSnapshot reference,
             LanceScalarIndexEvidence.Prepared candidate, long rows) throws SQLException {
+        var objects = candidate.candidate().outputs().stream().map(output ->
+                new SourceObjectPage.ObjectReference(output.relativePath(), output.target().sizeBytes(),
+                        SourceObjectPurpose.SOURCE)).sorted(java.util.Comparator.comparing(
+                                SourceObjectPage.ObjectReference::relativePath)).toList();
+        byte[] inventory = SourceObjectPage.digest(objects);
+        var prepared = new PreparedSourcePublication(reference, rows, objects.size(), inventory,
+                reservation.baseSnapshot().orElseThrow().membershipId());
+        JdbcSourceObjectRegistrar.register(connection, deployment, reservation, prepared,
+                new SourceObjectPage(0, "", objects, inventory, true));
+        return prepared;
+    }
+
+    @Override public void requireIndexCommandProof(LanceOfficialIndexCommandProof proof) {
+        var reference = proof.source();
+        if (!deployment.equals(reference.deployment())) {
+            throw new SecurityException("Official index command belongs to another deployment");
+        }
+        var owner = currentOwner.apply(proof.executionId());
+        transaction(connection -> {
+            AuthorizationTransactionGate.lockPublication(connection);
+            requireExecutionOwner(connection, owner);
+            requireIndexLease(proof.lease(), owner);
+            guard.requireCatalog(connection, reference.tenant());
+            var intent = JdbcSourceMutationIntents.officialIndexTarget(connection, proof.executionId(),
+                    proof.fingerprint(), reference);
+            var target = intent.target();
+            requireStableIncarnation(head(connection, target.key(), true), target);
+            JdbcSourceNamespace.requireCurrent(connection, deployment, reference.datasetUri());
+            JdbcSourceNamespace.requireCurrentScope(connection, deployment, reference.datasetUri(),
+                    reference.exactRevisionScopeSha256());
+            var source = byFingerprint(connection, target, reference.membershipId()).orElseThrow();
+            if (!sameReference(source.reference(), reference)) {
+                throw new IllegalStateException("Official index command differs from its original accepted source");
+            }
+            var inventory = completeCompactionInventory(connection, source.reference());
+            var proposal = new LanceOfficialIndexProposal(proof.executionId(), proof.principal(), source,
+                    target, inventory.closure(), inventory.data(), intent.fieldId(), intent.fieldName(),
+                    intent.indexName(), proof.spec(), proof.budget());
+            var original = reopenIndex(connection, proposal, owner).orElseThrow().issued();
+            proof.requireOriginal(original);
+            if (proof.operation() != LanceOfficialIndexCommandProof.Operation.RETIRE) {
+                requireCurrentMutationBase(connection, source);
+            }
+            requireIndexStageProof(connection, owner, original, proof);
+            requireExecutionOwner(connection, owner);
+            return null;
+        });
+    }
+
+    /** The original V194 and V192 owners independently retain the only eligible command states. */
+    private void requireIndexStageProof(Connection connection, ExecutionAnchor owner,
+            LanceOfficialIndexAuthority.Issued original, LanceOfficialIndexCommandProof proof) throws SQLException {
+        var reservation = original.request().reservation();
+        var state = requireReservation(connection, reservation, false);
+        requireScopedReservation(connection, reservation);
+        if (!(proof.operation() == LanceOfficialIndexCommandProof.Operation.RETIRE
+                ? "ACCEPTED".equals(state) : "PREPARING".equals(state))) {
+            throw new IllegalStateException("Official index command is outside its original publication state");
+        }
+        switch (proof.operation()) {
+            case PREPARE -> {
+                if (original.joined().isPresent()) {
+                    throw new IllegalStateException("Original official index preparation has already joined");
+                }
+                JdbcSourcePreparationInvocations.requirePendingIndex(connection, original.invocation(), owner);
+            }
+            case MEMBER -> {
+                var prepared = original.joined().orElseThrow();
+                var retained = JdbcSourceIndexOutputs.memberForProof(connection, prepared, proof.slot(),
+                        proof.ordinal());
+                var required = proof.reopensAcknowledgement()
+                        ? org.pangrova.protocol.catalog.enums.CatalogWriteObjectState.ACKNOWLEDGED
+                        : org.pangrova.protocol.catalog.enums.CatalogWriteObjectState.STARTED;
+                if (retained.state() != required) {
+                    throw new IllegalStateException("Official index member lacks its original transfer state");
+                }
+                proof.requireMember(prepared, retained.revision());
+            }
+            case OBSERVE -> {
+                var observation = JdbcSourceMutationPreparations.readIndexObservation(connection, original,
+                        verifiedIndex(connection, original)).orElseThrow();
+                if (observation.joined().isPresent()) {
+                    throw new IllegalStateException("Original official index observation has already joined");
+                }
+                proof.requireObservation(observation);
+                JdbcSourcePreparationInvocations.requirePendingIndex(connection, observation.invocation(), owner);
+            }
+            case RETIRE -> {
+                var observation = JdbcSourceMutationPreparations.readIndexObservation(connection, original,
+                        verifiedIndex(connection, original)).orElseThrow();
+                proof.requireRetirement(observation);
+                var accepted = byFingerprint(connection, reservation.base(), reservation.fingerprint())
+                        .orElseThrow();
+                if (accepted.reference().version() != original.request().proposal().target().version()) {
+                    throw new IllegalStateException("Original official index retirement lacks accepted publication");
+                }
+                JdbcSourceExactClosures.accepted(connection, accepted.reference()).orElseThrow();
+            }
+            default -> throw new IllegalArgumentException("Missing original official index command phase");
+        }
+    }
+
+    @Override public LanceOfficialIndexAuthority.Issued issueIndex(LanceOfficialIndexEvidence.Request request,
+            String endpoint, byte[] authorizationScope) {
+        var proposal = request.proposal();
+        var owner = currentOwner.apply(proposal.executionId());
+        return sourceMutationTransaction(proposal.executionId(), proposal.source(), owner, connection -> {
+            var prior = reopenIndex(connection, proposal, owner);
+            if (prior.isPresent()) {
+                var original = prior.orElseThrow();
+                if (!java.security.MessageDigest.isEqual(original.issued().request().digest(), request.digest())
+                        || !Arrays.equals(original.authorizationScope(), authorizationScope)
+                        || !original.issued().invocation().workerEndpoint().equals(endpoint)) {
+                    throw new IllegalArgumentException("Official index differs from its original preparation");
+                }
+                return original.issued();
+            }
+            requireIndexLease(request.lease(), owner);
+            guard.requireScalarIndexAuthority(connection, proposal.principal(), proposal.source().table().key(),
+                    authorizationScope);
+            requireCurrentMutationBase(connection, proposal.source());
+            requireIndexSource(connection, proposal);
+            JdbcSourceMutationIntents.record(connection, proposal, owner);
+            var reservation = request.reservation();
+            insertMutationReservation(connection, reservation, owner);
+            JdbcSourceExactClosures.enroll(connection, deployment, reservation);
+            var invocation = JdbcSourcePreparationInvocations.issue(connection, reservation, owner, 0, "",
+                    endpoint, request.digest());
+            JdbcSourceMutationPreparations.insertIndex(connection, request, invocation, authorizationScope);
+            return new LanceOfficialIndexAuthority.Issued(request, invocation, Optional.empty(), true);
+        });
+    }
+
+    @Override public Optional<LanceOfficialIndexAuthority.Issued> reopenIndex(LanceOfficialIndexProposal proposal) {
+        var owner = currentOwner.apply(proposal.executionId());
+        return sourceMutationTransaction(proposal.executionId(), proposal.source(), owner, connection ->
+                reopenIndex(connection, proposal, owner)
+                        .map(JdbcSourceMutationPreparations.OfficialIndexStored::issued));
+    }
+
+    private Optional<JdbcSourceMutationPreparations.OfficialIndexStored> reopenIndex(Connection connection,
+            LanceOfficialIndexProposal proposal, ExecutionAnchor owner) throws SQLException {
+        if (JdbcSourceMutationPreparations.fingerprint(connection, proposal.executionId()).isEmpty()) {
+            return Optional.empty();
+        }
+        JdbcSourceMutationIntents.requireRecorded(connection, proposal, owner);
+        var stored = JdbcSourceMutationPreparations.readIndex(connection, proposal).orElseThrow();
+        guard.requireScalarIndexAuthority(connection, proposal.principal(), proposal.source().table().key(),
+                stored.authorizationScope());
+        requireIndexSource(connection, proposal);
+        return Optional.of(stored);
+    }
+
+    private static void requireIndexSource(Connection connection, LanceOfficialIndexProposal proposal)
+            throws SQLException {
+        var selected = proposal.sourceData().stream()
+                .map(receipt -> new CatalogObjectMembership.Required(receipt.uri(), receipt.revision().sizeBytes()))
+                .toList();
+        var durable = JdbcSourceExactClosures.selectAcceptedMembers(connection, proposal.source().reference(),
+                selected);
+        if (!durable.closure().equals(proposal.closure()) || !durable.receipts().equals(proposal.sourceData())
+                || !org.pangrova.common.crypto.Sha256Digests.equalSha256(durable.selectedMembershipSha256(),
+                        proposal.closure().dataMembershipSha256())) {
+            throw new IllegalStateException("Index preparation differs from the original complete accepted source");
+        }
+    }
+
+    private static void requireIndexLease(LanceOfficialIndexEvidence.Lease lease, ExecutionAnchor owner) {
+        if (!lease.ownerId().equals(owner.ownerId()) || !lease.ownerIncarnation().equals(owner.ownerIncarnation())
+                || lease.ownerToken() != owner.fencingToken() || lease.deadlineMs() <= System.currentTimeMillis()
+                || lease.deadlineMs() > owner.expiresAt().toEpochMilli()) {
+            throw new IllegalStateException("Official index requires the current original source execution owner");
+        }
+    }
+
+    private LanceOfficialIndexAuthority.Issued requireOriginalIndex(Connection connection,
+            LanceOfficialIndexAuthority.Issued proposed, ExecutionAnchor owner) throws SQLException {
+        var original = reopenIndex(connection, proposed.request().proposal(), owner).orElseThrow().issued();
+        if (!java.security.MessageDigest.isEqual(original.request().digest(), proposed.request().digest())
+                || !sameMutationInvocation(original.invocation(), proposed.invocation())) {
+            throw new IllegalArgumentException("Official index differs from its original durable invocation");
+        }
+        return original;
+    }
+
+    private <T> T indexTransaction(LanceOfficialIndexAuthority.Issued issued,
+            OfficialIndexOperation<T> operation) {
+        var proposal = issued.request().proposal();
+        var owner = currentOwner.apply(proposal.executionId());
+        return sourceMutationTransaction(proposal.executionId(), proposal.source(), owner, connection ->
+                operation.execute(connection, requireOriginalIndex(connection, issued, owner), owner));
+    }
+
+    @FunctionalInterface
+    private interface OfficialIndexOperation<T> {
+        T execute(Connection connection, LanceOfficialIndexAuthority.Issued issued, ExecutionAnchor owner)
+                throws SQLException;
+    }
+
+    @Override public LanceOfficialIndexAuthority.Issued joinIndex(LanceOfficialIndexAuthority.Issued issued,
+            LanceOfficialIndexEvidence.Prepared actual) {
+        return indexTransaction(issued, (connection, original, owner) -> {
+            var result = LanceOfficialIndexEvidence.reopenPrepared(original.request(), actual.bytes());
+            if (original.joined().isPresent()) {
+                if (!java.security.MessageDigest.isEqual(original.joined().orElseThrow().digest(), result.digest())) {
+                    throw new IllegalArgumentException("Official index differs from its original joined SDK output");
+                }
+                return original;
+            }
+            requireIndexLease(original.request().lease(), owner);
+            requireCurrentMutationBase(connection, original.request().proposal().source());
+            JdbcSourceMutationPreparations.joinIndex(connection, original, result);
+            return new LanceOfficialIndexAuthority.Issued(original.request(), original.invocation(),
+                    Optional.of(result), false);
+        });
+    }
+
+    @Override public List<LanceOfficialIndexAuthority.Recorded> reserveIndexOutputs(
+            LanceOfficialIndexAuthority.Issued issued) {
+        return indexOutputs(issued, JdbcSourceIndexOutputs::reserve);
+    }
+
+    @Override public void startIndexOutput(LanceOfficialIndexAuthority.Issued issued,
+            LanceOfficialIndexAuthority.Slot slot) {
+        indexOutputs(issued, (connection, prepared) -> {
+            JdbcSourceIndexOutputs.start(connection, prepared, slot);
+            return null;
+        });
+    }
+
+    @Override public void acknowledgeIndexOutput(LanceOfficialIndexAuthority.Issued issued,
+            LanceOfficialIndexAuthority.Slot slot, ExactObjectRevision exact) {
+        indexOutputs(issued, (connection, prepared) -> {
+            JdbcSourceIndexOutputs.acknowledge(connection, prepared, slot, exact);
+            return null;
+        });
+    }
+
+    @Override public ExactReceipt confirmIndexOutput(LanceOfficialIndexAuthority.Issued issued,
+            LanceOfficialIndexAuthority.Slot slot, ExactObjectRevision exact, String observedSha256) {
+        return indexOutputs(issued, (connection, prepared) ->
+                JdbcSourceIndexOutputs.confirm(connection, prepared, slot, exact, observedSha256));
+    }
+
+    @Override public List<ExactReceipt> verifiedIndexOutputs(LanceOfficialIndexAuthority.Issued issued) {
+        return indexTransaction(issued, (connection, original, owner) ->
+                JdbcSourceIndexOutputs.verified(connection, original.joined().orElseThrow()));
+    }
+
+    private <T> T indexOutputs(LanceOfficialIndexAuthority.Issued issued, OfficialIndexOutputOperation<T> operation) {
+        return indexTransaction(issued, (connection, original, owner) -> {
+            requireCurrentMutationBase(connection, original.request().proposal().source());
+            return operation.execute(connection, original.joined().orElseThrow());
+        });
+    }
+
+    @FunctionalInterface
+    private interface OfficialIndexOutputOperation<T> {
+        T execute(Connection connection, LanceOfficialIndexEvidence.Prepared prepared) throws SQLException;
+    }
+
+    private static LanceOfficialIndexEvidence.Verified verifiedIndex(Connection connection,
+            LanceOfficialIndexAuthority.Issued issued) throws SQLException {
+        var prepared = issued.joined().orElseThrow();
+        return LanceOfficialIndexEvidence.requireVerified(prepared,
+                JdbcSourceIndexOutputs.verified(connection, prepared));
+    }
+
+    @Override public LanceOfficialIndexAuthority.ObservationIssued issueIndexObservation(
+            LanceOfficialIndexAuthority.Issued issued, LanceOfficialIndexEvidence.Observe proposed, String endpoint) {
+        return indexTransaction(issued, (connection, original, owner) -> {
+            var verified = verifiedIndex(connection, original);
+            var prior = JdbcSourceMutationPreparations.readIndexObservation(connection, original, verified);
+            var request = LanceOfficialIndexEvidence.reopenObserve(original.joined().orElseThrow(), verified,
+                    proposed.bytes());
+            if (prior.isPresent()) {
+                var observed = prior.orElseThrow();
+                if (!java.security.MessageDigest.isEqual(observed.request().digest(), request.digest())
+                        || !observed.invocation().workerEndpoint().equals(endpoint)) {
+                    throw new IllegalArgumentException("Index observation differs from its original durable issuance");
+                }
+                return observed;
+            }
+            requireIndexLease(request.lease(), owner);
+            requireCurrentMutationBase(connection, original.request().proposal().source());
+            var reservation = original.request().reservation();
+            var invocation = JdbcSourcePreparationInvocations.issue(connection, reservation, owner, 1,
+                    reservation.manifestRelativePath(), endpoint, request.digest());
+            var observation = new LanceOfficialIndexAuthority.ObservationIssued(request, invocation, Optional.empty(),
+                    true);
+            JdbcSourceMutationPreparations.issueIndexObservation(connection, original, observation);
+            return observation;
+        });
+    }
+
+    @Override public Optional<LanceOfficialIndexAuthority.ObservationIssued> reopenIndexObservation(
+            LanceOfficialIndexAuthority.Issued issued) {
+        return indexTransaction(issued, (connection, original, owner) ->
+                JdbcSourceMutationPreparations.hasIndexObservation(connection, original)
+                        ? JdbcSourceMutationPreparations.readIndexObservation(connection, original,
+                                verifiedIndex(connection, original)) : Optional.empty());
+    }
+
+    private static LanceOfficialIndexAuthority.ObservationIssued requireIndexObservation(Connection connection,
+            LanceOfficialIndexAuthority.Issued issued, LanceOfficialIndexAuthority.ObservationIssued proposed)
+            throws SQLException {
+        var original = JdbcSourceMutationPreparations.readIndexObservation(connection, issued,
+                verifiedIndex(connection, issued)).orElseThrow();
+        if (!java.security.MessageDigest.isEqual(original.request().digest(), proposed.request().digest())
+                || !sameMutationInvocation(original.invocation(), proposed.invocation())) {
+            throw new IllegalArgumentException("Official index observation differs from its original invocation");
+        }
+        return original;
+    }
+
+    @Override public LanceOfficialIndexAuthority.ObservationIssued joinIndexObservation(
+            LanceOfficialIndexAuthority.Issued issued, LanceOfficialIndexAuthority.ObservationIssued proposed,
+            LanceOfficialIndexEvidence.Observed actual) {
+        return indexTransaction(issued, (connection, original, owner) -> {
+            var observation = requireIndexObservation(connection, original, proposed);
+            var result = LanceOfficialIndexEvidence.reopenObserved(observation.request(), actual.bytes());
+            if (observation.joined().isPresent()) {
+                if (!java.security.MessageDigest.isEqual(observation.joined().orElseThrow().digest(),
+                        result.digest())) {
+                    throw new IllegalArgumentException(
+                            "Official index observation differs from original joined result");
+                }
+                return observation;
+            }
+            requireIndexLease(observation.request().lease(), owner);
+            requireCurrentMutationBase(connection, original.request().proposal().source());
+            JdbcSourceMutationPreparations.joinIndexObservation(connection, original, observation, result);
+            return new LanceOfficialIndexAuthority.ObservationIssued(observation.request(), observation.invocation(),
+                    Optional.of(result), false);
+        });
+    }
+
+    @Override public SourceSnapshot adoptIndex(LanceOfficialIndexAuthority.Issued issued,
+            LanceOfficialIndexAuthority.ObservationIssued proposed) {
+        return indexTransaction(issued, (connection, original, owner) -> {
+            var observation = requireIndexObservation(connection, original, proposed);
+            observation.joined().orElseThrow();
+            var reservation = original.request().reservation();
+            var proposal = original.request().proposal();
+            var next = proposal.target();
+            var verified = observation.request().verified();
+            var reference = new AcceptedSourceSnapshot(deployment, next.key().tenant(), next.tableId(),
+                    next.generation(), next.datasetUri(), next.version(), reservation.manifestRelativePath(),
+                    java.util.HexFormat.of().parseHex(verified.manifest().sha256()), next.schemaSha256(),
+                    verified.manifest().revision().sizeBytes(), proposal.source().reference().namingScheme(),
+                    reservation.fingerprint(), deployment.revision(), reservation.exactRevisionScopeSha256());
+            var accepted = byFingerprint(connection, reservation.base(), reservation.fingerprint());
+            if (accepted.isPresent()) {
+                if (!sameReference(accepted.orElseThrow().reference(), reference)
+                        || !Arrays.equals(accepted.orElseThrow().table().payload(), next.payload())
+                        || accepted.orElseThrow().table().rows() != next.rows()) {
+                    throw new IllegalStateException("Official index differs from its original accepted publication");
+                }
+                return accepted.orElseThrow();
+            }
+            requireCurrentMutationBase(connection, proposal.source());
+            var prepared = registerIndexOutputs(connection, reservation, reference, original.joined().orElseThrow(),
+                    next.rows());
+            JdbcSourceMutationPreparations.retainIndexTransaction(connection, original, verified.transaction());
+            JdbcSourceExactClosures.adoptIndexClosure(connection, original, observation, prepared);
+            acceptCandidate(connection, reservation, prepared, next);
+            updateMutationHead(connection, reservation.base(), next);
+            return new SourceSnapshot(next, reference);
+        });
+    }
+
+    private PreparedSourcePublication registerIndexOutputs(Connection connection,
+            SourcePublicationReservation reservation, AcceptedSourceSnapshot reference,
+            LanceOfficialIndexEvidence.Prepared candidate, long rows) throws SQLException {
         var objects = candidate.candidate().outputs().stream().map(output ->
                 new SourceObjectPage.ObjectReference(output.relativePath(), output.target().sizeBytes(),
                         SourceObjectPurpose.SOURCE)).sorted(java.util.Comparator.comparing(

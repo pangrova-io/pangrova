@@ -10,6 +10,7 @@ import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.connector.api.metadata.SourceTableState;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.protocol.catalog.LanceScalarIndexProposal;
+import org.pangrova.protocol.catalog.LanceOfficialIndexProposal;
 
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -68,6 +69,11 @@ final class JdbcSourceMutationIntents {
                     index.fieldId(), index.fieldName(), index.indexName(), List.of(), null, null);
         }
 
+        static Intent officialIndex(LanceOfficialIndexProposal index) {
+            return new Intent(index.executionId(), index.source(), index.target(), "CREATE_OFFICIAL_INDEX",
+                    index.fieldId(), index.fieldName(), index.indexName(), List.of(), null, null);
+        }
+
         static Intent rows(SourceRowDeletionIntent deletion) {
             return new Intent(deletion.executionId(), deletion.base(), deletion.target(), "DELETE_ROWS",
                     null, null, null, deletion.stableRowIds(), null, null);
@@ -81,13 +87,23 @@ final class JdbcSourceMutationIntents {
     /** The command may only reopen a target already retained by its original mutation owner. */
     static IndexTarget indexTarget(Connection connection, String executionId, String fingerprint,
             AcceptedSourceSnapshot source) throws SQLException {
+        return indexTarget(connection, executionId, fingerprint, source, "CREATE_SCALAR_INDEX");
+    }
+
+    static IndexTarget officialIndexTarget(Connection connection, String executionId, String fingerprint,
+            AcceptedSourceSnapshot source) throws SQLException {
+        return indexTarget(connection, executionId, fingerprint, source, "CREATE_OFFICIAL_INDEX");
+    }
+
+    private static IndexTarget indexTarget(Connection connection, String executionId, String fingerprint,
+            AcceptedSourceSnapshot source, String operation) throws SQLException {
         try (var query = connection.prepareStatement("""
                 SELECT i.tenant_id,i.schema_name,i.table_name,i.table_id,i.dataset_uri,i.generation,
                     i.target_revision,i.target_version,i.row_count,i.target_schema_sha256,i.target_payload,
                     i.field_id,i.source_name,i.target_name
                 FROM managed_source_mutation_intents i
                 JOIN managed_source_mutation_preparations m ON m.execution_id=i.execution_id
-                WHERE i.execution_id=? AND m.fingerprint=? AND i.operation='CREATE_SCALAR_INDEX'
+                WHERE i.execution_id=? AND m.fingerprint=? AND i.operation=?
                     AND i.catalog_name=? AND i.catalog_incarnation=? AND i.catalog_revision=?
                     AND i.tenant_id=? AND i.table_id=? AND i.generation=? AND i.dataset_uri=?
                     AND i.base_membership_id=? AND i.base_version=? AND i.base_revision_scope_sha256=?
@@ -96,6 +112,7 @@ final class JdbcSourceMutationIntents {
             int parameter = 1;
             query.setString(parameter++, executionId);
             query.setString(parameter++, fingerprint);
+            query.setString(parameter++, operation);
             var deployment = source.deployment();
             query.setString(parameter++, deployment.catalog());
             query.setString(parameter++, deployment.incarnation());
@@ -109,7 +126,7 @@ final class JdbcSourceMutationIntents {
             query.setString(parameter++, source.exactRevisionScopeSha256());
             try (var row = query.executeQuery()) {
                 if (!row.next()) {
-                    throw new IllegalStateException("Original scalar index command has no retained intent");
+                    throw new IllegalStateException("Original index command has no retained intent");
                 }
                 var key = new SourceTableKey(row.getString("tenant_id"), new SchemaTableName(
                         row.getString("schema_name"), row.getString("table_name")));
@@ -138,9 +155,19 @@ final class JdbcSourceMutationIntents {
         record(connection, Intent.index(index), owner);
     }
 
+    static void record(Connection connection, LanceOfficialIndexProposal index, ExecutionAnchor owner)
+            throws SQLException {
+        record(connection, Intent.officialIndex(index), owner);
+    }
+
     static void requireRecorded(Connection connection, LanceScalarIndexProposal index, ExecutionAnchor owner)
             throws SQLException {
         requireRecorded(connection, Intent.index(index), owner);
+    }
+
+    static void requireRecorded(Connection connection, LanceOfficialIndexProposal index, ExecutionAnchor owner)
+            throws SQLException {
+        requireRecorded(connection, Intent.officialIndex(index), owner);
     }
 
     /** Reopen the exact immutable proposal, with no need to reconstruct the target from client state. */

@@ -10,6 +10,8 @@ import public "pangrova/protocol/v2/common.proto";
 import public "pangrova/protocol/v2/execution_binding.proto";
 import public "pangrova/protocol/v2/index.proto";
 import public "pangrova/protocol/v2/lance_index.proto";
+import public "pangrova/protocol/v2/lance_official_index.proto";
+import public "pangrova/protocol/v2/lance_official_search.proto";
 import public "pangrova/protocol/v2/lance_realtime.proto";
 import public "pangrova/protocol/v2/lance_realtime_control.proto";
 import public "pangrova/protocol/v2/model.proto";

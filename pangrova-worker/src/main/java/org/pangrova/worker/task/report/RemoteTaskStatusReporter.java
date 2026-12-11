@@ -417,6 +417,28 @@ public class RemoteTaskStatusReporter implements TaskStatusReporter, AutoCloseab
         });
     }
 
+    /** Official index proof uses the installed private mTLS process identity, never the status fallback. */
+    public java.util.Optional<org.pangrova.worker.dataset.NativeOfficialIndexControl.OriginalProof>
+            officialIndexProof() {
+        var file = fileTransport;
+        if (progressClosed || file == null || internalAuthSecret == null || internalAuthSecret.isBlank()) {
+            return java.util.Optional.empty();
+        }
+        return java.util.Optional.of((command, deadline) -> {
+            byte[] original = command.toByteArray();
+            byte[] confirmed = OriginalTaskControlExchange.exchange(file.client().httpClient(),
+                    () -> !progressClosed && fileTransport == file,
+                    (path, body) -> postRequest(file.origin() + path, body), "/v1/task/official-index/proof",
+                    original, org.pangrova.worker.dataset.NativeDatasetControlService.MAX_REQUEST_BYTES,
+                    original.length, deadline);
+            if (progressClosed || fileTransport != file
+                    || !java.security.MessageDigest.isEqual(original, confirmed)) {
+                throw new IllegalStateException(
+                        "Original durable official index proof did not confirm its exact command");
+            }
+        });
+    }
+
     /** Separate read-only Paimon port on the established registered private task transport. */
     public java.util.Optional<org.pangrova.protocol.catalog.PaimonTaskReadAccess> paimonOriginalReadAccess() {
         var file = fileTransport;
