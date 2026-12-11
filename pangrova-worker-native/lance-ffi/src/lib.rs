@@ -75,6 +75,9 @@ mod modern_staged_writer;
 #[cfg(feature = "official-candidate")]
 mod private_generated_stage;
 #[cfg(feature = "official-candidate")]
+#[allow(dead_code)] // Original COMMITTING owner integration is a separate batch.
+mod realtime_event_memwal;
+#[cfg(feature = "official-candidate")]
 #[path = "managed_blob_stage_store.rs"]
 mod managed_blob_stage_store;
 #[cfg(feature = "official-candidate")]

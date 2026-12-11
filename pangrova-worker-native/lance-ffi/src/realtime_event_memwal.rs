@@ -1,0 +1,418 @@
+//! The official Lance MemWAL event publication component. The caller owns the
+//! existing COMMITTING intent, exact dataset/partition lease and source range.
+//! This component neither issues tasks nor acknowledges source offsets.
+use std::{
+    collections::{BTreeMap, HashSet},
+    future::Future,
+    sync::Arc,
+    time::Duration,
+};
+
+use arrow_array::{Array, BinaryArray, Int32Array, Int64Array, RecordBatch, StringArray, UInt32Array};
+use arrow_schema::Schema;
+use arrow_select::take::take;
+use futures::TryStreamExt;
+use lance::{
+    dataset::mem_wal::{DatasetMemWalExt, LsmScanner, ShardManifestStore, ShardSnapshot,
+        ShardWriterConfig},
+    Dataset,
+};
+use lance_core::{Error, Result};
+use object_store::path::Path;
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+const EVENT_KEY: &str = "event_id";
+const MAX_EVENTS: usize = 10_000;
+const POINT_LOOKUP_KEYS: usize = 128;
+const MAX_EVENT_BYTES: usize = 64 * 1024 * 1024;
+
+fn invalid(message: &str) -> Error {
+    Error::invalid_input(message.to_owned())
+}
+
+/// Positive independent reopen facts. Not an acknowledgement or a base-table
+/// snapshot: the original commit coordinator joins these with its source range.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct EventPublication {
+    pub(crate) base_version: u64,
+    pub(crate) shard_version: u64,
+    pub(crate) writer_epoch: u64,
+    pub(crate) matched_rows: usize,
+    pub(crate) inserted_rows: usize,
+}
+
+/// One bounded, already admitted source partition. A source event key is the
+/// canonical digest of its physical incarnation, topic, partition, offset and
+/// decode ordinal. The owning catalog assigns the same shard to every event of
+/// that partition across retries; the SDK stores and fences the shard itself.
+pub(crate) async fn publish_events<F, Fut>(
+    dataset: &Dataset,
+    base_path: &Path,
+    shard: Uuid,
+    expected: RecordBatch,
+    memory_bytes: usize,
+    mut reopen: F,
+) -> Result<EventPublication>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<Arc<Dataset>>>,
+{
+    if memory_bytes == 0 || memory_bytes > MAX_EVENT_BYTES {
+        return Err(invalid("Invalid admitted MemWAL memory grant"));
+    }
+    require_table(dataset, &expected)?;
+    let expected_keys = event_positions(&expected, memory_bytes, shard)?;
+    let details = dataset.mem_wal_index_details().await?
+        .ok_or_else(|| invalid("Realtime event table has no official MemWAL"))?;
+    if !details.sharding_specs.is_empty() {
+        return Err(invalid("Realtime event table requires original source-partition routing"));
+    }
+    // Bound SDK buffers independently of the caller's existing Arrow grant.
+    // Production admission must additionally account for SDK index and cache
+    // memory, not use these knobs as an exact total node memory claim.
+    let config = ShardWriterConfig::new(shard)
+        .with_durable_write(true)
+        .with_enable_memtable(true)
+        .with_max_memtable_size(memory_bytes)
+        .with_max_unflushed_memtable_bytes(memory_bytes)
+        .with_max_wal_buffer_size(memory_bytes)
+        .with_max_wal_flush_interval(Duration::from_millis(10));
+    let writer = dataset.mem_wal_writer(shard, config).await?;
+    let lookup = EventLookup {
+        original: dataset, base_path, shard, dir_id: &details.dir_id,
+        epoch: writer.epoch(), expected: &expected, expected_keys: &expected_keys, memory_bytes,
+    };
+    let result = async {
+        if writer.config().dir_id != details.dir_id || !writer.config().durable_write
+            || !writer.config().enable_memtable
+            || writer.config().max_memtable_size > memory_bytes
+            || writer.config().max_unflushed_memtable_bytes > memory_bytes
+            || writer.config().max_wal_buffer_size > memory_bytes {
+            return Err(invalid("Official MemWAL writer differs from its admitted configuration"));
+        }
+        // A recovered WAL row is not independently visible until its exact
+        // frozen generation has joined the official shard manifest.
+        writer.force_freeze_active().await?.wait().await?;
+        let before = lookup.observe(reopen().await?).await?;
+        let mut additions = expected_keys.iter()
+            .filter_map(|(key, row)| (!before.found.contains(*key)).then_some(*row as u32))
+            .collect::<Vec<_>>();
+        additions.sort_unstable();
+        if !additions.is_empty() {
+            let indices = UInt32Array::from(additions.clone());
+            let columns = expected.columns().iter()
+                .map(|column| take(column.as_ref(), &indices, None))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let new_events = RecordBatch::try_new(expected.schema(), columns)?;
+            writer.put(vec![new_events]).await?;
+            writer.force_freeze_active().await?.wait().await?;
+        }
+        writer.check_fenced().await?;
+        let after = lookup.observe(reopen().await?).await?;
+        if after.found.len() != expected_keys.len() {
+            return Err(invalid("MemWAL reopen did not prove every admitted event"));
+        }
+        writer.check_fenced().await?;
+        Ok(EventPublication {
+            base_version: after.base_version,
+            shard_version: after.shard_version,
+            writer_epoch: writer.epoch(),
+            matched_rows: after.found.len(),
+            inserted_rows: additions.len(),
+        })
+    }.await;
+    // Keep the original COMMITTING intent unresolved if closing the official
+    // writer cannot join its pending work. Never synthesize a positive receipt.
+    let close = writer.close().await;
+    match (result, close) {
+        (Ok(receipt), Ok(())) => Ok(receipt),
+        (Err(error), _) | (Ok(_), Err(error)) => Err(error),
+    }
+}
+
+fn require_table(dataset: &Dataset, batch: &RecordBatch) -> Result<()> {
+    dataset.schema().verify_primary_key()?;
+    let keys = dataset.schema().unenforced_primary_key();
+    if keys.len() != 1 || keys[0].name != EVENT_KEY {
+        return Err(invalid("Realtime event dataset has no exact event identity key"));
+    }
+    let schema = Schema::from(dataset.schema());
+    let incoming = batch.schema();
+    if schema.fields().len() != incoming.fields().len()
+        || schema.fields().iter().zip(incoming.fields()).any(|(a, b)|
+            a.name() != b.name() || a.data_type() != b.data_type()
+                || a.is_nullable() != b.is_nullable()) {
+        return Err(invalid("Realtime event rows differ from the original typed table schema"));
+    }
+    // No generic Blob/JSON coercion, system columns, or mutable sparse cells:
+    // typed before/after images are supplied as exact Arrow data by the owner.
+    Ok(())
+}
+
+fn column<'a, T: Array + 'static>(batch: &'a RecordBatch, name: &str) -> Result<&'a T> {
+    batch.column_by_name(name)
+        .and_then(|array| array.as_any().downcast_ref::<T>())
+        .ok_or_else(|| invalid("Realtime event lacks an original typed field"))
+}
+
+fn partition_digest(domain: &[u8], provider: &str, incarnation: &str, topic: &str,
+    partition: i32) -> Sha256 {
+    let mut digest = Sha256::new();
+    digest.update(domain);
+    for value in [provider, incarnation, topic] {
+        digest.update((value.len() as u32).to_be_bytes());
+        digest.update(value.as_bytes());
+    }
+    digest.update(partition.to_be_bytes());
+    digest
+}
+
+fn source_shard(provider: &str, incarnation: &str, topic: &str, partition: i32) -> Uuid {
+    let digest = partition_digest(b"pangrova.realtime-shard.v1", provider, incarnation, topic, partition)
+        .finalize();
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&digest[..16]);
+    // RFC 9562 UUIDv8 identifies the same bounded source partition on retries.
+    id[6] = (id[6] & 0x0f) | 0x80;
+    id[8] = (id[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(id)
+}
+
+fn event_id(provider: &str, incarnation: &str, topic: &str, partition: i32,
+    offset: i64, ordinal: i32) -> String {
+    let mut digest = partition_digest(b"pangrova.realtime-event.v1", provider, incarnation, topic, partition);
+    digest.update(offset.to_be_bytes());
+    digest.update(ordinal.to_be_bytes());
+    format!("{:x}", digest.finalize())
+}
+
+fn event_positions(batch: &RecordBatch, memory_bytes: usize, shard: Uuid) -> Result<BTreeMap<&str, usize>> {
+    if batch.num_rows() > MAX_EVENTS || batch.get_array_memory_size() > memory_bytes {
+        return Err(invalid("Realtime event batch exceeds its original decoded grant"));
+    }
+    let keys = column::<StringArray>(batch, EVENT_KEY)?;
+    let providers = column::<StringArray>(batch, "source_provider")?;
+    let incarnations = column::<StringArray>(batch, "source_incarnation")?;
+    let topics = column::<StringArray>(batch, "topic")?;
+    let partitions = column::<Int32Array>(batch, "partition")?;
+    let offsets = column::<Int64Array>(batch, "offset")?;
+    let ordinals = column::<Int32Array>(batch, "decode_ordinal")?;
+    let operations = column::<StringArray>(batch, "operation")?;
+    let before = column::<BinaryArray>(batch, "before_image")?;
+    let after = column::<BinaryArray>(batch, "after_image")?;
+    let mut expected = BTreeMap::new();
+    for row in 0..batch.num_rows() {
+        if keys.is_null(row) || providers.is_null(row) || incarnations.is_null(row)
+            || topics.is_null(row) || partitions.is_null(row) || offsets.is_null(row)
+            || ordinals.is_null(row) || operations.is_null(row) {
+            return Err(invalid("Realtime event identity or operation is absent"));
+        }
+        let (key, provider, incarnation, topic) = (
+            keys.value(row), providers.value(row), incarnations.value(row), topics.value(row),
+        );
+        let (partition, offset, ordinal) = (
+            partitions.value(row), offsets.value(row), ordinals.value(row),
+        );
+        let valid_images = match operations.value(row) {
+            "INSERT" => before.is_null(row) && !after.is_null(row),
+            "UPDATE" => !before.is_null(row) && !after.is_null(row),
+            "DELETE" => !before.is_null(row) && after.is_null(row),
+            _ => false,
+        };
+        if provider.trim().is_empty() || incarnation.trim().is_empty() || topic.trim().is_empty()
+            || partition < 0 || offset < 0 || ordinal < 0 || !valid_images
+            || source_shard(provider, incarnation, topic, partition) != shard
+            || key != event_id(provider, incarnation, topic, partition, offset, ordinal)
+            || expected.insert(key, row).is_some() {
+            return Err(invalid("Realtime event does not match its exact source identity or images"));
+        }
+    }
+    Ok(expected)
+}
+
+struct Observation {
+    base_version: u64,
+    shard_version: u64,
+    found: HashSet<String>,
+}
+
+struct EventLookup<'a> {
+    original: &'a Dataset,
+    base_path: &'a Path,
+    shard: Uuid,
+    dir_id: &'a str,
+    epoch: u64,
+    expected: &'a RecordBatch,
+    expected_keys: &'a BTreeMap<&'a str, usize>,
+    memory_bytes: usize,
+}
+
+impl EventLookup<'_> {
+    async fn observe(&self, reader: Arc<Dataset>) -> Result<Observation> {
+        let Self { original, base_path, shard, dir_id, epoch, expected,
+            expected_keys, memory_bytes } = self;
+        let (shard, epoch, memory_bytes, dir_id) = (*shard, *epoch, *memory_bytes, *dir_id);
+        require_table(reader.as_ref(), expected)?;
+        let details = reader.mem_wal_index_details().await?
+            .ok_or_else(|| invalid("Reopened realtime event table has no MemWAL"))?;
+        if reader.uri() != original.uri() || details.dir_id != dir_id
+            || !details.sharding_specs.is_empty()
+            || reader.latest_version_id().await? != reader.version_id() {
+            return Err(invalid("Reopened realtime event table differs from the admitted incarnation"));
+        }
+        let store = ShardManifestStore::new(reader.object_store(None).await?,
+            base_path, dir_id, shard, 16);
+        let manifest = store.refresh_latest().await?
+            .ok_or_else(|| invalid("Official MemWAL shard manifest is absent"))?;
+        if manifest.shard_id != shard || manifest.writer_epoch != epoch || manifest.shard_spec_id != 0 {
+            return Err(invalid("MemWAL shard no longer belongs to the original publication"));
+        }
+        let snapshot = manifest.sstables.iter().fold(
+            ShardSnapshot::new(shard).with_spec_id(manifest.shard_spec_id)
+                .with_current_generation(manifest.current_generation),
+            |snapshot, sstable| snapshot.with_sstable(sstable.generation, sstable.path.clone()),
+        );
+        let expected_schema = expected.schema();
+        let columns = expected_schema.fields().iter()
+            .map(|field| field.name().as_str()).collect::<Vec<_>>();
+        let mut found = HashSet::new();
+        // The official 15.0.0 LsmScanner recognizes this literal IN primary
+        // key predicate as point lookup, not a full dataset scan.
+        let keys = expected_keys.keys().copied().collect::<Vec<_>>();
+        for group in keys.chunks(POINT_LOOKUP_KEYS) {
+            let literals = group.iter().map(|key| format!("'{}'", key)).collect::<Vec<_>>();
+            let filter = format!("{} IN ({})", EVENT_KEY, literals.join(","));
+            let scanner = LsmScanner::new(reader.clone(), vec![snapshot.clone()],
+                vec![EVENT_KEY.to_owned()]).with_mem_wal_dir_id(dir_id)
+                .project(&columns)?.filter(&filter)?;
+            let mut stream = scanner.try_into_stream().await?;
+            while let Some(batch) = stream.try_next().await? {
+                if batch.get_array_memory_size() > memory_bytes || batch.num_rows() > group.len() {
+                    return Err(invalid("MemWAL point lookup exceeds its original observation grant"));
+                }
+                let actual_keys = event_positions(&batch, memory_bytes, shard)?;
+                for (key, actual_row) in actual_keys {
+                    let expected_row = expected_keys.get(key)
+                        .ok_or_else(|| invalid("MemWAL returned an event outside the original batch"))?;
+                    if !group.contains(&key) || !found.insert(key.to_owned()) {
+                        return Err(invalid("MemWAL returned repeated or out-of-group event identity"));
+                    }
+                    compare_row(expected, *expected_row, &batch, actual_row)?;
+                }
+            }
+        }
+        let final_manifest = store.refresh_latest().await?
+            .ok_or_else(|| invalid("MemWAL shard disappeared during independent observation"))?;
+        if final_manifest != manifest || reader.latest_version_id().await? != reader.version_id() {
+            return Err(invalid("MemWAL source changed during independent observation"));
+        }
+        Ok(Observation { base_version: reader.version_id(), shard_version: manifest.version, found })
+    }
+}
+
+fn compare_row(expected: &RecordBatch, expected_row: usize, actual: &RecordBatch,
+    actual_row: usize) -> Result<()> {
+    let expected_schema = expected.schema();
+    if actual.num_columns() != expected.num_columns() {
+        return Err(invalid("MemWAL event projection differs from the original typed schema"));
+    }
+    for (column, field) in expected_schema.fields().iter().enumerate() {
+        let observed = actual.column_by_name(field.name())
+            .ok_or_else(|| invalid("MemWAL event projection omitted an original typed field"))?;
+        let wanted = expected.column(column);
+        if observed.data_type() != wanted.data_type()
+            || observed.slice(actual_row, 1).to_data() != wanted.slice(expected_row, 1).to_data() {
+            return Err(invalid("MemWAL event differs from its immutable source image"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::RecordBatchIterator;
+    use arrow_ipc::writer::StreamWriter;
+    use arrow_schema::{DataType, Field};
+    use lance::dataset::WriteParams;
+    use lance_core::datatypes::LANCE_UNENFORCED_PRIMARY_KEY;
+    use std::collections::HashMap;
+
+    fn typed_image(amount: i64) -> Vec<u8> {
+        let schema = Arc::new(Schema::new(vec![Field::new("amount", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![amount]))])
+            .unwrap();
+        let mut image = Vec::new();
+        {
+            let mut writer = StreamWriter::try_new(&mut image, schema.as_ref()).unwrap();
+            writer.write(&batch).unwrap();
+            writer.finish().unwrap();
+        }
+        image
+    }
+
+    #[test]
+    fn official_memwal_reopens_the_same_events_and_replay_does_not_rewrite() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let directory = std::env::temp_dir().join(format!("pangrova-events-{}", Uuid::new_v4()));
+            let uri = directory.to_string_lossy().into_owned();
+            let schema = Arc::new(Schema::new(vec![
+                Field::new(EVENT_KEY, DataType::Utf8, false).with_metadata(HashMap::from([
+                    (LANCE_UNENFORCED_PRIMARY_KEY.to_string(), "true".to_string()),
+                ])),
+                Field::new("source_provider", DataType::Utf8, false),
+                Field::new("source_incarnation", DataType::Utf8, false),
+                Field::new("topic", DataType::Utf8, false),
+                Field::new("partition", DataType::Int32, false),
+                Field::new("offset", DataType::Int64, false),
+                Field::new("decode_ordinal", DataType::Int32, false),
+                Field::new("operation", DataType::Utf8, false),
+                Field::new("before_image", DataType::Binary, true),
+                Field::new("after_image", DataType::Binary, true),
+            ]));
+            let empty = RecordBatch::new_empty(schema.clone());
+            let mut dataset = Dataset::write(RecordBatchIterator::new([Ok(empty)], schema.clone()),
+                uri.as_str(), Some(WriteParams::default())).await.unwrap();
+            dataset.initialize_mem_wal().execute().await.unwrap();
+            let ids = [
+                "fca10d5cd253f6fa4cca2cecfd0d439f1822c49df0356b891adaae37052ba567",
+                "88d8ba3dd96d3509976aa9a107599ed63c787b1d7b0cdf5c99aa8e9e1a4ffe98",
+            ];
+            let original = typed_image(100);
+            let updated = typed_image(101);
+            let events = RecordBatch::try_new(schema, vec![
+                Arc::new(StringArray::from(ids.to_vec())),
+                Arc::new(StringArray::from(vec!["fixture", "fixture"])),
+                Arc::new(StringArray::from(vec!["fixture-physical-source", "fixture-physical-source"])),
+                Arc::new(StringArray::from(vec!["orders", "orders"])),
+                Arc::new(Int32Array::from(vec![0, 0])),
+                Arc::new(Int64Array::from(vec![10, 10])),
+                Arc::new(Int32Array::from(vec![0, 1])),
+                Arc::new(StringArray::from(vec!["INSERT", "UPDATE"])),
+                Arc::new(BinaryArray::from(vec![None, Some(original.as_slice())])),
+                Arc::new(BinaryArray::from(vec![Some(original.as_slice()), Some(updated.as_slice())])),
+            ]).unwrap();
+            let shard = source_shard("fixture", "fixture-physical-source", "orders", 0);
+            assert_eq!(shard.to_string(), "967294a1-93b9-801f-81ae-1dbb76d29447");
+            let root = Path::from_filesystem_path(&directory).unwrap();
+            let first = publish_events(&dataset, &root, shard, events.clone(), 4 << 20, || {
+                let uri = uri.clone();
+                async move { Ok(Arc::new(Dataset::open(&uri).await?)) }
+            })
+                .await.unwrap();
+            assert_eq!((first.matched_rows, first.inserted_rows), (2, 2));
+            let reopened = Dataset::open(&uri).await.unwrap();
+            let replay = publish_events(&reopened, &root, shard, events, 4 << 20,
+                || {
+                    let uri = uri.clone();
+                    async move { Ok(Arc::new(Dataset::open(&uri).await?)) }
+                }).await.unwrap();
+            assert_eq!((replay.matched_rows, replay.inserted_rows), (2, 0));
+            assert!(replay.writer_epoch > first.writer_epoch);
+            assert_eq!(replay.base_version, first.base_version);
+            std::fs::remove_dir_all(directory).unwrap();
+        });
+    }
+}

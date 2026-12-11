@@ -100,6 +100,12 @@ class CdcRangeIngestorTest {
         assertThat(positioned).extracting(CdcPositionedRecord::topic).containsOnly("orders");
         assertThat(positioned).extracting(CdcPositionedRecord::partition).containsExactly(0, 1, 0, 1);
         assertThat(positioned).extracting(CdcPositionedRecord::offset).containsExactly(10L, 20L, 13L, 21L);
+        assertThat(positioned.get(0).eventId(0))
+                .isEqualTo("fca10d5cd253f6fa4cca2cecfd0d439f1822c49df0356b891adaae37052ba567");
+        assertThat(positioned.get(0).eventId(1))
+                .isEqualTo("88d8ba3dd96d3509976aa9a107599ed63c787b1d7b0cdf5c99aa8e9e1a4ffe98");
+        assertThat(positioned.get(0).shardId()).isEqualTo(positioned.get(2).shardId());
+        assertThat(positioned.get(0).shardId()).isNotEqualTo(positioned.get(1).shardId());
         assertThat(positioned.get(0).envelopes()).extracting(row -> row.after().getString("payload"))
                 .containsExactly("10-first", "10-second");
         assertThat(positioned.stream().flatMap(record -> record.envelopes().stream()).toList())
