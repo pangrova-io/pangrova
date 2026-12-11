@@ -7,9 +7,9 @@ use prost::Message;
 use crate::{
     canonical::pangrova::protocol::v2::{AcceptedSourceSnapshotRef, LanceReadObjectReceipt, exact_object_revision_ref::Provider},
     exact_object::ExactObject,
-    joined_owner::{native_owner::{take_joined_source, LanceCJoinedReadOwner}, JoinedReadTask, JOINED_RANGE_BYTES},
+    joined_owner::{complete_command, native_owner::{take_joined_source, LanceCJoinedReadOwner}, JoinedReadTask, JOINED_RANGE_BYTES},
     managed_reference::{exact_digest32, remaining_commit_time},
-    modern_read_ffi::{ffi, runtime},
+    modern_read_ffi::ffi,
     modern_snapshot_change::{OriginalInitialWinner, prepare_initial_from_original_winners,
         prepare_append_from_original_winners, read_original_ordinary_base},
     modern_storage_ffi::{LanceCBuffer, into_c_buffer},
@@ -162,38 +162,43 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_initial_prepare(
             return Err("Original ordinary candidate requires complete joined owners".into());
         }
         let joined = Arc::new(JoinedReadTask::default());
-        let runtime = runtime()?;
-        let result = runtime.block_on(async {
-            let mut winners = Vec::with_capacity(count);
-            let mut rows = 0u64;
-            for ((input, data, transaction), pair) in decoded.into_iter().zip(slots.chunks_exact_mut(2)) {
-                rows = rows.checked_add(input.rows).ok_or("Original row total overflow")?;
-                winners.push(OriginalInitialWinner {
-                    data: open_original(&joined, &data, &mut pair[0]).await?,
-                    transaction: open_original(&joined, &transaction, &mut pair[1]).await?,
-                    data_sha256: data.digest,
-                    transaction_sha256: transaction.digest,
-                    expected_uuid: uuid_from_digest(&input.attempt_sha256)?,
-                    rows: input.rows,
-                });
-            }
-            let (prepared, rows) = if let Some((reference, bytes)) = original_base {
-                let base = read_original_ordinary_base(bytes, &reference).await.map_err(|error| error.to_string())?;
-                prepare_append_from_original_winners(&root, &base, exact_digest32(reference.manifest_sha256.as_ref())?,
-                    bytes.len() as u64, &winners, schema_fence, fingerprint, final_uuid,
-                    u128::from(timestamp_ms) * 1_000_000, metadata_budget).await.map_err(|error| error.to_string())?
-            } else {
-                (prepare_initial_from_original_winners(&root, &winners, schema_fence, fingerprint,
-                    final_uuid, u128::from(timestamp_ms) * 1_000_000, metadata_budget)
-                    .await.map_err(|error| error.to_string())?, rows)
-            };
-            let frozen = prepared.freeze_in_memory(metadata_budget).await.map_err(|error| error.to_string())?;
-            Ok::<_, String>((frozen, rows))
-        });
-        // No candidate bytes are returned until every entered SDK callback and
-        // its joined owner has actually finished. Failure is not join proof.
-        runtime.block_on(joined.close()).map_err(|error| error.to_string())?;
-        let (frozen, rows) = result?;
+        // Use the existing operation-owned SDK runtime. Joining the original
+        // exact reads alone is not the whole command lifetime; dropping that
+        // runtime also joins its remaining blocking SDK work before returning.
+        let (frozen, rows) = complete_command(deadline, async {
+            let result = async {
+                let mut winners = Vec::with_capacity(count);
+                let mut rows = 0u64;
+                for ((input, data, transaction), pair) in decoded.into_iter().zip(slots.chunks_exact_mut(2)) {
+                    rows = rows.checked_add(input.rows).ok_or("Original row total overflow")?;
+                    winners.push(OriginalInitialWinner {
+                        data: open_original(&joined, &data, &mut pair[0]).await?,
+                        transaction: open_original(&joined, &transaction, &mut pair[1]).await?,
+                        data_sha256: data.digest,
+                        transaction_sha256: transaction.digest,
+                        expected_uuid: uuid_from_digest(&input.attempt_sha256)?,
+                        rows: input.rows,
+                    });
+                }
+                let (prepared, rows) = if let Some((reference, bytes)) = original_base {
+                    let base = read_original_ordinary_base(bytes, &reference).await.map_err(|error| error.to_string())?;
+                    prepare_append_from_original_winners(&root, &base, exact_digest32(reference.manifest_sha256.as_ref())?,
+                        bytes.len() as u64, &winners, schema_fence, fingerprint, final_uuid,
+                        u128::from(timestamp_ms) * 1_000_000, metadata_budget).await.map_err(|error| error.to_string())?
+                } else {
+                    (prepare_initial_from_original_winners(&root, &winners, schema_fence, fingerprint,
+                        final_uuid, u128::from(timestamp_ms) * 1_000_000, metadata_budget)
+                        .await.map_err(|error| error.to_string())?, rows)
+                };
+                let frozen = prepared.freeze_in_memory(metadata_budget).await.map_err(|error| error.to_string())?;
+                Ok::<_, String>((frozen, rows))
+            }.await;
+            // Drain on both successful computation and a returned SDK error.
+            // Failure remains the original non-success ABI outcome; it is not
+            // a new externally observable join receipt.
+            joined.close().await.map_err(|error| error.to_string())?;
+            result
+        })?;
         remaining_commit_time(deadline)?;
         unsafe {
             ptr::write(out_transaction, into_c_buffer(frozen.transaction_bytes));
