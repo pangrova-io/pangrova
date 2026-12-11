@@ -2062,7 +2062,16 @@ fn exact_selected_sdk_stable_scalar_preserves_original_identity() {
                 let page = declarations.index_inventory_page(digest, 0, 2).await.unwrap();
                 let segment = page.segments.iter().find(|item| item.name == "key_idx").unwrap();
                 let field_id = segment.fields[0];
-                let mut accepted = input(&root, fixture, &store).await;
+                let mut manifest_only = input(&root, fixture, &store).await;
+                manifest_only.objects.clear();
+                let planned = open(manifest_only).await.unwrap();
+                planned.require_scalar_projection(&["payload", "key"]).unwrap();
+                let requirements = planned.plan_indexed_i64(digest, field_id).await.unwrap();
+                assert_eq!(requirements.segment_uuid, segment.uuid);
+                assert_eq!(requirements.rows, 514);
+                let original = input(&root, fixture, &store).await;
+                assert_eq!(requirements.objects.len(), original.objects.len() + segment.files.as_ref().unwrap().len());
+                let mut accepted = original;
                 for file in segment.files.as_ref().unwrap() {
                     let location = Path::from_absolute_path(directory.join("_indices")
                         .join(segment.uuid.to_string()).join(&file.path)).unwrap();

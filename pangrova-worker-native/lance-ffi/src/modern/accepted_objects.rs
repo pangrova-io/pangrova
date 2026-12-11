@@ -119,12 +119,12 @@ impl AcceptedObjects {
     /// the relative file path; callers never supply a replacement object key.
     /// This method does not prove that all dependencies of the index are
     /// declared (system/implementation-specific dependencies are separate).
-    pub(crate) fn index_file(
+    pub(crate) fn index_file_path(
         &self,
         manifest: &Manifest,
         index: &IndexMetadata,
         file: &IndexFile,
-    ) -> Result<&ExactObject> {
+    ) -> Result<Path> {
         self.require_manifest(manifest)?;
         // Positive index paths on the primary or an authorized dataset-root
         // base are qualified here. Do not guess a foreign/non-dataset layout.
@@ -147,7 +147,16 @@ impl AcceptedObjects {
         }
         let directory = self.root(index.base_id)?.clone()
             .join("_indices").join(index.uuid.to_string());
-        let path = Path::from_iter(directory.parts().chain(relative.parts()));
+        Ok(Path::from_iter(directory.parts().chain(relative.parts())))
+    }
+
+    pub(crate) fn index_file(
+        &self,
+        manifest: &Manifest,
+        index: &IndexMetadata,
+        file: &IndexFile,
+    ) -> Result<&ExactObject> {
+        let path = self.index_file_path(manifest, index, file)?;
         let receipt = self.require(index.base_id, &path)?;
         if file.size_bytes != receipt.size() {
             return Err(Error::invalid_input(

@@ -71,6 +71,20 @@ impl IndexedRowAddresses {
         })
     }
 
+    pub(crate) fn logical_projection_schema(&self, columns: &[&str]) -> Result<SchemaRef> {
+        if columns.is_empty() || columns.len() > MAX_FIELDS
+            || columns.contains(&lance_core::ROW_ADDR) || columns.contains(&lance_core::ROW_ID)
+        {
+            return Err(invalid("Invalid bounded index result projection"));
+        }
+        let projection = select_schema(self.scope.dataset.manifest(), columns)?;
+        let logical_schema = Schema::from(&projection);
+        if logical_schema.fields().iter().any(|field| field.data_type() != &DataType::Int64) {
+            return Err(invalid("Selected index result projection requires admitted fixed-width fields"));
+        }
+        Ok(Arc::new(logical_schema))
+    }
+
     /// Read a bounded fixed-width logical projection of this same query's
     /// actual sealed addresses. Keep one SDK/store owner and aggregate I/O
     /// budget across all result pages; do not re-open the source or execute
@@ -88,11 +102,8 @@ impl IndexedRowAddresses {
         {
             return Err(invalid("Invalid bounded index result projection"));
         }
+        let logical_schema = self.logical_projection_schema(columns)?;
         let projection = select_schema(self.scope.dataset.manifest(), columns)?;
-        let logical_schema = Schema::from(&projection);
-        if logical_schema.fields().iter().any(|field| field.data_type() != &DataType::Int64) {
-            return Err(invalid("Selected index result projection requires admitted fixed-width fields"));
-        }
         // One signed Int64 per projected field plus the physical uint64
         // address, with a conservative byte allowance for validity masks.
         let row_bytes = (columns.len() + 1) * (std::mem::size_of::<i64>() + 1);
@@ -146,6 +157,18 @@ impl IndexedRowAddresses {
         })
     }
 
+}
+
+pub(crate) struct ScalarIndexPlan {
+    pub(crate) segment_uuid: uuid::Uuid,
+    pub(crate) rows: u64,
+    pub(crate) objects: Vec<PartitionObjectRequirement>,
+    segment_name: String,
+    field_name: String,
+    segment_address_domain: bool,
+    stable: bool,
+    fragments: Vec<(u32, u64)>,
+    index_paths: Vec<Path>,
 }
 
 struct AcceptedScalarQuery {
@@ -229,14 +252,27 @@ impl SnapshotReadSession {
         Ok((ordinal, segment))
     }
 
-    /// Shared positive authority for exact integer scalar operations. The
-    /// selected immutable single segment must cover the entire ordinary
-    /// snapshot, and all its actual declared receipts must be admitted.
-    async fn open_indexed_i64(
+    pub(crate) fn require_scalar_projection(&self, columns: &[&str]) -> Result<()> {
+        if columns.is_empty() || columns.len() > MAX_FIELDS
+            || columns.contains(&lance_core::ROW_ADDR) || columns.contains(&lance_core::ROW_ID)
+        {
+            return Err(invalid("Invalid exact scalar projection"));
+        }
+        let projection = select_schema(&self.manifest, columns)?;
+        if Schema::from(&projection).fields().iter().any(|field| field.data_type() != &DataType::Int64) {
+            return Err(invalid("Exact scalar projection requires admitted fixed-width fields"));
+        }
+        Ok(())
+    }
+
+    /// Original metadata-only planning against the accepted immutable manifest.
+    /// It chooses one complete scalar segment and reports its finite physical
+    /// dependencies. These are requirements, never fresh provider receipts.
+    pub(crate) async fn plan_indexed_i64(
         &self,
         manifest_sha256: [u8; 32],
         field_id: i32,
-    ) -> Result<AcceptedScalarQuery> {
+    ) -> Result<ScalarIndexPlan> {
         if !self.manifest.base_paths.is_empty()
             || self.manifest.branch.is_some()
             || self.manifest.has_managed_blobs()
@@ -252,7 +288,7 @@ impl SnapshotReadSession {
         {
             return Err(invalid("Stable scalar query requires an ordinary unremapped snapshot"));
         }
-        let (segment_offset, segment) = self.select_single_field_segment(manifest_sha256, field_id).await?;
+        let (_, segment) = self.select_single_field_segment(manifest_sha256, field_id).await?;
         if segment.base_id.is_some()
             || segment.dataset_version > self.manifest.version
             || (stable && segment.index_details.is_none())
@@ -273,8 +309,7 @@ impl SnapshotReadSession {
 
         let mut fragments = Vec::with_capacity(self.manifest.fragments.len());
         let mut rows = 0u64;
-        let mut objects = HashMap::new();
-        objects.insert(self.manifest_object.location().clone(), self.manifest_object.clone());
+        let mut requirements = BTreeMap::new();
         for fragment in self.manifest.fragments.iter() {
             if fragment.deletion_file.is_some() || !fragment.overlays.is_empty() {
                 return Err(invalid("Selected scalar query does not admit mutation/remap state"));
@@ -289,8 +324,11 @@ impl SnapshotReadSession {
             fragments.push((u32::try_from(fragment.id)
                 .map_err(|_| invalid("Selected scalar scope fragment id is out of range"))?, physical_rows));
             for file in fragment.files.iter() {
-                let receipt = self.objects.file(&self.manifest, file)?;
-                objects.insert(receipt.location().clone(), receipt);
+                let path = self.objects.file_path(&self.manifest, file)?;
+                let expected = file.file_size_bytes.get().map(|size| size.get());
+                if requirements.insert(path, expected).is_some() {
+                    return Err(invalid("Selected scalar scope repeats a physical data object"));
+                }
             }
         }
         if stable && (rows as usize).checked_mul(STABLE_IDENTITY_ROW_BYTES)
@@ -306,18 +344,53 @@ impl SnapshotReadSession {
             return Err(invalid("Selected scalar segment does not cover the whole snapshot"));
         }
 
-        let index_page = self.index_file_page(manifest_sha256, segment_offset, 0, MAX_INDEX_FILE_PAGE).await?
-            .ok_or_else(|| invalid("Selected scalar index file declarations are unavailable"))?;
-        if index_page.next_offset.is_some() || index_page.files.is_empty() {
-            return Err(invalid("Selected scalar query exceeds its bounded index file inventory"));
+        let declared_files = segment.files.as_ref().filter(|files|
+            !files.is_empty() && files.len() <= MAX_INDEX_FILE_PAGE)
+            .ok_or_else(|| invalid("Selected scalar index file declarations are unavailable or unbounded"))?;
+        let mut index_paths = Vec::with_capacity(declared_files.len());
+        for file in declared_files {
+            let path = self.objects.index_file_path(&self.manifest, segment, file)?;
+            if file.size_bytes == 0 || requirements.insert(path.clone(), Some(file.size_bytes)).is_some() {
+                return Err(invalid("Selected scalar scope repeats an invalid index object"));
+            }
+            index_paths.push(path);
         }
-        let index_paths = index_page.files.iter()
-            .map(|receipt| receipt.location().clone()).collect::<Vec<_>>();
-        for receipt in index_page.files {
-            objects.insert(receipt.location().clone(), receipt.clone());
-        }
-        if objects.len() > MAX_PARTITION_REQUIREMENTS {
+        // The old exact query's bound includes its manifest owner. Keep the
+        // same aggregate receipt limit and bound the serialized path metadata.
+        if requirements.len() >= MAX_PARTITION_REQUIREMENTS {
             return Err(invalid("Selected scalar query exceeds its exact receipt budget"));
+        }
+        let mut path_bytes = 0usize;
+        let objects = requirements.into_iter().map(|(path, expected_bytes)| {
+            path_bytes = path_bytes.checked_add(path.as_ref().len())
+                .filter(|bytes| *bytes <= MAX_PARTITION_REQUIREMENT_BYTES)
+                .ok_or_else(|| invalid("Selected scalar dependency paths exceed their bound"))?;
+            Ok(PartitionObjectRequirement { base: None, path, expected_bytes })
+        }).collect::<Result<Vec<_>>>()?;
+        self.manifest_object.verify().await?;
+        Ok(ScalarIndexPlan {
+            segment_uuid: segment.uuid, segment_name: segment.name.clone(), field_name: field.name.clone(),
+            segment_address_domain: segment.results_are_row_addrs(), stable, fragments, rows, objects, index_paths,
+        })
+    }
+
+    /// Actual query execution reuses the same official manifest requirements
+    /// above. Only the original exact provider receipts can hydrate them.
+    async fn open_indexed_i64(&self, manifest_sha256: [u8; 32], field_id: i32) -> Result<AcceptedScalarQuery> {
+        let plan = self.plan_indexed_i64(manifest_sha256, field_id).await?;
+        let mut objects = HashMap::with_capacity(plan.objects.len() + 1);
+        objects.insert(self.manifest_object.location().clone(), self.manifest_object.clone());
+        for requirement in &plan.objects {
+            let receipt = self.objects.require(requirement.base, &requirement.path)?;
+            if requirement.expected_bytes.is_some_and(|size| size != receipt.size()) {
+                return Err(invalid("Selected scalar declaration differs from its original exact receipt"));
+            }
+            if plan.index_paths.contains(&requirement.path) {
+                // Index metadata is not an authority for a new observation.
+                // Check the exact original version supplied by its owner.
+                receipt.verify().await?;
+            }
+            objects.insert(requirement.path.clone(), receipt.clone());
         }
         self.manifest_object.verify().await?;
         let base = self.objects.root(None)?.clone();
@@ -363,12 +436,12 @@ impl SnapshotReadSession {
             dataset,
             owner,
             manifest_object: self.manifest_object.clone(),
-            index_paths,
-            field_name: field.name.clone(),
-            segment_name: segment.name.clone(),
-            segment_uuid: segment.uuid,
-            fragments,
-            rows, stable, segment_address_domain: segment.results_are_row_addrs(),
+            index_paths: plan.index_paths,
+            field_name: plan.field_name,
+            segment_name: plan.segment_name,
+            segment_uuid: plan.segment_uuid,
+            fragments: plan.fragments,
+            rows: plan.rows, stable: plan.stable, segment_address_domain: plan.segment_address_domain,
         })
     }
 
