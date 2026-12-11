@@ -589,6 +589,7 @@ fn official_schema_rename_drop_and_historical_reads_via_c_abi() {
             access_key: "fixture-access".into(), secret_key: "fixture-secret".into(),
             security_token: String::new(),
         }), oss: None,
+        ordinary_oss_write_policy: None,
     }.encode_to_vec();
     let storage = StorageContext::decode(&binding).unwrap();
     storage.require_source_revision_scope(&uri, &scope).unwrap();

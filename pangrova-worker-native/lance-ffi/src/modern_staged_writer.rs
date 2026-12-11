@@ -883,6 +883,7 @@ mod tests {
                     writer_cache_bytes: 1 << 19,
                     task_attempt: Some(attempt.clone()),
                     data_uri: format!("{dataset}/data/{suffix}.lance"),
+                    base_manifest: None,
                 }),
                 ..Default::default()
             };
