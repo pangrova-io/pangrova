@@ -735,6 +735,24 @@ public final class PostgresGenerationJobStore extends PostgresGenerationJobStore
     }
 
     @Override
+    public List<org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueBuildStatus>
+            listOwnedGeneratedValueBuilds(
+                    org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueMaintenanceTarget target) {
+        return inTransaction("read owned generated jobs", connection ->
+                PostgresGeneratedValueJobControl.status(connection, transactionAuthority, target));
+    }
+
+    @Override
+    public int cancelOwnedGeneratedValueBuilds(
+            org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueMaintenanceTarget target,
+            String artifactId, Instant now) {
+        requireText(artifactId, "artifactId");
+        Objects.requireNonNull(now, "now");
+        return inTransaction("cancel owned generated jobs", connection ->
+                PostgresGeneratedValueJobControl.cancel(connection, transactionAuthority, target, artifactId, now));
+    }
+
+    @Override
     public int cancelArtifactBuilds(String tenantId, String artifactId, Instant now) {
         requireText(tenantId, "tenantId");
         requireText(artifactId, "artifactId");

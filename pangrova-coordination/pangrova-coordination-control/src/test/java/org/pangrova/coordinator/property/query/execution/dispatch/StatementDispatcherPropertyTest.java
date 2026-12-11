@@ -195,8 +195,9 @@ class StatementDispatcherPropertyTest {
 
     @Provide
     Arbitrary<Statement> unsupportedStatements() {
-        return Arbitraries.of(new org.pangrova.parser.api.ast.statement.CancelBackfillStatement(
-                Identifier.of("catalog", "schema", "table"), "col"));
+        return Arbitraries.of(new org.pangrova.parser.api.ast.statement.BackfillColumnStatement(
+                Identifier.of("catalog", "schema", "table"), "col", Optional.empty(),
+                java.util.OptionalInt.empty(), java.util.OptionalInt.empty()));
     }
 
     @Provide

@@ -207,6 +207,20 @@ public interface GenerationJobStore {
     boolean cancelPublicationClaim(
             GenerationJob claim, String owner, long ownerEpoch, String reason, Instant now);
 
+    /** Reads only the current authorized subject's exact generated work for one table. */
+    default List<org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueBuildStatus>
+            listOwnedGeneratedValueBuilds(
+                    org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueMaintenanceTarget target) {
+        throw new UnsupportedOperationException("Generated value maintenance is unavailable");
+    }
+
+    /** Cancels only the exact subject's nonterminal generated jobs after current authority is rechecked. */
+    default int cancelOwnedGeneratedValueBuilds(
+            org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueMaintenanceTarget target,
+            String artifactId, Instant now) {
+        throw new UnsupportedOperationException("Generated value maintenance is unavailable");
+    }
+
     /** Cancels every non-terminal generation for an artifact and fences its work pages. */
     int cancelArtifactBuilds(String tenantId, String artifactId, Instant now);
 

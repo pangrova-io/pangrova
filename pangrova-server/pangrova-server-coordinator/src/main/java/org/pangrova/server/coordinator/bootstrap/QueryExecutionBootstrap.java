@@ -486,6 +486,10 @@ final class QueryExecutionBootstrap {
                 new org.pangrova.coordinator.query.execution.dispatch.task.DescribeTableTask(showDescribeExecutor));
         tasks.put(org.pangrova.parser.api.ast.statement.ShowCatalogsStatement.class,
                 new ShowCatalogsTask(showDescribeExecutor));
+        if (generatedValueMaterialization != null && accessControl != null) {
+            org.pangrova.coordinator.query.execution.dispatch.task.GeneratedValueBackfillTasks.register(
+                    tasks, generatedValueMaterialization, accessControl);
+        }
         // Maintenance
         tasks.put(org.pangrova.parser.api.ast.statement.maintenance.CompactStatement.class,
                 new org.pangrova.coordinator.query.execution.dispatch.task.CompactTask(maintenanceExecutor));

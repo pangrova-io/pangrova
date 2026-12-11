@@ -51,6 +51,22 @@ import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.index.CommitEvent;
 import org.pangrova.connector.api.enums.CommitEventType;
 import org.pangrova.security.api.identity.UserIdentity;
+import org.pangrova.security.api.enums.Privilege;
+import org.pangrova.security.api.policy.PrivilegeGrant;
+import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
+import org.pangrova.persistence.security.postgresql.policy.JdbcRoleStore;
+import org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore;
+import org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore;
+import org.pangrova.security.policy.authorization.DynamicRbacAccessControl;
+import org.pangrova.security.rowfilter.RowLevelSecurityFilter;
+import org.pangrova.security.mask.ColumnMaskingProcessor;
+import org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueMaintenanceTarget;
+import org.pangrova.parser.api.ast.Statement;
+import org.pangrova.parser.api.ast.statement.ShowBackfillStatusStatement;
+import org.pangrova.parser.api.ast.statement.CancelBackfillStatement;
+import org.pangrova.coordinator.query.execution.dispatch.MetadataExecutionFactory;
+import org.pangrova.coordinator.query.execution.dispatch.MetadataTask;
+import org.pangrova.coordinator.query.execution.dispatch.task.GeneratedValueBackfillTasks;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -326,8 +342,16 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
             assertThat(anchors.releaseLocallyDrainedQuery(read)).isTrue();
             assertThat(readReferences(db, read.executionId())).isZero();
         }
-        assertThat(jobs.cancelArtifactBuilds(TENANT, otherJob.artifactId(),
+        grantGeneratedMaintenance(db);
+        var target = new GeneratedValueMaintenanceTarget(TENANT, "alice", TABLE.catalog(), TABLE.schema(),
+                TABLE.table());
+        assertThat(jobs.listOwnedGeneratedValueBuilds(target)).hasSize(2)
+                .extracting(org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueBuildStatus::state)
+                .containsExactlyInAnyOrder(GenerationJobState.PUBLISHED, GenerationJobState.QUEUED);
+        // Preserve the original grace-period fixture while using the actual owned cancellation transaction.
+        assertThat(jobs.cancelOwnedGeneratedValueBuilds(target, otherJob.artifactId(),
                 Instant.now().minus(Duration.ofHours(2)))).isEqualTo(1);
+        assertThat(jobs.cancelOwnedGeneratedValueBuilds(target, otherJob.artifactId(), Instant.now())).isZero();
         service.cleanupDrainedSnapshotPins(() -> true);
         assertThat(jobs.loadAuthorizedGeneratedValueSnapshotPin(TENANT, otherJob.jobId()).orElseThrow().state())
                 .isEqualTo(org.pangrova.persistence.generation.api.enums.SnapshotPinState.RELEASED);
@@ -378,6 +402,51 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
         assertThat(job.dependencySet().nativeSourceIdentity(TABLE.toString(), empty)).isPresent();
         assertThat(jobs.loadAuthorizedGeneratedValueSnapshotPin(TENANT, jobId)).isEmpty();
         assertThat(journal.isDeferredWorkAcknowledged(fingerprint)).isTrue();
+        verifyOwnedBackfillSql(db, registry, service, journal);
+    }
+
+    private static void grantGeneratedMaintenance(javax.sql.DataSource db) {
+        new JdbcGrantStore(db).addGrant(PrivilegeGrant.of("artifact_builder", Privilege.ALTER, "TABLE",
+                TABLE.catalog(), TABLE.schema(), TABLE.table(), null));
+    }
+
+    /** Actual existing AST tasks, original subject/permissions and durable zero-page job. */
+    private static void verifyOwnedBackfillSql(javax.sql.DataSource db, FixedCatalogRegistry registry,
+            DurableGeneratedValueBuildService service, JdbcWriteCommitJournal journal) {
+        grantGeneratedMaintenance(db);
+        var owner = new GeneratedValueMaterializationCoordinator(registry, service, db, journal,
+                ModelAuthorityFixtures.models(),
+                new org.pangrova.persistence.security.postgresql.tenant.PostgresDeferredTenantAuthority(),
+                org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate::lockPublication,
+                TableWriteAuthorityFixture.create());
+        var access = new DynamicRbacAccessControl(new JdbcGrantStore(db), new JdbcRoleStore(db),
+                new RowLevelSecurityFilter(new JdbcRowPolicyStore(db)),
+                new ColumnMaskingProcessor(new JdbcColumnMaskStore(db)));
+        var tasks = new java.util.HashMap<Class<? extends Statement>, MetadataTask<?>>();
+        GeneratedValueBackfillTasks.register(tasks, owner, access);
+        var factory = new MetadataExecutionFactory(tasks);
+        var query = new QuerySession("generated-backfill-control", Map.of(),
+                new UserIdentity("alice", Set.of(), Map.of("tenant_id", TENANT), Instant.EPOCH),
+                TENANT, Optional.empty(),
+                new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+        var context = new StatementExecutionContext(null, query.queryId(), query);
+        var table = Identifier.of(TABLE.catalog(), TABLE.schema(), TABLE.table());
+        var show = new ShowBackfillStatusStatement(table);
+        assertThat(factory.execute(show, context).rows()).singleElement().satisfies(row -> {
+            assertThat(row.getString("state")).isEqualTo("READY_TO_PUBLISH");
+            assertThat(row.getInt("expected_pages")).isZero();
+        });
+        var cancel = new CancelBackfillStatement(table, definitions().getDefinitions(0).getTargetColumn());
+        assertThat(factory.execute(cancel, context).rows()).singleElement().satisfies(row ->
+                assertThat(row.getInt("cancelled_jobs")).isOne());
+        assertThat(factory.execute(cancel, context).rows()).singleElement().satisfies(row ->
+                assertThat(row.getInt("cancelled_jobs")).isZero());
+        assertThat(factory.execute(show, context).rows()).singleElement().satisfies(row ->
+                assertThat(row.getString("state")).isEqualTo("CANCELLED"));
+        assertThat(org.pangrova.query.statement.StatementClassifier.requiresLeaderRouting(cancel)).isTrue();
+        assertThat(org.pangrova.query.statement.StatementClassifier.requiresDdlAudit(cancel)).isTrue();
+        assertThat(tasks).doesNotContainKey(
+                org.pangrova.parser.api.ast.statement.BackfillColumnStatement.class);
     }
 
     private void assertFirstPinnedPage(String jobId) {

@@ -30,6 +30,8 @@ import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
 import org.pangrova.security.api.exception.AuthorizationDeniedException;
 import javax.sql.DataSource;
 
+import java.time.Instant;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -102,6 +104,19 @@ public final class GeneratedValueMaterializationCoordinator implements CommitLis
     GeneratedSourceReads.ObservedRead compileSource(QualifiedTableName table, java.util.List<String> columns,
                                                    ConnectorSession session) {
         return buildService.compileSource(table, columns, session);
+    }
+
+    /** Reports the original user's own currently authorized generated job progress. */
+    public List<org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueBuildStatus> ownedBuildStatus(
+            org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueMaintenanceTarget target) {
+        return buildService.ownedBuildStatus(target);
+    }
+
+    /** Cancels only the original subject's already-existing unfinished generated jobs. */
+    public int cancelOwnedBuilds(
+            org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueMaintenanceTarget target,
+            String column, Instant now) {
+        return buildService.cancelOwnedBuilds(target, column, now);
     }
 
     /** Validates an ASYNC write before any connector mutation begins. */

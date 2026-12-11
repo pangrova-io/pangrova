@@ -69,6 +69,11 @@ public final class PermissionChecker {
             // The task's atomic persistence operation rechecks current grant-option authority under the mutation gate.
             return;
         }
+        if (stmt instanceof org.pangrova.parser.api.ast.statement.ShowBackfillStatusStatement
+                || stmt instanceof org.pangrova.parser.api.ast.statement.CancelBackfillStatement) {
+            checkGeneratedBackfill(stmt, context, accessControl, user);
+            return;
+        }
         if (stmt instanceof DescribeTableStatement describe) {
             checkDescribe(describe, context, accessControl, user);
             return;
@@ -133,6 +138,22 @@ public final class PermissionChecker {
                 accessControl.checkCanAlterTable(user, parts.catalog(), parts.schema(), parts.table());
             case MAINTENANCE -> checkMaintenance(stmt, user, accessControl, parts);
             default -> { /* Non-table operations have their own authority boundary. */ }
+        }
+    }
+
+    private static void checkGeneratedBackfill(Statement statement, QuerySession context,
+            AccessControl authority, UserIdentity user) {
+        if (authority == null || user == null || context == null) {
+            throw new AccessDeniedException("Authenticated generated backfill authority is required");
+        }
+        var table = StatementTableTargets.resolve(statement, context);
+        checkReservedDynamicTableGeneration(statement, table);
+        if (statement instanceof org.pangrova.parser.api.ast.statement.CancelBackfillStatement) {
+            authority.checkCanAlterTable(user, table.catalog(), table.schema(), table.table());
+        } else {
+            var read = authority.beginReadAuthorization(user);
+            read.requireSelect(table.catalog(), table.schema(), table.table());
+            read.requireUnfilteredMetadata(table.catalog(), table.schema(), table.table());
         }
     }
 

@@ -23,7 +23,7 @@ public final class StatementClassifier {
                     PUBLISH_FEATURE_VIEW, MATERIALIZE_FEATURE_VIEW, CREATE_TRAINING_DATASET,
                     PUBLISH_TRAINING_DATASET, RETIRE_TRAINING_DATASET, CREATE_STAGE, ALTER_STAGE,
                     DROP_STAGE, CREATE_VOLUME, ALTER_VOLUME, DROP_VOLUME,
-                    GRANT_PRIVILEGE, REVOKE_PRIVILEGE -> StatementCategory.DDL;
+                    GRANT_PRIVILEGE, REVOKE_PRIVILEGE, CANCEL_BACKFILL -> StatementCategory.DDL;
             case SET_SESSION -> StatementCategory.SESSION;
             case INSERT, INSERT_OVERWRITE, INSERT_SELECT, DELETE, UPDATE, MERGE -> StatementCategory.DML;
             case EXPLAIN -> StatementCategory.EXPLAIN;
@@ -47,7 +47,7 @@ public final class StatementClassifier {
             case CREATE_STREAM, ALTER_STREAM, DROP_STREAM, SHOW_STREAMS, DESCRIBE_STREAM -> StatementCategory.STREAM;
             case QUERY, SET_QUERY, CTE_QUERY, INCREMENTAL_READ -> StatementCategory.QUERY;
             // These parsed operations have no execution implementation. Never fall through to a query.
-            case BACKFILL_COLUMN, CANCEL_BACKFILL -> StatementCategory.UNKNOWN;
+            case BACKFILL_COLUMN -> StatementCategory.UNKNOWN;
         };
     }
 

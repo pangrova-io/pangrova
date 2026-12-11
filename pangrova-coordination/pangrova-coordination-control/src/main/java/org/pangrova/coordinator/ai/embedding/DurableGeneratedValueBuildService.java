@@ -248,6 +248,20 @@ public final class DurableGeneratedValueBuildService {
                 candidate.capabilityInventory(), inventorySha256, bindings));
     }
 
+    /** Reads only the exact authenticated subject's already-existing generated jobs. */
+    List<org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueBuildStatus> ownedBuildStatus(
+            org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueMaintenanceTarget target) {
+        return store.listOwnedGeneratedValueBuilds(target);
+    }
+
+    /** Uses the original generated artifact identity; never starts or synthesizes a job. */
+    int cancelOwnedBuilds(
+            org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueMaintenanceTarget target,
+            String column, Instant now) {
+        var table = new QualifiedTableName(target.catalogName(), target.schemaName(), target.tableName());
+        return store.cancelOwnedGeneratedValueBuilds(target, artifactId(sourceId(table), column), now);
+    }
+
     /** Cancels all unfinished generations of one generated target. */
     public int cancel(
             QualifiedTableName table, String targetColumn, UserIdentity user, Instant now) {
