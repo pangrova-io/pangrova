@@ -34,6 +34,7 @@ import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -282,6 +283,71 @@ public final class IcebergReservedFileIO implements IcebergOriginalFileIO, Icebe
         if (sealed || failed) throw new IllegalStateException("Iceberg SDK stage cannot admit new outputs");
     }
 
+    private GroupReadScope groupRead;
+
+    /** One original group, not a grant to any URI outside its already accepted exact memberships. */
+    synchronized org.pangrova.connector.iceberg.write.IcebergCompactionMaintenance.ReadScope openGroupRead(
+            List<CatalogObjectMembership.Required> selected, long maxBytes, Runnable checkpoint) {
+        requireOpen();
+        Objects.requireNonNull(checkpoint);
+        if (groupRead != null || reads != 0 || maxBytes <= 0 || selected.isEmpty()) {
+            throw new IllegalStateException("Iceberg group read requires its original idle exact owner");
+        }
+        var allowed = new java.util.HashSet<String>();
+        for (var required : selected) {
+            var receipt = members.get(required.uri());
+            if (receipt == null || receipt.bytes() != required.expectedBytes() || !allowed.add(required.uri())) {
+                throw new IllegalArgumentException("Iceberg group read differs from original admitted membership");
+            }
+        }
+        groupRead = new GroupReadScope(java.util.Set.copyOf(allowed), maxBytes, checkpoint);
+        return groupRead;
+    }
+
+    @Override public void chargeRange(String uri, long amount) throws IOException {
+        Runnable checkpoint = null;
+        synchronized (this) {
+            if (groupRead != null) {
+                groupRead.charge(uri, amount);
+                checkpoint = groupRead.checkpoint;
+            }
+        }
+        // A host lease callback must not run while retaining the FileIO monitor.
+        if (checkpoint != null) checkpoint.run();
+    }
+
+    private final class GroupReadScope implements
+            org.pangrova.connector.iceberg.write.IcebergCompactionMaintenance.ReadScope {
+        private final java.util.Set<String> members;
+        private final Runnable checkpoint;
+        private long remaining;
+        private boolean closed;
+
+        GroupReadScope(java.util.Set<String> members, long maximum, Runnable checkpoint) {
+            this.members = members;
+            this.remaining = maximum;
+            this.checkpoint = checkpoint;
+        }
+
+        void charge(String uri, long bytes) throws IOException {
+            if (closed || !members.contains(uri) || bytes <= 0 || bytes > remaining) {
+                throw new IOException("Iceberg exact group range exceeds its original input budget");
+            }
+            remaining -= bytes;
+        }
+
+        @Override public void close() {
+            synchronized (IcebergReservedFileIO.this) {
+                if (closed) return;
+                if (groupRead != this || reads != 0) {
+                    throw new IllegalStateException("Iceberg original group reads have not joined");
+                }
+                closed = true;
+                groupRead = null;
+            }
+        }
+    }
+
     @Override
     public synchronized IcebergExactInputFile.Lease retainRead() {
         requireOpen();
@@ -308,6 +374,9 @@ public final class IcebergReservedFileIO implements IcebergOriginalFileIO, Icebe
     public synchronized InputFile newInputFile(String uri) {
         requireOpen();
         String relative = objects.relative(uri);
+        if (groupRead != null && !groupRead.members.contains(uri)) {
+            throw new IllegalArgumentException("Iceberg object is outside its original group read");
+        }
         var receipt = members.get(uri);
         if (receipt == null) throw new IllegalArgumentException("Iceberg SDK file is outside its admitted object set");
         return new IcebergExactInputFile(uri, relative, revision(uri, receipt), location, accessor, windowBytes, this);
@@ -518,7 +587,7 @@ public final class IcebergReservedFileIO implements IcebergOriginalFileIO, Icebe
         byte[] result;
         synchronized (this) {
             requireWritable();
-            if (compaction == null || reads != 0 || drafts != 0 || !activeDraftOutputs.isEmpty()) {
+            if (compaction == null || groupRead != null || reads != 0 || drafts != 0 || !activeDraftOutputs.isEmpty()) {
                 throw new IllegalStateException("Iceberg original SDK stage owners have not joined");
             }
             result = compaction.requireSdkReceipt(sdk, spec);
@@ -552,7 +621,7 @@ public final class IcebergReservedFileIO implements IcebergOriginalFileIO, Icebe
     /** A verified inventory, not an accepted catalog pointer or format closure. */
     public synchronized Map<String, CatalogObjectMembership.Receipt> freeze() {
         requireOpen();
-        if (failed || reads != 0 || drafts != 0 || transferring || !activeDraftOutputs.isEmpty()
+        if (failed || groupRead != null || reads != 0 || drafts != 0 || transferring || !activeDraftOutputs.isEmpty()
                 || compaction != null && !compaction.completed()) {
             throw new IllegalStateException("Iceberg SDK stage cannot freeze until successful owners drain");
         }
@@ -702,6 +771,11 @@ public final class IcebergReservedFileIO implements IcebergOriginalFileIO, Icebe
         draining = true;
         if (reads != 0 || drafts != 0 || transferring || !activeDraftOutputs.isEmpty()) {
             throw new IllegalStateException("Iceberg SDK stage owners have not drained");
+        }
+        if (groupRead != null) {
+            // A failed scope close may have retained outstanding readers. Once every
+            // original stream has joined, the retiring FileIO can retire that scope.
+            groupRead.close();
         }
         if (compaction != null) {
             try {

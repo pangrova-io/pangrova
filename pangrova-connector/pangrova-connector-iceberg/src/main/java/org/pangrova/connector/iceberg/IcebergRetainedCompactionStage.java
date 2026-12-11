@@ -28,12 +28,15 @@ final class IcebergRetainedCompactionStage implements AutoCloseable {
     private final BaseTable table;
     private final IcebergCompactionMaintenance maintenance;
     private final IcebergCompactionMaintenance.SortedStage sorted;
+    private final IcebergCompactionMaintenance.VerifiedInput groupRead;
 
     private IcebergRetainedCompactionStage(TaskRequest request, IcebergCompactionAdmission.StageSource source,
-            IcebergReservedFileIO io, BaseTable table, boolean sortedStage, Runnable requireActive) {
+            IcebergReservedFileIO io, BaseTable table, boolean sortedStage, Runnable requireActive,
+            IcebergCompactionMaintenance.VerifiedInput groupRead) {
         this.source = source;
         this.io = io;
         this.table = table;
+        this.groupRead = groupRead;
         maintenance = IcebergCompactionMaintenance.configuredRetainedPlanning(table);
         sorted = sortedStage ? maintenance.openSortedStage(request, CompactionStageCodec.decodeTask(request),
                 requireActive) : null;
@@ -72,7 +75,7 @@ final class IcebergRetainedCompactionStage implements AutoCloseable {
             requireActive.run();
             source.requireActive().run();
         });
-        var access = source.groups().open(group.members());
+        var access = source.groups().open(group.input().members());
         var io = IcebergReservedFileIO.openCompactionStage(request, access.objects(), scope, location, stores.get(),
                 spool, limits, access.members());
         try {
@@ -82,7 +85,7 @@ final class IcebergRetainedCompactionStage implements AutoCloseable {
                     sortedStage, () -> {
                         requireActive.run();
                         source.requireActive().run();
-                    });
+                    }, group.input());
         } catch (RuntimeException | Error failure) {
             ResourceCloser.closeOnFailure(failure, io);
             throw failure;
@@ -91,7 +94,9 @@ final class IcebergRetainedCompactionStage implements AutoCloseable {
 
     /** The SDK joins its ordinary data writer before independently verified physical objects are reserved/submitted. */
     /** The exact format-owned group is derived from original task bytes, never selected by a remote peer. */
-    record VerifiedGroup(TableMetadata metadata, List<CatalogObjectMembership.Required> members) {}
+    record VerifiedGroup(TableMetadata metadata, IcebergCompactionMaintenance.VerifiedInput input) {
+        List<CatalogObjectMembership.Required> members() { return input.members(); }
+    }
 
     static VerifiedGroup readGroup(IcebergCompactionPlanningFormat.StageHeader source,
             Supplier<ObjectStoreAccessorProvider> stores, int windowBytes, int readStreams, boolean sorted,
@@ -114,7 +119,7 @@ final class IcebergRetainedCompactionStage implements AutoCloseable {
                 throw new UnsupportedOperationException("Iceberg stage differs from its original execution owner");
             }
             var planning = IcebergCompactionMaintenance.configuredRetainedPlanning(selected);
-            var members = planning.verifiedInputMembers(attempt);
+            var members = planning.verifiedInput(attempt);
             requireActive.run();
             return new VerifiedGroup(metadata, members);
         }
@@ -135,8 +140,15 @@ final class IcebergRetainedCompactionStage implements AutoCloseable {
             source.requireActive().run();
         };
         checkpoint.run();
-        var sdk = sorted == null ? maintenance.stage(source.request().attempt(), checkpoint)
-                : sorted.execute(resources, checkpoint);
+        CompactionStage.Receipt sdk;
+        if (IcebergCompactionAdmission.isDeleteAwareReference(source.request().attempt().group())) {
+            try (var reads = io.openGroupRead(groupRead.members(), groupRead.maxReadBytes(), checkpoint)) {
+                sdk = maintenance.stage(source.request().attempt(), checkpoint);
+            }
+        } else {
+            sdk = sorted == null ? maintenance.stage(source.request().attempt(), checkpoint)
+                    : sorted.execute(resources, checkpoint);
+        }
         try {
             return io.sealCompactionOutputs(sdk, table.spec(), checkpoint);
         } catch (IOException failure) {

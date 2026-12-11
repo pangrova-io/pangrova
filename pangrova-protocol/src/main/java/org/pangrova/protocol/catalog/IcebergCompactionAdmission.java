@@ -32,6 +32,22 @@ public record IcebergCompactionAdmission(String principal, ConnectorMaintenanceR
         IcebergCatalogPublication.Retained parent) {
     private static final int MAX_IDENTITY_BYTES = 8192;
 
+    /** Distinct ordinary delete-aware format input; old plain/sorted wires are unchanged. */
+    public static final int DELETE_AWARE_GROUP_WIRE_VERSION = 3;
+
+    /** Format-owned wire recognition, not a source grant or successful original output claim. */
+    public static boolean isDeleteAwareReference(CompactionPlan.Group group) {
+        try {
+            byte[] wire = java.util.Base64.getDecoder().decode(group.inputReference());
+            return wire.length > Integer.BYTES * 2 + Long.BYTES && wire.length <= 8 * 1024 * 1024
+                    && ByteBuffer.wrap(wire).getInt() == DELETE_AWARE_GROUP_WIRE_VERSION
+                    && Sha256Digests.equalSha256(group.inputInventorySha256(), Sha256Digests.sha256Hex(wire));
+        } catch (IllegalArgumentException malformed) {
+            return false;
+        }
+    }
+
+
     /** The accepted parent and maintenance run must describe the same controlled table. */
     public IcebergCompactionAdmission {
         requireOriginal(principal, run, ParentReference.from(parent));

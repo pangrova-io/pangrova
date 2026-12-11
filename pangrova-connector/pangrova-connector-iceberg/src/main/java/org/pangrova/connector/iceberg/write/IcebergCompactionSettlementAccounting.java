@@ -62,6 +62,33 @@ final class IcebergCompactionSettlementAccounting {
         return outputs;
     }
 
+    /** Independent source row effect, using the caller's original exact per-group range budget. */
+    static void verifyDeleteAware(org.apache.iceberg.Table table, List<FileScanTask> input,
+            List<DataFile> output, IcebergCompactionResult.DeleteEffect original, FileFormat format,
+            Runnable checkpoint) {
+        long physical = 0;
+        long surviving = 0;
+        for (var task : input) {
+            var measured = IcebergCompactionRows.readExactDeleteEffect(table, task, ignored -> {}, checkpoint);
+            physical = Math.addExact(physical, measured.physicalRows());
+            surviving = Math.addExact(surviving, measured.survivingRows());
+        }
+        var spec = table.spec();
+        var partition = StructLikeWrapper.forType(spec.partitionType()).set(input.get(0).file().partition());
+        long rows = 0;
+        for (var file : output) {
+            checkpoint.run();
+            if (file.format() != format || file.specId() != spec.specId()
+                    || !partition.equals(StructLikeWrapper.forType(spec.partitionType()).set(file.partition()))) {
+                throw new IllegalStateException("Iceberg delete-aware output differs from its original policy");
+            }
+            rows = Math.addExact(rows, file.recordCount());
+        }
+        if (physical != original.inputRows() || surviving != original.survivingRows() || rows != surviving) {
+            throw new IllegalStateException("Iceberg independent original delete effect differs from settlement");
+        }
+    }
+
     /** The retained physical inventory has already independently verified the exact SDK descriptors. */
     static void verifyRetained(PartitionSpec spec, List<FileScanTask> input, CompactionPlan.Group group,
             List<DataFile> output, FileFormat format, Integer sortOrderId, Runnable checkpoint) {

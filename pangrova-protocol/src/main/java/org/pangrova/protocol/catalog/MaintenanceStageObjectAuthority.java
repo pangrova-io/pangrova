@@ -62,14 +62,23 @@ public interface MaintenanceStageObjectAuthority {
                 "version", receipt.revision().versionId(), "sha256", receipt.sha256()));
     }
 
+    /** A result-only rewrite is not an empty/no-op task and still owns its original result object. */
+    enum ResultShape { DATA_AND_RESULT, RESULT_ONLY }
+
     /** The independently reopened original terminal stage and exactly one result object with its data outputs. */
     record Settled(CompactionStage.Receipt receipt, CatalogObjectMembership.ExactReceipt result,
-            List<CatalogObjectMembership.ExactReceipt> data) {
+            List<CatalogObjectMembership.ExactReceipt> data, ResultShape shape) {
+        public Settled(CompactionStage.Receipt receipt, CatalogObjectMembership.ExactReceipt result,
+                List<CatalogObjectMembership.ExactReceipt> data) {
+            this(receipt, result, data, ResultShape.DATA_AND_RESULT);
+        }
+
         public Settled {
             Objects.requireNonNull(receipt);
             Objects.requireNonNull(result);
             data = List.copyOf(data);
-            if (data.isEmpty() || receipt.outputFiles() != data.size() + 1
+            Objects.requireNonNull(shape);
+            if (data.isEmpty() != (shape == ResultShape.RESULT_ONLY) || receipt.outputFiles() != data.size() + 1
                     || !resultReference(result).equals(receipt.receiptReference())) {
                 throw new IllegalArgumentException("Settled stage differs from its original result reference");
             }

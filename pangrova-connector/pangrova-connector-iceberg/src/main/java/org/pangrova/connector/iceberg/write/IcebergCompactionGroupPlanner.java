@@ -111,13 +111,21 @@ public final class IcebergCompactionGroupPlanner {
     static GroupCursor openCursor(Table table, long snapshot, IcebergCompactionDataStage.Limits limits,
             Window window, int maxGroupWireBytes, Runnable checkpoint, IcebergCompactionOrder order)
             throws IOException {
+        return openCursor(table, snapshot, limits, window, maxGroupWireBytes, checkpoint, order, false);
+    }
+
+    static GroupCursor openCursor(Table table, long snapshot, IcebergCompactionDataStage.Limits limits,
+            Window window, int maxGroupWireBytes, Runnable checkpoint, IcebergCompactionOrder order,
+            boolean deleteAware) throws IOException {
         Objects.requireNonNull(table, "table");
         order.requireTable(table);
+        if (deleteAware && order.sorted()) throw new IllegalArgumentException("Delete-aware sorting is not qualified");
         if (table.currentSnapshot() == null || table.currentSnapshot().snapshotId() != snapshot) {
             throw new IllegalArgumentException("Iceberg compaction planning requires its original snapshot");
         }
         var ready = new ArrayDeque<Group>();
-        var planner = new PartitionWindows(table, snapshot, limits, window, maxGroupWireBytes, ready::addLast, order);
+        var planner = new PartitionWindows(table, snapshot, limits, window, maxGroupWireBytes, ready::addLast, order,
+                deleteAware);
         var ordered = new IcebergCompactionOrderedTasks(window, table.location());
         IcebergCompactionOrderedTasks.Cursor source = null;
         try {
@@ -172,11 +180,19 @@ public final class IcebergCompactionGroupPlanner {
             while (ready.isEmpty()) {
                 checkpoint.run();
                 if (!exhausted) {
-                    var task = source.next();
-                    if (task.isPresent()) {
-                        var descriptor = task.orElseThrow();
-                        planner.addEligible(descriptor.task(), descriptor.framedBytes());
-                        continue;
+                    if (planner.deleteAware) {
+                        var wire = source.nextWire();
+                        if (wire.isPresent()) {
+                            planner.addDeleteAware(wire.orElseThrow());
+                            continue;
+                        }
+                    } else {
+                        var task = source.next();
+                        if (task.isPresent()) {
+                            var descriptor = task.orElseThrow();
+                            planner.addEligible(descriptor.task(), descriptor.framedBytes());
+                            continue;
+                        }
                     }
                     exhausted = true;
                 }
@@ -212,7 +228,7 @@ public final class IcebergCompactionGroupPlanner {
         Objects.requireNonNull(window, "planning window");
         Objects.requireNonNull(receiver, "receiver");
         var planner = new PartitionWindows(table, snapshot, limits, window,
-                IcebergCompactionGroupCodec.MAX_WIRE_BYTES, receiver, IcebergCompactionOrder.UNSORTED);
+                IcebergCompactionGroupCodec.MAX_WIRE_BYTES, receiver, IcebergCompactionOrder.UNSORTED, false);
         for (var task : tasks) {
             planner.add(task);
         }
@@ -226,6 +242,7 @@ public final class IcebergCompactionGroupPlanner {
         private final Window window;
         private final int maxGroupWireBytes;
         private final IcebergCompactionOrder order;
+        private final boolean deleteAware;
         private final int headerBytes;
         private final Receiver receiver;
         private final IcebergCompactionGroupCodec.SourceSchema schema;
@@ -243,7 +260,8 @@ public final class IcebergCompactionGroupPlanner {
         private long peakMetadataBytes;
 
         PartitionWindows(Table table, long snapshot, IcebergCompactionDataStage.Limits limits,
-                Window window, int maxGroupWireBytes, Receiver receiver, IcebergCompactionOrder order) {
+                Window window, int maxGroupWireBytes, Receiver receiver, IcebergCompactionOrder order,
+                boolean deleteAware) {
             int header = IcebergCompactionGroupCodec.headerBytes(order);
             if (maxGroupWireBytes <= header + Integer.BYTES
                     || window.metadataBytes() <= header + Integer.BYTES
@@ -256,6 +274,7 @@ public final class IcebergCompactionGroupPlanner {
             this.window = window;
             this.maxGroupWireBytes = maxGroupWireBytes;
             this.order = order;
+            this.deleteAware = deleteAware;
             this.headerBytes = header;
             this.receiver = receiver;
             this.schema = IcebergCompactionGroupCodec.SourceSchema.from(table);
@@ -270,8 +289,24 @@ public final class IcebergCompactionGroupPlanner {
             }
         }
 
-        byte[] prepare(FileScanTask task) {
+        byte[] prepare(FileScanTask task) throws IOException {
             scanned++;
+            if (deleteAware) {
+                if (task.deletes().isEmpty()) {
+                    other++;
+                    return null;
+                }
+                // One whole original delete-bearing data file per initial private
+                // group keeps its file and delete attachment census independently bounded.
+                var selection = IcebergCompactionDeleteInputs.verify(table, snapshot, List.of(task), limits);
+                var encoded = IcebergCompactionGroupCodec.encodeDeleteAware(table, snapshot, List.of(task), limits);
+                var wire = encoded.bytes();
+                if (selection.objects().size() > window.files()
+                        || wire.length > Math.min(window.metadataBytes(), maxGroupWireBytes)) {
+                    throw new IOException("Iceberg original delete-aware group exceeds its exact metadata budget");
+                }
+                return wire;
+            }
             long bytes = task.file().fileSizeInBytes();
             if (bytes >= smallFileThreshold || !IcebergCompactionDataStage.isPlainFile(task, table.spec().specId())
                     || !schema.matches(task)) {
@@ -286,6 +321,21 @@ public final class IcebergCompactionGroupPlanner {
                 return null;
             }
             return wire;
+        }
+
+        void addDeleteAware(byte[] wire) throws IOException {
+            String digest = Sha256Digests.sha256Hex(wire);
+            var decoded = IcebergCompactionGroupCodec.decodeDeleteAwareInput(table, snapshot, wire, digest, limits);
+            var selection = IcebergCompactionDeleteInputs.verify(table, snapshot, decoded.tasks(), limits);
+            var task = decoded.tasks().get(0);
+            receiver.accept(new Group(selection.objects().size(), selection.uniqueInputBytes(),
+                    selection.physicalRows(), new IcebergCompactionGroupCodec.Encoded(wire, digest),
+                    partitionFingerprint(task)));
+            selected++;
+            groups++;
+            peakPartitions = Math.max(peakPartitions, 1);
+            peakFiles = Math.max(peakFiles, selection.objects().size());
+            peakMetadataBytes = Math.max(peakMetadataBytes, wire.length);
         }
 
         void addEligible(FileScanTask task, int taskBytes) throws IOException {

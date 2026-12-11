@@ -31,6 +31,43 @@ public final class IcebergCompactionResult {
     // The existing CompactionStage SDK wire reference is bounded to 64 KiB,
     // before it is stored as the physical result object.
     private static final int MAX_SDK_REFERENCE_BYTES = 64 * 1024;
+    private static final String DELETE_EFFECT = "ICEBERG_DELETE_EFFECT_V3";
+    private static final String EMPTY_OUTPUT = "[]";
+
+    /** Exact physical input and actual visible output counts, separate from SDK output descriptors. */
+    record DeleteEffect(long inputRows, long survivingRows, String inventory) {
+        DeleteEffect {
+            if (inputRows < 0 || survivingRows < 0 || survivingRows > inputRows
+                    || (survivingRows == 0) != EMPTY_OUTPUT.equals(inventory)) {
+                throw new IllegalArgumentException("Invalid original Iceberg delete effect");
+            }
+        }
+
+        String reference() {
+            return DELETE_EFFECT + "\t" + inputRows + "\t" + survivingRows + "\n" + inventory;
+        }
+    }
+
+    static String deleteReference(IcebergCompactionDataStage.DeleteAwareResult result, PartitionSpec spec) {
+        return new DeleteEffect(result.inputRows(), result.survivingRows(),
+                IcebergCompactionSettlementAccounting.reference(result.files(), spec)).reference();
+    }
+
+    static DeleteEffect deleteEffect(String reference) {
+        int separator = reference.indexOf('\n');
+        if (separator < 0) throw new IllegalArgumentException("Missing original Iceberg delete effect");
+        var header = reference.substring(0, separator).split("\t", -1);
+        if (header.length != 3 || !DELETE_EFFECT.equals(header[0])) {
+            throw new IllegalArgumentException("Missing original Iceberg delete effect");
+        }
+        var effect = new DeleteEffect(Long.parseLong(header[1]), Long.parseLong(header[2]),
+                reference.substring(separator + 1));
+        if (!effect.reference().equals(reference)) {
+            throw new IllegalArgumentException("Noncanonical original Iceberg delete effect");
+        }
+        return effect;
+    }
+
 
     private IcebergCompactionResult() {}
 
@@ -72,6 +109,31 @@ public final class IcebergCompactionResult {
         }
     }
 
+    /** Exact SDK data descriptors, using the original group-selected result shape. */
+    public static void visitSdkInventory(CompactionStage.Attempt attempt, String reference, PartitionSpec spec,
+            int expectedFiles, Function<String, Long> expectedSize, Consumer<DataFile> receiver,
+            Runnable checkpoint) {
+        if (!IcebergCompactionAdmission.isDeleteAwareReference(attempt.group())) {
+            visitInventory(reference, spec, expectedFiles, expectedSize, receiver, checkpoint);
+            return;
+        }
+        var effect = deleteEffect(reference);
+        if (expectedFiles == 0) {
+            if (effect.survivingRows() != 0 || !EMPTY_OUTPUT.equals(effect.inventory())) {
+                throw new IllegalStateException("Iceberg result-only stage is not an exact empty output");
+            }
+            return;
+        }
+        long[] rows = {0};
+        visitInventory(effect.inventory(), spec, expectedFiles, expectedSize, file -> {
+            rows[0] = Math.addExact(rows[0], file.recordCount());
+            receiver.accept(file);
+        }, checkpoint);
+        if (rows[0] != effect.survivingRows()) {
+            throw new IllegalStateException("Iceberg SDK output rows differ from the actual delete effect");
+        }
+    }
+
     /**
      * Interprets the original, independently reopened settled physical result and its already read exact bytes.
      * The original host must establish settlement, drain and exact read access; this routine opens no objects,
@@ -85,7 +147,12 @@ public final class IcebergCompactionResult {
         requireOriginalResult(attempt, scope, settled, exactResult);
         var sizes = physicalDataSizes(attempt, scope, settled, checkpoint);
         var files = new ArrayList<DataFile>(sizes.size());
-        visitInventory(decodeReference(exactResult), spec, sizes.size(), sizes::get, files::add, checkpoint);
+        boolean deleteAware = IcebergCompactionAdmission.isDeleteAwareReference(attempt.group());
+        if (settled.shape() == MaintenanceStageObjectAuthority.ResultShape.RESULT_ONLY && !deleteAware) {
+            throw new IllegalStateException("Original plain Iceberg stage cannot settle only a format result");
+        }
+        visitSdkInventory(attempt, decodeReference(exactResult), spec, sizes.size(), sizes::get, files::add,
+                checkpoint);
         return List.copyOf(files);
     }
 

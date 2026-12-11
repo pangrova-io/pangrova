@@ -52,6 +52,7 @@ final class IcebergExactInputFile implements InputFile {
 
     interface LeaseSource {
         Lease retainRead();
+        default void chargeRange(String uri, long bytes) throws IOException { }
     }
 
     @Override public long getLength() { return revision.sizeBytes(); }
@@ -121,6 +122,7 @@ final class IcebergExactInputFile implements InputFile {
             // A bounded window becomes readable only after the exact response
             // and its transport close have both completed successfully.
             try {
+                leases.chargeRange(path, count);
                 response = ExactObjectRangeWindow.open(accessor, location, revision, position, count);
                 response.readFully(window, 0, count);
             } catch (IOException | RuntimeException | Error failure) {

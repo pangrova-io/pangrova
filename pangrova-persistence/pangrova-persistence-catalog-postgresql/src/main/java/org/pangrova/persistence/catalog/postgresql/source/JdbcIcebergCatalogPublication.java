@@ -119,7 +119,8 @@ final class JdbcIcebergCatalogPublication {
         var scope = plan.scope();
         String seal = JdbcCompactionSettlement.requireComplete(c, input.plan(), settlements,
                 Optional.of(new JdbcCompactionSettlement.Physical(scope,
-                        id -> IcebergCompactionAdmission.stageResultUri(scope.tableRoot(), id))),
+                        id -> IcebergCompactionAdmission.stageResultUri(scope.tableRoot(), id),
+                        IcebergCompactionAdmission::isDeleteAwareReference)),
                 "Iceberg", "pangrova-iceberg-compaction-physical-settlement-v1", verified -> {
                     var result = verified.result();
                     results.add(result.object().uri());
@@ -501,7 +502,8 @@ final class JdbcIcebergCatalogPublication {
         var scope = plan.scope();
         String seal = JdbcCompactionSettlement.requireComplete(c, input.plan(), settlements,
                 Optional.of(new JdbcCompactionSettlement.Physical(scope,
-                        id -> IcebergCompactionAdmission.stageResultUri(scope.tableRoot(), id))),
+                        id -> IcebergCompactionAdmission.stageResultUri(scope.tableRoot(), id),
+                        IcebergCompactionAdmission::isDeleteAwareReference)),
                 "Iceberg", "pangrova-iceberg-compaction-physical-settlement-v1");
         try (var query = c.prepareStatement("""
                 SELECT version_after FROM table_control_maintenance_run

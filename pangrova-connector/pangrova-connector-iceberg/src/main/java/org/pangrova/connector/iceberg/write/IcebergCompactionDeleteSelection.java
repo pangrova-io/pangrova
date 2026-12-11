@@ -57,7 +57,7 @@ record IcebergCompactionDeleteSelection(PositionDeleteIndex positions, Predicate
     }
 
     /** Limits original metadata cardinality, raw fixed-width keys and encoded delete-file bytes. */
-    private static void requireBoundedKeys(Schema schema, List<DeleteFile> files) {
+    static void requireBoundedKeys(Schema schema, List<DeleteFile> files) {
         long records = 0;
         long keyBytes = 0;
         long fileBytes = 0;

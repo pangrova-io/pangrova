@@ -109,12 +109,33 @@ public final class IcebergCompactionDataStage implements AutoCloseable {
      * @throws IOException SDK write failure; this same owner must still be closed
      */
     public synchronized Result execute(Runnable requireActive) throws IOException {
+        var result = executeOrdinary(false, requireActive);
+        return new Result(result.inputRows(), result.files());
+    }
+
+    /** Actual measured input and survivors, without conflating physical row count and logical removals. */
+    record DeleteAwareResult(long inputRows, long survivingRows, List<DataFile> files) {
+        DeleteAwareResult {
+            files = files.stream().map(DataFile::copy).toList();
+        }
+
+        @Override public List<DataFile> files() { return files.stream().map(DataFile::copy).toList(); }
+    }
+
+    /** Private delete-aware writer, only used after the original attached objects have been admitted. */
+    synchronized DeleteAwareResult executeDeleteAware(Runnable requireActive) throws IOException {
+        return executeOrdinary(true, requireActive);
+    }
+
+    private DeleteAwareResult executeOrdinary(boolean deleteAware, Runnable requireActive) throws IOException {
         Objects.requireNonNull(requireActive, "active stage check");
         if (started || closing) throw new IllegalStateException("Iceberg stage has already started or closed");
         started = true;
         Runnable active = () -> checkpoint(requireActive);
         active.run();
-        long expectedRows = verifyInput(table, sourceSnapshot, input, limits);
+        IcebergCompactionOrder.UNSORTED.requireTable(table);
+        long expectedRows = deleteAware ? IcebergCompactionDeleteInputs.verify(table, sourceSnapshot, input, limits)
+                .physicalRows() : verifyInput(table, sourceSnapshot, input, limits);
         active.run();
         var sample = input.get(0);
         output = new IcebergRollingDataFiles(table, table.schema(), table.spec(), sample.file().partition(),
@@ -122,18 +143,21 @@ public final class IcebergCompactionDataStage implements AutoCloseable {
                 IcebergCompactionOutputPolicy.configuredFormat(table),
                 IcebergRollingDataFiles.OutputBudget.limited(limits.maxOutputFiles(), limits.maxOutputBytes(), active));
         try {
+            long physical = 0;
             long surviving = 0;
             for (var task : input) {
-                var transfer = IcebergCompactionRows.transfer(table, task, ignored -> false, output, active);
+                var transfer = deleteAware ? IcebergCompactionRows.readExactDeleteEffect(table, task, output::write,
+                        active) : IcebergCompactionRows.transfer(table, task, ignored -> false, output, active);
+                physical = Math.addExact(physical, transfer.physicalRows());
                 surviving = Math.addExact(surviving, transfer.survivingRows());
             }
             var files = output.finish();
             IcebergCompactionRows.requireFinalizedRows(files, surviving);
-            if (surviving != expectedRows) {
+            if (physical != expectedRows || surviving > physical || (!deleteAware && surviving != physical)) {
                 throw new IllegalStateException("Iceberg stage does not cover the admitted input rows");
             }
             active.run();
-            return new Result(expectedRows, files);
+            return new DeleteAwareResult(physical, surviving, files);
         } catch (IOException | RuntimeException | Error failure) {
             failed = true;
             discardOnFailure(discardUnsubmitted, failure);
@@ -258,10 +282,14 @@ public final class IcebergCompactionDataStage implements AutoCloseable {
     }
 
     static boolean isPlainFile(FileScanTask task, int specId) {
+        return task.deletes().isEmpty() && isWholeFile(task, specId);
+    }
+
+    static boolean isWholeFile(FileScanTask task, int specId) {
         var file = task.file();
         return task.spec().specId() == specId && file.specId() == specId
                 && IcebergDataFileReader.supports(file.format())
-                && task.deletes().isEmpty() && task.residual().op() == Expression.Operation.TRUE && task.start() == 0
+                && task.residual().op() == Expression.Operation.TRUE && task.start() == 0
                 && task.length() == file.fileSizeInBytes() && file.fileSizeInBytes() > 0 && file.recordCount() >= 0;
     }
 

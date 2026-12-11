@@ -3,6 +3,7 @@ package org.pangrova.connector.iceberg.write;
 import org.apache.iceberg.ContentFileParser;
 import org.apache.iceberg.DataOperations;
 import org.apache.iceberg.DataFile;
+import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.PartitionSpec;
@@ -21,6 +22,7 @@ import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.metadata.table.TableVersionToken;
 import org.pangrova.connector.iceberg.handle.IcebergTableIdentity;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.protocol.catalog.IcebergCompactionAdmission;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
 import org.pangrova.protocol.maintenance.CompactionWorkerResources.NativeSortResources;
@@ -64,6 +66,7 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
     private final IcebergCompactionGroupPlanner.Window window;
     private final Runnable discardUnsubmitted;
     private final IcebergCompactionOrder order;
+    private final boolean planDeletes;
 
     /** Creates maintenance operations using the supplied table view and stage limits. */
     public IcebergCompactionMaintenance(Supplier<Table> table, IcebergCompactionDataStage.Limits limits,
@@ -84,6 +87,13 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
                 : IcebergCompactionOrder.UNSORTED;
         return new IcebergCompactionMaintenance(() -> selected, configuredLimits(selected), configuredWindow(),
                 () -> {}, order);
+    }
+
+    /** Explicit private format planning only; no default deployment qualification is installed here. */
+    public static IcebergCompactionMaintenance configuredRetainedDeleteAwarePlanning(Table selected) {
+        IcebergCompactionOrder.UNSORTED.requireTable(selected);
+        return new IcebergCompactionMaintenance(() -> selected, configuredLimits(selected), configuredWindow(),
+                () -> {}, IcebergCompactionOrder.UNSORTED, true);
     }
 
     private static IcebergCompactionDataStage.Limits configuredLimits(Table table) {
@@ -117,11 +127,18 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
 
     private IcebergCompactionMaintenance(Supplier<Table> table, IcebergCompactionDataStage.Limits limits,
             IcebergCompactionGroupPlanner.Window window, Runnable discardUnsubmitted, IcebergCompactionOrder order) {
+        this(table, limits, window, discardUnsubmitted, order, false);
+    }
+
+    private IcebergCompactionMaintenance(Supplier<Table> table, IcebergCompactionDataStage.Limits limits,
+            IcebergCompactionGroupPlanner.Window window, Runnable discardUnsubmitted, IcebergCompactionOrder order,
+            boolean planDeletes) {
         this.tableSupplier = Objects.requireNonNull(table, "table supplier");
         this.limits = Objects.requireNonNull(limits, "stage limits");
         this.window = Objects.requireNonNull(window, "planning window");
         this.discardUnsubmitted = Objects.requireNonNull(discardUnsubmitted, "draft cleanup");
         this.order = Objects.requireNonNull(order, "compaction order");
+        this.planDeletes = planDeletes;
     }
 
     @Override
@@ -217,7 +234,7 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
                 return true;
             }, admitted.targetFileBytes(), order);
             groups = IcebergCompactionGroupPlanner.openCursor(table, snapshot, admitted, window,
-                    maxGroupWireBytes(plan.budget()), checkpoint, order);
+                    maxGroupWireBytes(plan.budget()), checkpoint, order, planDeletes);
         }
 
         @Override
@@ -262,6 +279,10 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
         requirePhysicalExecution();
         var prepared = prepareStage(attempt);
         try (var stage = prepared.stage()) {
+            if (prepared.deleteAware()) {
+                var result = stage.executeDeleteAware(requireActive);
+                return receiptForDelete(attempt, result, prepared.spec());
+            }
             var result = stage.execute(requireActive);
             return receiptFor(attempt, result, prepared.spec());
         } catch (IOException failure) {
@@ -287,23 +308,55 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
         return new SortedStage(request, work.attempt(), prepared, order);
     }
 
-    private record PreparedStage(IcebergCompactionDataStage stage, PartitionSpec spec) {}
+    private record PreparedStage(IcebergCompactionDataStage stage, PartitionSpec spec, boolean deleteAware) {}
 
     private record OriginalStageInput(Table table, long snapshot, List<FileScanTask> tasks,
-            IcebergCompactionDataStage.Limits limits) {}
+            IcebergCompactionDataStage.Limits limits, boolean deleteAware, List<IcebergDeleteTaskProof> proofs) {}
+
+    /** Original SDK owner supplies a scoped exact range budget; the format never gives itself permission. */
+    public interface ReadScope extends AutoCloseable {
+        @Override void close();
+    }
+
+    @FunctionalInterface
+    public interface GroupReads {
+        ReadScope open(List<CatalogObjectMembership.Required> members, long bytes, Runnable checkpoint);
+    }
+
+    /** Exact original physical input and the already admitted hard byte budget. */
+    public record VerifiedInput(List<CatalogObjectMembership.Required> members, long maxReadBytes) {
+        public VerifiedInput { members = List.copyOf(members); }
+    }
 
     /** Exact original SDK codec, interpreted against the actual retained metadata before any physical read. */
     public List<CatalogObjectMembership.Required> verifiedInputMembers(CompactionStage.Attempt attempt) {
-        var input = readStageInput(attempt);
-        return input.tasks().stream().map(task -> new CatalogObjectMembership.Required(
-                task.file().location(), task.file().fileSizeInBytes())).toList();
+        return verifiedInput(attempt).members();
     }
 
-    /** The official source descriptors and its exact original independently settled output. No SDK commit. */
-    public record RetainedRewriteGroup(List<DataFile> input, List<DataFile> output) {
+    /** Uses the same effective original stage limits, including the configured local bounds. */
+    public VerifiedInput verifiedInput(CompactionStage.Attempt attempt) {
+        return verifiedInput(readStageInput(attempt));
+    }
+
+    private static VerifiedInput verifiedInput(OriginalStageInput input) {
+        var members = input.deleteAware() ? IcebergCompactionDeleteInputs.verify(input.table(), input.snapshot(),
+                input.tasks(), input.limits()).objects() : input.tasks().stream()
+                        .map(task -> new CatalogObjectMembership.Required(task.file().location(),
+                                task.file().fileSizeInBytes())).toList();
+        return new VerifiedInput(members, input.limits().maxInputBytes());
+    }
+
+    /** Original SDK descriptors and independently settled output; attached deletes are not removal authority. */
+    public record RetainedRewriteGroup(
+            List<DataFile> input, List<DataFile> output, List<IcebergDeleteTaskProof> deleteProofs) {
+        public RetainedRewriteGroup(List<DataFile> input, List<DataFile> output) {
+            this(input, output, List.of());
+        }
+
         public RetainedRewriteGroup {
             input = List.copyOf(input);
             output = List.copyOf(output);
+            deleteProofs = List.copyOf(deleteProofs);
         }
     }
 
@@ -311,20 +364,59 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
     public RetainedRewriteGroup retainedRewriteGroup(CompactionStage.Attempt attempt,
             CatalogObjectMembership.Scope scope, MaintenanceStageObjectAuthority.Settled settled,
             byte[] exactResult, Runnable checkpoint) {
+        return retainedRewriteGroup(attempt, scope, settled, exactResult, checkpoint, null);
+    }
+
+    /** Independently reopens original attached delete effects in the same bounded exact source scope. */
+    public RetainedRewriteGroup retainedRewriteGroup(CompactionStage.Attempt attempt,
+            CatalogObjectMembership.Scope scope, MaintenanceStageObjectAuthority.Settled settled,
+            byte[] exactResult, Runnable checkpoint, GroupReads reads) {
         checkpoint.run();
         var original = readStageInput(attempt);
         var table = original.table();
         var output = IcebergCompactionResult.reopen(attempt, scope, settled, exactResult, table.spec(), checkpoint);
+        if (original.deleteAware()) {
+            if (reads == null) throw new IllegalStateException("Delete-aware finalization lacks original group reads");
+            var verified = verifiedInput(original);
+            var effect = IcebergCompactionResult.deleteEffect(new String(exactResult, StandardCharsets.UTF_8));
+            try (var lease = reads.open(verified.members(), verified.maxReadBytes(), checkpoint)) {
+                IcebergCompactionSettlementAccounting.verifyDeleteAware(table, original.tasks(), output, effect,
+                        IcebergCompactionOutputPolicy.configuredFormat(table), checkpoint);
+            }
+            return new RetainedRewriteGroup(original.tasks().stream().map(FileScanTask::file).toList(), output,
+                    original.proofs());
+        }
         IcebergCompactionSettlementAccounting.verifyRetained(table.spec(), original.tasks(), attempt.group(),
                 output, IcebergCompactionOutputPolicy.configuredFormat(table),
                 order.sorted() ? table.sortOrder().orderId() : null, checkpoint);
         return new RetainedRewriteGroup(original.tasks().stream().map(FileScanTask::file).toList(), output);
     }
 
+    /** Original SDK objects re-opened from the actual immutable parent, not synthesized SDK sequence setters. */
+    public record ResolvedDeleteCoverage(Set<DataFile> data, Set<DeleteFile> deletes) {
+        public ResolvedDeleteCoverage {
+            data = Set.copyOf(data);
+            deletes = Set.copyOf(deletes);
+        }
+    }
+
+    /** Resolves the V3 typed task proof against the exact original SDK parent closure. */
+    public static ResolvedDeleteCoverage resolveDeleteCoverage(Table table, List<IcebergDeleteTaskProof> proofs,
+            Set<String> rewritten, Runnable checkpoint) {
+        return IcebergCompactionDeleteCoverage.resolve(table, proofs, rewritten, checkpoint);
+    }
+
+    /** The official parent scan proves every retained data reference before any delete member is removed. */
+    public static Set<DeleteFile> coveredDeletes(Table table, Set<DataFile> rewritten, Set<DeleteFile> candidates,
+            Runnable checkpoint) {
+        return IcebergCompactionDeleteCoverage.covered(table, table.currentSnapshot(), rewritten, candidates,
+                checkpoint);
+    }
+
     private PreparedStage prepareStage(CompactionStage.Attempt attempt) {
         var input = readStageInput(attempt);
         return new PreparedStage(new IcebergCompactionDataStage(input.table(), input.snapshot(), input.tasks(),
-                attempt.attemptId(), input.limits(), discardUnsubmitted), input.table().spec());
+                attempt.attemptId(), input.limits(), discardUnsubmitted), input.table().spec(), input.deleteAware());
     }
 
     private OriginalStageInput readStageInput(CompactionStage.Attempt attempt) {
@@ -337,20 +429,39 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
         }
         var table = readTable();
         requireIdentity(plan, table);
-        long snapshot = requireSnapshot(plan, table);
+        boolean deleteAware = IcebergCompactionAdmission.isDeleteAwareReference(group);
+        long snapshot = requireSnapshot(plan, table, deleteAware);
+        if (deleteAware && order.sorted()) {
+            throw new IllegalArgumentException("Delete-aware sorted maintenance is not qualified");
+        }
         List<FileScanTask> tasks;
+        List<IcebergDeleteTaskProof> proofs;
         try {
-            tasks = IcebergCompactionGroupCodec.decode(table, snapshot, wire,
-                    group.inputInventorySha256(), admitted, order);
+            if (deleteAware) {
+                var decoded = IcebergCompactionGroupCodec.decodeDeleteAwareInput(table, snapshot, wire,
+                        group.inputInventorySha256(), admitted);
+                tasks = decoded.tasks();
+                proofs = decoded.proofs();
+            } else {
+                tasks = IcebergCompactionGroupCodec.decode(table, snapshot, wire, group.inputInventorySha256(),
+                        admitted, order);
+                proofs = List.of();
+            }
         } catch (IOException failure) {
             throw new UncheckedIOException("Iceberg compaction group metadata decode failed", failure);
         }
-        if (order.sorted()) {
+        if (deleteAware) {
+            var selection = IcebergCompactionDeleteInputs.verify(table, snapshot, tasks, admitted);
+            if (selection.objects().size() != group.inputFiles()
+                    || selection.uniqueInputBytes() != group.inputBytes()) {
+                throw new IllegalArgumentException("Delete-aware group differs from its original input census");
+            }
+        } else if (order.sorted()) {
             IcebergCompactionDataStage.verifyPlainInput(table, snapshot, tasks, admitted);
         } else {
             IcebergCompactionDataStage.verifyInput(table, snapshot, tasks, admitted);
         }
-        return new OriginalStageInput(table, snapshot, tasks, admitted);
+        return new OriginalStageInput(table, snapshot, tasks, admitted, deleteAware, proofs);
     }
 
     /**
@@ -435,6 +546,10 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
     }
 
     private long requireSnapshot(CompactionPlan plan, Table table) {
+        return requireSnapshot(plan, table, planDeletes);
+    }
+
+    private long requireSnapshot(CompactionPlan plan, Table table, boolean deleteAware) {
         var metadata = metadata(table);
         if (metadata.currentSnapshot() == null) {
             throw new IllegalStateException("Iceberg table has no current snapshot");
@@ -443,7 +558,7 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
         if (!IcebergTableIdentity.currentVersion(metadata).token().equals(plan.source().token())) {
             throw new IllegalStateException("Iceberg table version differs from the admitted plan");
         }
-        if (!plan.fingerprint().equals(planFingerprint(table, plan.table(), snapshot, plan.budget()))) {
+        if (!plan.fingerprint().equals(planFingerprint(table, plan.table(), snapshot, plan.budget(), deleteAware))) {
             throw new IllegalStateException("Iceberg compaction policy differs from the original plan");
         }
         return snapshot;
@@ -458,14 +573,19 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
     }
 
     private String planFingerprint(Table table, TableIdentity identity, long snapshot, CompactionPlan.Budget budget) {
+        return planFingerprint(table, identity, snapshot, budget, planDeletes);
+    }
+
+    private String planFingerprint(Table table, TableIdentity identity, long snapshot, CompactionPlan.Budget budget,
+            boolean deleteAware) {
         order.requireTable(table);
         var admitted = limits.forAdmission(budget);
         var format = IcebergCompactionOutputPolicy.configuredFormat(table);
         var digest = Sha256Digests.sha256();
         // This policy includes supported whole ORC input files as well as
         // Parquet. An older traversal cannot silently reinterpret its cohorts.
-        String planVersion = order.sorted()
-                ? "pangrova-iceberg-sorted-compaction-plan-v5" : "pangrova-iceberg-compaction-plan-v4";
+        String planVersion = deleteAware ? "pangrova-iceberg-delete-aware-compaction-plan-v1"
+                : order.sorted() ? "pangrova-iceberg-sorted-compaction-plan-v5" : "pangrova-iceberg-compaction-plan-v4";
         for (String part : new String[] {
             planVersion, identity.formatTableUuid(), identity.location(),
             identity.schemaFingerprint(), Long.toString(snapshot),
@@ -520,7 +640,7 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
         var admitted = limits.forAdmission(budget);
         var pages = new PageGroups(table, cursor, receiver, admitted.targetFileBytes(), order);
         try (var groups = IcebergCompactionGroupPlanner.openCursor(table, snapshot, admitted, window,
-                maxGroupWireBytes(budget), checkpoint, order)) {
+                maxGroupWireBytes(budget), checkpoint, order, planDeletes)) {
             // Point reads still validate the complete original ordered SDK
             // inventory, as before; only the requested page is returned.
             while (true) {
@@ -787,6 +907,15 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
         } catch (IllegalArgumentException failure) {
             throw new IllegalArgumentException("Iceberg compaction group reference is not valid Base64", failure);
         }
+    }
+
+    private static CompactionStage.Receipt receiptForDelete(CompactionStage.Attempt attempt,
+            IcebergCompactionDataStage.DeleteAwareResult result, PartitionSpec spec) {
+        var files = result.files();
+        var reference = IcebergCompactionResult.deleteReference(result, spec);
+        var digest = Sha256Digests.sha256Hex(reference.getBytes(StandardCharsets.UTF_8));
+        long bytes = files.stream().mapToLong(DataFile::fileSizeInBytes).reduce(0L, Math::addExact);
+        return new CompactionStage.Receipt(attempt.identity(), digest, reference, files.size(), bytes);
     }
 
     private static CompactionStage.Receipt receiptFor(CompactionStage.Attempt attempt,

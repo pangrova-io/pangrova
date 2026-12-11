@@ -614,7 +614,8 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             requireIssuedIcebergPlan(c, plan);
             var seal = JdbcCompactionSettlement.requireComplete(c, plan, settlements,
                     Optional.of(new JdbcCompactionSettlement.Physical(scope,
-                            id -> IcebergCompactionAdmission.stageResultUri(scope.tableRoot(), id))),
+                            id -> IcebergCompactionAdmission.stageResultUri(scope.tableRoot(), id),
+                        IcebergCompactionAdmission::isDeleteAwareReference)),
                     "Iceberg", "pangrova-iceberg-compaction-physical-settlement-v1");
             return new IcebergSettledReference(parent.declaration(), seal);
         });
@@ -638,7 +639,8 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                     JdbcIcebergRetainedSnapshots.requirePlanningCurrent(c, deployment, original, request, expected);
                     return JdbcSettledMaintenanceStageObjects.read(c, plan, pageOrdinal, receipt, scope,
                             IcebergCompactionAdmission.stageResultUri(scope.tableRoot(),
-                                    receipt.identity().attemptId()));
+                                    receipt.identity().attemptId()),
+                            IcebergCompactionAdmission::isDeleteAwareReference);
                 }));
     }
 

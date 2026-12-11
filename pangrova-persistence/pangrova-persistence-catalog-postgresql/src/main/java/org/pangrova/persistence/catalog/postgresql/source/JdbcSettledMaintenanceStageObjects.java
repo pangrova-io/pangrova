@@ -22,6 +22,12 @@ final class JdbcSettledMaintenanceStageObjects {
     static MaintenanceStageObjectAuthority.Settled read(Connection connection, CompactionPlan plan, long pageOrdinal,
             CompactionStage.Receipt receipt, CatalogObjectMembership.Scope scope, String resultUri)
             throws SQLException {
+        return read(connection, plan, pageOrdinal, receipt, scope, resultUri, ignored -> false);
+    }
+
+    static MaintenanceStageObjectAuthority.Settled read(Connection connection, CompactionPlan plan, long pageOrdinal,
+            CompactionStage.Receipt receipt, CatalogObjectMembership.Scope scope, String resultUri,
+            java.util.function.Predicate<CompactionPlan.Group> resultOnly) throws SQLException {
         if (connection.getAutoCommit()) {
             throw new IllegalArgumentException("Historical stage read requires its catalog transaction");
         }
@@ -40,7 +46,8 @@ final class JdbcSettledMaintenanceStageObjects {
                 }
                 var group = page.groups().stream().filter(value -> value.ordinal() == receipt.identity().ordinal())
                         .findFirst().orElseThrow(() -> new IllegalStateException("Original stage group is absent"));
-                return read(connection, plan, pageOrdinal, group, receipt, scope, resultUri);
+                return readVerified(connection, plan, pageOrdinal, group, receipt, scope, resultUri,
+                        resultOnly.test(group)).settled();
             }
         }
     }
@@ -63,10 +70,17 @@ final class JdbcSettledMaintenanceStageObjects {
     static Verified readVerified(Connection connection, CompactionPlan plan, long pageOrdinal,
             CompactionPlan.Group group, CompactionStage.Receipt receipt, CatalogObjectMembership.Scope scope,
             String resultUri) throws SQLException {
+        return readVerified(connection, plan, pageOrdinal, group, receipt, scope, resultUri, false);
+    }
+
+    static Verified readVerified(Connection connection, CompactionPlan plan, long pageOrdinal,
+            CompactionPlan.Group group, CompactionStage.Receipt receipt, CatalogObjectMembership.Scope scope,
+            String resultUri, boolean resultOnlyQualified) throws SQLException {
         if (connection.getAutoCommit() || pageOrdinal < 0
                 || !new CompactionStage.Attempt(plan, group, receipt.identity().attemptId()).identity()
                         .equals(receipt.identity())
-                || receipt.outputFiles() < 2 || receipt.outputFiles() > plan.budget().maxOutputFilesPerGroup()
+                || receipt.outputFiles() < (resultOnlyQualified ? 1 : 2)
+                || receipt.outputFiles() > plan.budget().maxOutputFilesPerGroup()
                 || receipt.outputBytes() > plan.budget().maxOutputBytesPerGroup()) {
             throw new IllegalArgumentException("Settled maintenance output requires its original bounded plan");
         }
@@ -109,7 +123,9 @@ final class JdbcSettledMaintenanceStageObjects {
                         .equals(receipt.outputInventorySha256())) {
             throw new IllegalStateException("Settled physical inventory differs from its original terminal result");
         }
-        return new Verified(owner, new MaintenanceStageObjectAuthority.Settled(receipt, result.object(), data),
+        var shape = data.isEmpty() ? MaintenanceStageObjectAuthority.ResultShape.RESULT_ONLY
+                : MaintenanceStageObjectAuthority.ResultShape.DATA_AND_RESULT;
+        return new Verified(owner, new MaintenanceStageObjectAuthority.Settled(receipt, result.object(), data, shape),
                 result, slots);
     }
 

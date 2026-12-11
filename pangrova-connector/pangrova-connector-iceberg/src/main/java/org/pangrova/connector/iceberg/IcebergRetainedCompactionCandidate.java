@@ -4,6 +4,8 @@ import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.StaticTableOperations;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.DataFile;
+import org.apache.iceberg.DeleteFile;
+import org.apache.iceberg.FileContent;
 import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.RewriteFiles;
 import org.pangrova.common.api.annotation.Internal;
@@ -15,6 +17,7 @@ import org.pangrova.connector.api.compaction.CompactionPlanPage;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.connector.iceberg.write.IcebergCompactionExecutor;
 import org.pangrova.connector.iceberg.write.IcebergCompactionMaintenance;
+import org.pangrova.connector.iceberg.write.IcebergDeleteTaskProof;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CatalogWriteObjectReservation;
@@ -27,6 +30,8 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Path;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -87,14 +92,18 @@ public final class IcebergRetainedCompactionCandidate {
         var original = settled.input().original().admission().materialize(source.parent());
         var plan = original.plan();
         var active = settled.requireActive();
-        var expectedLive = new HashMap<String, String>();
-        var expectedRemoval = new HashMap<String, String>();
+        var expectedLive = new HashMap<ContentIdentity, String>();
+        var expectedRemoval = new HashMap<ContentIdentity, String>();
         var schema = IcebergPublicationMetadata.read(io, original.parent().metadataUri());
         var base = IcebergCompactionParent.verifyStage(original, io, file -> {
             add(expectedLive, file, schema);
             // SDK scan tasks intentionally omit optional column statistics. Only deleted entries use the core
             // descriptor; inherited and newly produced live files retain their full official descriptors.
-            if (file instanceof DataFile data) add(expectedRemoval, data.copyWithoutStats(), schema);
+            if (file instanceof DataFile data) {
+                add(expectedRemoval, data.copyWithoutStats(), schema);
+            } else if (file instanceof DeleteFile delete) {
+                add(expectedRemoval, delete.copyWithoutStats(), schema);
+            }
         });
         String candidateUri = IcebergWriteCandidate.candidateUri(plan, base);
         var parent = new BaseTable(new StaticTableOperations(base, io), plan.qualifiedTable());
@@ -113,7 +122,7 @@ public final class IcebergRetainedCompactionCandidate {
             rewrite = next.newRewrite().validateFromSnapshot(base.currentSnapshot().snapshotId())
                     .dataSequenceNumber(base.currentSnapshot().sequenceNumber());
         }
-        var inventory = new RewriteInventory(source, maintenance, io, rewrite, base);
+        var inventory = new RewriteInventory(source, maintenance, io, rewrite, base, parent);
         settlements.visit(inventory::accept);
         inventory.finish();
         active.run();
@@ -129,11 +138,8 @@ public final class IcebergRetainedCompactionCandidate {
         }
         requireRewrittenFiles(next, io, inventory);
         var selected = new TreeMap<String, CatalogObjectMembership.Required>(Utf8Order::compareUnsigned);
-        inventory.input.forEach((uri, descriptor) -> {
-            if (!descriptor.equals(expectedRemoval.remove(uri)) || expectedLive.remove(uri) == null) {
-                throw new IllegalStateException("Iceberg original REPLACE input differs from its accepted parent");
-            }
-        });
+        requireRemoval(expectedLive, expectedRemoval, inventory.input);
+        requireRemoval(expectedLive, expectedRemoval, inventory.removedDeletes);
         inventory.output.forEach((uri, descriptor) -> {
             if (expectedLive.putIfAbsent(uri, descriptor) != null) {
                 throw new IllegalStateException("Iceberg REPLACE repeated an inherited member");
@@ -141,7 +147,7 @@ public final class IcebergRetainedCompactionCandidate {
         });
         IcebergPublicationProof.verifyClosure(next, io, row -> IcebergPublicationProof.add(selected, row), file -> {
             if (!IcebergWriteFiles.descriptor(file, next.spec(file.specId())).equals(expectedLive.remove(
-                    file.location()))) {
+                    ContentIdentity.of(file)))) {
                 throw new IllegalStateException("Iceberg private REPLACE changed an inherited or verified file");
             }
         });
@@ -189,22 +195,47 @@ public final class IcebergRetainedCompactionCandidate {
         }
     }
 
+    private static void requireRemoval(Map<ContentIdentity, String> live, Map<ContentIdentity, String> expected,
+            Map<ContentIdentity, String> removed) {
+        removed.forEach((identity, descriptor) -> {
+            if (!descriptor.equals(expected.remove(identity)) || live.remove(identity) == null) {
+                throw new IllegalStateException("Iceberg original REPLACE input differs from its accepted parent");
+            }
+        });
+    }
+
     private static void requireRewrittenFiles(TableMetadata metadata, IcebergReservedFileIO io,
             RewriteInventory original) {
-        var added = new HashMap<String, String>();
-        var removed = new HashMap<String, String>();
+        var added = new HashMap<ContentIdentity, String>();
+        var removed = new HashMap<ContentIdentity, String>();
+        var removedDeletes = new HashMap<ContentIdentity, String>();
         for (DataFile file : metadata.currentSnapshot().addedDataFiles(io)) add(added, file, metadata);
         for (DataFile file : metadata.currentSnapshot().removedDataFiles(io)) {
             add(removed, file.copyWithoutStats(), metadata);
         }
-        if (!added.equals(original.output) || !removed.equals(original.input)) {
+        for (DeleteFile file : metadata.currentSnapshot().removedDeleteFiles(io)) {
+            add(removedDeletes, file.copyWithoutStats(), metadata);
+        }
+        if (!added.equals(original.output) || !removed.equals(original.input)
+                || !removedDeletes.equals(original.removedDeletes)
+                || metadata.currentSnapshot().addedDeleteFiles(io).iterator().hasNext()) {
             throw new IllegalStateException("Iceberg private REPLACE changed files outside the original groups");
         }
     }
 
-    private static void add(Map<String, String> files, ContentFile<?> file, TableMetadata metadata) {
+    /** Physical objects and logical delete slices are distinct identities. */
+    private record ContentIdentity(String uri, FileContent content, Long offset, Long length) {
+        static ContentIdentity of(ContentFile<?> file) {
+            return file instanceof DeleteFile delete
+                    ? new ContentIdentity(file.location(), file.content(), delete.contentOffset(),
+                            delete.contentSizeInBytes())
+                    : new ContentIdentity(file.location(), file.content(), null, null);
+        }
+    }
+
+    private static void add(Map<ContentIdentity, String> files, ContentFile<?> file, TableMetadata metadata) {
         if (files.size() >= IcebergCatalogPublication.MAX_MEMBERS
-                || files.putIfAbsent(file.location(),
+                || files.putIfAbsent(ContentIdentity.of(file),
                         IcebergWriteFiles.descriptor(file, metadata.spec(file.specId()))) != null) {
             throw new IllegalStateException("Iceberg original rewrite inventory repeats or exceeds its bound");
         }
@@ -217,18 +248,24 @@ public final class IcebergRetainedCompactionCandidate {
         private final IcebergReservedFileIO io;
         private final RewriteFiles rewrite;
         private final TableMetadata metadata;
-        private final Map<String, String> input = new HashMap<>();
-        private final Map<String, String> output = new HashMap<>();
+        private final BaseTable parent;
+        private final Map<ContentIdentity, String> input = new HashMap<>();
+        private final Map<ContentIdentity, String> output = new HashMap<>();
+        private final Map<ContentIdentity, String> removedDeletes = new HashMap<>();
+        private final Map<String, IcebergDeleteTaskProof> deleteProofs = new HashMap<>();
+        private final Set<String> rewritten = new HashSet<>();
+        private boolean hasResultOnly;
         private Optional<CompactionPlanPage.Cursor> next;
 
         RewriteInventory(IcebergCompactionAdmission.FinalMetadataSource source,
                 IcebergCompactionMaintenance maintenance, IcebergReservedFileIO io, RewriteFiles rewrite,
-                TableMetadata metadata) {
+                TableMetadata metadata, BaseTable parent) {
             this.source = source;
             this.maintenance = maintenance;
             this.io = io;
             this.rewrite = rewrite;
             this.metadata = metadata;
+            this.parent = parent;
             this.next = Optional.of(CompactionPlanPage.Cursor.start(source.settled().input().plan()));
         }
 
@@ -246,10 +283,27 @@ public final class IcebergRetainedCompactionCandidate {
                         receipt.identity().attemptId());
                 var result = source.settled().groups().require(page.cursor().ordinal(), receipt);
                 var group = maintenance.retainedRewriteGroup(attempt, source.metadata().plan().scope(),
-                        result, readDescriptor(result.result()), active);
+                        result, readDescriptor(result.result()), active, io::openGroupRead);
                 for (var file : group.input()) {
                     add(input, file.copyWithoutStats(), metadata);
-                    if (rewrite != null) rewrite.deleteFile(file);
+                    rewritten.add(file.location());
+                    // V3 removals wait until the exact official parent scan rebinds sequence metadata.
+                    if (rewrite != null && group.deleteProofs().isEmpty()) rewrite.deleteFile(file);
+                }
+                if (group.output().isEmpty()) {
+                    if (!IcebergCompactionAdmission.isDeleteAwareReference(attempt.group())
+                            || result.shape() != org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority
+                                    .ResultShape.RESULT_ONLY) {
+                        throw new IllegalStateException("Original Iceberg rewrite has no qualified result-only stage");
+                    }
+                    hasResultOnly = true;
+                }
+                for (var proof : group.deleteProofs()) {
+                    if (deleteProofs.size() >= IcebergCatalogPublication.MAX_MEMBERS
+                            || deleteProofs.putIfAbsent(proof.data().uri(), proof) != null) {
+                        throw new IllegalStateException(
+                                "Iceberg original delete-aware proof repeats or exceeds bounds");
+                    }
                 }
                 for (var file : group.output()) {
                     add(output, file, metadata);
@@ -276,9 +330,18 @@ public final class IcebergRetainedCompactionCandidate {
         }
 
         void finish() {
-            if (next.isPresent() || input.isEmpty() || output.isEmpty()
+            if (next.isPresent() || input.isEmpty() || output.isEmpty() && !hasResultOnly
                     || !java.util.Collections.disjoint(input.keySet(), output.keySet())) {
                 throw new IllegalStateException("Incomplete original Iceberg private rewrite inventory");
+            }
+            var covered = IcebergCompactionMaintenance.resolveDeleteCoverage(parent,
+                    java.util.List.copyOf(deleteProofs.values()), rewritten, source.settled().requireActive());
+            for (var data : covered.data()) {
+                if (rewrite != null) rewrite.deleteFile(data);
+            }
+            for (var delete : covered.deletes()) {
+                add(removedDeletes, delete.copyWithoutStats(), metadata);
+                if (rewrite != null) rewrite.deleteFile(delete);
             }
         }
     }

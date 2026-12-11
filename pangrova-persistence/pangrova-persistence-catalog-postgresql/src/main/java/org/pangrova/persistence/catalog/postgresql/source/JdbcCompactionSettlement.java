@@ -22,10 +22,16 @@ import java.util.function.Consumer;
 final class JdbcCompactionSettlement {
     private JdbcCompactionSettlement() {}
 
-    record Physical(CatalogObjectMembership.Scope scope, Function<UUID, String> resultUri) {
+    record Physical(CatalogObjectMembership.Scope scope, Function<UUID, String> resultUri,
+            java.util.function.Predicate<CompactionPlan.Group> resultOnly) {
+        Physical(CatalogObjectMembership.Scope scope, Function<UUID, String> resultUri) {
+            this(scope, resultUri, ignored -> false);
+        }
+
         Physical {
             Objects.requireNonNull(scope);
             Objects.requireNonNull(resultUri);
+            Objects.requireNonNull(resultOnly);
         }
     }
 
@@ -141,7 +147,8 @@ final class JdbcCompactionSettlement {
                             var original = physical.orElseThrow();
                             verified.accept(JdbcSettledMaintenanceStageObjects.readVerified(connection, plan,
                                     page.cursor().ordinal(), group, receipt, original.scope(),
-                                    original.resultUri().apply(attempt.attemptId())));
+                                    original.resultUri().apply(attempt.attemptId()),
+                                    original.resultOnly().test(group)));
                         }
                         frame(attempt.attemptId().toString(), receipt.outputInventorySha256(),
                                 receipt.receiptReference(), Integer.toString(receipt.outputFiles()),

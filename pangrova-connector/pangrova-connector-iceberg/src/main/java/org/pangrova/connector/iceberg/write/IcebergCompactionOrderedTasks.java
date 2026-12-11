@@ -146,29 +146,37 @@ final class IcebergCompactionOrderedTasks implements AutoCloseable {
         }
 
         Optional<OrderedTask> next() throws IOException {
+            var wire = nextWire();
+            if (wire.isEmpty()) return Optional.empty();
+            var bytes = wire.orElseThrow();
+            FileScanTask task;
+            try {
+                task = ScanTaskParser.fromJson(new String(bytes, StandardCharsets.UTF_8), true);
+            } catch (RuntimeException failure) {
+                throw new IOException("Cannot restore the original ordered Iceberg SDK task", failure);
+            }
+            return Optional.of(new OrderedTask(task, Integer.BYTES + bytes.length));
+        }
+
+        /** The V3 owner stores its complete original SDK JSON and sequence proof unchanged. */
+        Optional<byte[]> nextWire() throws IOException {
             if (closed) throw new IllegalStateException("Iceberg task ordering cursor is closed");
             if (memory != null) {
                 if (!memory.hasNext()) return Optional.empty();
                 var entry = memory.next();
-                return Optional.of(decode(entry.key(), entry.wire(), entry.wire().length));
+                return Optional.of(ordered(entry.key(), entry.wire(), entry.wire().length));
             }
             return reader.next(key, value)
-                    ? Optional.of(decode(key.toString(), value.getBytes(), value.getLength()))
+                    ? Optional.of(ordered(key.toString(), value.getBytes(), value.getLength()))
                     : Optional.empty();
         }
 
-        private OrderedTask decode(String current, byte[] wire, int length) throws IOException {
+        private byte[] ordered(String current, byte[] wire, int length) throws IOException {
             if (previous != null && Utf8Order.compareUnsigned(previous, current) >= 0) {
                 throw new IOException("Iceberg compactable SDK file inventory does not have unique canonical order");
             }
-            FileScanTask task;
-            try {
-                task = ScanTaskParser.fromJson(new String(wire, 0, length, StandardCharsets.UTF_8), true);
-            } catch (RuntimeException failure) {
-                throw new IOException("Cannot restore the original ordered Iceberg SDK task", failure);
-            }
             previous = current;
-            return new OrderedTask(task, Integer.BYTES + length);
+            return java.util.Arrays.copyOf(wire, length);
         }
 
         @Override

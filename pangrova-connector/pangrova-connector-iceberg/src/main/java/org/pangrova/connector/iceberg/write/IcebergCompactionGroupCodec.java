@@ -32,6 +32,7 @@ import java.util.List;
 public final class IcebergCompactionGroupCodec {
     private static final int WIRE_VERSION = 1;
     private static final int SORTED_WIRE_VERSION = 2;
+
     private static final int SHA256_BYTES = 32;
     private static final int MAX_TASK_BYTES = 1024 * 1024;
     static final int MAX_WIRE_BYTES = 8 * 1024 * 1024;
@@ -96,25 +97,40 @@ public final class IcebergCompactionGroupCodec {
 
     static Encoded encode(Table table, long sourceSnapshot, List<FileScanTask> tasks,
             IcebergCompactionDataStage.Limits limits, IcebergCompactionOrder order) throws IOException {
+        return encode(table, sourceSnapshot, tasks, limits, order, false);
+    }
+
+    /** Distinct format-private wire; the original plain and sorted authorities do not recognize it. */
+    static Encoded encodeDeleteAware(Table table, long sourceSnapshot, List<FileScanTask> tasks,
+            IcebergCompactionDataStage.Limits limits) throws IOException {
+        return encode(table, sourceSnapshot, tasks, limits, IcebergCompactionOrder.UNSORTED, true);
+    }
+
+    private static Encoded encode(Table table, long sourceSnapshot, List<FileScanTask> tasks,
+            IcebergCompactionDataStage.Limits limits, IcebergCompactionOrder order, boolean deleteAware)
+            throws IOException {
         order.requireTable(table);
-        IcebergCompactionDataStage.verifyPlainInput(table, sourceSnapshot, tasks, limits);
+        verifyInput(table, sourceSnapshot, tasks, limits, deleteAware);
         var identity = SourceSchema.from(table);
         var sorted = tasks.stream().sorted(Comparator.comparing(task -> task.file().location(),
                 Utf8Order::compareUnsigned)).toList();
         var bytes = new ByteArrayOutputStream();
         try (var out = new DataOutputStream(bytes)) {
-            out.writeInt(order.sorted() ? SORTED_WIRE_VERSION : WIRE_VERSION);
+            out.writeInt(version(order, deleteAware));
             out.writeLong(sourceSnapshot);
             if (order.sorted()) out.write(order.digest());
             out.writeInt(sorted.size());
             for (var task : sorted) {
                 identity.requireTask(task);
                 byte[] sdk = ScanTaskParser.toJson(task).getBytes(StandardCharsets.UTF_8);
-                if (sdk.length > MAX_TASK_BYTES || sdk.length > MAX_WIRE_BYTES - bytes.size() - Integer.BYTES) {
+                int sequences = deleteAware ? IcebergDeleteTaskProof.wireBytes(task) : 0;
+                if (sdk.length > MAX_TASK_BYTES
+                        || (long) sdk.length + sequences > MAX_WIRE_BYTES - bytes.size() - Integer.BYTES) {
                     throw new IOException("Iceberg compaction task metadata exceeds its immutable wire budget");
                 }
                 out.writeInt(sdk.length);
                 out.write(sdk);
+                if (deleteAware) IcebergDeleteTaskProof.write(out, task);
             }
         }
         byte[] wire = bytes.toByteArray();
@@ -139,6 +155,30 @@ public final class IcebergCompactionGroupCodec {
 
     static List<FileScanTask> decode(Table table, long sourceSnapshot, byte[] wire, String expectedSha256,
             IcebergCompactionDataStage.Limits limits, IcebergCompactionOrder order) throws IOException {
+        return decode(table, sourceSnapshot, wire, expectedSha256, limits, order, false).tasks();
+    }
+
+    /** Reopens the exact official SDK task descriptors, including attached delete files. */
+    static List<FileScanTask> decodeDeleteAware(Table table, long sourceSnapshot, byte[] wire, String expectedSha256,
+            IcebergCompactionDataStage.Limits limits) throws IOException {
+        return decodeDeleteAwareInput(table, sourceSnapshot, wire, expectedSha256, limits).tasks();
+    }
+
+    record Decoded(List<FileScanTask> tasks, List<IcebergDeleteTaskProof> proofs) {
+        Decoded {
+            tasks = List.copyOf(tasks);
+            proofs = List.copyOf(proofs);
+        }
+    }
+
+    static Decoded decodeDeleteAwareInput(Table table, long sourceSnapshot, byte[] wire, String expectedSha256,
+            IcebergCompactionDataStage.Limits limits) throws IOException {
+        return decode(table, sourceSnapshot, wire, expectedSha256, limits, IcebergCompactionOrder.UNSORTED, true);
+    }
+
+    private static Decoded decode(Table table, long sourceSnapshot, byte[] wire, String expectedSha256,
+            IcebergCompactionDataStage.Limits limits, IcebergCompactionOrder order, boolean deleteAware)
+            throws IOException {
         order.requireTable(table);
         if (wire.length <= headerBytes(order) || wire.length > MAX_WIRE_BYTES
                 || !Sha256Digests.equalSha256(expectedSha256, Sha256Digests.sha256Hex(wire))) {
@@ -146,16 +186,18 @@ public final class IcebergCompactionGroupCodec {
         }
         var identity = SourceSchema.from(table);
         try (var in = new DataInputStream(new ByteArrayInputStream(wire))) {
-            requireHeader(in, sourceSnapshot, order);
+            requireHeader(in, sourceSnapshot, order, deleteAware);
             int count = in.readInt();
             if (count <= 0 || count > limits.maxInputFiles() || count > in.available() / (Integer.BYTES + 1)) {
                 throw new IOException("Iceberg compaction group metadata has an invalid file count");
             }
             var tasks = new ArrayList<FileScanTask>(count);
+            var proofs = new ArrayList<IcebergDeleteTaskProof>();
             String previous = null;
             for (int i = 0; i < count; i++) {
                 var task = readTask(in);
                 identity.requireTask(task);
+                if (deleteAware) proofs.add(IcebergDeleteTaskProof.decode(in, task));
                 String path = task.file().location();
                 if (previous != null && Utf8Order.compareUnsigned(previous, path) >= 0) {
                     throw new IOException("Iceberg compaction tasks differ from their original URI order");
@@ -164,14 +206,31 @@ public final class IcebergCompactionGroupCodec {
                 tasks.add(task);
             }
             if (in.available() != 0) throw new IOException("Iceberg compaction group has extra metadata");
-            IcebergCompactionDataStage.verifyPlainInput(table, sourceSnapshot, tasks, limits);
-            return List.copyOf(tasks);
+            verifyInput(table, sourceSnapshot, tasks, limits, deleteAware);
+            return new Decoded(tasks, proofs);
         }
     }
 
-    private static void requireHeader(DataInputStream in, long sourceSnapshot, IcebergCompactionOrder order)
-            throws IOException {
-        int version = order.sorted() ? SORTED_WIRE_VERSION : WIRE_VERSION;
+    private static int version(IcebergCompactionOrder order, boolean deleteAware) {
+        if (deleteAware) {
+            if (order.sorted()) throw new IllegalArgumentException("Delete-aware sorting is not qualified");
+            return org.pangrova.protocol.catalog.IcebergCompactionAdmission.DELETE_AWARE_GROUP_WIRE_VERSION;
+        }
+        return order.sorted() ? SORTED_WIRE_VERSION : WIRE_VERSION;
+    }
+
+    private static void verifyInput(Table table, long sourceSnapshot, List<FileScanTask> tasks,
+            IcebergCompactionDataStage.Limits limits, boolean deleteAware) {
+        if (deleteAware) {
+            IcebergCompactionDeleteInputs.verify(table, sourceSnapshot, tasks, limits);
+        } else {
+            IcebergCompactionDataStage.verifyPlainInput(table, sourceSnapshot, tasks, limits);
+        }
+    }
+
+    private static void requireHeader(DataInputStream in, long sourceSnapshot, IcebergCompactionOrder order,
+            boolean deleteAware) throws IOException {
+        int version = version(order, deleteAware);
         if (in.readInt() != version || in.readLong() != sourceSnapshot) {
             throw new IOException("Iceberg compaction metadata differs from its original snapshot");
         }

@@ -83,7 +83,9 @@ final class IcebergCompactionDrafts implements AutoCloseable {
         var expected = original.attempt().identity();
         byte[] result = sdk.receiptReference().getBytes(StandardCharsets.UTF_8);
         var budget = original.attempt().plan().budget();
-        if (sealed || !expected.equals(sdk.identity()) || sdk.outputFiles() == 0
+        boolean deleteAware = org.pangrova.protocol.catalog.IcebergCompactionAdmission
+                .isDeleteAwareReference(original.attempt().group());
+        if (sealed || !expected.equals(sdk.identity()) || (!deleteAware && sdk.outputFiles() == 0)
                 || sdk.outputFiles() != drafts.size() || sdk.outputBytes() != bytes
                 || !Sha256Digests.equalSha256(sdk.outputInventorySha256(), Sha256Digests.sha256Hex(result))
                 || drafts.size() >= budget.maxOutputFilesPerGroup()
@@ -92,10 +94,11 @@ final class IcebergCompactionDrafts implements AutoCloseable {
             throw new IllegalStateException(
                     "Iceberg SDK result requires its original complete bounded draft inventory");
         }
-        IcebergCompactionResult.visitInventory(sdk.receiptReference(), spec, drafts.size(), uri -> {
-            var draft = drafts.get(uri);
-            return draft == null ? null : draft.output().bytes();
-        }, ignored -> {}, () -> {});
+        IcebergCompactionResult.visitSdkInventory(original.attempt(), sdk.receiptReference(), spec,
+                drafts.size(), uri -> {
+                    var draft = drafts.get(uri);
+                    return draft == null ? null : draft.output().bytes();
+                }, ignored -> {}, () -> {});
         return result;
     }
 
@@ -105,7 +108,9 @@ final class IcebergCompactionDrafts implements AutoCloseable {
         long frozenBytes;
         // Freeze the canonical order and accounting under the draft owner's monitor, not during physical I/O.
         synchronized (this) {
-            if (sealed || !drafts.containsKey(resultUri) || drafts.size() < 2) {
+            boolean deleteAware = org.pangrova.protocol.catalog.IcebergCompactionAdmission
+                    .isDeleteAwareReference(original.attempt().group());
+            if (sealed || !drafts.containsKey(resultUri) || drafts.size() < (deleteAware ? 1 : 2)) {
                 throw new IllegalStateException("Iceberg stage requires its complete unsubmitted output and result");
             }
             frozen = List.copyOf(drafts.values());
