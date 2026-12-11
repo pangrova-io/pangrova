@@ -532,8 +532,10 @@ public final class WorkerCompactionRunHost implements WorkerCompactionExecution,
             try {
                 if (execution == null) {
                     var connector = originalConnector(target, context);
+                    var stageReads = Optional.ofNullable(planningLease)
+                            .flatMap(WorkerCompactionPlanningLease::stageReads);
                     execution = coordinator.openRecordedExecution(context, connector, target.physical(),
-                            limits.workerActionsPerVisit());
+                            limits.workerActionsPerVisit(), stageReads);
                 }
                 while (!execution.readyToPublish()) {
                     if (isClosed() || expired()) {

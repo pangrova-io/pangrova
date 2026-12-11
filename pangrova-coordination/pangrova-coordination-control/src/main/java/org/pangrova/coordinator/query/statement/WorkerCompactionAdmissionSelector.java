@@ -9,6 +9,7 @@ import org.pangrova.persistence.workflow.api.maintenance.CompactionWorkerTaskAut
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
+import org.pangrova.protocol.maintenance.CompactionStageReadBudget;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.rest.task.TaskAttemptDescriptor;
 import org.pangrova.protocol.task.CanonicalTaskRequests;
@@ -26,6 +27,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
+import java.util.function.Predicate;
 
 /** Builds one bounded original Worker admission through the shared placement service. */
 @Internal
@@ -39,6 +41,7 @@ public final class WorkerCompactionAdmissionSelector implements WorkerCompaction
     private final java.util.Map<java.util.UUID, java.util.Set<WorkerExecutionIdentity>> rejected =
             new java.util.LinkedHashMap<>();
     private final QualifiedGrantPolicy grants;
+    private final Optional<CompactionStageReadBudget> stageReads;
     private final AdmissionContext admission;
     private final LongSupplier controlEpoch;
     private final Clock clock;
@@ -50,6 +53,13 @@ public final class WorkerCompactionAdmissionSelector implements WorkerCompaction
     public WorkerCompactionAdmissionSelector(WorkerSelector workers, TaskDispatcher transport,
             QualifiedGrantPolicy grants, ExecutionAnchor owner, SecurityContext security, Instant deadline,
             LongSupplier controlEpoch, Clock clock) {
+        this(workers, transport, grants, owner, security, deadline, controlEpoch, clock, Optional.empty());
+    }
+
+    WorkerCompactionAdmissionSelector(WorkerSelector workers, TaskDispatcher transport,
+            QualifiedGrantPolicy grants, ExecutionAnchor owner, SecurityContext security, Instant deadline,
+            LongSupplier controlEpoch, Clock clock, Optional<CompactionStageReadBudget> stageReads) {
+        this.stageReads = Objects.requireNonNull(stageReads);
         this.workers = Objects.requireNonNull(workers);
         this.transport = Objects.requireNonNull(transport);
         this.grants = Objects.requireNonNull(grants);
@@ -68,12 +78,14 @@ public final class WorkerCompactionAdmissionSelector implements WorkerCompaction
         var attempt = work.attempt().attemptId();
         var excluded = priorRejections(attempt);
         try {
+            Predicate<StageResourceGrant> coversOriginalReads = grant -> stageReads.isEmpty()
+                    || stageReads.orElseThrow().coveredBy(work.attempt(), grant.getObjectStoreReadBytes());
             var candidates = grants.forPlacement(security, work);
             var selected = workers.selectMatching(security.getTenantId(),
                     worker -> !excluded.contains(worker.workerExecutionIdentity())
-                            && candidates.apply(worker).isPresent());
+                            && candidates.apply(worker).filter(coversOriginalReads).isPresent());
             // Recheck the original exact deployment/resource policy after the actual placement.
-            var grant = grants.grant(selected, security, work);
+            var grant = grants.grant(selected, security, work).filter(coversOriginalReads);
             if (grant.isEmpty()) return Optional.empty();
             var request = request(work, admission.owner(), security, admission.deadline().toEpochMilli(),
                     controlEpoch.getAsLong(), selected.workerExecutionIdentity(), grant.orElseThrow());

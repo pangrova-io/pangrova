@@ -19,10 +19,12 @@ import org.pangrova.persistence.workflow.api.maintenance.CompactionWorkerTaskAut
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.SecurityContext;
 import org.pangrova.table.api.maintenance.CompactionPageAuthority;
+import org.pangrova.protocol.maintenance.CompactionStageReadBudget;
 
 import java.time.Clock;
 import java.time.Instant;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.function.LongSupplier;
 import java.util.function.Consumer;
 
@@ -55,9 +57,9 @@ public final class WorkerCompactionCoordinator {
                 reports.setCompactionStageReports(new CompactionStageReports(tracker, stages, progress));
         // A bounded continuation shares one exact page authority for scheduling and publication.
         // The coordinator only owns construction, not independent access to that authority.
-        runs = (plan, connector, context, anchor, admission, maxWorkerActionsPerVisit, requireOwned) -> {
+        runs = (plan, connector, context, anchor, admission, maxWorkerActionsPerVisit, stageReads, requireOwned) -> {
             var selector = new WorkerCompactionAdmissionSelector(workers, transport, grants, anchor,
-                    context.security(), admission.deadline(), controlEpoch, clock);
+                    context.security(), admission.deadline(), controlEpoch, clock, stageReads);
             var executor = new WorkerCompactionStageExecutor(stages, context.catalog(), context.schema(),
                     context.table(), anchor, selector, maxWorkerActionsPerVisit);
             var scheduler = new WorkerCompactionRunScheduler(plan, connector, pages, executor);
@@ -108,7 +110,8 @@ public final class WorkerCompactionCoordinator {
      * from the exact source version and persisted budget before any dispatch.
      */
     WorkerCompactionRunExecution openRecordedExecution(RecordedRun context,
-            CompactionMaintenance connector, TableIdentity admittedTable, int maxWorkerActionsPerVisit) {
+            CompactionMaintenance connector, TableIdentity admittedTable, int maxWorkerActionsPerVisit,
+            Optional<CompactionStageReadBudget> stageReads) {
         var run = context.history().requireRun(context.runId());
         var admission = WorkerCompactionRunAdmission.reopen(run);
         admission.requireTable(admittedTable, context.schema(), context.table());
@@ -129,7 +132,8 @@ public final class WorkerCompactionCoordinator {
             throw new IllegalStateException("Compaction planning changed the original admission");
         }
         requireOwned.run();
-        return runs.open(plan, connector, context, anchor, admission, maxWorkerActionsPerVisit, requireOwned);
+        return runs.open(plan, connector, context, anchor, admission, maxWorkerActionsPerVisit,
+                stageReads, requireOwned);
     }
 
     static Runnable originalCheckpoint(RecordedRun context,
@@ -156,6 +160,6 @@ public final class WorkerCompactionCoordinator {
     private interface RunFactory {
         WorkerCompactionRunExecution open(CompactionPlan plan, CompactionMaintenance connector, RecordedRun context,
                 ExecutionAnchor anchor, WorkerCompactionRunAdmission admission, int maxWorkerActionsPerVisit,
-                Runnable requireOwned);
+                Optional<CompactionStageReadBudget> stageReads, Runnable requireOwned);
     }
 }

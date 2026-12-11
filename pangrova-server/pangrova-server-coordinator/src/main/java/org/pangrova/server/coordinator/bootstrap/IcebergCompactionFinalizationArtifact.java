@@ -12,6 +12,7 @@ import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CatalogWriteObjectReservation;
 import org.pangrova.protocol.catalog.IcebergCatalogPublication;
 import org.pangrova.protocol.catalog.IcebergCompactionAdmission;
+import org.pangrova.protocol.maintenance.CompactionStageReadBudget;
 import org.pangrova.protocol.catalog.IcebergCompactionFinalizationFormat;
 import org.pangrova.protocol.catalog.IcebergCompactionPlanningFormat;
 import org.pangrova.protocol.catalog.IcebergCompactionTerminalEvidence;
@@ -58,6 +59,14 @@ public final class IcebergCompactionFinalizationArtifact
                     || !request.equals(source.request())) {
                 throw new IllegalStateException("Iceberg planning source differs from the original admission");
             }
+            source.requireActive().run();
+            var parent = recorded.admission().parent();
+            var receipt = source.members().require(parent.metadataUri());
+            if (!parent.metadataUri().equals(receipt.uri())
+                    || !parent.plan().scope().namespaceId().equals(receipt.namespaceId())) {
+                throw new IllegalStateException("Retained metadata read requirement differs from its original parent");
+            }
+            var stageReads = new CompactionStageReadBudget(receipt.bytes());
             var host = ConnectorServiceLease.captureHostContext();
             var bound = new IcebergCompactionAdmission.PlanningSource(recorded, declaration, request,
                     host.callback(source.requireActive()), uri -> host.call(() -> source.members().require(uri)));
@@ -74,7 +83,7 @@ public final class IcebergCompactionFinalizationArtifact
             var planning = new IcebergCompactionPlanningFormat.PlanningInput(bound,
                     resources.windowBytes(), resources.readStreams());
             return WorkerCompactionPlanningLease.open(service, request, planning, resolvedCatalog,
-                    Optional.of(publishOriginal), requireOwned);
+                    Optional.of(publishOriginal), Optional.of(stageReads), requireOwned);
         };
     }
 

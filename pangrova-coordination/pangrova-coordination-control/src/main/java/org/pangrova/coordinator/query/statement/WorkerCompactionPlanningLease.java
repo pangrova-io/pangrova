@@ -10,6 +10,7 @@ import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease;
 import org.pangrova.protocol.catalog.CompactionPlanningRequest;
 import org.pangrova.protocol.catalog.RecordedCompactionPlanningFactory;
+import org.pangrova.protocol.maintenance.CompactionStageReadBudget;
 
 import java.util.Map;
 import java.util.Objects;
@@ -22,6 +23,7 @@ public final class WorkerCompactionPlanningLease implements CompactionMaintenanc
     private final RecordedCompactionPlanningFactory.Lease physical;
     private final CompactionPlanningRequest original;
     private final Optional<PublicationInvoker> publication;
+    private final Optional<CompactionStageReadBudget> stageReads;
     private int cursors;
     private int opening;
     private boolean retiring;
@@ -30,11 +32,12 @@ public final class WorkerCompactionPlanningLease implements CompactionMaintenanc
 
     private WorkerCompactionPlanningLease(ConnectorServiceLease<?> service,
             RecordedCompactionPlanningFactory.Lease physical, CompactionPlanningRequest original,
-            Optional<PublicationInvoker> publication) {
+            Optional<PublicationInvoker> publication, Optional<CompactionStageReadBudget> stageReads) {
         this.service = service;
         this.physical = physical;
         this.original = original;
         this.publication = Objects.requireNonNull(publication);
+        this.stageReads = Objects.requireNonNull(stageReads);
     }
 
     /** Original host-owned final publication; only the complete settlement, never a stage grant. */
@@ -54,14 +57,25 @@ public final class WorkerCompactionPlanningLease implements CompactionMaintenanc
     public static <A, S extends RecordedCompactionPlanningFactory<A>> WorkerCompactionPlanningLease open(
             ConnectorServiceLease<S> service, CompactionPlanningRequest request, A originalAccess,
             Map<String, String> resolvedCatalog, Optional<PublicationInvoker> publication, Runnable requireOwned) {
+        return open(service, request, originalAccess, resolvedCatalog, publication, Optional.empty(), requireOwned);
+    }
+
+    Optional<CompactionStageReadBudget> stageReads() { return stageReads; }
+
+    /** Only the recorded source owner can supply the retained parent's exact original read requirement. */
+    public static <A, S extends RecordedCompactionPlanningFactory<A>> WorkerCompactionPlanningLease open(
+            ConnectorServiceLease<S> service, CompactionPlanningRequest request, A originalAccess,
+            Map<String, String> resolvedCatalog, Optional<PublicationInvoker> publication,
+            Optional<CompactionStageReadBudget> stageReads, Runnable requireOwned) {
         Objects.requireNonNull(service);
         try {
             Objects.requireNonNull(publication);
+            Objects.requireNonNull(stageReads);
             requireOwned.run();
             var checkpoint = ConnectorServiceLease.hostCallback(requireOwned);
             var physical = service.call(format -> Objects.requireNonNull(
                     format.open(request, originalAccess, resolvedCatalog, checkpoint)));
-            return new WorkerCompactionPlanningLease(service, physical, request, publication);
+            return new WorkerCompactionPlanningLease(service, physical, request, publication, stageReads);
         } catch (RuntimeException | Error failure) {
             try {
                 service.close();

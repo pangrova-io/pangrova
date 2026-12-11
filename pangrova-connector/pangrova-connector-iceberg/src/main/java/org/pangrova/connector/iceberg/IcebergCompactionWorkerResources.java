@@ -8,6 +8,7 @@ import org.pangrova.filesystem.api.object.ObjectStoreProviders;
 import org.pangrova.protocol.catalog.CompactionStageRequest;
 import org.pangrova.protocol.catalog.IcebergCompactionAdmission;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
+import org.pangrova.protocol.maintenance.CompactionStageReadBudget;
 import org.pangrova.protocol.maintenance.CompactionWorkerResources;
 import org.pangrova.protocol.task.CanonicalTaskRequests;
 import org.pangrova.protocol.v2.TaskRequest;
@@ -115,9 +116,9 @@ public final class IcebergCompactionWorkerResources implements CompactionWorkerR
         active.run();
         var original = CompactionStageRequest.admitted(request);
         var source = stageAccess.openIssuedStage(original);
-        long available = request.getResourceGrant().getObjectStoreReadBytes() - work.attempt().group().inputBytes()
-                - work.attempt().plan().budget().maxOutputBytesPerGroup();
-        if (!declaration.equals(source.declaration()) || source.metadata().bytes() > available) {
+        var stageReads = new CompactionStageReadBudget(source.metadata().bytes());
+        if (!declaration.equals(source.declaration())
+                || !stageReads.coveredBy(work.attempt(), request.getResourceGrant().getObjectStoreReadBytes())) {
             throw new IllegalStateException("Iceberg stage metadata exceeds its actual declared resource grant");
         }
         var profile = IcebergReservedWritePlan.resolvedCompactionProfile(declaration,
