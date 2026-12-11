@@ -43,10 +43,10 @@ public final class TaskPhysicalWriteInventory {
 
     private static void requireOriginalAttempt(TaskRequest request, TaskAdmissionSealRequest seal,
             OriginalSdkWriteIssuance original) {
-        var output = request.getExecutionOptions().getWrite().getOutputBinding();
+        var output = originalBinding(request, original);
         var attempt = seal.getAttempt();
         var owner = attempt.getExecutionOwner();
-        if (request.getTaskKind() != TaskKind.TASK_KIND_WRITE || !output.hasConnector()
+        if (!output.hasConnector()
                 || !attempt.hasWorkerExecutionIdentity() || !original.matchesCanonicalSeal(seal.toByteArray())
                 || !original.matchesOriginalOwner(owner.getOwnerId(), owner.getOwnerIncarnation(),
                         owner.getFencingToken())
@@ -59,8 +59,7 @@ public final class TaskPhysicalWriteInventory {
 
     private static void requireOriginalOutput(TaskRequest request, TaskAdmissionSealRequest seal,
             OriginalSdkWriteIssuance original) {
-        var write = request.getExecutionOptions().getWrite();
-        var connector = write.getOutputBinding().getConnector();
+        var connector = originalBinding(request, original).getConnector();
         var catalog = connector.getCatalog();
         var deployment = original.deployment();
         var encoded = connector.getOutputHandle();
@@ -71,12 +70,29 @@ public final class TaskPhysicalWriteInventory {
                 || !deployment.catalog().equals(catalog.getCatalogName())
                 || !deployment.incarnation().equals(catalog.getCatalogIncarnationId())
                 || deployment.revision() != catalog.getCatalogRevision()
-                || !write.getTargetTable().equals(deployment.catalog() + "." + original.qualifiedTable())
+                || (request.getTaskKind() == TaskKind.TASK_KIND_WRITE && !request.getExecutionOptions().getWrite()
+                        .getTargetTable().equals(deployment.catalog() + "." + original.qualifiedTable()))
                 || !checksum.equals(encoded.getPayloadChecksum())
                 || !Sha256Digests.equalSha256(original.outputHandleSha256(), digest)
                 || !Sha256Digests.equalSha256(original.generation(), generation)) {
             throw new IllegalArgumentException("SDK allocation differs from its exact connector output");
         }
+    }
+
+    private static org.pangrova.protocol.v2.WriteOutputBinding originalBinding(TaskRequest request,
+            OriginalSdkWriteIssuance original) {
+        if (request.getTaskKind() != original.originalTaskKind()) {
+            throw new IllegalArgumentException("SDK allocation differs from its original execution kind");
+        }
+        if (request.getTaskKind() == TaskKind.TASK_KIND_WRITE) {
+            return request.getExecutionOptions().getWrite().getOutputBinding();
+        }
+        if (request.getTaskKind() == TaskKind.TASK_KIND_CDC_INGEST) {
+            var source = request.getCdcIngest();
+            original.requireCdcSource(source);
+            return source.getWrite();
+        }
+        throw new IllegalArgumentException("SDK allocation differs from its exact issued task");
     }
 
     /** Exact authoritative write-parent root; existing ordinary Lance read memberships are preserved. */

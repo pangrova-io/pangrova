@@ -12,6 +12,7 @@ import org.pangrova.types.DeclaredType;
 import org.pangrova.types.TypeSignature;
 
 import java.math.BigDecimal;
+import java.time.LocalTime;
 import java.util.List;
 import java.util.Map;
 
@@ -66,6 +67,28 @@ class DebeziumSourceImageSchemaTest {
                 .satisfies(element -> assertThat(element.nullable()).isTrue());
         assertThat(declared.children().get(7).signature().parameters())
                 .containsExactly(TypeSignature.TypeParameter.ofLong(9));
+    }
+
+    @Test
+    void officialNanoTimeBeforeAndAfterKeepTheirActualOneNanosecondDifference() {
+        Schema row = SchemaBuilder.struct().optional()
+                .field("captured", SchemaBuilder.int64().name("io.debezium.time.NanoTime").build())
+                .field("ordinary", SchemaBuilder.int64().name("io.debezium.time.MicroTime").build())
+                .build();
+        long before = 45_296_123_456_789L;
+        var record = record(encode(row, new Struct(row).put("captured", before).put("ordinary", 45_296_123_456L),
+                new Struct(row).put("captured", before + 1).put("ordinary", 45_296_123_456L)));
+        var converter = new DebeziumJsonConverter();
+        var event = converter.decode(record).envelopes().get(0);
+        assertThat(event.before().get("captured")).isEqualTo(LocalTime.ofNanoOfDay(before));
+        assertThat(event.after().get("captured")).isEqualTo(LocalTime.ofNanoOfDay(before + 1));
+        var image = converter.observeImageSchema(record).orElseThrow();
+        var pair = image.envelopes().get(0);
+        assertThat(pair.before()).isEqualTo(pair.after());
+        assertThat(pair.after().children().get(0).signature()).isEqualTo(new TypeSignature("TIME",
+                List.of(TypeSignature.TypeParameter.ofLong(9))));
+        assertThat(pair.after().children().get(1).signature()).isEqualTo(new TypeSignature("TIME"));
+        assertThat(image.encodedRecordSha256()).isEqualTo(Sha256Digests.sha256Hex(record.value()));
     }
 
     @Test

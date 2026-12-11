@@ -12,6 +12,7 @@ import javax.sql.DataSource;
 
 import org.pangrova.coordinator.ai.embedding.DurableGeneratedValueBuildService;
 import org.pangrova.coordinator.ai.embedding.GeneratedValueMaterializationCoordinator;
+import org.pangrova.coordinator.ai.embedding.SynchronousGeneratedWritePolicy;
 import org.pangrova.coordinator.generation.SnapshotGenerationSplitPlanner;
 import org.pangrova.coordinator.feature.DurableFeatureExportService;
 import org.pangrova.coordinator.feature.FeatureViewStatementService;
@@ -49,6 +50,9 @@ final class QueryMaterializationFactory {
                 ? null : dependencies.moduleBootstrap().getIndexingBootstrap();
         if (catalog == null || dependencies.metadataDataSource() == null
                 || dependencies.artifactBuildStore() == null || indexing == null) {
+            if (dependencies.synchronousGeneratedWrites().isPresent()) {
+                throw new IllegalStateException("Qualified synchronous generated writes require the durable owner");
+            }
             LOG.info("event=generated_value_materialization_inactive "
                     + "reason=durable_commit_processor_unavailable");
             return null;
@@ -63,7 +67,8 @@ final class QueryMaterializationFactory {
                         dependencies.metadataDataSource()), dependencies.modelAuthority(),
                 new org.pangrova.persistence.security.postgresql.tenant.PostgresDeferredTenantAuthority(),
                 org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate::lockPublication,
-                CoordinatorTableWriteAuthority.create());
+                CoordinatorTableWriteAuthority.create(), dependencies.synchronousGeneratedWrites()
+                        .orElseGet(SynchronousGeneratedWritePolicy::unavailable));
         var registeredCatalogs = indexing.registerDurableCommitProcessor(coordinator);
         coordinator.activateCatalogs(registeredCatalogs);
         LOG.info("event=generated_value_materialization_wired catalogs={}", registeredCatalogs);
@@ -138,6 +143,10 @@ final class QueryMaterializationFactory {
                     embeddingModelRegistry,
             CurrentModelAuthority modelAuthority,
             org.pangrova.security.api.secret.SecretResolver secretResolver,
-            java.util.Optional<TrainingDatasetStatementService.PaimonSourceAuthority> paimonSourceAuthority) {
+            java.util.Optional<TrainingDatasetStatementService.PaimonSourceAuthority> paimonSourceAuthority,
+            java.util.Optional<SynchronousGeneratedWritePolicy> synchronousGeneratedWrites) {
+        Dependencies {
+            java.util.Objects.requireNonNull(synchronousGeneratedWrites, "synchronousGeneratedWrites");
+        }
     }
 }

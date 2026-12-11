@@ -41,7 +41,7 @@ final class DebeziumDeclaredSourceEvidence {
         }
     }
 
-    private static Optional<TransportKey> transportKey(ObjectMapper mapper, byte[] encoded) {
+    static Optional<TransportKey> transportKey(ObjectMapper mapper, byte[] encoded) {
         var root = read(mapper, encoded);
         if (root.isEmpty()) {
             return Optional.empty();

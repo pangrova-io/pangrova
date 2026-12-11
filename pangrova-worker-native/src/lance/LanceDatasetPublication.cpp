@@ -1,5 +1,6 @@
 #include "lance/LanceDatasetPublication.h"
 #include "lance/LanceBlobCandidateVersion.h"
+#include "lance/LanceOssBlobRead.h"
 #include "lance/LanceStorageContext.h"
 
 #include <algorithm>
@@ -590,19 +591,42 @@ proto::DatasetPlanPartitionReadResult LanceDatasetPublication::planPartitionRead
         "Partition read planning requires a unique bounded physical projection");
   }
   ensureRuntime();
-  LanceStorageContext storage(storageBinding);
   const auto bytes = canonical(request);
-  LanceCBuffer planned{};
-  const auto rc = lance_ffi_plan_partition_read(storage.get(),
-      reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), &planned);
-  if (rc != 0) {
-    const char* error = lance_ffi_last_error();
-    throw std::runtime_error(std::string("Partition read planning failed: ") +
-        (error ? error : "no FFI diagnostic"));
-  }
   proto::DatasetPlanPartitionReadResult result;
-  const bool parsed = planned.len <= kMaxMetadataBytes && result.ParseFromArray(planned.data, planned.len);
-  lance_ffi_buffer_free(planned);
+  bool parsed = false;
+  if (request.has_original_oss_blob_owner()) {
+    const auto& owner = request.original_oss_blob_owner();
+    require(blob && accepted.dataset_uri().starts_with("oss://") && text(owner.execution_id())
+        && owner.has_execution_owner() && owner.execution_owner().fencing_token() > 0
+        && owner.control_epoch() > 0 && owner.has_target() && text(owner.target().worker_id())
+        && owner.target().has_worker() && text(owner.target().worker().admission_domain_id())
+        && text(owner.target().worker().incarnation_id()),
+        "Original OSS Blob manifest requires its current execution and registered read owner");
+    const auto& receipt = partition.exact_read_receipts().manifest();
+    const std::vector<const proto::LanceReadObjectReceipt*> members{&receipt};
+    const auto response = runQualifiedOssBlobRead(accepted, members, request.security(),
+        request.deadline_epoch_ms(), request.metadata_budget_bytes(), bytes, sha256(bytes), storageBinding,
+        [](const uint8_t* input, size_t len, LanceCJoinedReadOwner* owners, size_t count, LanceCBuffer* output) {
+          if (count != 1) return int32_t{-1};
+          return lance_ffi_plan_oss_blob_manifest_from_joined(input, len, owners, output);
+        });
+    parsed = result.ParseFromString(response);
+  } else {
+    require(!accepted.dataset_uri().starts_with("oss://"),
+        "Original OSS Blob manifest must use its independent read owner");
+    LanceStorageContext storage(storageBinding);
+    LanceCBuffer planned{};
+    const auto rc = lance_ffi_plan_partition_read(storage.get(),
+        reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), &planned);
+    if (rc != 0) {
+      lance_ffi_buffer_free(planned);
+      const char* error = lance_ffi_last_error();
+      throw std::runtime_error(std::string("Partition read planning failed: ") +
+          (error ? error : "no FFI diagnostic"));
+    }
+    parsed = planned.len <= kMaxMetadataBytes && result.ParseFromArray(planned.data, planned.len);
+    lance_ffi_buffer_free(planned);
+  }
   require(parsed && result.sdk_joined() &&
       canonical(result.manifest_partition()) == canonical(request.manifest_partition()) &&
       result.physical_projection_size() == request.physical_projection_size() && result.has_blob_field() == blob,
@@ -905,6 +929,15 @@ void validateBlobSelection(const Request& request) {
   validateDeadline(request.deadline_epoch_ms());
   const auto& selection = request.selection();
   const auto& accepted = selection.accepted_snapshot();
+  const bool oss = accepted.dataset_uri().starts_with("oss://");
+  require(oss == request.has_original_oss_blob_target(),
+      "Original OSS Blob requires its independent registered read target");
+  if (oss) {
+    const auto& target = request.original_oss_blob_target();
+    require(text(target.worker_id()) && target.has_worker()
+        && text(target.worker().admission_domain_id()) && text(target.worker().incarnation_id()),
+        "Original OSS Blob target registration is incomplete");
+  }
   require(request.has_selection() && selection.has_accepted_snapshot() && selection.has_manifest() &&
       canonical(accepted.catalog()) == canonical(request.catalog()) &&
       accepted.tenant_id() == request.security().tenant_id() && text(accepted.dataset_uri(), 8192) &&
@@ -955,13 +988,38 @@ Result blobCommand(const Request& request, const std::string& storageBinding, Ca
   validateKnownFields(result);
   return result;
 }
+template <typename Request, typename Result>
+Result ossBlobCommand(const Request& request, const std::string& storageBinding,
+    const proto::LanceReadObjectReceipt* payload, const OssBlobJoinedCall& call) {
+  ensureRuntime();
+  const auto& selection = request.selection();
+  std::vector<const proto::LanceReadObjectReceipt*> members{&selection.manifest()};
+  for (const auto& descriptor : selection.descriptor_objects()) members.push_back(&descriptor);
+  if (payload) {
+    const auto carrier = std::find_if(members.begin(), members.end(),
+        [&](auto* original) { return original->relative_path() == payload->relative_path(); });
+    if (carrier == members.end()) members.push_back(payload);
+    else require(canonical(**carrier) == canonical(*payload),
+        "Original OSS Blob payload differs from its retained descriptor carrier");
+  }
+  const auto bytes = canonical(request);
+  const auto response = runQualifiedOssBlobRead(selection.accepted_snapshot(), members, request.security(),
+      request.deadline_epoch_ms(), selection.object_read_budget_bytes(), bytes, sha256(bytes), storageBinding, call);
+  Result result;
+  require(result.ParseFromString(response), "Original OSS Blob returned an invalid bounded result");
+  validateKnownFields(result);
+  return result;
+}
 } // namespace
 
 proto::LanceBlobPlanResult LanceDatasetPublication::planBlob(
     const proto::LanceBlobPlanRequest& request, const std::string& storageBinding) {
   validateBlobSelection(request);
-  auto result = blobCommand<proto::LanceBlobPlanRequest, proto::LanceBlobPlanResult>(
-      request, storageBinding, lance_ffi_blob_plan);
+  auto result = request.has_original_oss_blob_target()
+      ? ossBlobCommand<proto::LanceBlobPlanRequest, proto::LanceBlobPlanResult>(
+          request, storageBinding, nullptr, lance_ffi_blob_plan_from_joined)
+      : blobCommand<proto::LanceBlobPlanRequest, proto::LanceBlobPlanResult>(
+          request, storageBinding, lance_ffi_blob_plan);
   validateBlobPlan(request.selection(), result);
   return result;
 }
@@ -979,8 +1037,11 @@ proto::LanceBlobReadResult LanceDatasetPublication::readBlob(
       request.range_length() <= descriptor.length() - request.range_offset() &&
       (request.range_length() > 0 || request.range_offset() == descriptor.length()),
       "Blob range differs from its retained selected descriptor");
-  auto result = blobCommand<proto::LanceBlobReadRequest, proto::LanceBlobReadResult>(
-      request, storageBinding, lance_ffi_blob_read);
+  auto result = request.has_original_oss_blob_target()
+      ? ossBlobCommand<proto::LanceBlobReadRequest, proto::LanceBlobReadResult>(
+          request, storageBinding, &request.payload(), lance_ffi_blob_read_from_joined)
+      : blobCommand<proto::LanceBlobReadRequest, proto::LanceBlobReadResult>(
+          request, storageBinding, lance_ffi_blob_read);
   require(result.sdk_joined() && checksum(result.selection_sha256()) && checksum(result.plan_sha256()) &&
       canonical(result.selection_sha256()) == canonical(request.original_plan().selection_sha256()) &&
       equal(sha256(canonical(request.original_plan())), result.plan_sha256().digest()) &&

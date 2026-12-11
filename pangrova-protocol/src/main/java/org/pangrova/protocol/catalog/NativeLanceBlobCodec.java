@@ -14,6 +14,7 @@ import org.pangrova.protocol.v2.LanceBlobPlanResult;
 import org.pangrova.protocol.v2.LanceBlobReadRequest;
 import org.pangrova.protocol.v2.LanceBlobReadResult;
 import org.pangrova.protocol.v2.LanceBlobSelection;
+import org.pangrova.protocol.v2.LanceOssBlobReadTarget;
 import org.pangrova.protocol.v2.LancePartitionReadReceipts;
 import org.pangrova.protocol.v2.LanceReadObjectReceipt;
 import org.pangrova.protocol.v2.LanceWriteBinding;
@@ -41,6 +42,20 @@ public final class NativeLanceBlobCodec {
     /** Receipts are selected from the durable accepted closure, never the current object at a path. */
     public static LanceBlobSelection bind(AcceptedSourceSnapshot snapshot, CatalogExecutionBinding catalog,
             BlobFieldAdmission field, int rowOffset, long stableRowId, SourceExactClosureAuthority authority) {
+        return bind(snapshot, catalog, field, rowOffset, stableRowId, authority, false);
+    }
+
+    /** Private OSS Blob selection uses the same actual accepted member authority, not a write receipt. */
+    @org.pangrova.common.api.annotation.Internal
+    public static LanceBlobSelection bindQualifiedOssBlob(AcceptedSourceSnapshot snapshot,
+            CatalogExecutionBinding catalog, BlobFieldAdmission field, int rowOffset, long stableRowId,
+            SourceExactClosureAuthority authority) {
+        return bind(snapshot, catalog, field, rowOffset, stableRowId, authority, true);
+    }
+
+    private static LanceBlobSelection bind(AcceptedSourceSnapshot snapshot, CatalogExecutionBinding catalog,
+            BlobFieldAdmission field, int rowOffset, long stableRowId, SourceExactClosureAuthority authority,
+            boolean qualifiedOss) {
         var partition = field.manifest();
         if (!partition.getAcceptedSnapshot().equals(SourceSnapshotCodec.encode(snapshot, catalog))
                 || rowOffset < 0 || rowOffset >= partition.getPhysicalRows()) {
@@ -77,7 +92,7 @@ public final class NativeLanceBlobCodec {
         selected.receipts().forEach(receipt -> selection.addDescriptorObjects(
                 NativeDatasetReadReceiptCodec.encodeObject(snapshot.datasetUri(), receipt)));
         var result = selection.build();
-        requireSelection(result, catalog);
+        requireSelection(result, catalog, qualifiedOss);
         return result;
     }
 
@@ -165,6 +180,18 @@ public final class NativeLanceBlobCodec {
     /** The semantic schema is a separate admitted expectation; it never substitutes for physical identity. */
     public static AcceptedSourceSnapshot requireSelection(LanceBlobSelection selection,
             CatalogExecutionBinding catalog) {
+        return requireSelection(selection, catalog, false);
+    }
+
+    /** The retained OSS source branch is never admitted through the ordinary S3 method. */
+    @org.pangrova.common.api.annotation.Internal
+    public static AcceptedSourceSnapshot requireQualifiedOssSelection(LanceBlobSelection selection,
+            CatalogExecutionBinding catalog) {
+        return requireSelection(selection, catalog, true);
+    }
+
+    private static AcceptedSourceSnapshot requireSelection(LanceBlobSelection selection,
+            CatalogExecutionBinding catalog, boolean qualifiedOss) {
         if (selection.getDescriptorObjectsCount() == 0
                 || selection.getDescriptorObjectsCount() > MAX_DESCRIPTOR_OBJECTS
                 || selection.getCompleteDataObjects() < selection.getDescriptorObjectsCount()) {
@@ -186,7 +213,7 @@ public final class NativeLanceBlobCodec {
         var snapshot = SourceSnapshotCodec.decode(selection.getAcceptedSnapshot(), catalog);
         if (snapshot.exactRevisionScopeSha256().isEmpty()
                 || snapshot.manifestSize() > selection.getMetadataBudgetBytes()
-                || !snapshot.datasetUri().startsWith("s3://")) {
+                || !snapshot.datasetUri().startsWith(qualifiedOss ? "oss://" : "s3://")) {
             throw new IllegalArgumentException("Blob selection requires the root-local exact provider cohort");
         }
         NativeDatasetReadReceiptCodec.decodeSelection(LancePartitionReadReceipts.newBuilder()
@@ -200,7 +227,21 @@ public final class NativeLanceBlobCodec {
 
     /** Recheck the exact plan execution request. */
     public static AcceptedSourceSnapshot requireRequest(LanceBlobPlanRequest request) {
-        var snapshot = requireSelection(request.getSelection(), request.getCatalog());
+        return requireRequest(request, false);
+    }
+
+    /** Private original OSS plan; the Worker independently confirms its read-only lease. */
+    @org.pangrova.common.api.annotation.Internal
+    public static AcceptedSourceSnapshot requireQualifiedOssRequest(LanceBlobPlanRequest request) {
+        return requireRequest(request, true);
+    }
+
+    private static AcceptedSourceSnapshot requireRequest(LanceBlobPlanRequest request, boolean qualifiedOss) {
+        var snapshot = requireSelection(request.getSelection(), request.getCatalog(), qualifiedOss);
+        if (qualifiedOss != request.hasOriginalOssBlobTarget()) {
+            throw new IllegalArgumentException("Original qualified OSS Blob requires its actual Worker target");
+        }
+        if (qualifiedOss) requireOssTarget(request.getOriginalOssBlobTarget());
         requireRequestIdentity(request.getUnknownFields().asMap().isEmpty(), snapshot,
                 request.getSecurity().getTenantId(), request.getExecutionId(), request.getExecutionOwner(),
                 request.getControlEpoch(), request.getDeadlineEpochMs());
@@ -209,7 +250,21 @@ public final class NativeLanceBlobCodec {
 
     /** Recheck the exact range request and original joined plan. */
     public static AcceptedSourceSnapshot requireRequest(LanceBlobReadRequest request) {
-        var snapshot = requireSelection(request.getSelection(), request.getCatalog());
+        return requireRequest(request, false);
+    }
+
+    /** Private original OSS range; original joined plan and exact payload are still required. */
+    @org.pangrova.common.api.annotation.Internal
+    public static AcceptedSourceSnapshot requireQualifiedOssRequest(LanceBlobReadRequest request) {
+        return requireRequest(request, true);
+    }
+
+    private static AcceptedSourceSnapshot requireRequest(LanceBlobReadRequest request, boolean qualifiedOss) {
+        var snapshot = requireSelection(request.getSelection(), request.getCatalog(), qualifiedOss);
+        if (qualifiedOss != request.hasOriginalOssBlobTarget()) {
+            throw new IllegalArgumentException("Original qualified OSS Blob requires its actual Worker target");
+        }
+        if (qualifiedOss) requireOssTarget(request.getOriginalOssBlobTarget());
         requireRequestIdentity(request.getUnknownFields().asMap().isEmpty(), snapshot,
                 request.getSecurity().getTenantId(), request.getExecutionId(), request.getExecutionOwner(),
                 request.getControlEpoch(), request.getDeadlineEpochMs());
@@ -221,6 +276,16 @@ public final class NativeLanceBlobCodec {
         requireRange(request.getOriginalPlan().getBlobDescriptor().getLength(),
                 request.getRangeOffset(), request.getRangeLength());
         return snapshot;
+    }
+
+    /** The existing authenticated Worker registration is required by the original private OSS read. */
+    @org.pangrova.common.api.annotation.Internal
+    public static void requireOssTarget(LanceOssBlobReadTarget target) {
+        if (!target.getUnknownFields().asMap().isEmpty() || target.getWorkerId().isBlank()
+                || target.getWorkerId().length() > 1024 || !target.hasWorker()) {
+            throw new IllegalArgumentException("Original OSS Blob worker registration is incomplete");
+        }
+        org.pangrova.protocol.execution.identity.WorkerExecutionIdentity.from(target.getWorker());
     }
 
     private static void requireRequestIdentity(boolean canonical, AcceptedSourceSnapshot snapshot, String tenant,
@@ -311,7 +376,18 @@ public final class NativeLanceBlobCodec {
 
     /** Validate that the joined result exactly fulfills a bounded range or EOF. */
     public static void requireResult(LanceBlobReadRequest request, LanceBlobReadResult result) {
-        requireRequest(request);
+        requireResult(request, result, false);
+    }
+
+    /** Validate the actual joined exact OSS Blob bytes under the original read-only lease. */
+    @org.pangrova.common.api.annotation.Internal
+    public static void requireQualifiedOssResult(LanceBlobReadRequest request, LanceBlobReadResult result) {
+        requireResult(request, result, true);
+    }
+
+    private static void requireResult(LanceBlobReadRequest request, LanceBlobReadResult result,
+            boolean qualifiedOss) {
+        requireRequest(request, qualifiedOss);
         long size = request.getOriginalPlan().getBlobDescriptor().getLength();
         if (!result.getUnknownFields().asMap().isEmpty() || !result.getSdkJoined()
                 || !ProtocolChecksums.sha256(request.getSelection().toByteArray()).equals(result.getSelectionSha256())

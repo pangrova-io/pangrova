@@ -12,6 +12,7 @@ import org.apache.arrow.vector.IntVector;
 import org.apache.arrow.vector.SmallIntVector;
 import org.apache.arrow.vector.TinyIntVector;
 import org.apache.arrow.vector.TimeMicroVector;
+import org.apache.arrow.vector.TimeNanoVector;
 import org.apache.arrow.vector.TimeStampVector;
 import org.apache.arrow.vector.UuidVector;
 import org.apache.arrow.vector.VarBinaryVector;
@@ -75,6 +76,9 @@ public final class ArrowScalarWriter {
         if (vector instanceof Float8Vector v) return (row, value) -> v.setSafe(row, (Double) value);
         if (vector instanceof BitVector v) return (row, value) -> v.setSafe(row, (Boolean) value ? 1 : 0);
         if (vector instanceof TimeMicroVector v) return (row, value) -> v.setSafe(row, timeMicros((LocalTime) value));
+        if (vector instanceof TimeNanoVector v) {
+            return (row, value) -> v.setSafe(row, ((LocalTime) value).toNanoOfDay());
+        }
         if (vector instanceof DateDayVector v) {
             return (row, value) -> v.setSafe(row, Math.toIntExact(((LocalDate) value).toEpochDay()));
         }

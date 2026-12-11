@@ -1,0 +1,133 @@
+#include "lance/LanceOssBlobRead.h"
+
+#include <stdexcept>
+
+#if defined(PANGROVA_LINK_OSS_READER)
+#include <atomic>
+#include <memory>
+#include <openssl/crypto.h>
+
+#include "engine/resource/oss/OssProviderSession.h"
+#include "lance/LanceOriginalReadOwners.h"
+#endif
+
+namespace pangrova::lance {
+#if defined(PANGROVA_LINK_OSS_READER)
+namespace {
+namespace pb = protocol::v2;
+using namespace resource;
+constexpr uint64_t kMaxReadBytes = 128ULL * 1024 * 1024;
+constexpr uint32_t kMaxOriginalBackendCalls = 8192;
+constexpr size_t kMaxResponseBytes = 16ULL * 1024 * 1024;
+
+void require(bool present) {
+  if (!present) throw std::invalid_argument("Original OSS Blob differs from its qualified read-only scope");
+}
+
+// Both the metadata and payload readers use this same actual backend call
+// ceiling, in addition to the existing TaskObjectReadBudget byte accounting.
+class BoundedOriginalOssReader final : public ScopedObjectVersionReader {
+ public:
+  BoundedOriginalOssReader(std::unique_ptr<ScopedObjectVersionReader> reader,
+      std::shared_ptr<std::atomic_uint32_t> calls)
+      : reader_(std::move(reader)), calls_(std::move(calls)) {}
+
+  void readRange(uint64_t offset, uint64_t count, char* destination,
+      const ScopedRangeReadContext& context) const override {
+    reader_->readRange(offset, count, destination, bound(context));
+  }
+
+  ObservedObjectStat statExact(const ScopedRangeReadContext& context) const override {
+    return reader_->statExact(bound(context));
+  }
+
+ private:
+  ScopedRangeReadContext bound(const ScopedRangeReadContext& original) const {
+    auto result = original;
+    result.beforeCall = [calls = calls_, before = original.beforeCall] {
+      auto left = calls->load();
+      while (left != 0 && !calls->compare_exchange_weak(left, left - 1)) {}
+      if (left == 0) throw ScopedRangeReadError(RangeStatus::BUDGET_EXHAUSTED);
+      if (before) before();
+    };
+    return result;
+  }
+
+  const std::unique_ptr<ScopedObjectVersionReader> reader_;
+  const std::shared_ptr<std::atomic_uint32_t> calls_;
+};
+
+struct ResponseBuffer {
+  LanceCBuffer value{};
+  ~ResponseBuffer() { lance_ffi_buffer_free(value); }
+};
+}  // namespace
+#endif
+
+std::string runQualifiedOssBlobRead(
+    const protocol::v2::AcceptedSourceSnapshotRef& accepted,
+    std::span<const protocol::v2::LanceReadObjectReceipt* const> members,
+    const protocol::v2::SecurityContext& security, uint64_t deadlineEpochMs,
+    uint64_t readBytes, std::string_view canonicalRequest, std::string_view requestSha256,
+    const std::string& localStorage, const OssBlobJoinedCall& call) {
+#if !defined(PANGROVA_LINK_OSS_READER)
+  (void)accepted;
+  (void)members;
+  (void)security;
+  (void)deadlineEpochMs;
+  (void)readBytes;
+  (void)canonicalRequest;
+  (void)requestSha256;
+  (void)localStorage;
+  (void)call;
+  throw std::invalid_argument("Original OSS Blob requires the explicitly linked V4 read owner");
+#else
+  pb::ObjectStoreExecutionBinding storage;
+  require(storage.ParseFromString(localStorage) && storage.GetReflection()->GetUnknownFields(storage).empty()
+      && storage.has_qualified_lance_oss_blob_read() && !storage.has_ordinary_oss_write_policy()
+      && storage.has_oss() && !storage.has_s3() && accepted.has_catalog()
+      && security.tenant_id() == accepted.tenant_id() && !security.principal().empty()
+      && !members.empty() && members.size() <= 5 && members.front()
+      && readBytes > 0 && readBytes <= kMaxReadBytes && requestSha256.size() == 32
+      && !canonicalRequest.empty() && canonicalRequest.size() <= kMaxResponseBytes && call);
+  const auto& policy = storage.qualified_lance_oss_blob_read();
+  require(policy.request_sha256().size() == 32
+      && CRYPTO_memcmp(policy.request_sha256().data(), requestSha256.data(), 32) == 0
+      && policy.scope_sha256() == accepted.exact_revision_scope_sha256());
+  const auto root = accepted.dataset_uri();
+  const auto route = requireQualifiedOssBlobReadRoute(members.front()->revision(),
+      root + "/" + members.front()->relative_path(), accepted.catalog(), root, storage, security.tenant_id());
+  const auto algorithm = policy.server_side_encryption() == pb::OrdinaryOssWritePolicy::AES256
+      ? "AES256" : "KMS";
+  const OssEncryptionPolicy encryption(algorithm, policy.kms_key_id());
+  const auto session = std::make_shared<const OssProviderSession>(route, storage);
+  const auto budget = std::make_shared<TaskObjectReadBudget>(readBytes);
+  const auto calls = std::make_shared<std::atomic_uint32_t>(kMaxOriginalBackendCalls);
+  const auto lease = std::make_shared<StorageReadLease>(budget, StorageReadLease::Deadline::max(),
+      1, kExactReadRangeBytes);
+  ResponseBuffer buffer;
+  try {
+    LanceOriginalReadOwners owners(LanceOriginalReadOwners::OssBlobReadTag{}, accepted, members, storage,
+        security.tenant_id(), lease, deadlineEpochMs, StorageReadLease::Deadline::max(),
+        [session, root, encryption, calls](const pb::LanceReadObjectReceipt& receipt) {
+          const auto& revision = receipt.revision();
+          auto reader = session->openVersion(root + "/" + receipt.relative_path(), revision.version_id(),
+              revision.size_bytes(), encryption);
+          return std::make_unique<BoundedOriginalOssReader>(std::move(reader), calls);
+        });
+    auto slots = owners.slots();
+    const auto result = call(reinterpret_cast<const uint8_t*>(canonicalRequest.data()), canonicalRequest.size(),
+        slots.data(), slots.size(), &buffer.value);
+    require(result == 0 && buffer.value.data && buffer.value.len > 0 && buffer.value.len <= kMaxResponseBytes);
+  } catch (...) {
+    lease->revokeAndDrain();
+    budget->stopAndDrain();
+    throw;
+  }
+  lease->revokeAndDrain();
+  budget->stopAndDrain();
+  return {reinterpret_cast<const char*>(buffer.value.data), buffer.value.len};
+#endif
+}
+
+}  // namespace pangrova::lance

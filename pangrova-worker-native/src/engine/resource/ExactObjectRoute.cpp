@@ -291,17 +291,9 @@ ExactObjectRoute requireExactObjectRoute(const ExactObjectRouteIdentity& source,
   return requireExactObjectRouteImpl(source, storage, tenant, {}, {});
 }
 
-ExactObjectRoute requireOrdinaryOssWriteRoute(const ExactObjectRouteIdentity& source,
-    const ObjectStoreExecutionBinding& storage, const std::string& tenant) {
-  if (!storage.has_ordinary_oss_write_policy() || !storage.has_oss() || storage.has_s3()
-      || source.provider != ExactObjectRevisionRef::PROVIDER_OSS
-      || source.profile != ExactObjectRouteProfile::ManagedSource) {
-    throw std::invalid_argument("Ordinary OSS output requires its original managed write policy");
-  }
-  const auto& policy = storage.ordinary_oss_write_policy();
-  if (!known(policy) || policy.scope_sha256() != source.scope_sha256) {
-    throw std::invalid_argument("Ordinary OSS write policy differs from its retained scope");
-  }
+namespace {
+template <typename Policy>
+std::string_view originalOssEncryption(const Policy& policy) {
   std::string_view encryption;
   switch (policy.server_side_encryption()) {
     case protocol::v2::OrdinaryOssWritePolicy::AES256:
@@ -320,7 +312,51 @@ ExactObjectRoute requireOrdinaryOssWriteRoute(const ExactObjectRouteIdentity& so
     default:
       throw std::invalid_argument("Missing original OSS encryption policy");
   }
+  return encryption;
+}
+}  // namespace
+
+ExactObjectRoute requireOrdinaryOssWriteRoute(const ExactObjectRouteIdentity& source,
+    const ObjectStoreExecutionBinding& storage, const std::string& tenant) {
+  if (!storage.has_ordinary_oss_write_policy() || storage.has_qualified_lance_oss_blob_read()
+      || !storage.has_oss() || storage.has_s3()
+      || source.provider != ExactObjectRevisionRef::PROVIDER_OSS
+      || source.profile != ExactObjectRouteProfile::ManagedSource) {
+    throw std::invalid_argument("Ordinary OSS output requires its original managed write policy");
+  }
+  const auto& policy = storage.ordinary_oss_write_policy();
+  if (!known(policy) || policy.scope_sha256() != source.scope_sha256) {
+    throw std::invalid_argument("Ordinary OSS write policy differs from its retained scope");
+  }
+  const auto encryption = originalOssEncryption(policy);
   return requireExactObjectRouteImpl(source, storage, tenant, encryption, policy.kms_key_id());
+}
+
+ExactObjectRoute requireQualifiedOssBlobReadRoute(const ExactObjectRevisionRef& original, std::string_view uri,
+    const CatalogExecutionBinding& catalog, std::string_view root, const ObjectStoreExecutionBinding& storage,
+    const std::string& tenant) {
+  const auto& fingerprint = catalog.configuration_fingerprint();
+  if (!storage.has_qualified_lance_oss_blob_read() || storage.has_ordinary_oss_write_policy()
+      || !storage.has_oss() || storage.has_s3() || original.provider() != ExactObjectRevisionRef::PROVIDER_OSS
+      || !validExactObjectRevisionEnvelope(original)
+      || !boundedExactObjectField(catalog.catalog_name(), 4096)
+      || !boundedExactObjectField(catalog.connector_provider(), 4096)
+      || !boundedExactObjectField(catalog.catalog_incarnation_id(), 4096)
+      || catalog.catalog_revision() == 0 || catalog.catalog_revision() > INT64_MAX
+      || fingerprint.algorithm() != Checksum::ALGORITHM_SHA256 || fingerprint.digest().size() != 32
+      || !known(fingerprint) || root.empty() || root.size() > 8192) {
+    throw std::invalid_argument("Original OSS Blob requires its independent exact accepted read scope");
+  }
+  const auto& policy = storage.qualified_lance_oss_blob_read();
+  if (!known(policy) || policy.request_sha256().size() != 32
+      || policy.scope_sha256() != original.scope_sha256()) {
+    throw std::invalid_argument("Original OSS Blob local read policy differs from its accepted member");
+  }
+  const auto encryption = originalOssEncryption(policy);
+  const auto catalogBytes = catalog.SerializeAsString();
+  return requireExactObjectRouteImpl({original.provider(), uri, original.object_key(), original.scope_sha256(),
+      catalogBytes, root, ExactObjectRouteProfile::ManagedSource}, storage, tenant,
+      encryption, policy.kms_key_id());
 }
 
 protocol::v2::ExactObjectRevisionRef::Provider ordinaryFileProviderFromRoot(std::string_view root) {
@@ -334,6 +370,9 @@ protocol::v2::ExactObjectRevisionRef::Provider ordinaryFileProviderFromRoot(std:
 }
 
 protocol::v2::ExactObjectRevisionRef::Provider ordinaryFileProvider(const ObjectStoreExecutionBinding& storage) {
+  if (storage.has_qualified_lance_oss_blob_read()) {
+    throw std::invalid_argument("Independent Blob reads do not supply an ordinary file write lease");
+  }
   if (storage.has_s3() && !storage.has_oss() && !storage.has_ordinary_oss_write_policy()) {
     return ExactObjectRevisionRef::PROVIDER_S3;
   }

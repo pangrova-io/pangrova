@@ -106,6 +106,34 @@ final class NativeStorageScopeResolver {
                         java.util.HexFormat.of().parseHex(route.revisionScopeSha256())))).build();
     }
 
+    /** The original accepted source read projects its own local OSS scope, never an ordinary write binding. */
+    static ObjectStoreExecutionBinding originalOssBlobRead(CatalogExecutionBinding catalog, String tenant,
+            String datasetUri, com.google.protobuf.ByteString acceptedScope,
+            com.google.protobuf.ByteString requestSha256, Map<String, String> raw, Map<String, String> resolved) {
+        var options = CatalogStorageRoutingContract.originalOssEncryptionOptions(raw);
+        CatalogStorageRoutingContract.validateResolved(catalog.getConnectorProvider(), raw, resolved);
+        if (!options.equals(CatalogStorageRoutingContract.originalOssEncryptionOptions(resolved))
+                || acceptedScope.size() != 32 || requestSha256.size() != 32) {
+            throw new IllegalArgumentException("Original retained OSS catalog scope differs from its declaration");
+        }
+        var storage = createOssCandidate(catalog, tenant, resolved);
+        requireLocation(storage, datasetUri);
+        var oss = storage.getOss();
+        var route = org.pangrova.filesystem.api.object.ObjectLocation.forRoot(
+                org.pangrova.connector.api.metadata.AcceptedSourceSnapshot.REVISION_PROFILE,
+                org.pangrova.common.enums.StorageType.OSS, datasetUri, oss.getEndpoint(), oss.getRegion(),
+                Map.of(), options);
+        if (!java.security.MessageDigest.isEqual(acceptedScope.toByteArray(),
+                java.util.HexFormat.of().parseHex(route.revisionScopeSha256()))) {
+            throw new IllegalArgumentException("Original OSS Blob read differs from its accepted exact scope");
+        }
+        var mode = org.pangrova.protocol.v2.OrdinaryOssWritePolicy.ServerSideEncryption.valueOf(
+                options.get("sse-type"));
+        return storage.toBuilder().setQualifiedLanceOssBlobRead(org.pangrova.protocol.v2.QualifiedLanceOssBlobRead
+                .newBuilder().setServerSideEncryption(mode).setKmsKeyId(options.get("sse-kms-key-id"))
+                .setScopeSha256(acceptedScope).setRequestSha256(requestSha256)).build();
+    }
+
     private static S3ExecutionSettings s3(Map<String, String> values) {
         String endpoint = required(values, "native.storage.s3.endpoint");
         URI uri = URI.create(endpoint);

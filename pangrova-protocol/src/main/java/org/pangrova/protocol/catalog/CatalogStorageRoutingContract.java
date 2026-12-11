@@ -201,6 +201,15 @@ public final class CatalogStorageRoutingContract {
 
     /** Canonical non-secret options for an ordinary file PUT, shared by Catalog and Worker. */
     public static Map<String, String> ordinaryOssWriteOptions(Map<String, String> raw) {
+        return originalOssEncryptionOptions(raw);
+    }
+
+    /**
+     * Original immutable catalog encryption and addressing projection. It grants neither read nor write.
+     * Independent original provider owners must still establish their own scope and admission.
+     */
+    @org.pangrova.common.api.annotation.Internal
+    public static Map<String, String> originalOssEncryptionOptions(Map<String, String> raw) {
         requireOssRouting(raw);
         var mode = ossAddressing(raw);
         String algorithm = raw.get(OSS_PREFIX + "sse-type");

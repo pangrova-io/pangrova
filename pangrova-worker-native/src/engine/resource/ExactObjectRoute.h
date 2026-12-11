@@ -87,6 +87,13 @@ std::string originalOrdinaryFileScope(const protocol::v2::LanceWriteBinding& ori
 ExactObjectRoute requireOrdinaryFileRoute(const ExactObjectRouteIdentity& original,
     const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& tenant);
 
+// Read-only original accepted Blob route. This marker is generated only by the
+// original Worker read owner and never borrows the ordinary write policy.
+ExactObjectRoute requireQualifiedOssBlobReadRoute(
+    const protocol::v2::ExactObjectRevisionRef& original, std::string_view uri,
+    const protocol::v2::CatalogExecutionBinding& catalog, std::string_view root,
+    const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& tenant);
+
 // Verify the explicit OSS generation scope against the actual resolved storage
 // before opening a provider or accepting a cached original object. URI must
 // name a real child of the frozen generation root.

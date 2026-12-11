@@ -98,6 +98,11 @@ final class DebeziumSourceImageSchema {
             requireKind(kind, "io.debezium.time.MicroTime".equals(name) ? "int64" : "int32");
             return scalar("TIME", nullable);
         }
+        if ("io.debezium.time.NanoTime".equals(name)) {
+            requireKind(kind, "int64");
+            return new DeclaredType(new TypeSignature("TIME", List.of(TypeParameter.ofLong(NANO_PRECISION))),
+                    nullable, List.of());
+        }
         DeclaredType timestamp = timestamp(name, kind, nullable);
         if (timestamp != null) return timestamp;
         if ("io.debezium.data.Bits".equals(name) && "bytes".equals(kind)) {

@@ -78,6 +78,7 @@ public final class NativeDatasetControlService implements AutoCloseable {
     private final NativeScalarIndexControl scalarIndex;
     private final NativeOfficialIndexControl officialIndex;
     private final NativeOfficialIndexReadControl officialRead;
+    private final NativeOssBlobReadControl ossBlobRead;
     private final NativeScalarIndexReadControl scalarRead;
     private final NativeRealtimeEventControl realtimeEvents;
 
@@ -136,6 +137,18 @@ public final class NativeDatasetControlService implements AutoCloseable {
             NativeScalarIndexControl scalarIndex, NativeScalarIndexReadControl scalarRead,
             NativeRealtimeEventControl realtimeEvents, NativeOfficialIndexControl officialIndex,
             NativeOfficialIndexReadControl officialRead) {
+        this(tasks, catalogs, nativeAllocationListener, ordinaryPublication, scalarIndex, scalarRead,
+                realtimeEvents, officialIndex, officialRead, null);
+    }
+
+    /** Explicit independently enrolled original OSS Blob read; ordinary bootstrap stays disabled. */
+    public NativeDatasetControlService(TaskManager tasks, WorkerCatalogRuntime catalogs,
+            AllocationListener nativeAllocationListener, OrdinaryPublicationControl ordinaryPublication,
+            NativeScalarIndexControl scalarIndex, NativeScalarIndexReadControl scalarRead,
+            NativeRealtimeEventControl realtimeEvents, NativeOfficialIndexControl officialIndex,
+            NativeOfficialIndexReadControl officialRead,
+            NativeOssBlobReadControl ossBlobRead) {
+        this.ossBlobRead = ossBlobRead;
         this.officialRead = officialRead;
         this.officialIndex = officialIndex;
         this.realtimeEvents = realtimeEvents;
@@ -158,6 +171,11 @@ public final class NativeDatasetControlService implements AutoCloseable {
                         "Native dataset control body exceeds metadata limits");
             }
             RuntimeCommand command = parse(bytes);
+            if (NativeOssBlobReadControl.isOriginal(command)) {
+                if (ossBlobRead == null) throw new IllegalStateException("No qualified original OSS Blob read");
+                return ossBlobRead.execute(command, catalogs, (lease, memory, deadline) ->
+                        executeJoined(command, lease, memory, deadline));
+            }
             if (command.getCommandType() == RuntimeCommandType
                     .RUNTIME_COMMAND_TYPE_PREPARE_REALTIME_EVENT_INITIALIZATION
                     || command.getCommandType() == RuntimeCommandType
@@ -512,8 +530,11 @@ public final class NativeDatasetControlService implements AutoCloseable {
                         result);
                 case RUNTIME_COMMAND_TYPE_DATASET_PLAN_PARTITION_READ -> {
                     var request = command.getPayload().unpack(DatasetPlanPartitionReadRequest.class);
-                    if (request.hasBlobFieldId()) NativeDatasetReadPlanCodec.decodeBlobField(request, result);
-                    else NativeDatasetReadPlanCodec.decode(request, result);
+                    if (request.hasOriginalOssBlobOwner()) {
+                        NativeDatasetReadPlanCodec.decodeQualifiedOssBlobField(request, result);
+                    } else if (request.hasBlobFieldId()) {
+                        NativeDatasetReadPlanCodec.decodeBlobField(request, result);
+                    } else NativeDatasetReadPlanCodec.decode(request, result);
                 }
                 case RUNTIME_COMMAND_TYPE_PREPARE_ROW_DELETE -> NativeDatasetMutationCodec.requireCandidate(
                         command.getPayload().unpack(org.pangrova.protocol.v2.PrepareRowDeleteRequest.class),
@@ -533,9 +554,15 @@ public final class NativeDatasetControlService implements AutoCloseable {
                 case RUNTIME_COMMAND_TYPE_LANCE_BLOB_PLAN -> NativeLanceBlobCodec.requirePlan(
                         command.getPayload().unpack(LanceBlobPlanRequest.class).getSelection(),
                         result.getPayload().unpack(LanceBlobPlanResult.class));
-                case RUNTIME_COMMAND_TYPE_LANCE_BLOB_READ -> NativeLanceBlobCodec.requireResult(
-                        command.getPayload().unpack(LanceBlobReadRequest.class),
-                        result.getPayload().unpack(LanceBlobReadResult.class));
+                case RUNTIME_COMMAND_TYPE_LANCE_BLOB_READ -> {
+                    var request = command.getPayload().unpack(LanceBlobReadRequest.class);
+                    var actual = result.getPayload().unpack(LanceBlobReadResult.class);
+                    if (request.hasOriginalOssBlobTarget()) {
+                        NativeLanceBlobCodec.requireQualifiedOssResult(request, actual);
+                    } else {
+                        NativeLanceBlobCodec.requireResult(request, actual);
+                    }
+                }
                 default -> { }
             }
         } catch (InvalidProtocolBufferException malformed) {

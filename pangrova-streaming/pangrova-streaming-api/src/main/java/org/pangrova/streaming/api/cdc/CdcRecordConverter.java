@@ -44,6 +44,15 @@ public interface CdcRecordConverter {
     }
 
     /**
+     * Observes just the original typed transport key, when that is the caller's only required
+     * declaration. Providers may avoid parsing the record value or unrelated transaction facts.
+     * This never qualifies producer routing or target key ownership.
+     */
+    default Optional<CdcDeclaredSourceEvidence.TransportKey> observeDeclaredTransportKey(SourceRecord record) {
+        return observeDeclaredSourceEvidence(record).transportKey();
+    }
+
+    /**
      * Observes both original image declarations of a schema-bearing source record.
      * This is optional, read-only and not publication or source ownership proof.
      * Schema-less/unsupported providers never infer a type from an actual null.

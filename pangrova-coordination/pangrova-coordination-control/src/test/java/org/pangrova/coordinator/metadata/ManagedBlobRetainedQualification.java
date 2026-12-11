@@ -7,6 +7,7 @@ import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.Checksum;
@@ -106,6 +107,31 @@ public final class ManagedBlobRetainedQualification {
             if (copied != cell.size()) throw new IllegalStateException("Retained Blob extent differs");
         }
         return new Read(copied, HexFormat.of().formatHex(digest.digest()), List.of(tail, middle, seek), partition.id());
+    }
+
+    /**
+     * Same-version private qualification only; the caller needs the actual
+     * accepted source hold, manifest partition and registered read Worker.
+     * Unlike the original S3 fixture this never borrows a generic scan lease.
+     */
+    public static Read readQualifiedOss(NativeDatasetControlPlane nativeControl, ConnectorSession session,
+            SourceTableKey key, SnapshotPinOwner owner, AcceptedSourceSnapshot snapshot,
+            ScanPartitionDetail partition, int rowOffset, long stableRowId, int fieldId,
+            WorkerInfo qualifiedWorker) throws IOException {
+        if (!(nativeControl instanceof WorkerNativeDatasetControl worker)) {
+            throw new IllegalStateException("Independent Blob fixture requires the actual Worker control plane");
+        }
+        var cell = worker.openQualifiedOssBlobCell(session, key, owner, snapshot, partition,
+                rowOffset, stableRowId, fieldId, qualifiedWorker);
+        if (cell.isNull()) throw new IllegalStateException("Retained fixture media must have a physical extent");
+        var digest = Sha256Digests.sha256();
+        long copied;
+        try (var stream = cell.openStream(session, 0, cell.size(), WINDOW_BYTES);
+             var sink = new DigestOutputStream(OutputStream.nullOutputStream(), digest)) {
+            copied = stream.transferTo(sink);
+        }
+        if (copied != cell.size()) throw new IllegalStateException("Retained Blob extent differs");
+        return new Read(copied, HexFormat.of().formatHex(digest.digest()), List.of(), partition.getPartitionId());
     }
 
     private static RangeRead digestRange(WorkerNativeDatasetControl.BlobCell cell, ConnectorSession session,

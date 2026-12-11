@@ -129,7 +129,7 @@ public final class ArrowRowImageWriter {
     private static Field scalar(String name, DeclaredType type) {
         if (!type.children().isEmpty()) throw unsupported("Scalar row image declaration has children");
         String base = type.signature().base();
-        if (!List.of("VARCHAR", "DECIMAL", "TIMESTAMP", "TIMESTAMP_TZ").contains(base)) {
+        if (!List.of("VARCHAR", "DECIMAL", "TIME", "TIMESTAMP", "TIMESTAMP_TZ").contains(base)) {
             requireParameters(type, 0);
         }
         ArrowType arrow = switch (base) {
@@ -149,13 +149,26 @@ public final class ArrowRowImageWriter {
             }
             case "VARBINARY" -> ArrowType.Binary.INSTANCE;
             case "DATE" -> new ArrowType.Date(DateUnit.DAY);
-            case "TIME" -> new ArrowType.Time(TimeUnit.MICROSECOND, TIME_BITS);
+            case "TIME" -> time(type);
             case "TIMESTAMP" -> timestamp(type, null);
             case "TIMESTAMP_TZ" -> timestamp(type, "UTC");
             case "DECIMAL" -> decimal(type);
             default -> throw unsupported("Unsupported declared Arrow image type: " + type.signature().base());
         };
         return field(name, type, arrow, List.of());
+    }
+
+    private static ArrowType time(DeclaredType type) {
+        // Existing SQL TIME and ordinary source images retain their microsecond domain.
+        // Only an explicit nanosecond source-image declaration selects Arrow Time64(nanos).
+        if (type.signature().parameters().isEmpty()) {
+            return new ArrowType.Time(TimeUnit.MICROSECOND, TIME_BITS);
+        }
+        requireParameters(type, 1);
+        if (parameter(type, 0) != NANO_PRECISION) {
+            throw unsupported("Unsupported source-image TIME precision");
+        }
+        return new ArrowType.Time(TimeUnit.NANOSECOND, TIME_BITS);
     }
 
     private static ArrowType timestamp(DeclaredType type, String timezone) {

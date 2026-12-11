@@ -44,10 +44,36 @@ public final class NativeDatasetReadPlanCodec {
 
     /** The Worker receives one accepted manifest only; physical requirements come from the SDK. */
     public static AcceptedSourceSnapshot requireRequest(DatasetPlanPartitionReadRequest request) {
+        return requireRequest(request, false);
+    }
+
+    /** Only the private original OSS Blob manifest planning owner uses this branch. */
+    @org.pangrova.common.api.annotation.Internal
+    public static AcceptedSourceSnapshot requireQualifiedOssBlobRequest(DatasetPlanPartitionReadRequest request) {
+        return requireRequest(request, true);
+    }
+
+    private static AcceptedSourceSnapshot requireRequest(
+            DatasetPlanPartitionReadRequest request, boolean qualifiedOss) {
         if (!request.getUnknownFields().asMap().isEmpty() || !request.hasManifestPartition()
                 || request.getDeadlineEpochMs() <= 0 || request.getMetadataBudgetBytes() <= 0
                 || request.getMetadataBudgetBytes() > MAX_METADATA_BYTES) {
             throw new IllegalArgumentException("Invalid bounded retained partition planning request");
+        }
+        if (qualifiedOss != request.hasOriginalOssBlobOwner()
+                || (qualifiedOss && !request.hasBlobFieldId())) {
+            throw new IllegalArgumentException("Original OSS metadata read requires its exact Blob read owner");
+        }
+        if (qualifiedOss) {
+            var owner = request.getOriginalOssBlobOwner();
+            if (!owner.getUnknownFields().asMap().isEmpty() || owner.getExecutionId().isBlank()
+                    || owner.getControlEpoch() <= 0 || !owner.hasExecutionOwner()
+                    || owner.getExecutionOwner().getOwnerId().isBlank()
+                    || owner.getExecutionOwner().getOwnerIncarnation().isBlank()
+                    || owner.getExecutionOwner().getFencingToken() <= 0 || !owner.hasTarget()) {
+                throw new IllegalArgumentException("Original OSS Blob execution owner is incomplete");
+            }
+            NativeLanceBlobCodec.requireOssTarget(owner.getTarget());
         }
         if (request.hasBlobFieldId()) {
             if (request.getBlobFieldId() < 0 || request.getPhysicalProjectionCount() != 0
@@ -62,7 +88,7 @@ public final class NativeDatasetReadPlanCodec {
         var source = SourceSnapshotCodec.decode(partition.getAcceptedSnapshot(), request.getCatalog());
         var original = NativeDatasetReadReceiptCodec.decodeOriginalSelection(partition);
         if (!request.getSecurity().getTenantId().equals(source.tenant())
-                || !source.datasetUri().startsWith("s3://") || !original.objects().isEmpty()
+                || !source.datasetUri().startsWith(qualifiedOss ? "oss://" : "s3://") || !original.objects().isEmpty()
                 || partition.getExactReadReceipts().getPhysicalProjectionCount() != 0
                 || source.manifestSize() > request.getMetadataBudgetBytes()) {
             throw new IllegalArgumentException("Read plan requires its exact original manifest-only selection");
@@ -436,8 +462,20 @@ public final class NativeDatasetReadPlanCodec {
     /** Only an authenticated SDK observation of the original exact manifest can issue this host-side admission. */
     public static BlobFieldAdmission decodeBlobField(DatasetPlanPartitionReadRequest request,
             RuntimeCommandResponse response) {
+        return decodeBlobField(request, response, false);
+    }
+
+    /** Only the actual independent OSS SDK observation supplies this original field admission. */
+    @org.pangrova.common.api.annotation.Internal
+    public static BlobFieldAdmission decodeQualifiedOssBlobField(DatasetPlanPartitionReadRequest request,
+            RuntimeCommandResponse response) {
+        return decodeBlobField(request, response, true);
+    }
+
+    private static BlobFieldAdmission decodeBlobField(DatasetPlanPartitionReadRequest request,
+            RuntimeCommandResponse response, boolean qualifiedOss) {
         if (!request.hasBlobFieldId()) throw new IllegalArgumentException("Expected a retained media field selector");
-        var source = requireRequest(request);
+        var source = requireRequest(request, qualifiedOss);
         var result = joinedResult(request, response);
         var field = result.getBlobField();
         if (!result.hasBlobField() || !field.getUnknownFields().asMap().isEmpty() || !field.hasFieldId()

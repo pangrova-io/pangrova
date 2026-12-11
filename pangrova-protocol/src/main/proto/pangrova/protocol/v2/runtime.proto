@@ -268,6 +268,20 @@ message DatasetPlanPartitionReadRequest {
   uint64 metadata_budget_bytes = 6;
   // Alternative to the ordinary projection: one root-local Blob field in this exact manifest.
   optional int32 blob_field_id = 7;
+  // Only the explicitly enrolled original OSS Blob read owner uses this.
+  LanceOssBlobManifestOwner original_oss_blob_owner = 8;
+}
+
+// The original current execution authority is reused, not a new grant.
+message LanceOssBlobManifestOwner {
+  string execution_id = 1;
+  ExecutionOwnerIdentity execution_owner = 2;
+  uint64 control_epoch = 3;
+  LanceOssBlobReadTarget target = 4;
+}
+message LanceOssBlobReadTarget {
+  string worker_id = 1;
+  WorkerExecutionIdentity worker = 2;
 }
 // Read-only metadata planning from the original retained query owner. The
 // private qualified Worker receives exactly one frozen manifest, no data,
@@ -875,6 +889,7 @@ message LanceBlobPlanRequest {
   uint64 control_epoch = 5;
   uint64 deadline_epoch_ms = 6;
   LanceBlobSelection selection = 7;
+  LanceOssBlobReadTarget original_oss_blob_target = 8;
 }
 message LanceBlobReadRequest {
   CatalogExecutionBinding catalog = 1;
@@ -888,6 +903,7 @@ message LanceBlobReadRequest {
   LanceReadObjectReceipt payload = 9;
   uint64 range_offset = 10;
   uint32 range_length = 11;
+  LanceOssBlobReadTarget original_oss_blob_target = 12;
 }
 message LanceBlobReadResult {
   Checksum selection_sha256 = 1;

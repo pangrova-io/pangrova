@@ -93,6 +93,8 @@ final class QueryBootstrap {
     private final org.pangrova.persistence.ai.postgresql.controlplane.DataCatalogStores dataCatalogStores;
     private final CurrentModelAuthority modelAuthority;
     private final java.util.Optional<PaimonSourceAuthority> paimonSourceAuthority;
+    private final java.util.Optional<org.pangrova.coordinator.ai.embedding.SynchronousGeneratedWritePolicy>
+            synchronousGeneratedWrites;
     private final PostgresGenerationStores artifactStores;
 
     private WorkerManager workerManager;
@@ -351,6 +353,24 @@ final class QueryBootstrap {
                    org.pangrova.persistence.ai.postgresql.controlplane.DataCatalogStores dataCatalogStores,
                    CurrentModelAuthority modelAuthority,
                    java.util.Optional<PaimonSourceAuthority> paimonSourceAuthority) {
+        this(config, tracingProvider, metricsProvider, accessControl, metadataBootstrap, moduleBootstrap,
+                metadataDataSource, streamingBootstrap, coordinationService, secretResolver, dataCatalogStores,
+                modelAuthority, paimonSourceAuthority, java.util.Optional.empty());
+    }
+
+    // Original immutable startup owner; no late enrollment through SQL or Worker traffic.
+    @SuppressWarnings("checkstyle:ParameterNumber")
+    QueryBootstrap(CoordinatorBootstrapConfig config, TracingProvider tracingProvider,
+                   MetricsProvider metricsProvider, AccessControl accessControl,
+                   MetadataBootstrap metadataBootstrap, ModuleIntegrationBootstrap moduleBootstrap,
+                   javax.sql.DataSource metadataDataSource, StreamingBootstrap streamingBootstrap,
+                   HighAvailabilityCoordinationService coordinationService,
+                   org.pangrova.security.api.secret.SecretResolver secretResolver,
+                   org.pangrova.persistence.ai.postgresql.controlplane.DataCatalogStores dataCatalogStores,
+                   CurrentModelAuthority modelAuthority,
+                   java.util.Optional<PaimonSourceAuthority> paimonSourceAuthority,
+                   java.util.Optional<org.pangrova.coordinator.ai.embedding.SynchronousGeneratedWritePolicy>
+                           synchronousGeneratedWrites) {
         this.config = config;
         this.tracingProvider = tracingProvider;
         this.metricsProvider = metricsProvider;
@@ -372,6 +392,8 @@ final class QueryBootstrap {
         this.dataCatalogStores = dataCatalogStores;
         this.modelAuthority = java.util.Objects.requireNonNull(modelAuthority, "modelAuthority");
         this.paimonSourceAuthority = java.util.Objects.requireNonNull(paimonSourceAuthority, "paimonSourceAuthority");
+        this.synchronousGeneratedWrites = java.util.Objects.requireNonNull(synchronousGeneratedWrites,
+                "synchronousGeneratedWrites");
         artifactStores = new PostgresGenerationStores(modelAuthority, CoordinatorTableWriteAuthority.create());
     }
 
@@ -497,7 +519,7 @@ final class QueryBootstrap {
                         config, moduleBootstrap, metadataDataSource, artifactBuildStore,
                         workerManager, taskScheduler, cacheAffinityAssigner,
                         dataCatalogStores, accessControl, embeddingModelRegistry, modelAuthority, secretResolver,
-                        paimonSourceAuthority));
+                        paimonSourceAuthority, synchronousGeneratedWrites));
         generatedValueMaterialization = materializationFactory.createGeneratedValue(catalog);
         var generatedValueReads = materializationFactory.createGeneratedValueReads();
         var publishedReads = artifactBuildStore == null ? null

@@ -94,14 +94,14 @@ void verify_retained(const std::filesystem::path& root) {
 int main(int argc, char** argv) {
   try {
     if (argc != 2) throw std::runtime_error("Usage: modern-schema-evolution-abi-probe <fixture-root>");
-    require(lance_ffi_abi_version() == 34u, "Expected single official Lance ABI34");
+    require(lance_ffi_abi_version() == 35u, "Expected single official Lance ABI35");
     require(lance_ffi_runtime_init() == 0, "Cannot initialize official Native runtime");
     verify(std::filesystem::path(argv[1]), 2);
     verify(std::filesystem::path(argv[1]), 3);
     verify(std::filesystem::path(argv[1]), 4);
     verify_retained(std::filesystem::path(argv[1]));
     lance_ffi_runtime_shutdown();
-    std::cout << "Official archived ABI34 reopened actual historical S3 members and schema candidates\n";
+    std::cout << "Official archived ABI35 reopened actual historical S3 members and schema candidates\n";
     return 0;
   } catch (const std::exception& failure) {
     std::cerr << failure.what() << '\n';

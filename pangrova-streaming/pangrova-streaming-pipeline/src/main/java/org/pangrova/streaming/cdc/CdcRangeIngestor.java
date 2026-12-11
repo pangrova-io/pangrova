@@ -382,7 +382,8 @@ public final class CdcRangeIngestor {
         private CdcPositionedRecord observePositionedRecord(SourceRecord record, List<CdcEnvelope> changes) {
             return CdcPositionedRecord.observed(spec.physicalSource(), record, changes,
                     observeImageSchemas ? converter.observeImageSchema(record) : Optional.empty(),
-                    observeDeclaredKeys ? converter.observeDeclaredSourceEvidence(record)
+                    observeDeclaredKeys ? new CdcDeclaredSourceEvidence(
+                            converter.observeDeclaredTransportKey(record), Optional.empty())
                             : CdcDeclaredSourceEvidence.empty());
         }
 

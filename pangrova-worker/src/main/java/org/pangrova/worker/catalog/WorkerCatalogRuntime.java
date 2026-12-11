@@ -632,6 +632,31 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
         }
     }
 
+    /**
+     * Private read-only declaration lease after the enrolled original Blob control verifies its
+     * current admitted owner and exact accepted selection. It never opens a writer or PageSink.
+     */
+    @Internal
+    public CatalogControlLease leaseQualifiedOssBlobRead(
+            org.pangrova.protocol.v2.AcceptedSourceSnapshotRef accepted, SecurityContext security,
+            com.google.protobuf.ByteString originalRequestSha256) {
+        if (!accepted.hasCatalog() || !accepted.getDatasetUri().startsWith("oss://")
+                || !accepted.getTenantId().equals(security.getTenantId()) || security.getPrincipal().isBlank()) {
+            throw new IllegalArgumentException("Original accepted OSS Blob read authority is incomplete");
+        }
+        var lease = catalogs.acquirePrivateDeclaration(accepted.getCatalog(), security.getTenantId());
+        try {
+            var declaration = lease.declaration();
+            var storage = NativeStorageScopeResolver.originalOssBlobRead(accepted.getCatalog(),
+                    security.getTenantId(), accepted.getDatasetUri(), accepted.getExactRevisionScopeSha256(),
+                    originalRequestSha256, declaration.declaration().properties(), declaration.resolved());
+            return new CatalogControlLease(lease::close, storage);
+        } catch (RuntimeException | Error failure) {
+            lease.close();
+            throw failure;
+        }
+    }
+
     /** Artifact-only lease, not an ordinary source, connector write or storage capability grant. */
     CatalogControlLease leaseQualifiedTrainingArtifact(ArtifactStorageAuthority authority, SecurityContext security) {
         if (!trainingArtifactQualification || !ArtifactStorageAuthorityContract.isOssCandidate(authority)

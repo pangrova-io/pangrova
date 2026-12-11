@@ -12,6 +12,16 @@ import java.util.List;
 /** Exact original file inventory allocated before SDK Worker dispatch, independent of final commit fingerprint. */
 @Internal
 public interface OriginalSdkWriteIssuance {
+    /** Each format-owned allocation is permanently attributable to one original execution kind. */
+    default org.pangrova.protocol.v2.TaskKind originalTaskKind() {
+        return org.pangrova.protocol.v2.TaskKind.TASK_KIND_WRITE;
+    }
+
+    /** Ordinary SDK allocations do not carry a CDC source contract. */
+    default void requireCdcSource(org.pangrova.protocol.v2.CdcIngestBinding source) {
+        throw new IllegalArgumentException("SDK allocation has no original CDC source contract");
+    }
+
     String format();
     SourceCatalogDeployment deployment();
     String tenant();

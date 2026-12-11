@@ -146,7 +146,7 @@ int32_t lance_ffi_blob_stage_retire(LanceCBlobStage* stage);
 void lance_ffi_blob_stage_close(LanceCBlobStage* stage);
 
 /** ABI implemented by the pinned Rust crate and required by Native. */
-#define PANGROVA_LANCE_C_FFI_ABI_VERSION 34u
+#define PANGROVA_LANCE_C_FFI_ABI_VERSION 35u
 #define PANGROVA_LANCE_C_FFI_MAX_BLOB_FACTS 4096u
 #define PANGROVA_LANCE_C_FFI_MAX_BATCH_ROWS 1048576u
 
@@ -824,6 +824,15 @@ int32_t lance_ffi_blob_plan(
     const LanceCStorage* storage, const uint8_t* request_bytes, size_t request_len, LanceCBuffer* out_result);
 int32_t lance_ffi_blob_read(
     const LanceCStorage* storage, const uint8_t* request_bytes, size_t request_len, LanceCBuffer* out_result);
+/** Private read-only accepted OSS Blob. Native supplies its exact finite
+ * roster of already-admitted V4 joined member owners, never credentials or
+ * a write grant. Mutable slots are cleared as transferred. */
+int32_t lance_ffi_plan_oss_blob_manifest_from_joined(const uint8_t* request_bytes,
+    size_t request_len, LanceCJoinedReadOwner* manifest_owner, LanceCBuffer* out_result);
+int32_t lance_ffi_blob_plan_from_joined(const uint8_t* request_bytes, size_t request_len,
+    LanceCJoinedReadOwner* owners, size_t owner_count, LanceCBuffer* out_result);
+int32_t lance_ffi_blob_read_from_joined(const uint8_t* request_bytes, size_t request_len,
+    LanceCJoinedReadOwner* owners, size_t owner_count, LanceCBuffer* out_result);
 /** Independent read-only observation of a retired exact managed Blob candidate. */
 int32_t lance_ffi_blob_observe_candidate(
     const LanceCStorage* storage, const uint8_t* request_bytes, size_t request_len, LanceCBuffer* out_result);

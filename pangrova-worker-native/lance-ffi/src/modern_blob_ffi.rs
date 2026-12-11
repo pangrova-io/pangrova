@@ -12,20 +12,22 @@ use sha2::{Digest, Sha256};
 use crate::{
     blob_descriptor::BlobPlacement,
     canonical::pangrova::protocol::v2::{
-        checksum::Algorithm,
-        AcceptedSourceSnapshotRef, CatalogExecutionBinding, Checksum, LanceBlobDescriptor, LanceBlobPlanRequest,
+        checksum::Algorithm, exact_object_revision_ref::Provider, BlobFieldReadRequirements,
+        DatasetPlanPartitionReadRequest, LanceOssBlobReadTarget, AcceptedSourceSnapshotRef, CatalogExecutionBinding, Checksum, LanceBlobDescriptor, LanceBlobPlanRequest,
         LanceBlobPlanResult, LanceBlobPlacement, LanceBlobReadRequest, LanceBlobReadResult,
         LanceBlobSelection, LanceReadObjectReceipt, SecurityContext,
         lance_blob_candidate_observe_result::FieldRows,
         LanceBlobAppendBase, LanceBlobCandidateObserveRequest, LanceBlobCandidateObserveResult,
         OriginalArrowRetainedMediaInput,
     },
-    joined_owner::{complete_command, JoinedReadTask},
+    exact_object::ExactObject,
+    joined_owner::{complete_command, native_owner::{take_joined_source, LanceCJoinedReadOwner},
+        JoinedReadSource, JoinedReadTask, JOINED_RANGE_BYTES},
     modern_retained_source::{digest32, joined_source, joined_source_at, manifest_input, RetainedSource},
     managed_blob_write::{digest_object_window, observe_managed_blob_candidate_with_parent,
         ManagedBlobCandidateExpectation, ManagedBlobParent, ManagedBlobParentExpectation,
         ResolvedManagedBlobSource, RetainedBlobAppendInput},
-    managed_reference::{lance_object_membership_digest, remaining_commit_time, validate},
+    managed_reference::{lance_object_membership_digest, remaining_commit_time, validate, validate_joined_ordinary, ordinary_provider},
     modern_read::{PartitionObjectRequirement, PreparedBlob, ReadMembership, SnapshotReadInput, SnapshotReadSession, MAX_DECODED_BYTES},
     modern_read_ffi::ffi,
     modern_storage_ffi::{into_c_buffer, LanceCBuffer, LanceCStorage},
@@ -43,17 +45,16 @@ fn checksum(bytes: &[u8]) -> Checksum {
     Checksum { algorithm: Algorithm::Sha256 as i32, digest: Sha256::digest(bytes).to_vec() }
 }
 
-fn admitted_source<'a>(
-    storage: &'a StorageContext, selection: &'a LanceBlobSelection,
-    catalog: &CatalogExecutionBinding, security: &SecurityContext, deadline: u64,
-    task: Arc<JoinedReadTask>,
-) -> Result<RetainedSource<'a>, String> {
+// Semantic and range bounds are common. The physical provider admission is
+// separate: existing Rust S3 transport remains S3, while OSS uses only a
+// finite roster of already-admitted exact Native read owners.
+fn require_blob_selection<'a>(
+    selection: &'a LanceBlobSelection, catalog: &CatalogExecutionBinding, security: &SecurityContext,
+) -> Result<&'a AcceptedSourceSnapshotRef, String> {
     let accepted = selection.accepted_snapshot.as_ref().ok_or("Blob requires accepted source membership")?;
-    validate(accepted, &accepted.dataset_uri, accepted.version)?;
     if accepted.catalog.as_ref() != Some(catalog)
         || accepted.tenant_id != security.tenant_id || security.principal.is_empty()
         || accepted.exact_revision_scope_sha256.len() != 32
-        || !accepted.dataset_uri.starts_with("s3://")
         || selection.field_id < 0
         || selection.metadata_budget_bytes == 0 || selection.metadata_budget_bytes > METADATA_BUDGET
         || selection.decoded_byte_budget == 0 || selection.decoded_byte_budget > MAX_DECODED_BYTES as u64
@@ -66,9 +67,126 @@ fn admitted_source<'a>(
     digest32(selection.semantic_schema_sha256.as_ref())?;
     digest32(selection.selected_membership_sha256.as_ref())?;
     digest32(selection.complete_membership_sha256.as_ref())?;
+    Ok(accepted)
+}
+
+fn admitted_source<'a>(
+    storage: &'a StorageContext, selection: &'a LanceBlobSelection,
+    catalog: &CatalogExecutionBinding, security: &SecurityContext, deadline: u64,
+    task: Arc<JoinedReadTask>,
+) -> Result<RetainedSource<'a>, String> {
+    let accepted = require_blob_selection(selection, catalog, security)?;
+    validate(accepted, &accepted.dataset_uri, accepted.version)?;
+    if !accepted.dataset_uri.starts_with("s3://") {
+        return Err("Original Rust Blob provider is S3 only".into());
+    }
     storage.require_binding(catalog, &security.tenant_id)?;
     storage.require_source_revision_scope(&accepted.dataset_uri, &accepted.exact_revision_scope_sha256)?;
     joined_source(storage, accepted, deadline, selection.object_read_budget_bytes, task)
+}
+
+trait BlobReadSource {
+    fn root(&self) -> &Path;
+    fn task(&self) -> &Arc<JoinedReadTask>;
+    fn relative(&self, path: &Path) -> Result<String, String>;
+    async fn open(&self, receipt: &LanceReadObjectReceipt) -> Result<ExactObject, String>;
+}
+
+impl BlobReadSource for RetainedSource<'_> {
+    fn root(&self) -> &Path { &self.root }
+    fn task(&self) -> &Arc<JoinedReadTask> { &self.task }
+    fn relative(&self, path: &Path) -> Result<String, String> { RetainedSource::relative(self, path) }
+    async fn open(&self, receipt: &LanceReadObjectReceipt) -> Result<ExactObject, String> {
+        RetainedSource::open(self, receipt).await
+    }
+}
+
+// The host retains the original independent OSS read lease, cumulative
+// range/call budget and SSE policy. Rust receives no provider credentials
+// and cannot open a path or version outside this finite, frozen roster.
+struct NativeOssBlobSource {
+    root: Path,
+    task: Arc<JoinedReadTask>,
+    members: HashMap<String, (LanceReadObjectReceipt, JoinedReadSource)>,
+}
+
+impl NativeOssBlobSource {
+    unsafe fn take(accepted: &AcceptedSourceSnapshotRef, receipts: &[&LanceReadObjectReceipt],
+            owners: &mut [LanceCJoinedReadOwner], task: Arc<JoinedReadTask>) -> Result<Self, String> {
+        validate_joined_ordinary(accepted, &accepted.dataset_uri, accepted.version, Provider::Oss)?;
+        if ordinary_provider(&accepted.dataset_uri)? != Provider::Oss {
+            return Err("Original Blob requires its accepted OSS provider".into());
+        }
+        if receipts.is_empty() || receipts.len() > 5 || receipts.len() != owners.len() {
+            return Err("Original OSS Blob requires its bounded exact read roster".into());
+        }
+        let uri = url::Url::parse(&accepted.dataset_uri).map_err(|error| error.to_string())?;
+        if uri.scheme() != "oss" || uri.host_str().is_none() || !uri.username().is_empty()
+            || uri.password().is_some() || uri.query().is_some() || uri.fragment().is_some()
+            || accepted.dataset_uri.contains('%') {
+            return Err("Original OSS Blob root differs from its accepted provider".into());
+        }
+        let key = uri.path().strip_prefix('/').ok_or("Original OSS Blob root has no key")?;
+        let root = Path::parse(key).map_err(|error| error.to_string())?;
+        if root.as_ref().is_empty() || root.as_ref() != key {
+            return Err("Original OSS Blob root key is not canonical".into());
+        }
+        // Validate the complete roster before transferring any slot.
+        let mut paths = HashSet::new();
+        let mut physical = Vec::with_capacity(receipts.len());
+        for receipt in receipts {
+            digest32(receipt.content_sha256.as_ref())?;
+            let revision = receipt.revision.as_ref().ok_or("Original OSS Blob receipt has no version")?;
+            let relative = Path::parse(&receipt.relative_path).map_err(|error| error.to_string())?;
+            let path = Path::from_iter(root.parts().chain(relative.parts()));
+            if relative.as_ref().is_empty() || relative.as_ref() != receipt.relative_path
+                || !paths.insert(receipt.relative_path.as_str())
+                || revision.provider != Provider::Oss as i32
+                || revision.scope_sha256 != accepted.exact_revision_scope_sha256
+                || revision.object_key != path.as_ref()
+                || !crate::source_version_ffi::valid_version(&revision.version_id) {
+                return Err("Original OSS Blob member differs from its exact accepted root".into());
+            }
+            let size = revision.size_bytes.ok_or("Original OSS Blob receipt has no length")?;
+            physical.push((path, revision.version_id.clone(), size));
+        }
+        let mut members = HashMap::with_capacity(receipts.len());
+        for ((receipt, (path, version, size)), slot) in receipts.iter().zip(physical).zip(owners.iter_mut()) {
+            let source = unsafe { take_joined_source(task.clone(), slot.take_slot(), path, version, size) }
+                .map_err(|error| error.to_string())?;
+            members.insert(receipt.relative_path.clone(), ((**receipt).clone(), source));
+        }
+        Ok(Self { root, task, members })
+    }
+}
+
+impl BlobReadSource for NativeOssBlobSource {
+    fn root(&self) -> &Path { &self.root }
+    fn task(&self) -> &Arc<JoinedReadTask> { &self.task }
+    fn relative(&self, path: &Path) -> Result<String, String> {
+        path.as_ref().strip_prefix(self.root.as_ref()).and_then(|suffix| suffix.strip_prefix('/'))
+            .filter(|suffix| !suffix.is_empty()).map(str::to_owned)
+            .ok_or_else(|| "Original OSS Blob object escapes its accepted root".into())
+    }
+    async fn open(&self, receipt: &LanceReadObjectReceipt) -> Result<ExactObject, String> {
+        let (original, source) = self.members.get(&receipt.relative_path)
+            .ok_or("OSS Blob SDK selected an object outside the original read roster")?;
+        if original != receipt { return Err("OSS Blob selected a different original receipt".into()); }
+        ExactObject::from_joined(source.clone(), JOINED_RANGE_BYTES).await.map_err(|error| error.to_string())
+    }
+}
+
+fn blob_read_roster<'a>(selection: &'a LanceBlobSelection,
+        payload: Option<&'a LanceReadObjectReceipt>) -> Result<Vec<&'a LanceReadObjectReceipt>, String> {
+    let manifest = selection.manifest.as_ref().ok_or("Missing original Blob manifest")?;
+    let mut receipts = vec![manifest];
+    receipts.extend(selection.descriptor_objects.iter());
+    if let Some(payload) = payload {
+        if let Some(carrier) = receipts.iter().find(|receipt| receipt.relative_path == payload.relative_path) {
+            if **carrier != *payload { return Err("Original Blob payload differs from its retained carrier".into()); }
+        } else { receipts.push(payload); }
+    }
+    Ok(receipts)
 }
 
 pub(crate) async fn manifest_requirements(
@@ -89,7 +207,7 @@ pub(crate) async fn manifest_requirements(
 }
 
 async fn plan(
-    source: &RetainedSource<'_>, selection: &LanceBlobSelection,
+    source: &impl BlobReadSource, selection: &LanceBlobSelection,
 ) -> Result<(LanceBlobPlanResult, Option<PreparedBlob>), String> {
     let accepted = selection.accepted_snapshot.as_ref().ok_or("Missing accepted Blob snapshot")?;
     let manifest_receipt = selection.manifest.as_ref().ok_or("Missing original Blob manifest receipt")?;
@@ -107,10 +225,10 @@ async fn plan(
                 schema_identity: SemanticSchemaIdentityV3::from_digest(digest32(selection.semantic_schema_sha256.as_ref())?),
             },
             version: accepted.version, manifest_sha256: manifest_sha,
-            manifest: source.open(manifest_receipt).await?, dataset_root: source.root.clone(),
+            manifest: source.open(manifest_receipt).await?, dataset_root: source.root().clone(),
             bases: HashMap::new(), objects: HashMap::new(),
         },
-        &source.task, MAX_PARTITION_ROWS, selection.metadata_budget_bytes, selection.decoded_byte_budget as usize,
+        source.task(), MAX_PARTITION_ROWS, selection.metadata_budget_bytes, selection.decoded_byte_budget as usize,
     ).await.map_err(|error| error.to_string())?;
     let field_name = session.blob_field_name(selection.field_id).map_err(|error| error.to_string())?.to_owned();
     if !selection.field_name.is_empty() && selection.field_name != field_name {
@@ -136,7 +254,7 @@ async fn plan(
         let object = source.open(receipt).await?;
         objects.insert((None, object.location().clone()), object);
     }
-    session.hydrate_blob_descriptor_receipts(&source.task, manifest_sha,
+    session.hydrate_blob_descriptor_receipts(source.task(), manifest_sha,
         selection.partition_id, selection.field_id, objects).map_err(|error| error.to_string())?;
     let prepared = session.prepare_blob_at(manifest_sha, selection.partition_id,
         selection.physical_offset, selection.stable_row_id, selection.field_id).await
@@ -168,6 +286,9 @@ async fn plan(
 }
 
 async fn run_plan(storage: &StorageContext, request: LanceBlobPlanRequest) -> Result<LanceBlobPlanResult, String> {
+    if request.original_oss_blob_target.is_some() {
+        return Err("Original OSS Blob target cannot use the ordinary Rust S3 provider".into());
+    }
     let task = Arc::new(JoinedReadTask::default());
     let result = async {
         let selection = request.selection.as_ref().ok_or("Missing original Blob selection")?;
@@ -182,6 +303,9 @@ async fn run_plan(storage: &StorageContext, request: LanceBlobPlanRequest) -> Re
 }
 
 async fn run_read(storage: &StorageContext, request: LanceBlobReadRequest) -> Result<LanceBlobReadResult, String> {
+    if request.original_oss_blob_target.is_some() {
+        return Err("Original OSS Blob target cannot use the ordinary Rust S3 provider".into());
+    }
     let task = Arc::new(JoinedReadTask::default());
     let result = async {
         let selection = request.selection.as_ref().ok_or("Missing original Blob selection")?;
@@ -189,46 +313,51 @@ async fn run_read(storage: &StorageContext, request: LanceBlobReadRequest) -> Re
             request.catalog.as_ref().ok_or("Missing Blob catalog")?,
             request.security.as_ref().ok_or("Missing Blob security")?,
             request.deadline_epoch_ms, task.clone())?;
-        let (observed, prepared) = plan(&source, selection).await?;
-        let original = request.original_plan.as_ref().ok_or("Missing original joined Blob plan")?;
-        if original != &observed || original.is_null || !original.sdk_joined {
-            return Err("Blob range differs from the original exact descriptor plan".into());
-        }
-        let descriptor = observed.blob_descriptor.as_ref().ok_or("Missing original Blob descriptor")?;
-        let end = request.range_offset.checked_add(u64::from(request.range_length))
-            .filter(|end| *end <= descriptor.length)
-            .ok_or("Blob requested range exceeds selected descriptor")?;
-        if request.range_length > MAX_PAGE
-            || u64::from(request.range_length) > selection.decoded_byte_budget
-            || (request.range_length == 0 && end != descriptor.length)
-        {
-            return Err("Blob requested page exceeds bounded range grant".into());
-        }
-        let payload = request.payload.as_ref().ok_or("Missing original selected Blob payload receipt")?;
-        if payload.relative_path != descriptor.relative_path
-            || descriptor.expected_object_bytes.is_some_and(|bytes|
-                payload.revision.as_ref().and_then(|revision| revision.size_bytes) != Some(bytes))
-        {
-            return Err("Blob payload receipt differs from selected descriptor".into());
-        }
-        let prepared = prepared.ok_or("Missing actual selected Blob")?;
-        let blob = if let Some(carrier) = selection.descriptor_objects.iter().find(|member| member.relative_path == payload.relative_path) {
-            if carrier != payload { return Err("Blob payload differs from original descriptor carrier".into()); }
-            prepared.open_with_joined_task(&source.task).await
-        } else {
-            prepared.open_with_joined_payload(&source.task, source.open(payload).await?).await
-        }.map_err(|error| error.to_string())?;
-        let bytes = blob.read_at(request.range_offset, request.range_length as usize).await
-            .map_err(|error| error.to_string())?;
-        Ok(LanceBlobReadResult {
-            selection_sha256: observed.selection_sha256,
-            plan_sha256: Some(checksum(&original.encode_to_vec())),
-            range_offset: request.range_offset, data: bytes.to_vec(), blob_size: blob.size(),
-            eof: end == blob.size(), sdk_joined: true,
-        })
+        read_selected(&source, &request, selection).await
     }.await;
     task.close().await.map_err(|error| error.to_string())?;
     result
+}
+
+async fn read_selected(source: &impl BlobReadSource, request: &LanceBlobReadRequest,
+        selection: &LanceBlobSelection) -> Result<LanceBlobReadResult, String> {
+    let (observed, prepared) = plan(source, selection).await?;
+    let original = request.original_plan.as_ref().ok_or("Missing original joined Blob plan")?;
+    if original != &observed || original.is_null || !original.sdk_joined {
+        return Err("Blob range differs from the original exact descriptor plan".into());
+    }
+    let descriptor = observed.blob_descriptor.as_ref().ok_or("Missing original Blob descriptor")?;
+    let end = request.range_offset.checked_add(u64::from(request.range_length))
+        .filter(|end| *end <= descriptor.length)
+        .ok_or("Blob requested range exceeds selected descriptor")?;
+    if request.range_length > MAX_PAGE
+        || u64::from(request.range_length) > selection.decoded_byte_budget
+        || (request.range_length == 0 && end != descriptor.length)
+    {
+        return Err("Blob requested page exceeds bounded range grant".into());
+    }
+    let payload = request.payload.as_ref().ok_or("Missing original selected Blob payload receipt")?;
+    if payload.relative_path != descriptor.relative_path
+        || descriptor.expected_object_bytes.is_some_and(|bytes|
+            payload.revision.as_ref().and_then(|revision| revision.size_bytes) != Some(bytes))
+    {
+        return Err("Blob payload receipt differs from selected descriptor".into());
+    }
+    let prepared = prepared.ok_or("Missing actual selected Blob")?;
+    let blob = if let Some(carrier) = selection.descriptor_objects.iter().find(|member| member.relative_path == payload.relative_path) {
+        if carrier != payload { return Err("Blob payload differs from original descriptor carrier".into()); }
+        prepared.open_with_joined_task(source.task()).await
+    } else {
+        prepared.open_with_joined_payload(source.task(), source.open(payload).await?).await
+    }.map_err(|error| error.to_string())?;
+    let bytes = blob.read_at(request.range_offset, request.range_length as usize).await
+        .map_err(|error| error.to_string())?;
+    Ok(LanceBlobReadResult {
+        selection_sha256: observed.selection_sha256,
+        plan_sha256: Some(checksum(&original.encode_to_vec())),
+        range_offset: request.range_offset, data: bytes.to_vec(), blob_size: blob.size(),
+        eof: end == blob.size(), sdk_joined: true,
+    })
 }
 
 
@@ -556,6 +685,142 @@ pub unsafe extern "C" fn lance_ffi_blob_read(
         let storage = unsafe { storage.as_ref() }.ok_or("Missing Blob storage authority")?.context();
         let result = complete_command(request.deadline_epoch_ms, run_read(storage, request))?;
         unsafe { *out = into_c_buffer(result.encode_to_vec()); }
+        Ok(0)
+    })
+}
+
+fn require_native_oss_target(target: Option<&LanceOssBlobReadTarget>) -> Result<(), String> {
+    let target = target.ok_or("Missing original registered OSS Blob target")?;
+    let worker = target.worker.as_ref().ok_or("Missing original OSS Blob worker identity")?;
+    if target.worker_id.is_empty() || worker.admission_domain_id.is_empty() || worker.incarnation_id.is_empty() {
+        return Err("Original OSS Blob read target is incomplete".into());
+    }
+    Ok(())
+}
+
+// Only the private accepted OSS Blob host can construct these slots. The
+// ABI is synchronous and transfers only the finite exact retained roster.
+unsafe fn native_owner_slots<'a>(owners: *mut LanceCJoinedReadOwner, count: usize)
+        -> Result<&'a mut [LanceCJoinedReadOwner], String> {
+    if owners.is_null() || count == 0 || count > 5 {
+        return Err("Original OSS Blob owner roster is missing or unbounded".into());
+    }
+    Ok(unsafe { std::slice::from_raw_parts_mut(owners, count) })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lance_ffi_blob_plan_from_joined(
+    bytes: *const u8, len: usize, owners: *mut LanceCJoinedReadOwner, owner_count: usize,
+    out: *mut LanceCBuffer,
+) -> i32 {
+    ffi(-1, || {
+        let request: LanceBlobPlanRequest = unsafe { decode_request(bytes, len, out) }?;
+        let slots = unsafe { native_owner_slots(owners, owner_count) }?;
+        let task = Arc::new(JoinedReadTask::default());
+        let result = complete_command(request.deadline_epoch_ms, async {
+            let result = async {
+                require_native_oss_target(request.original_oss_blob_target.as_ref())?;
+                let selection = request.selection.as_ref().ok_or("Missing original Blob selection")?;
+                let accepted = require_blob_selection(selection,
+                    request.catalog.as_ref().ok_or("Missing Blob catalog")?,
+                    request.security.as_ref().ok_or("Missing Blob security")?)?;
+                let receipts = blob_read_roster(selection, None)?;
+                let source = unsafe { NativeOssBlobSource::take(accepted, &receipts, slots, task.clone()) }?;
+                Ok::<_, String>(plan(&source, selection).await?.0)
+            }.await;
+            task.close().await.map_err(|error| error.to_string())?;
+            result
+        })?;
+        unsafe { *out = into_c_buffer(result.encode_to_vec()); }
+        Ok(0)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lance_ffi_blob_read_from_joined(
+    bytes: *const u8, len: usize, owners: *mut LanceCJoinedReadOwner, owner_count: usize,
+    out: *mut LanceCBuffer,
+) -> i32 {
+    ffi(-1, || {
+        let request: LanceBlobReadRequest = unsafe { decode_request(bytes, len, out) }?;
+        let slots = unsafe { native_owner_slots(owners, owner_count) }?;
+        let task = Arc::new(JoinedReadTask::default());
+        let result = complete_command(request.deadline_epoch_ms, async {
+            let result = async {
+                require_native_oss_target(request.original_oss_blob_target.as_ref())?;
+                let selection = request.selection.as_ref().ok_or("Missing original Blob selection")?;
+                let accepted = require_blob_selection(selection,
+                    request.catalog.as_ref().ok_or("Missing Blob catalog")?,
+                    request.security.as_ref().ok_or("Missing Blob security")?)?;
+                let payload = request.payload.as_ref().ok_or("Missing original Blob payload")?;
+                let receipts = blob_read_roster(selection, Some(payload))?;
+                let source = unsafe { NativeOssBlobSource::take(accepted, &receipts, slots, task.clone()) }?;
+                read_selected(&source, &request, selection).await
+            }.await;
+            task.close().await.map_err(|error| error.to_string())?;
+            result
+        })?;
+        unsafe { *out = into_c_buffer(result.encode_to_vec()); }
+        Ok(0)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lance_ffi_plan_oss_blob_manifest_from_joined(
+    bytes: *const u8, len: usize, owner: *mut LanceCJoinedReadOwner, out: *mut LanceCBuffer,
+) -> i32 {
+    ffi(-1, || {
+        let request: DatasetPlanPartitionReadRequest = unsafe { decode_request(bytes, len, out) }?;
+        let slot = unsafe { native_owner_slots(owner, 1) }?;
+        let task = Arc::new(JoinedReadTask::default());
+        let result = complete_command(request.deadline_epoch_ms, async {
+            let result = async {
+                let owner = request.original_oss_blob_owner.as_ref().ok_or("Missing original Blob manifest owner")?;
+                require_native_oss_target(owner.target.as_ref())?;
+                if owner.execution_id.is_empty() || owner.control_epoch == 0
+                    || !owner.execution_owner.as_ref().is_some_and(|identity| identity.fencing_token > 0
+                        && !identity.owner_id.is_empty() && !identity.owner_incarnation.is_empty()) {
+                    return Err("Original OSS Blob manifest lacks its admitted execution owner".into());
+                }
+                let partition = request.manifest_partition.as_ref().ok_or("Missing original Blob partition")?;
+                let accepted = partition.accepted_snapshot.as_ref().ok_or("Missing original Blob snapshot")?;
+                let security = request.security.as_ref().ok_or("Missing original Blob security")?;
+                let receipts = partition.exact_read_receipts.as_ref().ok_or("Missing original Blob receipts")?;
+                let manifest = receipts.manifest.as_ref().ok_or("Missing original Blob manifest")?;
+                let field_id = request.blob_field_id.filter(|id| *id >= 0).ok_or("Missing original Blob field")?;
+                if !request.physical_projection.is_empty() || !receipts.objects.is_empty()
+                    || !receipts.physical_projection.is_empty() || accepted.catalog != request.catalog
+                    || security.tenant_id != accepted.tenant_id || security.principal.is_empty()
+                    || request.metadata_budget_bytes == 0 || request.metadata_budget_bytes > METADATA_BUDGET
+                    || request.metadata_budget_bytes > 8 * 1024 * 1024
+                    || manifest.relative_path != accepted.manifest_relative_path
+                    || digest32(manifest.content_sha256.as_ref())? != digest32(accepted.manifest_sha256.as_ref())?
+                    || digest32(partition.manifest_sha256.as_ref())? != digest32(accepted.manifest_sha256.as_ref())?
+                    || digest32(partition.physical_schema_sha256.as_ref())? != digest32(accepted.physical_schema_sha256.as_ref())?
+                    || manifest.revision.as_ref().and_then(|revision| revision.size_bytes) != Some(accepted.size_bytes) {
+                    return Err("Original OSS Blob manifest-only selection differs from accepted source".into());
+                }
+                let source = unsafe { NativeOssBlobSource::take(accepted, &[manifest], slot, task.clone()) }?;
+                let (schema, required) = SnapshotReadSession::observe_blob_manifest(SnapshotReadInput {
+                    membership: ReadMembership::CatalogV1 {
+                        id: accepted.membership_id.clone(),
+                        schema_sha256: digest32(accepted.physical_schema_sha256.as_ref())?,
+                    },
+                    version: accepted.version, manifest_sha256: digest32(accepted.manifest_sha256.as_ref())?,
+                    manifest: source.open(manifest).await?, dataset_root: source.root.clone(),
+                    bases: HashMap::new(), objects: HashMap::new(),
+                }, partition.partition_id, partition.physical_rows, field_id, request.metadata_budget_bytes)
+                    .await.map_err(|error| error.to_string())?;
+                crate::modern_plan_partition_read_ffi::encode_plan(&request, &source.root, required,
+                    Some(BlobFieldReadRequirements {
+                        field_id: Some(field_id),
+                        semantic_schema_v3_sha256: Some(Checksum { algorithm: Algorithm::Sha256 as i32, digest: schema.digest().to_vec() })
+                    }))
+            }.await;
+            task.close().await.map_err(|error| error.to_string())?;
+            result
+        })?;
+        unsafe { *out = into_c_buffer(result); }
         Ok(0)
     })
 }

@@ -258,6 +258,17 @@ message ObjectStoreExecutionBinding {
   QualifiedLanceScalarRead qualified_lance_scalar_read = 7;
   // Worker-local evidence of independent original official ranked read qualification.
   QualifiedLanceOfficialIndexRead qualified_lance_official_index_read = 8;
+  // Worker-local only: the original held accepted OSS Blob read. The
+  // current read owner projects the original catalog's encryption scope;
+  // there is no ordinary write policy or new storage authority here.
+  QualifiedLanceOssBlobRead qualified_lance_oss_blob_read = 9;
+}
+
+message QualifiedLanceOssBlobRead {
+  bytes request_sha256 = 1;
+  bytes scope_sha256 = 2;
+  OrdinaryOssWritePolicy.ServerSideEncryption server_side_encryption = 3;
+  string kms_key_id = 4;
 }
 
 message QualifiedLanceOfficialIndexRead {

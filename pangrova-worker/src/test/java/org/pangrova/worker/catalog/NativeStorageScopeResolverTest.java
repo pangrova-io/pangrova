@@ -134,6 +134,36 @@ class NativeStorageScopeResolverTest {
         }
     }
 
+    @Test void originalAcceptedOssBlobReadProjectsIndependentAesAndKmsScope() throws Exception {
+        String dataset = "oss://bucket/warehouse/db/table";
+        var request = com.google.protobuf.ByteString.copyFrom(new byte[32]);
+        for (String encryption : java.util.List.of("AES256", "KMS")) {
+            var raw = ossProperties();
+            raw.put("native.storage.oss.sse-type", encryption);
+            String key = "KMS".equals(encryption) ? "tenant-key-42" : "";
+            if (!key.isEmpty()) raw.put("native.storage.oss.sse-kms-key-id", key);
+            var resolved = new HashMap<>(raw);
+            resolved.put("native.storage.oss.security-token", "fresh");
+            var original = org.pangrova.filesystem.api.object.ObjectLocation.forRoot(
+                    org.pangrova.connector.api.metadata.AcceptedSourceSnapshot.REVISION_PROFILE,
+                    org.pangrova.common.enums.StorageType.OSS, dataset, raw.get("native.storage.oss.endpoint"),
+                    "cn-hangzhou", Map.of(), Map.of("path-style-access", "false", "sse-type", encryption,
+                            "sse-kms-key-id", key));
+            var scope = com.google.protobuf.ByteString.copyFrom(
+                    java.util.HexFormat.of().parseHex(original.revisionScopeSha256()));
+            var storage = NativeStorageScopeResolver.originalOssBlobRead(
+                    CATALOG, "tenant-a", dataset, scope, request, raw, resolved);
+            var reopened = ObjectStoreExecutionBinding.parseFrom(storage.toByteArray());
+            assertTrue(reopened.hasOss());
+            assertFalse(reopened.hasOrdinaryOssWritePolicy());
+            var read = reopened.getQualifiedLanceOssBlobRead();
+            assertEquals(scope, read.getScopeSha256());
+            assertEquals(request, read.getRequestSha256());
+            assertEquals(encryption, read.getServerSideEncryption().name());
+            assertEquals(key, read.getKmsKeyId());
+        }
+    }
+
     @Test void networkTaskCannotSupplyWorkerLocalSecrets() {
         var request = TaskRequest.newBuilder().addWorkerLocalStorageBindings(
                 ObjectStoreExecutionBinding.newBuilder().setTenantId("tenant-a")).build();

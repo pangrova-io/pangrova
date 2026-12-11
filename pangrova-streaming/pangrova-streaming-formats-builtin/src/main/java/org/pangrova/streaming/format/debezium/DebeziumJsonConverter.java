@@ -59,6 +59,11 @@ public final class DebeziumJsonConverter implements CdcRecordConverter {
     }
 
     @Override
+    public Optional<CdcDeclaredSourceEvidence.TransportKey> observeDeclaredTransportKey(SourceRecord record) {
+        return DebeziumDeclaredSourceEvidence.transportKey(objectMapper, record.key());
+    }
+
+    @Override
     public Optional<CdcSourceImageSchema> observeImageSchema(SourceRecord record) {
         return DebeziumSourceImageSchema.observe(objectMapper, record);
     }

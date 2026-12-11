@@ -3300,6 +3300,14 @@ file {
     field { name: "ordinary_oss_write_policy" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.OrdinaryOssWritePolicy" json_name: "ordinaryOssWritePolicy" }
     field { name: "qualified_lance_scalar_read" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.QualifiedLanceScalarRead" json_name: "qualifiedLanceScalarRead" }
     field { name: "qualified_lance_official_index_read" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.QualifiedLanceOfficialIndexRead" json_name: "qualifiedLanceOfficialIndexRead" }
+    field { name: "qualified_lance_oss_blob_read" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.QualifiedLanceOssBlobRead" json_name: "qualifiedLanceOssBlobRead" }
+  }
+  message_type {
+    name: "QualifiedLanceOssBlobRead"
+    field { name: "request_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "requestSha256" }
+    field { name: "scope_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "scopeSha256" }
+    field { name: "server_side_encryption" number: 3 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.OrdinaryOssWritePolicy.ServerSideEncryption" json_name: "serverSideEncryption" }
+    field { name: "kms_key_id" number: 4 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "kmsKeyId" }
   }
   message_type {
     name: "QualifiedLanceOfficialIndexRead"
@@ -4976,7 +4984,20 @@ file {
     field { name: "deadline_epoch_ms" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "deadlineEpochMs" }
     field { name: "metadata_budget_bytes" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "metadataBudgetBytes" }
     field { name: "blob_field_id" number: 7 label: LABEL_OPTIONAL type: TYPE_INT32 oneof_index: 0 json_name: "blobFieldId" proto3_optional: true }
+    field { name: "original_oss_blob_owner" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceOssBlobManifestOwner" json_name: "originalOssBlobOwner" }
     oneof_decl { name: "_blob_field_id" }
+  }
+  message_type {
+    name: "LanceOssBlobManifestOwner"
+    field { name: "execution_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "executionId" }
+    field { name: "execution_owner" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExecutionOwnerIdentity" json_name: "executionOwner" }
+    field { name: "control_epoch" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "controlEpoch" }
+    field { name: "target" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceOssBlobReadTarget" json_name: "target" }
+  }
+  message_type {
+    name: "LanceOssBlobReadTarget"
+    field { name: "worker_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "workerId" }
+    field { name: "worker" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.WorkerExecutionIdentity" json_name: "worker" }
   }
   message_type {
     name: "LanceScalarIndexReadControlRequest"
@@ -5498,6 +5519,7 @@ file {
     field { name: "control_epoch" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "controlEpoch" }
     field { name: "deadline_epoch_ms" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "deadlineEpochMs" }
     field { name: "selection" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobSelection" json_name: "selection" }
+    field { name: "original_oss_blob_target" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceOssBlobReadTarget" json_name: "originalOssBlobTarget" }
   }
   message_type {
     name: "LanceBlobReadRequest"
@@ -5512,6 +5534,7 @@ file {
     field { name: "payload" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "payload" }
     field { name: "range_offset" number: 10 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "rangeOffset" }
     field { name: "range_length" number: 11 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "rangeLength" }
+    field { name: "original_oss_blob_target" number: 12 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceOssBlobReadTarget" json_name: "originalOssBlobTarget" }
   }
   message_type {
     name: "LanceBlobReadResult"

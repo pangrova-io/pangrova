@@ -4,6 +4,8 @@ import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.BigIntVector;
 import org.apache.arrow.vector.SmallIntVector;
 import org.apache.arrow.vector.TinyIntVector;
+import org.apache.arrow.vector.TimeMicroVector;
+import org.apache.arrow.vector.TimeNanoVector;
 import org.apache.arrow.vector.ipc.ArrowStreamReader;
 import org.apache.arrow.vector.types.TimeUnit;
 import org.apache.arrow.vector.types.pojo.ArrowType;
@@ -19,6 +21,7 @@ import java.io.IOException;
 import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -82,6 +85,35 @@ class ArrowRowImageWriterTest {
                 map.put("present", 3L);
                 assertThat(BatchValues.detach(mapVector.getField(), mapVector.getObject(0))).isEqualTo(map);
                 assertThat(input.loadNextBatch()).isFalse();
+            }
+            assertThat(allocator.getAllocatedMemory()).isZero();
+        }
+    }
+
+    @Test
+    void sourceNanoTimeAndOrdinaryMicroTimeRetainDistinctExactArrowUnits() throws IOException {
+        var declaration = row(List.of("nano", "micro", "nested"), List.of(parameterized("TIME", 9),
+                scalar("TIME", false), collection("ARRAY", List.of(parameterized("TIME", 9)))));
+        var nanos = LocalTime.of(23, 59, 59, 999999999);
+        var micros = LocalTime.of(12, 34, 56, 123456000);
+        try (var allocator = new RootAllocator(BYTES)) {
+            var output = new ByteArrayOutputStream();
+            ArrowRowImageWriter.write(declaration, Map.of("nano", nanos, "micro", micros,
+                    "nested", List.of(nanos, LocalTime.MIDNIGHT)), allocator, output);
+            try (var reader = new ArrowStreamReader(new ByteArrayInputStream(output.toByteArray()), allocator)) {
+                assertThat(reader.loadNextBatch()).isTrue();
+                var root = reader.getVectorSchemaRoot();
+                var nano = (TimeNanoVector) root.getVector("nano");
+                var micro = (TimeMicroVector) root.getVector("micro");
+                assertThat(nano.getField().getType()).isEqualTo(new ArrowType.Time(TimeUnit.NANOSECOND, 64));
+                assertThat(micro.getField().getType()).isEqualTo(new ArrowType.Time(TimeUnit.MICROSECOND, 64));
+                assertThat(nano.get(0)).isEqualTo(nanos.toNanoOfDay());
+                assertThat(micro.get(0)).isEqualTo(micros.toNanoOfDay() / 1000L);
+                var nested = (org.apache.arrow.vector.complex.ListVector) root.getVector("nested");
+                var inner = (TimeNanoVector) nested.getDataVector();
+                assertThat(inner.get(0)).isEqualTo(nanos.toNanoOfDay());
+                assertThat(inner.get(1)).isZero();
+                assertThat(reader.loadNextBatch()).isFalse();
             }
             assertThat(allocator.getAllocatedMemory()).isZero();
         }

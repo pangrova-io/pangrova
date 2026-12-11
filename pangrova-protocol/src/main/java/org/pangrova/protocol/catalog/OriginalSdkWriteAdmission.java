@@ -23,6 +23,11 @@ public sealed interface OriginalSdkWriteAdmission {
         public Iceberg { Objects.requireNonNull(allocation); }
     }
 
+    /** One original Iceberg RowDelta task, independently allocated before the same CDC dispatch. */
+    record IcebergCdc(IcebergCdcIssuedWrite allocation) implements OriginalSdkWriteAdmission {
+        public IcebergCdc { Objects.requireNonNull(allocation); }
+    }
+
     /** Exact fixed multi-output authority and retained parent, independently bound to the same original SDK seed. */
     record PaimonFixed(PaimonFixedIssuedOutputs allocation,
             PaimonAppendSelection selection) implements PaimonAppend {

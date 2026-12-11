@@ -43,6 +43,7 @@ class DebeziumDeclaredSourceEvidenceTest {
         var original = converter.decode(record);
         var evidence = converter.observeDeclaredSourceEvidence(record);
         var transportKey = evidence.transportKey().orElseThrow();
+        assertThat(converter.observeDeclaredTransportKey(record)).contains(transportKey);
         assertThat(transportKey.schemaName()).contains("raw.events.Key");
         assertThat(transportKey.encodedKeySha256()).isEqualTo(Sha256Digests.sha256Hex(encoded));
         assertThat(transportKey.fields()).containsExactly(
@@ -94,6 +95,8 @@ class DebeziumDeclaredSourceEvidenceTest {
         assertThat(evidence.transaction()).isEmpty();
         var tombstone = record(key, null);
         assertThat(converter.observeDeclaredSourceEvidence(tombstone)).isEqualTo(evidence);
+        assertThat(converter.observeDeclaredTransportKey(ordinary)).isEqualTo(evidence.transportKey());
+        assertThat(converter.observeDeclaredTransportKey(tombstone)).isEqualTo(evidence.transportKey());
         assertThat(converter.decode(tombstone).envelopes()).isEmpty();
 
         // An existing provider has no reason to treat another format's transport declaration as its own.
@@ -103,6 +106,7 @@ class DebeziumDeclaredSourceEvidenceTest {
                  "pkNames":["id"],"gtid":"instance:1","es":1}
                 """.getBytes(StandardCharsets.UTF_8));
         assertThat(canal.observeDeclaredSourceEvidence(canalRecord)).isEqualTo(CdcDeclaredSourceEvidence.empty());
+        assertThat(canal.observeDeclaredTransportKey(canalRecord)).isEmpty();
         assertThat(canal.decode(canalRecord).envelopes()).hasSize(1);
     }
 

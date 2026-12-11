@@ -135,12 +135,15 @@ class CdcRangeIngestorTest {
         var converter = new CdcRecordConverter() {
             @Override public String formatId() { return CONVERTER.formatId(); }
             @Override public CdcDecodedRecord decode(SourceRecord source) { return CONVERTER.decode(source); }
-            @Override public CdcDeclaredSourceEvidence observeDeclaredSourceEvidence(SourceRecord source) {
+            @Override public Optional<CdcDeclaredSourceEvidence.TransportKey> observeDeclaredTransportKey(
+                    SourceRecord source) {
                 String digest = Sha256Digests.sha256Hex(source.key());
-                var transport = new CdcDeclaredSourceEvidence.TransportKey(Optional.empty(), digest, digest,
+                return Optional.of(new CdcDeclaredSourceEvidence.TransportKey(Optional.empty(), digest, digest,
                         List.of(new CdcDeclaredSourceEvidence.KeyField("id", CdcSourceScalarType.INT8, false,
-                                source.key()[0])));
-                return new CdcDeclaredSourceEvidence(Optional.of(transport), Optional.empty());
+                                source.key()[0]))));
+            }
+            @Override public CdcDeclaredSourceEvidence observeDeclaredSourceEvidence(SourceRecord source) {
+                throw new AssertionError("Key-only staging has no reason to traverse the value again");
             }
         };
         var writer = new CdcRangeBatchWriter() {
@@ -166,6 +169,8 @@ class CdcRangeIngestorTest {
         assertThat(received).extracting(record -> record.declaredSource().transportKey().orElseThrow()
                 .fields().get(0).value()).containsExactly((byte) 7, (byte) 8);
         assertThat(received).extracting(CdcPositionedRecord::imageSchema).containsOnly(Optional.empty());
+        assertThat(received).extracting(record -> record.declaredSource().transaction())
+                .containsOnly(Optional.empty());
         assertThat(result.commitFragments()).containsExactly(new byte[]{1});
         assertThat(reader.commits).isZero();
     }

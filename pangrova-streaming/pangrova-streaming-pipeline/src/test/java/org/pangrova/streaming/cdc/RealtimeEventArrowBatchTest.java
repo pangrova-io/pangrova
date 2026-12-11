@@ -2,6 +2,7 @@ package org.pangrova.streaming.cdc;
 
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.IntVector;
+import org.apache.arrow.vector.TimeNanoVector;
 import org.apache.arrow.vector.VarBinaryVector;
 import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.ipc.ArrowStreamReader;
@@ -22,6 +23,7 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
+import java.time.LocalTime;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -75,6 +77,44 @@ class RealtimeEventArrowBatchTest {
                 assertThat(reader.loadNextBatch()).isFalse();
             }
             assertThat(allocator.getAllocatedMemory()).isZero();
+        }
+    }
+
+    @Test
+    void sourceNanosecondImagesRoundTripInsideTheOriginalEventFragment() throws IOException {
+        var time = new TypeSignature("TIME", List.of(TypeParameter.ofLong(9)));
+        var row = new DeclaredType(new TypeSignature("ROW", List.of(TypeParameter.ofNamedType("captured", time))),
+                true, List.of(new DeclaredType(time, false, List.of())));
+        long before = 45_296_123_456_789L;
+        var event = new CdcEnvelope(CdcOperation.UPDATE, "orders",
+                CdcRow.of(Map.of("captured", LocalTime.ofNanoOfDay(before))),
+                CdcRow.of(Map.of("captured", LocalTime.ofNanoOfDay(before + 1))), Optional.empty(), 0, Map.of());
+        var source = new SourceRecord("orders", 0, 10, null, new byte[]{1, 2, 3}, 0);
+        var schema = new CdcSourceImageSchema(Sha256Digests.sha256Hex(source.value()), SCHEMA_SHA,
+                List.of(new CdcSourceImageSchema.Images(row, row)));
+        var position = CdcPositionedRecord.observed(SOURCE, source, List.of(event), Optional.of(schema));
+        try (var allocator = new RootAllocator(BYTES)) {
+            byte[] encoded = RealtimeEventArrowBatch.encode(position.shardId(), List.of(position), allocator,
+                    CdcBufferBudget.standard());
+            assertThat(RealtimeEventArrowBatch.encode(position.shardId(), List.of(position), allocator,
+                    CdcBufferBudget.standard())).containsExactly(encoded);
+            try (var reader = new ArrowStreamReader(new ByteArrayInputStream(encoded), allocator)) {
+                assertThat(reader.loadNextBatch()).isTrue();
+                var root = reader.getVectorSchemaRoot();
+                verifyNanoTime(((VarBinaryVector) root.getVector("before_image")).get(0), before, allocator);
+                verifyNanoTime(((VarBinaryVector) root.getVector("after_image")).get(0), before + 1, allocator);
+                assertThat(root.getVector("source_record_sha256").getObject(0).toString())
+                        .isEqualTo(schema.encodedRecordSha256());
+            }
+            assertThat(allocator.getAllocatedMemory()).isZero();
+        }
+    }
+
+    private static void verifyNanoTime(byte[] bytes, long nanos, RootAllocator allocator) throws IOException {
+        try (var image = new ArrowStreamReader(new ByteArrayInputStream(bytes), allocator)) {
+            assertThat(image.loadNextBatch()).isTrue();
+            assertThat(((TimeNanoVector) image.getVectorSchemaRoot().getVector("captured")).get(0)).isEqualTo(nanos);
+            assertThat(image.loadNextBatch()).isFalse();
         }
     }
 

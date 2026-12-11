@@ -2,6 +2,7 @@ package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate;
 import org.pangrova.coordinator.ai.embedding.GeneratedValueMaterializationCoordinator;
+import org.pangrova.coordinator.ai.embedding.SynchronousGeneratedWritePolicy;
 import org.pangrova.persistence.table.api.provider.TableStoreFactory;
 import org.pangrova.persistence.table.api.provider.TableStores;
 import org.pangrova.persistence.materialization.postgresql.JdbcMaterializationRepository;
@@ -61,6 +62,7 @@ public final class CoordinatorBootstrap {
     private final PaimonOriginalSdkWriteDeployment originalSdkWriteDeployment;
     private PaimonOriginalSdkWriteRuntime originalPaimonRuntime;
     private final IcebergOriginalSdkWriteDeployment originalIcebergWriteDeployment;
+    private final java.util.Optional<SynchronousGeneratedWritePolicy> synchronousGeneratedWrites;
     private IcebergOriginalSdkWriteRuntime originalIcebergRuntime;
     private final CurrentModelAuthority modelAuthority = new JdbcCurrentModelAuthority();
     private final PostgresGenerationStores artifactStores = new PostgresGenerationStores(modelAuthority,
@@ -127,6 +129,15 @@ public final class CoordinatorBootstrap {
     public CoordinatorBootstrap(CoordinatorBootstrapConfig config, Path admissionStateDirectory,
             CoordinatorCompactionDeployment compactionDeployment, PaimonOriginalSdkWriteDeployment ordinaryWrites,
             IcebergOriginalSdkWriteDeployment icebergWrites) {
+        this(config, admissionStateDirectory, compactionDeployment, ordinaryWrites, icebergWrites,
+                java.util.Optional.empty());
+    }
+
+    /** Independently qualified SYNC release on the same original, durable query host. */
+    public CoordinatorBootstrap(CoordinatorBootstrapConfig config, Path admissionStateDirectory,
+            CoordinatorCompactionDeployment compactionDeployment, PaimonOriginalSdkWriteDeployment ordinaryWrites,
+            IcebergOriginalSdkWriteDeployment icebergWrites,
+            java.util.Optional<SynchronousGeneratedWritePolicy> synchronousGeneratedWrites) {
         this.config = checkNotNull(config, "config must not be null");
         if (admissionStateDirectory != null && admissionStateDirectory.toString().isBlank()) {
             throw new IllegalArgumentException("Coordinator admission state directory must not be blank");
@@ -138,6 +149,11 @@ public final class CoordinatorBootstrap {
         this.compactionDeployment = compactionDeployment;
         this.originalSdkWriteDeployment = ordinaryWrites;
         this.originalIcebergWriteDeployment = icebergWrites;
+        this.synchronousGeneratedWrites = java.util.Objects.requireNonNull(synchronousGeneratedWrites,
+                "synchronousGeneratedWrites");
+        if (this.synchronousGeneratedWrites.isPresent() && !config.role().isQuery()) {
+            throw new IllegalArgumentException("Qualified synchronous generated writes require the query owner");
+        }
         if ((ordinaryWrites != null || icebergWrites != null) && !config.role().isQuery()) {
             throw new IllegalArgumentException("Original SDK writes require the Coordinator query owner");
         }
@@ -271,7 +287,8 @@ public final class CoordinatorBootstrap {
                 security.accessControl(),
                 metadataBootstrap, moduleBootstrap, metadataDataSource, streamingBootstrap,
                 ha.haService(),
-                secretResolver, dataCatalog.stores(), modelAuthority, paimonSourceAuthority);
+                secretResolver, dataCatalog.stores(), modelAuthority, paimonSourceAuthority,
+                synchronousGeneratedWrites);
         var originalRoles = new java.util.ArrayList<
                 org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime>();
         if (originalSdkWriteDeployment != null) {
