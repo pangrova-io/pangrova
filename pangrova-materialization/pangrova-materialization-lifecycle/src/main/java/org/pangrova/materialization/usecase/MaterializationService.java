@@ -3,6 +3,7 @@ package org.pangrova.materialization.usecase;
 import org.pangrova.materialization.api.enums.MaterializationAttemptAdmission;
 import org.pangrova.materialization.api.enums.SchedulePauseAction;
 import org.pangrova.materialization.api.enums.MaterializationDefinitionOperation;
+import org.pangrova.materialization.api.enums.MaterializationKind;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -10,6 +11,8 @@ import java.util.Optional;
 import org.pangrova.materialization.api.domain.CommandId;
 import org.pangrova.materialization.api.domain.DefinitionRevision;
 import org.pangrova.materialization.api.domain.Generation;
+import org.pangrova.materialization.api.domain.SourceVector;
+import org.pangrova.materialization.api.enums.GenerationState;
 import org.pangrova.materialization.api.exception.MaterializationException;
 import org.pangrova.materialization.api.domain.MaterializationId;
 import org.pangrova.materialization.api.domain.MaterializationObject;
@@ -303,7 +306,11 @@ public final class MaterializationService {
                 .findDefinition(command.object(), header.definitionRevision())
                 .orElseThrow(() -> MaterializationException.notFound(command.object().canonicalName()));
         PlannedDefinition planned = definitions.planAndValidate(command.object(), header.kind(), command.mode(),
-                definition, header.definer(), definition.definerGroups(), definition.sessionProperties());
+                definition, header.definer(), definition.definerGroups(), definition.sessionProperties(),
+                appendSources(header, command.mode(), strategy,
+                        () -> header.publishedGeneration().flatMap(ports.repository()::findGeneration)
+                                .orElseThrow(() -> MaterializationException.evidenceMismatch(
+                                        "Mode change requires its published base"))));
         resolutionPolicy.requireConfiguration(command.mode(), strategy, planned.supportedRefreshKinds());
         return attemptExecutor.execute(header, definition, planned,
                 command.requester(), definition.sessionProperties(), command.commandId(), intent,
@@ -421,11 +428,31 @@ public final class MaterializationService {
                 .findDefinition(command.object(), header.definitionRevision())
                 .orElseThrow(() -> MaterializationException.notFound(command.object().canonicalName()));
         PlannedDefinition planned = definitions.planAndValidate(command.object(), header.kind(), header.refreshMode(),
-                definition, header.definer(), definition.definerGroups(), definition.sessionProperties());
+                definition, header.definer(), definition.definerGroups(), definition.sessionProperties(),
+                appendSources(header, header.refreshMode(), header.incrementalStrategy(), () -> published));
         RefreshResolution resolution = resolutionPolicy.resolve(header, planned, published);
         return attemptExecutor.execute(header, definition, planned, command.requester(),
                 definition.sessionProperties(), command.commandId(), intent, command.trigger(),
                 command.scheduleClaim(), resolution);
+    }
+
+    private static Optional<SourceVector> appendSources(
+            MaterializationObject header, RefreshMode mode, Optional<StrategyId> strategy,
+            java.util.function.Supplier<Generation> published) {
+        if (header.kind() != MaterializationKind.DYNAMIC_TABLE || mode != RefreshMode.INCREMENTAL
+                || strategy.filter(StrategyId.APPEND_ONLY::equals).isEmpty()) {
+            return Optional.empty();
+        }
+        var base = published.get();
+        if (base.definitionRevision() != header.definitionRevision()) {
+            return Optional.empty();
+        }
+        if (base.state() != GenerationState.PUBLISHED
+                || !base.object().equals(header.id()) || !base.incarnation().equals(header.incarnation())
+                || header.publishedGeneration().filter(base.id()::equals).isEmpty()) {
+            throw MaterializationException.evidenceMismatch("Append base no longer matches the published header");
+        }
+        return Optional.of(base.sourceVector());
     }
 
     /** Records a new definition revision; the next refresh publishes it. */

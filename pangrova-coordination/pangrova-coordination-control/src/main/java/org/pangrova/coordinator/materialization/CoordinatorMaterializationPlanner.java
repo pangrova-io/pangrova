@@ -118,7 +118,7 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
                 new SourceVector(snapshots, VECTOR_VERSION),
                 dependencies(planned, request),
                 policies,
-                refreshKinds(planned, snapshots, alignment),
+                refreshKinds(request, planned, snapshots, alignment),
                 alignment);
     }
 
@@ -245,10 +245,15 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
      * the interval, and prove the corresponding change set. Every other shape
      * is full-only; there is no heuristic downgrade at refresh time.</p>
      */
-    private Set<RefreshKind> refreshKinds(PlannedQuery planned, Map<SourceRef, SourceSnapshotRef> snapshots,
-            PartitionAlignment alignment) {
+    private Set<RefreshKind> refreshKinds(PlanningRequest request, PlannedQuery planned,
+            Map<SourceRef, SourceSnapshotRef> snapshots, PartitionAlignment alignment) {
         if (snapshots.entrySet().stream().anyMatch(member ->
                 provider(member.getKey(), member.getKey().connectorId()).recognizesExactReadToken(member.getValue()))) {
+            if (request.publishedAppendSources().isPresent()
+                    && supportedRefreshKinds(planned, snapshots.keySet(), alignment)
+                            .contains(RefreshKind.INCREMENTAL_APPEND_ONLY)) {
+                return Set.of(RefreshKind.FULL, RefreshKind.INCREMENTAL_APPEND_ONLY);
+            }
             return Set.of(RefreshKind.FULL);
         }
         return supportedRefreshKinds(planned, snapshots.keySet(), alignment);
@@ -367,14 +372,32 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
     private SourceSnapshotRef describeSource(PlannedQuery planned, PlanningRequest request,
             SplitSourceDescriptor descriptor, SourceRef source, SourceProvider provider,
             org.pangrova.connector.api.metadata.table.ConnectorReadSelection selected, String policy) {
-        if (originalFullShape(planned, request, descriptor, source, selected)
+        var original = request.publishedAppendSources().map(vector -> {
+            if (vector.canonicalVersion() != VECTOR_VERSION || !vector.snapshots().keySet().equals(Set.of(source))) {
+                throw MaterializationException.evidenceMismatch("Append source changed since publication");
+            }
+            return vector.snapshotOf(source).orElseThrow();
+        });
+        boolean append = original.filter(provider::recognizesExactReadToken).isPresent();
+        if (original.isPresent() && !append) {
+            // Keep numeric cohorts numeric. Never reinterpret an unknown opaque token as an ordinary read.
+            MaterializationSourceReadAdmission.requireNumericCtas(source, original.orElseThrow());
+        }
+        if ((request.refreshMode() == RefreshMode.FULL || append)
+                && originalSourceShape(planned, request, descriptor, source, selected)
                 && MaterializationSourceReadAdmission.supportsOriginalReadContract(source, provider)) {
             var retained = provider.describeOriginalRetainedFull(source, tenant.value(), selected, policy);
             if (retained.isPresent()) {
                 var snapshot = retained.orElseThrow();
                 MaterializationSourceReadAdmission.requireOriginalRetainedCtas(source, snapshot, provider);
+                if (append) {
+                    requirePublishedAppend(planned, request, source, provider, original.orElseThrow(), snapshot);
+                }
                 return snapshot;
             }
+        }
+        if (append) {
+            throw MaterializationException.capabilityUnavailable("Original published append source is not selectable");
         }
         var ordinary = provider.describeSelected(source, tenant.value(), selected, policy);
         long snapshot = MaterializationSourceReadAdmission.requireNumericCtas(source, ordinary);
@@ -385,10 +408,37 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
         return ordinary;
     }
 
-    private static boolean originalFullShape(PlannedQuery planned, PlanningRequest request,
+    private void requirePublishedAppend(PlannedQuery planned, PlanningRequest request, SourceRef source,
+            SourceProvider provider, SourceSnapshotRef previous, SourceSnapshotRef current) {
+        var actor = session.userIdentity();
+        if (actor == null || !actor.principal().equals(request.definer().name())
+                || !actor.groups().equals(request.definerGroups()) || !tenant.equals(request.object().tenant())
+                || !session.tenantId().equals(tenant.value()) || session.internalMaterializationExecution()
+                || session.queryAuthority().filter(owner -> owner.queryId().equals(session.queryId())).isEmpty()
+                || !session.sourceSnapshots().isEmpty() || !session.sourceIncrementalRanges().isEmpty()
+                || session.snapshotReadFence().isPresent() || session.stageImportWrite().isPresent()
+                || session.sqlSessionAdmission().isPresent()) {
+            throw MaterializationException.fenceRejected("Original append requires its admitted definer query");
+        }
+        accessControl.checkCanSelectFromTable(actor, source.catalog(), source.schema(), source.table());
+        accessControl.checkCanReadTableMetadata(actor, source.catalog(), source.schema(), source.table());
+        var columns = referencedColumns(planned, source);
+        var masks = accessControl.getColumnMasks(actor, source.catalog(), source.schema(), source.table());
+        if (columns.isEmpty() || columns.stream().anyMatch(column -> masks.mask(column).isPresent())
+                || accessControl.getRowFilter(actor, source.catalog(), source.schema(), source.table()).isPresent()) {
+            throw MaterializationException.capabilityUnavailable("Original append requires untransformed input");
+        }
+        var reopened = provider.describe(source, tenant.value(), previous.snapshotToken(), current.policyFingerprint());
+        if (!previous.pinnable() || !previous.hasSameShape(current) || !reopened.hasSameShape(previous)
+                || !reopened.snapshotToken().equals(previous.snapshotToken())) {
+            throw MaterializationException.evidenceMismatch("Original published source schema or policy changed");
+        }
+    }
+
+    private static boolean originalSourceShape(PlannedQuery planned, PlanningRequest request,
             SplitSourceDescriptor descriptor, SourceRef source,
             org.pangrova.connector.api.metadata.table.ConnectorReadSelection selected) {
-        return request.kind() == MaterializationKind.DYNAMIC_TABLE && request.refreshMode() == RefreshMode.FULL
+        return request.kind() == MaterializationKind.DYNAMIC_TABLE
                 && !InternalNamespace.SCHEMA_NAME.equals(source.schema())
                 && planned.splitSources().size() == 1 && planned.physicalToLogicalDynamicTables().isEmpty()
                 && planned.isAppendOnlyScanCompatible() && planned.isResultCacheSafe()

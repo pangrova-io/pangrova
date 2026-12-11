@@ -313,6 +313,8 @@ class MaterializationServiceLifecycleTest {
         assertThat(outcome.object().incrementalStrategy()).contains(StrategyId.APPEND_ONLY);
         assertThat(created.object().refreshMode()).isEqualTo(RefreshMode.FULL);
         assertThat(planner.modes).containsExactly(RefreshMode.FULL, RefreshMode.INCREMENTAL);
+        assertThat(planner.priorSources)
+                .containsExactly(Optional.empty(), Optional.of(created.generation().sourceVector()));
         assertThat(outcome.object().revision()).isEqualTo(created.object().revision() + 1);
         assertThat(repository.findAttemptCommand(OBJECT.tenant(), new CommandId("mode-1")).orElseThrow()
                 .publication().orElseThrow().modeConfigurationApplied()).isTrue();
@@ -566,6 +568,7 @@ class MaterializationServiceLifecycleTest {
     private static final class MutablePlanner implements DefinitionPlanner {
         @Override public String canonicalDefinitionSql(String sql) { return sql; }
 
+        private final List<Optional<SourceVector>> priorSources = new ArrayList<>();
         private SourceVector vector;
         private Set<RefreshKind> kinds;
         private final List<RefreshMode> modes = new ArrayList<>();
@@ -577,6 +580,7 @@ class MaterializationServiceLifecycleTest {
 
         @Override
         public PlannedDefinition plan(PlanningRequest request) {
+            priorSources.add(request.publishedAppendSources());
             modes.add(request.refreshMode());
             return new PlannedDefinition(
                     MaterializationTestFixtures.binding(request.definitionSql()),

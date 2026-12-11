@@ -12,6 +12,7 @@ import org.pangrova.materialization.api.domain.PhysicalTableRef;
 import org.pangrova.materialization.api.domain.Principal;
 import org.pangrova.materialization.api.domain.QualifiedName;
 import org.pangrova.materialization.api.domain.TenantId;
+import org.pangrova.materialization.api.domain.SourceVector;
 import org.pangrova.materialization.api.enums.MaterializationKind;
 import org.pangrova.materialization.api.enums.RefreshKind;
 import org.pangrova.materialization.api.enums.RefreshMode;
@@ -81,21 +82,25 @@ class PublicFullRetainedPlanningIntegrationTest extends ContainerTestBase {
                     List.of(), List.of(), null, Map.of(), Instant.EPOCH, USER));
             tenants.addUserToTenant(TENANT, USER, TenantRole.MEMBER);
             try {
-                String initial = observe(db, sdk, registry, metadata, source.currentSnapshot().snapshotId(), true);
+                var initial = observe(db, sdk, registry, metadata, source.currentSnapshot().snapshotId(),
+                        Optional.empty());
                 source.refresh();
                 source.newAppend().appendFile(AffectedKeyInsertReadFenceIntegrationTest.rawFile(source, 2, "b", 3))
                         .commit();
                 source.refresh();
-                String refreshed = observe(db, sdk, registry, metadata, source.currentSnapshot().snapshotId(), false);
-                assertThat(refreshed).isNotEqualTo(initial);
+                var refreshed = observe(db, sdk, registry, metadata, source.currentSnapshot().snapshotId(),
+                        Optional.of(initial));
+                assertThat(refreshed.snapshotOf(AffectedKeyInsertReadFenceIntegrationTest.SOURCE).orElseThrow()
+                        .snapshotToken()).isNotEqualTo(initial
+                                .snapshotOf(AffectedKeyInsertReadFenceIntegrationTest.SOURCE).orElseThrow().snapshotToken());
             } finally {
                 registry.shutdown();
             }
         }
     }
 
-    private static String observe(DataSource db, org.apache.iceberg.BaseMetastoreCatalog sdk,
-            CatalogRegistry registry, CatalogMetadata metadata, long snapshot, boolean adopt) {
+    private static SourceVector observe(DataSource db, org.apache.iceberg.BaseMetastoreCatalog sdk,
+            CatalogRegistry registry, CatalogMetadata metadata, long snapshot, Optional<SourceVector> original) {
         var lifetime = new org.pangrova.coordinator.task.TestConnectorQuery(
                 "public-original-full-" + UUID.randomUUID(), USER, TENANT, SESSION);
         metadata.beginQuery(lifetime.metadataSession());
@@ -104,7 +109,7 @@ class PublicFullRetainedPlanningIntegrationTest extends ContainerTestBase {
                     new UserIdentity(USER, Set.of(), Map.of(), Instant.EPOCH), TENANT, Optional.empty(),
                     new OtelExecutionTraceContextFactory().capture()).withQueryAuthority(lifetime.authority());
             var fixture = new AffectedKeyInsertReadFenceIntegrationTest.Fixture(db, sdk, registry, metadata, actor);
-            if (adopt) fixture.adopt("raw", "events");
+            if (original.isEmpty()) fixture.adopt("raw", "events");
             var access = fixture.authority(new PhysicalTableRef(CATALOG, InternalNamespace.SCHEMA_NAME,
                     InternalNamespace.candidateTableName(UUID.randomUUID().toString().replace("-", ""))));
             var planner = new CoordinatorMaterializationPlanner(fixture.compiler(actor), actor, registry,
@@ -123,7 +128,18 @@ class PublicFullRetainedPlanningIntegrationTest extends ContainerTestBase {
             var view = planner.plan(request(object, MaterializationKind.MATERIALIZED_VIEW, RefreshMode.FULL));
             assertThat(view.sourceVector().snapshotOf(AffectedKeyInsertReadFenceIntegrationTest.SOURCE)
                     .orElseThrow().snapshotToken()).isEqualTo(Long.toString(snapshot));
-            return exact.snapshotToken();
+            original.ifPresent(previous -> {
+                var requested = request(object, MaterializationKind.DYNAMIC_TABLE, RefreshMode.INCREMENTAL);
+                var retained = planner.plan(new PlanningRequest(object, requested.kind(), requested.refreshMode(),
+                        requested.definitionSql(), requested.definer(), requested.definerGroups(),
+                        requested.definitionRevision(), requested.sessionProperties(), Optional.of(previous)));
+                var source = retained.sourceVector().snapshotOf(AffectedKeyInsertReadFenceIntegrationTest.SOURCE)
+                        .orElseThrow();
+                assertThat(source.snapshotToken()).isEqualTo(exact.snapshotToken());
+                assertThat(retained.supportedRefreshKinds()).containsExactlyInAnyOrder(
+                        RefreshKind.FULL, RefreshKind.INCREMENTAL_APPEND_ONLY);
+            });
+            return full.sourceVector();
         } finally {
             lifetime.seal();
             metadata.cleanupQuery(lifetime.authority());

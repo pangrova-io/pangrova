@@ -1,7 +1,9 @@
 package org.pangrova.materialization.api.port;
 
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
+import org.pangrova.materialization.api.domain.SourceVector;
 import org.pangrova.materialization.api.domain.MaterializationId;
 import org.pangrova.materialization.api.enums.MaterializationKind;
 import org.pangrova.materialization.api.enums.RefreshMode;
@@ -21,6 +23,7 @@ import org.pangrova.materialization.api.domain.Principal;
  * @param definerGroups identity groups bound to the definer
  * @param definitionRevision revision being planned
  * @param sessionProperties planning session properties
+ * @param publishedAppendSources original published vector for an explicit append interval; not a session override
  */
 public record PlanningRequest(
         MaterializationId object,
@@ -30,7 +33,16 @@ public record PlanningRequest(
         Principal definer,
         Set<String> definerGroups,
         long definitionRevision,
-        Map<String, String> sessionProperties) {
+        Map<String, String> sessionProperties,
+        Optional<SourceVector> publishedAppendSources) {
+
+    /** Plans without an original published append base, including first creation and ordinary reads. */
+    public PlanningRequest(MaterializationId object, MaterializationKind kind, RefreshMode refreshMode,
+            String definitionSql, Principal definer, Set<String> definerGroups, long definitionRevision,
+            Map<String, String> sessionProperties) {
+        this(object, kind, refreshMode, definitionSql, definer, definerGroups, definitionRevision,
+                sessionProperties, Optional.empty());
+    }
 
     /** Creates a request whose definer carries no group identity. */
     public PlanningRequest(MaterializationId object, MaterializationKind kind, RefreshMode refreshMode,
@@ -39,6 +51,11 @@ public record PlanningRequest(
     }
 
     public PlanningRequest {
+        publishedAppendSources = java.util.Objects.requireNonNull(publishedAppendSources, "publishedAppendSources");
+        if (publishedAppendSources.isPresent()
+                && (kind != MaterializationKind.DYNAMIC_TABLE || refreshMode != RefreshMode.INCREMENTAL)) {
+            throw new IllegalArgumentException("An append base requires an explicit incremental dynamic table");
+        }
         if (object == null || kind == null || refreshMode == null || definer == null) {
             throw new IllegalArgumentException("object, kind, refresh mode and definer must not be null");
         }

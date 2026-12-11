@@ -117,6 +117,8 @@ class MaterializationServiceIncrementalTest {
         assertThat(refreshed.generation().refreshKind())
                 .isEqualTo(RefreshKind.INCREMENTAL_APPEND_ONLY);
         assertThat(refreshed.generation().baseGeneration()).contains(base.id());
+        assertThat(planner.priorSources)
+                .containsExactly(Optional.empty(), Optional.of(created.generation().sourceVector()));
         assertThat(execution.requests).hasSize(2);
         assertThat(execution.requests.get(1).plan()).get().satisfies(plan -> {
             assertThat(plan.kind()).isEqualTo(RefreshKind.INCREMENTAL_APPEND_ONLY);
@@ -369,6 +371,7 @@ class MaterializationServiceIncrementalTest {
     private static final class MutablePlanner implements DefinitionPlanner {
         @Override public String canonicalDefinitionSql(String sql) { return sql; }
 
+        private final List<Optional<SourceVector>> priorSources = new ArrayList<>();
         private SourceVector vector;
         private Set<RefreshKind> kinds;
         private org.pangrova.materialization.api.domain.PartitionAlignment alignment =
@@ -381,6 +384,7 @@ class MaterializationServiceIncrementalTest {
 
         @Override
         public PlannedDefinition plan(PlanningRequest request) {
+            priorSources.add(request.publishedAppendSources());
             return new PlannedDefinition(
                     MaterializationTestFixtures.binding(request.definitionSql()),
                     MaterializationTestFixtures.outputSchema(),

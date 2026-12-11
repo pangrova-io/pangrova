@@ -4,6 +4,7 @@ import java.util.Objects;
 import org.pangrova.persistence.materialization.api.publication.NativeMaterializationCommits;
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
 import org.pangrova.query.dispatch.StatementExecutionContext;
+import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.coordinator.query.execution.dispatch.task.CtasTask;
 import org.pangrova.coordinator.query.session.SessionContextConverter;
 import org.pangrova.materialization.api.exception.MaterializationException;
@@ -103,8 +104,7 @@ public final class MaterializationKernelFactory {
                                 retainedAuthority.admissions(), retainedAuthority.holds(), commits,
                                 repository::findGeneration,
                                 coordination::requireExecutionAnchor, coordination::validateDurableExecutionToken,
-                                extensions, selected -> compiler.get().forSession(
-                                        SessionContextConverter.toConnectorSession(selected)), accessControl)),
+                                extensions, this::compilerForRead, accessControl)),
                 sourcePinning(java.util.Optional.of(context)),
                 new CoordinatorMaterializationAuthorizer(context.session(), accessControl),
                 fence,
@@ -166,9 +166,13 @@ public final class MaterializationKernelFactory {
                         throw MaterializationException.fenceRejected("Retained interval requires its original definer");
                     }
                     return PublishedMaterializationBaseRead.observe(base, actor, catalogs, commits,
-                            selected -> compiler.get().forSession(SessionContextConverter.toConnectorSession(selected)),
-                            accessControl);
+                            this::compilerForRead, accessControl);
                 }));
+    }
+
+    private SqlCompiler compilerForRead(QuerySession selected) {
+        return compiler.get().forSession(SessionContextConverter.toConnectorSession(selected),
+                selected.publicationRevision());
     }
 
     public Clock clock() {
