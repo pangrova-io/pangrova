@@ -79,7 +79,7 @@ PROTOBUF_JAVA_JAR="${MAVEN_REPOSITORY}/com/google/protobuf/protobuf-java/${PROTO
 
 fetch_maven_artifact() {
     local artifact="$1"
-    "${MAVEN_BIN}" -q \
+    "${MAVEN_BIN}" -C -q \
         -Dmaven.repo.local="${MAVEN_REPOSITORY}" \
         "org.apache.maven.plugins:maven-dependency-plugin:${MAVEN_DEPENDENCY_PLUGIN_VERSION}:get" \
         -Dtransitive=false \

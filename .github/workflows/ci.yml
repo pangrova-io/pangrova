@@ -674,11 +674,23 @@ jobs:
       - name: E2E truthfulness gate
         run: bash .pangrova/scripts/check-e2e-truthfulness.sh
 
+      - name: Restore the pinned descriptor toolchain
+        if: needs.change-scope.outputs.runtime == 'true'
+        id: proto-tools
+        uses: ./.github/actions/prepare-proto-toolchain
+
       - name: Proto descriptor binary and semantic gates
         if: needs.change-scope.outputs.runtime == 'true'
         run: |
           bash .pangrova/scripts/proto-descriptor-diff.sh
           bash .pangrova/scripts/tests/proto-descriptor-semantic-test.sh
+
+      - name: Save the verified pinned descriptor toolchain
+        if: success() && needs.change-scope.outputs.runtime == 'true' && steps.proto-tools.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ steps.proto-tools.outputs.cache-paths }}
+          key: ${{ steps.proto-tools.outputs.cache-key }}
 
   static-analysis:
     name: Java static analysis

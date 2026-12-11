@@ -21,6 +21,7 @@ on:
       - '.pangrova/scripts/proto-descriptors/**'
       - '.pangrova/scripts/proto-descriptor-diff.sh'
       - '.pangrova/scripts/ProtoDescriptorManifest.java'
+      - '.github/actions/prepare-proto-toolchain/**'
       - 'pom.xml'
       - '.github/actions/setup-native-build/install-pinned-rust-toolchain.py'
       - '.github/workflows/lance-sdk-compatibility.yml'
@@ -45,6 +46,7 @@ on:
       - '.pangrova/scripts/proto-descriptors/**'
       - '.pangrova/scripts/proto-descriptor-diff.sh'
       - '.pangrova/scripts/ProtoDescriptorManifest.java'
+      - '.github/actions/prepare-proto-toolchain/**'
       - 'pom.xml'
       - '.github/actions/setup-native-build/install-pinned-rust-toolchain.py'
       - '.github/workflows/lance-sdk-compatibility.yml'
@@ -72,12 +74,21 @@ jobs:
           java-version: '17'
           distribution: temurin
           cache: maven
+      - name: Restore pinned descriptor toolchain independently of reactor dependencies
+        id: proto-tools
+        uses: ./.github/actions/prepare-proto-toolchain
       - name: Verify both descriptors at this exact checkout
         id: protocol
         working-directory: ${{ runner.temp }}
         run: |
           bash "$GITHUB_WORKSPACE/.pangrova/scripts/proto-descriptor-diff.sh"
           echo "sha=$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Save the verified pinned descriptor toolchain
+        if: success() && steps.proto-tools.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ steps.proto-tools.outputs.cache-paths }}
+          key: ${{ steps.proto-tools.outputs.cache-key }}
 
   official-archive:
     needs: protocol-contract
