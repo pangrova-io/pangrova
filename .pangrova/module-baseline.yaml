@@ -5751,7 +5751,6 @@ artifacts:
         - pangrova-config
         - pangrova-connector-api
         - pangrova-connector-runtime
-        - pangrova-execution-api
         - pangrova-file
         - pangrova-filesystem-api
         - pangrova-filesystem-local

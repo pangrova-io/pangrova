@@ -34,13 +34,14 @@ public final class JdbcQueryAuditStore implements QueryAuditStore {
 
     // Query ids are stable per execution, so a retried save must overwrite rather
     // than fail on the primary key.
-    private static final String SQL_SAVE =
+    private static final String SQL_SAVE_COLUMNS =
             "INSERT INTO query_audit_records "
                     + "(query_id, user_id, sql_text, tenant_id, stage_count, native_attempt_count, "
-                    + "native_cpu_time_ms, native_spilled_bytes, output_rows, wall_time_ms, "
-                    + "completed_at, success) "
-                    + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
-                    + "ON CONFLICT (query_id) DO UPDATE SET "
+                    + "native_cpu_time_ms, native_spilled_bytes, commit_proven_output_rows, wall_time_ms, "
+                    + "completed_at, success";
+    private static final String SQL_SAVE_VALUES = "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?";
+    private static final String SQL_SAVE_UPDATE =
+            "ON CONFLICT (query_id) DO UPDATE SET "
                     + "user_id = EXCLUDED.user_id, "
                     // A replay still replaces all reported metrics and timestamps. Reuse an exact
                     // unchanged SQL TEXT value rather than emitting a second out-of-line copy.
@@ -51,12 +52,19 @@ public final class JdbcQueryAuditStore implements QueryAuditStore {
                     + "native_attempt_count = EXCLUDED.native_attempt_count, "
                     + "native_cpu_time_ms = EXCLUDED.native_cpu_time_ms, "
                     + "native_spilled_bytes = EXCLUDED.native_spilled_bytes, "
-                    + "output_rows = EXCLUDED.output_rows, wall_time_ms = EXCLUDED.wall_time_ms, "
+                    + "commit_proven_output_rows = EXCLUDED.commit_proven_output_rows, "
+                    + "wall_time_ms = EXCLUDED.wall_time_ms, "
                     + "completed_at = EXCLUDED.completed_at, success = EXCLUDED.success";
+
+    // Unknown legacy output remains the original default. An actually known value can populate
+    // the legacy column only on a new INSERT; replay never rewrites any legacy metric.
+    private static final String SQL_SAVE = SQL_SAVE_COLUMNS + ") " + SQL_SAVE_VALUES + ") " + SQL_SAVE_UPDATE;
+    private static final String SQL_SAVE_KNOWN_OUTPUT = SQL_SAVE_COLUMNS + ", output_rows) "
+            + SQL_SAVE_VALUES + ", ?) " + SQL_SAVE_UPDATE;
 
     private static final String SQL_FIND_BY_ID =
             "SELECT query_id, user_id, sql_text, tenant_id, stage_count, native_attempt_count, "
-                    + "native_cpu_time_ms, native_spilled_bytes, output_rows, wall_time_ms, "
+                    + "native_cpu_time_ms, native_spilled_bytes, commit_proven_output_rows, wall_time_ms, "
                     + "completed_at, success "
                     + "FROM query_audit_records WHERE query_id = ? AND user_id = ?";
 
@@ -73,8 +81,9 @@ public final class JdbcQueryAuditStore implements QueryAuditStore {
     @Override
     public void save(QueryAuditRecord record) {
         Objects.requireNonNull(record, "record must not be null");
+        Long outputRows = record.outputRows();
         try (Connection conn = dataSource.getConnection();
-             PreparedStatement ps = conn.prepareStatement(SQL_SAVE)) {
+             PreparedStatement ps = conn.prepareStatement(outputRows == null ? SQL_SAVE : SQL_SAVE_KNOWN_OUTPUT)) {
             int index = 1;
             ps.setString(index++, record.queryId());
             ps.setString(index++, record.userId());
@@ -85,11 +94,12 @@ public final class JdbcQueryAuditStore implements QueryAuditStore {
             setNullableLong(ps, index++, record.nativeAttemptCount());
             setNullableLong(ps, index++, record.nativeCpuTimeMs());
             setNullableLong(ps, index++, record.nativeSpilledBytes());
-            setNullableLong(ps, index++, record.outputRows());
+            setNullableLong(ps, index++, outputRows);
             ps.setLong(index++, record.wallTimeMs());
             ps.setTimestamp(index++, record.completedAt() == null
                     ? null : Timestamp.from(record.completedAt()));
             ps.setBoolean(index++, record.success());
+            if (outputRows != null) ps.setLong(index, outputRows);
             ps.executeUpdate();
         } catch (SQLException failure) {
             LOG.error("event=audit_record_lost query_id={} error={}",
@@ -119,7 +129,7 @@ public final class JdbcQueryAuditStore implements QueryAuditStore {
                         nullableLong(rs, "native_attempt_count"),
                         nullableLong(rs, "native_cpu_time_ms"),
                         nullableLong(rs, "native_spilled_bytes"),
-                        nullableLong(rs, "output_rows"),
+                        nullableLong(rs, "commit_proven_output_rows"),
                         rs.getLong("wall_time_ms"),
                         completedAt == null ? null : completedAt.toInstant(),
                         rs.getBoolean("success")));

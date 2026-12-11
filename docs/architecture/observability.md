@@ -601,10 +601,10 @@ observe one provenance rather than two independently assembled views.
 `JdbcQueryAuditStore` whenever a metadata database exists (otherwise the bounded
 in-memory store, which is log-only and loses entries at its cap and on restart), and
 `LineageResource` reads the same table. V7 originally declared every resource counter
-`NOT NULL DEFAULT 0`, so storage could not represent "never measured"; V339 drops the
-columns with no provable source, drops the zero defaults and adds the `native_*`
-columns. Migration bytes stay immutable, so the change is forward-only and carries no
-data migration.
+`NOT NULL DEFAULT 0`, so storage could not represent "never measured"; V340 adds three nullable `native_*` measurements and a separate
+nullable `commit_proven_output_rows` column. The original fields, defaults, constraints,
+historical values and split-profile table remain intact. Existing legacy values are not
+retroactively promoted to proven counters; absence remains SQL NULL in the new values.
 
 The same provenance reaches the client: `/v1/query/profile/{queryId}/json` returns a
 `totals` object whose Native counters are `null` when unmeasured, and

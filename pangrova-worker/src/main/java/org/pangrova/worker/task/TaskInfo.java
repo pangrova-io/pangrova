@@ -12,7 +12,6 @@ import org.pangrova.worker.task.memory.TaskMemoryAccount;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.worker.resource.memory.TaskMemoryPool;
 
-
 /**
  * Task tracking record: immutable metadata + delegated mutable execution state.
  *

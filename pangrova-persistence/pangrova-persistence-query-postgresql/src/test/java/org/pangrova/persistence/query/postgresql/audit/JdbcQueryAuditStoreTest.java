@@ -74,6 +74,61 @@ class JdbcQueryAuditStoreTest extends ContainerTestBase {
     }
 
     @Test
+    void legacyMeasurementsRemainSeparateFromProvenOutputAndNativeCounters() throws Exception {
+        DataSource source = MigratedPostgres.create();
+        verifyLegacyAndProvenMeasurements(source);
+    }
+
+    static void verifyLegacyAndProvenMeasurements(DataSource source) throws SQLException {
+        try (var connection = source.getConnection(); var statement = connection.createStatement()) {
+            statement.executeUpdate("INSERT INTO query_audit_records(query_id, user_id, task_count, "
+                    + "cpu_time_ms, peak_memory_bytes, spilled_bytes, input_rows, output_rows, "
+                    + "input_bytes, output_bytes, shuffle_read_bytes, shuffle_write_bytes) "
+                    + "VALUES ('q-legacy', 'user-1', 7, 11, 13, 17, 19, 23, 29, 31, 37, 41)");
+        }
+        var store = new JdbcQueryAuditStore(source);
+        assertThat(store.findById("q-legacy", "user-1").orElseThrow().outputRows()).isNull();
+        var now = Instant.now().truncatedTo(ChronoUnit.MILLIS);
+        var knownZero = new QueryAuditRecord("q-legacy", "user-1", "SELECT 1", "tenant-1",
+                2, 0L, 0L, 0L, 0L, 5L, now, true);
+        store.save(knownZero);
+        store.save(knownZero);
+        assertThat(store.findById("q-legacy", "user-1").orElseThrow()).isEqualTo(knownZero);
+        try (var connection = source.getConnection(); var statement = connection.createStatement();
+             var row = statement.executeQuery("SELECT task_count, cpu_time_ms, peak_memory_bytes, spilled_bytes, "
+                     + "input_rows, output_rows, input_bytes, output_bytes, shuffle_read_bytes, shuffle_write_bytes "
+                     + "FROM query_audit_records WHERE query_id='q-legacy'")) {
+            assertThat(row.next()).isTrue();
+            assertThat(java.util.stream.IntStream.rangeClosed(1, 10).mapToLong(i -> {
+                try {
+                    return row.getLong(i);
+                } catch (SQLException failure) {
+                    throw new IllegalStateException(failure);
+                }
+            }).toArray()).containsExactly(7, 11, 13, 17, 19, 23, 29, 31, 37, 41);
+        }
+        store.save(record("q-known-output", now));
+        var unknown = new QueryAuditRecord("q-unknown-output", "user-1", "SELECT 1", "tenant-1",
+                0, null, null, null, null, 5L, now, true);
+        store.save(unknown);
+        store.save(unknown);
+        assertThat(store.findById("q-unknown-output", "user-1").orElseThrow()).isEqualTo(unknown);
+        assertThat(store.findById("q-known-output", "user-1").orElseThrow().outputRows()).isEqualTo(30L);
+        try (var connection = source.getConnection(); var statement = connection.createStatement();
+             var rows = statement.executeQuery("SELECT output_rows, commit_proven_output_rows "
+                     + "FROM query_audit_records WHERE query_id IN ('q-known-output','q-unknown-output') "
+                     + "ORDER BY query_id")) {
+            assertThat(rows.next()).isTrue();
+            assertThat(rows.getLong(1)).isEqualTo(30L);
+            assertThat(rows.getLong(2)).isEqualTo(30L);
+            assertThat(rows.next()).isTrue();
+            assertThat(rows.getLong(1)).isZero();
+            assertThat(rows.getObject(2)).isNull();
+            assertThat(rows.next()).isFalse();
+        }
+    }
+
+    @Test
     void reSavingSameQueryOverwritesInsteadOfFailingOnPrimaryKey() throws Exception {
         DataSource source = MigratedPostgres.create();
         var store = new JdbcQueryAuditStore(source);
