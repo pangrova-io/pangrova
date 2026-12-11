@@ -2,6 +2,7 @@ package org.pangrova.filesystem.s3.object;
 
 import java.net.InetSocketAddress;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Map;
 import java.util.stream.Stream;
@@ -77,6 +78,38 @@ class S3ObjectStoreAccessorProviderIdentityTest {
                 assertThat(observed.size()).isOne();
                 assertThat(receivedTokens).containsExactly("catalog-session");
             }
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void immutableRetentionUsesOnlyOriginalVersionHeadAndFixedComplianceDate() throws Exception {
+        var requests = java.util.Collections.synchronizedList(new ArrayList<String>());
+        var until = Instant.parse("2035-01-01T00:00:00Z");
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            try (exchange) {
+                requests.add(exchange.getRequestMethod() + " " + exchange.getRequestURI());
+                exchange.getResponseHeaders().set("Content-Length", "31");
+                exchange.getResponseHeaders().set("Last-Modified", "Wed, 01 Jan 2020 00:00:00 GMT");
+                exchange.getResponseHeaders().set("ETag", "\"original\"");
+                exchange.getResponseHeaders().set("x-amz-version-id", "fixed-version-7");
+                exchange.getResponseHeaders().set("x-amz-object-lock-mode", "COMPLIANCE");
+                exchange.getResponseHeaders().set("x-amz-object-lock-retain-until-date", until.toString());
+                exchange.getResponseHeaders().set("x-amz-object-lock-event-hold", "OFF");
+                exchange.sendResponseHeaders(200, -1);
+            }
+        });
+        server.start();
+        try (var factory = new S3ObjectStoreAccessorProvider(AnonymousCredentialsProvider.create())) {
+            String endpoint = "http://127.0.0.1:" + server.getAddress().getPort();
+            var profile = s3(endpoint, "fixture-secret", "catalog-session");
+            var location = new ObjectLocation(profile, "stage");
+            var receipt = location.exactRevision("item", "fixed-version-7", 31);
+            assertThat(factory.accessor(profile).requireImmutableRetentionThrough(location, receipt,
+                    Instant.parse("2034-01-01T00:00:00Z"))).isEqualTo(until);
+            assertThat(requests).containsExactly("HEAD /test-bucket/stage/item?versionId=fixed-version-7");
         } finally {
             server.stop(0);
         }

@@ -5,6 +5,7 @@ import java.io.InputStream;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.regex.Pattern;
 import org.pangrova.filesystem.s3.client.S3ClientRoutes;
@@ -43,6 +44,8 @@ import software.amazon.awssdk.services.s3.model.HeadObjectRequest;
 import software.amazon.awssdk.services.s3.model.HeadObjectResponse;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Response;
+import software.amazon.awssdk.services.s3.model.ObjectLockEventHold;
+import software.amazon.awssdk.services.s3.model.ObjectLockMode;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 import software.amazon.awssdk.services.s3.model.PutObjectResponse;
 import software.amazon.awssdk.services.s3.model.S3Exception;
@@ -216,6 +219,34 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
 
     private FileStat statExactRevision(ObjectLocation location, ExactObjectRevision receipt,
             boolean verifyEncryption) {
+        var exact = headRevision(location, receipt);
+        if (verifyEncryption) requireReservedEncryption(location.profile(), exact.response());
+        return exact.stat();
+    }
+
+    @Override
+    public Instant requireImmutableRetentionThrough(ObjectLocation location, ExactObjectRevision receipt,
+            Instant through) {
+        Objects.requireNonNull(through, "Original immutable retention horizon");
+        var response = headRevision(location, receipt).response();
+        var retained = response.objectLockRetainUntilDate();
+        var eventHold = response.objectLockEventHold();
+        // An active event hold reports a computed (moving) date, not a fixed date.
+        // Compliance evidence must be for the actual version even with no mutable bucket default.
+        if (response.sdkHttpResponse().statusCode() != HTTP_OK
+                || response.objectLockMode() != ObjectLockMode.COMPLIANCE
+                || (eventHold != null && eventHold != ObjectLockEventHold.OFF)
+                || response.objectLockEventHoldDurationDays() != null
+                || response.objectLockEventHoldDurationYears() != null
+                || retained == null || retained.isBefore(through)) {
+            throw precondition("Exact S3 revision has no fixed compliance retention through the original horizon");
+        }
+        return retained;
+    }
+
+    private record ExactHead(FileStat stat, HeadObjectResponse response) {}
+
+    private ExactHead headRevision(ObjectLocation location, ExactObjectRevision receipt) {
         requireExactProfile(location);
         String path = location.requireRevisionPath(storageType(), receipt);
         try {
@@ -230,8 +261,7 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
                     || observed.size() != receipt.sizeBytes()) {
                 throw precondition("Exact S3 revision identity or size changed");
             }
-            if (verifyEncryption) requireReservedEncryption(location.profile(), response);
-            return observed;
+            return new ExactHead(observed, response);
         } catch (S3Exception failure) {
             throw translate("Failed to stat exact S3 revision", failure);
         } catch (SdkException failure) {
