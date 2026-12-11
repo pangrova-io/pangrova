@@ -49,7 +49,8 @@ public final class NativeMetricsPublisher {
                 NativeMetricsSample::operatorRowsProcessed);
         registerLong("io_bytes_read", "Total I/O bytes read by native engine", "bytes",
                 NativeMetricsSample::ioBytesRead);
-        metrics.createObservedGauge(PREFIX + "cache_hit_ratio", "Native engine cache hit ratio", "ratio",
+        metrics.createObservedGauge(PREFIX + "cache_hit_ratio",
+                "Native RAM cache reuse ratio from hit and new-entry counters", "ratio",
                 MetricAttributes.empty(), () -> puller.lastSample().map(NativeMetricsSample::cacheHitRatio)
                         .orElse(OptionalDouble.empty()));
         registerLong("peak_memory_used_bytes", "Native engine peak memory usage in bytes", "bytes",

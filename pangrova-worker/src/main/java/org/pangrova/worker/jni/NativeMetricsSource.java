@@ -10,6 +10,8 @@ import java.util.OptionalLong;
 
 /** Worker owns the Native protocol translation; the observability SDK only receives typed measurements. */
 public final class NativeMetricsSource {
+    private static final double UNSIGNED_LONG_HIGH_BIT = 0x1.0p63;
+
     private NativeMetricsSource() {}
 
     /** Observe the current process-wide Native metrics and memory, using only canonical Native messages. */
@@ -40,13 +42,34 @@ public final class NativeMetricsSource {
                 peak = OptionalLong.of(metrics.getResourceUsage().getPeakNativeMemoryBytes());
                 spill = OptionalLong.of(metrics.getResourceUsage().getSpillBytes());
             }
-            var cacheHit = metrics.hasCache() ? OptionalDouble.of(metrics.getCache().getPrefetchHitRate())
-                    : OptionalDouble.empty();
+            var cacheHit = observedCacheReuseRatio(metrics);
             // Current GET_METRICS producer does not populate rows_processed or bytes_read. The
             // fields are implicit-presence proto3 scalars: zero cannot establish an observation.
             return new NativeMetricsSample(current, OptionalLong.empty(), OptionalLong.empty(), cacheHit, peak, spill);
         } catch (InvalidProtocolBufferException e) {
             throw new IllegalStateException("Native metrics returned an undecodable message", e);
         }
+    }
+
+    /** Ratio of the Native RAM reuse/new-entry counters, not a prefetch hit rate. */
+    private static OptionalDouble observedCacheReuseRatio(NativeMetricsSnapshot metrics) {
+        if (!metrics.hasCache()) {
+            return OptionalDouble.empty();
+        }
+        var cache = metrics.getCache();
+        long hits = cache.getRamHits();
+        long misses = cache.getRamMisses();
+        if (hits == 0 && misses == 0) {
+            return OptionalDouble.empty();
+        }
+        // The generated uint64 values use signed Java long storage. Convert each
+        // count independently, avoiding integer overflow when summing counters.
+        double hitCount = unsignedCounter(hits);
+        double missCount = unsignedCounter(misses);
+        return OptionalDouble.of(hitCount / (hitCount + missCount));
+    }
+
+    private static double unsignedCounter(long value) {
+        return value >= 0 ? (double) value : (double) (value & Long.MAX_VALUE) + UNSIGNED_LONG_HIGH_BIT;
     }
 }
