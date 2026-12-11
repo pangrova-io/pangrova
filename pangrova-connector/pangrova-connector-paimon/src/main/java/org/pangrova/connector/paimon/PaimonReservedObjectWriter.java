@@ -72,6 +72,26 @@ final class PaimonReservedObjectWriter {
         return new PaimonStagedObject(new java.util.UUID(0, 0), plan, uri, bytes, sha256, kind);
     }
 
+    record VerifiedWrite(PaimonStagedObject slot, CatalogObjectMembership.Receipt receipt) {}
+
+    /** Reserve only the known exact readback of this frozen new draft, without changing the original ledger. */
+    VerifiedWrite writeDraft(String uri, InputStream input, long bytes, String sha256) throws IOException {
+        if (reserveRead instanceof PaimonStageReadBudget worker) {
+            checkpoint.run();
+            try (var readback = worker.reserveReadback(bytes)) {
+                return writeDraft(uri, input, bytes, sha256, readback, readback::requireComplete);
+            }
+        }
+        return writeDraft(uri, input, bytes, sha256, reserveRead, () -> {});
+    }
+
+    private VerifiedWrite writeDraft(String uri, InputStream input, long bytes, String sha256,
+            LongConsumer readback, Runnable requireComplete) throws IOException {
+        var slot = reserve(uri, bytes, sha256);
+        submit(slot, input);
+        return new VerifiedWrite(slot, verify(slot, readback, requireComplete));
+    }
+
     /** A single durable START precedes the physical PUT. The caller owns the input. Never retransmit on uncertainty. */
     void submit(PaimonStagedObject slot, InputStream bytes) throws IOException {
         Objects.requireNonNull(bytes);
@@ -85,12 +105,18 @@ final class PaimonReservedObjectWriter {
 
     /** Repeatable after a process restart, and independent from the mutable current object. */
     CatalogObjectMembership.Receipt verify(PaimonStagedObject slot) throws IOException {
+        return verify(slot, reserveRead, () -> {});
+    }
+
+    private CatalogObjectMembership.Receipt verify(PaimonStagedObject slot, LongConsumer readback,
+            Runnable requireComplete) throws IOException {
         String relative = relative(slot);
         var version = ledger.observed(slot);
         slot.requireRevision(version);
         var observed = ReservedObjectTransfer.verifyOriginal(storage, location, relative,
                 new ReservedObjectTransfer.Intent(location.exactTarget(relative, slot.bytes()), slot.sha256()),
-                version, reserveRead, checkpoint);
+                version, readback, checkpoint);
+        requireComplete.run();
         var expected = slot.verified(version, observed.sha256());
         var confirmed = ledger.confirm(slot, version, observed.sha256());
         if (!expected.equals(confirmed)) throw new IllegalStateException("Paimon ledger changed verified receipt");

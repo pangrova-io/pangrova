@@ -95,9 +95,9 @@ final class PaimonWriteStage {
             }
         }
         try {
-            var slot = writer.reserve(uri, bytes, sha256);
-            writer.submit(slot, in);
-            var receipt = writer.verify(slot);
+            var verified = writer.writeDraft(uri, in, bytes, sha256);
+            var slot = verified.slot();
+            var receipt = verified.receipt();
             var revision = new org.pangrova.common.file.ExactObjectRevision(slot.provider(), slot.scope(),
                     slot.objectKey(), receipt.version(), receipt.bytes());
             synchronized (this) {
