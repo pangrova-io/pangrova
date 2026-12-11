@@ -18,6 +18,7 @@ import org.pangrova.persistence.catalog.postgresql.source.ExternalLanceObservati
 import org.pangrova.persistence.catalog.postgresql.source.JdbcExternalLanceEvidence;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
+import org.pangrova.protocol.catalog.LanceGeneratedSourceQualification;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.v2.LanceExternalManifestObservationRequest;
 import org.pangrova.protocol.v2.SecurityContext;
@@ -44,6 +45,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
     private org.pangrova.coordinator.metadata.WorkerRealtimeEventInitializer realtimeInitializer;
     private ExternalLanceRegistry.ReleaseAuthority externalRegistrations;
     private WorkerNativeDatasetControl.OriginalOssBlobReader originalOssBlobReader;
+    private LanceGeneratedSourceQualification generatedSourceQualification;
     private java.util.List<WorkerNativeDatasetControl.OfficialIndexWorkerEnrollment> officialIndexRoles =
             java.util.List.of();
 
@@ -68,7 +70,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
                 () -> requireStarted(requireStarted(queries.get()).workerManager()).getActiveWorkers(),
                 () -> requireStarted(requireStarted(queries.get()).writeCommitJournal()),
                 () -> WriteCommitComponentFactory.createFencer(requireStarted(coordination.get())),
-                () -> requireStarted(coordination.get()).getCurrentEpoch());
+                () -> requireStarted(coordination.get()).getCurrentEpoch(), this::currentGeneratedSourceQualification);
     }
 
     synchronized Optional<NativeDatasetControlPlane> forCatalog(CatalogDescriptor catalog) {
@@ -84,6 +86,19 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
         return Optional.of(new WorkerNativeDatasetControl(catalog, dependencies, client, source, secrets,
                 Optional.ofNullable(realtimeEvents), external, Optional.ofNullable(realtimeInitializer),
                 this::currentOriginalOssBlobReadRelease, this::currentOfficialIndexQualification));
+    }
+
+    /** Separate trusted generated-source role. No ordinary startup proof or other role installs it. */
+    synchronized void installGeneratedSource(String runningArtifact, LanceGeneratedSourceQualification proof) {
+        if (closed || generatedSourceQualification != null) {
+            throw new IllegalStateException("Original generated-source release cannot be replaced");
+        }
+        java.util.Objects.requireNonNull(proof).requireCoordinator(runningArtifact);
+        generatedSourceQualification = proof;
+    }
+
+    private synchronized Optional<LanceGeneratedSourceQualification> currentGeneratedSourceQualification() {
+        return closed ? Optional.empty() : Optional.ofNullable(generatedSourceQualification);
     }
 
     /** Only the independent trusted release owner may install the qualified metadata registration role. */

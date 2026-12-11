@@ -17,6 +17,7 @@ import org.pangrova.server.bootstrap.ServerConfigurationLoader;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
 import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.coordinator.ai.embedding.SynchronousGeneratedWritePolicy;
+import org.pangrova.protocol.catalog.LanceGeneratedSourceQualification;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -132,14 +133,39 @@ public final class PangrovaCoordinatorMain {
         var datasets = release.datasets();
         var history = release.retainedHistory();
         history.ifPresent(proof -> requireSameHistoryCoordinatorRelease(proof, synchronous, datasets));
+        var generated = release.generatedSource().map(proof -> generatedSourcePolicy(proof, release));
         var roles = new CoordinatorQueryReleasePolicies(
                 synchronous.map(PangrovaCoordinatorMain::synchronousPolicy), datasets.policy(synchronous),
                 history.map(proof -> retainedHistoryPolicy(proof, config.trainingDatasetSourceReadBytesPerTask())),
-                release.realtimeEvents().resolve(synchronous, datasets, history));
+                release.realtimeEvents().resolve(synchronous, datasets, history), generated);
         var deployment = CoordinatorCompactionDeployments.prepare(configuration, config);
         return new CoordinatorBootstrap(config,
                 Path.of(configuration.getString(CoordinatorOptions.ADMISSION_STATE_DIRECTORY)),
                 deployment.orElse(null), ordinaryWrites.orElse(null), icebergWrites.orElse(null), roles);
+    }
+
+    static CoordinatorQueryReleasePolicies.GeneratedSourceRole generatedSourcePolicy(
+            TrustedReleaseEvidence.VerifiedRole verified, TrustedCoordinatorRelease release) {
+        var accepted = verified.acceptance();
+        if (accepted.role() != TrustedReleaseEvidence.Role.LANCE_GENERATED_SOURCE
+                || !accepted.cohorts().equals(java.util.Set.of("S3"))) {
+            throw new IllegalArgumentException("Expected independent fixed S3 Lance generated-source acceptance");
+        }
+        String observedCoordinator = verified.observedArtifacts().coordinatorSha256();
+        java.util.stream.Stream.of(release.synchronous(), release.datasets().physicalVector(),
+                release.datasets().terminalExport(), release.datasets().computeExport(),
+                release.datasets().publicMaterialized(), release.retainedHistory(),
+                release.realtimeEvents().initializeS3(), release.realtimeEvents().initializeOss(),
+                release.realtimeEvents().publishS3()).flatMap(java.util.Optional::stream).forEach(other -> {
+                    if (!accepted.release().equals(other.acceptance().release())
+                            || !org.pangrova.common.crypto.Sha256Digests.equalSha256(observedCoordinator,
+                                    other.observedArtifacts().coordinatorSha256())) {
+                        throw new IllegalArgumentException("Generated source requires the same Coordinator release");
+                    }
+                });
+        return new CoordinatorQueryReleasePolicies.GeneratedSourceRole(observedCoordinator,
+                new LanceGeneratedSourceQualification(accepted.artifacts().coordinatorSha256(),
+                        accepted.acceptanceSha256(), verified.observedArtifacts().inventorySha256()));
     }
 
     private static void requireSameHistoryCoordinatorRelease(TrustedReleaseEvidence.VerifiedRole history,

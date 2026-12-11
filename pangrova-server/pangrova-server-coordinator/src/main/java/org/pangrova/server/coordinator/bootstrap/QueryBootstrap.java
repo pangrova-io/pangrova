@@ -526,7 +526,8 @@ final class QueryBootstrap {
                         dataCatalogStores, accessControl, embeddingModelRegistry, modelAuthority, secretResolver,
                         paimonSourceAuthority, releasePolicies));
         generatedValueMaterialization = materializationFactory.createGeneratedValue(catalog);
-        var generatedValueReads = materializationFactory.createGeneratedValueReads(this::validateArtifactSnapshot);
+        var generatedValueReads = materializationFactory.createGeneratedValueReads(
+                this::validateArtifactSnapshot, catalog);
         var publishedReads = artifactBuildStore == null ? null
                 : new org.pangrova.generation.publication.read.PublishedGenerationBindingResolver(
                         artifactBuildStore);

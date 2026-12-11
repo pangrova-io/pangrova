@@ -172,7 +172,7 @@ public final class DurableGeneratedValueBuildService {
         var metadata = deployment.queryCatalog(scoped).metadata();
         var selected = GeneratedValueRetainedSource.select(table, sourceSnapshot, scoped, metadata);
         var declaration = org.pangrova.connector.api.commit.WriteDeclarationSnapshot.capture(table,
-                selected.declaration().requireExactDeclaration(), definitions.toByteArray(), true);
+                selected.read().declaration().requireExactDeclaration(), definitions.toByteArray(), true);
         if (!declaration.equals(write.authorizationReceipt().declaration())) {
             throw new org.pangrova.security.api.exception.AuthorizationDeniedException(
                     "Generated fixed declaration differs from its original committed write");
@@ -181,7 +181,7 @@ public final class DurableGeneratedValueBuildService {
         boolean empty = GenerationDependencySet.EMPTY_SOURCE_SNAPSHOT.equals(sourceSnapshot);
         var prepared = new ArrayList<PreparedDefinition>(definitions.getDefinitionsCount());
         for (var definition : definitions.getDefinitionsList()) {
-            var item = prepareDefinition(definition, table, sourceSnapshot, scoped, selected,
+            var item = prepareDefinition(definition, table, sourceSnapshot, scoped, selected.read(),
                     source, user, authorizationScope);
             if (!empty) {
                 var reserved = submissions.reserveSnapshotPin(write, item.snapshot());
@@ -198,9 +198,9 @@ public final class DurableGeneratedValueBuildService {
         if (!GeneratedValueRetainedSource.matches(source, deployment, confirmed)) {
             throw new IllegalStateException("Generated source changed during original held compilation");
         }
-        metadata.validateReadBinding(scoped, selected);
+        metadata.validateReadBinding(scoped, selected.read());
         List<GenerationSplit> splits = empty ? List.of()
-                : splitPlanner.enumerateSelected(table, sourceSnapshot, scoped, selected, deployment);
+                : splitPlanner.enumerateSelected(table, sourceSnapshot, scoped, selected.read(), deployment);
         deployment.verifyCurrent();
         return prepared.stream().map(item -> finishDefinition(item, splits, user, authorizationScope)).toList();
     }

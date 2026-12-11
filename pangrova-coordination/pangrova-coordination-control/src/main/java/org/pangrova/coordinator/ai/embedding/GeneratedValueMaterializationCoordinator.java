@@ -288,7 +288,7 @@ public final class GeneratedValueMaterializationCoordinator implements CommitLis
                 catalogRegistry, table.catalog(), entry.tenantId());
         var metadata = deployment.queryCatalog(scoped).metadata();
         var selected = GeneratedValueRetainedSource.select(table, sourceSnapshot, scoped, metadata);
-        var originalMetadata = selected.declaration().requireExactDeclaration();
+        var originalMetadata = selected.read().declaration().requireExactDeclaration();
         var definitions = GeneratedColumnMetadataCodec.decode(originalMetadata.properties());
         var originalDeclaration = WriteDeclarationSnapshot.capture(table, originalMetadata,
                 definitions.toByteArray(), definitions.getDefinitionsCount() != 0);

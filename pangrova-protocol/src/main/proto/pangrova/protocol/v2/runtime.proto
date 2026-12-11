@@ -240,6 +240,8 @@ message DatasetScanPartitionsRequest {
   uint64 metadata_budget_bytes = 12;
   // Private held-media source only; the actual registered read Worker joins this exact manifest.
   LanceOssBlobManifestOwner original_oss_blob_owner = 13;
+  // Private generated-value provenance: only the first exact S3 retained page.
+  bool include_original_fields = 14;
 }
 
 message DatasetScanPartitionsResult {
@@ -256,6 +258,14 @@ message DatasetScanPartitionsResult {
   // Actual provider range bytes charged by the original joined retained scan.
   // Absent for ordinary scan paths without the exact retained read owner.
   optional uint64 retained_metadata_read_bytes = 10;
+  // Official SDK top-level field identities of the exact original manifest.
+  repeated LanceOriginalSourceField original_fields = 11;
+}
+
+// A format-owned field identity, never a SQL declaration ordinal.
+message LanceOriginalSourceField {
+  optional int32 field_id = 1;
+  string name = 2;
 }
 
 // Private modern read planning. The original selected envelope contains ONLY

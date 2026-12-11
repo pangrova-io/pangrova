@@ -252,6 +252,13 @@ pub(crate) struct ManifestPartition {
     pub(crate) visible_rows: Option<u64>,
 }
 
+/// The SDK's top-level field identity in its exact stored schema order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ManifestSourceField {
+    pub(crate) field_id: i32,
+    pub(crate) name: String,
+}
+
 pub(crate) struct ManifestPartitionPage {
     pub(crate) version: u64,
     pub(crate) manifest_sha256: [u8; 32],
@@ -994,6 +1001,29 @@ impl SnapshotReadSession {
         input: SnapshotReadInput, after: Option<u64>, page_size: usize, metadata_budget: u64,
     ) -> Result<ManifestPartitionPage> {
         Self::open_retained_metadata(input, metadata_budget).await?.partition_page(after, page_size)
+    }
+
+    /// Observe original top-level IDs from the same authenticated manifest and
+    /// bounded first page, without assigning IDs from Arrow/declaration ordinals.
+    pub(crate) async fn retained_partition_page_with_fields(
+        input: SnapshotReadInput, metadata_budget: u64,
+    ) -> Result<(ManifestPartitionPage, Vec<ManifestSourceField>)> {
+        let session = Self::open_retained_metadata(input, metadata_budget).await?;
+        let fields = &session.manifest.schema.fields;
+        if fields.is_empty() || fields.len() > MAX_FIELDS {
+            return Err(invalid("Original manifest field roster exceeds its bound"));
+        }
+        let mut ids = HashSet::new();
+        let mut names = HashSet::new();
+        let original_fields = fields.iter().map(|field| {
+            if field.id < 0 || field.name.trim().is_empty() || field.name.len() > 1024
+                || field.name.bytes().any(|byte| byte < 32 || byte == 127)
+                || !ids.insert(field.id) || !names.insert(field.name.as_str()) {
+                return Err(invalid("Invalid original manifest field identity"));
+            }
+            Ok(ManifestSourceField { field_id: field.id, name: field.name.clone() })
+        }).collect::<Result<Vec<_>>>()?;
+        Ok((session.partition_page(None, 1)?, original_fields))
     }
 
     async fn open_retained_metadata(input: SnapshotReadInput, metadata_budget: u64) -> Result<Arc<Self>> {

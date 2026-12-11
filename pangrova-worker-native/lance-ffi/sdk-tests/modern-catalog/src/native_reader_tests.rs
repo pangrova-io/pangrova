@@ -1348,6 +1348,13 @@ fn native_private_semantic_membership_reads_actual_blob_snapshot() {
                 version: actual.version, manifest_sha256: sha, manifest: exact.clone(),
                 dataset_root: accepted.dataset_root.clone(), bases: HashMap::new(), objects: HashMap::new(),
             };
+            let (first_page, original_fields) = SnapshotReadSession::retained_partition_page_with_fields(
+                manifest_only(physical), 8 << 20).await.unwrap();
+            assert_eq!(first_page.manifest_sha256, sha);
+            assert_eq!(first_page.version, actual.version);
+            assert_eq!(original_fields.iter().map(|field| (field.field_id, field.name.as_str()))
+                .collect::<Vec<_>>(), actual.schema.fields.iter().map(|field| (field.id, field.name.as_str()))
+                .collect::<Vec<_>>());
             let fragment = &fixture["files"][0];
             let partition = number(&fragment["fragment"]);
             let count = number(&fragment["rows"]);

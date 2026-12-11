@@ -6,6 +6,7 @@ import org.pangrova.connector.api.enums.TableDeclarationEvidence;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
+import org.pangrova.connector.api.metadata.table.GeneratedValueReadEvidence;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
@@ -21,7 +22,7 @@ public final class GeneratedValueRetainedSource {
     private GeneratedValueRetainedSource() {}
 
     /** Selects exactly the original source version or its positively proven empty declaration. */
-    public static ConnectorReadSelection select(QualifiedTableName table, String snapshot,
+    public static Selection select(QualifiedTableName table, String snapshot,
             ConnectorSession session, ConnectorMetadata metadata) {
         var name = new SchemaTableName(table.schema(), table.table());
         var current = metadata.getPhysicalTableHandle(session, name);
@@ -35,31 +36,45 @@ public final class GeneratedValueRetainedSource {
                         && snapshot.equals(Long.toString(selected.snapshotId().orElseThrow()));
         if (!exact || selected.declaration().declarationEvidence() != TableDeclarationEvidence.EXACT
                 || !name.equals(selected.declaration().metadata().table())
-                || selected.handle().incrementalRange().isPresent()
-                || selected.schemaIdentity().isEmpty() || selected.physicalOwner().isEmpty()) {
+                || selected.handle().incrementalRange().isPresent()) {
             throw new IllegalStateException("Generated source lacks its fixed exact physical declaration");
         }
+        return observe(session, metadata, selected);
+    }
+
+    /** Re-observes the original format evidence without replacing its admitted read declaration. */
+    public static Selection observe(ConnectorSession session, ConnectorMetadata metadata,
+            ConnectorReadSelection selected) {
         metadata.validateReadBinding(session, selected);
-        return selected;
+        var evidence = metadata.generatedValueReadEvidence(session, selected).orElseThrow(() ->
+                new IllegalStateException("Generated source lacks its fixed exact physical declaration"));
+        return new Selection(selected, evidence);
+    }
+
+    /** The selected ordinary read and its separately verified physical provenance. */
+    public record Selection(ConnectorReadSelection read, GeneratedValueReadEvidence evidence) {
+        public Selection {
+            evidence.requireSelection(read);
+        }
     }
 
     static GeneratedValueSnapshotPin.Source source(WriteCommitEntry write, RetainedCatalogDeployment deployment,
-            ConnectorReadSelection selection) {
-        var table = selection.schemaIdentity().orElseThrow().tableIdentity();
-        var owner = selection.physicalOwner().orElseThrow().identity();
+            Selection selection) {
+        var table = selection.evidence().schema().tableIdentity();
+        var owner = selection.evidence().owner().identity();
         return new GeneratedValueSnapshotPin.Source(write.queryId(), write.commitFingerprint(),
                 deployment.fingerprint(), table.format(), table.formatTableUuid(), table.location(),
-                table.schemaFingerprint(), selection.sourceIdentity(), owner);
+                table.schemaFingerprint(), selection.read().sourceIdentity(), owner);
     }
 
     /** Compares the complete selected physical source with its original generation evidence. */
     public static boolean matches(GeneratedValueSnapshotPin.Source expected, RetainedCatalogDeployment deployment,
-            ConnectorReadSelection selected) {
-        var table = selected.schemaIdentity().orElseThrow().tableIdentity();
+            Selection selected) {
+        var table = selected.evidence().schema().tableIdentity();
         var observed = new GeneratedValueSnapshotPin.Source(expected.queryId(), expected.commitFingerprint(),
                 deployment.fingerprint(), table.format(), table.formatTableUuid(), table.location(),
-                table.schemaFingerprint(), selected.sourceIdentity(),
-                selected.physicalOwner().orElseThrow().identity());
+                table.schemaFingerprint(), selected.read().sourceIdentity(),
+                selected.evidence().owner().identity());
         return expected.samePhysicalSource(observed);
     }
 

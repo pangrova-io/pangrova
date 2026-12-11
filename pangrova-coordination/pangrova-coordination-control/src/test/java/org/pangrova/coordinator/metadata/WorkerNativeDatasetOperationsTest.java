@@ -221,6 +221,9 @@ class WorkerNativeDatasetOperationsTest {
                 () -> { throw new AssertionError("No epoch needed"); });
         try (var client = new NativeDatasetControlClient("unused-test-credential")) {
             var control = new WorkerNativeDatasetControl(catalog, dependencies, client, authority);
+            // Ordinary startup has no separately verified generated-value release; no worker discovery occurs.
+            assertThat(control.generatedValueSourceFields(session("tenant"), snapshot,
+                    org.pangrova.connector.api.metadata.SplitPlanningBudget.standard())).isEmpty();
             var actual = control.hydrateReadReceipts(session("tenant"), snapshot, requirements);
             assertThat(actual.selected()).isSameAs(selected);
             assertThat(actual.requirements()).isSameAs(requirements);

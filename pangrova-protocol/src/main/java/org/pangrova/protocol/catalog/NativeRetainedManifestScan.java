@@ -2,11 +2,15 @@ package org.pangrova.protocol.catalog;
 
 import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.connector.api.metadata.NativeDatasetOriginalField;
 import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.v2.DatasetScanPartitionsRequest;
 import org.pangrova.protocol.v2.DatasetScanPartitionsResult;
 import org.pangrova.protocol.v2.RuntimeCommandResponse;
+
+import java.util.HashSet;
+import java.util.List;
 
 /** Original immutable manifest-only discovery. No data object, current-path access or row read is authorized. */
 public final class NativeRetainedManifestScan {
@@ -71,6 +75,11 @@ public final class NativeRetainedManifestScan {
             }
             NativeLanceBlobCodec.requireOssTarget(owner.getTarget());
         }
+        if (request.getIncludeOriginalFields() && (qualifiedOss
+                || original.exactRevisionScopeSha256().isEmpty() || !original.datasetUri().startsWith("s3://")
+                || request.getPageSize() != 1 || request.getHasCursor() || request.getAfterPartitionId() != 0)) {
+            throw new IllegalArgumentException("Original field observation requires the retained first S3 page");
+        }
         if (original.exactRevisionScopeSha256().isEmpty()) {
             if (request.hasRetainedManifest() || request.getMetadataBudgetBytes() != 0) {
                 throw new IllegalArgumentException("Ordinary discovery has no retained revision or budget");
@@ -103,6 +112,7 @@ public final class NativeRetainedManifestScan {
         try {
             if (!response.getSuccess()) throw new IllegalArgumentException("Manifest discovery did not succeed");
             var result = response.getPayload().unpack(DatasetScanPartitionsResult.class);
+            originalFields(request, result);
             if (request.hasRetainedManifest() != result.hasRetainedManifest() || (request.hasRetainedManifest()
                     && (!request.getRetainedManifest().equals(result.getRetainedManifest())
                     || !request.getAcceptedSnapshot().equals(result.getAcceptedSnapshot())
@@ -127,5 +137,34 @@ public final class NativeRetainedManifestScan {
         } catch (InvalidProtocolBufferException malformed) {
             throw new IllegalArgumentException("Native manifest discovery response is malformed", malformed);
         }
+    }
+
+    /** Validates and returns only the official fields from a joined, exact original response. */
+    @org.pangrova.common.api.annotation.Internal
+    public static List<NativeDatasetOriginalField> originalFields(DatasetScanPartitionsRequest request,
+            RuntimeCommandResponse response) {
+        requireResult(request, response);
+        try {
+            return originalFields(request, response.getPayload().unpack(DatasetScanPartitionsResult.class));
+        } catch (InvalidProtocolBufferException malformed) {
+            throw new IllegalArgumentException("Native original field response is malformed", malformed);
+        }
+    }
+
+    private static List<NativeDatasetOriginalField> originalFields(DatasetScanPartitionsRequest request,
+            DatasetScanPartitionsResult result) {
+        int count = result.getOriginalFieldsCount();
+        if (request.getIncludeOriginalFields() ? count == 0 || count > 256 : count != 0) {
+            throw new IllegalArgumentException("Original field roster differs from its bounded request");
+        }
+        var ids = new HashSet<Integer>();
+        var names = new HashSet<String>();
+        return result.getOriginalFieldsList().stream().map(field -> {
+            if (!field.hasFieldId() || !field.getUnknownFields().asMap().isEmpty()
+                    || !ids.add(field.getFieldId()) || !names.add(field.getName())) {
+                throw new IllegalArgumentException("Original dataset field is absent or duplicated");
+            }
+            return new NativeDatasetOriginalField(field.getFieldId(), field.getName());
+        }).toList();
     }
 }

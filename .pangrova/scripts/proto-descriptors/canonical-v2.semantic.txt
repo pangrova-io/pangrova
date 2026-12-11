@@ -5058,6 +5058,7 @@ file {
     field { name: "retained_manifest" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "retainedManifest" }
     field { name: "metadata_budget_bytes" number: 12 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "metadataBudgetBytes" }
     field { name: "original_oss_blob_owner" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceOssBlobManifestOwner" json_name: "originalOssBlobOwner" }
+    field { name: "include_original_fields" number: 14 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "includeOriginalFields" }
   }
   message_type {
     name: "DatasetScanPartitionsResult"
@@ -5071,7 +5072,14 @@ file {
     field { name: "accepted_snapshot" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.AcceptedSourceSnapshotRef" json_name: "acceptedSnapshot" }
     field { name: "retained_manifest" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "retainedManifest" }
     field { name: "retained_metadata_read_bytes" number: 10 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "retainedMetadataReadBytes" proto3_optional: true }
+    field { name: "original_fields" number: 11 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceOriginalSourceField" json_name: "originalFields" }
     oneof_decl { name: "_retained_metadata_read_bytes" }
+  }
+  message_type {
+    name: "LanceOriginalSourceField"
+    field { name: "field_id" number: 1 label: LABEL_OPTIONAL type: TYPE_INT32 oneof_index: 0 json_name: "fieldId" proto3_optional: true }
+    field { name: "name" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "name" }
+    oneof_decl { name: "_field_id" }
   }
   message_type {
     name: "DatasetPlanPartitionReadRequest"

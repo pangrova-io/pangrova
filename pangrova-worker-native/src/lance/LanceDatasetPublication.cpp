@@ -667,6 +667,10 @@ proto::DatasetScanPartitionsResult LanceDatasetPublication::scanPartitions(
       (retained ? request.metadata_budget_bytes() > 0 && request.metadata_budget_bytes() <= 8 * 1024 * 1024
                 : request.metadata_budget_bytes() == 0),
       "Retained partition listing requires its original manifest receipt and bounded grant");
+  require(!request.include_original_fields() || (retained && accepted.dataset_uri().starts_with("s3://")
+        && !request.has_original_oss_blob_owner() && request.page_size() == 1
+        && !request.has_cursor() && request.after_partition_id() == 0),
+        "Original field observation requires its retained first S3 manifest page");
   if (retained) {
     const auto& receipt = request.retained_manifest();
     require(receipt.relative_path() == accepted.manifest_relative_path() &&
@@ -721,6 +725,16 @@ proto::DatasetScanPartitionsResult LanceDatasetPublication::scanPartitions(
     throw std::runtime_error("Dataset partition result violates the bounded manifest contract");
   }
   validateKnownFields(result);
+  require(request.include_original_fields() ? result.original_fields_size() > 0 &&
+            result.original_fields_size() <= 256 : result.original_fields_size() == 0,
+        "Original field observation differs from its bounded request");
+  std::unordered_set<int32_t> fieldIds;
+  std::unordered_set<std::string> fieldNames;
+  for (const auto& field : result.original_fields()) {
+    require(field.has_field_id() && field.field_id() >= 0 && text(field.name(), 1024)
+        && fieldIds.insert(field.field_id()).second && fieldNames.insert(field.name()).second,
+        "Original manifest field identity is invalid or duplicated");
+  }
   const bool visibility = result.partitions_size() != 0 && result.partitions(0).has_visible_rows();
   for (const auto& part : result.partitions()) {
     require(part.has_visible_rows() == visibility &&

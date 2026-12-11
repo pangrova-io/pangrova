@@ -19,6 +19,11 @@ import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
+import org.pangrova.coordinator.ai.embedding.GeneratedValueRetainedSource;
+import org.pangrova.coordinator.metadata.RetainedCatalogDeployment;
+import org.pangrova.coordinator.query.session.SessionContextConverter;
+import org.pangrova.generation.api.dependency.GenerationDependencySet.NativeSourceIdentity;
+import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -30,17 +35,27 @@ import java.util.stream.Collectors;
 /** Binds protected query reads to generated values of their exact SDK declaration and source snapshot. */
 public final class GeneratedValueReadResolver {
     private final GeneratedValueGenerationBindingResolver artifacts;
+    private final Optional<CatalogRegistry> catalogs;
 
     /** Uses the same immutable publication store and task-local generic artifact reader as other capabilities. */
     public GeneratedValueReadResolver(GenerationJobStore builds,
                                        GeneratedValueBuildMetadataStore metadata) {
         this.artifacts = new GeneratedValueGenerationBindingResolver(metadata, builds);
+        this.catalogs = Optional.empty();
     }
 
     /** Actual protected query read uses the original independent source snapshot validator. */
     public GeneratedValueReadResolver(GenerationJobStore builds, GeneratedValueBuildMetadataStore metadata,
             java.util.function.Consumer<org.pangrova.generation.api.job.GenerationJob> sourceValidator) {
+        this(builds, metadata, sourceValidator, null);
+    }
+
+    /** Original query-bound format observations use the actor's existing lifecycle and deployment. */
+    public GeneratedValueReadResolver(GenerationJobStore builds, GeneratedValueBuildMetadataStore metadata,
+            java.util.function.Consumer<org.pangrova.generation.api.job.GenerationJob> sourceValidator,
+            CatalogRegistry catalogs) {
         this.artifacts = new GeneratedValueGenerationBindingResolver(metadata, builds, sourceValidator);
+        this.catalogs = Optional.ofNullable(catalogs);
     }
 
     /** Resolves unsigned read-local templates; Native consumes objects only after exact task partitioning. */
@@ -122,13 +137,39 @@ public final class GeneratedValueReadResolver {
             var publication = new PublicationRead(source.table, definition.getTargetColumn(), source.snapshot);
             var template = publications.computeIfAbsent(publication, key -> {
                 var resolved = artifacts.resolveRetainedTemplate(actor.tenantId(), key.table().toString(),
-                        key.column(), key.snapshot(), source.splits, source.selected, actor.queryId());
+                        key.column(), key.snapshot(), source.splits, () -> sourceProof(actor, source),
+                        actor.queryId());
                 resolved.ifPresent(source::requirePublishedDeclaration);
                 return resolved;
             });
             template.ifPresent(resolved -> overlays.add(new GeneratedValuesOverlayPlanBinder.ReadOverlay(
                     ordinal, site.read().getNamedTable().getNamesList(),
                     definition.getTargetColumn(), resolved.bind(node))));
+        }
+    }
+
+    private NativeSourceIdentity sourceProof(QuerySession actor, ReadSource source) {
+        var selected = source.selected;
+        if (selected.physicalOwner().isPresent() && selected.schemaIdentity().isPresent()) {
+            return new NativeSourceIdentity(selected.sourceIdentity(),
+                    selected.physicalOwner().orElseThrow().identity());
+        }
+        var registry = catalogs.orElseThrow(() ->
+                new IllegalStateException("Generated read has no selected physical source owner"));
+        var authority = actor.queryAuthority().orElseThrow();
+        try (var operation = authority.enterOperation()) {
+            var deployment = RetainedCatalogDeployment.open(registry, source.table.catalog(), actor.tenantId());
+            if (source.splits.stream().anyMatch(split -> !split.hasCatalog()
+                    || !org.pangrova.common.crypto.Sha256Digests.equalSha256(deployment.fingerprint(),
+                            org.pangrova.common.crypto.Sha256Digests.sha256Hex(split.getCatalog().toByteArray())))) {
+                throw new IllegalStateException("Generated read differs from its selected deployment");
+            }
+            var session = SessionContextConverter.toConnectorSession(
+                    actor, source.table.catalog(), source.table.schema());
+            var metadata = deployment.queryCatalog(session).metadata();
+            var proof = GeneratedValueRetainedSource.observe(session, metadata, selected);
+            deployment.verifyCurrent();
+            return new NativeSourceIdentity(selected.sourceIdentity(), proof.evidence().owner().identity());
         }
     }
 

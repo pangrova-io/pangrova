@@ -3,6 +3,7 @@ package org.pangrova.server.coordinator.bootstrap;
 import org.pangrova.coordinator.ai.embedding.SynchronousGeneratedWritePolicy;
 import org.pangrova.coordinator.feature.DatasetPhysicalServingPolicy;
 import org.pangrova.coordinator.feature.TrainingDatasetReadService.HistoryReadRole;
+import org.pangrova.protocol.catalog.LanceGeneratedSourceQualification;
 
 import java.util.Objects;
 import java.util.Optional;
@@ -11,12 +12,31 @@ import java.util.Optional;
 record CoordinatorQueryReleasePolicies(Optional<SynchronousGeneratedWritePolicy> synchronousGeneratedWrites,
         Optional<DatasetPhysicalServingPolicy> datasetPhysicalServing,
         Optional<HistoryReadRole> retainedRealtimeHistory,
-        TrustedRealtimeEventRelease.Roles realtimeEvents) {
+        TrustedRealtimeEventRelease.Roles realtimeEvents, Optional<GeneratedSourceRole> generatedSource) {
     CoordinatorQueryReleasePolicies {
         Objects.requireNonNull(synchronousGeneratedWrites);
         Objects.requireNonNull(datasetPhysicalServing);
         Objects.requireNonNull(retainedRealtimeHistory);
         Objects.requireNonNull(realtimeEvents);
+        Objects.requireNonNull(generatedSource);
+    }
+
+    CoordinatorQueryReleasePolicies(Optional<SynchronousGeneratedWritePolicy> synchronousGeneratedWrites,
+            Optional<DatasetPhysicalServingPolicy> datasetPhysicalServing,
+            Optional<HistoryReadRole> retainedRealtimeHistory, TrustedRealtimeEventRelease.Roles realtimeEvents) {
+        this(synchronousGeneratedWrites, datasetPhysicalServing, retainedRealtimeHistory, realtimeEvents,
+                Optional.empty());
+    }
+
+    /** Keeps separately observed startup artifact identity and signed original role provenance. */
+    record GeneratedSourceRole(String observedCoordinatorSha256, LanceGeneratedSourceQualification qualification) {
+        GeneratedSourceRole {
+            Objects.requireNonNull(qualification).requireCoordinator(observedCoordinatorSha256);
+        }
+
+        void install(NativeDatasetControlBootstrap controls) {
+            controls.installGeneratedSource(observedCoordinatorSha256, qualification);
+        }
     }
 
     CoordinatorQueryReleasePolicies(Optional<SynchronousGeneratedWritePolicy> synchronousGeneratedWrites,

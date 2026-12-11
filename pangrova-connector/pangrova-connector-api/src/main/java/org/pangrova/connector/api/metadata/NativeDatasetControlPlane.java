@@ -56,6 +56,12 @@ public interface NativeDatasetControlPlane {
         return schemaFingerprint(session, columns);
     }
 
+    /** Qualified original retained manifest field identities for generated values only. */
+    default java.util.Optional<List<NativeDatasetOriginalField>> generatedValueSourceFields(
+            ConnectorSession session, AcceptedSourceSnapshot snapshot, SplitPlanningBudget budget) {
+        return java.util.Optional.empty();
+    }
+
     /**
      * Private schema-only observation of the same Native input used by the physical fingerprint.
      * The caller must retain its exact table declaration. This grants no managed-media write.

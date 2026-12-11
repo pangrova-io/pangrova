@@ -78,7 +78,8 @@ final class QueryMaterializationFactory {
     }
 
     org.pangrova.coordinator.generation.read.GeneratedValueReadResolver createGeneratedValueReads(
-            java.util.function.Consumer<org.pangrova.generation.api.job.GenerationJob> sourceValidator) {
+            java.util.function.Consumer<org.pangrova.generation.api.job.GenerationJob> sourceValidator,
+            CatalogRegistry catalog) {
         if (dependencies.artifactBuildStore() == null) {
             return null;
         }
@@ -86,7 +87,7 @@ final class QueryMaterializationFactory {
                 "Published generation reads require their configured persistence provider");
         return new org.pangrova.coordinator.generation.read.GeneratedValueReadResolver(
                 dependencies.artifactBuildStore(),
-                artifactStores.generatedPublications(dependencies.metadataDataSource()), sourceValidator);
+                artifactStores.generatedPublications(dependencies.metadataDataSource()), sourceValidator, catalog);
     }
 
     Function<FeatureSourceCompiler, FeatureViewStatementService> createFeatureView(CatalogRegistry catalog) {

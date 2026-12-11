@@ -3,6 +3,7 @@ package org.pangrova.coordinator.generation.read;
 import org.pangrova.generation.publication.enums.GenerationSourceCoverage;
 import org.pangrova.generation.publication.read.PublishedGenerationBindingResolver;
 import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
+import org.pangrova.generation.api.dependency.GenerationDependencySet.NativeSourceIdentity;
 import org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueBuildMetadataStore;
 import org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueGenerationReference;
 import org.pangrova.protocol.capability.BuiltInCapabilityCatalog;
@@ -19,6 +20,7 @@ import org.pangrova.security.api.authorization.DeferredAuthorizationScope.Defini
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Supplier;
 
 import static org.pangrova.common.validation.Preconditions.requireText;
 
@@ -70,15 +72,21 @@ public final class GeneratedValueGenerationBindingResolver {
     public Optional<ResolvedRead> resolveRetainedTemplate(String tenantId, String sourceId, String targetColumn,
             String sourceSnapshot, List<DataSplit> splits,
             org.pangrova.connector.api.metadata.table.ConnectorReadSelection selected, String executionId) {
+        return resolveRetainedTemplate(tenantId, sourceId, targetColumn, sourceSnapshot, splits, () -> {
+            var physicalOwner = selected.physicalOwner().orElseThrow(() ->
+                    new IllegalStateException("Generated read has no selected physical source owner"));
+            return new NativeSourceIdentity(
+                    selected.sourceIdentity(), physicalOwner.identity());
+        }, executionId);
+    }
+
+    /** A format's extra proof is observed only for an existing immutable generated publication. */
+    Optional<ResolvedRead> resolveRetainedTemplate(String tenantId, String sourceId, String targetColumn,
+            String sourceSnapshot, List<DataSplit> splits,
+            Supplier<NativeSourceIdentity> sourceEvidence, String executionId) {
         var reference = metadataStore.findGeneration(requireText(tenantId, "tenantId"),
                 sourceId, targetColumn, sourceSnapshot).orElse(null);
         if (reference == null) return Optional.empty();
-        var physicalOwner = selected.physicalOwner().orElseThrow(() ->
-                new IllegalStateException("Generated read has no selected physical source owner"));
-        var proof = new org.pangrova.generation.api.dependency.GenerationDependencySet.NativeSourceIdentity(
-                selected.sourceIdentity(), physicalOwner.identity());
-        var expected = org.pangrova.generation.api.dependency.GenerationDependencySet.nativeSourceSnapshot(
-                sourceId, sourceSnapshot, proof);
         if (splits.isEmpty() || splits.stream().anyMatch(split -> !split.hasCatalog())) {
             throw new IllegalStateException("Generated retained read has no exact source catalog deployment");
         }
@@ -86,6 +94,8 @@ public final class GeneratedValueGenerationBindingResolver {
         if (splits.stream().anyMatch(split -> !catalog.equals(split.getCatalog()))) {
             throw new IllegalStateException("Generated retained read spans different source deployments");
         }
+        var expected = org.pangrova.generation.api.dependency.GenerationDependencySet.nativeSourceSnapshot(
+                sourceId, sourceSnapshot, sourceEvidence.get());
         String deploymentSha256 = org.pangrova.common.crypto.Sha256Digests.sha256Hex(catalog.toByteArray());
         return resolve(reference, tenantId, sourceId, targetColumn, sourceSnapshot, splits, Optional.of(expected),
                 deploymentSha256, executionId);

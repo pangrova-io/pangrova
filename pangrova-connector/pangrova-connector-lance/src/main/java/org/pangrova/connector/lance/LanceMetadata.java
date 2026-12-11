@@ -282,6 +282,20 @@ public final class LanceMetadata implements ConnectorMetadata,
         return Optional.of(new OriginalRetainedMediaSelection(selected, original.reference()));
     }
 
+    @Override
+    public Optional<org.pangrova.connector.api.metadata.table.GeneratedValueReadEvidence> generatedValueReadEvidence(
+            ConnectorSession session, ConnectorReadSelection selected) {
+        if (controlPlane.isEmpty() || selected.state() != ReadSnapshotState.SNAPSHOT) return Optional.empty();
+        var observed = snapshots.selectData(session, requireTable(session, selected.handle()));
+        LanceReadSelection.requireSame(observed, selected);
+        var publication = observed.publication().orElseThrow();
+        if (!publication.datasetUri().startsWith("s3://")
+                || publication.exactRevisionScopeSha256().isEmpty()) return Optional.empty();
+        return controlPlane.orElseThrow().generatedValueSourceFields(session, publication,
+                org.pangrova.connector.api.metadata.SplitPlanningBudget.standard())
+                .map(fields -> LanceGeneratedSourceEvidence.capture(observed, selected, fields));
+    }
+
     @Override public void validateReadBinding(ConnectorSession session, ConnectorReadSelection binding) {
         LanceReadSelection.requireSame(snapshots.selectData(session, requireTable(session, binding.handle())), binding);
     }

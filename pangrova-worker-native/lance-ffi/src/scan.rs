@@ -71,6 +71,11 @@ pub(crate) async fn enumerate(storage: &StorageContext, bytes: &[u8]) -> Result<
         return Err("Dataset scan differs from its accepted identity, deployment or schema".into());
     }
     let remaining = remaining_commit_time(request.deadline_epoch_ms)?;
+    if request.include_original_fields && (reference.exact_revision_scope_sha256.is_empty()
+        || !request.dataset_uri.starts_with("s3://") || request.page_size != 1
+        || request.has_cursor || request.after_partition_id != 0) {
+        return Err("Original field observation requires the retained first S3 manifest page".into());
+    }
     if !reference.exact_revision_scope_sha256.is_empty() {
         if request.retained_manifest.is_none() || !(1..=8 * 1024 * 1024).contains(&request.metadata_budget_bytes)
             || (!request.has_cursor && request.after_partition_id != 0) {
@@ -100,14 +105,20 @@ async fn enumerate_retained(storage: &StorageContext, request: &Request) -> Resu
     let source = joined_source(storage, reference, request.deadline_epoch_ms, request.metadata_budget_bytes, task.clone())?;
     let result = async {
         let input = manifest_input(&source, reference, receipt).await?;
-        SnapshotReadSession::retained_partition_page(input, request.has_cursor.then_some(request.after_partition_id),
-            request.page_size as usize, request.metadata_budget_bytes).await.map_err(|error| error.to_string())
+        if request.include_original_fields {
+            SnapshotReadSession::retained_partition_page_with_fields(input, request.metadata_budget_bytes)
+                .await.map_err(|error| error.to_string())
+        } else {
+            SnapshotReadSession::retained_partition_page(input, request.has_cursor.then_some(request.after_partition_id),
+                request.page_size as usize, request.metadata_budget_bytes).await
+                .map(|page| (page, Vec::new())).map_err(|error| error.to_string())
+        }
     }.await;
     // Never drop a timed-out future around this owner. Join entered provider
     // calls before returning metadata, even on a failed/expired request.
     task.close().await.map_err(|error| error.to_string())?;
     remaining_commit_time(request.deadline_epoch_ms)?;
-    let page = result?;
+    let (page, original_fields) = result?;
     let consumed = request.metadata_budget_bytes.checked_sub(source.remaining_read_bytes())
         .filter(|bytes| *bytes >= reference.size_bytes)
         .ok_or("Joined retained manifest read did not account for its complete original bytes")?;
@@ -124,6 +135,10 @@ async fn enumerate_retained(storage: &StorageContext, request: &Request) -> Resu
         has_more: page.next_partition_id.is_some(), next_partition_id: page.next_partition_id.unwrap_or(0),
         accepted_snapshot: Some(reference.clone()), retained_manifest: Some(receipt.clone()),
         retained_metadata_read_bytes: Some(consumed),
+        original_fields: original_fields.into_iter().map(|field|
+            crate::canonical::pangrova::protocol::v2::LanceOriginalSourceField {
+                field_id: Some(field.field_id), name: field.name,
+            }).collect(),
     }.encode_to_vec())
 }
 
@@ -187,6 +202,7 @@ async fn enumerate_page(storage: &StorageContext, request: Request) -> Result<Ve
         accepted_snapshot: Some(reference.clone()),
         retained_manifest: None,
         retained_metadata_read_bytes: None,
+        original_fields: Vec::new(),
     }
     .encode_to_vec())
 }

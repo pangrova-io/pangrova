@@ -153,6 +153,19 @@ public interface ConnectorMetadata
     }
 
     /**
+     * Exact generated-value provenance of an already admitted selection. Existing
+     * format-proven schema/owner evidence is reusable without another source
+     * lookup; a qualified format may observe additional physical metadata
+     * separately from its original declaration.
+     */
+    default Optional<org.pangrova.connector.api.metadata.table.GeneratedValueReadEvidence> generatedValueReadEvidence(
+            ConnectorSession session, ConnectorReadSelection selected) {
+        return selected.schemaIdentity().flatMap(schema -> selected.physicalOwner().map(owner ->
+                new org.pangrova.connector.api.metadata.table.GeneratedValueReadEvidence(schema, owner)
+                        .requireSelection(selected)));
+    }
+
+    /**
      * Validates the selected source before enumerating splits, including an empty view.
      * The default has no snapshot evidence to validate; native readability remains
      * the connector's split-manager capability, not an inference from statistics.

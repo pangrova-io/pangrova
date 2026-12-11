@@ -85,6 +85,18 @@ class NativeLanceBlobCodecTest {
                 RuntimeCommandResponse.newBuilder().setSuccess(true)
                         .setPayload(com.google.protobuf.Any.pack(discovered)).build()))
                 .isEqualTo(2 * snapshot.manifestSize());
+        var originalFields = discovery.toBuilder().setIncludeOriginalFields(true).build();
+        NativeRetainedManifestScan.requireMode(originalFields, snapshot);
+        var fieldResponse = discovered.toBuilder()
+                .addOriginalFields(org.pangrova.protocol.v2.LanceOriginalSourceField.newBuilder()
+                        .setFieldId(0).setName("id"))
+                .addOriginalFields(org.pangrova.protocol.v2.LanceOriginalSourceField.newBuilder()
+                        .setFieldId(42).setName("payload")).build();
+        assertThat(NativeRetainedManifestScan.originalFields(originalFields,
+                RuntimeCommandResponse.newBuilder().setSuccess(true)
+                        .setPayload(com.google.protobuf.Any.pack(fieldResponse)).build()))
+                .containsExactly(new org.pangrova.connector.api.metadata.NativeDatasetOriginalField(0, "id"),
+                        new org.pangrova.connector.api.metadata.NativeDatasetOriginalField(42, "payload"));
         var noObjects = new NativeDatasetReadReceiptPort.Requirements(SourceRetentionIdentity.from(snapshot),
                 4, 3, List.of());
         var historical = NativeDatasetReadReceiptCodec.bind(bare, new NativeDatasetReadReceiptPort.Hydrated(

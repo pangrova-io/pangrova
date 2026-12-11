@@ -96,6 +96,8 @@ import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
 import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
+import org.pangrova.connector.api.metadata.NativeDatasetOriginalField;
+import org.pangrova.protocol.catalog.LanceGeneratedSourceQualification;
 import org.pangrova.connector.api.metadata.ExternalSourceRegistrationService;
 import org.pangrova.connector.api.metadata.SplitPlanningBudget;
 import org.pangrova.connector.api.exception.ConnectorException;
@@ -147,15 +149,28 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         private final Supplier<WriteCommitJournal> journal;
         private final Supplier<WriteCommitFencer> fencer;
         private final LongSupplier controlEpoch;
+        private final Supplier<Optional<LanceGeneratedSourceQualification>> generatedSourceQualification;
         private final OriginalRetainedMediaHolds originalMediaHolds = new OriginalRetainedMediaHolds();
 
         /** One shared process owner for controls obtained from separate catalog ports. */
         public Dependencies(Supplier<List<WorkerInfo>> workers, Supplier<WriteCommitJournal> journal,
                 Supplier<WriteCommitFencer> fencer, LongSupplier controlEpoch) {
+            this(workers, journal, fencer, controlEpoch, Optional::empty);
+        }
+
+        /** Separate read-only generated-source release, absent from ordinary startup. */
+        public Dependencies(Supplier<List<WorkerInfo>> workers, Supplier<WriteCommitJournal> journal,
+                Supplier<WriteCommitFencer> fencer, LongSupplier controlEpoch,
+                Supplier<Optional<LanceGeneratedSourceQualification>> generatedSourceQualification) {
             this.workers = Objects.requireNonNull(workers);
             this.journal = Objects.requireNonNull(journal);
             this.fencer = Objects.requireNonNull(fencer);
             this.controlEpoch = Objects.requireNonNull(controlEpoch);
+            this.generatedSourceQualification = Objects.requireNonNull(generatedSourceQualification);
+        }
+
+        private Optional<LanceGeneratedSourceQualification> currentGeneratedSourceQualification() {
+            return Objects.requireNonNull(generatedSourceQualification.get());
         }
 
         public Supplier<List<WorkerInfo>> workers() { return workers; }
@@ -759,6 +774,48 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     public org.pangrova.connector.api.metadata.NativeDatasetScanPage scanPartitions(
             ConnectorSession session, AcceptedSourceSnapshot snapshot,
             java.util.OptionalLong afterPartitionId, int pageSize, SplitPlanningBudget budget) {
+        return scan(session, snapshot, afterPartitionId, pageSize, budget, Optional.empty()).page();
+    }
+
+    @Override
+    public Optional<List<NativeDatasetOriginalField>> generatedValueSourceFields(
+            ConnectorSession session, AcceptedSourceSnapshot snapshot, SplitPlanningBudget budget) {
+        var release = dependencies.currentGeneratedSourceQualification();
+        if (release.isEmpty() || !snapshot.datasetUri().startsWith("s3://")
+                || snapshot.exactRevisionScopeSha256().isEmpty()) return Optional.empty();
+        var proof = release.orElseThrow();
+        var authority = session.getQueryAuthority().orElseThrow();
+        try (var operation = authority.enterOperation()) {
+            var worker = dependencies.workers().get().stream()
+                    .filter(candidate -> candidate.healthState() == HealthState.ACTIVE
+                            && candidate.workerExecutionIdentity() != null
+                            && proof.supportsInventory(candidate.capabilityInventory()))
+                    .min(Comparator.comparingInt(WorkerInfo::inFlightTaskCount).thenComparing(WorkerInfo::workerId))
+                    .orElseThrow(NativeDatasetWorkerUnavailableException::new);
+            var observed = scan(session, snapshot, OptionalLong.empty(), 1, budget, Optional.of(worker));
+            if (!dependencies.currentGeneratedSourceQualification().filter(proof::equals).isPresent()
+                    || dependencies.workers().get().stream().noneMatch(current ->
+                            current.healthState() == HealthState.ACTIVE
+                            && worker.workerId().equals(current.workerId())
+                            && worker.workerExecutionIdentity().equals(current.workerExecutionIdentity())
+                            && worker.host().equals(current.host()) && worker.httpPort() == current.httpPort()
+                            && proof.supportsInventory(current.capabilityInventory()))) {
+                throw new IllegalStateException("Generated-source Worker release changed during observation");
+            }
+            return Optional.of(observed.fields());
+        }
+    }
+
+    private record ScanObservation(org.pangrova.connector.api.metadata.NativeDatasetScanPage page,
+            List<NativeDatasetOriginalField> fields) {
+        ScanObservation {
+            fields = List.copyOf(fields);
+        }
+    }
+
+    private ScanObservation scan(ConnectorSession session, AcceptedSourceSnapshot snapshot,
+            java.util.OptionalLong afterPartitionId, int pageSize, SplitPlanningBudget budget,
+            Optional<WorkerInfo> originalFieldObserver) {
         long version = snapshot.version();
         byte[] schemaFingerprint = snapshot.schemaSha256();
         if (!security(session).getTenantId().equals(snapshot.tenant())) {
@@ -775,15 +832,16 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                         .setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
                         .setDigest(ByteString.copyFrom(schemaFingerprint)))
                 .setAcceptedSnapshot(org.pangrova.protocol.source.SourceSnapshotCodec.encode(snapshot, binding))
-                .setPageSize(pageSize).setHasCursor(afterPartitionId.isPresent());
+                .setPageSize(pageSize).setHasCursor(afterPartitionId.isPresent())
+                .setIncludeOriginalFields(originalFieldObserver.isPresent());
         afterPartitionId.ifPresent(request::setAfterPartitionId);
-        return executeScan(snapshot, afterPartitionId, pageSize, budget, binding, request);
+        return executeScan(snapshot, afterPartitionId, pageSize, budget, binding, request, originalFieldObserver);
     }
 
-    private org.pangrova.connector.api.metadata.NativeDatasetScanPage executeScan(
+    private ScanObservation executeScan(
             AcceptedSourceSnapshot snapshot, java.util.OptionalLong afterPartitionId,
             int pageSize, SplitPlanningBudget budget, CatalogExecutionBinding binding,
-            DatasetScanPartitionsRequest.Builder request) {
+            DatasetScanPartitionsRequest.Builder request, Optional<WorkerInfo> originalFieldObserver) {
         int grant = 0;
         boolean entered = false;
         try {
@@ -803,17 +861,20 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             long deadline = scanDeadline(budget);
             var scan = request.setDeadlineEpochMs(deadline).build();
             var command = command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_DATASET_SCAN_PARTITIONS, scan);
-            var worker = endpoint();
+            var worker = originalFieldObserver.map(WorkerNativeDatasetControl::workerEndpoint)
+                    .orElseGet(this::endpoint);
             budget.check(0);
             entered = true;
             var response = client.call(worker, command, deadline);
             long consumed = NativeRetainedManifestScan.requireResult(scan, response);
             var page = NativeDatasetScanPages.decode(response, binding, snapshot, afterPartitionId, pageSize);
+            var fields = scan.getIncludeOriginalFields()
+                    ? NativeRetainedManifestScan.originalFields(scan, response) : List.<NativeDatasetOriginalField>of();
             // Only a complete, original joined response can return unused
             // physical read credit. Failed or uncertain calls retain their grant.
             if (grant != 0) budget.encodedMetadata().refund(Math.toIntExact(grant - consumed));
             budget.check(0);
-            return page;
+            return new ScanObservation(page, fields);
         } finally {
             if (!entered && grant != 0) budget.encodedMetadata().refund(grant);
         }

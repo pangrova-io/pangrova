@@ -164,7 +164,8 @@ public final class CoordinatorBootstrap {
         if ((releasePolicies.synchronousGeneratedWrites().isPresent()
                 || releasePolicies.datasetPhysicalServing().isPresent()
                 || releasePolicies.retainedRealtimeHistory().isPresent()
-                || releasePolicies.realtimeEvents().present()) && !config.role().isQuery()) {
+                || releasePolicies.realtimeEvents().present()
+                || releasePolicies.generatedSource().isPresent()) && !config.role().isQuery()) {
             throw new IllegalArgumentException("Qualified query releases require the query owner");
         }
         if ((ordinaryWrites != null || icebergWrites != null) && !config.role().isQuery()) {
@@ -460,6 +461,9 @@ public final class CoordinatorBootstrap {
             if (releasePolicies.realtimeEvents().present()) {
                 throw new IllegalStateException("Qualified realtime event roles require the durable metadata owner");
             }
+            if (releasePolicies.generatedSource().isPresent()) {
+                throw new IllegalStateException("Qualified generated source requires the durable metadata owner");
+            }
             LOG.info("event=phase_skipped phase=metadata reason=not_configured");
             return;
         }
@@ -487,6 +491,7 @@ public final class CoordinatorBootstrap {
                     new PaimonMowPlacement(compactionDeployment == null ? java.util.List.of()
                             : compactionDeployment.paimonMow()).catalogPolicy());
             releasePolicies.realtimeEvents().install(nativeDatasetControl);
+            releasePolicies.generatedSource().ifPresent(role -> role.install(nativeDatasetControl));
             nativeReadReceiptPorts.bind(nativeDatasetControl::receiptPortForCatalog);
             connectorHandleFactory = new PluginConnectorHandleFactory(
                     cl, secretResolver, nativeDatasetControl::forCatalog, nativeDatasetControl::sourceForCatalog,

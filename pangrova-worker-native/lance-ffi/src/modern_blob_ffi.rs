@@ -1157,6 +1157,7 @@ pub unsafe extern "C" fn lance_ffi_scan_oss_blob_manifest_from_joined(
         let original = request.original_oss_blob_owner.as_ref().ok_or("Missing original OSS held-media read owner")?;
         require_native_oss_target(original.target.as_ref())?;
         if original.execution_id.is_empty() || original.control_epoch == 0 || original.execution_owner.is_none()
+            || request.include_original_fields
             || request.page_size != 1 || (!request.has_cursor && request.after_partition_id != 0)
             || request.metadata_budget_bytes == 0 || request.metadata_budget_bytes > 8 * 1024 * 1024
             || owner.is_null() {
@@ -1198,7 +1199,7 @@ pub unsafe extern "C" fn lance_ffi_scan_oss_blob_manifest_from_joined(
                     total_partitions: page.total_partitions as u64, partitions,
                     has_more: page.next_partition_id.is_some(), next_partition_id: page.next_partition_id.unwrap_or(0),
                     accepted_snapshot: Some(accepted.clone()), retained_manifest: Some(manifest.clone()),
-                    retained_metadata_read_bytes: None,
+                    retained_metadata_read_bytes: None, original_fields: Vec::new(),
                 }.encode_to_vec())
             }.await;
             task.close().await.map_err(|error| error.to_string())?;
