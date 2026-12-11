@@ -127,8 +127,8 @@ pub(crate) async fn read_original_ordinary_base(
 /// not a latest lookup. This is only SDK input metadata, not an authority.
 #[cfg(feature = "official-candidate")]
 pub(crate) struct OriginalInitialWinner {
-    // Exactly one original DATA receipt for positive rows; none for an empty winner.
-    pub(crate) data: Option<(crate::exact_object::ExactObject, [u8; 32])>,
+    // Original consecutive DATA receipts in task ordinal order; empty has none.
+    pub(crate) data: Vec<(crate::exact_object::ExactObject, [u8; 32])>,
     pub(crate) transaction: crate::exact_object::ExactObject,
     pub(crate) transaction_sha256: [u8; 32],
     pub(crate) expected_uuid: Uuid,
@@ -168,9 +168,10 @@ async fn read_original_transaction(winner: &OriginalInitialWinner, max_bytes: u6
 #[cfg(feature = "official-candidate")]
 async fn require_original_initial_data(
     root: &object_store::path::Path,
-    winner: &OriginalInitialWinner,
+    original: &(crate::exact_object::ExactObject, [u8; 32]),
     schema: &lance_core::datatypes::Schema,
     fragment: &lance_table::format::Fragment,
+    rows: u64,
     schema_fence: [u8; 32],
     metadata_budget: u64,
 ) -> Result<()> {
@@ -178,10 +179,9 @@ async fn require_original_initial_data(
     use lance_file::{version::ConcreteFileVersion, versions};
     use lance_table::format::{DataFile, Fragment};
     use sha2::{Digest, Sha256};
-    let (data, data_sha256) = winner.data.as_ref()
-        .ok_or_else(|| invalid("Nonempty ordinary winner requires its original DATA receipt"))?;
+    let (data, data_sha256) = original;
     let size = data.size();
-    if size == 0 || size > 64 * 1024 * 1024 || winner.rows == 0 || fragment.files.len() != 1 {
+    if size == 0 || size > 64 * 1024 * 1024 || rows == 0 || fragment.files.len() != 1 {
         return Err(invalid("Original initial DATA extent is missing or exceeds its grant"));
     }
     let name = object_store::path::Path::parse(&fragment.files[0].path)?;
@@ -192,11 +192,11 @@ async fn require_original_initial_data(
         return Err(invalid("Original initial transaction does not reference its elected DATA object"));
     }
     let reader = crate::physical_file::open_exact_file(data.clone(), ConcreteFileVersion::V2_0,
-        winner.rows, Some(schema_fence), metadata_budget).await?;
+        rows, Some(schema_fence), metadata_budget).await?;
     if reader.schema().fields != schema.fields || reader.schema().metadata != schema.metadata {
         return Err(invalid("Original initial schema differs from the exact SDK DATA"));
     }
-    let rows = usize::try_from(winner.rows)
+    let rows = usize::try_from(rows)
         .map_err(|_| invalid("Original initial row count exceeds the SDK domain"))?;
     let bytes = std::num::NonZeroU64::new(size).ok_or_else(|| invalid("Missing initial DATA size"))?;
     let (fields, columns) = versions::data_file_columns(ConcreteFileVersion::V2_0, schema);
@@ -216,6 +216,24 @@ async fn require_original_initial_data(
     if <[u8; 32]>::from(digest.finalize()) != *data_sha256 {
         return Err(invalid("Original initial DATA differs from its retained content digest"));
     }
+    Ok(())
+}
+
+#[cfg(feature = "official-candidate")]
+async fn require_original_winner_data(root: &object_store::path::Path, winner: &OriginalInitialWinner,
+        schema: &lance_core::datatypes::Schema, fragments: &[lance_table::format::Fragment],
+        schema_fence: [u8; 32], metadata_budget: u64) -> Result<()> {
+    if fragments.len() != winner.data.len() || winner.data.len() > 256
+        || fragments.is_empty() != (winner.rows == 0) {
+        return Err(invalid("Original transaction files differ from their ordered durable DATA receipts"));
+    }
+    let mut total = 0u64;
+    for (data, fragment) in winner.data.iter().zip(fragments) {
+        let rows = fragment.physical_rows.ok_or_else(|| invalid("Original DATA has no SDK row extent"))? as u64;
+        require_original_initial_data(root, data, schema, fragment, rows, schema_fence, metadata_budget).await?;
+        total = total.checked_add(rows).ok_or_else(|| invalid("Original file row total overflow"))?;
+    }
+    if total != winner.rows { return Err(invalid("Original DATA row total differs from its elected task")); }
     Ok(())
 }
 
@@ -257,19 +275,13 @@ pub(crate) async fn prepare_initial_from_original_winners(
             if crate::physical_file::legacy_digest(&arrow)? != schema_fence {
                 return Err(invalid("Original empty winner schema fence differs"));
             }
-            if winner.data.is_some() || !original_files.is_empty() {
-                return Err(invalid("Empty ordinary CREATE must own only its original transaction"));
-            }
-        } else {
-            if original_files.len() != 1 {
-                return Err(invalid("Original initial winner must own exactly one ordinary DATA file"));
-            }
-            let fragment = &original_files[0];
-            require_original_initial_data(root, winner, &original_schema, fragment, schema_fence,
-                metadata_budget).await?;
-            if !names.insert(fragment.files[0].path.clone()) {
-                return Err(invalid("Original initial winners repeat a physical DATA file"));
-            }
+        }
+        require_original_winner_data(root, winner, &original_schema, &original_files,
+            schema_fence, metadata_budget).await?;
+        if original_files.len() > 256 - fragments.len() || original_files.iter().any(|fragment| {
+            !names.insert(fragment.files[0].path.clone())
+        }) {
+            return Err(invalid("Original initial winners exceed their bounded data files"));
         }
         if let Some(first) = &schema {
             let first: &lance_core::datatypes::Schema = first;
@@ -330,16 +342,10 @@ pub(crate) async fn prepare_append_from_original_winners(
         let Operation::Append { fragments: original_files } = transaction.operation else {
             return Err(invalid("Original APPEND winner is not its official one-file append"));
         };
-        if winner.rows == 0 {
-            if winner.data.is_some() || !original_files.is_empty() {
-                return Err(invalid("Empty ordinary APPEND must own only its original transaction"));
-            }
-        } else {
-            if original_files.len() != 1 {
-                return Err(invalid("Original APPEND winner must own exactly one ordinary DATA file"));
-            }
-            require_original_initial_data(root, winner, &base.schema, &original_files[0], schema_fence,
-                metadata_budget).await?;
+        require_original_winner_data(root, winner, &base.schema, &original_files,
+            schema_fence, metadata_budget).await?;
+        if original_files.len() > 256 - fragments.len() {
+            return Err(invalid("Original APPEND exceeds its bounded DATA file cohort"));
         }
         rows = rows.checked_add(winner.rows).ok_or_else(|| invalid("Original APPEND row count overflow"))?;
         fragments.extend(original_files);
@@ -383,7 +389,7 @@ mod initial_ordinary_tests {
         let transaction = crate::exact_object::ExactObject::new(store.clone(),
             crate::control_metadata::observe(store.as_ref(), &path, None).await.unwrap(),
             64 * 1024).unwrap();
-        OriginalInitialWinner { data: None, transaction, transaction_sha256, expected_uuid, rows: 0 }
+        OriginalInitialWinner { data: Vec::new(), transaction, transaction_sha256, expected_uuid, rows: 0 }
     }
 
     fn accepted_ref(uri: &str, version: u64, member: &str, schema: [u8; 32],
@@ -416,6 +422,8 @@ mod initial_ordinary_tests {
             let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
             let root = Path::from("original");
             let mut winners = Vec::new();
+            let mut data_files = Vec::new();
+            let mut fragments = Vec::new();
             for ordinal in 0..2 {
                 let mut writer = ModernStagedWriter::open_for_accepted_schema(&std::env::temp_dir(),
                     1024 * 1024, 64 * 1024, ConcreteFileVersion::V2_0, &schema).unwrap();
@@ -437,22 +445,23 @@ mod initial_ordinary_tests {
                     crate::control_metadata::observe(store.as_ref(), &data_path, None).await.unwrap(),
                     64 * 1024).unwrap();
 
-                let expected_uuid = Uuid::new_v4();
-                let transaction = TransactionBuilder::new(0, Operation::Overwrite {
-                    fragments: vec![fragment], schema: schema.clone(),
-                    config_upsert_values: None, initial_bases: None,
-                }).uuid(expected_uuid.hyphenated().to_string()).build();
-                let bytes = pb::Transaction::try_from(&transaction).unwrap().encode_to_vec();
-                let transaction_sha256: [u8; 32] = Sha256::digest(&bytes).into();
-                let transaction_path = root.clone().join(format!("original-{ordinal}.pb").as_str());
-                store.put(&transaction_path, bytes.into()).await.unwrap();
-                let transaction = crate::exact_object::ExactObject::new(store.clone(),
-                    crate::control_metadata::observe(store.as_ref(), &transaction_path, None).await.unwrap(),
-                    64 * 1024).unwrap();
                 writer.close_completed_stage().unwrap();
-                winners.push(OriginalInitialWinner { data: Some((data, data_sha256)), transaction, transaction_sha256,
-                    expected_uuid, rows: 3 });
+                data_files.push((data, data_sha256));
+                fragments.push(fragment);
             }
+            let expected_uuid = Uuid::new_v4();
+            let transaction = TransactionBuilder::new(0, Operation::Overwrite {
+                fragments, schema: schema.clone(), config_upsert_values: None, initial_bases: None,
+            }).uuid(expected_uuid.hyphenated().to_string()).build();
+            let bytes = pb::Transaction::try_from(&transaction).unwrap().encode_to_vec();
+            let transaction_sha256: [u8; 32] = Sha256::digest(&bytes).into();
+            let transaction_path = root.clone().join("original-multi.pb");
+            store.put(&transaction_path, bytes.into()).await.unwrap();
+            let transaction = crate::exact_object::ExactObject::new(store.clone(),
+                crate::control_metadata::observe(store.as_ref(), &transaction_path, None).await.unwrap(),
+                64 * 1024).unwrap();
+            winners.push(OriginalInitialWinner { data: data_files, transaction, transaction_sha256,
+                expected_uuid, rows: 6 });
             winners.push(empty_winner(&store, &root, "original-empty.pb", &schema, 0).await);
             let final_id = Uuid::new_v4();
             let prepared = prepare_initial_from_original_winners(&root, &winners, schema_fence,
@@ -513,7 +522,7 @@ mod initial_ordinary_tests {
                 crate::control_metadata::observe(store.as_ref(), &transaction_path, None).await.unwrap(),
                 64 * 1024).unwrap();
             writer.close_completed_stage().unwrap();
-            let appended = OriginalInitialWinner { data: Some((data, data_sha256)), transaction, transaction_sha256,
+            let appended = OriginalInitialWinner { data: vec![(data, data_sha256)], transaction, transaction_sha256,
                 expected_uuid, rows: 3 };
             let next_id = Uuid::new_v4();
             let (next, total) = prepare_append_from_original_winners(&root, &base,
@@ -596,7 +605,7 @@ mod initial_ordinary_tests {
                 crate::control_metadata::observe(store.as_ref(), &path, None).await.unwrap(),
                 64 * 1024).unwrap();
             writer.close_completed_stage().unwrap();
-            let positive = OriginalInitialWinner { data: Some((data, data_sha256)), transaction,
+            let positive = OriginalInitialWinner { data: vec![(data, data_sha256)], transaction,
                 transaction_sha256, expected_uuid, rows: 3 };
             let empty = empty_winner(&store, &empty_root, "mixed-empty.pb", &initial.schema, 2).await;
             let (first_data, total) = prepare_append_from_original_winners(&empty_root, &initial,

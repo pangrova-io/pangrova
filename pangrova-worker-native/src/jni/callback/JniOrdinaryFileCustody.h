@@ -16,10 +16,10 @@ class JniOrdinaryFileCustody final : public resource::OrdinaryFileCustody {
   JniOrdinaryFileCustody(const JniOrdinaryFileCustody&) = delete;
   JniOrdinaryFileCustody& operator=(const JniOrdinaryFileCustody&) = delete;
 
-  Start start(Role role, const resource::FileContentIdentity& content) override;
-  void acknowledge(Role role, const resource::FileContentIdentity& content,
+  Start start(Role role, uint32_t ordinal, const resource::FileContentIdentity& content) override;
+  void acknowledge(Role role, uint32_t ordinal, const resource::FileContentIdentity& content,
       const protocol::v2::ExactObjectRevisionRef& revision) override;
-  void confirm(Role role, const resource::FileContentIdentity& content,
+  void confirm(Role role, uint32_t ordinal, const resource::FileContentIdentity& content,
       const protocol::v2::ExactObjectRevisionRef& revision, const std::string& observedSha256) override;
 
  private:

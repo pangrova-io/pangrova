@@ -149,6 +149,7 @@ public interface LanceOrdinaryFileAuthority {
                 if (!logical.hasLance() || !logical.getLance().hasOrdinaryFile()
                         || logical.getLance().getOrdinaryFile().hasTaskAttempt()
                         || !logical.getLance().getOrdinaryFile().getDataUri().isEmpty()
+                        || logical.getLance().getOrdinaryFile().getDataUrisCount() != 0
                         || !"INSERT".equals(write.getWriteMode()) || !task.getAttempt().hasWorkerExecutionIdentity()) {
                     throw new IllegalArgumentException("Ordinary file requires the original unbound INSERT and Worker");
                 }
@@ -209,7 +210,7 @@ public interface LanceOrdinaryFileAuthority {
         /** Both objects are within the same original task; the transaction path is official SDK content-addressed. */
         public String objectUri(Output output) {
             return switch (output.role()) {
-                case DATA -> inventory.objectLocation();
+                case DATA -> inventory.locations().get(output.ordinal());
                 case TRANSACTION, EMPTY_TRANSACTION -> inventory.ordinaryTransaction().prefix()
                         + "/transaction-" + output.sha256() + ".pb";
             };
@@ -229,9 +230,15 @@ public interface LanceOrdinaryFileAuthority {
     enum Role { DATA, TRANSACTION, EMPTY_TRANSACTION }
 
     /** Actual SDK-closed file facts, before the original provider submission. */
-    record Output(Role role, long bytes, String sha256) {
+    record Output(Role role, int ordinal, long bytes, String sha256) {
+        public Output(Role role, long bytes, String sha256) {
+            this(role, 0, bytes, sha256);
+        }
+
         public Output {
-            if (role == null || bytes <= 0 || !Sha256Digests.isSha256Hex(sha256)) {
+            if (role == null || bytes <= 0 || !Sha256Digests.isSha256Hex(sha256)
+                    || ordinal < 0 || ordinal >= LanceOrdinaryFilePlan.MAXIMUM_FILES
+                    || (role != Role.DATA && ordinal != 0)) {
                 throw new IllegalArgumentException("Ordinary file requires closed positive encoding facts");
             }
         }

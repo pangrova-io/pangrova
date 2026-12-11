@@ -70,7 +70,7 @@ public final class OrdinaryPublicationWire {
             var encoded = OriginalOrdinaryPublicationWinner.newBuilder().setAttempt(winner.attempt())
                     .setTransaction(encodeReceipt(base.datasetUri(), winner.transaction()))
                     .setRows(winner.rows()).setInputBytes(winner.inputBytes());
-            winner.data().ifPresent(receipt -> encoded.setData(encodeReceipt(base.datasetUri(), receipt)));
+            winner.data().forEach(receipt -> encoded.addData(encodeReceipt(base.datasetUri(), receipt)));
             proof.addWinners(encoded);
         }
         var result = proof.build();
@@ -150,11 +150,11 @@ public final class OrdinaryPublicationWire {
 
     private static LanceOrdinaryPublication.Winner winner(String root, OriginalOrdinaryPublicationWinner value) {
         if (!value.getUnknownFields().asMap().isEmpty() || !value.hasAttempt()
-                || !value.hasTransaction() || (value.getRows() == 0) == value.hasData()) {
+                || !value.hasTransaction() || (value.getRows() == 0) != (value.getDataCount() == 0)) {
             throw new IllegalArgumentException("Ordinary winner differs from its actual closed receipt cohort");
         }
         return new LanceOrdinaryPublication.Winner(value.getAttempt(),
-                value.hasData() ? Optional.of(decodeReceipt(root, value.getData())) : Optional.empty(),
+                value.getDataList().stream().map(receipt -> decodeReceipt(root, receipt)).toList(),
                 decodeReceipt(root, value.getTransaction()), value.getRows(), value.getInputBytes());
     }
 

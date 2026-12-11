@@ -26,21 +26,22 @@ public record LanceOrdinaryPublication(SourcePublicationReservation reservation,
     private static final long UUID_VARIANT_MASK = 0x3fffffffffffffffL;
     private static final long UUID_VARIANT = 0x8000000000000000L;
 
-    public record Winner(TaskAttemptId attempt, Optional<ExactReceipt> data, ExactReceipt transaction, long rows,
+    public record Winner(TaskAttemptId attempt, List<ExactReceipt> data, ExactReceipt transaction, long rows,
             long inputBytes) {
         public Winner(TaskAttemptId attempt, ExactReceipt data, ExactReceipt transaction, long rows,
                 long inputBytes) {
-            this(attempt, Optional.of(data), transaction, rows, inputBytes);
+            this(attempt, List.of(data), transaction, rows, inputBytes);
         }
 
         public Winner {
             Objects.requireNonNull(attempt);
-            Objects.requireNonNull(data);
+            data = List.copyOf(data);
             Objects.requireNonNull(transaction);
             if (rows < 0 || inputBytes < 0 || (rows == 0) != data.isEmpty()
                     || (rows == 0 && inputBytes != 0) || transaction.revision().sizeBytes() <= 0
-                    || data.filter(receipt -> receipt.uri().equals(transaction.uri())
-                            || receipt.revision().sizeBytes() <= 0).isPresent()) {
+                    || data.size() > MAX_WINNERS
+                    || data.stream().anyMatch(receipt -> receipt.uri().equals(transaction.uri())
+                            || receipt.revision().sizeBytes() <= 0)) {
                 throw new IllegalArgumentException("Ordinary winner requires its actual closed file cohort");
             }
         }
@@ -69,6 +70,7 @@ public record LanceOrdinaryPublication(SourcePublicationReservation reservation,
         var partitions = new HashSet<String>();
         var locations = new HashSet<String>();
         long totalMetadata = 0;
+        int totalData = 0;
         if (baseManifest.isPresent()) {
             var accepted = reservation.baseSnapshot().orElseThrow();
             var receipt = baseManifest.orElseThrow();
@@ -98,8 +100,9 @@ public record LanceOrdinaryPublication(SourcePublicationReservation reservation,
                 receipt.toMembershipReceipt(scope);
             }
             totalMetadata = Math.addExact(totalMetadata, winner.transaction().revision().sizeBytes());
+            totalData = Math.addExact(totalData, winner.data().size());
         }
-        if (totalMetadata > MAX_METADATA_BYTES) {
+        if (totalMetadata > MAX_METADATA_BYTES || totalData > MAX_WINNERS) {
             throw new IllegalArgumentException("Ordinary publication exceeds the original bounded metadata cohort");
         }
     }

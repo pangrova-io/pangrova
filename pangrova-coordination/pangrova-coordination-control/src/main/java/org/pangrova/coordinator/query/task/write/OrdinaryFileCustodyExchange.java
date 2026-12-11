@@ -103,7 +103,8 @@ public final class OrdinaryFileCustodyExchange {
             case EMPTY_TRANSACTION -> LanceOrdinaryFileAuthority.Role.EMPTY_TRANSACTION;
             default -> throw new IllegalArgumentException("Missing original file role");
         };
-        var output = new Output(role, request.getFileBytes(), digest(request.getFileSha256()));
+        var output = new Output(
+                role, request.getDataOrdinal(), request.getFileBytes(), digest(request.getFileSha256()));
         if (output.bytes() > issued.maximumBytes(role)) {
             throw new IllegalArgumentException("File exceeds the original grant");
         }

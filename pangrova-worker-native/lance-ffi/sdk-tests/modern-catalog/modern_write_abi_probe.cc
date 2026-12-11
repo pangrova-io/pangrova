@@ -160,10 +160,13 @@ int main(int argc, char** argv) {
     ordinary_stage.write(ordinary_array, schema);
     require(!ordinary_array.release && schema.release, "Ordinary stage owns array, borrows schema");
     const auto stage_facts = ordinary_stage.finish();
-    require(stage_facts.rows == 3 && stage_facts.bytes > 0 && stage_facts.bytes <= (1u << 20u),
-            "Actual ordinary encoder facts");
+    require(stage_facts.rows == 3 && stage_facts.file_count == 1 && stage_facts.bytes > 0 &&
+                stage_facts.bytes <= (1u << 20u), "Actual ordinary encoder facts");
+    const auto file_facts = ordinary_stage.fileFacts(0);
+    require(file_facts.rows == stage_facts.rows && file_facts.bytes == stage_facts.bytes,
+            "Actual single ordinal matches the aggregate");
     {
-      auto& source = ordinary_stage.stream();
+      auto& source = ordinary_stage.stream(0);
       std::array<char, PANGROVA_LANCE_ORDINARY_FILE_CHUNK_BYTES> scratch{};
       std::ofstream staged(root / "ordinary-stage.lance", std::ios::binary);
       uint64_t remaining = stage_facts.bytes;
@@ -195,7 +198,7 @@ int main(int argc, char** argv) {
       }
       require(source.peek() == std::char_traits<char>::eof(), "Second pass exact EOF");
       std::ofstream digest(root / "ordinary-stage.sha256", std::ios::binary);
-      digest.write(reinterpret_cast<const char*>(stage_facts.sha256), sizeof(stage_facts.sha256));
+      digest.write(reinterpret_cast<const char*>(file_facts.sha256), sizeof(file_facts.sha256));
       require(digest.good(), "Actual ordinary stage digest");
     }
     ordinary_stage.close();

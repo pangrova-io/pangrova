@@ -54,7 +54,12 @@ public final class OrdinaryPublicationNativeQualification {
 
     public static void main(String[] args) throws Exception {
         boolean empty = args.length == 3 && "empty".equals(args[2]);
-        var initialRows = empty ? List.<Integer>of() : OrdinaryPublicationNativeProducer.INITIAL_ROWS;
+        boolean multi = args.length == 3 && "multi".equals(args[2]);
+        var initialRows = empty ? List.<Integer>of() : multi
+                ? java.util.stream.IntStream.range(0, 24_576).map(i -> Math.multiplyExact(i, 7919)).boxed().toList()
+                : OrdinaryPublicationNativeProducer.INITIAL_ROWS;
+        var limits = multi ? new org.pangrova.connector.api.metadata.NativeDatasetFileLimits(
+                128 * 1024, 1024 * 1024, 32 * 1024, 5) : null;
         Path directory = Path.of(args[0]).toRealPath();
         Path caFile = directory.resolve("oss-test-ca.pem");
         if (!caFile.toString().equals(System.getenv("PANGROVA_NATIVE_OSS_CA_BUNDLE"))) {
@@ -93,7 +98,7 @@ public final class OrdinaryPublicationNativeQualification {
                 var original = LanceOrdinaryFileOwnerIntegrationTest.original(db, wire.endpoint(), worker,
                         OrdinaryPublicationNativeProducer::physicalFence,
                         OrdinaryPublicationNativeProducer.inputPlan(initialRows),
-                        192L * 1024 * 1024, physical);
+                        192L * 1024 * 1024, physical, java.time.Duration.ofMinutes(10), limits);
                 var enrollment = new WorkerRegistrationIdentity(worker.id(), process.ownershipDomainId(), process.incarnationId());
                 try (var control = new OrdinaryFileCustodyTestTransport(ca, new JdbcWorkerRegistry(db), enrollment,
                         original.exchange()); var deployment = new Deployment(original.descriptor())) {
@@ -108,6 +113,12 @@ public final class OrdinaryPublicationNativeQualification {
                         var cohort = new Cohort(db, wire, deployment, nativeWorker, manager, trust);
                         var first = publish(cohort, original, control, initialRows, Optional.empty());
                         verifyRows(cohort, original, first, directory.resolve("first-accepted-oracle"), 2);
+                        if (multi) {
+                            assertThat(first.members().size()).isBetween(2, 5);
+                            verifyMultiAppend(cohort, original, first, worker, enrollment,
+                                    physical, directory, initialRows);
+                            return;
+                        }
                         if (empty) {
                             verifyEmptyGenerations(cohort, original, first, worker, enrollment, physical, directory);
                             return;
@@ -151,6 +162,25 @@ public final class OrdinaryPublicationNativeQualification {
                     }
                 }
             }
+        }
+    }
+
+    /** A bounded original roster produces real multiple DATA objects in both CREATE and APPEND. */
+    private static void verifyMultiAppend(Cohort cohort, LanceOrdinaryFileOwnerIntegrationTest.Original original,
+            Accepted first, LanceOrdinaryFileOwnerIntegrationTest.Worker worker, WorkerRegistrationIdentity enrollment,
+            OrdinaryPublicationStorage physical, Path directory, List<Integer> originalRows) throws Exception {
+        var input = originalRows.stream().map(i -> -i).toList();
+        var append = LanceOrdinaryFileOwnerIntegrationTest.appendOriginal(cohort.db(), original, first.accepted(),
+                worker, OrdinaryPublicationNativeProducer.inputPlan(input), 192L * 1024 * 1024, physical);
+        try (var ca = new TestTlsAuthority(directory);
+                var control = new OrdinaryFileCustodyTestTransport(ca, new JdbcWorkerRegistry(cohort.db()),
+                        enrollment, append.exchange())) {
+            var accepted = publish(cohort, append, control, input, Optional.of(first));
+            assertThat(accepted.accepted().version()).isEqualTo(2L);
+            assertThat(accepted.members()).containsAll(first.members());
+            assertThat(accepted.members().size() - first.members().size()).isBetween(2, 5);
+            verifyRows(cohort, append, accepted, directory.resolve("multi-second-accepted-oracle"), 2);
+            verifyRows(cohort, append, first, directory.resolve("multi-historical-first-oracle"), 2);
         }
     }
 
@@ -222,12 +252,16 @@ public final class OrdinaryPublicationNativeQualification {
         assertThat(publication.appendedRows()).isEqualTo(input.size());
         assertThat(publication.baseManifest()).isEqualTo(priorManifest);
         for (var winner : publication.winners()) {
-            winner.data().ifPresent(data -> verifyStored(wire, data));
+            winner.data().forEach(data -> verifyStored(wire, data));
             verifyStored(wire, winner.transaction());
         }
-        assertThat(puts(wire)).isEqualTo(input.isEmpty() ? 1 : 2);
-        assertThat(publication.winners()).allSatisfy(winner ->
-                assertThat(winner.data().isPresent()).isEqualTo(!input.isEmpty()));
+        assertThat(puts(wire)).isEqualTo(publication.winners().stream()
+                .mapToLong(winner -> winner.data().size() + 1L).sum());
+        assertThat(publication.winners()).allSatisfy(winner -> {
+            assertThat(winner.data().isEmpty()).isEqualTo(input.isEmpty());
+            assertThat(winner.data()).hasSizeLessThanOrEqualTo(
+                    org.pangrova.protocol.write.LanceOrdinaryFilePlan.inventory(task).locations().size());
+        });
         wire.clearRequests();
         var candidate = prepare(cohort, control, prepared, task, publication, recovery);
         var reservation = publication.reservation();
@@ -285,7 +319,7 @@ public final class OrdinaryPublicationNativeQualification {
                     assertThat(actual.getTransaction().isEmpty()).isFalse();
                     candidateRef.set(actual);
                     for (var winner : original.winners()) {
-                        winner.data().ifPresent(data -> assertExactRead(cohort.wire(), data));
+                        winner.data().forEach(data -> assertExactRead(cohort.wire(), data));
                         assertExactRead(cohort.wire(), winner.transaction());
                     }
                     original.baseManifest().ifPresent(manifest -> assertExactRead(cohort.wire(), manifest));

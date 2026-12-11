@@ -17,18 +17,33 @@ import java.util.OptionalLong;
 public record LanceOutputHandle(LanceTableHandle table, NativeWriteAllocation allocation, String mode,
         org.pangrova.connector.api.metadata.AcceptedSourceSnapshot acceptedBase,
         @JsonInclude(JsonInclude.Include.NON_NULL) NativeOriginalArrowInputAllocation originalInput,
-        @JsonInclude(JsonInclude.Include.NON_NULL) ExactObjectRevision ordinaryBaseManifestRevision)
+        @JsonInclude(JsonInclude.Include.NON_NULL) ExactObjectRevision ordinaryBaseManifestRevision,
+        @JsonInclude(JsonInclude.Include.NON_NULL) NativeDatasetFileLimits ordinaryLimits)
         implements ConnectorOutputTableHandle {
     public LanceOutputHandle(LanceTableHandle table, NativeWriteAllocation allocation, String mode,
             org.pangrova.connector.api.metadata.AcceptedSourceSnapshot acceptedBase) {
-        this(table, allocation, mode, acceptedBase, null, null);
+        this(table, allocation, mode, acceptedBase, null, null, null);
     }
     public LanceOutputHandle(LanceTableHandle table, NativeWriteAllocation allocation, String mode,
             org.pangrova.connector.api.metadata.AcceptedSourceSnapshot acceptedBase,
             NativeOriginalArrowInputAllocation originalInput) {
-        this(table, allocation, mode, acceptedBase, originalInput, null);
+        this(table, allocation, mode, acceptedBase, originalInput, null, null);
     }
+    public LanceOutputHandle(LanceTableHandle table, NativeWriteAllocation allocation, String mode,
+            org.pangrova.connector.api.metadata.AcceptedSourceSnapshot acceptedBase,
+            NativeOriginalArrowInputAllocation originalInput, ExactObjectRevision ordinaryBaseManifestRevision) {
+        this(table, allocation, mode, acceptedBase, originalInput, ordinaryBaseManifestRevision, null);
+    }
+
     public LanceOutputHandle {
+        if (ordinaryLimits != null && (ordinaryLimits.maximumFileBytes() > 64L * 1024 * 1024
+                || ordinaryLimits.maximumTransactionBytes() > 1024 * 1024
+                || originalInput != null || !table.datasetUri().startsWith("oss://")
+                || !"INSERT".equals(mode) || LanceManagedBlobDeclaration.declared(table.properties())
+                || (allocation.operation() != NativeWriteOperation.CREATE
+                        && allocation.operation() != NativeWriteOperation.APPEND))) {
+            throw new IllegalArgumentException("Invalid explicit ordinary file roster limit");
+        }
         if (!table.datasetUri().equals(allocation.datasetUri()) || table.version() != allocation.readVersion()
                 || !table.columns().stream().map(LanceColumn::name).toList().equals(allocation.writeColumnNames())
                 || !java.util.Arrays.equals(table.schemaFence(), allocation.schemaFenceSha256())) {
@@ -71,7 +86,7 @@ public record LanceOutputHandle(LanceTableHandle table, NativeWriteAllocation al
         return Optional.ofNullable(originalInput);
     }
 
-    /** The private ordinary OSS cohort allocates one V2.0 file, not a Blob input or maintenance output. */
+    /** The private ordinary OSS cohort allocates bounded V2.0 files, not a Blob or maintenance output. */
     @Override public Optional<NativeDatasetFileLimits> nativeDatasetFileLimits() {
         if (originalInput != null || LanceManagedBlobDeclaration.declared(table.properties())
                 || !table.datasetUri().startsWith("oss://")
@@ -82,7 +97,14 @@ public record LanceOutputHandle(LanceTableHandle table, NativeWriteAllocation al
             return Optional.empty();
         }
         StorageObjectScope.canonical("oss", table.datasetUri());
-        return Optional.of(new NativeDatasetFileLimits(64L * 1024 * 1024, 1024 * 1024, 4L * 1024 * 1024));
+        return Optional.of(ordinaryLimits == null
+                ? new NativeDatasetFileLimits(64L * 1024 * 1024, 1024 * 1024, 4L * 1024 * 1024)
+                : ordinaryLimits);
+    }
+
+    /** New original ordinary output selects the same hard per-file and aggregate roster limits. */
+    static NativeDatasetFileLimits newOrdinaryLimits() {
+        return new NativeDatasetFileLimits(64L * 1024 * 1024, 1024 * 1024, 4L * 1024 * 1024, 256);
     }
 
     @Override public Optional<ExactObjectRevision> nativeDatasetFileBaseRevision() {

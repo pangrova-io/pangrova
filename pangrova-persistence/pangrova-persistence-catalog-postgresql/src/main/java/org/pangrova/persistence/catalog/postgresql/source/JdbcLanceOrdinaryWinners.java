@@ -98,21 +98,21 @@ final class JdbcLanceOrdinaryWinners {
                 if (!row.next()) {
                     throw new IllegalStateException("Ordinary terminal winner has no original issued owner");
                 }
-                requireOriginal(row, intent, reservation, winner);
+                var actual = requireOriginal(row, intent, reservation, winner);
                 String owner = row.getString("fingerprint");
                 if (row.next()) throw new IllegalStateException("Ambiguous ordinary terminal winner owner");
-                return slots(c, reservation, winner, owner);
+                return slots(c, reservation, winner, owner, actual);
             }
         }
     }
 
-    private static void requireOriginal(ResultSet row, WriteCommitEntry intent,
+    private static PhysicalWriteIssuance requireOriginal(ResultSet row, WriteCommitEntry intent,
             SourcePublicationReservation reservation, Winner winner)
             throws SQLException {
         try {
-            var admitted = winner.requireAdmission(row.getBytes("admission_seal"));
             var actual = CanonicalJsonMapper.readValue(row.getString("physical_write_allocation"),
                     PhysicalWriteIssuance.class);
+            var admitted = winner.requireAdmission(row.getBytes("admission_seal"), actual);
             if (!row.getBoolean("finished_or_retired")
                     || !admitted.fingerprint().equals(row.getString("fingerprint"))
                     || !admitted.allocation().equals(actual)
@@ -129,18 +129,19 @@ final class JdbcLanceOrdinaryWinners {
                     || admitted.deadlineMs() != row.getLong("worker_write_deadline_ms")) {
                 throw new IllegalStateException("Ordinary terminal winner differs from its original V156 admission");
             }
+            return actual;
         } catch (com.fasterxml.jackson.core.JsonProcessingException malformed) {
             throw new IllegalStateException("Malformed original ordinary terminal issuance", malformed);
         }
     }
 
     private static LanceOrdinaryPublication.Winner slots(Connection c, SourcePublicationReservation reservation,
-            Winner winner, String owner) throws SQLException {
-        ExactReceipt data = null;
+            Winner winner, String owner, PhysicalWriteIssuance actual) throws SQLException {
+        var data = new ArrayList<ExactReceipt>();
         ExactReceipt transaction = null;
         try (var read = c.prepareStatement("""
                 SELECT * FROM write_commit_reserved_objects
-                WHERE fingerprint=? ORDER BY ordinary_slot_role FOR SHARE
+                WHERE fingerprint=? ORDER BY ordinary_slot_role,COALESCE(ordinary_data_ordinal,0) FOR SHARE
                 """)) {
             read.setString(1, owner);
             try (var row = read.executeQuery()) {
@@ -148,12 +149,13 @@ final class JdbcLanceOrdinaryWinners {
                     var receipt = receipt(row, reservation, winner);
                     switch (row.getString("ordinary_slot_role")) {
                         case "DATA" -> {
-                            if (winner.empty() || data != null
-                                    || !receipt.uri().equals(winner.dataUri())
+                            int ordinal = row.getInt("ordinary_data_ordinal");
+                            if (winner.empty() || ordinal != data.size() || ordinal >= actual.locations().size()
+                                    || !receipt.uri().equals(actual.locations().get(ordinal))
                                     || receipt.revision().sizeBytes() > winner.maximumFileBytes()) {
                                 throw new IllegalStateException("Original ordinary DATA differs from its issued slot");
                             }
-                            data = receipt;
+                            data.add(receipt);
                         }
                         case "TRANSACTION", "EMPTY_TRANSACTION" -> {
                             boolean empty = "EMPTY_TRANSACTION".equals(row.getString("ordinary_slot_role"));
@@ -169,10 +171,10 @@ final class JdbcLanceOrdinaryWinners {
                 }
             }
         }
-        if (winner.empty() != (data == null) || transaction == null) {
+        if (winner.empty() != data.isEmpty() || transaction == null) {
             throw new IllegalStateException("Ordinary terminal winner requires its independently verified slots");
         }
-        return winner.retained(Optional.ofNullable(data), transaction);
+        return winner.retained(data, transaction);
     }
 
     private static ExactReceipt receipt(ResultSet row, SourcePublicationReservation reservation,

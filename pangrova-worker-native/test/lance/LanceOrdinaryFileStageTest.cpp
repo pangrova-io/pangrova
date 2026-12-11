@@ -86,10 +86,11 @@ TEST(LanceOrdinaryFileStageTest, ProducesOneDeterministicOfficialTransactionFrom
     const auto facts = empty.finish();
     ASSERT_EQ(facts.rows, 0u);
     ASSERT_EQ(facts.bytes, 0u);
-    const auto transaction = empty.prepareEmptyTransaction();
+    ASSERT_EQ(facts.file_count, 0u);
+    const auto transaction = empty.prepareTransaction({});
     ASSERT_FALSE(transaction.empty());
     EXPECT_LE(transaction.size(), file->maximum_transaction_bytes());
-    EXPECT_EQ(empty.prepareEmptyTransaction(), transaction);
+    EXPECT_EQ(empty.prepareTransaction({}), transaction);
     ASSERT_NO_THROW(empty.close());
   }
   LanceOrdinaryFileStage stage(options, schemaData.schema);
@@ -109,11 +110,15 @@ TEST(LanceOrdinaryFileStageTest, ProducesOneDeterministicOfficialTransactionFrom
   const auto facts = stage.finish();
   ASSERT_EQ(facts.rows, rows);
   ASSERT_GT(facts.bytes, 64 * 1024u);
+  ASSERT_EQ(facts.file_count, 1u);
+  const auto fileFacts = stage.fileFacts(0);
+  ASSERT_EQ(fileFacts.rows, facts.rows);
+  ASSERT_EQ(fileFacts.bytes, facts.bytes);
   ASSERT_TRUE(stage.matchesOriginalBinding(bytes));
   std::array<char, 64 * 1024> scratch{};
-  const auto content = resource::inspectFileContent(stage.stream(), scratch);
+  const auto content = resource::inspectFileContent(stage.stream(0), scratch);
   ASSERT_EQ(content.size, facts.bytes);
-  ASSERT_EQ(content.sha256, std::string(reinterpret_cast<const char*>(facts.sha256), sizeof(facts.sha256)));
+  ASSERT_EQ(content.sha256, std::string(reinterpret_cast<const char*>(fileFacts.sha256), sizeof(fileFacts.sha256)));
   // Fixture exact receipt for official metadata preparation, not a claimed
   // provider transaction. The true provider proof is separate and unchanged.
   pb::ExactObjectRevisionRef receipt;
@@ -122,11 +127,62 @@ TEST(LanceOrdinaryFileStageTest, ProducesOneDeterministicOfficialTransactionFrom
   receipt.set_object_key("warehouse/table.lance/data/" + name + ".lance");
   receipt.set_size_bytes(facts.bytes);
   receipt.set_version_id("original-fixture-version");
-  const auto first = stage.prepareTransaction(receipt.SerializeAsString(), content.sha256);
+  const std::array<LanceOrdinaryFileStage::VerifiedData, 1> verified{{
+      {receipt.SerializeAsString(), content.sha256}}};
+  const auto first = stage.prepareTransaction(verified);
   ASSERT_FALSE(first.empty());
   EXPECT_LE(first.size(), file->maximum_transaction_bytes());
-  EXPECT_EQ(stage.prepareTransaction(receipt.SerializeAsString(), content.sha256), first);
+  EXPECT_EQ(stage.prepareTransaction(verified), first);
   ASSERT_NO_THROW(stage.close());
+
+  // Actual bounded multi-file encoder over the same input rows. The fixture
+  // refers only to local exact completed bytes, never claims provider PUTs.
+  file->set_maximum_files(5);
+  file->set_maximum_file_bytes(128 * 1024);
+  file->set_writer_cache_bytes(32 * 1024);
+  file->add_data_uris(file->data_uri());
+  for (unsigned ordinal = 1; ordinal < 5; ++ordinal) {
+    file->add_data_uris(binding.dataset_uri() + "/data/" + name + "-00" + std::to_string(ordinal) + ".lance");
+  }
+  const auto multiBytes = binding.SerializeAsString();
+  options.binding = reinterpret_cast<const uint8_t*>(multiBytes.data());
+  options.binding_len = multiBytes.size();
+  options.spill_bytes = file->maximum_file_bytes() * file->data_uris_size();
+  options.object_read_bytes = options.spill_bytes + file->maximum_transaction_bytes();
+  options.object_write_bytes = options.object_read_bytes;
+  LanceOrdinaryFileStage multi(options, schemaData.schema);
+  Close cleanupMulti{multi};
+  columnar::ArrowCData multiInput;
+  ASSERT_TRUE(arrow::ExportRecordBatch(*record, &multiInput.array, &multiInput.schema).ok());
+  multi.write(multiInput.array, multiInput.schema);
+  const auto multiFacts = multi.finish();
+  ASSERT_EQ(multiFacts.rows, rows);
+  ASSERT_GT(multiFacts.file_count, 1u);
+  ASSERT_LE(multiFacts.file_count, 5u);
+  ASSERT_LE(multiFacts.bytes, options.spill_bytes);
+  uint64_t totalRows = 0, totalBytes = 0;
+  std::vector<LanceOrdinaryFileStage::VerifiedData> multiReceipts;
+  for (uint32_t ordinal = 0; ordinal < multiFacts.file_count; ++ordinal) {
+    const auto facts = multi.fileFacts(ordinal);
+    ASSERT_LE(facts.bytes, file->maximum_file_bytes());
+    const auto actual = resource::inspectFileContent(multi.stream(ordinal), scratch);
+    ASSERT_EQ(actual.size, facts.bytes);
+    ASSERT_EQ(actual.sha256, std::string(reinterpret_cast<const char*>(facts.sha256), sizeof(facts.sha256)));
+    auto exact = receipt;
+    const auto uri = file->data_uris(static_cast<int>(ordinal));
+    exact.set_object_key(uri.substr(std::string("oss://bucket/").size()));
+    exact.set_version_id("local-fixture-ordinal-" + std::to_string(ordinal));
+    exact.set_size_bytes(facts.bytes);
+    multiReceipts.push_back({exact.SerializeAsString(), actual.sha256});
+    totalRows += facts.rows;
+    totalBytes += facts.bytes;
+  }
+  EXPECT_EQ(totalRows, multiFacts.rows);
+  EXPECT_EQ(totalBytes, multiFacts.bytes);
+  const auto transaction = multi.prepareTransaction(multiReceipts);
+  ASSERT_FALSE(transaction.empty());
+  EXPECT_EQ(multi.prepareTransaction(multiReceipts), transaction);
+  ASSERT_NO_THROW(multi.close());
 }
 }  // namespace
 }  // namespace pangrova::lance

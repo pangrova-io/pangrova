@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdint>
+
 #include "engine/resource/FileContentIdentity.h"
 #include "pangrova/protocol/v2/common.pb.h"
 
@@ -18,10 +20,10 @@ class OrdinaryFileCustody {
   };
 
   virtual ~OrdinaryFileCustody() = default;
-  virtual Start start(Role role, const FileContentIdentity& content) = 0;
-  virtual void acknowledge(Role role, const FileContentIdentity& content,
+  virtual Start start(Role role, uint32_t ordinal, const FileContentIdentity& content) = 0;
+  virtual void acknowledge(Role role, uint32_t ordinal, const FileContentIdentity& content,
       const protocol::v2::ExactObjectRevisionRef& revision) = 0;
-  virtual void confirm(Role role, const FileContentIdentity& content,
+  virtual void confirm(Role role, uint32_t ordinal, const FileContentIdentity& content,
       const protocol::v2::ExactObjectRevisionRef& revision,
       const std::string& observedSha256) = 0;
 };

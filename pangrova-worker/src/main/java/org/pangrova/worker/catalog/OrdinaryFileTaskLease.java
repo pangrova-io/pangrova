@@ -122,7 +122,7 @@ final class OrdinaryFileTaskLease {
         var table = source.key().table();
         var target = new QualifiedTableName(lance.getCatalog().getCatalogName(), table.schema(), table.table());
         if (handle.nativeOriginalArrowInputAllocation().isPresent()
-                || !lance.getOrdinaryFile().toBuilder().clearDataUri().clearTaskAttempt().build()
+                || !lance.getOrdinaryFile().toBuilder().clearDataUri().clearDataUris().clearTaskAttempt().build()
                         .equals(template(handle))
                 || !source.key().tenant().equals(original.getSecurity().getTenantId())
                 || !target.toString().equals(write.getTargetTable())
@@ -135,7 +135,9 @@ final class OrdinaryFileTaskLease {
         NativeOutputAllocationValidation.validateLanceAllocation(lance, handle);
         var storage = resolve.apply(source.datasetUri());
         requireBaseStorage(lance, storage);
-        NativeStorageScopeResolver.requireLocation(storage, lance.getOrdinaryFile().getDataUri());
+        for (String location : LanceOrdinaryFilePlan.locations(lance.getOrdinaryFile())) {
+            NativeStorageScopeResolver.requireLocation(storage, location);
+        }
         NativeStorageScopeResolver.requireLocation(storage,
                 source.datasetUri() + "/" + lance.getTransactionStagingPrefix());
         return new OrdinaryFileTaskLease(original, storage);

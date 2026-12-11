@@ -79,8 +79,8 @@ JniOrdinaryFileCustody::JniOrdinaryFileCustody(JNIEnv* env, jobject callbacks) {
   auto type = env->GetObjectClass(callbacks);
   check(env);
   constexpr auto signature = "(J[B)Lorg/pangrova/worker/jni/NativeOrdinaryFileCallbacks$StartReceipt;";
-  methods_[0] = {method(env, type, "start", signature), method(env, type, "acknowledge", "(J[B[B)V"),
-      method(env, type, "confirm", "(J[B[B[B)V")};
+  methods_[0] = {method(env, type, "startData", "(IJ[B)Lorg/pangrova/worker/jni/NativeOrdinaryFileCallbacks$StartReceipt;"),
+      method(env, type, "acknowledgeData", "(IJ[B[B)V"), method(env, type, "confirmData", "(IJ[B[B[B)V")};
   methods_[1] = {method(env, type, "startTransaction", signature),
       method(env, type, "acknowledgeTransaction", "(J[B[B)V"),
       method(env, type, "confirmTransaction", "(J[B[B[B)V")};
@@ -108,13 +108,18 @@ const JniOrdinaryFileCustody::Methods& JniOrdinaryFileCustody::methods(Role role
 }
 
 resource::OrdinaryFileCustody::Start JniOrdinaryFileCustody::start(
-    Role role, const resource::FileContentIdentity& content) {
+    Role role, uint32_t ordinal, const resource::FileContentIdentity& content) {
   JniAttachedEnv thread(vm_);
   auto* env = thread.get();
   check(env);
   JniLocalFrameGuard frame(env, 8);
   if (!frame.valid()) throw std::runtime_error("No original custody callback frame");
-  auto result = env->CallObjectMethod(callbacks_, methods(role).start, size(content), bytes(env, content.sha256));
+  if (ordinal >= 256 || (role != Role::Data && ordinal != 0)) {
+    throw std::invalid_argument("Invalid original custody ordinal");
+  }
+  auto result = role == Role::Data
+      ? env->CallObjectMethod(callbacks_, methods(role).start, static_cast<jint>(ordinal), size(content), bytes(env, content.sha256))
+      : env->CallObjectMethod(callbacks_, methods(role).start, size(content), bytes(env, content.sha256));
   check(env);
   if (!result) throw std::runtime_error("No original file receipt");
   auto type = env->GetObjectClass(result);
@@ -140,19 +145,25 @@ resource::OrdinaryFileCustody::Start JniOrdinaryFileCustody::start(
   return receipt;
 }
 
-void JniOrdinaryFileCustody::acknowledge(Role role, const resource::FileContentIdentity& content,
+void JniOrdinaryFileCustody::acknowledge(Role role, uint32_t ordinal, const resource::FileContentIdentity& content,
     const protocol::v2::ExactObjectRevisionRef& revision) {
   JniAttachedEnv thread(vm_);
   auto* env = thread.get();
   check(env);
   JniLocalFrameGuard frame(env, 5);
   if (!frame.valid()) throw std::runtime_error("No original custody callback frame");
-  env->CallVoidMethod(callbacks_, methods(role).acknowledge, size(content),
-      bytes(env, content.sha256), bytes(env, revision.SerializeAsString()));
+  if (ordinal >= 256 || (role != Role::Data && ordinal != 0)) throw std::invalid_argument("Invalid original custody ordinal");
+  if (role == Role::Data) {
+    env->CallVoidMethod(callbacks_, methods(role).acknowledge, static_cast<jint>(ordinal), size(content),
+        bytes(env, content.sha256), bytes(env, revision.SerializeAsString()));
+  } else {
+    env->CallVoidMethod(callbacks_, methods(role).acknowledge, size(content),
+        bytes(env, content.sha256), bytes(env, revision.SerializeAsString()));
+  }
   check(env);
 }
 
-void JniOrdinaryFileCustody::confirm(Role role, const resource::FileContentIdentity& content,
+void JniOrdinaryFileCustody::confirm(Role role, uint32_t ordinal, const resource::FileContentIdentity& content,
     const protocol::v2::ExactObjectRevisionRef& revision, const std::string& observedSha256) {
   if (observedSha256.size() != 32 || observedSha256 != content.sha256) {
     throw std::runtime_error("Original independent readback does not match closed facts");
@@ -162,8 +173,14 @@ void JniOrdinaryFileCustody::confirm(Role role, const resource::FileContentIdent
   check(env);
   JniLocalFrameGuard frame(env, 6);
   if (!frame.valid()) throw std::runtime_error("No original custody callback frame");
-  env->CallVoidMethod(callbacks_, methods(role).confirm, size(content),
-      bytes(env, content.sha256), bytes(env, revision.SerializeAsString()), bytes(env, observedSha256));
+  if (ordinal >= 256 || (role != Role::Data && ordinal != 0)) throw std::invalid_argument("Invalid original custody ordinal");
+  if (role == Role::Data) {
+    env->CallVoidMethod(callbacks_, methods(role).confirm, static_cast<jint>(ordinal), size(content),
+        bytes(env, content.sha256), bytes(env, revision.SerializeAsString()), bytes(env, observedSha256));
+  } else {
+    env->CallVoidMethod(callbacks_, methods(role).confirm, size(content),
+        bytes(env, content.sha256), bytes(env, revision.SerializeAsString()), bytes(env, observedSha256));
+  }
   check(env);
 }
 }  // namespace pangrova::jni

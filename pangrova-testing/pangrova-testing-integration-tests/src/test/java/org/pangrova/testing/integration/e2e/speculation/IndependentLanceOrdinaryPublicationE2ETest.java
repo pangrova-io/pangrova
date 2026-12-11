@@ -28,6 +28,11 @@ class IndependentLanceOrdinaryPublicationE2ETest {
         run(directory, "empty");
     }
 
+    @Test void actualBoundedNativeRosterPublishesMultipleFilesThroughBothGenerations(@TempDir Path directory)
+            throws Exception {
+        run(directory, "multi");
+    }
+
     private static void run(Path directory, String scenario) throws Exception {
         var roles = LocalRuntimeArtifacts.fromRequiredProperties();
         String test = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));

@@ -396,6 +396,11 @@ impl ModernStagedWriter {
         self.stage.close().map_err(Error::invalid_input)
     }
 
+    #[cfg(feature = "official-candidate")]
+    pub(crate) fn reserved_stage_bytes(&self) -> u64 {
+        self.stage.reserved_bytes()
+    }
+
     pub(crate) fn conversion_copied_bytes(&self) -> u64 {
         self.metrics.columnar_conversion_copied_bytes
     }
@@ -883,7 +888,7 @@ mod tests {
                     writer_cache_bytes: 1 << 19,
                     task_attempt: Some(attempt.clone()),
                     data_uri: format!("{dataset}/data/{suffix}.lance"),
-                    base_manifest: None,
+                    base_manifest: None, maximum_files: 0, data_uris: vec![],
                 }),
                 ..Default::default()
             };

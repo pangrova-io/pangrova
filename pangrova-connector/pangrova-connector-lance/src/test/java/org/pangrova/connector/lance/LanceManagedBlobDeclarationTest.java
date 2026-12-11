@@ -168,6 +168,15 @@ class LanceManagedBlobDeclarationTest {
         assertThat(created.get().tableId()).isEqualTo(privateCreated.table().tableId());
         assertThat(privateCreated.nativeOriginalArrowInputAllocation()).isPresent();
         assertThat(privateCreated.table().schemaFence()).isEqualTo(observed.physicalSchemaSha256());
+        // Private Blob declaration remains a different original-input owner on either provider.
+        var ossMetadata = new LanceMetadata("lance", "oss://warehouse",
+                () -> new LanceCatalogStore(authority), Optional.of(nativePort));
+        var ossPrivate = ossMetadata.createPrivateBlobDefinition(session(),
+                new ConnectorTableMetadata(table.table(), List.of("id", "payload"),
+                        columns.stream().map(LanceColumn::metadata).toList(), properties), 1, 8192, 16384, 2);
+        assertThat(ossPrivate.nativeOriginalArrowInputAllocation()).isPresent();
+        assertThat(ossPrivate.nativeDatasetFileLimits()).isEmpty();
+        assertThat(ossPrivate.table().datasetUri()).startsWith("oss://warehouse/");
         var limits = new org.pangrova.connector.api.metadata.NativeOriginalInputLimits(1, 8192, 16384, 2);
         var schedulerOutput = (LanceOutputHandle) metadata.beginOriginalInputInsert(session(), stored, limits);
         assertThat(schedulerOutput.nativeOriginalArrowInputAllocation().orElseThrow().limits()).isEqualTo(limits);

@@ -5,11 +5,11 @@ use std::{
     ffi::c_char,
     fs::File,
     io::{Read, Seek, SeekFrom},
-    path::Path,
+    path::{Path, PathBuf},
     ptr,
     sync::Arc,
 };
-use arrow_array::ffi::FFI_ArrowArray;
+use arrow_array::{ffi::FFI_ArrowArray, RecordBatch};
 use arrow_schema::ffi::FFI_ArrowSchema;
 use lance_file::version::ConcreteFileVersion;
 use prost::Message;
@@ -30,6 +30,7 @@ type Result<T> = std::result::Result<T, String>;
 const MAXIMUM_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAXIMUM_TRANSACTION_BYTES: u64 = 1024 * 1024;
 const READ_WINDOW: usize = 64 * 1024;
+const MAX_FILES: usize = 256;
 
 /// Existing task grants are supplied by the actual Worker owner, not inferred
 /// from the original allocation or a default. This stage creates only spill.
@@ -58,14 +59,43 @@ pub(crate) struct LanceCOrdinaryFileFacts {
     pub(crate) columnar_conversion_copied_bytes: u64,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct LanceCOrdinaryStageFacts {
+    pub(crate) rows: u64,
+    pub(crate) bytes: u64,
+    pub(crate) file_count: u32,
+    pub(crate) columnar_conversion_copied_bytes: u64,
+}
+
+#[repr(C)]
+pub(crate) struct LanceCOrdinaryVerifiedData {
+    pub(crate) exact_revision: *const u8,
+    pub(crate) revision_len: usize,
+    pub(crate) observed_sha256: *const u8,
+}
+
+struct ClosedOrdinaryFile {
+    writer: ModernStagedWriter,
+    reader: Option<File>,
+    facts: LanceCOrdinaryFileFacts,
+}
+
 pub(crate) struct LanceCOrdinaryFileStage {
     runtime: Arc<Runtime>,
-    writer: ModernStagedWriter,
+    writer: Option<ModernStagedWriter>,
+    closed: Vec<ClosedOrdinaryFile>,
     binding: LanceWriteBinding,
     schema: lance_core::datatypes::Schema,
     base: Option<lance_table::format::Manifest>,
-    reader: Option<File>,
-    facts: Option<LanceCOrdinaryFileFacts>,
+    data_uris: Vec<String>,
+    spill: PathBuf,
+    spill_bytes: u64,
+    write_bytes: u64,
+    file_bytes: u64,
+    cache_bytes: u64,
+    active_input_bytes: u64,
+    facts: Option<LanceCOrdinaryStageFacts>,
     deadline: u64,
     failed: bool,
 }
@@ -77,8 +107,97 @@ impl LanceCOrdinaryFileStage {
 
     fn permitted(&self) -> Result<()> {
         self.active()?;
-        if self.failed {
-            return Err("Original ordinary file stage is poisoned".into());
+        if self.failed { return Err("Original ordinary file stage is poisoned".into()); }
+        Ok(())
+    }
+
+    fn open_next(&mut self) -> Result<()> {
+        if self.writer.is_some() { return Ok(()); }
+        if self.closed.len() >= self.data_uris.len() {
+            return Err("Original ordinary output roster is exhausted".into());
+        }
+        self.writer = Some(ModernStagedWriter::open_for_accepted_schema(&self.spill,
+            self.file_bytes, self.cache_bytes, ConcreteFileVersion::V2_0, &self.schema)
+            .map_err(|error| error.to_string())?);
+        self.active_input_bytes = 0;
+        Ok(())
+    }
+
+    // At most one actual SDK encoder is open. Previously sealed files retain
+    // only their exact local owner and observed metadata until finalization.
+    fn seal_active(&mut self) -> Result<()> {
+        let Some(writer) = self.writer.as_mut() else { return Ok(()); };
+        let summary = self.runtime.block_on(writer.finish()).map_err(|error| error.to_string())?;
+        if let Some(summary) = summary {
+            let facts = writer.closed_facts().map_err(|error| error.to_string())?;
+            let reader = writer.closed_stage().map_err(|error| error.to_string())?.open_completed_input()?;
+            let current_total = self.closed.iter().try_fold(summary.size_bytes, |sum, file| {
+                sum.checked_add(file.facts.bytes).ok_or("Ordinary aggregate spill extent overflow")
+            })?;
+            if self.closed.len() >= self.data_uris.len() || summary.size_bytes > self.file_bytes
+                || current_total > self.spill_bytes || current_total > self.write_bytes {
+                return Err("Ordinary closed files exceed the original task grant".into());
+            }
+            let facts = LanceCOrdinaryFileFacts {
+                rows: summary.num_rows, bytes: summary.size_bytes, sha256: facts.content_sha256,
+                columnar_conversion_copied_bytes: writer.conversion_copied_bytes(),
+            };
+            let writer = self.writer.take().ok_or("Missing original closed file owner")?;
+            self.closed.push(ClosedOrdinaryFile { writer, reader: Some(reader), facts });
+        } else {
+            if writer.metrics().rows != 0 { return Err("Ordinary empty encoder has observed rows".into()); }
+            writer.close_completed_stage().map_err(|error| error.to_string())?;
+            self.writer.take();
+        }
+        self.active_input_bytes = 0;
+        Ok(())
+    }
+
+    // A rollover target is a scheduling hint, not permission to exceed the
+    // hard 64MiB official file quota. Both observed encoder bytes and input
+    // row windows trigger rollover; a single unrepresentable row fails closed
+    // before any provider START. Slices borrow the already owned Arrow batch.
+    fn write_rows(&mut self, batch: &RecordBatch) -> Result<()> {
+        if batch.num_rows() == 0 { return Ok(()); }
+        let rows = batch.num_rows();
+        let input = u64::try_from(batch.get_array_memory_size()).map_err(|_| "Ordinary Arrow extent overflow")?;
+        let row_bytes = input.div_ceil(rows as u64).max(1);
+        let target = (self.file_bytes / 2).max(1);
+        let mut offset = 0usize;
+        while offset < rows {
+            self.active()?;
+            self.open_next()?;
+            // The last admitted slot retains the original full hard quota;
+            // a soft rollover must never manufacture an extra allocation.
+            let may_roll = self.closed.len() + 1 < self.data_uris.len();
+            if !may_roll {
+                let writer = self.writer.as_mut().ok_or("Missing original final encoder")?;
+                self.runtime.block_on(writer.write_native_rows(&batch.slice(offset, rows - offset)))
+                    .map_err(|error| error.to_string())?;
+                break;
+            }
+            let writer = self.writer.as_ref().ok_or("Missing original active encoder")?;
+            let observed = writer.reserved_stage_bytes();
+            let used = observed.max(self.active_input_bytes);
+            let remaining = target.saturating_sub(used);
+            if writer.metrics().rows > 0 && (remaining < row_bytes || used >= target) {
+                self.seal_active()?;
+                continue;
+            }
+            // A large batch is divided without copying or assuming its
+            // average row extent is an encoded-size proof. The actual SDK
+            // stage remains protected by the original write-before quota.
+            let capacity = usize::try_from((remaining / row_bytes).max(1)).unwrap_or(usize::MAX);
+            let count = (rows - offset).min(capacity);
+            let window = batch.slice(offset, count);
+            let writer = self.writer.as_mut().ok_or("Missing original active encoder")?;
+            self.runtime.block_on(writer.write_native_rows(&window)).map_err(|error| error.to_string())?;
+            self.active_input_bytes = self.active_input_bytes.checked_add(row_bytes.checked_mul(count as u64)
+                .ok_or("Ordinary input rollover extent overflow")?).ok_or("Ordinary input rollover extent overflow")?;
+            offset += count;
+            if writer.reserved_stage_bytes().max(self.active_input_bytes) >= target {
+                self.seal_active()?;
+            }
         }
         Ok(())
     }
@@ -127,13 +246,31 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_file_open(
         {
             return Err("Invalid original bounded ordinary file extent".into());
         }
-        let total = file.maximum_file_bytes.checked_add(file.maximum_transaction_bytes)
+        let maximum_files = if file.maximum_files == 0 { 1 } else { file.maximum_files as usize };
+        let data_uris = if file.data_uris.is_empty() {
+            vec![file.data_uri.clone()]
+        } else {
+            if file.data_uris.len() < 2 || file.data_uris.first() != Some(&file.data_uri) {
+                return Err("Original ordinary multi-file roster is incomplete".into());
+            }
+            file.data_uris.clone()
+        };
+        if maximum_files > MAX_FILES || data_uris.len() > maximum_files
+            || data_uris.iter().enumerate().any(|(ordinal, uri)| {
+                let suffix = if ordinal == 0 { String::new() } else { format!("-{ordinal:03}") };
+                *uri != format!("{}/data/{name}{suffix}.lance", binding.dataset_uri)
+            }) {
+            return Err("Invalid original ordinary output roster".into());
+        }
+        let stage_bytes = file.maximum_file_bytes.checked_mul(data_uris.len() as u64)
+            .ok_or("Ordinary task staging resource overflow")?;
+        let total = stage_bytes.checked_add(file.maximum_transaction_bytes)
             .ok_or("Ordinary file resource overflow")?;
         let read = total.checked_add(options.base_manifest_len as u64).ok_or("Ordinary file read overflow")?;
         let memory = (options.base_manifest_len as u64).checked_mul(2)
             .and_then(|base_bytes| file.writer_cache_bytes.checked_add(base_bytes))
             .ok_or("Ordinary file local decode memory overflow")?;
-        if file.maximum_file_bytes > options.spill_bytes || memory > options.native_memory_bytes
+        if stage_bytes > options.spill_bytes || memory > options.native_memory_bytes
             || read > options.object_read_bytes || total > options.object_write_bytes
         {
             return Err("Original ordinary file exceeds its actual task grant".into());
@@ -169,8 +306,13 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_file_open(
         let writer = ModernStagedWriter::open_for_accepted_schema(Path::new(&spill),
             file.maximum_file_bytes, file.writer_cache_bytes, ConcreteFileVersion::V2_0, &lance)
             .map_err(|error| error.to_string())?;
+        let file_bytes = file.maximum_file_bytes;
+        let cache_bytes = file.writer_cache_bytes;
         Ok(Box::into_raw(Box::new(LanceCOrdinaryFileStage {
-            runtime, writer, binding, schema: lance, base, reader: None, facts: None,
+            runtime, writer: Some(writer), closed: Vec::with_capacity(data_uris.len()),
+            binding, schema: lance, base, data_uris, spill: PathBuf::from(spill),
+            spill_bytes: options.spill_bytes, write_bytes: options.object_write_bytes,
+            file_bytes, cache_bytes, active_input_bytes: 0, facts: None,
             deadline: options.deadline_epoch_ms, failed: false,
         })))
     })
@@ -195,7 +337,7 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_file_write(
         stage.failed = true;
         let schema = unsafe { schema.as_ref() }.ok_or("Missing borrowed ordinary Arrow schema")?;
         let batch = unsafe { import_native_rows(owned, schema) }?;
-        stage.runtime.block_on(stage.writer.write_native_rows(&batch)).map_err(|error| error.to_string())?;
+        stage.write_rows(&batch)?;
         stage.active()?;
         stage.failed = false;
         Ok(0)
@@ -207,34 +349,41 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_file_write(
 #[no_mangle]
 pub(crate) unsafe extern "C" fn lance_ffi_ordinary_file_finish(
     stage: *mut LanceCOrdinaryFileStage,
-    output: *mut LanceCOrdinaryFileFacts,
+    output: *mut LanceCOrdinaryStageFacts,
 ) -> i32 {
     ffi(-1, || {
         let stage = unsafe { stage.as_mut() }.ok_or("Missing original ordinary file stage")?;
-        let output = unsafe { output.as_mut() }.ok_or("Missing ordinary file facts output")?;
+        let output = unsafe { output.as_mut() }.ok_or("Missing ordinary stage facts output")?;
         stage.permitted()?;
         if let Some(facts) = stage.facts { *output = facts; return Ok(0); }
         stage.failed = true;
-        let summary = stage.runtime.block_on(stage.writer.finish()).map_err(|error| error.to_string())?;
-        let facts = if let Some(summary) = summary {
-            let facts = stage.writer.closed_facts().map_err(|error| error.to_string())?;
-            stage.reader = Some(stage.writer.closed_stage().map_err(|error| error.to_string())?
-                .open_completed_input()?);
-            LanceCOrdinaryFileFacts {
-                rows: summary.num_rows, bytes: summary.size_bytes, sha256: facts.content_sha256,
-                columnar_conversion_copied_bytes: stage.writer.conversion_copied_bytes(),
-            }
-        } else {
-            if stage.writer.metrics().rows != 0 { return Err("Ordinary empty encoder has observed rows".into()); }
-            LanceCOrdinaryFileFacts {
-                columnar_conversion_copied_bytes: stage.writer.conversion_copied_bytes(),
-                ..LanceCOrdinaryFileFacts::default()
-            }
-        };
+        stage.seal_active()?;
+        let mut facts = LanceCOrdinaryStageFacts::default();
+        facts.file_count = stage.closed.len() as u32;
+        for file in &stage.closed {
+            facts.rows = facts.rows.checked_add(file.facts.rows).ok_or("Ordinary row total overflow")?;
+            facts.bytes = facts.bytes.checked_add(file.facts.bytes).ok_or("Ordinary physical total overflow")?;
+            facts.columnar_conversion_copied_bytes = facts.columnar_conversion_copied_bytes
+                .checked_add(file.facts.columnar_conversion_copied_bytes).ok_or("Ordinary conversion total overflow")?;
+        }
         stage.active()?;
         stage.facts = Some(facts);
         stage.failed = false;
         *output = facts;
+        Ok(0)
+    })
+}
+
+#[no_mangle]
+pub(crate) unsafe extern "C" fn lance_ffi_ordinary_file_facts(
+    stage: *mut LanceCOrdinaryFileStage, ordinal: u32, out: *mut LanceCOrdinaryFileFacts,
+) -> i32 {
+    ffi(-1, || {
+        let stage = unsafe { stage.as_ref() }.ok_or("Missing original ordinary file stage")?;
+        let output = unsafe { out.as_mut() }.ok_or("Missing original ordinal facts output")?;
+        stage.permitted()?;
+        if stage.facts.is_none() { return Err("Unsealed original ordinary stage".into()); }
+        *output = stage.closed.get(ordinal as usize).ok_or("Unknown original file ordinal")?.facts;
         Ok(0)
     })
 }
@@ -246,9 +395,8 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_file_finish(
 #[no_mangle]
 pub(crate) unsafe extern "C" fn lance_ffi_ordinary_file_prepare_transaction(
     stage: *mut LanceCOrdinaryFileStage,
-    exact_revision: *const u8,
-    revision_len: usize,
-    observed_sha256: *const u8,
+    receipts: *const LanceCOrdinaryVerifiedData,
+    receipt_count: usize,
     out: *mut LanceCBuffer,
 ) -> i32 {
     ffi(-1, || {
@@ -256,39 +404,46 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_file_prepare_transaction(
         unsafe { ptr::write(out, LanceCBuffer::empty()); }
         let stage = unsafe { stage.as_mut() }.ok_or("Missing original ordinary stage")?;
         stage.permitted()?;
-        let facts = stage.facts.ok_or("Original ordinary file has not completed")?;
+        let facts = stage.facts.ok_or("Original ordinary stage has not completed")?;
         let file = stage.binding.ordinary_file.as_ref().ok_or("Missing original ordinary extent")?;
-        if (facts.rows == 0) != (facts.bytes == 0) {
-            return Err("Original ordinary completed rows differ from its extent".into());
+        if receipt_count != facts.file_count as usize || receipt_count != stage.closed.len()
+            || (facts.rows == 0) != (receipt_count == 0) || (receipt_count == 0) != receipts.is_null() {
+            return Err("Original ordinary transaction differs from its exact completed data roster".into());
         }
-        let fragments = if facts.rows == 0 {
-            if !exact_revision.is_null() || revision_len != 0 || !observed_sha256.is_null() {
-                return Err("An empty ordinary stage has no original DATA receipt".into());
+        let receipts = if receipt_count == 0 { &[] } else {
+            unsafe { std::slice::from_raw_parts(receipts, receipt_count) }
+        };
+        let mut fragments = Vec::with_capacity(receipt_count);
+        let mut receipt_bytes = 0u64;
+        for (ordinal, (sealed, receipt)) in stage.closed.iter().zip(receipts).enumerate() {
+            if receipt.exact_revision.is_null() || receipt.revision_len == 0 || receipt.revision_len > 16 * 1024
+                || receipt.observed_sha256.is_null() {
+                return Err("Missing original independently verified ordinal data receipt".into());
             }
-            Vec::new()
-        } else {
-            if exact_revision.is_null() || revision_len == 0 || revision_len > 16 * 1024
-                || observed_sha256.is_null() {
-                return Err("Missing bounded independent ordinary file evidence".into());
+            receipt_bytes = receipt_bytes.checked_add(receipt.revision_len as u64 + 32)
+                .ok_or("Original DATA receipt extent overflow")?;
+            if receipt_bytes > file.maximum_transaction_bytes {
+                return Err("Original ordered DATA receipt metadata exceeds its grant".into());
             }
             let revision = ExactObjectRevisionRef::decode(unsafe {
-                std::slice::from_raw_parts(exact_revision, revision_len)
+                std::slice::from_raw_parts(receipt.exact_revision, receipt.revision_len)
             }).map_err(|_| "Invalid original ordinary file receipt")?;
-            let uri = url::Url::parse(&file.data_uri).map_err(|_| "Invalid original ordinary data URI")?;
+            let actual_uri = stage.data_uris.get(ordinal).ok_or("Unknown original data ordinal")?;
+            let uri = url::Url::parse(actual_uri).map_err(|_| "Invalid original ordinary data URI")?;
             if revision.provider != Provider::Oss as i32 || revision.scope_sha256.len() != 32
                 || revision.object_key != uri.path().trim_start_matches('/')
-                || revision.size_bytes != Some(facts.bytes) || facts.rows == 0 || facts.bytes == 0
+                || revision.size_bytes != Some(sealed.facts.bytes) || sealed.facts.rows == 0 || sealed.facts.bytes == 0
                 || !crate::source_version_ffi::valid_version(&revision.version_id) {
-                return Err("Original ordinary provider receipt differs from the closed SDK extent".into());
+                return Err("Original ordinal provider receipt differs from the closed SDK extent".into());
             }
-            let observed: [u8; 32] = unsafe { std::slice::from_raw_parts(observed_sha256, 32) }
+            let observed: [u8; 32] = unsafe { std::slice::from_raw_parts(receipt.observed_sha256, 32) }
                 .try_into().map_err(|_| "Expected original independent SHA-256")?;
-            let name = file.data_uri.rsplit('/').next().ok_or("Missing original allocated filename")?;
-            let fragment = stage.writer.closed_facts().map_err(|error| error.to_string())?
+            let name = actual_uri.rsplit('/').next().ok_or("Missing original allocated filename")?;
+            let fragment = sealed.writer.closed_facts().map_err(|error| error.to_string())?
                 .fragment_after_readback(&stage.schema, ConcreteFileVersion::V2_0, name, observed)
                 .map_err(|error| error.to_string())?;
-            vec![fragment]
-        };
+            fragments.push(fragment);
+        }
 
         // The pinned SDK allocates the ordinary initial operation metadata, not a
         // reconstructed Arrow field map. The unchanged original attempt selects
@@ -327,6 +482,7 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_file_prepare_transaction(
 #[no_mangle]
 pub(crate) unsafe extern "C" fn lance_ffi_ordinary_file_read(
     stage: *mut LanceCOrdinaryFileStage,
+    ordinal: u32,
     offset: u64,
     output: *mut u8,
     count: usize,
@@ -334,13 +490,15 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_file_read(
     ffi(-1, || {
         let stage = unsafe { stage.as_mut() }.ok_or("Missing original ordinary file stage")?;
         stage.permitted()?;
-        let facts = stage.facts.ok_or("Unsealed ordinary file stage")?;
+        if stage.facts.is_none() { return Err("Unsealed ordinary file stage".into()); }
+        let file = stage.closed.get_mut(ordinal as usize).ok_or("Unknown original file ordinal")?;
+        let facts = file.facts;
         if output.is_null() || count == 0 || count > READ_WINDOW
             || offset.checked_add(count as u64).is_none_or(|end| end > facts.bytes)
         {
             return Err("Invalid bounded ordinary file range".into());
         }
-        let reader = stage.reader.as_mut().ok_or("Missing original completed file reader")?;
+        let reader = file.reader.as_mut().ok_or("Missing original completed file reader")?;
         let destination = unsafe { std::slice::from_raw_parts_mut(output, count) };
         if reader.metadata().map_err(|error| error.to_string())?.len() != facts.bytes
             || reader.seek(SeekFrom::Start(offset)).and_then(|_| reader.read_exact(destination)).is_err()
@@ -364,15 +522,23 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_file_read(
 pub(crate) unsafe extern "C" fn lance_ffi_ordinary_file_close(stage: *mut LanceCOrdinaryFileStage) -> i32 {
     ffi(-1, || {
         let owner = unsafe { stage.as_mut() }.ok_or("Missing original ordinary file stage")?;
-        owner.reader = None;
-        if owner.failed {
-            owner.writer.abort_failed_stage().map_err(|error| error.to_string())?;
-        } else {
-            if let Err(error) = owner.runtime.block_on(owner.writer.finish()) {
-                owner.failed = true;
-                return Err(error.to_string());
+        if let Some(writer) = owner.writer.as_mut() {
+            if owner.failed {
+                writer.abort_failed_stage().map_err(|error| error.to_string())?;
+            } else {
+                if let Err(error) = owner.runtime.block_on(writer.finish()) {
+                    owner.failed = true;
+                    return Err(error.to_string());
+                }
+                writer.close_completed_stage().map_err(|error| error.to_string())?;
             }
-            owner.writer.close_completed_stage().map_err(|error| error.to_string())?;
+            owner.writer.take();
+        }
+        // Retry is idempotent if a previous local removal failed part way.
+        // Never drop an outstanding owner merely because one file closed.
+        for file in &mut owner.closed {
+            file.reader = None;
+            file.writer.close_completed_stage().map_err(|error| error.to_string())?;
         }
         drop(unsafe { Box::from_raw(stage) });
         Ok(0)

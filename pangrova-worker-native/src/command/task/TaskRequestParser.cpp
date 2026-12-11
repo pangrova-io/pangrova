@@ -2,6 +2,7 @@
 #include "command/task/TaskRequestParser.h"
 #include "engine/resource/WorkerStorageAuthority.h"
 #include "engine/resource/ExactObjectRoute.h"
+#include "engine/resource/OrdinaryFileAllocation.h"
 #include "lance/LanceBlobInputLimits.h"
 #include "engine/split/PathUtils.h"
 #include "engine/split/ExactSourceReadGate.h"
@@ -1950,12 +1951,12 @@ executor::WriteConfigInfo parseWriteOptions(
     if (originalInput || !(create ? !file.has_base_manifest() : ordinaryAppend) ||
         !lance.dataset_uri().starts_with("oss://")
         || !file.has_task_attempt() || file.task_attempt().SerializeAsString() != serialized_attempt
-        || file.data_uri() != lance.dataset_uri() + "/data/" + name + ".lance"
         || !file.maximum_file_bytes() || file.maximum_file_bytes() > 64ULL * 1024 * 1024
         || !file.maximum_transaction_bytes() || file.maximum_transaction_bytes() > 1024 * 1024
         || !file.writer_cache_bytes() || file.writer_cache_bytes() > file.maximum_file_bytes()) {
       throw std::invalid_argument("Ordinary write requires its exact original bounded allocation");
     }
+    (void)pangrova::resource::requireOrdinaryFileUris(lance, name);
     binding.ordinary_file = lance.SerializeAsString();
   }
   if (originalInput) {
@@ -2289,7 +2290,10 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request) {
             binding.dataset_uri());
         if (output.ordinary_file) {
           const auto& file = binding.ordinary_file();
-          const auto total = file.maximum_file_bytes() + file.maximum_transaction_bytes();
+          const auto count = file.data_uris_size() == 0 ? 1ULL : static_cast<uint64_t>(file.data_uris_size());
+          const auto stageBytes = file.maximum_file_bytes() * count;
+          const auto total = stageBytes + file.maximum_transaction_bytes();
+          const auto readBytes = total + (file.has_base_manifest() ? file.base_manifest().revision().size_bytes() : 0);
           // The cache has drained before metadata construction. Bound the
           // two small SDK/control buffers and one verification window by the
           // same existing task grant as the encoder.
@@ -2299,10 +2303,10 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request) {
               config.resource_limit.max_spill_bytes <= 0 || config.resource_limit.max_memory_bytes <= 0 ||
               config.resource_limit.max_object_store_read_bytes <= 0 ||
               config.resource_limit.max_object_store_write_bytes <= 0 ||
-              static_cast<uint64_t>(config.resource_limit.max_spill_bytes) < file.maximum_file_bytes() ||
+              static_cast<uint64_t>(config.resource_limit.max_spill_bytes) < stageBytes ||
               static_cast<uint64_t>(config.resource_limit.max_memory_bytes) <
                   std::max(file.writer_cache_bytes(), metadataMemory) ||
-              static_cast<uint64_t>(config.resource_limit.max_object_store_read_bytes) < total ||
+              static_cast<uint64_t>(config.resource_limit.max_object_store_read_bytes) < readBytes ||
               static_cast<uint64_t>(config.resource_limit.max_object_store_write_bytes) < total ||
               !storage.ParseFromString(output.storage_binding) || !storage.has_ordinary_oss_write_policy()) {
             throw std::invalid_argument("Ordinary initial output lacks its original Worker-local write grant");

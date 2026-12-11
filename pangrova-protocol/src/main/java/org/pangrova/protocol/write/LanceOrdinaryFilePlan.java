@@ -14,25 +14,32 @@ import org.pangrova.protocol.v2.LanceWriteBinding;
 import org.pangrova.protocol.v2.LanceWriteOperation;
 import org.pangrova.protocol.v2.OrdinaryDatasetFileIssuance;
 import org.pangrova.protocol.v2.TaskKind;
+import org.pangrova.protocol.v2.TaskAttemptId;
 import org.pangrova.protocol.v2.TaskRequest;
 
 import java.util.Objects;
 import java.util.HexFormat;
 import java.util.Optional;
+import java.util.List;
+import java.util.Locale;
+import java.util.stream.IntStream;
 
 /** Original ordinary managed Dataset allocation. No storage or task admission authority. */
 public final class LanceOrdinaryFilePlan {
     private static final long MAXIMUM_FILE_BYTES = 64L * 1024 * 1024;
     private static final long MAXIMUM_TRANSACTION_BYTES = 1024 * 1024;
+    public static final int MAXIMUM_FILES = 256;
 
     private LanceOrdinaryFilePlan() {}
 
     /** Encode the connector-owned bounds before a dispatch attempt exists. */
     public static OrdinaryDatasetFileIssuance template(NativeDatasetFileLimits limits) {
         Objects.requireNonNull(limits, "limits");
-        return OrdinaryDatasetFileIssuance.newBuilder().setMaximumFileBytes(limits.maximumFileBytes())
+        var template = OrdinaryDatasetFileIssuance.newBuilder().setMaximumFileBytes(limits.maximumFileBytes())
                 .setMaximumTransactionBytes(limits.maximumTransactionBytes())
-                .setWriterCacheBytes(limits.writerCacheBytes()).build();
+                .setWriterCacheBytes(limits.writerCacheBytes());
+        if (limits.maximumFiles() > 1) template.setMaximumFiles(limits.maximumFiles());
+        return template.build();
     }
 
     /** Original logical APPEND includes one exact accepted manifest receipt, not credentials. */
@@ -81,7 +88,7 @@ public final class LanceOrdinaryFilePlan {
         var output = write.getOutputBinding();
         var lance = output.getLance();
         var file = lance.getOrdinaryFile();
-        if (file.hasTaskAttempt() || !file.getDataUri().isEmpty()) {
+        if (file.hasTaskAttempt() || !file.getDataUri().isEmpty() || file.getDataUrisCount() != 0) {
             require(request);
             return request;
         }
@@ -105,7 +112,7 @@ public final class LanceOrdinaryFilePlan {
                         .getDigest().toByteArray()), lance.getExpectedReadVersion(), lance.getWriteId(),
                 lance.getGeneration(), issued.getDataUri(),
                 hex.formatHex(ProtocolChecksums.sha256(issued.toByteArray()).getDigest().toByteArray()),
-                java.util.List.of(), new PhysicalWriteIssuance.OrdinaryTransaction(
+                issued.getDataUrisList(), new PhysicalWriteIssuance.OrdinaryTransaction(
                         lance.getDatasetUri() + "/" + lance.getTransactionStagingPrefix(),
                         issued.getMaximumTransactionBytes()));
     }
@@ -114,7 +121,7 @@ public final class LanceOrdinaryFilePlan {
     public static OrdinaryDatasetFileIssuance require(TaskRequest request) {
         var lance = request.getExecutionOptions().getWrite().getOutputBinding().getLance();
         var file = lance.getOrdinaryFile();
-        var template = file.toBuilder().clearTaskAttempt().clearDataUri().build();
+        var template = file.toBuilder().clearTaskAttempt().clearDataUri().clearDataUris().build();
         if (!file.hasTaskAttempt() || !lance.equals(expected(request, lance, template))) {
             throw new IllegalArgumentException("Ordinary Dataset file differs from the original attempt");
         }
@@ -125,10 +132,8 @@ public final class LanceOrdinaryFilePlan {
             OrdinaryDatasetFileIssuance template) {
         requireShape(request, lance, template);
         var prefix = NativeWriteBinder.attemptPrefix(lance.getAllocationStagingPrefix(), request.getAttempt());
-        var name = prefix.substring(prefix.lastIndexOf('/') + 1) + ".lance";
-        var uri = StorageObjectScope.object("oss", lance.getDatasetUri(), lance.getDatasetUri() + "/data/" + name);
-        return lance.toBuilder().setTransactionStagingPrefix(prefix).setOrdinaryFile(template.toBuilder()
-                .setTaskAttempt(request.getAttempt()).setDataUri(uri)).build();
+        return lance.toBuilder().setTransactionStagingPrefix(prefix).setOrdinaryFile(
+                boundRoster(lance, template, request.getAttempt(), rosterCount(request, template))).build();
     }
 
     private static void requireShape(TaskRequest request, LanceWriteBinding lance, OrdinaryDatasetFileIssuance file) {
@@ -141,7 +146,6 @@ public final class LanceOrdinaryFilePlan {
         requireOutput(lance);
         requireBaseManifest(lance, file);
         requireLimits(file);
-        requireGrant(request, file);
     }
 
     private static void requireOutput(LanceWriteBinding lance) {
@@ -161,22 +165,57 @@ public final class LanceOrdinaryFilePlan {
         if (file.getMaximumFileBytes() <= 0 || file.getMaximumFileBytes() > MAXIMUM_FILE_BYTES
                 || file.getMaximumTransactionBytes() <= 0
                 || file.getMaximumTransactionBytes() > MAXIMUM_TRANSACTION_BYTES
-                || file.getWriterCacheBytes() <= 0 || file.getWriterCacheBytes() > file.getMaximumFileBytes()) {
+                || file.getWriterCacheBytes() <= 0 || file.getWriterCacheBytes() > file.getMaximumFileBytes()
+                || file.getMaximumFiles() < 0 || maximumFiles(file) > MAXIMUM_FILES) {
             throw new IllegalArgumentException("Invalid bounded ordinary Dataset file limits");
         }
     }
 
-    private static void requireGrant(TaskRequest request, OrdinaryDatasetFileIssuance file) {
+    public static int maximumFiles(OrdinaryDatasetFileIssuance file) {
+        return file.getMaximumFiles() == 0 ? 1 : file.getMaximumFiles();
+    }
+
+    /** Compute the complete physical roster before dispatch from the original actual resource grant. */
+    private static int rosterCount(TaskRequest request, OrdinaryDatasetFileIssuance file) {
         var grant = request.getResourceGrant();
-        long total = Math.addExact(file.getMaximumFileBytes(), file.getMaximumTransactionBytes());
+        long transaction = file.getMaximumTransactionBytes();
+        long fileBytes = file.getMaximumFileBytes();
         long baseBytes = file.hasBaseManifest() ? file.getBaseManifest().getRevision().getSizeBytes() : 0;
-        long read = Math.addExact(total, baseBytes);
+        long overhead = Math.addExact(transaction, baseBytes);
         long localMemory = Math.addExact(file.getWriterCacheBytes(), Math.multiplyExact(2L, baseBytes));
-        if (grant.getSpillBytes() < file.getMaximumFileBytes()
-                || grant.getNativeMemoryBytes() < localMemory
-                || grant.getObjectStoreReadBytes() < read || grant.getObjectStoreWriteBytes() < total) {
-            throw new IllegalArgumentException("Ordinary Dataset file exceeds its existing task resource grant");
+        if (grant.getNativeMemoryBytes() < localMemory || grant.getSpillBytes() < fileBytes
+                || grant.getObjectStoreReadBytes() < overhead || grant.getObjectStoreWriteBytes() < transaction) {
+            throw new IllegalArgumentException("Ordinary Dataset exceeds its existing task resource grant");
         }
+        long count = Math.min(maximumFiles(file), Math.min(grant.getSpillBytes() / fileBytes,
+                Math.min((grant.getObjectStoreReadBytes() - overhead) / fileBytes,
+                        (grant.getObjectStoreWriteBytes() - transaction) / fileBytes)));
+        if (count < 1) throw new IllegalArgumentException("Original grant cannot allocate an ordinary DATA file");
+        return Math.toIntExact(count);
+    }
+
+    /** Reconstruct the immutable original list from the admitted attempt and its retained roster cardinality. */
+    public static OrdinaryDatasetFileIssuance boundRoster(LanceWriteBinding lance,
+            OrdinaryDatasetFileIssuance template, TaskAttemptId attempt, int count) {
+        requireLimits(template);
+        if (count < 1 || count > maximumFiles(template) || template.hasTaskAttempt()
+                || !template.getDataUri().isEmpty() || template.getDataUrisCount() != 0) {
+            throw new IllegalArgumentException("Invalid original ordinary roster");
+        }
+        String prefix = NativeWriteBinder.attemptPrefix(lance.getAllocationStagingPrefix(), attempt);
+        String base = prefix.substring(prefix.lastIndexOf('/') + 1);
+        List<String> locations = IntStream.range(0, count).mapToObj(ordinal -> {
+            String suffix = ordinal == 0 ? "" : String.format(Locale.ROOT, "-%03d", ordinal);
+            return StorageObjectScope.object("oss", lance.getDatasetUri(),
+                    lance.getDatasetUri() + "/data/" + base + suffix + ".lance");
+        }).toList();
+        var bound = template.toBuilder().setTaskAttempt(attempt).setDataUri(locations.get(0));
+        if (count > 1) bound.addAllDataUris(locations);
+        return bound.build();
+    }
+
+    public static List<String> locations(OrdinaryDatasetFileIssuance file) {
+        return file.getDataUrisCount() == 0 ? List.of(file.getDataUri()) : file.getDataUrisList();
     }
 
     private static boolean ordinaryOperation(TaskRequest request, LanceWriteBinding lance) {

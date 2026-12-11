@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <span>
 #include <string>
+#include <vector>
 
 namespace pangrova::resource {
 
@@ -10,7 +11,7 @@ namespace pangrova::resource {
 // publication. The actual Java/Native owner remains responsible for transport,
 // resource grants and subsequent storage receipts; this never publishes.
 struct OrdinaryInitialInput {
-  std::string data;
+  std::vector<std::string> data;
   std::string transaction;
   std::string attempt;
   uint64_t rows;

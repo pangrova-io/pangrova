@@ -15,7 +15,7 @@ namespace pangrova::lance {
 class LanceOrdinaryFileStage;
 
 // Complete the original immutable slots in order under the exact same issued
-// task: DATA+TRANSACTION for nonempty, EMPTY_TRANSACTION alone for zero rows.
+// task: ordered DATA slots then one TRANSACTION, or EMPTY_TRANSACTION alone.
 // The returned official *uncommitted* fragment never publishes the table.
 protocol::v2::LanceWriteFragment deliverOriginalOrdinaryWrite(
     LanceOrdinaryFileStage& stage, const std::string& serializedOriginalBinding,

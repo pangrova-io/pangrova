@@ -153,6 +153,8 @@ message TaskFileCustodyRequest {
     EMPTY_TRANSACTION = 3;
   }
   Role role = 8;
+  // DATA only: the exact ordinal in the original admitted roster.
+  uint32 data_ordinal = 9;
   string task_id = 1;
   bytes original_seal_sha256 = 2;
   uint64 file_bytes = 3;

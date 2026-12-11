@@ -596,7 +596,13 @@ public final class LanceMetadata implements ConnectorMetadata {
                 && table.datasetUri().startsWith("oss://")) {
             var original = store.get().ordinaryAppendBase(table);
             return new LanceOutputHandle(table, allocation, mode, original.snapshot().reference(), null,
-                    original.manifest().revision());
+                    original.manifest().revision(), LanceOutputHandle.newOrdinaryLimits());
+        }
+        if (table.version() == 0 && operation == NativeWriteOperation.CREATE
+                && table.datasetUri().startsWith("oss://") && "INSERT".equals(mode)
+                && !LanceManagedBlobDeclaration.declared(table.properties())) {
+            return new LanceOutputHandle(
+                    table, allocation, mode, null, null, null, LanceOutputHandle.newOrdinaryLimits());
         }
         return new LanceOutputHandle(table, allocation, mode,
                 table.version() == 0 ? null : store.get().loadSnapshot(table).reference());

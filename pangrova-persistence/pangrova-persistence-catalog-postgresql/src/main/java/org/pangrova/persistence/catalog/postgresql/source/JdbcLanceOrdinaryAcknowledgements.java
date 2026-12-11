@@ -62,14 +62,16 @@ public final class JdbcLanceOrdinaryAcknowledgements {
                 JOIN write_commit_reserved_objects s ON s.fingerprint=o.fingerprint
                 JOIN worker_registry w ON w.worker_id=i.worker_id
                 WHERE i.task_id=? AND o.fingerprint=? AND s.ordinary_slot_role=?
+                    AND COALESCE(s.ordinary_data_ordinal,0)=?
                     AND w.admission_domain_id=? AND w.incarnation_id=?
                 FOR UPDATE OF s FOR SHARE OF w
                 """)) {
             read.setString(1, evidence.taskId());
             read.setString(2, evidence.fingerprint());
             read.setString(3, evidence.output().role().name());
-            read.setString(4, evidence.workerDomain());
-            read.setString(5, evidence.workerIncarnation());
+            read.setInt(4, evidence.output().ordinal());
+            read.setString(5, evidence.workerDomain());
+            read.setString(6, evidence.workerIncarnation());
             try (var row = read.executeQuery()) {
                 if (!row.next()) throw new IllegalStateException("No retained original ordinary acknowledgement slot");
                 requireOriginal(row, evidence);

@@ -60,15 +60,28 @@ typedef struct LanceCOrdinaryFileFacts {
   uint8_t sha256[32];
   uint64_t columnar_conversion_copied_bytes;
 } LanceCOrdinaryFileFacts;
+typedef struct LanceCOrdinaryStageFacts {
+  uint64_t rows;
+  uint64_t bytes;
+  uint32_t file_count;
+  uint64_t columnar_conversion_copied_bytes;
+} LanceCOrdinaryStageFacts;
+typedef struct LanceCOrdinaryVerifiedData {
+  const uint8_t* exact_revision;
+  size_t revision_len;
+  const uint8_t* observed_sha256; /* exactly 32 bytes */
+} LanceCOrdinaryVerifiedData;
 #define PANGROVA_LANCE_ORDINARY_FILE_CHUNK_BYTES 65536u
 LanceCOrdinaryFileStage* lance_ffi_ordinary_file_open(
     const LanceCOrdinaryFileOptions* options, const struct ArrowSchema* schema);
 /** Consumes the Arrow array, borrows schema. */
 int32_t lance_ffi_ordinary_file_write(LanceCOrdinaryFileStage* stage,
     struct ArrowArray* array, const struct ArrowSchema* schema);
-int32_t lance_ffi_ordinary_file_finish(LanceCOrdinaryFileStage* stage, LanceCOrdinaryFileFacts* facts);
+int32_t lance_ffi_ordinary_file_finish(LanceCOrdinaryFileStage* stage, LanceCOrdinaryStageFacts* facts);
+int32_t lance_ffi_ordinary_file_facts(LanceCOrdinaryFileStage* stage, uint32_t ordinal,
+    LanceCOrdinaryFileFacts* facts);
 /** Same opened completed local file; at most one bounded synchronous window. */
-int32_t lance_ffi_ordinary_file_read(LanceCOrdinaryFileStage* stage,
+int32_t lance_ffi_ordinary_file_read(LanceCOrdinaryFileStage* stage, uint32_t ordinal,
     uint64_t offset, uint8_t* output, size_t count);
 /** Successful local retirement consumes this pointer; failure retains it. */
 int32_t lance_ffi_ordinary_file_close(LanceCOrdinaryFileStage* stage);
@@ -124,7 +137,7 @@ int32_t lance_ffi_blob_stage_retire(LanceCBlobStage* stage);
 void lance_ffi_blob_stage_close(LanceCBlobStage* stage);
 
 /** ABI implemented by the pinned Rust crate and required by Native. */
-#define PANGROVA_LANCE_C_FFI_ABI_VERSION 22u
+#define PANGROVA_LANCE_C_FFI_ABI_VERSION 23u
 #define PANGROVA_LANCE_C_FFI_MAX_BLOB_FACTS 4096u
 #define PANGROVA_LANCE_C_FFI_MAX_BATCH_ROWS 1048576u
 
@@ -137,13 +150,11 @@ typedef enum LanceWriteOperation {
 
 /** Owned bytes returned by the FFI. Release exactly once with buffer_free. */
 typedef PangrovaFsBuffer LanceCBuffer;
-/** Bounded official metadata of an independently read and durably retained DATA version.
- * For a genuinely completed empty stage only, pass NULL revision, zero length and NULL
- * observed hash; no DATA receipt exists. Does not write the sidecar or publish a Dataset.
- * Caller owns the returned buffer. */
+/** One official transaction from the original contiguous verified DATA receipts.
+ * Empty completed stages pass NULL and zero count; no DATA receipt exists.
+ * Does not write the sidecar or publish a Dataset. Caller owns the buffer. */
 int32_t lance_ffi_ordinary_file_prepare_transaction(LanceCOrdinaryFileStage* stage,
-    const uint8_t* exact_revision, size_t revision_len, const uint8_t observed_sha256[32],
-    LanceCBuffer* out);
+    const LanceCOrdinaryVerifiedData* receipts, size_t receipt_count, LanceCBuffer* out);
 
 
 /** Exact Native pool allocation from the shared filesystem ABI. */
@@ -330,12 +341,16 @@ typedef struct LanceCJoinedReadOwner {
   void (*close)(void*);
 } LanceCJoinedReadOwner;
 
-// Original ordinary initial candidate. Nonempty inputs own DATA then TRANSACTION.
-// Empty inputs have data=NULL/data_len=0, rows=0 and only EMPTY_TRANSACTION.
+// Original ordinary candidate: ordered DATA slots then the one TRANSACTION.
+// Empty inputs have data=NULL/data_count=0, rows=0 and only EMPTY_TRANSACTION.
 // No provider write is performed here.
+typedef struct LanceCOrdinaryReceipt {
+  const uint8_t* bytes;
+  size_t len;
+} LanceCOrdinaryReceipt;
 typedef struct LanceCOrdinaryInitialInput {
-  const uint8_t* data;
-  size_t data_len;
+  const LanceCOrdinaryReceipt* data;
+  size_t data_count;
   const uint8_t* transaction;
   size_t transaction_len;
   uint8_t attempt_sha256[32];
@@ -387,7 +402,7 @@ int32_t lance_ffi_selected_partition_next(LanceCSelectedPartition* reader,
 // Release this cursor only, not the governing task or sibling cursor.
 void lance_ffi_selected_partition_close(LanceCSelectedPartition* reader);
 
-// Private ordinary maintenance role of the same official ABI22 candidate.
+// Private ordinary maintenance role of the same official ABI23 candidate.
 // Host holds complete original accepted source receipts, canonical plan and
 // V249 attempt authority, resource grants and actual retirement. No public
 // COMPACT admission, provider mutation, publication or terminal receipt.

@@ -2,6 +2,7 @@
 
 #ifdef PANGROVA_LINK_OSS_READER
 #include "engine/resource/ExactObjectRoute.h"
+#include "engine/resource/OrdinaryFileAllocation.h"
 #include "engine/resource/FileContentIdentity.h"
 #include "engine/resource/StorageReadLease.h"
 #include "engine/resource/oss/OssProviderSession.h"
@@ -71,7 +72,7 @@ OrdinaryInitialCandidate prepareOrdinaryInitialCandidate(const std::string& orig
   const auto& scope = reservation.exact_revision_scope_sha256();
   const auto& tenant = request.security().tenant_id();
   require(binding.has_ordinary_file() && !binding.ordinary_file().has_task_attempt() &&
-      binding.ordinary_file().data_uri().empty() &&
+      binding.ordinary_file().data_uri().empty() && binding.ordinary_file().data_uris_size() == 0 &&
       ((binding.operation() == pb::LANCE_WRITE_OPERATION_CREATE && binding.expected_read_version() == 0 &&
           !binding.has_base_snapshot() && !reservation.has_base_snapshot() && !binding.ordinary_file().has_base_manifest()) ||
        (binding.operation() == pb::LANCE_WRITE_OPERATION_APPEND && binding.expected_read_version() > 0 &&
@@ -92,10 +93,14 @@ OrdinaryInitialCandidate prepareOrdinaryInitialCandidate(const std::string& orig
         fragment.sha256().digest() == digest(fragment.commit_metadata()) &&
         elected.emplace(fragment.task_attempt().SerializeAsString(), &fragment).second);
   }
+  const auto perWinnerCap = ordinaryMaximumFiles(binding.ordinary_file());
   std::vector<pb::LanceReadObjectReceipt> receipts;
-  receipts.reserve(inputs.size() * 2);
+  receipts.reserve(inputs.size() + kMaximumOrdinaryDataFiles);
+  std::vector<std::vector<LanceCOrdinaryReceipt>> dataWires;
+  dataWires.reserve(inputs.size());
   std::vector<LanceCOrdinaryInitialInput> wires;
   wires.reserve(inputs.size());
+  size_t totalFiles = 0;
   uint64_t readBytes = 0;
   uint64_t expectedRows = 0;
   std::unordered_set<std::string> locations;
@@ -109,8 +114,10 @@ OrdinaryInitialCandidate prepareOrdinaryInitialCandidate(const std::string& orig
         fragment.operation() == binding.operation() && fragment.read_version() == binding.expected_read_version());
     elected.erase(winner);
     const bool empty = input.rows == 0;
-    require(input.data.empty() == empty);
-    pb::LanceReadObjectReceipt data, transaction;
+    require(input.data.empty() == empty && input.data.size() <= perWinnerCap &&
+        input.data.size() <= kMaximumOrdinaryDataFiles - totalFiles);
+    totalFiles += input.data.size();
+    pb::LanceReadObjectReceipt transaction;
     require(transaction.ParseFromString(input.transaction) && transaction.has_revision() &&
         transaction.has_content_sha256());
     const auto attemptSha = digest(input.attempt);
@@ -125,26 +132,34 @@ OrdinaryInitialCandidate prepareOrdinaryInitialCandidate(const std::string& orig
         transaction.revision().size_bytes() > 0 &&
         transaction.revision().size_bytes() <= binding.ordinary_file().maximum_transaction_bytes() &&
         transaction.revision().size_bytes() <= 1024 * 1024 && locations.insert(transaction.relative_path()).second);
-    if (!empty) {
-      require(data.ParseFromString(input.data) && data.has_revision() && data.has_content_sha256() &&
-          data.relative_path() == "data/" + name + ".lance" &&
+    uint64_t bytes = transaction.revision().size_bytes();
+    std::vector<LanceCOrdinaryReceipt> dataDescriptors;
+    dataDescriptors.reserve(input.data.size());
+    for (size_t ordinal = 0; ordinal < input.data.size(); ++ordinal) {
+      const auto& encoded = input.data[ordinal];
+      pb::LanceReadObjectReceipt data;
+      require(data.ParseFromString(encoded) && data.has_revision() && data.has_content_sha256() &&
+          data.relative_path() == "data/" + ordinaryFileName(name, ordinal) &&
           data.content_sha256().algorithm() == pb::Checksum::ALGORITHM_SHA256 &&
           data.content_sha256().digest().size() == 32 && data.revision().size_bytes() > 0 &&
           data.revision().size_bytes() <= binding.ordinary_file().maximum_file_bytes() &&
           data.revision().size_bytes() <= kMaxOriginalFileBytes && locations.insert(data.relative_path()).second);
+      require(data.revision().size_bytes() <= std::numeric_limits<uint64_t>::max() - bytes);
+      bytes += data.revision().size_bytes();
+      dataDescriptors.push_back({reinterpret_cast<const uint8_t*>(encoded.data()), encoded.size()});
+      receipts.push_back(std::move(data));
     }
-    // Independently hash whole files and bound repeated SDK metadata reads by
-    // the actual original immutable extents, not an unbounded default.
-    const auto bytes = (empty ? 0 : data.revision().size_bytes()) + transaction.revision().size_bytes();
+    // Independently hash every bounded file and the one original sidecar.
+    // The actual original immutable extents bound all SDK metadata reopens.
     require(bytes <= (std::numeric_limits<uint64_t>::max() - readBytes) / 4 &&
         input.rows <= std::numeric_limits<uint64_t>::max() - expectedRows);
     readBytes += bytes * 4;
     expectedRows += input.rows;
-    if (!empty) receipts.push_back(std::move(data));
     receipts.push_back(std::move(transaction));
+    dataWires.push_back(std::move(dataDescriptors));
     LanceCOrdinaryInitialInput wire{};
-    wire.data = empty ? nullptr : reinterpret_cast<const uint8_t*>(input.data.data());
-    wire.data_len = input.data.size();
+    wire.data = empty ? nullptr : dataWires.back().data();
+    wire.data_count = dataWires.back().size();
     wire.transaction = reinterpret_cast<const uint8_t*>(input.transaction.data());
     wire.transaction_len = input.transaction.size();
     std::copy_n(attemptSha.begin(), 32, wire.attempt_sha256);

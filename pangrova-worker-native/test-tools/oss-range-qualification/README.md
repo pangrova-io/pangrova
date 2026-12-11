@@ -198,7 +198,7 @@ no production provider registration or new SDK graph is added. The existing
 modern SDK proof graph may use these link arguments for its explicit fixture
 feature. The ordinary Iceberg callback returns actual historical metadata and
 bounded joined ranges under its original owner. The same opt-in archive
-also provides a selected Lance ABI22 fixture: its local SDK-file and isolated
+also provides a selected Lance ABI23 fixture: its local SDK-file and isolated
 versioned-S3 variants use the actual original Worker StorageReadLease and
 retained scoped reader. The actual S3 variant shares one original storage
 context, checks the host lease before/after selected output, and joins

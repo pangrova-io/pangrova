@@ -146,6 +146,11 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
         exerciseEmpty(MigratedPostgres.create(), temporary);
     }
 
+    @Test
+    void ordinarySdkRosterRetainsEachActualClosedFileAndOneTransaction() throws Exception {
+        exerciseMultiple(MigratedPostgres.create(), temporary);
+    }
+
     /** Real official compatibility SDK encodes one closed ordinary V2.0 file; it does not publish Pangrova. */
     public static Path localSdkFile(Path directory) throws Exception {
         return localSdkFile(directory, 32);
@@ -153,6 +158,10 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
 
     /** A single official data file with deterministic, nontrivial values spanning several readback windows. */
     public static Path localSdkFile(Path directory, int rowCount) throws Exception {
+        return localSdkFiles(directory, rowCount, rowCount).get(0);
+    }
+
+    private static List<Path> localSdkFiles(Path directory, int rowCount, int rowsPerFile) throws Exception {
         var schema = new Schema(List.of(Field.nullable("id", new ArrowType.Int(32, true))));
         var buffer = new ByteArrayOutputStream();
         Path uri = directory.resolve("sdk-local.lance");
@@ -173,12 +182,18 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
                 Data.exportArrayStream(allocator, reader, stream);
                 try (var sdk = Dataset.create(allocator, stream, uri.toString(), new WriteParams.Builder()
                         .withDataStorageVersion(WriteParams.LanceFileVersion.V2_0)
-                        .withEnableStableRowIds(true).withMaxRowsPerFile(rowCount).build())) {
-                    assertThat(sdk.getFragments()).hasSize(1);
-                    var file = sdk.getFragments().get(0).metadata().getFiles().get(0);
-                    assertThat(file.getFileMajorVersion()).isEqualTo(2);
-                    assertThat(file.getFileMinorVersion()).isZero();
-                    return uri.resolve("data").resolve(file.getPath());
+                        .withEnableStableRowIds(true).withMaxRowsPerFile(rowsPerFile)
+                        .withMaxRowsPerGroup(Math.min(rowsPerFile, 1024)).build())) {
+                    assertThat(sdk.getFragments()).hasSize((rowCount + rowsPerFile - 1) / rowsPerFile);
+                    var files = new java.util.ArrayList<Path>();
+                    for (var fragment : sdk.getFragments()) {
+                        assertThat(fragment.metadata().getFiles()).hasSize(1);
+                        var file = fragment.metadata().getFiles().get(0);
+                        assertThat(file.getFileMajorVersion()).isEqualTo(2);
+                        assertThat(file.getFileMinorVersion()).isZero();
+                        files.add(uri.resolve("data").resolve(file.getPath()));
+                    }
+                    return List.copyOf(files);
                 }
             }
         }
@@ -197,7 +212,7 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
                         new com.lancedb.lance.ReadOptions.Builder().build())) {
             rows = sdk.countRows();
         }
-        exerciseClosedSdkFiles(db, directory, Optional.of(sdkFile), transactionFile(dataset), rows);
+        exerciseClosedSdkFiles(db, directory, List.of(sdkFile), transactionFile(dataset), rows);
     }
 
     /** Actual SDK empty CREATE metadata: no encoded DATA file or invented row receipt. */
@@ -211,7 +226,14 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
             assertThat(sdk.countRows()).isZero();
             assertThat(sdk.getFragments()).isEmpty();
         }
-        exerciseClosedSdkFiles(db, directory, Optional.empty(), transactionFile(dataset), 0);
+        exerciseClosedSdkFiles(db, directory, List.of(), transactionFile(dataset), 0);
+    }
+
+    /** Three actual official SDK data files, one official transaction and one unused issued ordinal. */
+    public static void exerciseMultiple(DataSource db, Path directory) throws Exception {
+        var files = localSdkFiles(directory, 96, 32);
+        assertThat(files).hasSize(3);
+        exerciseClosedSdkFiles(db, directory, files, transactionFile(files.get(0).getParent().getParent()), 96);
     }
 
     private static Path transactionFile(Path dataset) throws java.io.IOException {
@@ -220,7 +242,7 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
         }
     }
 
-    private static void exerciseClosedSdkFiles(DataSource db, Path directory, Optional<Path> sdkFile,
+    private static void exerciseClosedSdkFiles(DataSource db, Path directory, List<Path> sdkFiles,
             Path transaction, long rows) throws Exception {
         PaimonCatalogAuthorityIntegrationTest.installSecurity(db);
         try (var ca = new TestTlsAuthority(directory);
@@ -230,7 +252,9 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
                     crc.update(bytes, 0, bytes.length);
                     return crc.getValue();
                 })) {
-            var original = original(db, wire.endpoint());
+            var original = sdkFiles.size() > 1 ? original(db, wire.endpoint(),
+                    new org.pangrova.connector.api.metadata.NativeDatasetFileLimits(MIB, MIB, 64 * 1024, 4))
+                    : original(db, wire.endpoint());
             var stage = original.catalog().openOrdinaryFile(original.task());
             var task = TaskRequest.parseFrom(original.task().task());
             var trust = TestHttpsEndpoint.trustContext(ca.root());
@@ -242,17 +266,22 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
             try (var control = new OrdinaryFileCustodyTestTransport(ca, registry, enrollment, original.exchange())) {
                 var nativeReceipts = control.callbacks(task, com.google.protobuf.ByteString.copyFrom(
                         HexFormat.of().parseHex(original.location().revisionScopeSha256())));
-                Optional<ExactReceipt> data = Optional.empty();
-                if (sdkFile.isPresent()) {
-                    data = Optional.of(transfer(db, directory.resolve("exact-readback.lance"), sdkFile.orElseThrow(),
-                            LanceOrdinaryFileAuthority.Role.DATA, original, stage, nativeReceipts, wire, trust));
+                var data = new java.util.ArrayList<ExactReceipt>();
+                var roster = org.pangrova.protocol.write.LanceOrdinaryFilePlan.inventory(task).locations();
+                for (int ordinal = 0; ordinal < sdkFiles.size(); ordinal++) {
+                    var receipt = transfer(db, directory.resolve("exact-readback-" + ordinal + ".lance"),
+                            sdkFiles.get(ordinal), LanceOrdinaryFileAuthority.Role.DATA, ordinal,
+                            original, stage, nativeReceipts, wire, trust);
+                    assertThat(receipt.uri()).isEqualTo(roster.get(ordinal));
+                    data.add(receipt);
                 }
+                if (sdkFiles.size() > 1) assertThat(roster).hasSize(4);
                 // Actual official compatibility SDK transaction bytes prove original custody only.
-                var role = data.isPresent() ? LanceOrdinaryFileAuthority.Role.TRANSACTION
-                        : LanceOrdinaryFileAuthority.Role.EMPTY_TRANSACTION;
+                var role = data.isEmpty() ? LanceOrdinaryFileAuthority.Role.EMPTY_TRANSACTION
+                        : LanceOrdinaryFileAuthority.Role.TRANSACTION;
                 var sidecar = transfer(db, directory.resolve("exact-readback.txn"), transaction,
-                        role, original, stage, nativeReceipts, wire, trust);
-                long puts = data.isPresent() ? 2 : 1;
+                        role, 0, original, stage, nativeReceipts, wire, trust);
+                long puts = data.size() + 1L;
                 assertThat(wire.requests().stream().filter(request -> request.method().equals("PUT")).count())
                         .isEqualTo(puts);
                 reopenTerminalPublication(db, original, task, data, sidecar, rows, control);
@@ -261,20 +290,21 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
     }
 
     private static ExactReceipt transfer(DataSource db, Path readback, Path sdkFile,
-            LanceOrdinaryFileAuthority.Role role, Original original, LanceOrdinaryFileAuthority.Session stage,
+            LanceOrdinaryFileAuthority.Role role, int ordinal, Original original,
+            LanceOrdinaryFileAuthority.Session stage,
             org.pangrova.worker.jni.NativeOrdinaryFileCallbacks nativeReceipts, OssVersionedObjectFixture wire,
             javax.net.ssl.SSLContext trust) throws Exception {
         var digest = digest(sdkFile);
-        var output = new LanceOrdinaryFileAuthority.Output(role, Files.size(sdkFile), digest);
+        var output = new LanceOrdinaryFileAuthority.Output(role, ordinal, Files.size(sdkFile), digest);
         var issuance = LanceOrdinaryFileAuthority.Issued.require(original.task());
         var root = original.location();
         var key = java.net.URI.create(issuance.objectUri(output)).getRawPath().substring(1);
         var path = key.substring(root.baseKey().length() + 1);
         var target = root.exactTarget(path, output.bytes());
         byte[] sha = HexFormat.of().parseHex(digest);
-        assertThat(start(nativeReceipts, role, output.bytes(), sha).phase())
+        assertThat(start(nativeReceipts, role, ordinal, output.bytes(), sha).phase())
                 .isEqualTo(org.pangrova.worker.jni.NativeOrdinaryFileCallbacks.Phase.PUT_ONCE);
-        assertThat(start(nativeReceipts, role, output.bytes(), sha).phase())
+        assertThat(start(nativeReceipts, role, ordinal, output.bytes(), sha).phase())
                 .isEqualTo(org.pangrova.worker.jni.NativeOrdinaryFileCallbacks.Phase.UNCERTAIN);
         var slot = stage.retained(output).slot();
         assertThat(slot.target()).isEqualTo(target);
@@ -286,13 +316,13 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
         }
         var encoded = ObjectRevisionCodec.encode(revision);
         switch (role) {
-            case DATA -> nativeReceipts.acknowledge(output.bytes(), sha, encoded.toByteArray());
+            case DATA -> nativeReceipts.acknowledgeData(ordinal, output.bytes(), sha, encoded.toByteArray());
             case TRANSACTION -> nativeReceipts.acknowledgeTransaction(output.bytes(), sha, encoded.toByteArray());
             case EMPTY_TRANSACTION -> nativeReceipts.acknowledgeEmptyTransaction(
                     output.bytes(), sha, encoded.toByteArray());
         }
         var reopened = original.catalog().openOrdinaryFile(original.task());
-        var acknowledgement = start(nativeReceipts, role, output.bytes(), sha);
+        var acknowledgement = start(nativeReceipts, role, ordinal, output.bytes(), sha);
         assertThat(acknowledgement.phase())
                 .isEqualTo(org.pangrova.worker.jni.NativeOrdinaryFileCallbacks.Phase.ACKNOWLEDGED);
         assertThat(acknowledgement.exactRevision()).isEqualTo(encoded.toByteString());
@@ -300,14 +330,14 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
         byte[] observed = independentlyRead(root, output, revision, trust, readback);
         for (int repeat = 0; repeat < 2; repeat++) {
             switch (role) {
-                case DATA -> nativeReceipts.confirm(output.bytes(), sha, encoded.toByteArray(), observed);
+                case DATA -> nativeReceipts.confirmData(ordinal, output.bytes(), sha, encoded.toByteArray(), observed);
                 case TRANSACTION -> nativeReceipts.confirmTransaction(
                         output.bytes(), sha, encoded.toByteArray(), observed);
                 case EMPTY_TRANSACTION -> nativeReceipts.confirmEmptyTransaction(
                         output.bytes(), sha, encoded.toByteArray(), observed);
             }
         }
-        var verified = start(nativeReceipts, role, output.bytes(), sha);
+        var verified = start(nativeReceipts, role, ordinal, output.bytes(), sha);
         assertThat(verified.phase()).isEqualTo(org.pangrova.worker.jni.NativeOrdinaryFileCallbacks.Phase.VERIFIED);
         assertThat(verified.exactRevision()).isEqualTo(encoded.toByteString());
         var retained = reopened.reserve(output);
@@ -331,7 +361,7 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
 
     /** The original terminal journal plus the unchanged durable write context, not a live Worker authorization. */
     private static void reopenTerminalPublication(DataSource db, Original original, TaskRequest task,
-            Optional<ExactReceipt> data, ExactReceipt transaction, long rows,
+            List<ExactReceipt> data, ExactReceipt transaction, long rows,
             OrdinaryFileCustodyTestTransport control) {
         var attempt = task.getAttempt();
         var binding = task.getExecutionOptions().getWrite().getOutputBinding().getLance();
@@ -347,11 +377,12 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
         var fragment = LanceWriteFragment.newBuilder().setContractVersion(2).setDatasetUri(binding.getDatasetUri())
                 .setWriteId(binding.getWriteId()).setTaskAttempt(attempt).setOperation(binding.getOperation())
                 .setReadVersion(binding.getExpectedReadVersion()).setSchemaFenceSha256(binding.getSchemaFenceSha256().getDigest())
-                .setRowsWritten(rows).setInputBytes(data.map(value -> value.revision().sizeBytes()).orElse(0L))
+                .setRowsWritten(rows)
+                .setInputBytes(data.stream().mapToLong(value -> value.revision().sizeBytes()).sum())
                 .setTransaction(reference).build();
         var issued = prepareOriginal(db, original, task, fragment, control);
         assertThat(issued.proof().publication().winners()).singleElement().satisfies(winner -> {
-            assertThat(winner.data()).isEqualTo(data);
+            assertThat(winner.data()).containsExactlyElementsOf(data);
             assertThat(winner.transaction()).isEqualTo(transaction);
         });
     }
@@ -434,9 +465,9 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
 
     private static org.pangrova.worker.jni.NativeOrdinaryFileCallbacks.StartReceipt start(
             org.pangrova.worker.jni.NativeOrdinaryFileCallbacks control,
-            LanceOrdinaryFileAuthority.Role role, long bytes, byte[] sha) {
+            LanceOrdinaryFileAuthority.Role role, int ordinal, long bytes, byte[] sha) {
         return switch (role) {
-            case DATA -> control.start(bytes, sha);
+            case DATA -> control.startData(ordinal, bytes, sha);
             case TRANSACTION -> control.startTransaction(bytes, sha);
             case EMPTY_TRANSACTION -> control.startEmptyTransaction(bytes, sha);
         };
@@ -522,13 +553,18 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
     }
 
     private static Original original(DataSource db, String endpoint) throws Exception {
+        return original(db, endpoint, null);
+    }
+
+    private static Original original(DataSource db, String endpoint,
+            org.pangrova.connector.api.metadata.NativeDatasetFileLimits limits) throws Exception {
         var worker = new Worker(UUID.randomUUID().toString(), WorkerExecutionIdentity.newBuilder()
                 .setAdmissionDomainId(UUID.randomUUID().toString())
                 .setIncarnationId(UUID.randomUUID().toString()).build());
         var fixturePlan = io.substrait.proto.Plan.newBuilder().setVersion(io.substrait.proto.Version.newBuilder()
                 .setMajorNumber(1)).build();
         return original(db, endpoint, worker, ignored -> Sha256Digests.sha256().digest(new byte[] {1}),
-                fixturePlan, 4 * MIB, null);
+                fixturePlan, 4 * MIB, null, Duration.ofMinutes(10), limits);
     }
 
     /** The issued task seals the real target process, physical schema and input plan before any write. */
@@ -544,6 +580,14 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
             io.substrait.proto.Plan plan, long nativeMemory,
             org.pangrova.coordinator.metadata.OrdinaryPublicationStorage finalStorage, Duration ownerLease)
             throws Exception {
+        return original(db, endpoint, worker, schemaFence, plan, nativeMemory, finalStorage, ownerLease, null);
+    }
+
+    static Original original(DataSource db, String endpoint, Worker worker,
+            java.util.function.Function<CatalogDescriptor, byte[]> schemaFence,
+            io.substrait.proto.Plan plan, long nativeMemory,
+            org.pangrova.coordinator.metadata.OrdinaryPublicationStorage finalStorage, Duration ownerLease,
+            org.pangrova.connector.api.metadata.NativeDatasetFileLimits limits) throws Exception {
         var descriptor = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "lance", CatalogState.ACTIVE,
                 Map.of("warehouse", WAREHOUSE, "native.storage.oss.endpoint", endpoint,
                         "native.storage.oss.region", "cn-hangzhou", "native.storage.oss.path-style-access", "true",
@@ -565,7 +609,7 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
                 schemaFence.apply(descriptor), 0, 1, 0);
         var output = new LanceOutputHandle(base, new NativeWriteAllocation(root, NativeWriteOperation.CREATE, 0,
                 base.schemaFence(), UUID.randomUUID().toString(), "_pangrova/write-staging/original",
-                UUID.randomUUID().toString(), List.of("id")), "INSERT", null);
+                UUID.randomUUID().toString(), List.of("id")), "INSERT", null, null, null, limits);
         catalog.createSchema("tenant", "db");
         // Isolated original managed metadata fixture. Public OSS definition CREATE remains unqualified.
         provisionDefinition(db, deployment, output.nativeDatasetFileSource().orElseThrow());
@@ -614,7 +658,7 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
         var output = new LanceOutputHandle(base, new NativeWriteAllocation(base.datasetUri(), NativeWriteOperation.APPEND,
                 base.version(), base.schemaFence(), writeId, "_pangrova/write-staging/" + writeId,
                 UUID.randomUUID().toString(), List.of("id")), "INSERT", reopened.snapshot().reference(), null,
-                reopened.manifest().revision());
+                reopened.manifest().revision(), prior.output().ordinaryLimits());
         assertThat(output.nativeDatasetFileSource().orElseThrow().payload()).containsExactly(current.payload());
         return issueOriginal(db, descriptor, deployment, catalog, output, owner, worker, plan, nativeMemory,
                 descriptor.properties().get("native.storage.oss.endpoint"), finalTransfer);
@@ -793,7 +837,8 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
 
     private static void verifyLedger(DataSource db, LanceOrdinaryFileAuthority.Slot slot) throws Exception {
         try (var c = db.getConnection(); var read = c.prepareStatement("""
-                SELECT s.state,s.object_version,s.ordinary_slot_role,o.worker_write_issuance_event,
+                SELECT s.state,s.object_version,s.ordinary_slot_role,s.ordinary_data_ordinal,
+                        o.worker_write_issuance_event,
                     (SELECT count(*) FROM managed_source_publications) AS publications
                 FROM write_commit_reserved_objects s JOIN iceberg_object_owners o USING(fingerprint)
                 WHERE s.reservation=?
@@ -804,6 +849,11 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
                 assertThat(row.getString("state")).isEqualTo("VERIFIED");
                 assertThat(row.getString("object_version")).isNotBlank();
                 assertThat(row.getString("ordinary_slot_role")).isEqualTo(slot.output().role().name());
+                if (slot.output().role() == LanceOrdinaryFileAuthority.Role.DATA) {
+                    assertThat(row.getInt("ordinary_data_ordinal")).isEqualTo(slot.output().ordinal());
+                } else {
+                    assertThat(row.getObject("ordinary_data_ordinal")).isNull();
+                }
                 assertThat(row.getObject("worker_write_issuance_event")).isNotNull();
                 assertThat(row.getLong("publications")).isZero();
                 assertThat(row.next()).isFalse();

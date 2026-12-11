@@ -47,7 +47,7 @@ public final class LanceOrdinaryAcknowledgement {
             case EMPTY_TRANSACTION -> LanceOrdinaryFileAuthority.Role.EMPTY_TRANSACTION;
             default -> throw new IllegalArgumentException("Expected the original ordinary role");
         };
-        var output = new Output(role, request.getFileBytes(),
+        var output = new Output(role, request.getDataOrdinal(), request.getFileBytes(),
                 HexFormat.of().formatHex(request.getFileSha256().toByteArray()));
         var revision = ObjectRevisionCodec.decode(request.getAcknowledge());
         if (revision.provider() != StorageType.OSS || revision.sizeBytes() != output.bytes()) {
@@ -91,7 +91,7 @@ public final class LanceOrdinaryAcknowledgement {
         if (!"lance".equals(allocation.provider()) || allocation.ordinaryTransaction() == null) {
             throw new IllegalArgumentException("Receipt has no original ordinary physical allocation");
         }
-        return output.role() == LanceOrdinaryFileAuthority.Role.DATA ? allocation.objectLocation()
+        return output.role() == LanceOrdinaryFileAuthority.Role.DATA ? allocation.locations().get(output.ordinal())
                 : allocation.ordinaryTransaction().prefix() + "/transaction-" + output.sha256() + ".pb";
     }
 }

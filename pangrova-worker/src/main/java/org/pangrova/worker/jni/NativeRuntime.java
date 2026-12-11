@@ -320,13 +320,14 @@ public final class NativeRuntime {
             var proof = org.pangrova.protocol.http.OriginalOrdinaryPublicationProof.parseFrom(proofBytes);
             var confirmed = org.pangrova.protocol.rest.task.OrdinaryPublicationWire.decodeProof(request, proof);
             int count = proof.getWinnersCount();
-            byte[][] data = new byte[count][];
+            byte[][][] data = new byte[count][][];
             byte[][] transaction = new byte[count][];
             byte[][] attempts = new byte[count][];
             long[] rows = new long[count];
             for (int index = 0; index < count; index++) {
                 var winner = proof.getWinners(index);
-                data[index] = winner.getData().toByteArray();
+                data[index] = winner.getDataList().stream().map(com.google.protobuf.MessageLite::toByteArray)
+                        .toArray(byte[][]::new);
                 transaction[index] = winner.getTransaction().toByteArray();
                 attempts[index] = winner.getAttempt().toByteArray();
                 rows[index] = winner.getRows();
@@ -345,7 +346,7 @@ public final class NativeRuntime {
     }
 
     private static native byte[][] nativePrepareOrdinaryInitialCandidate0(byte[] request, byte[] storage,
-            byte[][] data, byte[][] transaction, byte[][] attempts, long[] rows, long timestampMs,
+            byte[][][] data, byte[][] transaction, byte[][] attempts, long[] rows, long timestampMs,
             long expectedTotalRows);
 
     private static native long nativeCreateTaskExecutor0(byte[] taskRequestProto);

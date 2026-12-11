@@ -28,7 +28,7 @@ import java.util.Objects;
 public final class NativeOrdinaryFileCallbacks {
     private static final int SHA256_BYTES = 32;
     private final TaskRequest original;
-    private final String dataKey;
+    private final java.util.List<String> dataKeys;
     private final String transactionPrefix;
     private final String scope;
     private final RemoteTaskStatusReporter reporter;
@@ -42,7 +42,8 @@ public final class NativeOrdinaryFileCallbacks {
                 && !localScope.equals(bound.getBaseManifest().getRevision().getScopeSha256()))) {
             throw new IllegalArgumentException("Expected the original ordinary file and qualified exact route");
         }
-        dataKey = URI.create(bound.getDataUri()).getRawPath().substring(1);
+        dataKeys = LanceOrdinaryFilePlan.locations(bound).stream()
+                .map(uri -> URI.create(uri).getRawPath().substring(1)).toList();
         transactionPrefix = URI.create(LanceOrdinaryFilePlan.inventory(original).ordinaryTransaction().prefix())
                 .getRawPath().substring(1);
         scope = digest(localScope.toByteArray());
@@ -51,21 +52,34 @@ public final class NativeOrdinaryFileCallbacks {
 
     /** No retained task identifier, object key or security context is accepted from the Native callback. */
     public StartReceipt start(long size, byte[] sha256) {
-        return start(TaskFileCustodyRequest.Role.DATA, size, sha256);
+        return start(TaskFileCustodyRequest.Role.DATA, 0, size, sha256);
     }
 
     /** Same original task, separately retained official transaction metadata. */
     public StartReceipt startTransaction(long size, byte[] sha256) {
-        return start(TaskFileCustodyRequest.Role.TRANSACTION, size, sha256);
+        return start(TaskFileCustodyRequest.Role.TRANSACTION, 0, size, sha256);
     }
 
     /** Actual closed official empty transaction; never a DATA allocation. */
     public StartReceipt startEmptyTransaction(long size, byte[] sha256) {
-        return start(TaskFileCustodyRequest.Role.EMPTY_TRANSACTION, size, sha256);
+        return start(TaskFileCustodyRequest.Role.EMPTY_TRANSACTION, 0, size, sha256);
     }
 
-    private StartReceipt start(TaskFileCustodyRequest.Role role, long size, byte[] sha256) {
-        var file = file(role, size, sha256);
+    /** One actual closed DATA file from the original pre-issued ordinal. */
+    public StartReceipt startData(int ordinal, long size, byte[] sha256) {
+        return start(TaskFileCustodyRequest.Role.DATA, ordinal, size, sha256);
+    }
+
+    public void acknowledgeData(int ordinal, long size, byte[] sha256, byte[] revision) {
+        acknowledge(TaskFileCustodyRequest.Role.DATA, ordinal, size, sha256, revision);
+    }
+
+    public void confirmData(int ordinal, long size, byte[] sha256, byte[] revision, byte[] observedSha256) {
+        confirm(TaskFileCustodyRequest.Role.DATA, ordinal, size, sha256, revision, observedSha256);
+    }
+
+    private StartReceipt start(TaskFileCustodyRequest.Role role, int ordinal, long size, byte[] sha256) {
+        var file = file(role, ordinal, size, sha256);
         var result = reporter.exchangeFile(file, file.start(), original.getDeadlineEpochMs());
         return switch (result.getOutcomeCase()) {
             case PUT_ONCE -> new StartReceipt(Phase.PUT_ONCE, ByteString.EMPTY);
@@ -78,20 +92,20 @@ public final class NativeOrdinaryFileCallbacks {
 
     /** Receives only the genuine exact original provider version and closed-file facts. */
     public void acknowledge(long size, byte[] sha256, byte[] revision) {
-        acknowledge(TaskFileCustodyRequest.Role.DATA, size, sha256, revision);
+        acknowledge(TaskFileCustodyRequest.Role.DATA, 0, size, sha256, revision);
     }
 
     /** Preserve the original immutable sidecar acknowledgement, never the current version. */
     public void acknowledgeTransaction(long size, byte[] sha256, byte[] revision) {
-        acknowledge(TaskFileCustodyRequest.Role.TRANSACTION, size, sha256, revision);
+        acknowledge(TaskFileCustodyRequest.Role.TRANSACTION, 0, size, sha256, revision);
     }
 
     public void acknowledgeEmptyTransaction(long size, byte[] sha256, byte[] revision) {
-        acknowledge(TaskFileCustodyRequest.Role.EMPTY_TRANSACTION, size, sha256, revision);
+        acknowledge(TaskFileCustodyRequest.Role.EMPTY_TRANSACTION, 0, size, sha256, revision);
     }
 
-    private void acknowledge(TaskFileCustodyRequest.Role role, long size, byte[] sha256, byte[] revision) {
-        var file = file(role, size, sha256);
+    private void acknowledge(TaskFileCustodyRequest.Role role, int ordinal, long size, byte[] sha256, byte[] revision) {
+        var file = file(role, ordinal, size, sha256);
         var request = file.acknowledge(decode(revision));
         requireOutcome(reporter.retainFileAcknowledgement(file, request),
                 TaskFileCustodyReply.OutcomeCase.ACKNOWLEDGED);
@@ -99,34 +113,34 @@ public final class NativeOrdinaryFileCallbacks {
 
     /** Independent Native readback of this exact acknowledged revision. */
     public void confirm(long size, byte[] sha256, byte[] revision, byte[] observedSha256) {
-        confirm(TaskFileCustodyRequest.Role.DATA, size, sha256, revision, observedSha256);
+        confirm(TaskFileCustodyRequest.Role.DATA, 0, size, sha256, revision, observedSha256);
     }
 
     /** Independent version-pinned official transaction readback. */
     public void confirmTransaction(long size, byte[] sha256, byte[] revision, byte[] observedSha256) {
-        confirm(TaskFileCustodyRequest.Role.TRANSACTION, size, sha256, revision, observedSha256);
+        confirm(TaskFileCustodyRequest.Role.TRANSACTION, 0, size, sha256, revision, observedSha256);
     }
 
     public void confirmEmptyTransaction(long size, byte[] sha256, byte[] revision, byte[] observedSha256) {
-        confirm(TaskFileCustodyRequest.Role.EMPTY_TRANSACTION, size, sha256, revision, observedSha256);
+        confirm(TaskFileCustodyRequest.Role.EMPTY_TRANSACTION, 0, size, sha256, revision, observedSha256);
     }
 
-    private void confirm(TaskFileCustodyRequest.Role role, long size, byte[] sha256, byte[] revision,
+    private void confirm(TaskFileCustodyRequest.Role role, int ordinal, long size, byte[] sha256, byte[] revision,
             byte[] observedSha256) {
-        var file = file(role, size, sha256);
+        var file = file(role, ordinal, size, sha256);
         var request = file.confirm(decode(revision), digest(observedSha256));
         requireOutcome(reporter.exchangeFile(file, request, original.getDeadlineEpochMs()),
                 TaskFileCustodyReply.OutcomeCase.VERIFIED);
     }
 
-    private TaskFileCustodyWire file(TaskFileCustodyRequest.Role role, long size, byte[] sha256) {
+    private TaskFileCustodyWire file(TaskFileCustodyRequest.Role role, int ordinal, long size, byte[] sha256) {
         String closed = digest(sha256);
         String key = switch (role) {
-            case DATA -> dataKey;
+            case DATA -> dataKeys.get(ordinal);
             case TRANSACTION, EMPTY_TRANSACTION -> transactionPrefix + "/transaction-" + closed + ".pb";
             default -> throw new IllegalArgumentException("Missing ordinary file role");
         };
-        return new TaskFileCustodyWire(original, role,
+        return new TaskFileCustodyWire(original, role, ordinal,
                 new ExactObjectRevision.Target(StorageType.OSS, scope, key, size), closed);
     }
 

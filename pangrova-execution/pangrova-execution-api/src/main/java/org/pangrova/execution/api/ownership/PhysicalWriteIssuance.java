@@ -67,10 +67,17 @@ public record PhysicalWriteIssuance(String tenantId, String provider, String cat
         if (ordinaryTransaction != null) {
             String attempt = ordinaryTransaction.prefix().substring(ordinaryTransaction.prefix().lastIndexOf('/') + 1);
             int data = objectLocation.lastIndexOf("/data/");
-            if (!"lance".equals(provider) || !outputLocations.isEmpty() || data < 0
+            if (!"lance".equals(provider) || data < 0
                     || !objectLocation.substring(data + 6).equals(attempt + ".lance")
                     || !ordinaryTransaction.prefix().startsWith(objectLocation.substring(0, data) + "/")) {
                 throw new IllegalArgumentException("Ordinary transaction must belong to the original data attempt");
+            }
+            String stem = objectLocation.substring(0, objectLocation.length() - ".lance".length());
+            for (int ordinal = 1; ordinal < outputLocations.size(); ordinal++) {
+                String expected = stem + String.format(java.util.Locale.ROOT, "-%03d.lance", ordinal);
+                if (!expected.equals(outputLocations.get(ordinal))) {
+                    throw new IllegalArgumentException("Ordinary file roster differs from its original attempt");
+                }
             }
         }
         if (!outputLocations.isEmpty()) {

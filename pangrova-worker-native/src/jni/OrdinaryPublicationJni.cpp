@@ -12,23 +12,22 @@ void require(bool valid) {
 }
 void check(JNIEnv* env) { require(env && !env->ExceptionCheck()); }
 
-std::string incoming(JNIEnv* env, jbyteArray value, size_t limit, bool allowEmpty = false) {
+std::string incoming(JNIEnv* env, jbyteArray value, size_t limit) {
   require(value != nullptr);
   const auto length = env->GetArrayLength(value);
   check(env);
-  require(length >= 0 && (allowEmpty || length > 0) && static_cast<size_t>(length) <= limit);
-  if (length == 0) return {};
+  require(length > 0 && static_cast<size_t>(length) <= limit);
   std::string bytes(static_cast<size_t>(length), '\0');
   env->GetByteArrayRegion(value, 0, length, reinterpret_cast<jbyte*>(bytes.data()));
   check(env);
   return bytes;
 }
-std::string element(JNIEnv* env, jobjectArray values, jsize index, size_t limit, bool allowEmpty = false) {
+std::string element(JNIEnv* env, jobjectArray values, jsize index, size_t limit) {
   pangrova::jni::JniLocalFrameGuard frame(env, 2);
   require(frame.valid());
   auto value = static_cast<jbyteArray>(env->GetObjectArrayElement(values, index));
   check(env);
-  return incoming(env, value, limit, allowEmpty);
+  return incoming(env, value, limit);
 }
 jbyteArray outgoing(JNIEnv* env, const std::string& bytes) {
   require(!bytes.empty() && bytes.size() <= 8 * 1024 * 1024);
@@ -60,16 +59,33 @@ Java_org_pangrova_worker_jni_NativeRuntime_nativePrepareOrdinaryInitialCandidate
     std::vector<pangrova::resource::OrdinaryInitialInput> inputs;
     inputs.reserve(static_cast<size_t>(count));
     size_t totalBytes = 0;
+    size_t totalFiles = 0;
     for (jsize index = 0; index < count; ++index) {
       auto rowCount = rowCounts.at(static_cast<size_t>(index));
       require(rowCount >= 0);
       // The original request and receipt metadata remain bounded even over
       // many winning files. The data payload is never carried through JNI.
-      auto dataBytes = element(env, data, index, 16 * 1024, rowCount == 0);
-      require(dataBytes.empty() == (rowCount == 0));
+      pangrova::jni::JniLocalFrameGuard winnerFrame(env, 3);
+      require(winnerFrame.valid());
+      auto originals = static_cast<jobjectArray>(env->GetObjectArrayElement(data, index));
+      check(env);
+      require(originals != nullptr);
+      const auto files = env->GetArrayLength(originals);
+      check(env);
+      require(files >= 0 && files <= 256 && ((files == 0) == (rowCount == 0)));
+      totalFiles += static_cast<size_t>(files);
+      require(totalFiles <= 256);
+      std::vector<std::string> dataBytes;
+      dataBytes.reserve(static_cast<size_t>(files));
+      for (jsize ordinal = 0; ordinal < files; ++ordinal) {
+        auto receipt = element(env, originals, ordinal, 16 * 1024);
+        totalBytes += receipt.size();
+        require(totalBytes <= 2 * 1024 * 1024);
+        dataBytes.push_back(std::move(receipt));
+      }
       auto transactionBytes = element(env, transaction, index, 16 * 1024);
       auto attemptBytes = element(env, attempts, index, 16 * 1024);
-      totalBytes += dataBytes.size() + transactionBytes.size() + attemptBytes.size();
+      totalBytes += transactionBytes.size() + attemptBytes.size();
       require(totalBytes <= 2 * 1024 * 1024);
       inputs.push_back({std::move(dataBytes), std::move(transactionBytes), std::move(attemptBytes),
           static_cast<uint64_t>(rowCount)});

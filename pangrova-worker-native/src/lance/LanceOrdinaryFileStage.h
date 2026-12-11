@@ -8,6 +8,8 @@
 #include <cstdint>
 #include <istream>
 #include <memory>
+#include <span>
+#include <vector>
 #include <stdexcept>
 #include <streambuf>
 #include <string>
@@ -41,27 +43,39 @@ class LanceOrdinaryFileStage final {
     }
   }
 
-  LanceCOrdinaryFileFacts finish() {
-    LanceCOrdinaryFileFacts facts{};
+  LanceCOrdinaryStageFacts finish() {
+    LanceCOrdinaryStageFacts facts{};
     if (lance_ffi_ordinary_file_finish(stage_, &facts) != 0) {
       fail("Seal original ordinary Dataset stage");
-    }
-    if (facts.bytes != 0 && !stream_) {
-      buffer_ = std::make_unique<StageBuffer>(stage_, facts.bytes);
-      stream_ = std::make_unique<std::istream>(buffer_.get());
-      stream_->exceptions(std::ios::badbit);
     }
     return facts;
   }
 
-  // Retain the official SDK transaction only after the governing host's
-  // separate exact DATA readback and durable confirmation. No provider I/O.
-  std::string prepareTransaction(std::string_view exactRevision, std::string_view observedSha256) {
-    if (observedSha256.size() != 32) throw std::invalid_argument("Expected independent SHA-256 evidence");
+  LanceCOrdinaryFileFacts fileFacts(uint32_t ordinal) {
+    LanceCOrdinaryFileFacts facts{};
+    if (lance_ffi_ordinary_file_facts(stage_, ordinal, &facts) != 0 || !facts.bytes || !facts.rows) {
+      fail("Observe original ordinary closed ordinal");
+    }
+    return facts;
+  }
+
+  struct VerifiedData { std::string revision; std::string sha256; };
+
+  // The actual independent receipt for each original closed file is passed
+  // exactly once in ordinal order. Empty stage passes no DATA evidence.
+  std::string prepareTransaction(std::span<const VerifiedData> verified) {
+    std::vector<LanceCOrdinaryVerifiedData> receipts;
+    receipts.reserve(verified.size());
+    for (const auto& item : verified) {
+      if (item.revision.empty() || item.sha256.size() != 32) {
+        throw std::invalid_argument("Expected independent ordinal DATA evidence");
+      }
+      receipts.push_back({reinterpret_cast<const uint8_t*>(item.revision.data()), item.revision.size(),
+          reinterpret_cast<const uint8_t*>(item.sha256.data())});
+    }
     LanceCBuffer buffer{};
-    if (lance_ffi_ordinary_file_prepare_transaction(stage_,
-          reinterpret_cast<const uint8_t*>(exactRevision.data()), exactRevision.size(),
-          reinterpret_cast<const uint8_t*>(observedSha256.data()), &buffer) != 0) {
+    if (lance_ffi_ordinary_file_prepare_transaction(stage_, receipts.empty() ? nullptr : receipts.data(),
+          receipts.size(), &buffer) != 0) {
       fail("Prepare original ordinary SDK transaction");
     }
     struct Release {
@@ -74,27 +88,14 @@ class LanceOrdinaryFileStage final {
     return {reinterpret_cast<const char*>(buffer.data), buffer.len};
   }
 
-  // A genuine empty completed SDK stage contributes only its original
-  // EMPTY_TRANSACTION. No fabricated data object, version, or content hash.
-  std::string prepareEmptyTransaction() {
-    LanceCBuffer buffer{};
-    if (lance_ffi_ordinary_file_prepare_transaction(stage_, nullptr, 0, nullptr, &buffer) != 0) {
-      fail("Prepare original empty ordinary SDK transaction");
-    }
-    struct Release {
-      LanceCBuffer value;
-      ~Release() { lance_ffi_buffer_free(value); }
-    } release{buffer};
-    if (!buffer.data || !buffer.len || buffer.len > 1024 * 1024) {
-      throw std::runtime_error("Ordinary SDK returned an invalid empty transaction extent");
-    }
-    return {reinterpret_cast<const char*>(buffer.data), buffer.len};
-  }
-
-  // One opened original stage, with no additional file-sized spill or
-  // payload. The existing provider's two-pass SHA/MD5 reader can rewind it.
-  std::istream& stream() {
-    if (!stream_) throw std::logic_error("No completed ordinary file to transfer");
+  // Exactly one ordinal is streamed at a time, and its bounded retained
+  // reader can be rewound by the existing provider's digest/PUT owner.
+  std::istream& stream(uint32_t ordinal) {
+    const auto facts = fileFacts(ordinal);
+    stream_.reset();
+    buffer_ = std::make_unique<StageBuffer>(stage_, ordinal, facts.bytes);
+    stream_ = std::make_unique<std::istream>(buffer_.get());
+    stream_->exceptions(std::ios::badbit);
     return *stream_;
   }
 
@@ -120,7 +121,7 @@ class LanceOrdinaryFileStage final {
   // The only lookahead is one byte for stream EOF. A seek never opens a path.
   class StageBuffer final : public std::streambuf {
    public:
-    StageBuffer(LanceCOrdinaryFileStage* stage, uint64_t size) : stage_(stage), size_(size) {}
+    StageBuffer(LanceCOrdinaryFileStage* stage, uint32_t ordinal, uint64_t size) : stage_(stage), ordinal_(ordinal), size_(size) {}
 
    protected:
     int_type underflow() override {
@@ -180,12 +181,13 @@ class LanceOrdinaryFileStage final {
 
    private:
     void read(uint64_t offset, char* output, size_t count) {
-      if (lance_ffi_ordinary_file_read(stage_, offset, reinterpret_cast<uint8_t*>(output), count) != 0) {
+      if (lance_ffi_ordinary_file_read(stage_, ordinal_, offset, reinterpret_cast<uint8_t*>(output), count) != 0) {
         fail("Read original completed ordinary Dataset stage");
       }
     }
 
     LanceCOrdinaryFileStage* stage_;
+    uint32_t ordinal_;
     uint64_t size_;
     uint64_t next_ = 0;
     char peek_ = 0;

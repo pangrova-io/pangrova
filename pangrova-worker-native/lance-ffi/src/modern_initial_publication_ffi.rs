@@ -21,9 +21,15 @@ const MAX_WIRE: usize = 2 * 1024 * 1024;
 const MAX_WINNERS: usize = 256;
 
 #[repr(C)]
+pub(crate) struct LanceCOrdinaryReceipt {
+    pub(crate) bytes: *const u8,
+    pub(crate) len: usize,
+}
+
+#[repr(C)]
 pub(crate) struct LanceCOrdinaryInitialInput {
-    pub(crate) data: *const u8,
-    pub(crate) data_len: usize,
+    pub(crate) data: *const LanceCOrdinaryReceipt,
+    pub(crate) data_count: usize,
     pub(crate) transaction: *const u8,
     pub(crate) transaction_len: usize,
     pub(crate) attempt_sha256: [u8; 32],
@@ -94,7 +100,7 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_initial_prepare(
         if dataset_uri.is_null() || scope.is_null() || schema_fence.is_null() || fingerprint.is_null()
             || inputs.is_null() || owners.is_null() || out_transaction.is_null() || out_manifest.is_null()
             || out_rows.is_null() || count == 0 || count > MAX_WINNERS
-            || owner_count < count || owner_count > 2 * count
+            || owner_count < count || owner_count > count + MAX_WINNERS
             || metadata_budget == 0 || metadata_budget > MAX_METADATA || timestamp_ms == 0 {
             return Err("Missing bounded original ordinary final input".into());
         }
@@ -144,29 +150,34 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_initial_prepare(
         let mut decoded = Vec::with_capacity(count);
         let mut keys = HashSet::new();
         let mut expected_owners = 0usize;
+        let mut total_files = 0usize;
         for input in inputs {
-            wire_bytes = wire_bytes.checked_add(input.data_len).and_then(|sum| sum.checked_add(input.transaction_len))
-                .ok_or("Original ordinary descriptor byte overflow")?;
-            if wire_bytes > MAX_WIRE {
-                return Err("Original ordinary descriptor exceeds its bounded cohort".into());
+            if input.data_count > MAX_WINNERS - total_files
+                || (input.data_count == 0) != (input.rows == 0)
+                || (input.data_count == 0) != input.data.is_null() {
+                return Err("Original ordinary DATA roster exceeds its actual winner contract".into());
             }
-            let data = if input.rows == 0 {
-                if !input.data.is_null() || input.data_len != 0 {
-                    return Err("Empty ordinary winner has no original DATA receipt".into());
-                }
-                None
-            } else {
-                let data = unsafe { decode_receipt(&root, scope, input.data, input.data_len) }?;
-                if !keys.insert(data.path.clone()) {
+            total_files += input.data_count;
+            let original_data = if input.data_count == 0 { &[] } else {
+                unsafe { std::slice::from_raw_parts(input.data, input.data_count) }
+            };
+            let mut data = Vec::with_capacity(input.data_count);
+            for receipt in original_data {
+                wire_bytes = wire_bytes.checked_add(receipt.len).ok_or("Ordinary DATA descriptor overflow")?;
+                if wire_bytes > MAX_WIRE { return Err("Original ordinary descriptor exceeds its bound".into()); }
+                let receipt = unsafe { decode_receipt(&root, scope, receipt.bytes, receipt.len) }?;
+                if !keys.insert(receipt.path.clone()) {
                     return Err("Original ordinary receipt cohort repeats a physical object".into());
                 }
-                Some(data)
-            };
+                data.push(receipt);
+            }
+            wire_bytes = wire_bytes.checked_add(input.transaction_len).ok_or("Ordinary transaction descriptor overflow")?;
+            if wire_bytes > MAX_WIRE { return Err("Original ordinary descriptor exceeds its bound".into()); }
             let transaction = unsafe { decode_receipt(&root, scope, input.transaction, input.transaction_len) }?;
             if !keys.insert(transaction.path.clone()) {
                 return Err("Original ordinary receipt cohort repeats a physical object".into());
             }
-            expected_owners += if data.is_some() { 2 } else { 1 };
+            expected_owners += data.len() + 1;
             decoded.push((input, data, transaction));
         }
         if expected_owners != owner_count {
@@ -189,12 +200,13 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_initial_prepare(
                 let mut owners = slots.iter_mut();
                 for (input, data, transaction) in decoded {
                     rows = rows.checked_add(input.rows).ok_or("Original row total overflow")?;
-                    let data = if let Some(original) = data {
-                        Some((open_original(&joined, &original, owners.next()
-                            .ok_or("Missing original DATA owner")?).await?, original.digest))
-                    } else { None };
+                    let mut original_data = Vec::with_capacity(data.len());
+                    for original in data {
+                        original_data.push((open_original(&joined, &original, owners.next()
+                            .ok_or("Missing original ordered DATA owner")?).await?, original.digest));
+                    }
                     winners.push(OriginalInitialWinner {
-                        data,
+                        data: original_data,
                         transaction: open_original(&joined, &transaction, owners.next()
                             .ok_or("Missing original TRANSACTION owner")?).await?,
                         transaction_sha256: transaction.digest,

@@ -56,8 +56,8 @@ class LanceOriginalReadOwners final {
   // Initial ordinary publication has no accepted manifest. Its existing
   // original finalizer is the governing scope (not a fabricated accepted
   // source or borrow of the maintenance authority).
-  // Caller and SDK independently require ordered DATA/TRANSACTION pairs
-  // or one EMPTY_TRANSACTION per original winner, never dummy read slots.
+  // Caller and SDK independently require ordered DATA slots followed by one
+  // TRANSACTION, or one EMPTY_TRANSACTION per winner; no dummy read slots.
   LanceOriginalReadOwners(const protocol::v2::CatalogExecutionBinding& catalog, const std::string& root,
       const std::string& scope, std::span<const protocol::v2::LanceReadObjectReceipt* const> members,
       const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& originalTenant,

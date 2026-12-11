@@ -3,6 +3,7 @@
 
 #ifdef PANGROVA_LINK_OSS_READER
 #include "engine/resource/ExactObjectRoute.h"
+#include "engine/resource/OrdinaryFileAllocation.h"
 #include "engine/resource/RetainedPoolBuffer.h"
 #include "engine/resource/ScopedTaskReadDeadline.h"
 #include "engine/resource/TaskObjectReadBudget.h"
@@ -36,7 +37,7 @@ std::string hexDigest(const std::string& digest) {
 // One actual original DATA, TRANSACTION or EMPTY_TRANSACTION slot. Exact provider provenance,
 // elapsed budget and per-window accounting remain shared with the task.
 pb::ExactObjectRevisionRef deliverOriginalObject(
-    OrdinaryFileCustody::Role role, std::istream& source, const FileContentIdentity& content,
+    OrdinaryFileCustody::Role role, uint32_t ordinal, std::istream& source, const FileContentIdentity& content,
     const std::string& uri, const std::string& root, const pb::CatalogExecutionBinding& catalog,
     const pb::ObjectStoreExecutionBinding& storage, const std::string& tenant,
     const OssEncryptionPolicy& encryption, const std::shared_ptr<const OssProviderSession>& session,
@@ -56,7 +57,7 @@ pb::ExactObjectRevisionRef deliverOriginalObject(
         return std::make_unique<OssVersionedPutBody>(source, content, scratch, requireCurrent);
       });
   requireCurrent();
-  const auto start = receipts.start(role, content);
+  const auto start = receipts.start(role, ordinal, content);
   auto revision = start.revision;
   switch (start.phase) {
     case OrdinaryFileCustody::Phase::PutOnce:
@@ -70,7 +71,7 @@ pb::ExactObjectRevisionRef deliverOriginalObject(
         throw std::runtime_error("No complete original provider acknowledgement");
       }
       // Persist actual provider version before independent readback.
-      receipts.acknowledge(role, content, revision);
+      receipts.acknowledge(role, ordinal, content, revision);
       break;
     case OrdinaryFileCustody::Phase::Acknowledged:
     case OrdinaryFileCustody::Phase::Verified:
@@ -119,7 +120,7 @@ pb::ExactObjectRevisionRef deliverOriginalObject(
   const auto observed = digest.finish();
   if (observed != content) throw std::runtime_error("Independent exact-version readback differs");
   requireCurrent();
-  receipts.confirm(role, content, revision, observed.sha256);
+  receipts.confirm(role, ordinal, content, revision, observed.sha256);
   requireCurrent();
   return revision;
 }
@@ -159,6 +160,12 @@ pb::LanceWriteFragment deliverOriginalOrdinaryWrite(
       || original.has_original_input_allocation() || original.has_original_input_task() || !original.has_catalog()) {
     throw std::invalid_argument("Delivery requires the original bounded ordinary task and storage lease");
   }
+  FileContentDigest attemptDigest;
+  attemptDigest.append(file.task_attempt().SerializeAsString());
+  const auto dataUris = requireOrdinaryFileUris(original, "attempt-" + hexDigest(attemptDigest.finish().sha256));
+  if (file.maximum_file_bytes() > (writeBytes - file.maximum_transaction_bytes()) / dataUris.size()) {
+    throw std::invalid_argument("Original complete roster exceeds the admitted write grant");
+  }
   auto [bucket, key] = requireExactObjectLocation(provider, file.data_uri(), false);
   (void)bucket;
   const auto route = requireOrdinaryOssWriteRoute({provider, file.data_uri(), key,
@@ -175,26 +182,44 @@ pb::LanceWriteFragment deliverOriginalOrdinaryWrite(
   requireCurrent();
   const auto facts = stage.finish();
   const bool empty = facts.rows == 0;
-  if (empty != (facts.bytes == 0) || facts.bytes > file.maximum_file_bytes() || (empty && inputBytes != 0)) {
+  if (empty != (facts.bytes == 0) || empty != (facts.file_count == 0) ||
+      facts.file_count > dataUris.size() || facts.bytes > writeBytes - file.maximum_transaction_bytes() ||
+      (empty && inputBytes != 0)) {
     throw std::runtime_error("Original ordinary SDK rows differ from its completed physical extent");
   }
   const auto algorithm = policy.server_side_encryption() == pb::OrdinaryOssWritePolicy::AES256 ? "AES256" : "KMS";
   const OssEncryptionPolicy encryption(algorithm, policy.kms_key_id());
   std::shared_ptr<const OssProviderSession> session;
-  std::string transaction;
-  if (empty) {
-    // The official empty writer has no DATA slot to start, acknowledge or verify.
-    transaction = stage.prepareEmptyTransaction();
-  } else {
+  std::vector<LanceOrdinaryFileStage::VerifiedData> verified;
+  verified.reserve(facts.file_count);
+  if (!empty) session = std::make_shared<OssProviderSession>(route, storage);
+  uint64_t rows = 0, bytes = 0, receiptBytes = 0;
+  for (uint32_t ordinal = 0; ordinal < facts.file_count; ++ordinal) {
+    requireCurrent();
+    const auto fileFacts = stage.fileFacts(ordinal);
+    if (fileFacts.bytes > file.maximum_file_bytes() || fileFacts.bytes > facts.bytes - bytes ||
+        fileFacts.rows > facts.rows - rows) {
+      throw std::runtime_error("Original ordinal exceeds its admitted closed extent");
+    }
     const FileContentIdentity content{
-        {reinterpret_cast<const char*>(facts.sha256), sizeof(facts.sha256)}, facts.bytes};
-    session = std::make_shared<OssProviderSession>(route, storage);
-    const auto data = deliverOriginalObject(OrdinaryFileCustody::Role::Data, stage.stream(), content,
-        file.data_uri(), original.dataset_uri(), original.catalog(), storage, tenant,
+        {reinterpret_cast<const char*>(fileFacts.sha256), sizeof(fileFacts.sha256)}, fileFacts.bytes};
+    const auto data = deliverOriginalObject(OrdinaryFileCustody::Role::Data, ordinal, stage.stream(ordinal), content,
+        dataUris[ordinal], original.dataset_uri(), original.catalog(), storage, tenant,
         encryption, session, receipts, pool, readBudget, deadline, requireCurrent);
-    // Only the independently verified original DATA version may form this nonempty transaction.
-    transaction = stage.prepareTransaction(data.SerializeAsString(), content.sha256);
+    auto revision = data.SerializeAsString();
+    const auto receiptSize = revision.size() + content.sha256.size();
+    if (receiptSize > file.maximum_transaction_bytes() - receiptBytes) {
+      throw std::runtime_error("Original ordered DATA receipt metadata exceeds its bounded grant");
+    }
+    receiptBytes += receiptSize;
+    verified.push_back({std::move(revision), content.sha256});
+    rows += fileFacts.rows;
+    bytes += fileFacts.bytes;
   }
+  if (rows != facts.rows || bytes != facts.bytes) throw std::runtime_error("Original ordinal totals differ");
+  // Every actual DATA version has independently joined, in original order.
+  // A genuine empty task passes no DATA evidence. Both own one real sidecar.
+  auto transaction = stage.prepareTransaction(verified);
   if (transaction.size() > file.maximum_transaction_bytes()) throw std::runtime_error("SDK transaction exceeded grant");
   FileContentDigest transactionDigest;
   transactionDigest.append(transaction);
@@ -210,7 +235,7 @@ pb::LanceWriteFragment deliverOriginalOrdinaryWrite(
   }
   std::istringstream sidecar(std::move(transaction));
   const auto role = empty ? OrdinaryFileCustody::Role::EmptyTransaction : OrdinaryFileCustody::Role::Transaction;
-  const auto version = deliverOriginalObject(role, sidecar, metadata,
+  const auto version = deliverOriginalObject(role, 0, sidecar, metadata,
       uri, original.dataset_uri(), original.catalog(), storage, tenant,
       encryption, session, receipts, pool, readBudget, deadline, requireCurrent);
 

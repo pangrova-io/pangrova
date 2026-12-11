@@ -188,6 +188,13 @@ impl FileStage {
         Ok(())
     }
 
+    // Observed local encoder bytes, including its write-before reservation.
+    // This is a rollover hint only; the same hard stage quota remains authoritative.
+    #[cfg(feature = "official-candidate")]
+    pub(crate) fn reserved_bytes(&self) -> u64 {
+        self.quota.used.load(Ordering::Acquire)
+    }
+
     pub(crate) fn size(&self) -> std::result::Result<u64, String> {
         let size = std::fs::metadata(&self.file)
             .map_err(|error| error.to_string())?

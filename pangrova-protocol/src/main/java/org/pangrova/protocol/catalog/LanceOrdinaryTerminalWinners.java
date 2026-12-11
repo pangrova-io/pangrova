@@ -18,6 +18,7 @@ import org.pangrova.protocol.v2.LanceWriteOperation;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.protocol.v2.WriteOutputBinding;
 import org.pangrova.protocol.write.NativeWriteBinder;
+import org.pangrova.protocol.write.LanceOrdinaryFilePlan;
 
 import java.util.Arrays;
 import java.util.HexFormat;
@@ -69,7 +70,8 @@ public final class LanceOrdinaryTerminalWinners {
                 || lance.getOrdinaryFile().hasBaseManifest() != reservation.baseSnapshot().isPresent()
                 || lance.hasOriginalInputAllocation()
                 || lance.hasOriginalInputTask() || lance.getOrdinaryFile().hasTaskAttempt()
-                || !lance.getOrdinaryFile().getDataUri().isEmpty() || !lance.getDatasetUri().equals(base.datasetUri())
+                || !lance.getOrdinaryFile().getDataUri().isEmpty() || lance.getOrdinaryFile().getDataUrisCount() != 0
+                || !lance.getDatasetUri().equals(base.datasetUri())
                 || !Arrays.equals(base.schemaSha256(), lance.getSchemaFenceSha256().getDigest().toByteArray())
                 || intent.fragments().isEmpty() || intent.fragments().size() > LanceOrdinaryPublication.MAX_WINNERS) {
             throw new IllegalStateException("Ordinary finalizer requires its bounded original CREATE or APPEND");
@@ -168,7 +170,7 @@ public final class LanceOrdinaryTerminalWinners {
         public boolean empty() { return fragment.getRowsWritten() == 0; }
 
         /** Decode the actual admitted task and reconstruct its original physical extent. */
-        public Admission requireAdmission(byte[] sealBytes) {
+        public Admission requireAdmission(byte[] sealBytes, PhysicalWriteIssuance actual) {
             try {
                 var seal = TaskAdmissionSealRequest.parseFrom(sealBytes);
                 var attempt = fragment.getTaskAttempt();
@@ -178,14 +180,15 @@ public final class LanceOrdinaryTerminalWinners {
                 }
                 var catalog = lance.getCatalog();
                 var prefix = NativeWriteBinder.attemptPrefix(lance.getAllocationStagingPrefix(), attempt);
-                var file = lance.getOrdinaryFile().toBuilder().setTaskAttempt(attempt).setDataUri(dataUri()).build();
+                var file = LanceOrdinaryFilePlan.boundRoster(lance, lance.getOrdinaryFile(), attempt,
+                        actual.locations().size());
                 var expected = new PhysicalWriteIssuance(intent.tenantId(), catalog.getConnectorProvider(),
                         catalog.getCatalogName(), catalog.getCatalogIncarnationId(), catalog.getCatalogRevision(),
                         intent.catalogName() + "." + intent.tableName(),
                         HexFormat.of().formatHex(
                                 lance.getOutputHandle().getPayloadChecksum().getDigest().toByteArray()),
-                        lance.getExpectedReadVersion(), lance.getWriteId(), lance.getGeneration(), dataUri(),
-                        Sha256Digests.sha256Hex(file.toByteArray()), List.of(),
+                        lance.getExpectedReadVersion(), lance.getWriteId(), lance.getGeneration(), file.getDataUri(),
+                        Sha256Digests.sha256Hex(file.toByteArray()), file.getDataUrisList(),
                         new PhysicalWriteIssuance.OrdinaryTransaction(datasetUri() + "/" + prefix,
                                 file.getMaximumTransactionBytes()));
                 return new Admission(expected, Sha256Digests.sha256Hex(sealBytes), seal.getDeadlineEpochMs(),
@@ -209,8 +212,7 @@ public final class LanceOrdinaryTerminalWinners {
             }
         }
 
-        public LanceOrdinaryPublication.Winner retained(java.util.Optional<ExactReceipt> data,
-                ExactReceipt transaction) {
+        public LanceOrdinaryPublication.Winner retained(List<ExactReceipt> data, ExactReceipt transaction) {
             return new LanceOrdinaryPublication.Winner(fragment.getTaskAttempt(), data, transaction,
                     fragment.getRowsWritten(), fragment.getInputBytes());
         }

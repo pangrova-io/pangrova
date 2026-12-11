@@ -360,6 +360,11 @@ message OrdinaryDatasetFileIssuance {
   string data_uri = 5;
   // For APPEND only: the original accepted exact manifest, independently reopened.
   LanceReadObjectReceipt base_manifest = 6;
+  // Explicit original logical file-count cap. Zero retains the original single-file cohort.
+  uint32 maximum_files = 7;
+  // Exact attempt-bound roster, populated only for two or more allocated DATA files.
+  // The first member is data_uri; subsequent members use the original ordinal.
+  repeated string data_uris = 8;
 }
 
 // Private original Arrow producer allocation. The ordinary LanceWriteBinding
