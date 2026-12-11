@@ -255,7 +255,7 @@ class UnifiedMemoryAccountingTest {
     private TaskInfo buildTaskInfo(String queryId, String taskId, long memoryBytes) {
         var request = org.pangrova.testing.testkit.CanonicalTaskRequestTestFixture.builder(
                         taskId, queryId, 0, 0,
-                        TaskKind.TASK_KIND_COMPUTE,
+                        TaskKind.TASK_KIND_READ,
                         "plan".getBytes(java.nio.charset.StandardCharsets.UTF_8))
                 .setResourceGrant(StageResourceGrant.newBuilder()
                         .setGrantId(taskId + ":grant").setNativeMemoryBytes(memoryBytes)

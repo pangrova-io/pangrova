@@ -115,7 +115,7 @@ class TaskMemoryRequestorFailureTest {
             assertThat(node.tryReserve(16)).isEqualTo(16);
             var request = CanonicalTaskRequestTestFixture.builder(
                             "failing-task", "request-query", 1, 0,
-                            TaskKind.TASK_KIND_COMPUTE, new byte[0])
+                            TaskKind.TASK_KIND_READ, new byte[0])
                     .setResourceGrant(org.pangrova.protocol.v2.StageResourceGrant.newBuilder()
                             .setGrantId("failing-task:grant").setNativeMemoryBytes(80).setCpuSlots(1))
                     .build();

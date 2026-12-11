@@ -149,6 +149,6 @@ class QueryCancellationPropagatorIntegrationTest {
     private static SubmitTaskRequest requestForQuery(String queryId) {
         return CanonicalTaskRequestTestFixture.request(
                 "task-" + (taskCounter++), queryId, 0, 0,
-                TaskKind.TASK_KIND_COMPUTE, "plan".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                TaskKind.TASK_KIND_READ, "plan".getBytes(java.nio.charset.StandardCharsets.UTF_8));
     }
 }

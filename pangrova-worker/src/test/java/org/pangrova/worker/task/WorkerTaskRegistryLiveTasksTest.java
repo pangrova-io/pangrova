@@ -113,7 +113,7 @@ class WorkerTaskRegistryLiveTasksTest {
     }
 
     private static TaskInfo running(String taskId, String queryId) {
-        var info = new TaskInfo(taskId, queryId, null, Instant.now());
+        var info = new TaskInfo(taskId, org.pangrova.testing.testkit.CanonicalTaskRequestTestFixture.request(taskId, queryId, 0, 0, org.pangrova.protocol.v2.TaskKind.TASK_KIND_READ, "plan".getBytes(java.nio.charset.StandardCharsets.UTF_8)), Instant.now());
         assertThat(info.compareAndSetState(TaskState.RECEIVED, TaskState.INITIALIZING)).isTrue();
         assertThat(info.compareAndSetState(TaskState.INITIALIZING, TaskState.RUNNING)).isTrue();
         return info;

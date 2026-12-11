@@ -48,7 +48,7 @@ class TaskManagerTest {
             pool.submit(() -> {
                 try {
                     startBarrier.await();
-                    String id = manager.submitTask(buildRequest());
+                    String id = manager.submitTask(buildRequest(manager));
                     taskIds.add(id);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
@@ -87,7 +87,7 @@ class TaskManagerTest {
             pool.submit(() -> {
                 try {
                     startBarrier.await();
-                    String id = manager.submitTask(buildRequest());
+                    String id = manager.submitTask(buildRequest(manager));
                     taskIds.add(id);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
@@ -108,11 +108,17 @@ class TaskManagerTest {
         }
     }
 
-    private static int taskCounter = 0;
+    private static final java.util.concurrent.atomic.AtomicInteger TASK_COUNTER =
+            new java.util.concurrent.atomic.AtomicInteger();
 
-    private static SubmitTaskRequest buildRequest() {
-        return CanonicalTaskRequestTestFixture.request(
-                "task-" + (taskCounter++), "test-query", 0, 0,
-                TaskKind.TASK_KIND_COMPUTE, "plan".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    private static SubmitTaskRequest buildRequest(TaskManager manager) {
+        var base = CanonicalTaskRequestTestFixture.builder(
+                "task-" + TASK_COUNTER.incrementAndGet(), "test-query", 0, 0,
+                TaskKind.TASK_KIND_READ,
+                "plan".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        return SubmitTaskRequest.from(base
+                .setAttempt(base.getAttempt().toBuilder()
+                        .setWorkerExecutionIdentity(manager.workerExecutionIdentity().toProto()))
+                .build());
     }
 }
