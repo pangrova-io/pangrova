@@ -1093,9 +1093,10 @@ proto::LanceBlobCandidateObserveResult LanceDatasetPublication::observeBlobCandi
       "Blob candidate observation requires bounded original retained stage");
   proto::LanceBlobCandidateObserveResult result;
   if (stage.dataset_uri().starts_with("oss://")) {
-    require(!append, "Original OSS Blob candidate requires its private initial CREATE");
     ensureRuntime();
-    const auto response = runQualifiedOssBlobCandidate(request, canonical(request), storageBinding);
+    const auto bytes = canonical(request);
+    const auto response = append ? runQualifiedOssBlobAppendCandidate(request, bytes, storageBinding)
+                                 : runQualifiedOssBlobCandidate(request, bytes, storageBinding);
     require(result.ParseFromString(response), "Original OSS Blob candidate returned an invalid result");
     validateKnownFields(result);
   } else {

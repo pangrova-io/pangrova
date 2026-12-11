@@ -22,6 +22,10 @@ final class JdbcLanceBlobParents {
             return Optional.empty();
         }
         var parent = reservation.baseSnapshot().orElseThrow();
+        if (parent.datasetUri().startsWith("oss://") && (!LanceBlobAppendParent.isOriginalOssAppend(writeBinding)
+                || !JdbcLanceBlobStages.hasOriginalOssSeal(c, parent, true))) {
+            throw new IllegalStateException("Original OSS Blob APPEND requires its accepted independent parent");
+        }
         var closure = JdbcSourceExactClosures.accepted(c, parent).orElseThrow(() ->
                 new IllegalStateException("Managed Blob APPEND lacks its original exact accepted parent"));
         if (closure.dataObjects() <= 0 || closure.dataObjects() >= LanceBlobAppendParent.MAX_MEMBERS

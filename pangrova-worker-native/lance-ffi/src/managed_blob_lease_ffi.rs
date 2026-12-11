@@ -12,10 +12,10 @@ use crate::{
     canonical::pangrova::protocol::v2::{LanceBlobAppendBase, OriginalArrowRetainedMediaInput},
     managed_blob_write::{prepare_managed_blob_append, prepare_managed_blob_append_resolved, prepare_managed_blob_create,
         managed_blob_input_schema, PreparedManagedBlob},
-    modern_blob_ffi::{reopen_blob_append_parent, resolve_retained_append_input},
+    modern_blob_ffi::{reopen_blob_append_parent, reopen_oss_blob_append_parent, resolve_retained_append_input},
     modern_retained_source::joined_source,
     modern_storage_ffi::LanceCStorage,
-    joined_owner::JoinedReadTask,
+    joined_owner::{JoinedReadTask, native_owner::LanceCJoinedReadOwner},
     managed_reference::remaining_commit_time,
     modern_read_ffi::{ffi, runtime},
     write_identity::{hex_digest, parse_required_string},
@@ -185,6 +185,50 @@ unsafe fn blob_stage_append(
                         options.stage_bytes, options.metadata_bytes, &intent, transaction,
                         timestamp, &parent).await.map_err(|error| error.to_string())
                 }
+            }.await;
+            task.close().await.map_err(|error| error.to_string())?;
+            remaining_commit_time(deadline)?;
+            result
+        })?;
+        stage_result(runtime, prepared, info)
+    })
+}
+
+/// Original private OSS APPEND receives the already admitted, finite parent
+/// read owners. No provider configuration, discovery, PUT authority or new
+/// physical state crosses this ABI. The old S3 APPEND entry is unchanged.
+#[no_mangle]
+pub unsafe extern "C" fn lance_ffi_blob_stage_append_from_joined(
+    stream: *mut FFI_ArrowArrayStream, options: *const LanceCBlobStageOptions,
+    base: *const u8, base_len: usize, owners: *mut LanceCJoinedReadOwner,
+    count: usize, deadline: u64, info: *mut LanceCBlobStageInfo,
+) -> *mut LanceCBlobStage {
+    ffi(ptr::null_mut(), || {
+        if stream.is_null() { return Err("Missing managed Blob Arrow stream".into()); }
+        let moved = unsafe { FFI_ArrowArrayStream::from_raw(stream) };
+        let options = unsafe { options.as_ref() }.ok_or("Missing managed Blob stage options")?;
+        if info.is_null() || base.is_null() || base_len == 0 || base_len > 16 * 1024 * 1024
+            || owners.is_null() || count < 2 || count > 256 {
+            return Err("Original OSS Blob APPEND requires its bounded exact joined parent".into());
+        }
+        remaining_commit_time(deadline)?;
+        let base_bytes = unsafe { slice::from_raw_parts(base, base_len) };
+        let base = LanceBlobAppendBase::decode(base_bytes).map_err(|error| error.to_string())?;
+        if base.encode_to_vec() != base_bytes { return Err("Original OSS Blob parent is not canonical".into()); }
+        let directory = parse_required_string(options.spill_directory, "spill_directory", 4096)?;
+        let input = ArrowArrayStreamReader::try_new(moved).map_err(|error| error.to_string())?;
+        let slots = unsafe { slice::from_raw_parts_mut(owners, count) };
+        let runtime = runtime()?;
+        let task = Arc::new(JoinedReadTask::default());
+        let prepared = runtime.block_on(async {
+            let result = async {
+                let (parent, _source) = unsafe { reopen_oss_blob_append_parent(&base, slots,
+                    task.clone(), options.metadata_bytes).await }?;
+                prepare_managed_blob_append(Path::new(&directory), Box::new(input),
+                    usize::try_from(options.input_bytes).map_err(|error| error.to_string())?,
+                    options.stage_bytes, options.metadata_bytes, &hex_digest(&options.intent_sha256),
+                    Uuid::from_bytes(options.transaction_uuid), u128::from(options.timestamp_nanos), &parent)
+                    .await.map_err(|error| error.to_string())
             }.await;
             task.close().await.map_err(|error| error.to_string())?;
             remaining_commit_time(deadline)?;

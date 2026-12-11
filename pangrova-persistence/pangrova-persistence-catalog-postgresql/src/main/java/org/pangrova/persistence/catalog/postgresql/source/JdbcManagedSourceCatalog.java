@@ -1002,6 +1002,24 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         });
     }
 
+    @Override public Optional<SourceSnapshot> loadOriginalOssBlobAppendDefinition(
+            org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope) {
+        var key = initialOssDefinitionKey(scope);
+        var expected = currentOwner.apply(scope.executionId());
+        return transaction(connection -> {
+            requireExecutionOwner(connection, expected);
+            guard.requireCatalog(connection, key.tenant());
+            var table = head(connection, key, false);
+            if (table == null || table.version() == 0) return Optional.empty();
+            if (!table.datasetUri().startsWith("oss://") || table.rows() <= 0) {
+                throw new IllegalArgumentException("Original OSS Blob APPEND requires its current accepted definition");
+            }
+            var snapshot = exactOriginalOssBlobSnapshot(connection, table);
+            requireExecutionOwner(connection, expected);
+            return Optional.of(snapshot);
+        });
+    }
+
     private SourceTableKey initialOssDefinitionKey(
             org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope) {
         if (!deployment.catalog().equals(scope.table().catalog())) {
@@ -2998,7 +3016,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             guard.requireWriteAuthority(connection, intent);
             guard.requireCatalog(connection, base.key().tenant());
             requireBase(head(connection, base.key(), true), base);
-            boolean originalBlob = initialOssBlob(intent);
+            boolean originalBlob = originalOssBlob(intent);
             if (JdbcLanceOrdinaryWinners.ordinary(intent)) {
                 JdbcSourceNamespace.projectOrdinaryWriteLocation(connection, deployment,
                         base.key().tenant(), base.datasetUri());
@@ -3009,7 +3027,8 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                 JdbcSourceNamespace.requireCurrent(connection, deployment, base.datasetUri());
             }
             var baseSnapshot = base.version() == 0 ? Optional.<AcceptedSourceSnapshot>empty()
-                : Optional.of(exactSnapshot(connection, base, JdbcLanceOrdinaryWinners.ordinary(intent)).reference());
+                : Optional.of((originalBlob ? exactOriginalOssBlobSnapshot(connection, base)
+                        : exactSnapshot(connection, base, JdbcLanceOrdinaryWinners.ordinary(intent))).reference());
             var authority = JdbcSourceRevisionReceipts.findAuthority(connection, context.commitFingerprint());
             var originalAuthority = authority.orElse(null);
             if (originalAuthority == null) {
@@ -3611,7 +3630,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             // below returns no accepted receipt while it remains PREPARED.
             if (deployment.equals(reference.deployment()) && reference.datasetUri().startsWith("oss://")) {
                 guard.requireCatalog(connection, reference.tenant());
-                if (JdbcLanceBlobStages.hasOriginalInitialOssSeal(connection, reference, false)) {
+                if (JdbcLanceBlobStages.hasOriginalOssSeal(connection, reference, false)) {
                     requireOriginalOssBlobRoute(connection, reference);
                     return JdbcSourceExactClosures.accepted(connection, reference);
                 }
@@ -3644,7 +3663,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         if (reference.datasetUri().startsWith("oss://") && reference.version() > 0
                 && !reference.exactRevisionScopeSha256().isEmpty()) {
             // Independently closed initial Blob and ordinary files retain separate original owners.
-            if (JdbcLanceBlobStages.hasOriginalInitialOssSeal(connection, reference, true)) {
+            if (JdbcLanceBlobStages.hasOriginalOssSeal(connection, reference, true)) {
                 requireOriginalOssBlobRoute(connection, reference);
             } else {
                 requireOriginalOrdinaryClosureRead(connection, reference);
@@ -3656,8 +3675,9 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         }
     }
 
-    private static boolean initialOssBlob(WriteCommitEntry intent) {
-        return LanceInitialOssBlobDefinition.isInitialOssCreate(intent.writeOutputBinding());
+    private static boolean originalOssBlob(WriteCommitEntry intent) {
+        return LanceInitialOssBlobDefinition.isInitialOssCreate(intent.writeOutputBinding())
+                || org.pangrova.protocol.catalog.LanceBlobAppendParent.isOriginalOssAppend(intent.writeOutputBinding());
     }
 
     private void requireOriginalOssBlobRoute(Connection c, AcceptedSourceSnapshot reference) throws SQLException {
@@ -3671,7 +3691,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
 
     private void requireOriginalOssBlobSeal(Connection c, AcceptedSourceSnapshot reference, boolean accepted)
             throws SQLException {
-        if (!JdbcLanceBlobStages.hasOriginalInitialOssSeal(c, reference, accepted)) {
+        if (!JdbcLanceBlobStages.hasOriginalOssSeal(c, reference, accepted)) {
             throw new IllegalStateException("Original OSS Blob closure has no actual enrolled stage");
         }
         requireOriginalOssBlobRoute(c, reference);
@@ -3708,7 +3728,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             if (JdbcLanceOrdinaryWinners.ordinary(intent)) {
                 JdbcSourceNamespace.projectOrdinaryWriteLocation(connection, deployment,
                         reservation.base().key().tenant(), reservation.base().datasetUri());
-            } else if (initialOssBlob(intent)) {
+            } else if (originalOssBlob(intent)) {
                 JdbcSourceNamespace.projectManagedOssWriteLocation(connection, deployment,
                         reservation.base().key().tenant(), reservation.base().datasetUri());
             } else {
@@ -3791,7 +3811,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             SourceTableState current = head(connection, next.key(), true);
             requireIncarnation(current, reservation.base());
             boolean ordinary = JdbcLanceOrdinaryWinners.ordinary(intent);
-            boolean originalBlob = initialOssBlob(intent);
+            boolean originalBlob = originalOssBlob(intent);
             if (ordinary) {
                 JdbcLanceOrdinaryFinalSlots.requireSealed(connection, publication.candidate());
             } else if (originalBlob) {
@@ -3803,7 +3823,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             requireScopedReservation(connection, reservation);
             if (state.equals("ACCEPTED")) {
                 SourceSnapshot accepted = (originalBlob
-                        ? acceptedInitialOssBlob(connection, reservation.base(), reservation.fingerprint())
+                        ? acceptedOriginalOssBlob(connection, reservation.base(), reservation.fingerprint())
                         : byFingerprint(connection, reservation.base(), reservation.fingerprint(), ordinary))
                         .orElseThrow();
                 requireSameSnapshot(accepted, publication, next);
@@ -3844,7 +3864,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             guard.requireCatalog(connection, base.key().tenant());
             requireIncarnation(head(connection, base.key(), false), base);
             boolean ordinary = JdbcLanceOrdinaryWinners.ordinary(intent);
-            boolean originalBlob = initialOssBlob(intent);
+            boolean originalBlob = originalOssBlob(intent);
             if (ordinary) {
                 JdbcSourceNamespace.projectOrdinaryWriteLocation(connection, deployment, base.key().tenant(),
                         base.datasetUri());
@@ -3854,7 +3874,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             } else {
                 JdbcSourceNamespace.requireCurrent(connection, deployment, base.datasetUri());
             }
-            var accepted = originalBlob ? acceptedInitialOssBlob(connection, base, context.commitFingerprint())
+            var accepted = originalBlob ? acceptedOriginalOssBlob(connection, base, context.commitFingerprint())
                     : byFingerprint(connection, base, context.commitFingerprint(), ordinary);
             if (accepted.isPresent()) {
                 var reference = accepted.orElseThrow().reference();
@@ -3992,6 +4012,14 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         return snapshot;
     }
 
+    private SourceSnapshot exactOriginalOssBlobSnapshot(Connection connection, SourceTableState selector)
+            throws SQLException {
+        var snapshot = retainedSnapshot(connection, selector);
+        requireOriginalOssBlobSeal(connection, snapshot.reference(), true);
+        requireBase(snapshot.table(), selector);
+        return snapshot;
+    }
+
     private SourceSnapshot retainedSnapshot(Connection connection, SourceTableState selector) throws SQLException {
         try (var statement = connection.prepareStatement("SELECT * FROM managed_source_publications WHERE "
             + "catalog_name=? AND catalog_incarnation=? AND tenant_id=? AND table_id=? "
@@ -4030,7 +4058,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         return snapshot;
     }
 
-    private Optional<SourceSnapshot> acceptedInitialOssBlob(Connection connection, SourceTableState base,
+    private Optional<SourceSnapshot> acceptedOriginalOssBlob(Connection connection, SourceTableState base,
             String fingerprint) throws SQLException {
         var snapshot = retainedFingerprint(connection, base, fingerprint);
         if (snapshot.isPresent()) requireOriginalOssBlobSeal(connection, snapshot.orElseThrow().reference(), true);

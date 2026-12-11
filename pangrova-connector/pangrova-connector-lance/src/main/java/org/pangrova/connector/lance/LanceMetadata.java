@@ -301,12 +301,11 @@ public final class LanceMetadata implements ConnectorMetadata,
     @Override public ConnectorOutputTableHandle beginOriginalInputInsert(ConnectorSession session,
             ConnectorTableHandle table, org.pangrova.connector.api.metadata.NativeOriginalInputLimits limits) {
         var requested = requireTable(session, table);
-        if (requested.datasetUri().startsWith("oss://") && requested.version() != 0) {
-            throw new IllegalArgumentException("Private OSS Blob input requires the original empty definition");
-        }
-        var current = requested.datasetUri().startsWith("oss://")
-                ? store.get().loadOriginalOssBlobDefinition(LanceOriginalInputDefinitions.scope(session,
-                        requested.catalog(), requested.tenantId(), requested.table()).orElseThrow())
+        boolean oss = requested.datasetUri().startsWith("oss://");
+        var originalScope = oss ? LanceOriginalInputDefinitions.scope(session,
+                requested.catalog(), requested.tenantId(), requested.table()) : Optional
+                        .<org.pangrova.connector.api.metadata.OriginalInputDefinitionScope>empty();
+        var current = oss ? store.get().loadOriginalOssBlobDefinition(originalScope.orElseThrow())
                 : store.get().load(requested.catalog(), requested.tenantId(), requested.table());
         NativeWriteOperation operation;
         if (requested.version() == 0) {
@@ -316,7 +315,7 @@ public final class LanceMetadata implements ConnectorMetadata,
             // The private original-input route may append only to its current
             // exact managed definition. Original V289 proof is independently
             // reopened by the source publication owner before SDK preparation.
-            if (current == null || !current.datasetUri().startsWith("s3://")
+            if (current == null || (!current.datasetUri().startsWith("s3://") && !oss)
                     || !java.security.MessageDigest.isEqual(LanceCatalogStore.state(current).payload(),
                             LanceCatalogStore.state(requested).payload())
                     || current.rowCount() >= org.pangrova.protocol.catalog.LanceBlobAppendParent.MAX_ROWS
@@ -329,7 +328,9 @@ public final class LanceMetadata implements ConnectorMetadata,
         var declared = LanceManagedBlobDeclaration.qualifiedWriteColumns(current.properties(), current.columns());
         var observed = nativeControl().managedBlobInputSchema(session,
                 current.columns().stream().map(LanceColumn::metadata).toList(), declared);
-        var output = newOutput(current, operation, "INSERT");
+        var output = oss && operation == NativeWriteOperation.APPEND
+                ? newOriginalOssBlobAppendOutput(current, originalScope.orElseThrow())
+                : newOutput(current, operation, "INSERT");
         return output.withOriginalInput(LanceManagedBlobDeclaration.allocate(output, observed, limits.maximumRows(),
                 limits.maximumObjectBytes(), limits.maximumTotalBytes(), limits.maximumObjects()));
     }
@@ -886,6 +887,16 @@ public final class LanceMetadata implements ConnectorMetadata,
             return new LanceOutputHandle(table, ordinary.allocation(), "INSERT", original.snapshot().reference(),
                     null, original.manifest().revision(), LanceOutputHandle.newOrdinaryLimits());
         }
+    }
+
+    private LanceOutputHandle newOriginalOssBlobAppendOutput(LanceTableHandle table,
+            org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope) {
+        var parent = store.get().originalOssBlobAppendDefinition(scope, table);
+        String writeId = UUID.randomUUID().toString();
+        var allocation = new NativeWriteAllocation(table.datasetUri(), NativeWriteOperation.APPEND,
+                table.version(), table.schemaFence(), writeId, "_pangrova/write-staging/" + writeId,
+                UUID.randomUUID().toString(), table.columns().stream().map(LanceColumn::name).toList());
+        return new LanceOutputHandle(table, allocation, "INSERT", parent.reference());
     }
 
     private LanceOutputHandle newOutput(LanceTableHandle table, NativeWriteOperation operation, String mode) {

@@ -2057,7 +2057,11 @@ executor::WriteConfigInfo parseWriteOptions(
     const bool originalAppend = lance.operation() == proto::LANCE_WRITE_OPERATION_APPEND &&
         lance.has_base_snapshot() && lance.expected_read_version() > 0;
     const bool oss = lance.dataset_uri().starts_with("oss://");
-    if ((!originalCreate && !originalAppend) || (oss && (!originalCreate || input.has_retained_media())) ||
+    if ((!originalCreate && !originalAppend) || (oss && input.has_retained_media()) ||
+        (oss && originalAppend && (lance.base_snapshot().exact_revision_scope_sha256().size() != 32 ||
+            lance.base_snapshot().dataset_uri() != lance.dataset_uri() ||
+            lance.base_snapshot().version() != lance.expected_read_version() ||
+            lance.base_snapshot().catalog().SerializeAsString() != catalog.SerializeAsString())) ||
         issued.task_attempt().SerializeAsString() != serialized_attempt ||
         !issued.has_storage_authority() ||
         (oss ? !pangrova::resource::isQualifiedOssArtifact(authority) : !authority.require_s3_version()) ||
@@ -2447,6 +2451,11 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request,
               const pangrova::resource::OriginalOssBlobRoute route{original.dataset_uri(),
                   sha256(bytes.data(), bytes.size()), proto::QualifiedLanceOssBlobWrite::ORIGINAL_INPUT, authority};
               (void)pangrova::resource::requireOriginalOssBlobRoute(route, uri, local, request.security().tenant_id());
+              if (original.has_base_snapshot() && (original.base_snapshot().tenant_id() != request.security().tenant_id() ||
+                  original.base_snapshot().exact_revision_scope_sha256() !=
+                      local.qualified_lance_oss_blob_write().scope_sha256())) {
+                throw std::invalid_argument("Original OSS Blob task differs from its accepted parent scope");
+              }
             } else {
               constexpr auto provider = proto::ExactObjectRevisionRef::PROVIDER_S3;
               const auto location = pangrova::resource::requireExactObjectLocation(provider, uri, false);

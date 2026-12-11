@@ -192,4 +192,132 @@ std::string runQualifiedOssBlobCandidate(const protocol::v2::LanceBlobCandidateO
 #endif
 }
 
+void withQualifiedOssBlobAppendParent(const protocol::v2::LanceBlobAppendBase& base,
+    const protocol::v2::CatalogExecutionBinding& catalog, const std::string& tenant,
+    const std::string& datasetUri, const std::string& ownerSha256, uint64_t deadlineEpochMs,
+    const std::string& localStorage, const std::function<void(std::span<LanceCJoinedReadOwner>)>& call) {
+#if !defined(PANGROVA_LINK_OSS_READER)
+  (void)base; (void)catalog; (void)tenant; (void)datasetUri; (void)ownerSha256;
+  (void)deadlineEpochMs; (void)localStorage; (void)call;
+  throw std::invalid_argument("Original OSS Blob APPEND requires the linked V4 read owner");
+#else
+  pb::ObjectStoreExecutionBinding storage;
+  require(call && storage.ParseFromString(localStorage) && storage.GetReflection()->GetUnknownFields(storage).empty()
+      && storage.has_qualified_lance_oss_blob_write() && !storage.has_ordinary_oss_write_policy()
+      && !storage.has_qualified_lance_oss_blob_read() && storage.has_oss() && !storage.has_s3()
+      && base.has_snapshot() && base.has_receipts() && base.receipts().has_manifest()
+      && base.receipts().objects_size() > 0 && base.receipts().objects_size() < 256
+      && base.receipts().complete_data_objects() == static_cast<uint64_t>(base.receipts().objects_size())
+      && base.snapshot().catalog().SerializeAsString() == catalog.SerializeAsString()
+      && base.snapshot().dataset_uri() == datasetUri && base.snapshot().tenant_id() == tenant);
+  const resource::OriginalOssBlobRoute original{datasetUri, ownerSha256,
+      pb::QualifiedLanceOssBlobWrite::STAGE_PRODUCER, std::nullopt};
+  const auto& policy = storage.qualified_lance_oss_blob_write();
+  require(policy.scope_sha256() == base.snapshot().exact_revision_scope_sha256());
+  const auto route = resource::requireOriginalOssBlobRoute(original,
+      datasetUri + "/" + base.receipts().manifest().relative_path(), storage, tenant);
+  const auto algorithm = policy.server_side_encryption() == pb::OrdinaryOssWritePolicy::AES256 ? "AES256" : "KMS";
+  const resource::OssEncryptionPolicy encryption(algorithm, policy.kms_key_id());
+  const auto session = std::make_shared<const resource::OssProviderSession>(route, storage);
+  const auto budget = std::make_shared<resource::TaskObjectReadBudget>(768ULL * 1024 * 1024);
+  const auto calls = std::make_shared<std::atomic_uint32_t>(kMaxOriginalBackendCalls);
+  using Lease = resource::StorageReadLease;
+  const auto lease = std::make_shared<Lease>(budget, Lease::Deadline::max(), 1, resource::kExactReadRangeBytes);
+  std::vector<const pb::LanceReadObjectReceipt*> parent{&base.receipts().manifest()};
+  for (const auto& member : base.receipts().objects()) parent.push_back(&member);
+  try {
+    LanceOriginalReadOwners owners(LanceOriginalReadOwners::OssBlobAppendParentTag{}, base.snapshot(), original,
+        parent, storage, tenant, lease, deadlineEpochMs, Lease::Deadline::max(),
+        [session, datasetUri, encryption, calls](const pb::LanceReadObjectReceipt& receipt) {
+          const auto& revision = receipt.revision();
+          auto reader = session->openVersion(datasetUri + "/" + receipt.relative_path(), revision.version_id(),
+              revision.size_bytes(), encryption);
+          return std::make_unique<BoundedOriginalOssReader>(std::move(reader), calls);
+        });
+    call(owners.slots());
+  } catch (...) {
+    lease->revokeAndDrain();
+    budget->stopAndDrain();
+    throw;
+  }
+  lease->revokeAndDrain();
+  budget->stopAndDrain();
+#endif
+}
+
+std::string runQualifiedOssBlobAppendCandidate(const protocol::v2::LanceBlobCandidateObserveRequest& request,
+    std::string_view canonicalRequest, const std::string& localStorage) {
+#if !defined(PANGROVA_LINK_OSS_READER)
+  (void)request; (void)canonicalRequest; (void)localStorage;
+  throw std::invalid_argument("Original OSS Blob APPEND observer requires the linked V4 read owner");
+#else
+  const auto& stage = request.stage();
+  const auto& selection = request.selection();
+  const auto& observer = request.original_observer();
+  const auto& base = selection.append_base();
+  pb::ObjectStoreExecutionBinding storage;
+  require(storage.ParseFromString(localStorage) && storage.GetReflection()->GetUnknownFields(storage).empty()
+      && storage.has_qualified_lance_oss_blob_write() && !storage.has_ordinary_oss_write_policy()
+      && !storage.has_qualified_lance_oss_blob_read() && storage.has_oss() && !storage.has_s3()
+      && stage.has_catalog() && stage.has_security() && request.has_original_observer()
+      && observer.request_sha256().size() == 32 && selection.has_manifest() && selection.has_transaction()
+      && selection.data_and_media_size() > 0 && selection.data_and_media_size() <= 256
+      && selection.has_append_base() && !selection.has_retained_media() && base.has_snapshot()
+      && base.has_receipts() && base.receipts().has_manifest() && base.receipts().objects_size() > 0
+      && base.receipts().objects_size() < 256
+      && base.receipts().objects_size() + selection.data_and_media_size() <= 256
+      && base.receipts().complete_data_objects() == static_cast<uint64_t>(base.receipts().objects_size())
+      && base.snapshot().catalog().SerializeAsString() == stage.catalog().SerializeAsString()
+      && base.snapshot().dataset_uri() == stage.dataset_uri()
+      && base.snapshot().tenant_id() == stage.security().tenant_id()
+      && base.snapshot().exact_revision_scope_sha256() == stage.exact_revision_scope_sha256()
+      && !canonicalRequest.empty() && canonicalRequest.size() <= kMaxResponseBytes);
+  const auto root = stage.dataset_uri();
+  const resource::OriginalOssBlobRoute original{root, observer.request_sha256(),
+      pb::QualifiedLanceOssBlobWrite::CANDIDATE_OBSERVER, std::nullopt};
+  const auto& policy = storage.qualified_lance_oss_blob_write();
+  require(policy.scope_sha256() == stage.exact_revision_scope_sha256());
+  const auto route = resource::requireOriginalOssBlobRoute(original,
+      root + "/" + selection.manifest().relative_path(), storage, stage.security().tenant_id());
+  const auto algorithm = policy.server_side_encryption() == pb::OrdinaryOssWritePolicy::AES256 ? "AES256" : "KMS";
+  const resource::OssEncryptionPolicy encryption(algorithm, policy.kms_key_id());
+  const auto session = std::make_shared<const resource::OssProviderSession>(route, storage);
+  const auto budget = std::make_shared<resource::TaskObjectReadBudget>(768ULL * 1024 * 1024);
+  const auto calls = std::make_shared<std::atomic_uint32_t>(kMaxOriginalBackendCalls);
+  using Lease = resource::StorageReadLease;
+  const auto lease = std::make_shared<Lease>(budget, Lease::Deadline::max(), 1, resource::kExactReadRangeBytes);
+  std::vector<const pb::LanceReadObjectReceipt*> parent{&base.receipts().manifest()};
+  for (const auto& member : base.receipts().objects()) parent.push_back(&member);
+  std::vector<const pb::LanceReadObjectReceipt*> candidate{&selection.manifest(), &selection.transaction()};
+  for (const auto& member : selection.data_and_media()) candidate.push_back(&member);
+  const auto factory = [session, root, encryption, calls](const pb::LanceReadObjectReceipt& receipt) {
+    const auto& revision = receipt.revision();
+    auto reader = session->openVersion(root + "/" + receipt.relative_path(), revision.version_id(),
+        revision.size_bytes(), encryption);
+    return std::make_unique<BoundedOriginalOssReader>(std::move(reader), calls);
+  };
+  ResponseBuffer buffer;
+  try {
+    LanceOriginalReadOwners parentOwners(LanceOriginalReadOwners::OssBlobAppendParentTag{}, base.snapshot(), original,
+        parent, storage, stage.security().tenant_id(), lease, stage.deadline_epoch_ms(), Lease::Deadline::max(), factory);
+    LanceOriginalReadOwners candidateOwners(LanceOriginalReadOwners::OssBlobCandidateTag{}, stage.catalog(), original,
+        stage.exact_revision_scope_sha256(), candidate, storage, stage.security().tenant_id(), lease,
+        stage.deadline_epoch_ms(), Lease::Deadline::max(), factory);
+    auto parentSlots = parentOwners.slots();
+    auto candidateSlots = candidateOwners.slots();
+    const auto status = lance_ffi_oss_blob_observe_append_from_joined(
+        reinterpret_cast<const uint8_t*>(canonicalRequest.data()), canonicalRequest.size(),
+        parentSlots.data(), parentSlots.size(), candidateSlots.data(), candidateSlots.size(), &buffer.value);
+    require(status == 0 && buffer.value.data && buffer.value.len > 0 && buffer.value.len <= kMaxResponseBytes);
+  } catch (...) {
+    lease->revokeAndDrain();
+    budget->stopAndDrain();
+    throw;
+  }
+  lease->revokeAndDrain();
+  budget->stopAndDrain();
+  return {reinterpret_cast<const char*>(buffer.value.data), buffer.value.len};
+#endif
+}
+
 }  // namespace pangrova::lance

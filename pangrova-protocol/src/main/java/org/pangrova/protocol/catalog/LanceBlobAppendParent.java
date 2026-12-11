@@ -113,6 +113,30 @@ public final class LanceBlobAppendParent {
         }
     }
 
+    /** Pure canonical original same-source private OSS APPEND allocation; no new read grant. */
+    public static boolean isOriginalOssAppend(byte[] writeBinding) {
+        try {
+            var output = WriteOutputBinding.parseFrom(writeBinding);
+            if (!MessageDigest.isEqual(writeBinding, output.toByteArray())
+                    || !output.getUnknownFields().asMap().isEmpty() || !output.hasLance()) return false;
+            var lance = output.getLance();
+            if (!lance.getDatasetUri().startsWith("oss://") || !lance.getUnknownFields().asMap().isEmpty()
+                    || !lance.hasOriginalInputAllocation()
+                    || lance.hasOriginalInputTask() || lance.hasOrdinaryFile()
+                    || lance.getOperation() != LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND
+                    || lance.getExpectedReadVersion() <= 0 || !lance.hasBaseSnapshot()
+                    || lance.getOriginalInputAllocation().hasRetainedMedia()) return false;
+            var accepted = SourceSnapshotCodec.decode(lance.getBaseSnapshot(), lance.getCatalog());
+            return accepted.datasetUri().equals(lance.getDatasetUri())
+                    && accepted.version() == lance.getExpectedReadVersion()
+                    && accepted.exactRevisionScopeSha256().length() == 64
+                    && MessageDigest.isEqual(accepted.schemaSha256(), lance.getSchemaFenceSha256()
+                            .getDigest().toByteArray());
+        } catch (InvalidProtocolBufferException malformed) {
+            throw new IllegalArgumentException("Malformed original Lance write binding", malformed);
+        }
+    }
+
     /** Revalidate the exact canonical parent; the caller must already hold the original authority. */
     public static LanceBlobAppendParent decode(LanceBlobAppendBase wire, CatalogExecutionBinding catalog,
             String datasetUri, String scopeSha256) {
@@ -129,7 +153,7 @@ public final class LanceBlobAppendParent {
         if (!SourceSnapshotCodec.encode(snapshot, catalog).equals(wire.getSnapshot())
                 || !snapshot.datasetUri().equals(datasetUri)
                 || !Sha256Digests.equalSha256(snapshot.exactRevisionScopeSha256(), scopeSha256)
-                || !datasetUri.startsWith("s3://")) {
+                || (!datasetUri.startsWith("s3://") && !datasetUri.startsWith("oss://"))) {
             throw new IllegalArgumentException("Blob APPEND parent differs from the original deployment");
         }
         var receipts = NativeDatasetReadReceiptCodec.decodeSelection(wire.getReceipts(), snapshot,
@@ -138,6 +162,11 @@ public final class LanceBlobAppendParent {
                 || !Sha256Digests.equalSha256(receipts.selectedMembershipSha256(),
                         receipts.completeMembershipSha256())) {
             throw new IllegalArgumentException("Blob APPEND requires the complete original retained parent");
+        }
+        if (datasetUri.startsWith("oss://") && (receipts.manifest().revision().provider()
+                != org.pangrova.common.enums.StorageType.OSS || receipts.objects().stream().anyMatch(member ->
+                        member.revision().provider() != org.pangrova.common.enums.StorageType.OSS))) {
+            throw new IllegalArgumentException("Original OSS Blob APPEND cannot inherit another provider");
         }
         String prefix = datasetUri + "/";
         for (var member : receipts.objects()) {

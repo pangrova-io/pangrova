@@ -153,13 +153,12 @@ public final class OriginalArrowInputTaskPlan {
     private static String requireRoot(LanceWriteBinding lance, ArtifactStorageAuthority authority) {
         boolean oss = lance.getDatasetUri().startsWith("oss://");
         if (oss) {
-            // The existing private CREATE owner supplies the attempt-local typed OSS receipt.
-            // APPEND and retained media still require their separate same-parent contract.
-            if (lance.getOperation() != LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE
-                    || lance.getExpectedReadVersion() != 0 || lance.hasBaseSnapshot()
-                    || lance.getOriginalInputAllocation().hasRetainedMedia()
+            // The actual attempt-local input writer cannot obtain any retained-source read grant.
+            // APPEND's accepted parent is separately bound by the original connector and publication owner.
+            if (lance.getOriginalInputAllocation().hasRetainedMedia()
+                    || (lance.hasBaseSnapshot() && lance.getBaseSnapshot().getExactRevisionScopeSha256().size() != 32)
                     || !ArtifactStorageAuthorityContract.isOssCandidate(authority)) {
-                throw new IllegalArgumentException("Original OSS Blob input requires the private initial CREATE");
+                throw new IllegalArgumentException("Original OSS Blob input requires its private exact allocation");
             }
             ArtifactStorageAuthorityContract.validateQualifiedVersionedCandidate(authority);
         } else {

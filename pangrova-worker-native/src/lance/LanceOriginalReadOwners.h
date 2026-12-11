@@ -118,6 +118,47 @@ class LanceOriginalReadOwners final {
         });
   }
 
+  // Only the actual original APPEND PREPARE or independent observer may
+  // reopen the complete already accepted parent. This creates read callbacks,
+  // never a generic provider or a PUT-capable storage object.
+  struct OssBlobAppendParentTag {};
+  LanceOriginalReadOwners(OssBlobAppendParentTag, const protocol::v2::AcceptedSourceSnapshotRef& accepted,
+      const resource::OriginalOssBlobRoute& original,
+      std::span<const protocol::v2::LanceReadObjectReceipt* const> members,
+      const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& originalTenant,
+      std::shared_ptr<Lease> originalLease, uint64_t originalDeadlineEpochMs, Lease::Deadline until,
+      Factory originalFactory) {
+    using namespace protocol::v2;
+    if (!originalLease || !originalFactory || !originalDeadlineEpochMs || members.size() < 2 || members.size() > 256
+        || std::any_of(members.begin(), members.end(), [](auto* receipt) { return !receipt; })
+        || accepted.version() == 0 || accepted.tenant_id() != originalTenant || !accepted.has_catalog()
+        || accepted.dataset_uri() != original.datasetUri || !accepted.dataset_uri().starts_with("oss://")
+        || accepted.exact_revision_scope_sha256().size() != 32
+        || members.front()->relative_path() != accepted.manifest_relative_path()
+        || !members.front()->has_revision() || members.front()->revision().size_bytes() != accepted.size_bytes()
+        || (original.role != QualifiedLanceOssBlobWrite::STAGE_PRODUCER
+            && original.role != QualifiedLanceOssBlobWrite::CANDIDATE_OBSERVER) || original.input
+        || !storage.has_qualified_lance_oss_blob_write() || storage.has_ordinary_oss_write_policy()
+        || storage.has_qualified_lance_oss_blob_read() || storage.tenant_id() != originalTenant
+        || accepted.catalog().SerializeAsString() != storage.catalog().SerializeAsString()
+        || storage.qualified_lance_oss_blob_write().scope_sha256() != accepted.exact_revision_scope_sha256()) {
+      throw std::invalid_argument("Original OSS Blob APPEND requires its exact already accepted parent owner");
+    }
+    initialize(members, originalLease, originalDeadlineEpochMs, until, std::move(originalFactory),
+        [&](const LanceReadObjectReceipt& receipt) {
+          const auto& revision = receipt.revision();
+          const auto uri = accepted.dataset_uri() + "/" + receipt.relative_path();
+          const auto [bucket, key] = resource::requireExactObjectLocation(ExactObjectRevisionRef::PROVIDER_OSS, uri, false);
+          (void)bucket;
+          if (!receipt.has_revision() || revision.provider() != ExactObjectRevisionRef::PROVIDER_OSS
+              || revision.scope_sha256() != accepted.exact_revision_scope_sha256() || revision.object_key() != key
+              || !resource::validExactObjectRevisionEnvelope(revision)) {
+            throw std::invalid_argument("Original OSS Blob APPEND parent member differs from its exact receipt");
+          }
+          (void)resource::requireOriginalOssBlobRoute(original, uri, storage, originalTenant);
+        });
+  }
+
   // Initial ordinary publication has no accepted manifest. Its existing
   // original finalizer is the governing scope (not a fabricated accepted
   // source or borrow of the maintenance authority).

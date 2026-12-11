@@ -4,6 +4,7 @@
 #include <array>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <vector>
 #include "engine/resource/ScopedArtifactStorage.h"
@@ -71,7 +72,7 @@ class LanceBlobStageTransfer final {
  public:
   LanceBlobStageTransfer(ArrowArrayStream& input, const LanceCBlobStageOptions& options,
       const LanceCStorage* parentStorage = nullptr, std::string_view parentProof = {}, uint64_t deadlineEpochMs = 0,
-      std::string_view retainedMediaProof = {});
+      std::string_view retainedMediaProof = {}, std::span<LanceCJoinedReadOwner> joinedParent = {});
   // Read the exact ordered V269 cohort reopened by the publisher. Each
   // producer retains its independent immutable storage scope. The Worker
   // host supplies its own catalog, tenant, resource grant and private spill

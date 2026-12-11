@@ -83,10 +83,10 @@ final class JdbcLanceBlobStages {
         return new StageGrant(invocation, expected, true);
     }
 
-    /** Reopen the actual V191/V269/V330 initial OSS closure, never an ordinary final-file seal. */
-    static boolean hasOriginalInitialOssSeal(Connection c, AcceptedSourceSnapshot reference, boolean accepted)
+    /** Reopen the actual V191/V269/V330 original OSS Blob closure, never an ordinary final-file seal. */
+    static boolean hasOriginalOssSeal(Connection c, AcceptedSourceSnapshot reference, boolean accepted)
             throws SQLException {
-        if (!reference.datasetUri().startsWith("oss://") || reference.version() != 1
+        if (!reference.datasetUri().startsWith("oss://") || reference.version() <= 0
                 || reference.exactRevisionScopeSha256().isBlank()) return false;
         try (var query = c.prepareStatement("""
                 SELECT EXISTS(SELECT 1 FROM managed_lance_blob_stages WHERE fingerprint=?) AS enrolled,
@@ -102,9 +102,11 @@ final class JdbcLanceBlobStages {
                         WHERE b.fingerprint=? AND p.state IN ('PREPARED','ACCEPTED') AND (NOT ? OR p.state='ACCEPTED')
                             AND p.catalog_name=? AND p.catalog_incarnation=? AND p.catalog_revision=?
                             AND p.tenant_id=? AND p.table_id=? AND p.generation=? AND p.dataset_uri=?
-                            AND p.base_version=0 AND p.published_version=1 AND p.inherited_membership IS NULL
+                            AND p.base_version>=0 AND p.published_version=p.base_version+1 AND p.published_version=?
+                            AND (p.base_version=0)=(p.inherited_membership IS NULL)
                             AND p.exact_receipt_protocol=3 AND p.exact_revision_scope_sha256=?
-                            AND i.scope_sha256=p.exact_revision_scope_sha256 AND i.base_membership IS NULL
+                            AND i.scope_sha256=p.exact_revision_scope_sha256
+                            AND i.base_membership IS NOT DISTINCT FROM p.inherited_membership
                             AND p.manifest_relative_path=? AND p.manifest_sha256=? AND p.schema_sha256=?
                             AND p.manifest_size=? AND p.naming_scheme='V2'
                             AND r.provider='OSS' AND r.scope_sha256=i.scope_sha256
@@ -132,6 +134,7 @@ final class JdbcLanceBlobStages {
             query.setString(index++, reference.tableId());
             query.setLong(index++, reference.generation());
             query.setString(index++, reference.datasetUri());
+            query.setLong(index++, reference.version());
             query.setString(index++, reference.exactRevisionScopeSha256());
             query.setString(index++, reference.manifestRelativePath());
             query.setBytes(index++, reference.manifestSha256());

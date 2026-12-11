@@ -716,8 +716,16 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
                 || stage.getSecurity().getTenantId().isBlank() || stage.getSecurity().getPrincipal().isBlank()
                 || stage.getExactRevisionScopeSha256().size() != 32
                 || role == org.pangrova.protocol.v2.QualifiedLanceOssBlobWrite.OwnerRole.ORIGINAL_INPUT
-                || stage.getInput().hasAppendBase()) {
-            throw new IllegalArgumentException("Original OSS Blob stage requires its private initial owner");
+                || stage.getInput().getAllocation().hasRetainedMedia()) {
+            throw new IllegalArgumentException("Original OSS Blob stage requires its private original owner");
+        }
+        if (stage.getInput().hasAppendBase()) {
+            var parent = org.pangrova.protocol.catalog.LanceBlobAppendParent.decode(stage.getInput().getAppendBase(),
+                    stage.getCatalog(), stage.getDatasetUri(),
+                    java.util.HexFormat.of().formatHex(stage.getExactRevisionScopeSha256().toByteArray()));
+            if (!parent.snapshot().tenant().equals(stage.getSecurity().getTenantId())) {
+                throw new IllegalArgumentException("Original OSS Blob stage differs from its accepted parent");
+            }
         }
         var lease = catalogs.acquirePrivateDeclaration(stage.getCatalog(), stage.getSecurity().getTenantId());
         try {

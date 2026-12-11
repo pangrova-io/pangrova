@@ -146,7 +146,7 @@ int32_t lance_ffi_blob_stage_retire(LanceCBlobStage* stage);
 void lance_ffi_blob_stage_close(LanceCBlobStage* stage);
 
 /** ABI implemented by the pinned Rust crate and required by Native. */
-#define PANGROVA_LANCE_C_FFI_ABI_VERSION 37u
+#define PANGROVA_LANCE_C_FFI_ABI_VERSION 38u
 #define PANGROVA_LANCE_C_FFI_MAX_BLOB_FACTS 4096u
 #define PANGROVA_LANCE_C_FFI_MAX_BATCH_ROWS 1048576u
 
@@ -842,6 +842,14 @@ int32_t lance_ffi_blob_observe_candidate(
 /** Private read-only OSS original initial candidate with its finite verified V4 roster. */
 int32_t lance_ffi_oss_blob_observe_candidate_from_joined(const uint8_t* request_bytes,
     size_t request_len, LanceCJoinedReadOwner* owners, size_t owner_count, LanceCBuffer* out_result);
+/** Private original OSS APPEND, with its already accepted exact parent readers only. */
+LanceCBlobStage* lance_ffi_blob_stage_append_from_joined(struct ArrowArrayStream* stream,
+    const LanceCBlobStageOptions* options, const uint8_t* parent_proof, size_t parent_len,
+    LanceCJoinedReadOwner* parent_owners, size_t parent_count, uint64_t deadline_epoch_ms, LanceCBlobStageInfo* info);
+/** Independent APPEND observation; two finite exact rosters share the original host read lease. */
+int32_t lance_ffi_oss_blob_observe_append_from_joined(const uint8_t* request_bytes, size_t request_len,
+    LanceCJoinedReadOwner* parent_owners, size_t parent_count,
+    LanceCJoinedReadOwner* candidate_owners, size_t candidate_count, LanceCBuffer* out_result);
 
 
 /**

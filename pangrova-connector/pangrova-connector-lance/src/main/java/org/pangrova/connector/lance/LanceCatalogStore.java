@@ -106,11 +106,33 @@ final class LanceCatalogStore {
         if (!(authority instanceof org.pangrova.protocol.catalog.LanceBlobStageAuthority original)) {
             throw new IllegalStateException("Private initial OSS Blob definition owner is unavailable");
         }
-        var table = original.loadInitialOssBlobDefinition(scope).map(LanceCatalogStore::decode).orElse(null);
+        var append = original.loadOriginalOssBlobAppendDefinition(scope);
+        var table = append.map(value -> decode(value.table())).orElseGet(() ->
+                original.loadInitialOssBlobDefinition(scope).map(LanceCatalogStore::decode).orElse(null));
         if (table != null) {
             LanceManagedBlobDeclaration.qualifiedWriteColumns(table.properties(), table.columns());
         }
         return table;
+    }
+
+    Snapshot originalOssBlobAppendDefinition(org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope,
+            LanceTableHandle table) {
+        requireCatalog(scope.table().catalog());
+        if (!(authority instanceof org.pangrova.protocol.catalog.LanceBlobStageAuthority original)) {
+            throw new IllegalStateException("Private original OSS Blob APPEND definition owner is unavailable");
+        }
+        var accepted = original.loadOriginalOssBlobAppendDefinition(scope).orElseThrow();
+        var base = accepted.table();
+        var expected = state(table);
+        if (!base.key().equals(expected.key()) || !base.tableId().equals(expected.tableId())
+                || !base.datasetUri().equals(expected.datasetUri()) || base.version() != expected.version()
+                || base.generation() != expected.generation() || base.revision() != expected.revision()
+                || base.rows() != expected.rows() || !java.security.MessageDigest.isEqual(
+                        base.schemaSha256(), expected.schemaSha256())
+                || !java.security.MessageDigest.isEqual(expected.payload(), base.payload())) {
+            throw new IllegalArgumentException("Original OSS Blob APPEND definition is no longer current");
+        }
+        return new Snapshot(decode(accepted.table()), accepted.reference());
     }
 
     void replaceUnpublishedDefinition(LanceTableHandle expected, LanceTableHandle next) {

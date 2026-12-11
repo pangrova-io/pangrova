@@ -67,23 +67,33 @@ final class LanceSnapshotResolver {
     }
 
     LanceTableHandle resolve(ConnectorSession session, LanceTableHandle selector) {
-        return originalEmptyDefinition(session, selector).orElseGet(() -> select(session, selector).table());
+        return originalWriteDefinition(session, selector).orElseGet(() -> select(session, selector).table());
     }
 
     LanceTableHandle catalogDefinition(ConnectorSession session, LanceTableHandle selector) {
-        return originalEmptyDefinition(session, selector)
+        return originalWriteDefinition(session, selector)
                 .orElseGet(() -> exactCatalogSelection(session, selector).table());
     }
 
-    private Optional<LanceTableHandle> originalEmptyDefinition(ConnectorSession session, LanceTableHandle selector) {
-        if (selector.datasetUri().startsWith("oss://") && selector.version() == 0
+    private Optional<LanceTableHandle> originalWriteDefinition(ConnectorSession session, LanceTableHandle selector) {
+        if (selector.datasetUri().startsWith("oss://") && selector.version() >= 0
                 && catalog.equals(selector.catalog()) && selector.datasetUri().startsWith(warehouse + "/")) {
             var scope = LanceOriginalInputDefinitions.scope(session, selector.catalog(), selector.tenantId(),
                     selector.table());
             if (scope.isPresent()) {
                 LanceSessionIdentity.requireTenant(session, selector.tenantId());
                 var current = store.get().loadOriginalOssBlobDefinition(scope.orElseThrow());
-                return Optional.of(requireExactEmptyDefinition(current, selector));
+                if (selector.version() == 0) return Optional.of(requireExactEmptyDefinition(current, selector));
+                if (current == null || current.version() != selector.version()
+                        || current.revision() != selector.revision() || current.rowCount() != selector.rowCount()
+                        || !current.tableId().equals(selector.tableId())
+                        || !current.datasetUri().equals(selector.datasetUri())
+                        || !MessageDigest.isEqual(current.schemaFence(), selector.schemaFence())
+                        || !MessageDigest.isEqual(LanceCatalogStore.state(current).payload(),
+                                LanceCatalogStore.state(selector).payload())) {
+                    throw new IllegalStateException("Private original OSS Blob APPEND definition is no longer current");
+                }
+                return Optional.of(current);
             }
         }
         return Optional.empty();

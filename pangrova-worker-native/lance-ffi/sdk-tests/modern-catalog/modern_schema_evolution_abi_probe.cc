@@ -94,7 +94,7 @@ void verify_retained(const std::filesystem::path& root) {
 int main(int argc, char** argv) {
   try {
     if (argc != 2) throw std::runtime_error("Usage: modern-schema-evolution-abi-probe <fixture-root>");
-    require(lance_ffi_abi_version() == 37u, "Expected single official Lance ABI37");
+    require(lance_ffi_abi_version() == 38u, "Expected single official Lance ABI38");
     require(lance_ffi_runtime_init() == 0, "Cannot initialize official Native runtime");
     verify(std::filesystem::path(argv[1]), 2);
     verify(std::filesystem::path(argv[1]), 3);

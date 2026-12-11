@@ -50,10 +50,14 @@ public final class OriginalArrowInputStorageAuthority {
         }
         var properties = descriptor.properties();
         boolean oss = output.getDatasetUri().startsWith("oss://");
-        if (oss && (output.getOperation() != LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE
-                || output.getExpectedReadVersion() != 0 || output.hasBaseSnapshot()
-                || output.getOriginalInputAllocation().hasRetainedMedia())) {
-            throw new IllegalArgumentException("Original OSS Blob input requires the private initial CREATE");
+        if (oss) {
+            boolean create = output.getOperation() == LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE
+                    && output.getExpectedReadVersion() == 0 && !output.hasBaseSnapshot();
+            boolean append = output.getOperation() == LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND
+                    && output.getExpectedReadVersion() > 0 && output.hasBaseSnapshot();
+            if ((!create && !append) || output.getOriginalInputAllocation().hasRetainedMedia()) {
+                throw new IllegalArgumentException("Original OSS Blob input requires its private exact allocation");
+            }
         }
         if (oss) CatalogStorageRoutingContract.requireOssRouting(properties);
         else CatalogStorageRoutingContract.requireS3Routing(properties);
@@ -68,6 +72,20 @@ public final class OriginalArrowInputStorageAuthority {
         String prefix = "native.storage." + scheme + ".";
         var options = oss ? CatalogStorageRoutingContract.ordinaryOssWriteOptions(properties)
                 : Map.of("path-style-access", properties.get(prefix + "path-style-access"));
+        if (oss && output.hasBaseSnapshot()) {
+            var accepted = org.pangrova.protocol.source.SourceSnapshotCodec.decode(output.getBaseSnapshot(),
+                    output.getCatalog());
+            var source = ObjectLocation.forRoot(
+                    org.pangrova.connector.api.metadata.AcceptedSourceSnapshot.REVISION_PROFILE,
+                    StorageType.OSS, output.getDatasetUri(), properties.get(prefix + "endpoint"),
+                    properties.get(prefix + "region"), Map.of(), options);
+            if (!accepted.tenant().equals(tenant) || !accepted.datasetUri().equals(output.getDatasetUri())
+                    || accepted.version() != output.getExpectedReadVersion()
+                    || !org.pangrova.common.crypto.Sha256Digests.equalSha256(
+                            accepted.exactRevisionScopeSha256(), source.revisionScopeSha256())) {
+                throw new IllegalArgumentException("Original OSS Blob input differs from its accepted parent route");
+            }
+        }
         var route = ObjectLocation.forRoot(ArtifactStorageAuthorityContract.REVISION_PROFILE,
                 oss ? StorageType.OSS : StorageType.S3, root, properties.get(prefix + "endpoint"),
                 properties.get(prefix + "region"), Map.of(), options);

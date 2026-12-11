@@ -37,6 +37,16 @@ class IndependentOssManagedBlobPublicationE2ETest extends ContainerTestBase {
 
     @Test
     void privateInitialOssBlobActualNativeProducerObserverAndOriginalCas(@TempDir Path workspace) throws Exception {
+        qualify(workspace, false);
+    }
+
+    @Test
+    void privateOriginalOssAppendActualNativeProducerObserverAndRetainedHistory(@TempDir Path workspace)
+            throws Exception {
+        qualify(workspace, true);
+    }
+
+    private static void qualify(Path workspace, boolean append) throws Exception {
         try (var ca = new TestTlsAuthority(workspace);
                 var wire = OssVersionedObjectFixture.nativeOrdinary(TestHttpsEndpoint.serverContext(
                         ca.root(), ca.issue("original-blob", "localhost", false)), bytes -> {
@@ -59,16 +69,24 @@ class IndependentOssManagedBlobPublicationE2ETest extends ContainerTestBase {
                         + "'native.storage.oss.sse-type'='AES256')", ResultProtocol.GRPC_TLS);
                 processes.command("CREATE SCHEMA IF NOT EXISTS " + CATALOG + ".default", ResultProtocol.GRPC_TLS);
                 var input = new ManagedBlobQualificationMain.Input(processes.authenticatedFixtureActor(),
-                        ProcessSecurityAuthority.TENANT, true);
+                        ProcessSecurityAuthority.TENANT, true, append);
                 var staging = directory.resolve("input.staging");
                 JsonMapperFactory.shared().writeValue(staging.toFile(), input);
                 Files.move(staging, directory.resolve("input.json"), java.nio.file.StandardCopyOption.ATOMIC_MOVE);
                 var receipt = directory.resolve("receipt.json");
                 await("original OSS Blob Native producer, independent observation and original CAS")
                         .atMost(Duration.ofMinutes(9)).until(() -> Files.isRegularFile(receipt));
-                var initial = JsonMapperFactory.shared().readValue(receipt.toFile(),
-                        ManagedBlobQualificationMain.InitialOss.class);
-                verifyOriginal(processes.metadataDataSource(), initial, wire);
+                if (append) {
+                    var generations = JsonMapperFactory.shared().readValue(receipt.toFile(),
+                            ManagedBlobQualificationMain.OssGenerations.class);
+                    verifyOriginal(processes.metadataDataSource(), generations.initial(), wire, 1);
+                    verifyOriginal(processes.metadataDataSource(), generations.appended(), wire, 2);
+                    verifyInherited(processes.metadataDataSource(), generations);
+                } else {
+                    var initial = JsonMapperFactory.shared().readValue(receipt.toFile(),
+                            ManagedBlobQualificationMain.InitialOss.class);
+                    verifyOriginal(processes.metadataDataSource(), initial, wire, 1);
+                }
                 assertThat(processes.reports().forwardingFailures()).isEmpty();
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException(
@@ -79,10 +97,10 @@ class IndependentOssManagedBlobPublicationE2ETest extends ContainerTestBase {
     }
 
     private static void verifyOriginal(DataSource db, ManagedBlobQualificationMain.InitialOss initial,
-            OssVersionedObjectFixture wire) throws Exception {
+            OssVersionedObjectFixture wire, long version) throws Exception {
         var committed = new JdbcWriteCommitJournal(db).getEntry(initial.executionId()).orElseThrow();
         assertThat(committed.state()).isEqualTo(WriteCommitState.COMMITTED);
-        assertThat(committed.publication().publishedVersion()).isOne();
+        assertThat(committed.publication().publishedVersion()).isEqualTo(version);
         try (var connection = db.getConnection(); var query = connection.prepareStatement("""
                 SELECT p.state,p.published_version,p.row_count,b.member_count,b.candidate_observation_bytes,
                     s.candidate_observation_sha256,producer.worker_endpoint AS producer,
@@ -99,8 +117,8 @@ class IndependentOssManagedBlobPublicationE2ETest extends ContainerTestBase {
             try (var row = query.executeQuery()) {
                 assertThat(row.next()).isTrue();
                 assertThat(row.getString("state")).isEqualTo("ACCEPTED");
-                assertThat(row.getLong("published_version")).isOne();
-                assertThat(row.getLong("row_count")).isOne();
+                assertThat(row.getLong("published_version")).isEqualTo(version);
+                assertThat(row.getLong("row_count")).isEqualTo(version);
                 assertThat(row.getString("producer_state")).isEqualTo("DRAINED");
                 assertThat(row.getString("observer_state")).isEqualTo("DRAINED");
                 assertThat(row.getString("observer")).isNotEqualTo(row.getString("producer"));
@@ -110,8 +128,34 @@ class IndependentOssManagedBlobPublicationE2ETest extends ContainerTestBase {
                         .isEqualTo(Sha256Digests.sha256().digest(observed));
                 var result = LanceBlobCandidateObserveResult.parseFrom(observed);
                 assertThat(result.getSdkJoined()).isTrue();
-                assertThat(result.getRows()).isOne();
+                assertThat(result.getRows()).isEqualTo(version);
                 assertThat(verifyMembers(db, initial.fingerprint(), wire)).isEqualTo(row.getInt("member_count"));
+                assertThat(row.next()).isFalse();
+            }
+        }
+    }
+
+    private static void verifyInherited(DataSource db, ManagedBlobQualificationMain.OssGenerations generations)
+            throws Exception {
+        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
+                SELECT p.inherited_membership,s.data_count,
+                       (SELECT count(*) FROM managed_source_exact_closure_members old
+                        JOIN managed_source_exact_closure_members current
+                            ON current.fingerprint=p.fingerprint AND current.relative_path=old.relative_path
+                            AND current.receipt_fingerprint=old.receipt_fingerprint
+                        WHERE old.fingerprint=p.inherited_membership) AS inherited,
+                       (SELECT count(*) FROM managed_source_exact_closure_members old
+                        WHERE old.fingerprint=p.inherited_membership) AS original
+                FROM managed_source_publications p JOIN managed_source_exact_closure_seals s USING(fingerprint)
+                WHERE p.fingerprint=? AND p.state='ACCEPTED'
+                """)) {
+            query.setString(1, generations.appended().fingerprint());
+            try (var row = query.executeQuery()) {
+                assertThat(row.next()).isTrue();
+                assertThat(row.getString("inherited_membership")).isEqualTo(generations.initial().fingerprint());
+                assertThat(row.getLong("original")).isPositive();
+                assertThat(row.getLong("inherited")).isEqualTo(row.getLong("original"));
+                assertThat(row.getLong("data_count")).isGreaterThan(row.getLong("original"));
                 assertThat(row.next()).isFalse();
             }
         }

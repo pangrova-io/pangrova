@@ -85,9 +85,8 @@ final class NativeLanceStageControl implements AutoCloseable {
         if (active != null || !retirements.canPrepare(request.getInvocationId()) || allocation == null) {
             throw new ControlAdmissionRejectedException();
         }
-        if (originalOss(request) && (request.getInput().hasAppendBase()
-                || request.getInput().getAllocation().hasRetainedMedia())) {
-            throw new IllegalArgumentException("Original OSS Blob stage requires its initial CREATE");
+        if (originalOss(request) && request.getInput().getAllocation().hasRetainedMedia()) {
+            throw new IllegalArgumentException("Original OSS Blob stage cannot borrow a retained media read grant");
         }
         long requested = resourceGrant(request);
         CatalogControlLease lease = stageLease(request, OwnerRole.STAGE_PRODUCER, request.getRequestSha256());
@@ -220,9 +219,8 @@ final class NativeLanceStageControl implements AutoCloseable {
         }
         claimOriginalObserver(request);
         if (allocation == null) throw new ControlAdmissionRejectedException();
-        if (originalOss(stage) && (request.getSelection().hasAppendBase()
-                || request.getSelection().hasRetainedMedia())) {
-            throw new IllegalArgumentException("Original OSS Blob observation requires its initial CREATE");
+        if (originalOss(stage) && request.getSelection().hasRetainedMedia()) {
+            throw new IllegalArgumentException("Original OSS Blob observation requires its exact ordinary input");
         }
         try (var lease = stageLease(stage, OwnerRole.CANDIDATE_OBSERVER,
                 request.getOriginalObserver().getRequestSha256())) {

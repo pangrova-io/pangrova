@@ -2,6 +2,7 @@
 #include "lance/LanceBlobStageTransfer.h"
 #include "lance/LanceStorageContext.h"
 #include "lance/LanceBlobStageAdmission.h"
+#include "lance/LanceOssBlobRead.h"
 #include "lance/LanceBlobStageFields.h"
 #include "lance/LanceBlobInputReader.h"
 #include "lance/LanceBlobInputLimits.h"
@@ -190,14 +191,21 @@ protocol::v2::LanceOriginalArrowInputFragment retainedBlobInputFragment(
 
 LanceBlobStageTransfer::LanceBlobStageTransfer(ArrowArrayStream& input, const LanceCBlobStageOptions& options,
     const LanceCStorage* parentStorage, std::string_view parentProof, uint64_t deadlineEpochMs,
-    std::string_view retainedMediaProof) {
+    std::string_view retainedMediaProof, std::span<LanceCJoinedReadOwner> joinedParent) {
   std::copy_n(options.intent_sha256, intent_.size(), intent_.begin());
   std::copy_n(options.transaction_uuid, transaction_.size(), transaction_.begin());
   timestampNanos_ = options.timestamp_nanos;
   if (lance_ffi_abi_version() != PANGROVA_LANCE_C_FFI_ABI_VERSION) {
     throw std::runtime_error("Managed Blob stage requires the matching Lance C ABI");
   }
-  if (parentProof.empty()) {
+  if (!joinedParent.empty()) {
+    if (parentStorage || parentProof.empty() || !retainedMediaProof.empty() || deadlineEpochMs == 0) {
+      throw std::invalid_argument("Original OSS Blob APPEND requires only its exact joined parent");
+    }
+    stage_.reset(lance_ffi_blob_stage_append_from_joined(&input, &options,
+        reinterpret_cast<const uint8_t*>(parentProof.data()), parentProof.size(),
+        joinedParent.data(), joinedParent.size(), deadlineEpochMs, &info_));
+  } else if (parentProof.empty()) {
     if (!retainedMediaProof.empty()) throw std::invalid_argument("Retained media requires its original parent");
     stage_.reset(lance_ffi_blob_stage_create(&input, &options, &info_));
   } else {
@@ -326,7 +334,7 @@ LanceBlobInputSchema LanceBlobStageTransfer::requireElectedInput(
         (previous && key <= *previous) || !sameDigest(issued.logical_allocation_sha256(), allocationSha) ||
         !sameDigest(winner.allocation_sha256(), sha256(issued)) ||
         authority.catalog().SerializeAsString() != catalogBytes ||
-        (resource::isQualifiedOssArtifact(authority) ? request.has_append_base() : !authority.require_s3_version()) ||
+        (!resource::isQualifiedOssArtifact(authority) && !authority.require_s3_version()) ||
         authority.exact_revision_scope_sha256().size() != 32 ||
         !scopes.insert(authority.root_uri()).second ||
         static_cast<uint32_t>(issued.object_uris_size()) != allocation.maximum_objects() ||
@@ -394,7 +402,9 @@ std::unique_ptr<LanceBlobStageTransfer> LanceBlobStageTransfer::fromElectedArrow
   // read. Resolve credentials only from the actual local catalog deployment.
   const auto& local = resource::requireWorkerLocalStorage(workerStorage, catalog, tenant, "");
   const bool oss = datasetUri.starts_with("oss://");
-  if (oss && request.has_append_base()) throw std::invalid_argument("Original OSS Blob requires initial CREATE");
+  if (oss && request.allocation().has_retained_media()) {
+    throw std::invalid_argument("Original OSS Blob APPEND does not borrow a media read grant");
+  }
   for (const auto& winner : request.winners()) {
     const auto& authority = winner.issued_task().storage_authority();
     if (resource::isQualifiedOssArtifact(authority) != oss) {
@@ -462,11 +472,20 @@ std::unique_ptr<LanceBlobStageTransfer> LanceBlobStageTransfer::fromElectedArrow
       throw std::invalid_argument("Managed Blob APPEND exceeds its original total row grant");
     }
     totalRows += parent.rows();
-    LanceStorageContext retainedStorage(storage);
-    stage = std::make_unique<LanceBlobStageTransfer>(stream, options,
-        retainedStorage.get(), parent.SerializeAsString(), deadlineEpochMs,
-        request.allocation().has_retained_media() ? request.allocation().retained_media().SerializeAsString()
-                                                  : std::string{});
+    if (oss) {
+      const auto bytes = parent.SerializeAsString();
+      withQualifiedOssBlobAppendParent(parent, catalog, tenant, datasetUri, ownerSha256, deadlineEpochMs,
+          storage, [&](std::span<LanceCJoinedReadOwner> joined) {
+            stage = std::make_unique<LanceBlobStageTransfer>(stream, options, nullptr, bytes,
+                deadlineEpochMs, std::string_view{}, joined);
+          });
+    } else {
+      LanceStorageContext retainedStorage(storage);
+      stage = std::make_unique<LanceBlobStageTransfer>(stream, options,
+          retainedStorage.get(), parent.SerializeAsString(), deadlineEpochMs,
+          request.allocation().has_retained_media() ? request.allocation().retained_media().SerializeAsString()
+                                                    : std::string{});
+    }
   } else {
     stage = std::make_unique<LanceBlobStageTransfer>(stream, options);
   }

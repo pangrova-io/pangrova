@@ -27,7 +27,7 @@ final class OriginalOssBlobInputTaskLease {
         if (!isOriginal(request) || request.getSplitsCount() != 0 || request.getOperatorBindingsCount() != 0
                 || request.hasCompactionStage() || request.hasCdcIngest() || request.hasCopySourceStagingCommandSha256()
                 || request.getWorkerLocalStorageBindingsCount() != 0 || request.hasWorkerLocalCopyInput()) {
-            throw new IllegalArgumentException("Private initial OSS Blob input cannot admit additional storage I/O");
+            throw new IllegalArgumentException("Private original OSS Blob input cannot admit additional storage I/O");
         }
         return OriginalArrowInputTaskPlan.require(request);
     }
@@ -53,6 +53,12 @@ final class OriginalOssBlobInputTaskLease {
                         ProtocolChecksums.sha256(issued.toByteArray()).getDigest().toByteArray())) {
             throw new IllegalArgumentException(
                     "Original OSS Blob input differs from the installed connector allocation");
+        }
+        if (output.hasBaseSnapshot() && (!output.getBaseSnapshot().getTenantId().equals(storage.getTenantId())
+                || !java.security.MessageDigest.isEqual(
+                        output.getBaseSnapshot().getExactRevisionScopeSha256().toByteArray(),
+                        storage.getQualifiedLanceOssBlobWrite().getScopeSha256().toByteArray()))) {
+            throw new IllegalArgumentException("Original OSS Blob input differs from its accepted parent route");
         }
         WorkerStorageRevisionScope.requireOriginalBlobInputScope(issued.getStorageAuthority(), storage);
         issued.getObjectUrisList().forEach(uri -> NativeStorageScopeResolver.requireLocation(storage, uri));

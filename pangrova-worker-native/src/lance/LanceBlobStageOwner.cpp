@@ -53,9 +53,9 @@ std::string LanceBlobStageOwner::prepare(const LanceBlobStageInvocation& origina
   }
   if (original.datasetUri.starts_with("oss://")) {
     const auto& local = resource::requireWorkerLocalStorage(workerStorage, catalog, tenant, original.datasetUri);
-    if (request.has_append_base() || !local.has_qualified_lance_oss_blob_write()
+    if (request.allocation().has_retained_media() || !local.has_qualified_lance_oss_blob_write()
         || local.qualified_lance_oss_blob_write().scope_sha256() != original.storageScopeSha256) {
-      throw std::invalid_argument("Original OSS Blob stage differs from its initial bound target scope");
+      throw std::invalid_argument("Original OSS Blob stage differs from its original bound target scope");
     }
   }
   // This local lease is retained after the synchronous SDK prepare returns;

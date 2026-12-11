@@ -104,7 +104,7 @@ impl BlobReadSource for RetainedSource<'_> {
 // The host retains the original independent OSS read lease, cumulative
 // range/call budget and SSE policy. Rust receives no provider credentials
 // and cannot open a path or version outside this finite, frozen roster.
-struct NativeOssBlobSource {
+pub(crate) struct NativeOssBlobSource {
     root: Path,
     task: Arc<JoinedReadTask>,
     members: HashMap<String, (LanceReadObjectReceipt, JoinedReadSource)>,
@@ -487,6 +487,81 @@ pub(crate) async fn reopen_blob_append_parent(
         .map_err(|error| error.to_string())
 }
 
+/// Private original OSS APPEND parent. The actual joined host supplies all and only
+/// the already accepted immutable parent receipts; no provider discovery or PUT.
+pub(crate) async unsafe fn reopen_oss_blob_append_parent(
+    base: &LanceBlobAppendBase, owners: &mut [LanceCJoinedReadOwner], task: Arc<JoinedReadTask>,
+    metadata_budget: u64,
+) -> Result<(ManagedBlobParent, NativeOssBlobSource), String> {
+    let accepted = base.snapshot.as_ref().ok_or("Missing original Blob APPEND parent")?;
+    let selected = base.receipts.as_ref().ok_or("Missing original Blob APPEND complete membership")?;
+    let dataset_uri = accepted.dataset_uri.as_str();
+    let scope = accepted.exact_revision_scope_sha256.as_slice();
+    validate_joined_ordinary(accepted, dataset_uri, accepted.version, Provider::Oss)?;
+    if metadata_budget < 64 * 1024 || metadata_budget > 8 * 1024 * 1024 {
+        return Err("Original OSS Blob APPEND metadata exceeds its existing grant".into());
+    }
+    let field_id = base.blob_field_id.filter(|id| *id >= 0)
+        .ok_or("Missing stable original Blob field")?;
+    if base.rows == 0 || base.rows >= 4096 || !selected.physical_projection.is_empty()
+        || selected.objects.is_empty() || selected.objects.len() >= 256
+        || selected.complete_data_objects != selected.objects.len() as u64 {
+        return Err("Blob APPEND parent differs from its original accepted selection".into());
+    }
+    let digest = digest32(selected.complete_membership_sha256.as_ref())?;
+    if digest32(selected.selected_membership_sha256.as_ref())? != digest
+        || lance_object_membership_digest(dataset_uri, scope, &selected.objects)? != digest {
+        return Err("Blob APPEND parent membership differs from the original retained seal".into());
+    }
+    let original_manifest = selected.manifest.as_ref().ok_or("Missing original Blob parent manifest")?;
+    let revision = original_manifest.revision.as_ref().ok_or("Missing original Blob parent manifest version")?;
+    if revision.provider != Provider::Oss as i32 || revision.scope_sha256 != scope
+        || revision.size_bytes != Some(accepted.size_bytes)
+        || original_manifest.relative_path != accepted.manifest_relative_path
+        || digest32(original_manifest.content_sha256.as_ref())? != digest32(accepted.manifest_sha256.as_ref())? {
+        return Err("Blob APPEND parent manifest differs from its original immutable receipt".into());
+    }
+    let mut roster = vec![original_manifest];
+    roster.extend(selected.objects.iter());
+    if owners.len() != roster.len() {
+        return Err("Original OSS Blob APPEND requires its exact finite parent roster".into());
+    }
+    let source = unsafe { NativeOssBlobSource::take_root(dataset_uri, scope, &roster, owners, task, 256) }?;
+    let manifest = source.open(original_manifest).await?;
+    let mut receipts = HashMap::new();
+    let mut total = 0u64;
+    for receipt in &selected.objects {
+        let revision = receipt.revision.as_ref().ok_or("Missing original Blob APPEND member version")?;
+        if revision.provider != Provider::Oss as i32 || revision.scope_sha256 != scope
+            || (!receipt.relative_path.starts_with("data/") && !receipt.relative_path.starts_with("_blobs/")) {
+            return Err("Blob APPEND parent contains a non-media ordinary member".into());
+        }
+        let exact = source.open(receipt).await?;
+        total = total.checked_add(exact.size()).filter(|bytes| *bytes < 256 * 1024 * 1024)
+            .ok_or("Blob APPEND parent exceeds its existing read cohort")?;
+        if digest_object_window(&exact, 1024 * 1024).await.map_err(|e| e.to_string())?
+                != digest32(receipt.content_sha256.as_ref())?
+            || receipts.insert((None, exact.location().clone()), exact).is_some() {
+            return Err("Blob APPEND parent differs from its exact retained bytes".into());
+        }
+    }
+    let original = ManagedBlobParentExpectation {
+        membership: &accepted.membership_id, version: accepted.version, rows: base.rows,
+        manifest_sha256: digest32(accepted.manifest_sha256.as_ref())?,
+        physical_schema_sha256: digest32(accepted.physical_schema_sha256.as_ref())?,
+        semantic_schema_sha256: base.semantic_schema_sha256.as_slice().try_into()
+            .map_err(|_| "Missing original Blob parent semantic identity")?,
+        rows_digest: base.field_rows_sha256.as_slice().try_into()
+            .map_err(|_| "Missing original Blob parent row seal")?,
+        field_id, metadata_budget,
+    };
+    let parent = ManagedBlobParent::reopen(source.root().clone(), manifest, receipts, &original).await
+        .map_err(|error| error.to_string())?;
+    Ok((parent, source))
+}
+
+
+
 /// This bounded observation reads exact member versions only. No live stage,
 /// provider PUT, latest-version discovery, or accepted catalog object is used.
 async fn run_candidate(
@@ -699,7 +774,68 @@ fn validate_initial_oss_candidate(request: &LanceBlobCandidateObserveRequest) ->
     Ok(())
 }
 
-async fn observe_initial_oss_candidate(source: &NativeOssBlobSource, request: &LanceBlobCandidateObserveRequest) -> Result<LanceBlobCandidateObserveResult, String> {
+fn validate_oss_append_candidate(request: &LanceBlobCandidateObserveRequest) -> Result<(), String> {
+    const MIB: u64 = 1024 * 1024;
+    let observer = request.original_observer.as_ref().ok_or("Missing original independent Blob observer")?;
+    let worker = observer.target_worker.as_ref().ok_or("Missing original registered observer process")?;
+    let mut unissued = (*request).clone();
+    let unissued_observer = unissued.original_observer.as_mut().unwrap();
+    unissued_observer.invocation_id.clear();
+    unissued_observer.request_sha256.clear();
+    if observer.invocation_id.len() != 32
+        || !observer.invocation_id.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        || observer.request_sha256.len() != 32
+        || observer.request_sha256.as_slice() != Sha256::digest(unissued.encode_to_vec()).as_slice()
+        || worker.admission_domain_id.is_empty() || worker.incarnation_id.is_empty() {
+        return Err("Independent Blob observer differs from its original canonical invocation".into());
+    }
+    let stage = request.stage.as_ref().ok_or("Missing original Blob invocation")?;
+    let selection = request.selection.as_ref().ok_or("Missing original Blob candidate selection")?;
+    let inventory = selection.inventory.as_ref().ok_or("Missing original SDK sealed inventory")?;
+    stage.catalog.as_ref().ok_or("Missing original Blob catalog authority")?;
+    let security = stage.security.as_ref().ok_or("Missing original Blob security authority")?;
+    if stage.input.is_some() || !stage.retirement_response_sha256.is_empty()
+        || stage.execution_id.is_empty() || stage.invocation_id.len() != 32
+        || stage.request_sha256.len() != 32 || stage.exact_revision_scope_sha256.len() != 32
+        || stage.control_epoch == 0 || stage.execution_owner.is_none()
+        || security.tenant_id.is_empty() || security.principal.is_empty()
+        || !stage.dataset_uri.starts_with("oss://")
+        || selection.append_base.is_none() || selection.retained_media.is_some()
+        || selection.retirement_response_sha256.len() != 32
+        || stage.publication_intent_sha256 != inventory.publication_intent_sha256
+        || inventory.version != selection.append_base.as_ref()
+            .and_then(|base| base.snapshot.as_ref()).map(|snapshot| snapshot.version)
+            .ok_or("Missing original OSS Blob APPEND parent")?.checked_add(1)
+            .ok_or("Blob candidate version overflow")?
+        || inventory.rows == 0 || inventory.rows > 4096
+        || inventory.blob_field_ids.len() != 1 || inventory.blob_field_ids[0] < 0
+        || selection.metadata_budget_bytes < 64 * 1024 || selection.metadata_budget_bytes > 8 * MIB
+        || selection.data_and_media.is_empty() || selection.data_and_media.len() > 256
+        || inventory.members.len() != selection.data_and_media.len() + 2
+    {
+        return Err("Invalid bounded original managed Blob candidate selection".into());
+    }
+    let base = selection.append_base.as_ref().ok_or("Missing original OSS Blob APPEND parent")?;
+    let accepted = base.snapshot.as_ref().ok_or("Missing original accepted OSS Blob APPEND parent")?;
+    let receipts = base.receipts.as_ref().ok_or("Missing original OSS Blob APPEND parent receipts")?;
+    if accepted.catalog != stage.catalog || accepted.tenant_id != security.tenant_id
+        || accepted.dataset_uri != stage.dataset_uri
+        || accepted.exact_revision_scope_sha256 != stage.exact_revision_scope_sha256
+        || base.rows == 0 || base.rows >= inventory.rows
+        || receipts.objects.is_empty() || receipts.objects.len() >= 256
+        || receipts.objects.len() + selection.data_and_media.len() > 256 {
+        return Err("Original OSS Blob APPEND differs from its exact same-source parent".into());
+    }
+    Ok(())
+}
+
+async fn observe_initial_oss_candidate(source: &NativeOssBlobSource,
+        request: &LanceBlobCandidateObserveRequest) -> Result<LanceBlobCandidateObserveResult, String> {
+    observe_oss_candidate(source, request, None).await
+}
+
+async fn observe_oss_candidate(source: &NativeOssBlobSource, request: &LanceBlobCandidateObserveRequest,
+        parent: Option<&ManagedBlobParent>) -> Result<LanceBlobCandidateObserveResult, String> {
     use crate::canonical::pangrova::protocol::v2::lance_blob_stage_inventory::member::Role;
     const MIB: u64 = 1024 * 1024;
     let selection = request.selection.as_ref().ok_or("Missing original Blob candidate selection")?;
@@ -719,7 +855,7 @@ async fn observe_initial_oss_candidate(source: &NativeOssBlobSource, request: &L
     let mut metadata_bytes = 0_u64;
     let mut data_bytes = 0_u64;
     let mut selected = selection.data_and_media.iter();
-    let mut objects = HashMap::new();
+    let mut objects = parent.map(|original| original.receipts.clone()).unwrap_or_default();
     let mut prior = "";
     for member in &inventory.members {
         if prior >= member.relative_path.as_str() || member.size_bytes == 0 || member.size_bytes > 64 * MIB {
@@ -786,9 +922,9 @@ async fn observe_initial_oss_candidate(source: &NativeOssBlobSource, request: &L
         blob_field_ids: inventory.blob_field_ids.clone(),
         metadata_budget: selection.metadata_budget_bytes,
     };
-    let observation = crate::managed_blob_write::observe_managed_blob_candidate(source.root(),
+    let observation = observe_managed_blob_candidate_with_parent(source.root(),
         manifest.ok_or("Missing observed manifest")?, transaction.ok_or("Missing observed transaction")?,
-        objects, &original).await.map_err(|error| error.to_string())?;
+        objects, &original, parent).await.map_err(|error| error.to_string())?;
     let schema = arrow_schema::Schema::from(&observation.manifest.schema);
     Ok(LanceBlobCandidateObserveResult {
         selection_sha256: Sha256::digest(selection.encode_to_vec()).to_vec(),
@@ -1014,6 +1150,45 @@ pub unsafe extern "C" fn lance_ffi_oss_blob_observe_candidate_from_joined(
     })
 }
 
+/// Independent original OSS APPEND observation: separate finite parent and
+/// new candidate rosters share the actual host's cumulative read lease.
+#[no_mangle]
+pub unsafe extern "C" fn lance_ffi_oss_blob_observe_append_from_joined(
+    bytes: *const u8, len: usize, parent_owners: *mut LanceCJoinedReadOwner, parent_count: usize,
+    candidate_owners: *mut LanceCJoinedReadOwner, candidate_count: usize, out: *mut LanceCBuffer,
+) -> i32 {
+    ffi(-1, || {
+        let request: LanceBlobCandidateObserveRequest = unsafe { decode_request(bytes, len, out) }?;
+        validate_oss_append_candidate(&request)?;
+        if parent_owners.is_null() || parent_count < 2 || parent_count > 256
+            || candidate_owners.is_null() || candidate_count < 3 || candidate_count > 258 {
+            return Err("Original OSS Blob APPEND candidate requires its two bounded verified rosters".into());
+        }
+        let parent_slots = unsafe { std::slice::from_raw_parts_mut(parent_owners, parent_count) };
+        let candidate_slots = unsafe { std::slice::from_raw_parts_mut(candidate_owners, candidate_count) };
+        let stage = request.stage.as_ref().ok_or("Missing original Blob stage")?;
+        let selection = request.selection.as_ref().ok_or("Missing original Blob selection")?;
+        let base = selection.append_base.as_ref().ok_or("Missing original OSS Blob APPEND parent")?;
+        let mut receipts = vec![selection.manifest.as_ref().ok_or("Missing original manifest")?,
+            selection.transaction.as_ref().ok_or("Missing original transaction")?];
+        receipts.extend(selection.data_and_media.iter());
+        let task = Arc::new(JoinedReadTask::default());
+        let result = complete_command(stage.deadline_epoch_ms, async {
+            let result = async {
+                let (parent, _parent_source) = unsafe { reopen_oss_blob_append_parent(base, parent_slots,
+                    task.clone(), selection.metadata_budget_bytes).await }?;
+                let source = unsafe { NativeOssBlobSource::take_root(&stage.dataset_uri,
+                    &stage.exact_revision_scope_sha256, &receipts, candidate_slots, task.clone(), 258) }?;
+                observe_oss_candidate(&source, &request, Some(&parent)).await
+            }.await;
+            task.close().await.map_err(|error| error.to_string())?;
+            result
+        })?;
+        unsafe { *out = into_c_buffer(result.encode_to_vec()); }
+        Ok(0)
+    })
+}
+
 /// Independently reopens the retired exact managed Blob candidate. The
 /// canonical result is returned after the original provider task drains.
 #[no_mangle]
@@ -1028,4 +1203,175 @@ pub unsafe extern "C" fn lance_ffi_blob_observe_candidate(
         unsafe { *out = into_c_buffer(result.encode_to_vec()); }
         Ok(0)
     })
+}
+
+#[cfg(test)]
+mod original_append_owner_tests {
+    use super::*;
+    use crate::canonical::pangrova::protocol::v2::{ExactObjectRevisionRef, LancePartitionReadReceipts};
+    use crate::joined_owner::native_owner::LanceCObjectStat;
+    use crate::managed_blob_write::{prepare_managed_blob_append, prepare_managed_blob_create,
+        tests::ordinary_media};
+    use std::{ffi::c_void, slice, sync::atomic::{AtomicUsize, Ordering}};
+
+    const VERSION: &str = "fixture-immutable-version";
+    const ROOT: &str = "warehouse/original-blob";
+    const SCOPE: [u8; 32] = [12; 32];
+    const MIB: u64 = 1024 * 1024;
+
+    struct LocalExactRead {
+        bytes: Vec<u8>,
+        closed: Arc<AtomicUsize>,
+    }
+
+    // These test callbacks wrap actual official SDK-generated immutable
+    // bytes. They are not live OSS credentials or a durable provider claim.
+    unsafe extern "C" fn stat(owner: *mut c_void, out: *mut LanceCObjectStat) -> i32 {
+        let Some(owner) = (unsafe { owner.cast::<LocalExactRead>().as_ref() }) else { return -1; };
+        let Some(out) = (unsafe { out.as_mut() }) else { return -1; };
+        let mut value = LanceCObjectStat::default();
+        value.size = owner.bytes.len() as u64;
+        value.last_modified_seconds = 1_800_000_000;
+        value.version[..VERSION.len()].copy_from_slice(VERSION.as_bytes());
+        value.version_len = VERSION.len() as u32;
+        *out = value;
+        0
+    }
+
+    unsafe extern "C" fn read(owner: *mut c_void, offset: u64, out: *mut u8, count: usize) -> i32 {
+        let Some(owner) = (unsafe { owner.cast::<LocalExactRead>().as_ref() }) else { return -1; };
+        let Ok(start) = usize::try_from(offset) else { return -1; };
+        let Some(end) = start.checked_add(count) else { return -1; };
+        let Some(bytes) = owner.bytes.get(start..end) else { return -1; };
+        if out.is_null() { return -1; }
+        unsafe { slice::from_raw_parts_mut(out, count) }.copy_from_slice(bytes);
+        0
+    }
+
+    unsafe extern "C" fn cancel(_: *mut c_void) {}
+    unsafe extern "C" fn close(owner: *mut c_void) {
+        let owner = unsafe { Box::from_raw(owner.cast::<LocalExactRead>()) };
+        owner.closed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn owner(bytes: Vec<u8>, closed: &Arc<AtomicUsize>) -> LanceCJoinedReadOwner {
+        LanceCJoinedReadOwner {
+            owner: Box::into_raw(Box::new(LocalExactRead { bytes, closed: closed.clone() })).cast(),
+            stat: Some(stat), read: Some(read), cancel: Some(cancel), close: Some(close),
+        }
+    }
+
+    fn receipt(relative: &str, bytes: &[u8]) -> LanceReadObjectReceipt {
+        LanceReadObjectReceipt {
+            relative_path: relative.into(),
+            revision: Some(ExactObjectRevisionRef {
+                provider: Provider::Oss as i32, scope_sha256: SCOPE.to_vec(),
+                object_key: format!("{ROOT}/{relative}"), version_id: VERSION.into(),
+                size_bytes: Some(bytes.len() as u64),
+            }),
+            content_sha256: Some(checksum(bytes)),
+        }
+    }
+
+    fn original_row_facts() -> [u8; 32] {
+        // Independently known ordinary_media input oracle: NULL, empty,
+        // inline 3 bytes and a 2 MiB managed payload.
+        let mut digest = Sha256::new();
+        digest.update(b"pangrova.lance.managed-blob.rows.v1\0");
+        digest.update(4_u64.to_be_bytes());
+        digest.update([0_u8]);
+        for bytes in [vec![], b"abc".to_vec(), vec![7_u8; (2 * MIB) as usize]] {
+            digest.update([1_u8]);
+            digest.update((bytes.len() as u64).to_be_bytes());
+            digest.update(Sha256::digest(bytes));
+        }
+        digest.finalize().into()
+    }
+
+    #[test]
+    fn official_blob_append_reopens_exact_joined_oss_parent_and_preserves_history() {
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2)
+            .enable_all().build().unwrap();
+        runtime.block_on(async {
+            let old_id = "1a".repeat(32);
+            let old = prepare_managed_blob_create(&std::env::temp_dir(), ordinary_media(false),
+                (8 * MIB) as usize, 16 * MIB, 4 * MIB, &old_id, uuid::Uuid::new_v4(), 1000)
+                .await.unwrap();
+            let closed = Arc::new(AtomicUsize::new(0));
+            let task = Arc::new(JoinedReadTask::default());
+            let root = format!("oss://fixture-bucket/{ROOT}");
+            let manifest_path = format!("_pangrova/prepared/{old_id}.manifest");
+            let manifest_receipt = receipt(&manifest_path, &old.manifest_bytes);
+            let mut entries = Vec::new();
+            for member in &old.members {
+                let mut bytes = Vec::with_capacity(member.bytes as usize);
+                let mut offset = 0;
+                while offset < member.bytes {
+                    let length = (member.bytes - offset).min(MIB) as usize;
+                    bytes.extend_from_slice(&old.read_member_range(&member.relative_path, offset, length)
+                        .await.unwrap());
+                    offset += length as u64;
+                }
+                let actual: [u8; 32] = Sha256::digest(&bytes).into();
+                assert_eq!(actual, member.sha256);
+                entries.push((receipt(&member.relative_path, &bytes), bytes));
+            }
+            entries.sort_by(|a, b| a.0.relative_path.cmp(&b.0.relative_path));
+            let objects = entries.iter().map(|(receipt, _)| receipt.clone()).collect::<Vec<_>>();
+            let member_digest = lance_object_membership_digest(&root, &SCOPE, &objects).unwrap();
+            let membership = Checksum { algorithm: Algorithm::Sha256 as i32, digest: member_digest.to_vec() };
+            let catalog = CatalogExecutionBinding { catalog_name: "fixture".into(), connector_provider: "lance".into(),
+                catalog_incarnation_id: "fixture-incarnation".into(), catalog_revision: 1,
+                configuration_fingerprint: Some(checksum(b"fixture")) };
+            let accepted = AcceptedSourceSnapshotRef {
+                catalog: Some(catalog.clone()), table_id: "fixture-table".into(), table_generation: 1,
+                dataset_uri: root.clone(), version: 1, manifest_relative_path: manifest_path,
+                manifest_sha256: manifest_receipt.content_sha256.clone(),
+                physical_schema_sha256: Some(Checksum { algorithm: Algorithm::Sha256 as i32,
+                    digest: old.physical_schema_sha256.to_vec() }), size_bytes: old.manifest_bytes.len() as u64,
+                naming_scheme: "V2".into(), membership_id: old_id, tenant_id: "fixture-tenant".into(),
+                accepted_origin_catalog_revision: 1, exact_revision_scope_sha256: SCOPE.to_vec(),
+            };
+            let base = LanceBlobAppendBase {
+                snapshot: Some(accepted.clone()), receipts: Some(LancePartitionReadReceipts {
+                    manifest: Some(manifest_receipt.clone()), complete_data_objects: objects.len() as u64,
+                    objects, selected_membership_sha256: Some(membership.clone()),
+                    complete_membership_sha256: Some(membership), physical_projection: vec![],
+                }), rows: 4, semantic_schema_sha256: old.semantic_schema_sha256.to_vec(),
+                blob_field_id: Some(old.qualified_blob_field_id().unwrap()), field_rows_sha256: original_row_facts().to_vec(),
+            };
+            let selected = base.receipts.as_ref().unwrap();
+            let mut receipts = vec![selected.manifest.as_ref().unwrap()];
+            receipts.extend(selected.objects.iter());
+            let count = receipts.len();
+            let mut owners = vec![owner(old.manifest_bytes.clone(), &closed)];
+            owners.extend(entries.into_iter().map(|(_, bytes)| owner(bytes, &closed)));
+            let (parent, source) = unsafe { reopen_oss_blob_append_parent(&base, &mut owners,
+                task.clone(), 4 * MIB).await }.unwrap();
+            let next = prepare_managed_blob_append(&std::env::temp_dir(), ordinary_media(false),
+                (8 * MIB) as usize, 16 * MIB, 4 * MIB, &"2b".repeat(32), uuid::Uuid::new_v4(), 2000,
+                &parent).await.unwrap();
+            assert_eq!(next.manifest.version, 2);
+            assert_eq!(next.manifest.next_row_id, 8);
+            assert_eq!(parent.manifest.version, 1);
+            assert!(next.manifest.fragments.iter().take(old.manifest.fragments.len())
+                .eq(old.manifest.fragments.iter()));
+            assert_eq!(next.physical_schema_sha256, old.physical_schema_sha256);
+            assert_eq!(next.semantic_schema_sha256, old.semantic_schema_sha256);
+            assert!(next.members.iter().all(|member| old.members.iter()
+                .all(|prior| prior.relative_path != member.relative_path)));
+            for receipt in &receipts {
+                let exact = source.open(receipt).await.unwrap();
+                assert_eq!(digest_object_window(&exact, MIB as usize).await.unwrap(),
+                    digest32(receipt.content_sha256.as_ref()).unwrap());
+            }
+            next.retire_stage().unwrap();
+            drop(next);
+            drop(parent);
+            drop(source);
+            task.close().await.unwrap();
+            assert!(owners.iter().all(|owner| owner.owner.is_null()));
+            assert_eq!(closed.load(Ordering::Relaxed), count);
+        });
+    }
 }

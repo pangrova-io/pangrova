@@ -12,7 +12,7 @@ import java.util.Objects;
 import java.util.Optional;
 
 /**
- * Private, source-owned lifecycle for one original managed Blob CREATE. The original
+ * Private, source-owned lifecycle for one original managed Blob CREATE or same-source APPEND. The original
  * inventory and provider versions survive Coordinator recovery. This is not a public
  * write capability, an accepted snapshot or permission to retire the live SDK stage.
  */
@@ -28,6 +28,12 @@ public interface LanceBlobStageAuthority {
     default Optional<org.pangrova.connector.api.metadata.SourceTableState> loadInitialOssBlobDefinition(
             org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope) {
         throw new UnsupportedOperationException("Original private OSS Blob definition lookup is unavailable");
+    }
+
+    /** Original same-source private APPEND metadata, only its exact current accepted Blob parent. */
+    default Optional<org.pangrova.connector.api.metadata.SourceSnapshot> loadOriginalOssBlobAppendDefinition(
+            org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope) {
+        return Optional.empty();
     }
 
     record StageGrant(SourcePrepareInvocation invocation, LanceBlobStageEvidence.Expected expected,

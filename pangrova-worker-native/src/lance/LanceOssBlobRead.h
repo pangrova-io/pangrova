@@ -27,4 +27,15 @@ std::string runQualifiedOssBlobRead(
 std::string runQualifiedOssBlobCandidate(const protocol::v2::LanceBlobCandidateObserveRequest& request,
     std::string_view canonicalRequest, const std::string& localStorage);
 
+// Read-only exact parent lease used only by the canonical original APPEND stage.
+void withQualifiedOssBlobAppendParent(const protocol::v2::LanceBlobAppendBase& base,
+    const protocol::v2::CatalogExecutionBinding& catalog, const std::string& tenant,
+    const std::string& datasetUri, const std::string& ownerSha256, uint64_t deadlineEpochMs,
+    const std::string& localStorage, const std::function<void(std::span<LanceCJoinedReadOwner>)>& call);
+
+// Independent original APPEND observer; separate finite parent/candidate rosters
+// share the same original cumulative lease, retaining the existing caps.
+std::string runQualifiedOssBlobAppendCandidate(const protocol::v2::LanceBlobCandidateObserveRequest& request,
+    std::string_view canonicalRequest, const std::string& localStorage);
+
 }  // namespace pangrova::lance

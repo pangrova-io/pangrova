@@ -55,10 +55,13 @@ public final class ManagedBlobQualificationMain {
     private static final long MIB = 1024L * 1024;
     private static final NativeOriginalInputLimits LIMITS = new NativeOriginalInputLimits(4, MIB, 4 * MIB, 4);
 
-    public record Input(UserIdentity actor, String tenant, boolean initialOssOnly) {
-        public Input(UserIdentity actor, String tenant) { this(actor, tenant, false); }
+    public record Input(UserIdentity actor, String tenant, boolean initialOssOnly, boolean ossAppend) {
+        public Input(UserIdentity actor, String tenant) { this(actor, tenant, false, false); }
+        public Input(UserIdentity actor, String tenant, boolean initialOssOnly) {
+            this(actor, tenant, initialOssOnly, false);
+        }
         public Input {
-            if (actor == null || tenant == null || tenant.isBlank()) {
+            if (actor == null || tenant == null || tenant.isBlank() || (ossAppend && !initialOssOnly)) {
                 throw new IllegalArgumentException("Managed Blob fixture requires its authenticated tenant");
             }
         }
@@ -70,6 +73,8 @@ public final class ManagedBlobQualificationMain {
     public record Generations(Receipt initial, Receipt appended, Receipt inherited, Receipt referenced) {}
 
     public record InitialOss(String executionId, String fingerprint) {}
+
+    public record OssGenerations(InitialOss initial, InitialOss appended) {}
 
     private ManagedBlobQualificationMain() {}
 
@@ -100,10 +105,17 @@ public final class ManagedBlobQualificationMain {
         createDefinition(bootstrap, caller, input.initialOssOnly());
         var initial = submitWrite(bootstrap, caller, input.tenant(), 1, Optional.empty());
         if (input.initialOssOnly()) {
-            // OSS APPEND remains separately unqualified. Prove only the actual original initial CAS.
+            // Same-source original APPEND uses a new admitted Query and actual
+            // V334 accepted parent; no retained-media or public read capability is enabled.
+            var first = new InitialOss(initial.queryId(), initial.commitFingerprint());
             Path staging = directory.resolve("receipt.staging");
-            JsonMapperFactory.shared().writeValue(staging.toFile(),
-                    new InitialOss(initial.queryId(), initial.commitFingerprint()));
+            if (input.ossAppend()) {
+                var appended = submitWrite(bootstrap, caller, input.tenant(), 2, Optional.empty());
+                JsonMapperFactory.shared().writeValue(staging.toFile(), new OssGenerations(first,
+                        new InitialOss(appended.queryId(), appended.commitFingerprint())));
+            } else {
+                JsonMapperFactory.shared().writeValue(staging.toFile(), first);
+            }
             Files.move(staging, directory.resolve("receipt.json"), java.nio.file.StandardCopyOption.ATOMIC_MOVE);
             return;
         }
