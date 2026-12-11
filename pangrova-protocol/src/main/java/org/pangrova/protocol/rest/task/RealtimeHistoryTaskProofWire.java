@@ -22,6 +22,7 @@ public final class RealtimeHistoryTaskProofWire {
         return ProtocolChecksums.sha256(selection.toByteArray()).getDigest();
     }
 
+    /** Builds the original bounded history attestation request from its admitted task and selection. */
     public static TaskFileCustodyRequest request(TaskRequest original, LanceRealtimeHistoryReadSelection selection) {
         CanonicalTaskRequests.validateForAdmission(original);
         if (original.getTaskKind() != TaskKind.TASK_KIND_READ || original.getSplitsCount() != 1
@@ -39,6 +40,7 @@ public final class RealtimeHistoryTaskProofWire {
                         .setSourceManifestSha256(original.getSourceManifestSha256())).build());
     }
 
+    /** Requires the canonical read-only history attestation shape. */
     public static TaskFileCustodyRequest require(TaskFileCustodyRequest request) {
         if (request.getRole() != TaskFileCustodyRequest.Role.HISTORY_READ || !request.hasProveHistoryRead()
                 || !request.getUnknownFields().asMap().isEmpty()
@@ -68,6 +70,7 @@ public final class RealtimeHistoryTaskProofWire {
                         .setSelectionSha256(selection).setSourceManifestSha256(manifest)).build();
     }
 
+    /** Checks the original reply identity and returns its immutable source manifest digest. */
     public static ByteString requireReply(TaskFileCustodyRequest request, TaskFileCustodyReply response) {
         require(request);
         if (!response.hasHistoryRead() || !response.getUnknownFields().asMap().isEmpty()

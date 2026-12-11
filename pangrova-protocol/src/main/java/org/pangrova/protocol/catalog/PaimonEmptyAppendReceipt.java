@@ -166,7 +166,7 @@ public final class PaimonEmptyAppendReceipt {
                 case 0 -> Optional.<Fixed>empty();
                 case FIXED_APPEND -> Optional.of(readFixed(input, PaimonFixedIssuedOutputs.Mode.APPEND));
                 case FIXED_PRIMARY_INSERT ->
-                        Optional.of(readFixed(input, PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_INSERT));
+                    Optional.of(readFixed(input, PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_INSERT));
                 default -> throw new IOException("Unknown original Paimon APPEND layout");
             };
             var receipt = new PaimonEmptyAppendReceipt(seal, sha, parent, prefix, layout);
