@@ -8,6 +8,8 @@ import org.pangrova.config.constants.WorkerOptions;
 import org.pangrova.server.bootstrap.ServerConfigurationLoader;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
 import org.pangrova.worker.dataset.NativeRealtimeHistoryControl;
+import org.pangrova.protocol.catalog.LanceOssBlobReadQualification;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -80,7 +82,22 @@ public final class PangrovaWorkerMain {
             java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalPaimonRole> originalPaimon,
             java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalIcebergRole> originalIceberg,
             java.util.Optional<TrustedReleaseEvidence.VerifiedRole> realtimeHistoryAcceptance) {
+        installConfiguredRoles(configuration, bootstrap, originalPaimon, originalIceberg,
+                realtimeHistoryAcceptance, java.util.Optional.empty());
+    }
+
+    /** Independently accepted read roles are installed only by this trusted Worker composition. */
+    @org.pangrova.common.api.annotation.Internal
+    public static void installConfiguredRoles(PangrovaConfiguration configuration, WorkerBootstrap bootstrap,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalPaimonRole> originalPaimon,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalIcebergRole> originalIceberg,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> realtimeHistoryAcceptance,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> ossBlobReadAcceptance) {
         var realtimeHistory = realtimeHistoryAcceptance.map(PangrovaWorkerMain::realtimeHistoryQualification);
+        var ossBlobRead = ossBlobReadAcceptance.map(PangrovaWorkerMain::ossBlobReadQualification);
+        if (realtimeHistoryAcceptance.isPresent() && ossBlobReadAcceptance.isPresent()) {
+            requireSameWorkerRelease(realtimeHistoryAcceptance.orElseThrow(), ossBlobReadAcceptance.orElseThrow());
+        }
         if (originalPaimon.isPresent() || originalIceberg.isPresent()) {
             bootstrap.installQualifiedOriginalSdkCatalogRuntime(originalPaimon, originalIceberg);
         } else {
@@ -89,6 +106,29 @@ public final class PangrovaWorkerMain {
         WorkerCompactionRuntimeBootstrap.install(configuration, bootstrap);
         CdcWorkerRuntimeBootstrap.install(configuration, bootstrap);
         realtimeHistory.ifPresent(bootstrap::installQualifiedRealtimeHistoryRead);
+        ossBlobRead.ifPresent(bootstrap::installQualifiedOriginalOssBlobRead);
+    }
+
+    static LanceOssBlobReadQualification ossBlobReadQualification(TrustedReleaseEvidence.VerifiedRole verified) {
+        var acceptance = verified.acceptance();
+        if (acceptance.role() != TrustedReleaseEvidence.Role.OSS_RETAINED_BLOB_READ
+                || !acceptance.cohorts().equals(java.util.Set.of("OSS"))) {
+            throw new IllegalArgumentException("Expected independent original OSS retained Blob read acceptance");
+        }
+        return new LanceOssBlobReadQualification(acceptance.acceptanceSha256(),
+                verified.observedArtifacts().inventorySha256());
+    }
+
+    private static void requireSameWorkerRelease(TrustedReleaseEvidence.VerifiedRole first,
+            TrustedReleaseEvidence.VerifiedRole next) {
+        var left = first.observedArtifacts();
+        var right = next.observedArtifacts();
+        if (!first.acceptance().release().equals(next.acceptance().release())
+                || !Sha256Digests.equalSha256(left.workerSha256(), right.workerSha256())
+                || !Sha256Digests.equalSha256(left.nativeSha256(), right.nativeSha256())
+                || !Sha256Digests.equalSha256(left.inventorySha256(), right.inventorySha256())) {
+            throw new IllegalArgumentException("Read roles require the same observed Worker release");
+        }
     }
 
     static NativeRealtimeHistoryControl.Qualification realtimeHistoryQualification(

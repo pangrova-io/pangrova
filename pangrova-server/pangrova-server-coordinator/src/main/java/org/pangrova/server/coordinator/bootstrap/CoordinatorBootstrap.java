@@ -21,6 +21,10 @@ import org.pangrova.coordinator.metadata.PluginConnectorHandleFactory;
 import org.pangrova.metadata.catalog.federation.PluginFederationHandleFactory;
 import org.pangrova.query.runtime.QueryManager;
 import org.pangrova.coordinator.worker.WorkerManager;
+import org.pangrova.coordinator.worker.WorkerInfo;
+import org.pangrova.coordinator.metadata.WorkerNativeDatasetControl;
+import org.pangrova.protocol.catalog.LanceOssBlobReadQualification;
+import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
 import org.pangrova.persistence.ai.postgresql.controlplane.AiInfrastructureStores;
 import org.pangrova.persistence.ai.postgresql.controlplane.DataCatalogStores;
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
@@ -765,6 +769,25 @@ public final class CoordinatorBootstrap {
             throw new IllegalStateException("Original OSS read qualification requires running Native control");
         }
         nativeDatasetControl.installOriginalOssBlobRead(qualification);
+    }
+
+    /** Trusted host installs the independently verified release on its exact registered read process. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installVerifiedOriginalOssBlobRead(TrustedReleaseEvidence.VerifiedRole verified, WorkerInfo worker) {
+        // The existing installation re-resolves the registered process and its admitted inventory.
+        installOriginalOssBlobReadRelease(verifiedOriginalOssBlobReader(verified, worker));
+    }
+
+    static WorkerNativeDatasetControl.OriginalOssBlobReader verifiedOriginalOssBlobReader(
+            TrustedReleaseEvidence.VerifiedRole verified, WorkerInfo worker) {
+        var acceptance = verified.acceptance();
+        if (acceptance.role() != TrustedReleaseEvidence.Role.OSS_RETAINED_BLOB_READ
+                || !acceptance.cohorts().equals(java.util.Set.of("OSS"))) {
+            throw new IllegalArgumentException("Expected independent original OSS retained Blob read acceptance");
+        }
+        return new WorkerNativeDatasetControl.OriginalOssBlobReader(worker,
+                new LanceOssBlobReadQualification(acceptance.acceptanceSha256(),
+                        verified.observedArtifacts().inventorySha256()));
     }
 
     org.pangrova.coordinator.query.task.write.OrdinaryFileCustodyExchange ordinaryFileExchange() {

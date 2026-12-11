@@ -25,11 +25,26 @@ import static org.assertj.core.api.Assertions.assertThat;
 class TrustedRealtimeHistoryStartupTest {
     @Test
     void verifiedHistoryAcceptanceUsesOriginalRoleAndOwners(@TempDir Path root) throws Exception {
-        var verified = historyFixture(root);
+        var verified = signedFixture(root, TrustedReleaseEvidence.Role.REALTIME_HISTORY_READ, "S3");
         var qualification = PangrovaWorkerMain.realtimeHistoryQualification(verified);
         assertThat(qualification.acceptanceEvidenceSha256()).isEqualTo(verified.acceptance().acceptanceSha256());
         assertThat(qualification.nativeInventorySha256()).isEqualTo(
                 verified.observedArtifacts().inventorySha256());
+        verifyComposition(root, Optional.of(verified), Optional.empty());
+    }
+
+    @Test
+    void separatelyVerifiedReadRolesUseTheSameWorkerArtifact(@TempDir Path root) throws Exception {
+        var history = signedFixture(root, TrustedReleaseEvidence.Role.REALTIME_HISTORY_READ, "S3");
+        var oss = signedFixture(root, TrustedReleaseEvidence.Role.OSS_RETAINED_BLOB_READ, "OSS");
+        var ossQualification = PangrovaWorkerMain.ossBlobReadQualification(oss);
+        assertThat(ossQualification.acceptanceEvidenceSha256()).isEqualTo(oss.acceptance().acceptanceSha256());
+        assertThat(ossQualification.nativeInventorySha256()).isEqualTo(oss.observedArtifacts().inventorySha256());
+        verifyComposition(root, Optional.of(history), Optional.of(oss));
+    }
+
+    private static void verifyComposition(Path root, Optional<TrustedReleaseEvidence.VerifiedRole> history,
+            Optional<TrustedReleaseEvidence.VerifiedRole> oss) throws Exception {
         Path plugins = Files.createDirectory(root.resolve("plugins"));
         try (var ca = new TestTlsAuthority(root)) {
             var identity = ca.issue("worker", "worker.example.test", false);
@@ -47,7 +62,7 @@ class TrustedRealtimeHistoryStartupTest {
                     new LoggingAuditEventWriter());
             try {
                 PangrovaWorkerMain.installConfiguredRoles(configuration, bootstrap, Optional.empty(),
-                        Optional.empty(), Optional.of(verified));
+                        Optional.empty(), history, oss);
                 assertThat(bootstrap.catalogResourceResolver()).isInstanceOf(WorkerCatalogRuntime.class);
             } finally {
                 bootstrap.shutdown();
@@ -56,18 +71,19 @@ class TrustedRealtimeHistoryStartupTest {
         }
     }
 
-    private static TrustedReleaseEvidence.VerifiedRole historyFixture(Path root) throws Exception {
+    private static TrustedReleaseEvidence.VerifiedRole signedFixture(Path root,
+            TrustedReleaseEvidence.Role role, String provider) throws Exception {
         var release = new TrustedReleaseEvidence.Release("c".repeat(40), "candidate-fixture",
                 "linux-x86_64", "3", "1");
         Path coordinator = Files.writeString(root.resolve("coordinator"), "fixture coordinator role");
         Path worker = Files.writeString(root.resolve("worker"), "fixture worker role");
         Path nativeArtifact = Files.writeString(root.resolve("native"), "fixture native artifact");
         Path inventory = Files.writeString(root.resolve("inventory"), "fixture registered inventory");
-        Path report = Files.writeString(root.resolve("history-report"), "fixture independent S3 positive read");
+        Path report = Files.writeString(root.resolve(role.name()), "fixture independent " + provider + " read");
         var identities = new TrustedReleaseEvidence.Artifacts(digest(coordinator), digest(worker),
                 digest(nativeArtifact), digest(inventory));
-        var accepted = new TrustedReleaseEvidence.Acceptance(TrustedReleaseEvidence.Role.REALTIME_HISTORY_READ,
-                release, identities, "fixture-history-read", digest(report), Set.of("S3"));
+        var accepted = new TrustedReleaseEvidence.Acceptance(role,
+                release, identities, "fixture-" + role.name(), digest(report), Set.of(provider));
         var keys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         var signature = Signature.getInstance("Ed25519");
         signature.initSign(keys.getPrivate());

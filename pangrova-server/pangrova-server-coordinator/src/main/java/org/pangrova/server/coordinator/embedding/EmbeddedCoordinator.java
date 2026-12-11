@@ -111,6 +111,16 @@ public final class EmbeddedCoordinator implements AutoCloseable {
         return bootstrap.retainedRealtimeHistory();
     }
 
+    /**
+     * Trusted host explicitly installs an independently accepted retained OSS reader after
+     * the exact Worker has registered. The original registration owner rechecks the process.
+     */
+    @org.pangrova.common.api.annotation.Internal
+    public void installVerifiedOriginalOssBlobRead(TrustedReleaseEvidence.VerifiedRole verified,
+            org.pangrova.coordinator.worker.WorkerInfo registeredWorker) {
+        bootstrap.installVerifiedOriginalOssBlobRead(verified, registeredWorker);
+    }
+
     /** Starts a coordinator from an already-built bootstrap configuration. */
     public static EmbeddedCoordinator start(CoordinatorBootstrapConfig config) {
         return start(config, new CoordinatorBootstrap(config));

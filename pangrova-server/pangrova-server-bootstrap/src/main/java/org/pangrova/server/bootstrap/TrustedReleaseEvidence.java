@@ -42,7 +42,8 @@ public final class TrustedReleaseEvidence {
         DATASET_PUBLIC_MATERIALIZED,
         REALTIME_HISTORY_READ,
         REALTIME_EVENT_INITIALIZATION,
-        REALTIME_EVENT_PUBLICATION
+        REALTIME_EVENT_PUBLICATION,
+        OSS_RETAINED_BLOB_READ
     }
 
     /** Release identity observed by the deployment owner, and included in independent acceptance. */
@@ -93,7 +94,8 @@ public final class TrustedReleaseEvidence {
                 case SYNCHRONOUS_GENERATED_WRITE -> MAX_FORMATS;
                 case DATASET_PHYSICAL_VECTOR, DATASET_TERMINAL_EXPORT, DATASET_COMPUTE_EXPORT,
                         DATASET_PUBLIC_MATERIALIZED -> MAX_DATASET_COHORTS;
-                case REALTIME_HISTORY_READ, REALTIME_EVENT_INITIALIZATION, REALTIME_EVENT_PUBLICATION -> 1;
+                case REALTIME_HISTORY_READ, REALTIME_EVENT_INITIALIZATION, REALTIME_EVENT_PUBLICATION,
+                        OSS_RETAINED_BLOB_READ -> 1;
             };
             if (cohorts.isEmpty() || cohorts.size() > maximum || cohorts.stream().anyMatch(
                     cohort -> !validToken(cohort))) {
