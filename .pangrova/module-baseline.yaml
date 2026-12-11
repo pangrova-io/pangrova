@@ -4994,9 +4994,11 @@ artifacts:
       - org.pangrova.streaming.api.watermark
     pomDependencies:
       pangrova-common: compile
+      pangrova-types: compile
     imports:
       main:
         - pangrova-common
+        - pangrova-types
       test: []
     exportedPackages:
       - org.pangrova.streaming.api.cdc
@@ -5020,14 +5022,17 @@ artifacts:
       pangrova-common: compile
       pangrova-streaming-api: compile
       pangrova-streaming-pipeline: test
+      pangrova-types: compile
     imports:
       main:
         - pangrova-common
         - pangrova-streaming-api
+        - pangrova-types
       test:
         - pangrova-common
         - pangrova-streaming-api
         - pangrova-streaming-pipeline
+        - pangrova-types
     exportedPackages:
       - org.pangrova.streaming.format.debezium
     providers:

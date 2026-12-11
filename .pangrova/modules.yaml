@@ -507,7 +507,7 @@ artifacts:
     moduleName: org.pangrova.streaming.api
     packageRoots: [org.pangrova.streaming.api]
     exports: [org.pangrova.streaming.api]
-    allowedImports: [pangrova-common]
+    allowedImports: [pangrova-common, pangrova-types]
     forbiddenImports: [pangrova-streaming-pipeline, pangrova-streaming-source-kafka, pangrova-streaming-formats-builtin, pangrova-persistence-streaming-postgresql, pangrova-coordination-control, pangrova-worker]
     providers: {}
 
@@ -546,7 +546,7 @@ artifacts:
     moduleName: org.pangrova.streaming.format
     packageRoots: [org.pangrova.streaming.format]
     exports: [org.pangrova.streaming.format]
-    allowedImports: [pangrova-streaming-api, pangrova-streaming-pipeline, pangrova-common]
+    allowedImports: [pangrova-streaming-api, pangrova-streaming-pipeline, pangrova-common, pangrova-types]
     forbiddenImports: [pangrova-coordination-control, pangrova-worker]
     providers:
       org.pangrova.streaming.api.format.CdcFormatFactory:

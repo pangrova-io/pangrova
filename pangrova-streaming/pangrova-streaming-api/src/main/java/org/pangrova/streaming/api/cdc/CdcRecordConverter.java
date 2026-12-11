@@ -5,6 +5,7 @@ import org.pangrova.streaming.api.source.SourceRecord;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.function.BiConsumer;
 
 /**
@@ -40,6 +41,15 @@ public interface CdcRecordConverter {
      */
     default CdcDeclaredSourceEvidence observeDeclaredSourceEvidence(SourceRecord record) {
         return CdcDeclaredSourceEvidence.empty();
+    }
+
+    /**
+     * Observes both original image declarations of a schema-bearing source record.
+     * This is optional, read-only and not publication or source ownership proof.
+     * Schema-less/unsupported providers never infer a type from an actual null.
+     */
+    default Optional<CdcSourceImageSchema> observeImageSchema(SourceRecord record) {
+        return Optional.empty();
     }
 
     /** Decodes whole source records, routing an entire failed record to the dead-letter callback. */

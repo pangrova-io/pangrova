@@ -353,7 +353,8 @@ public final class CdcRangeIngestor {
             if (!changes.isEmpty()) {
                 if (positioned) {
                     pendingRecordsWithPositions.add(
-                            CdcPositionedRecord.observed(spec.physicalSource(), record, changes));
+                            CdcPositionedRecord.observed(spec.physicalSource(), record, changes,
+                                    converter.observeImageSchema(record)));
                 } else {
                     pendingEnvelopes.addAll(changes);
                 }

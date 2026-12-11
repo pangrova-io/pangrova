@@ -201,6 +201,21 @@ class CdcRangeIngestorTest {
     }
 
     @Test
+    void nonQualifiedPositionsDoNotInferSourceDeclarations() {
+        var reader = new BatchReader(List.of(List.of(record("orders", 0, 10),
+                record("orders", 0, 13))));
+        List<CdcPositionedRecord> observed = new ArrayList<>();
+        PositionedCdcRangeWriter writer = records -> {
+            observed.addAll(records);
+            return List.of(new byte[]{1});
+        };
+        var result = new CdcRangeIngestor(oneRange(), reader, CONVERTER, writer, () -> false).ingest();
+        assertThat(observed).hasSize(2).allSatisfy(record -> assertThat(record.imageSchema()).isEmpty());
+        assertThat(result.decodedEnvelopeCount()).isEqualTo(2);
+        assertThat(reader.commits).isZero();
+    }
+
+    @Test
     void explicitAppendCoalescesShortPollsOnlyWithinTheOriginalRecordBudget() {
         var reader = new BatchReader(List.of(List.of(record("orders", 0, 10)),
                 List.of(record("orders", 0, 11)), List.of(record("orders", 0, 12)),

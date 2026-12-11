@@ -3,6 +3,7 @@ package org.pangrova.streaming.cdc;
 import org.pangrova.common.cdc.CdcSourceIncarnation;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.streaming.api.cdc.CdcEnvelope;
+import org.pangrova.streaming.api.cdc.CdcSourceImageSchema;
 import org.pangrova.streaming.api.source.SourceRecord;
 
 import java.nio.ByteBuffer;
@@ -11,6 +12,7 @@ import java.security.MessageDigest;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 
 /**
@@ -20,7 +22,7 @@ import java.util.UUID;
  * not an additional per-record or publication authorization.
  */
 record CdcPositionedRecord(CdcSourceIncarnation source, String topic, int partition,
-        long offset, List<CdcEnvelope> envelopes) {
+        long offset, List<CdcEnvelope> envelopes, Optional<CdcSourceImageSchema> imageSchema) {
 
     private static final int UUID_VERSION_BITS = 0x0f;
     private static final int UUID_VARIANT_BITS = 0x3f;
@@ -32,6 +34,7 @@ record CdcPositionedRecord(CdcSourceIncarnation source, String topic, int partit
             throw new IllegalArgumentException("CDC positioned record requires a source position");
         }
         envelopes = List.copyOf(envelopes);
+        Objects.requireNonNull(imageSchema, "source image schema observation");
         if (envelopes.isEmpty()) {
             throw new IllegalArgumentException("CDC positioned record requires decoded data changes");
         }
@@ -72,7 +75,9 @@ record CdcPositionedRecord(CdcSourceIncarnation source, String topic, int partit
     }
 
     static CdcPositionedRecord observed(CdcSourceIncarnation source, SourceRecord record,
-            List<CdcEnvelope> envelopes) {
-        return new CdcPositionedRecord(source, record.topic(), record.partition(), record.offset(), envelopes);
+            List<CdcEnvelope> envelopes, Optional<CdcSourceImageSchema> imageSchema) {
+        imageSchema.ifPresent(schema -> schema.requireRecord(record, envelopes.size()));
+        return new CdcPositionedRecord(source, record.topic(), record.partition(), record.offset(), envelopes,
+                imageSchema);
     }
 }
