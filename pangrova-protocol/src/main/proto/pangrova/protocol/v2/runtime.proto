@@ -127,6 +127,30 @@ enum RuntimeCommandType {
   // JNI-only local shutdown; never admitted by the HTTP control service.
   RUNTIME_COMMAND_TYPE_DRAIN_LANCE_SCALAR_INDEX_LOCAL = 46;
   RUNTIME_COMMAND_TYPE_LANCE_SCALAR_INDEX_READ_PLAN = 47;
+  RUNTIME_COMMAND_TYPE_LANCE_EXTERNAL_MANIFEST_OBSERVE = 48;
+}
+
+// Read-only format observation of an already selected immutable external manifest.
+// The Coordinator keeps the provider receipt and external namespace authority;
+// this command cannot grant a data read, create a managed source or delete objects.
+message LanceExternalManifestObservationRequest {
+  CatalogExecutionBinding catalog = 1;
+  SecurityContext security = 2;
+  uint64 version = 3;
+  string manifest_relative_path = 4;
+  bytes manifest_bytes = 5;
+  Checksum manifest_sha256 = 6;
+  uint64 metadata_budget_bytes = 7;
+  uint64 deadline_epoch_ms = 8;
+}
+
+message LanceExternalManifestObservationResult {
+  uint64 version = 1;
+  string manifest_relative_path = 2;
+  Checksum manifest_sha256 = 3;
+  Checksum physical_schema_sha256 = 4;
+  uint64 row_count = 5;
+  repeated string required_relative_paths = 6;
 }
 
 // One explicit startup transition, before the Worker accepts any task. This

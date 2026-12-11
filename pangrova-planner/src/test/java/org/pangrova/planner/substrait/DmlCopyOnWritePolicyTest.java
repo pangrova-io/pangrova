@@ -243,7 +243,7 @@ class DmlCopyOnWritePolicyTest {
 
     private static AbstractTable matchedTable() {
         var handle = new org.pangrova.connector.api.metadata.table.ConnectorTableHandle() {
-            @Override public DeleteMutationMode deleteMutationMode() { return DeleteMutationMode.MATCHED_ROWS; }
+            @Override public DeleteMutationMode plannedDeleteMode() { return DeleteMutationMode.MATCHED_ROWS; }
         };
         var columns = List.of("id", "tenant", "score");
         var metadata = new org.pangrova.connector.api.metadata.table.ConnectorTableMetadata(

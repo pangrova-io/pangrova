@@ -169,6 +169,12 @@ public final class LanceMetadata implements ConnectorMetadata,
     }
 
     @Override
+    public Optional<org.pangrova.connector.api.metadata.RetainedGenerationOutput> generationOutputRetention(
+            ConnectorSession session) {
+        return controlPlane.map(control -> new LanceGenerationOutputRetention(catalog, this, session, store));
+    }
+
+    @Override
     public Optional<org.pangrova.connector.api.index.SnapshotPinProvider> getRetainedSnapshotPinProvider(
             ConnectorSession session) {
         return controlPlane.map(control ->

@@ -75,6 +75,21 @@ proto::RuntimeCommandResponse success(const Result& result) {
 }
 }  // namespace
 
+proto::RuntimeCommandResponse NativeDatasetControl::observeExternalManifest(
+    const proto::RuntimeCommand& command) {
+  try {
+    if (!command.worker_local_storage_bindings().empty()) {
+      throw std::invalid_argument("External metadata observation must not open a storage binding");
+    }
+    return success(lance::LanceDatasetPublication::observeExternalManifest(
+        unpack<proto::LanceExternalManifestObservationRequest>(command)));
+  } catch (const std::invalid_argument& error) {
+    return failure(error, true);
+  } catch (const std::exception& error) {
+    return failure(error, false);
+  }
+}
+
 proto::RuntimeCommandResponse NativeDatasetControl::schemaFingerprint(
     const proto::RuntimeCommand& command, velox::VeloxMemoryGovernor* governor) {
   try {

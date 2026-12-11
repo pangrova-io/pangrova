@@ -315,7 +315,7 @@ final class QuerySchedulingEngine {
         return switch (context.writeMode()) {
             case "INSERT" -> metadata.supportsOriginalSdkInsert(connectorSession, table);
             case "DELETE" -> context.deleteMutationMode() == ConnectorTableHandle.DeleteMutationMode.MATCHED_ROWS
-                    && table.deleteMutationMode() == context.deleteMutationMode()
+                    && table.plannedDeleteMode() == context.deleteMutationMode()
                     && metadata.supportsOriginalSdkDelete(connectorSession, table);
             default -> false;
         };
@@ -470,7 +470,7 @@ final class QuerySchedulingEngine {
         boolean requiresDelete = mode.equals("DELETE") || mode.equals("UPDATE")
                 || mode.equals("MERGE");
         if (context.deleteMutationMode() == ConnectorTableHandle.DeleteMutationMode.MATCHED_ROWS
-                && (!sdkWrite || table.deleteMutationMode() != context.deleteMutationMode())) {
+                && (!sdkWrite || table.plannedDeleteMode() != context.deleteMutationMode())) {
             throw new PangrovaException(PangrovaErrorCode.CONNECTOR_UNSUPPORTED_OPERATION,
                     "Matched-row DELETE requires its explicitly qualified original SDK role");
         }

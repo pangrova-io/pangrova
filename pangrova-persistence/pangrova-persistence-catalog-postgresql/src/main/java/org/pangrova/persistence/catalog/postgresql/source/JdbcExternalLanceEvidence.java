@@ -3,11 +3,23 @@ package org.pangrova.persistence.catalog.postgresql.source;
 import java.io.IOException;
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.Objects;
+import java.util.Optional;
+import java.security.DigestInputStream;
 import javax.sql.DataSource;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.enums.PangrovaErrorCode;
+import org.pangrova.common.exception.PangrovaException;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.connector.api.metadata.ExternalSourceRegistration;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
+import org.pangrova.protocol.catalog.CatalogObjectMembership.Receipt;
+import org.pangrova.protocol.catalog.LanceExternalManifestCodec;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
@@ -49,6 +61,162 @@ public final class JdbcExternalLanceEvidence {
         return enroll(observation, location, byteBudget, true);
     }
 
+    /** The host supplies its current original authorization and explicit total observation budget. */
+    public record ObservationIntent(SourceTableKey key, String registrationId, String datasetUri, long version,
+            ObjectLocation location, long byteBudget, long deadlineEpochMs) {
+        public ObservationIntent {
+            Objects.requireNonNull(key);
+            Objects.requireNonNull(location);
+            if (registrationId == null || registrationId.isBlank() || version <= 0 || byteBudget <= 0
+                    || deadlineEpochMs <= 0 || location.profile().type() != StorageType.S3
+                    || datasetUri == null || !datasetUri.startsWith("s3://")) {
+                throw new IllegalArgumentException("External observation requires an exact original S3 version");
+            }
+            org.pangrova.common.file.StorageObjectScope.canonical("s3", datasetUri);
+        }
+    }
+
+    @FunctionalInterface
+    public interface ManifestObserver {
+        LanceExternalManifestCodec.Observation observe(String path, byte[] bytes, long version, long deadlineEpochMs);
+    }
+
+    /**
+     * Observe official SDK dependencies from the exact manifest selected by the requested positive version.
+     * Read only those external provider versions, stream their independently computed hashes, and reuse
+     * the existing atomic evidence registration. No managed membership or public read is implied.
+     */
+    public ExternalSourceRegistration observeAndRegister(ObservationIntent intent, ManifestObserver observer)
+            throws IOException {
+        Objects.requireNonNull(observer);
+        requireDeadline(intent);
+        requireOriginalRoute(intent);
+        var loader = JdbcExternalLanceEvidence.class.getClassLoader();
+        ExternalLanceObservation observation;
+        try (var provider = ObjectStoreProviders.open(StorageType.S3, loader)) {
+            var source = provider.accessor(intent.location().profile());
+            if (!source.supportsExactVersionReads()) {
+                throw new IllegalStateException("External observation requires exact provider version reads");
+            }
+            observation = observe(intent, source, observer);
+        }
+        requireDeadline(intent);
+        // Independent exact provider readback and original current deployment/registration CAS.
+        enroll(observation, intent.location(), intent.byteBudget(), true, () -> requireDeadline(intent));
+        return observation.registration();
+    }
+
+    private ExternalLanceObservation observe(ObservationIntent intent, ObjectStoreAccessor source,
+            ManifestObserver observer) throws IOException {
+        var location = intent.location();
+        String modern = LanceExternalManifestCodec.manifestPath(intent.version(), true);
+        String legacy = LanceExternalManifestCodec.manifestPath(intent.version(), false);
+        var modernReceipt = observeIfPresent(source, location, modern);
+        var legacyReceipt = observeIfPresent(source, location, legacy);
+        if (modernReceipt.isPresent() == legacyReceipt.isPresent()) {
+            throw new IllegalStateException("External selected manifest is absent or has ambiguous version paths");
+        }
+        String manifestPath = modernReceipt.isPresent() ? modern : legacy;
+        var manifest = modernReceipt.or(() -> legacyReceipt).orElseThrow();
+        if (manifest.sizeBytes() <= 0 || manifest.sizeBytes() > LanceExternalManifestCodec.MAX_MANIFEST_BYTES
+                || manifest.sizeBytes() > intent.byteBudget()) {
+            throw new IllegalArgumentException("External selected manifest exceeds its original budget");
+        }
+        byte[] bytes;
+        try (var input = source.openRevisionRange(location, manifest, 0, manifest.sizeBytes())) {
+            bytes = input.readNBytes(Math.toIntExact(manifest.sizeBytes()) + 1);
+        }
+        if (bytes.length != manifest.sizeBytes()) {
+            throw new IOException("External selected manifest differs from its exact observed length");
+        }
+        requireDeadline(intent);
+        var observed = observer.observe(manifestPath, bytes, intent.version(), intent.deadlineEpochMs());
+        observed.requireOriginal(deployment, intent.key().tenant(), intent.version(), intent.deadlineEpochMs(),
+                manifestPath, bytes);
+
+        var receipts = new ArrayList<Receipt>(observed.requiredPaths().size());
+        long remaining = intent.byteBudget() - manifest.sizeBytes();
+        for (String path : observed.requiredPaths()) {
+            requireDeadline(intent);
+            if (path.equals(manifestPath)) {
+                receipts.add(receipt(intent, path, manifest, Sha256Digests.sha256Hex(bytes)));
+                continue;
+            }
+            var revision = source.headExactVersion(location, path);
+            if (revision.sizeBytes() > remaining) {
+                throw new IllegalArgumentException("External dependency inventory exceeds its original budget");
+            }
+            remaining -= revision.sizeBytes();
+            receipts.add(receipt(intent, path, revision, hashExact(intent, source, revision)));
+        }
+        var registration = new ExternalSourceRegistration(intent.key(), intent.registrationId(), intent.datasetUri(),
+                intent.version(), observed.schemaSha256(),
+                observed.manifestSha256(), observed.encoded(), deployment.revision());
+        return new ExternalLanceObservation(deployment, registration, intent.datasetUri() + "/" + manifestPath,
+                receipts);
+    }
+
+    private void requireOriginalRoute(ObservationIntent intent) {
+        transaction(c -> {
+            JdbcCatalogWriteGuard.requireCatalog(c, intent.key().tenant(), deployment);
+            if (!"lance".equals(JdbcCatalogWriteGuard.currentDeclaration(c, deployment).provider())
+                    || !Sha256Digests.equalSha256(
+                            JdbcSourceNamespace.externalRevisionScope(c, deployment, intent.datasetUri()),
+                            intent.location().revisionScopeSha256())) {
+                throw new SecurityException("External observation differs from its original current catalog route");
+            }
+            return null;
+        });
+    }
+
+    private static Optional<ExactObjectRevision> observeIfPresent(ObjectStoreAccessor source, ObjectLocation location,
+            String path) {
+        try {
+            return Optional.of(source.headExactVersion(location, path));
+        } catch (PangrovaException missing) {
+            if (missing.getErrorCode() != PangrovaErrorCode.FILE_OBJECT_NOT_FOUND) throw missing;
+            return Optional.empty();
+        }
+    }
+
+    private static Receipt receipt(ObservationIntent intent, String path, ExactObjectRevision revision, String sha) {
+        if (!path.equals(intent.location().requireRevisionPath(StorageType.S3, revision))) {
+            throw new IllegalStateException("External receipt differs from its observed path");
+        }
+        return new Receipt(revision.scopeSha256(), intent.datasetUri() + "/" + path, revision.versionId(),
+                revision.sizeBytes(), sha);
+    }
+
+    private static String hashExact(ObservationIntent intent, ObjectStoreAccessor source, ExactObjectRevision revision)
+            throws IOException {
+        var digest = Sha256Digests.sha256();
+        var location = intent.location();
+        source.statRevision(location, revision);
+        if (revision.sizeBytes() > 0) {
+            try (var input = source.openRevisionRange(location, revision, 0, revision.sizeBytes());
+                 var hashing = new DigestInputStream(input, digest)) {
+                byte[] page = new byte[64 * 1024];
+                long remaining = revision.sizeBytes();
+                while (remaining > 0) {
+                    requireDeadline(intent);
+                    int count = hashing.read(page, 0, (int) Math.min(remaining, page.length));
+                    if (count <= 0) throw new IOException("External provider object ended before its observed length");
+                    remaining -= count;
+                }
+                if (hashing.read() != -1) {
+                    throw new IOException("External provider object exceeded its observed length");
+                }
+            }
+        }
+        return HexFormat.of().formatHex(digest.digest());
+    }
+
+    private static void requireDeadline(ObservationIntent intent) {
+        if (System.currentTimeMillis() >= intent.deadlineEpochMs()) {
+            throw new IllegalStateException("External observation exceeded its original deadline");
+        }
+    }
+
     /** Validate original provider receipts and reconfirm an already active registration before recording them. */
     public Reference record(ExternalLanceObservation observation, ObjectLocation location, long byteBudget)
             throws IOException {
@@ -57,6 +225,12 @@ public final class JdbcExternalLanceEvidence {
 
     private Reference enroll(ExternalLanceObservation observation, ObjectLocation location, long byteBudget,
             boolean register) throws IOException {
+        return enroll(observation, location, byteBudget, register, () -> {});
+    }
+
+    private Reference enroll(ExternalLanceObservation observation, ObjectLocation location, long byteBudget,
+            boolean register, Runnable requireCurrent) throws IOException {
+        requireCurrent.run();
         var registration = observation.registration();
         var bytes = JsonMapperFactory.shared().writeValueAsBytes(observation);
         if (bytes.length > MAX_ENCODED) {
@@ -70,8 +244,10 @@ public final class JdbcExternalLanceEvidence {
             else requireActive(c, observation);
             return null;
         });
-        verifyObjects(observation, location, byteBudget);
+        verifyObjects(observation, location, byteBudget, requireCurrent);
+        requireCurrent.run();
         return transaction(c -> {
+            requireCurrent.run();
             if (register) {
                 requireCatalog(c, observation);
                 external.registerObserved(c, registration);
@@ -87,6 +263,7 @@ public final class JdbcExternalLanceEvidence {
                 sql.executeUpdate();
             }
             requireStored(c, ref);
+            requireCurrent.run();
             return ref;
         });
     }
@@ -125,6 +302,12 @@ public final class JdbcExternalLanceEvidence {
 
     private static void verifyObjects(ExternalLanceObservation observation, ObjectLocation location, long byteBudget)
             throws IOException {
+        verifyObjects(observation, location, byteBudget, () -> {});
+    }
+
+    private static void verifyObjects(ExternalLanceObservation observation, ObjectLocation location, long byteBudget,
+            Runnable requireCurrent) throws IOException {
+        requireCurrent.run();
         StorageType storageType = observation.storageType();
         if (storageType != location.profile().type()
                 || !observation.objects().get(0).namespaceId().equals(location.revisionScopeSha256())) {
@@ -135,7 +318,7 @@ public final class JdbcExternalLanceEvidence {
         }
         var loader = JdbcExternalLanceEvidence.class.getClassLoader();
         try (var provider = ObjectStoreProviders.open(storageType, loader)) {
-            observation.verify(location, provider.accessor(location.profile()), byteBudget);
+            observation.verify(location, provider.accessor(location.profile()), byteBudget, requireCurrent);
         }
     }
 

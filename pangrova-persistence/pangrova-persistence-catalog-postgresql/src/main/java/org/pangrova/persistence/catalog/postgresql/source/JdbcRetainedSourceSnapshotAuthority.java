@@ -13,6 +13,9 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.util.HexFormat;
+import java.util.Optional;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.api.metadata.RetainedGenerationOutput;
 import java.sql.SQLException;
 
 /** Exact immutable accepted-membership holds, isolated from catalog head and write publication logic. */
@@ -64,6 +67,47 @@ final class JdbcRetainedSourceSnapshotAuthority {
             throw new IllegalStateException("Retained source schema differs from accepted membership");
         }
         return applyScoped(c, hold, accepted, reads);
+    }
+
+    /** Locate a generation-specific active owner before any public selection or metadata-only release. */
+    static Optional<SourceSnapshot> generationOutput(Connection c, SourceCatalogDeployment deployment,
+            SourceTableKey key, RetainedGenerationOutput.Receipt receipt, ReadAccess reads) throws SQLException {
+        var owner = receipt.owner().requireMaterializationGeneration();
+        try (var statement = c.prepareStatement("""
+                SELECT p.* FROM managed_source_retained_snapshot_pins h
+                JOIN managed_source_publications p
+                  ON (p.catalog_name,p.catalog_incarnation,p.tenant_id,p.table_id,p.published_version,p.fingerprint)
+                   = (h.catalog_name,h.catalog_incarnation,h.tenant_id,h.table_id,h.published_version,h.fingerprint)
+                WHERE h.catalog_name=? AND h.catalog_incarnation=? AND h.tenant_id=?
+                  AND h.fingerprint=? AND h.published_version=?
+                  AND h.owner_namespace=? AND h.owner_generation=? AND h.owner_attempt=? AND h.released_at IS NULL
+                FOR SHARE OF h,p
+                """)) {
+            statement.setString(1, deployment.catalog());
+            statement.setString(2, deployment.incarnation());
+            statement.setString(3, key.tenant());
+            // Existing V168 active-fingerprint index bounds the exact generation lookup.
+            statement.setString(4, receipt.fingerprint());
+            statement.setLong(5, receipt.version());
+            statement.setString(6, owner.indexId());
+            statement.setInt(7, owner.generation());
+            statement.setString(8, owner.attemptId());
+            try (var row = statement.executeQuery()) {
+                if (!row.next()) return Optional.empty();
+                if (!"ACCEPTED".equals(row.getString("state"))
+                        || !key.table().schema().equals(row.getString("schema_name"))
+                        || !key.table().table().equals(row.getString("table_name"))
+                        || receipt.version() != row.getLong("published_version")
+                        || !Sha256Digests.equalSha256(receipt.fingerprint(), row.getString("fingerprint"))
+                        || !Sha256Digests.equalSha256(receipt.manifestSha256(),
+                                HexFormat.of().formatHex(row.getBytes("manifest_sha256")))) {
+                    throw new IllegalStateException("Retained generation owner differs from its original receipt");
+                }
+                var result = reads.snapshot().read(row);
+                if (row.next()) throw new IllegalStateException("Generation owner has multiple retained publications");
+                return Optional.of(result);
+            }
+        }
     }
 
     /** Exact immutable publication selector; all proof/scope checks precede the owner mutation. */

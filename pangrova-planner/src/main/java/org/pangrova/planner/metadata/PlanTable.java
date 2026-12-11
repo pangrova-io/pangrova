@@ -60,7 +60,7 @@ public final class PlanTable {
         var table = require(modify);
         var selected = table.unwrap(MetadataResolvedTable.class);
         return selected == null ? DeleteMutationMode.COPY_ON_WRITE : selected.selectedReadBinding()
-                .map(binding -> binding.handle().deleteMutationMode()).orElse(DeleteMutationMode.COPY_ON_WRITE);
+                .map(binding -> binding.handle().plannedDeleteMode()).orElse(DeleteMutationMode.COPY_ON_WRITE);
     }
 
     private static PangrovaException invalid(String message) {

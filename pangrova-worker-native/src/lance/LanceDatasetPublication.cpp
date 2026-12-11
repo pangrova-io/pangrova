@@ -1021,4 +1021,56 @@ proto::LanceBlobCandidateObserveResult LanceDatasetPublication::observeBlobCandi
   return result;
 }
 
+proto::LanceExternalManifestObservationResult LanceDatasetPublication::observeExternalManifest(
+    const proto::LanceExternalManifestObservationRequest& request) {
+  constexpr size_t kMaxExternalManifest = 8 * 1024 * 1024;
+  constexpr size_t kMaxExternalResponse = 1024 * 1024;
+  validateKnownFields(request);
+  validateCatalog(request.catalog());
+  validateSecurity(request.security());
+  validateDeadline(request.deadline_epoch_ms());
+  require(request.version() > 0 && request.metadata_budget_bytes() > 0 &&
+      request.metadata_budget_bytes() <= kMaxExternalManifest && !request.manifest_bytes().empty() &&
+      request.manifest_bytes().size() <= request.metadata_budget_bytes() &&
+      relativePrefix(request.manifest_relative_path()) && checksum(request.manifest_sha256()) &&
+      equal(sha256(request.manifest_bytes()), request.manifest_sha256().digest()),
+      "External observation requires exact bounded manifest bytes");
+  ensureRuntime();
+  const auto bytes = canonical(request);
+  LanceCBuffer response{};
+  const auto rc = lance_ffi_external_manifest_observe(
+      reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), &response);
+  if (rc != 0) {
+    lance_ffi_buffer_free(response);
+    const char* error = lance_ffi_last_error();
+    throw std::runtime_error(std::string("External manifest observation failed: ") +
+        (error ? error : "no FFI diagnostic"));
+  }
+  proto::LanceExternalManifestObservationResult result;
+  const bool parsed = response.len <= kMaxExternalResponse &&
+      result.ParseFromArray(response.data, response.len);
+  lance_ffi_buffer_free(response);
+  require(parsed, "External manifest observation returned invalid metadata");
+  validateKnownFields(result);
+  require(result.version() == request.version() &&
+      result.manifest_relative_path() == request.manifest_relative_path() &&
+      checksum(result.manifest_sha256()) && checksum(result.physical_schema_sha256()) &&
+      equal(result.manifest_sha256().digest(), request.manifest_sha256().digest()) &&
+      result.required_relative_paths_size() > 0 && result.required_relative_paths_size() <= kMaxFragments,
+      "External SDK observation differs from its exact selected manifest");
+  std::string previous;
+  bool includesManifest = false;
+  for (const auto& path : result.required_relative_paths()) {
+    require(relativePrefix(path) && previous < path &&
+        (path == request.manifest_relative_path() || path.starts_with("data/") ||
+         path.starts_with("_transactions/")),
+        "External SDK metadata requires a unique ordered dependency inventory");
+    includesManifest |= path == request.manifest_relative_path();
+    previous = path;
+  }
+  require(includesManifest, "External SDK inventory lacks the observed manifest");
+  validateDeadline(request.deadline_epoch_ms());
+  return result;
+}
+
 }  // namespace pangrova::lance

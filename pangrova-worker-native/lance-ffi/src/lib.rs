@@ -160,6 +160,8 @@ mod modern_ordinary_file_ffi;
 mod ordinary_file_skew_tests;
 #[cfg(feature = "official-candidate")]
 mod modern_initial_publication_ffi;
+#[cfg(feature = "official-candidate")]
+mod external_manifest_observation;
 #[cfg(feature = "native-read-abi")]
 #[path = "exact_s3_transport.rs"]
 mod exact_s3_transport;

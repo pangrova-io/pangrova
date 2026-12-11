@@ -16,9 +16,21 @@ import org.pangrova.materialization.api.port.PublicationVerifier;
 public final class NativeCommitPublicationVerifier implements PublicationVerifier {
 
     private final NativeMaterializationCommits commits;
+    private final java.util.Optional<CoordinatorGenerationOutputRetention> outputs;
 
     public NativeCommitPublicationVerifier(NativeMaterializationCommits commits) {
+        this(commits, java.util.Optional.empty());
+    }
+
+    NativeCommitPublicationVerifier(NativeMaterializationCommits commits,
+            CoordinatorGenerationOutputRetention outputs) {
+        this(commits, java.util.Optional.of(outputs));
+    }
+
+    private NativeCommitPublicationVerifier(NativeMaterializationCommits commits,
+            java.util.Optional<CoordinatorGenerationOutputRetention> outputs) {
         this.commits = java.util.Objects.requireNonNull(commits, "commits");
+        this.outputs = java.util.Objects.requireNonNull(outputs, "outputs");
     }
 
     @Override
@@ -30,5 +42,6 @@ public final class NativeCommitPublicationVerifier implements PublicationVerifie
             throw MaterializationException.evidenceMismatch(
                     "commit evidence does not match the native commit for anchor " + anchor);
         }
+        outputs.ifPresent(output -> output.acquire(verification, capture));
     }
 }

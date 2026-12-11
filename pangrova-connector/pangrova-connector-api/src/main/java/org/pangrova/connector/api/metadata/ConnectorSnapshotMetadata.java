@@ -43,6 +43,11 @@ public interface ConnectorSnapshotMetadata {
         return Optional.empty();
     }
 
+    /** Independent retained generation output contract, absent for unqualified connectors. */
+    default Optional<RetainedGenerationOutput> generationOutputRetention(ConnectorSession session) {
+        return Optional.empty();
+    }
+
     /**
      * Declares the positional argument semantics of governed snapshot expiration
      * for this table. An empty result means that the connector has not qualified

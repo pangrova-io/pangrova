@@ -66,13 +66,13 @@ class LanceSplitManagerTest extends org.pangrova.testing.testkit.ContainerTestBa
         assertThat(proto.getCatalog()).isEqualTo(catalog);
         assertThat(proto.getStartOffset()).isZero();
         assertThat(proto.getLength()).isZero();
-        verifyRetainedEnumeration(fixture, sdk, pinned, original, catalog, warehouse.toString());
         assertThat(new LancePartitionSplitSource(empty, session("tenant-a"), Optional.empty(), null).isFinished()).isTrue();
         var manager = new LanceSplitManager(Optional.empty(), () -> fixture.store(), empty.catalog(), warehouse.toString());
         assertThatThrownBy(() -> manager.getSplits(ConnectorTransactionHandle.empty(), session("tenant-b"), pinned,
                 DynamicFilter.ALL, Constraint.EMPTY)).isInstanceOf(SecurityException.class);
         assertThatThrownBy(() -> manager.getSplits(ConnectorTransactionHandle.empty(), session("tenant-a"), pinned,
                 DynamicFilter.ALL, Constraint.EMPTY)).isInstanceOf(IllegalStateException.class).hasMessageContaining("Native control");
+        verifyRetainedEnumeration(fixture, sdk, pinned, original, catalog, warehouse.toString());
     }
 
     private static void verifyRetainedEnumeration(LanceManagedSourceFixture fixture, LanceNativeSdkFixture sdk,
@@ -156,6 +156,46 @@ class LanceSplitManagerTest extends org.pangrova.testing.testkit.ContainerTestBa
         }
         assertThatThrownBy(() -> fixture.authority().validateRetainedSnapshot(key, 1, identity, held))
                 .isInstanceOf(IllegalStateException.class);
+        verifyGenerationOutput(metadata, actor, fixture, historical, original);
+    }
+
+    /** Same actual official Native manifest reader; generation hold survives new head and is independently released. */
+    private static void verifyGenerationOutput(org.pangrova.connector.api.metadata.ConnectorMetadata metadata,
+            ConnectorSession actor, LanceManagedSourceFixture fixture, LanceCatalogStore.Snapshot historical,
+            org.pangrova.protocol.v2.AcceptedSourceSnapshotRef original) {
+        var generation = java.util.UUID.randomUUID();
+        var attempt = java.util.UUID.randomUUID();
+        var owner = org.pangrova.connector.api.index.SnapshotPinOwner.forMaterializationGeneration(generation, attempt);
+        var receipt = new org.pangrova.connector.api.metadata.RetainedGenerationOutput.Receipt(
+                historical.table().table(), 1, original.getMembershipId(),
+                java.util.HexFormat.of().formatHex(original.getManifestSha256().getDigest().toByteArray()), owner);
+        var retention = metadata.generationOutputRetention(actor).orElseThrow();
+        assertThat(retention.restore(receipt)).isEmpty();
+        retention.acquire(receipt);
+        retention.acquire(receipt);
+        var reopened = retention.restore(receipt).orElseThrow();
+        assertThat(reopened.version()).isOne();
+        assertThat(reopened.readIdentity()).isEqualTo("lance-v1:" + original.getMembershipId()
+                + ":" + receipt.manifestSha256());
+        var selected = metadata.bindRead(actor, historical.table());
+        retention.requireSelection(receipt, selected);
+        var key = org.pangrova.connector.lance.LanceCatalogStore.state(historical.table()).key();
+        assertThat(fixture.authority().retainedGenerationOutput(key, receipt)).isPresent();
+        retention.release(receipt);
+        retention.release(receipt);
+        assertThat(retention.restore(receipt)).isEmpty();
+        var current = fixture.store().load(historical.table().catalog(), historical.table().tenantId(),
+                historical.table().table());
+        assertThat(current.version()).isEqualTo(7);
+        var retirement = new org.pangrova.connector.api.metadata.RetainedGenerationOutput.Receipt(
+                receipt.table(), receipt.version(), receipt.fingerprint(), receipt.manifestSha256(),
+                org.pangrova.connector.api.index.SnapshotPinOwner.forMaterializationGeneration(
+                        java.util.UUID.randomUUID(), java.util.UUID.randomUUID()));
+        retention.acquire(retirement);
+        metadata.dropTable(actor, current); // existing Lance metadata-only retirement, no object deletion
+        assertThat(fixture.authority().retainedGenerationOutput(key, retirement)).isPresent();
+        retention.release(retirement);
+        assertThat(fixture.authority().retainedGenerationOutput(key, retirement)).isEmpty();
     }
 
     static ConnectorSession session(String tenant) {

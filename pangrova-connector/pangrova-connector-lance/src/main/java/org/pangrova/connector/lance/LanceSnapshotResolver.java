@@ -49,8 +49,7 @@ final class LanceSnapshotResolver {
         }
 
         String sourceIdentity() {
-            return publication.map(reference -> "lance-v1:" + reference.membershipId() + ":"
-                    + LanceTableHandle.hex(reference.manifestSha256())).orElseGet(() ->
+            return publication.map(LanceSnapshotResolver::acceptedReadIdentity).orElseGet(() ->
                     "lance-empty-v1:" + table.tableId() + ":" + table.revision() + ":"
                             + LanceTableHandle.hex(table.schemaFence()));
         }
@@ -61,6 +60,10 @@ final class LanceSnapshotResolver {
             return sourceIdentity().equals(identity)
                     || (publication.isEmpty() && (table.tableId() + ":0").equals(identity));
         }
+    }
+
+    static String acceptedReadIdentity(org.pangrova.connector.api.metadata.AcceptedSourceSnapshot reference) {
+        return "lance-v1:" + reference.membershipId() + ":" + LanceTableHandle.hex(reference.manifestSha256());
     }
 
     LanceTableHandle resolve(ConnectorSession session, LanceTableHandle selector) {

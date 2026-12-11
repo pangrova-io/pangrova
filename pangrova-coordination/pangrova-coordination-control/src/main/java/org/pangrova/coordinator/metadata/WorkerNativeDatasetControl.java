@@ -16,6 +16,9 @@ import org.pangrova.protocol.v2.FileFormat;
 import org.pangrova.protocol.catalog.NativeDatasetMutationCodec;
 import org.pangrova.protocol.catalog.NativeRetainedManifestScan;
 import org.pangrova.protocol.catalog.NativeLanceBlobCodec;
+import org.pangrova.protocol.catalog.LanceExternalManifestCodec;
+import org.pangrova.protocol.v2.LanceExternalManifestObservationRequest;
+import org.pangrova.protocol.v2.LanceExternalManifestObservationResult;
 import org.pangrova.protocol.v2.LanceBlobPlanRequest;
 import org.pangrova.protocol.v2.LanceBlobPlanResult;
 import org.pangrova.protocol.v2.LanceBlobReadRequest;
@@ -274,6 +277,26 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         this.mutationStorage = Objects.requireNonNull(mutationStorage);
         this.ordinaryStorage = Objects.requireNonNull(ordinaryStorage);
         this.client = Objects.requireNonNull(client);
+    }
+
+    /** Private format-only observation. The host owns external scope and original provider receipts. */
+    @org.pangrova.common.api.annotation.Internal
+    public LanceExternalManifestObservationResult observeExternalManifest(ConnectorSession session,
+            LanceExternalManifestObservationRequest request) {
+        LanceExternalManifestCodec.requireRequest(request);
+        if (!catalogBinding().equals(request.getCatalog()) || !security(session).equals(request.getSecurity())) {
+            throw new SecurityException("External observation differs from its exact original catalog or principal");
+        }
+        var response = client.call(endpoint(),
+                command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_EXTERNAL_MANIFEST_OBSERVE, request),
+                request.getDeadlineEpochMs());
+        try {
+            var observed = response.getPayload().unpack(LanceExternalManifestObservationResult.class);
+            LanceExternalManifestCodec.requireResult(request, observed);
+            return observed;
+        } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
+            throw new IllegalArgumentException("Native external observation response is malformed", malformed);
+        }
     }
 
     @Override

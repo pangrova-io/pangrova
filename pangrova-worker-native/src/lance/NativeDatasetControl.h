@@ -14,6 +14,8 @@ namespace pangrova::jni {
 /** Thin metadata-only command boundary; no execution or storage types escape. */
 class NativeDatasetControl final {
  public:
+  static protocol::v2::RuntimeCommandResponse observeExternalManifest(
+      const protocol::v2::RuntimeCommand& command);
   static protocol::v2::RuntimeCommandResponse schemaFingerprint(
       const protocol::v2::RuntimeCommand& command, velox::VeloxMemoryGovernor* governor);
   static protocol::v2::RuntimeCommandResponse prepareDistributedWrite(

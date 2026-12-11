@@ -6,6 +6,26 @@ import org.pangrova.coordinator.metadata.WorkerNativeDatasetControl;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
 import org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.StorageObjectScope;
+import org.pangrova.connector.api.metadata.ExternalSourceRegistration;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
+import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.persistence.catalog.postgresql.source.ExternalLanceObservation;
+import org.pangrova.persistence.catalog.postgresql.source.JdbcExternalLanceEvidence;
+import org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog;
+import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
+import org.pangrova.protocol.checksum.ProtocolChecksums;
+import org.pangrova.protocol.v2.LanceExternalManifestObservationRequest;
+import org.pangrova.protocol.v2.SecurityContext;
+import org.pangrova.security.secret.resolution.SecretTemplates;
+import com.google.protobuf.ByteString;
+import java.io.IOException;
+import java.util.HashMap;
+import java.util.Map;
 
 import java.util.Optional;
 import java.util.function.Supplier;
@@ -42,6 +62,73 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
         }
         return Optional.of(new WorkerNativeDatasetControl(
                 catalog, dependencies, client, sourceCatalog(catalog), secrets, Optional.ofNullable(realtimeEvents)));
+    }
+
+    /**
+     * Private original host role. Its caller must establish the existing table authorization and
+     * independent same-version external registration qualification; ordinary startup never calls this method.
+     */
+    ExternalSourceRegistration observeExternalLance(CatalogDescriptor catalog, ConnectorSession session,
+            ExternalLanceRegistration registration) throws IOException {
+        JdbcManagedSourceCatalog source;
+        WorkerNativeDatasetControl control;
+        synchronized (this) {
+            if (closed) throw new IllegalStateException("Native metadata control bootstrap is closed");
+            source = catalogAuthority(new SourceCatalogDeployment(
+                    catalog.name(), catalog.incarnationId(), catalog.revision()));
+            control = new WorkerNativeDatasetControl(catalog, dependencies, client, source, secrets);
+        }
+        var security = SecurityContext.newBuilder()
+                .setTenantId(session.getProperties().getOrDefault("tenant_id", ""))
+                .setPrincipal(session.getUser())
+                .setPolicyContextHash(session.getProperties().getOrDefault("pangrova.policy_context_hash", "")).build();
+        if (!security.getTenantId().equals(registration.key().tenant()) || security.getPrincipal().isBlank()
+                || !session.getCatalog().equals(Optional.of(catalog.name()))
+                || (!catalog.allowedTenants().isEmpty()
+                        && !catalog.allowedTenants().contains(registration.key().tenant()))) {
+            throw new SecurityException("External registration differs from its original tenant and catalog");
+        }
+        var intent = new JdbcExternalLanceEvidence.ObservationIntent(registration.key(),
+                registration.registrationId(), registration.datasetUri(), registration.version(),
+                externalLanceRoute(catalog, registration), registration.byteBudget(), registration.deadlineEpochMs());
+        return source.externalLanceEvidence().observeAndRegister(intent, (path, bytes, version, deadline) -> {
+            var request = LanceExternalManifestObservationRequest.newBuilder()
+                    .setCatalog(CatalogExecutionBindingFactory.from(catalog)).setSecurity(security)
+                    .setVersion(version).setManifestRelativePath(path).setManifestBytes(ByteString.copyFrom(bytes))
+                    .setManifestSha256(ProtocolChecksums.sha256(bytes)).setMetadataBudgetBytes(bytes.length)
+                    .setDeadlineEpochMs(deadline).build();
+            return org.pangrova.protocol.catalog.LanceExternalManifestCodec.observed(
+                    request, control.observeExternalManifest(session, request));
+        });
+    }
+
+    /** No provider route, credential or fabricated observation enters the host registration adapter. */
+    record ExternalLanceRegistration(SourceTableKey key, String registrationId, String datasetUri, long version,
+            long byteBudget, long deadlineEpochMs) {}
+
+    private ObjectLocation externalLanceRoute(CatalogDescriptor catalog, ExternalLanceRegistration intent) {
+        var properties = catalog.properties();
+        StorageObjectScope.object("s3", properties.get("external_read_root"), intent.datasetUri());
+        // PostgreSQL independently rechecks distinct roots and this exact route before provider I/O.
+        CatalogStorageRoutingContract.requireS3Routing(properties);
+        String prefix = "native.storage.s3.";
+        String tenant = intent.key().tenant();
+        var credentials = new HashMap<String, String>();
+        credentials.put("access-key-id", externalSecret(properties.get(prefix + "access-key"), tenant));
+        credentials.put("secret-access-key", externalSecret(properties.get(prefix + "secret-key"), tenant));
+        String token = properties.getOrDefault(prefix + "security-token", "");
+        if (!token.isEmpty()) credentials.put("session-token", externalSecret(token, tenant));
+        return ObjectLocation.forRoot(ExternalLanceObservation.PROFILE, StorageType.S3, intent.datasetUri(),
+                properties.get(prefix + "endpoint"), properties.get(prefix + "region"), credentials,
+                Map.of("path-style-access", properties.get(prefix + "path-style-access")));
+    }
+
+    private String externalSecret(String template, String tenant) {
+        String resolved = SecretTemplates.resolve(secrets, template, tenant);
+        if (resolved == null || resolved.isBlank()) {
+            throw new IllegalArgumentException("External registration requires its configured original credentials");
+        }
+        return resolved;
     }
 
     /** The private release owner may enroll only an independently proved running artifact and Native cohort. */

@@ -162,6 +162,12 @@ public interface ManagedSourceCatalog {
         throw new UnsupportedOperationException("External source registration is unsupported");
     }
 
+    /** Reopen only the active immutable generation owner from the existing accepted publication ledger. */
+    default Optional<SourceSnapshot> retainedGenerationOutput(SourceTableKey key,
+            RetainedGenerationOutput.Receipt receipt) {
+        throw new UnsupportedOperationException("Original retained generation lookup is unsupported");
+    }
+
     /** Holds a positive accepted publication, independently of the lifetime of its SQL head. */
     default SourceSnapshot pinRetainedSnapshot(SourceTableKey key, long version,
             org.pangrova.connector.api.metadata.table.TableIdentity identity,

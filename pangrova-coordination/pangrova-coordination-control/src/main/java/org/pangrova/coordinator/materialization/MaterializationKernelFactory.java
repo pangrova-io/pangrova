@@ -109,7 +109,7 @@ public final class MaterializationKernelFactory {
                 new CoordinatorMaterializationAuthorizer(context.session(), accessControl),
                 fence,
                 fence,
-                new NativeCommitPublicationVerifier(commits),
+                verifier(),
                 extensions,
                 new UuidIdGenerator(),
                 new CoordinatorClock()));
@@ -141,7 +141,7 @@ public final class MaterializationKernelFactory {
     }
 
     public PublicationVerifier verifier() {
-        return new NativeCommitPublicationVerifier(commits);
+        return new NativeCommitPublicationVerifier(commits, new CoordinatorGenerationOutputRetention(catalogs));
     }
 
     /** Returns the shared ordinary and original retained FULL pinning strategy. */

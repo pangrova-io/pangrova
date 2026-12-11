@@ -115,7 +115,7 @@ public final class GenerationGarbageCollector {
         try {
             boolean collectedNow = repository.collectGeneration(generation, entry,
                     event(generation, now),
-                    () -> store.drop(generation.object(), generation.physicalTable()));
+                    () -> store.drop(generation));
             return collectedNow ? GenerationGcOutcome.COLLECTED : GenerationGcOutcome.SKIPPED;
         } catch (RuntimeException failure) {
             markFailed(entry, failure);

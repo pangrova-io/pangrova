@@ -3,6 +3,9 @@ package org.pangrova.persistence.materialization.api.publication;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.connector.api.materialization.CommitEvidence;
 import org.pangrova.materialization.api.domain.Generation;
+import org.pangrova.materialization.api.domain.GenerationId;
+import org.pangrova.materialization.api.domain.PhysicalTableRef;
+import org.pangrova.connector.api.metadata.RetainedGenerationOutput;
 import org.pangrova.materialization.api.domain.MaterializationPlanAdmission.BaseEvidence;
 import org.pangrova.materialization.api.domain.RefreshAttempt;
 import org.pangrova.materialization.api.port.PublishedMaterialization;
@@ -16,7 +19,7 @@ import java.util.Optional;
 public interface NativeMaterializationCommits {
     /** One original capture from the commit transaction, not a reconstructed result from the current table. */
     record Capture(String tenant, String catalog, String table, String fingerprint, String manifestSha256,
-            Instant committedAt) {
+            Instant committedAt, long publishedVersion) {
         private static final String FORMAT = "native-commit-v1";
 
         public boolean belongsTo(RefreshAttempt attempt) {
@@ -47,6 +50,26 @@ public interface NativeMaterializationCommits {
      * Unqualified ordinary publications remain outside this original plan-admission contract.
      */
     Optional<BaseEvidence> pinnedPublication(PublishedMaterialization publication, ReaderId reader, String owner);
+
+    /** Original atomic capture and its producing generation owner; no source selection or authority in isolation. */
+    record GenerationOutput(java.util.UUID attemptId, String connectorId, long version, String fingerprint,
+            String manifestSha256) {
+        /** Bind the immutable capture to its exact generation and physical table. */
+        public RetainedGenerationOutput.Receipt receipt(GenerationId generation, PhysicalTableRef table) {
+            return new RetainedGenerationOutput.Receipt(
+                    new org.pangrova.connector.api.metadata.table.SchemaTableName(table.schema(), table.table()),
+                    version, fingerprint, manifestSha256,
+                    org.pangrova.connector.api.index.SnapshotPinOwner.forMaterializationGeneration(
+                            generation.value(), attemptId));
+        }
+    }
+
+    /** Original durable output for a still-held published or retired generation. */
+    Optional<GenerationOutput> pinnedGenerationOutput(PublishedMaterialization publication, ReaderId reader,
+            String owner);
+
+    /** Original output for a generation being collected under the existing no-reader decision. */
+    Optional<GenerationOutput> generationOutput(Generation generation);
 
     /** Only a positive abort or independent evidence of absence may settle an uncaptured write. */
     Optional<String> journalState(String anchor);

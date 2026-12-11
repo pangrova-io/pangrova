@@ -13,6 +13,9 @@ import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptCodec;
 import org.pangrova.protocol.catalog.NativeDatasetMutationCodec;
 import org.pangrova.protocol.catalog.NativeLanceBlobCodec;
+import org.pangrova.protocol.catalog.LanceExternalManifestCodec;
+import org.pangrova.protocol.v2.LanceExternalManifestObservationRequest;
+import org.pangrova.protocol.v2.LanceExternalManifestObservationResult;
 import org.pangrova.protocol.catalog.LanceBlobStageControlCodec;
 import org.pangrova.protocol.catalog.LanceBlobStageMemberCodec;
 import org.pangrova.protocol.catalog.LanceBlobCandidateCodec;
@@ -180,6 +183,9 @@ public final class NativeDatasetControlService implements AutoCloseable {
     private byte[] executeCatalog(RuntimeCommand command, Intent intent, CatalogControlLease catalog)
             throws IOException {
         requireDeadline(intent.deadline());
+        if (command.getCommandType() == RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_EXTERNAL_MANIFEST_OBSERVE) {
+            return executeExternalObservation(command, intent.deadline());
+        }
         if (intent.output().isPresent()) {
             catalog.requireDatasetLocation(
                     intent.output().get().getLance().getDatasetUri());
@@ -358,6 +364,31 @@ public final class NativeDatasetControlService implements AutoCloseable {
         }
     }
 
+    /** Synchronous format-only parse under the original Catalog lease; never attach a provider storage binding. */
+    private byte[] executeExternalObservation(RuntimeCommand command, long deadline)
+            throws InvalidProtocolBufferException {
+        var request = command.getPayload().unpack(LanceExternalManifestObservationRequest.class);
+        long requested = LanceExternalManifestCodec.reservedBytes(request);
+        if (nativeAllocationListener == null || nativeDrainUnconfirmed.get()) {
+            throw new IllegalStateException("External observation requires a confirmed original Native memory owner");
+        }
+        long granted = nativeAllocationListener.reserve(requested);
+        boolean release = true;
+        try {
+            if (granted != requested) throw new org.pangrova.worker.exception.ControlAdmissionRejectedException();
+            requireDeadline(deadline);
+            release = false;
+            byte[] result = NativeRuntime.nativeCommand(0, command.toByteArray());
+            requireNativeResponse(result, command);
+            var response = RuntimeCommandResponse.parseFrom(result);
+            release = response.getSuccess() || rejectedBeforeEntry(response);
+            return result;
+        } finally {
+            if (granted > 0 && release) nativeAllocationListener.unreserve(granted);
+            if (!release) nativeDrainUnconfirmed.set(true);
+        }
+    }
+
     /** The Native dispatcher rejected the command before it opened any SDK or provider owner. */
     private static boolean rejectedBeforeEntry(RuntimeCommandResponse response) {
         if (!response.hasError()) return false;
@@ -419,6 +450,8 @@ public final class NativeDatasetControlService implements AutoCloseable {
                     ObserveSchemaMutationResult.getDescriptor().getFullName();
                 case RUNTIME_COMMAND_TYPE_OBSERVE_ROW_DELETION ->
                     ObserveRowDeletionResult.getDescriptor().getFullName();
+                case RUNTIME_COMMAND_TYPE_LANCE_EXTERNAL_MANIFEST_OBSERVE ->
+                    LanceExternalManifestObservationResult.getDescriptor().getFullName();
                 case RUNTIME_COMMAND_TYPE_LANCE_BLOB_PLAN -> LanceBlobPlanResult.getDescriptor().getFullName();
                 case RUNTIME_COMMAND_TYPE_LANCE_BLOB_READ -> LanceBlobReadResult.getDescriptor().getFullName();
                 default ->
@@ -450,6 +483,9 @@ public final class NativeDatasetControlService implements AutoCloseable {
                 case RUNTIME_COMMAND_TYPE_OBSERVE_ROW_DELETION -> NativeRowDeletionObservationCodec.requireResult(
                         command.getPayload().unpack(ObserveRowDeletionRequest.class),
                         result.getPayload().unpack(ObserveRowDeletionResult.class));
+                case RUNTIME_COMMAND_TYPE_LANCE_EXTERNAL_MANIFEST_OBSERVE -> LanceExternalManifestCodec.requireResult(
+                        command.getPayload().unpack(LanceExternalManifestObservationRequest.class),
+                        result.getPayload().unpack(LanceExternalManifestObservationResult.class));
                 case RUNTIME_COMMAND_TYPE_LANCE_BLOB_PLAN -> NativeLanceBlobCodec.requirePlan(
                         command.getPayload().unpack(LanceBlobPlanRequest.class).getSelection(),
                         result.getPayload().unpack(LanceBlobPlanResult.class));
@@ -491,6 +527,7 @@ public final class NativeDatasetControlService implements AutoCloseable {
             case RUNTIME_COMMAND_TYPE_PREPARE_SCHEMA_EVOLUTION -> validatePrepareSchemaEvolution(command);
             case RUNTIME_COMMAND_TYPE_OBSERVE_SCHEMA_MUTATION -> validateObserveSchemaMutation(command);
             case RUNTIME_COMMAND_TYPE_OBSERVE_ROW_DELETION -> validateObserveRowDeletion(command);
+            case RUNTIME_COMMAND_TYPE_LANCE_EXTERNAL_MANIFEST_OBSERVE -> validateExternalObservation(command);
             case RUNTIME_COMMAND_TYPE_LANCE_BLOB_PLAN -> validateBlobPlan(command);
             case RUNTIME_COMMAND_TYPE_LANCE_BLOB_READ -> validateBlobRead(command);
             case RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_PREPARE, RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE,
@@ -503,6 +540,15 @@ public final class NativeDatasetControlService implements AutoCloseable {
                     throw new IllegalArgumentException(
                             "Command is not a dataset metadata operation");
         };
+    }
+
+    private static Intent validateExternalObservation(RuntimeCommand command) throws InvalidProtocolBufferException {
+        requirePayload(command, LanceExternalManifestObservationRequest.getDescriptor().getFullName());
+        var request = command.getPayload().unpack(LanceExternalManifestObservationRequest.class);
+        requireDeadline(request.getDeadlineEpochMs());
+        requireCatalog(request.getCatalog());
+        LanceExternalManifestCodec.requireRequest(request);
+        return new Intent(request.getCatalog(), request.getSecurity(), Optional.empty(), request.getDeadlineEpochMs());
     }
 
     private Intent validateCleanup(RuntimeCommand command) throws InvalidProtocolBufferException {

@@ -1115,6 +1115,13 @@ std::vector<uint8_t> dispatchParsedCommand(const proto::RuntimeCommand& cmd,
           ? NativeRealtimeEventControl::publish(cmd, globalVeloxMemoryGovernor())
           : NativeRealtimeEventControl::observe(cmd);
       break;
+    case proto::RUNTIME_COMMAND_TYPE_LANCE_EXTERNAL_MANIFEST_OBSERVE:
+      if (executor_handle != 0) {
+        resp = errorResponse("External metadata observation is not a generic task executor command");
+        break;
+      }
+      resp = NativeDatasetControl::observeExternalManifest(cmd);
+      break;
     case proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_PLAN:
       resp = NativeDatasetControl::planBlob(cmd);
       break;

@@ -1994,6 +1994,19 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         });
     }
 
+    @Override
+    public Optional<SourceSnapshot> retainedGenerationOutput(SourceTableKey key,
+            org.pangrova.connector.api.metadata.RetainedGenerationOutput.Receipt receipt) {
+        if (!key.table().equals(receipt.table())) {
+            throw new IllegalArgumentException("Generation retention lookup differs from its original table");
+        }
+        return transaction(connection -> {
+            guard.requireCatalog(connection, key.tenant());
+            return JdbcRetainedSourceSnapshotAuthority.generationOutput(
+                    connection, deployment, key, receipt, retainedReads());
+        });
+    }
+
     @Override public SourceSnapshot pinRetainedSnapshot(SourceTableKey key, long version,
             TableIdentity identity,
             SnapshotPinOwner owner) {
@@ -2954,6 +2967,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                 }
             }
             JdbcWriteCommitJournal.abortIntent(connection, intent);
+            JdbcLanceOriginalInputs.releaseAfterUnissuedAbort(connection, intent, reservation);
             requireExecutionOwner(connection, expected);
             return new org.pangrova.connector.api.metadata.DistributedWriteAbortReceipt(
                 reservation.executionId(), reservation.fingerprint());

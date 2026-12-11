@@ -199,6 +199,55 @@ class ExternalLanceEvidenceIntegrationTest {
         reopened.revoke(b, second);
         assertThat(registry.loadExternal(next.registration().key())).isEmpty();
         assertThat(storage.objectCount().getAsInt()).isEqualTo(receipts.size());
+        if (storage.type() == StorageType.S3) {
+            exerciseNativeObservationJoin(deployment, registry, storage, input, receipts);
+        }
+    }
+
+    /** Positive provider/DB contract using the original official SDK captured manifest/member inventory.
+     * Full execution of the official Native parser has its own Rust fixture. */
+    private static void exerciseNativeObservationJoin(SourceCatalogDeployment deployment,
+            JdbcManagedSourceCatalog registry, ObservedStorage storage, JsonNode input, Map<String, Receipt> receipts)
+            throws Exception {
+        var original = observation(deployment, input, 1, storage.datasetRoot(), receipts);
+        var registration = original.registration();
+        long deadline = System.currentTimeMillis() + 60_000;
+        var intent = new JdbcExternalLanceEvidence.ObservationIntent(registration.key(),
+                UUID.randomUUID().toString(), registration.datasetUri(), registration.version(), storage.location(),
+                BUDGET, deadline);
+        var verified = registry.externalLanceEvidence().observeAndRegister(intent, (path, bytes, version, end) -> {
+            var selected = input.path("snapshots").path("1");
+            assertThat(path).isEqualTo(selected.path("manifest").asText());
+            try {
+                assertThat(bytes).isEqualTo(input.path("files").path(path).binaryValue());
+            } catch (IOException failure) {
+                throw new IllegalStateException(failure);
+            }
+            var digest = org.pangrova.protocol.checksum.ProtocolChecksums.sha256(bytes);
+            var request = org.pangrova.protocol.v2.LanceExternalManifestObservationRequest.newBuilder()
+                    .setCatalog(org.pangrova.protocol.v2.CatalogExecutionBinding.newBuilder()
+                            .setCatalogName(deployment.catalog()).setCatalogIncarnationId(deployment.incarnation())
+                            .setCatalogRevision(deployment.revision()))
+                    .setSecurity(org.pangrova.protocol.v2.SecurityContext.newBuilder()
+                            .setTenantId(TENANT).setPrincipal("observer"))
+                    .setVersion(version).setManifestRelativePath(path)
+                    .setManifestBytes(com.google.protobuf.ByteString.copyFrom(bytes)).setManifestSha256(digest)
+                    .setMetadataBudgetBytes(bytes.length).setDeadlineEpochMs(end).build();
+            var result = org.pangrova.protocol.v2.LanceExternalManifestObservationResult.newBuilder()
+                    .setVersion(version).setManifestRelativePath(path).setManifestSha256(digest)
+                    .setPhysicalSchemaSha256(org.pangrova.protocol.v2.Checksum.newBuilder()
+                            .setAlgorithm(org.pangrova.protocol.v2.Checksum.Algorithm.ALGORITHM_SHA256)
+                            .setDigest(com.google.protobuf.ByteString.copyFrom(registration.schemaSha256())))
+                    .setRowCount(selected.path("rows").size());
+            selected.path("paths").forEach(value -> result.addRequiredRelativePaths(value.asText()));
+            return org.pangrova.protocol.catalog.LanceExternalManifestCodec.observed(request, result.build());
+        });
+        assertThat(registry.loadExternal(verified.key()).orElseThrow().sameRegistration(verified)).isTrue();
+        assertThat(verified.version()).isEqualTo(registration.version());
+        assertThat(verified.manifestSha256()).isEqualTo(registration.manifestSha256());
+        registry.unregisterExternal(verified);
+        assertThat(registry.loadExternal(verified.key())).isEmpty();
+        assertThat(storage.objectCount().getAsInt()).isEqualTo(receipts.size());
     }
 
     private static JsonNode loadFixture() throws IOException {

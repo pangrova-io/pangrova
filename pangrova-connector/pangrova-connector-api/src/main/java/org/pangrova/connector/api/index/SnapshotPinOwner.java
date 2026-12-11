@@ -8,6 +8,7 @@ import java.util.Objects;
 @Experimental
 public record SnapshotPinOwner(String indexId, int generation, String attemptId) {
     private static final String DATASET_PREFIX = "training-dataset:";
+    private static final String MATERIALIZATION_PREFIX = "materialization-generation:";
 
     public SnapshotPinOwner {
         if (indexId == null || indexId.isBlank()) {
@@ -38,6 +39,23 @@ public record SnapshotPinOwner(String indexId, int generation, String attemptId)
         if (!indexId.startsWith(DATASET_PREFIX)
                 || !equals(forTrainingDataset(indexId.substring(DATASET_PREFIX.length())))) {
             throw new IllegalArgumentException("Expected a Training Dataset snapshot owner");
+        }
+        return this;
+    }
+
+    /** The original materialization generation holds its accepted output until its no-reader retirement. */
+    public static SnapshotPinOwner forMaterializationGeneration(java.util.UUID generation, java.util.UUID attempt) {
+        Objects.requireNonNull(generation);
+        Objects.requireNonNull(attempt);
+        return new SnapshotPinOwner(MATERIALIZATION_PREFIX + generation, 0, attempt.toString());
+    }
+
+    /** Requires the existing neutral pin tuple in its exact independent generation namespace. */
+    public SnapshotPinOwner requireMaterializationGeneration() {
+        if (!indexId.startsWith(MATERIALIZATION_PREFIX) || !equals(forMaterializationGeneration(
+                java.util.UUID.fromString(indexId.substring(MATERIALIZATION_PREFIX.length())),
+                java.util.UUID.fromString(attemptId)))) {
+            throw new IllegalArgumentException("Expected a materialization generation snapshot owner");
         }
         return this;
     }

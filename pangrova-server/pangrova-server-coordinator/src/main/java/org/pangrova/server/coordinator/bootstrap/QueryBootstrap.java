@@ -770,7 +770,7 @@ final class QueryBootstrap {
         }
         var kernels = queryExecutionBootstrap.materializationKernels();
         var store = new org.pangrova.coordinator.materialization.CoordinatorPhysicalGenerationStore(
-                kernels.catalogs(), new OtelExecutionTraceContextFactory());
+                kernels.catalogs(), new OtelExecutionTraceContextFactory(), kernels.commits());
         var recovery = new org.pangrova.coordinator.materialization.NativeCommitRecovery(
                 kernels.commits(), store, kernels.catalogs());
         var maintenanceSettings = org.pangrova.coordinator.materialization.MaterializationMaintenance.Settings

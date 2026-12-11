@@ -61,6 +61,13 @@ final class PinnedPublishedOutputFixture {
             retire(repository, generation);
             assertThat(commits.pinnedPublication(publication,
                     org.pangrova.materialization.api.domain.ReaderId.query(new QueryId(id)), user)).contains(original);
+            var held = commits.pinnedGenerationOutput(publication,
+                    org.pangrova.materialization.api.domain.ReaderId.query(new QueryId(id)), user).orElseThrow();
+            assertThat(held.attemptId()).isEqualTo(generation.producingAttempt().value());
+            assertThat(held.version()).isEqualTo(original.publishedSnapshot());
+            assertThat(held.fingerprint()).isEqualTo(generation.evidence().orElseThrow().commitFingerprint());
+            assertThat(held.manifestSha256()).isEqualTo(generation.evidence().orElseThrow().manifestHash());
+            assertThat(commits.generationOutput(generation)).contains(held);
             var reads = new PlanningReadBindingResolver(fixture.registry(), connector,
                     fixture.registry().tableStatistics(), pinner::pinnedPublication);
             var physical = target.physical();

@@ -4658,6 +4658,26 @@ file {
     field { name: "shuffle_spill_directory" number: 35 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "shuffleSpillDirectory" }
   }
   message_type {
+    name: "LanceExternalManifestObservationRequest"
+    field { name: "catalog" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CatalogExecutionBinding" json_name: "catalog" }
+    field { name: "security" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.SecurityContext" json_name: "security" }
+    field { name: "version" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "version" }
+    field { name: "manifest_relative_path" number: 4 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "manifestRelativePath" }
+    field { name: "manifest_bytes" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "manifestBytes" }
+    field { name: "manifest_sha256" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "manifestSha256" }
+    field { name: "metadata_budget_bytes" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "metadataBudgetBytes" }
+    field { name: "deadline_epoch_ms" number: 8 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "deadlineEpochMs" }
+  }
+  message_type {
+    name: "LanceExternalManifestObservationResult"
+    field { name: "version" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "version" }
+    field { name: "manifest_relative_path" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "manifestRelativePath" }
+    field { name: "manifest_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "manifestSha256" }
+    field { name: "physical_schema_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "physicalSchemaSha256" }
+    field { name: "row_count" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "rowCount" }
+    field { name: "required_relative_paths" number: 6 label: LABEL_REPEATED type: TYPE_STRING json_name: "requiredRelativePaths" }
+  }
+  message_type {
     name: "FunctionCatalogFinalizeRequest"
     field { name: "protocol" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ProtocolVersion" json_name: "protocol" }
     field { name: "binding_declaration_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "bindingDeclarationSha256" }
@@ -5475,6 +5495,7 @@ file {
     value { name: "RUNTIME_COMMAND_TYPE_REALTIME_EVENT_PUBLISH" number: 45 }
     value { name: "RUNTIME_COMMAND_TYPE_DRAIN_LANCE_SCALAR_INDEX_LOCAL" number: 46 }
     value { name: "RUNTIME_COMMAND_TYPE_LANCE_SCALAR_INDEX_READ_PLAN" number: 47 }
+    value { name: "RUNTIME_COMMAND_TYPE_LANCE_EXTERNAL_MANIFEST_OBSERVE" number: 48 }
   }
   enum_type {
     name: "ExecutorCreationState"

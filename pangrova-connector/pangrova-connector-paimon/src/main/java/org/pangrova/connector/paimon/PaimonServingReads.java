@@ -85,7 +85,7 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
             }
             return new Handle(observed, target, schema, true);
         }
-        @Override public DeleteMutationMode deleteMutationMode() {
+        @Override public DeleteMutationMode plannedDeleteMode() {
             return !timeTravel && PaimonFixedPrimaryKeyWriteEffect.supportsInsert(
                     org.apache.paimon.schema.TableSchema.fromJson(observed.seed().json()))
                     ? DeleteMutationMode.MATCHED_ROWS : DeleteMutationMode.COPY_ON_WRITE;
@@ -238,7 +238,7 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
     }
 
     @Override public boolean supportsOriginalSdkDelete(ConnectorSession session, ConnectorTableHandle table) {
-        return table instanceof Handle handle && handle.deleteMutationMode() == ConnectorTableHandle
+        return table instanceof Handle handle && handle.plannedDeleteMode() == ConnectorTableHandle
                 .DeleteMutationMode.MATCHED_ROWS;
     }
 

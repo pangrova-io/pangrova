@@ -29,6 +29,8 @@ class LanceBlobPlanRequest;
 class LanceBlobPlanResult;
 class LanceBlobReadRequest;
 class LanceBlobReadResult;
+class LanceExternalManifestObservationRequest;
+class LanceExternalManifestObservationResult;
 class LanceBlobCandidateObserveRequest;
 class LanceBlobCandidateObserveResult;
 }
@@ -66,6 +68,9 @@ class LanceDatasetPublication final {
       const protocol::v2::LanceBlobPlanRequest& request, const std::string& storageBinding);
   static protocol::v2::LanceBlobReadResult readBlob(
       const protocol::v2::LanceBlobReadRequest& request, const std::string& storageBinding);
+  /** Metadata-only external format observation. No storage or managed membership is opened. */
+  static protocol::v2::LanceExternalManifestObservationResult observeExternalManifest(
+      const protocol::v2::LanceExternalManifestObservationRequest& request);
   static protocol::v2::LanceBlobCandidateObserveResult observeBlobCandidate(
       const protocol::v2::LanceBlobCandidateObserveRequest& request, const std::string& storageBinding);
 };

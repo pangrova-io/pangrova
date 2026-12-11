@@ -146,7 +146,7 @@ int32_t lance_ffi_blob_stage_retire(LanceCBlobStage* stage);
 void lance_ffi_blob_stage_close(LanceCBlobStage* stage);
 
 /** ABI implemented by the pinned Rust crate and required by Native. */
-#define PANGROVA_LANCE_C_FFI_ABI_VERSION 29u
+#define PANGROVA_LANCE_C_FFI_ABI_VERSION 30u
 #define PANGROVA_LANCE_C_FFI_MAX_BLOB_FACTS 4096u
 #define PANGROVA_LANCE_C_FFI_MAX_BATCH_ROWS 1048576u
 
@@ -286,6 +286,10 @@ int32_t lance_ffi_physical_writer_destroy(LanceCPhysicalWriter* writer);
 
 /** Return the exact C ABI version implemented by the linked library. */
 uint32_t lance_ffi_abi_version(void);
+/* Pure bounded official SDK decoding of already observed external metadata.
+ * Returns only the original manifest facts, never a storage or publication handle. */
+int32_t lance_ffi_external_manifest_observe(
+    const uint8_t* request, size_t request_len, LanceCBuffer* result);
 
 /** Decode the canonical ObjectStoreExecutionBinding; never reads ambient AWS credentials. */
 LanceCStorage* lance_ffi_storage_open(const uint8_t* canonical_binding, size_t binding_len);
@@ -484,7 +488,7 @@ int32_t lance_ffi_selected_partition_next(LanceCSelectedPartition* reader,
 // Release this cursor only, not the governing task or sibling cursor.
 void lance_ffi_selected_partition_close(LanceCSelectedPartition* reader);
 
-// Private ordinary maintenance role of the same official ABI29 candidate.
+// Private ordinary maintenance role of the same official ABI30 candidate.
 // Host holds complete original accepted source receipts, canonical plan and
 // V249 attempt authority, resource grants and actual retirement. No public
 // COMPACT admission, provider mutation, publication or terminal receipt.
