@@ -506,6 +506,14 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
         return retainedGroups;
     }
 
+    boolean fixedPrimaryKey() { return fixedPrimaryKey; }
+
+    PaimonManifestClosure.FixedPrimaryKeySelection fixedSelection(FileStoreTable table, Snapshot parent,
+            CompactionPlan.Budget spiBudget, Runnable checkpoint) {
+        if (!fixedPrimaryKey) throw new IllegalStateException("Expected the original fixed primary-key planner");
+        return originalGroups(table, parent, spiBudget, checkpoint).fixedKey().orElseThrow();
+    }
+
     /** Releases only invocation-local metadata when its retained session closes. */
     void releaseOriginalGroups() {
         retainedGroups = null;

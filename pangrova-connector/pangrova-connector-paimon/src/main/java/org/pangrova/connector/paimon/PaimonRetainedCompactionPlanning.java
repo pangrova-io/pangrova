@@ -3,6 +3,7 @@ package org.pangrova.connector.paimon;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.schema.TableSchema;
+import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.pangrova.connector.api.compaction.CompactionPlan;
@@ -361,21 +362,15 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
         }
         var originalTable = FileStoreTableFactory.create(input.io(), new Path(publication.root().scope().tableRoot()),
                 schema, PaimonCatalogAppendSession.environment(input.loader(), null));
-        var original = switch (recorded.admission().source().kind()) {
-            case COMPACT -> PaimonManifestClosure.inspectCompactionSelection(originalTable, parent, input.io(),
-                    PaimonManifestClosure.Budget.maximum(), active);
-            case APPEND -> input.loader().compactionHistory()
-                    ? PaimonManifestClosure.inspectAppendCompactedBase(originalTable, parent, input.io(),
-                            PaimonManifestClosure.Budget.maximum(), active)
-                    : PaimonManifestClosure.inspectAppendSelection(originalTable, parent, input.io(),
-                            PaimonManifestClosure.Budget.maximum(), active);
-        };
+        var fixed = maintenance.fixedPrimaryKey()
+                ? maintenance.fixedSelection(originalTable, parent, plan.budget(), active) : null;
+        var original = fixed == null ? originalAppendSelection(originalTable, parent, active) : fixed.physical();
         preparation.begin();
         try (var io = openStage(stagedPlan, prior, preparation, drafts, fileBytes, spoolBytes)) {
             var stagedTable = FileStoreTableFactory.create(io, new Path(publication.root().scope().tableRoot()), schema,
                     PaimonCatalogAppendSession.environment(input.loader(), null));
             var messages = new ArrayList<CommitMessage>();
-            var effects = new ArrayList<PaimonCompactionStageMessage.FileEffect>();
+            var effects = new ArrayList<PaimonCompactionStageMessage.Verified>();
             long messageBytes = 0;
             var cursor = CompactionPlanPage.Cursor.start(plan);
             while (true) {
@@ -399,13 +394,19 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
                         throw new IOException("Paimon completed SDK effects exceed the retained preparation budget");
                     }
                     messages.add(message.message());
-                    effects.add(message.effect());
+                    effects.add(message);
                 }
                 if (page.next().isEmpty()) break;
                 cursor = page.next().orElseThrow();
             }
-            var callback = new PaimonPreparedCompactionCommit(stagedPlan, input.loader().snapshotUuid(), parent,
-                    original, effects, preparation, snapshot -> openCandidate(io, publication.root().scope()), active);
+            PaimonPreparedCompactionCommit.Candidate candidate =
+                    snapshot -> openCandidate(io, publication.root().scope());
+            var callback = fixed == null
+                    ? new PaimonPreparedCompactionCommit(stagedPlan, input.loader().snapshotUuid(), parent,
+                            original, effects.stream().map(PaimonCompactionStageMessage.Verified::effect).toList(),
+                            preparation, candidate, active)
+                    : PaimonPreparedCompactionCommit.fixedPrimaryKey(stagedPlan, input.loader().snapshotUuid(), parent,
+                            fixed, effects, preparation, candidate, active);
             try (callback; var commit = FileStoreTableFactory.create(io,
                     new Path(publication.root().scope().tableRoot()),
                     schema, PaimonCatalogAppendSession.environmentWithCommit(input.loader(), () -> callback))
@@ -419,6 +420,19 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
                 return callback.result();
             }
         }
+    }
+
+    private PaimonManifestClosure.Selection originalAppendSelection(FileStoreTable originalTable,
+            org.apache.paimon.Snapshot parent, Runnable active) throws IOException {
+        return switch (recorded.admission().source().kind()) {
+            case COMPACT -> PaimonManifestClosure.inspectCompactionSelection(originalTable, parent, input.io(),
+                    PaimonManifestClosure.Budget.maximum(), active);
+            case APPEND -> input.loader().compactionHistory()
+                    ? PaimonManifestClosure.inspectAppendCompactedBase(originalTable, parent, input.io(),
+                            PaimonManifestClosure.Budget.maximum(), active)
+                    : PaimonManifestClosure.inspectAppendSelection(originalTable, parent, input.io(),
+                            PaimonManifestClosure.Budget.maximum(), active);
+        };
     }
 
     private PaimonSharedObjectFileIO openCandidate(PaimonSharedObjectFileIO staging,
