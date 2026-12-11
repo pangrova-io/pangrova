@@ -1,25 +1,39 @@
 package org.pangrova.testing.integration.catalog;
 
+import com.google.protobuf.ByteString;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.connector.api.enums.NativeWriteOperation;
 import org.pangrova.connector.api.metadata.NativeWriteAllocation;
+import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
+import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.lance.LanceColumn;
 import org.pangrova.connector.lance.LanceConnectorFactory;
 import org.pangrova.connector.lance.LanceOutputHandle;
+import org.pangrova.connector.lance.LanceOutputHandleCodec;
 import org.pangrova.connector.lance.LanceTableHandle;
 import org.pangrova.coordinator.metadata.ConnectorWriteBindingFactory;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogType;
 import org.pangrova.metadata.connector.ConnectorCatalogHandle;
+import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
+import org.pangrova.protocol.catalog.LanceOrdinaryPublication;
+import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.rest.catalog.CatalogDeploymentResponse;
+import org.pangrova.protocol.storage.ObjectRevisionCodec;
+import org.pangrova.protocol.v2.DistributedWriteFragment;
 import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
 import org.pangrova.protocol.v2.FileFormat;
+import org.pangrova.protocol.v2.LanceTransactionReference;
+import org.pangrova.protocol.v2.LanceWriteFragment;
 import org.pangrova.protocol.v2.OrdinaryOssWritePolicy;
+import org.pangrova.protocol.v2.PrepareDistributedWriteRequest;
 import org.pangrova.protocol.v2.SecurityContext;
 import org.pangrova.protocol.v2.StageResourceGrant;
 import org.pangrova.protocol.v2.TaskAttemptId;
@@ -27,6 +41,7 @@ import org.pangrova.protocol.v2.TaskExecutionOptions;
 import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.protocol.v2.WorkerExecutionIdentity;
+import org.pangrova.protocol.v2.WriteOutputBinding;
 import org.pangrova.protocol.v2.WriteTaskOptions;
 import org.pangrova.protocol.write.NativeWriteBinder;
 import org.pangrova.types.enums.PangrovaType;
@@ -35,6 +50,9 @@ import org.pangrova.worker.catalog.WorkerCatalogRuntime;
 import org.pangrova.worker.catalog.WorkerNativeStorageTasks;
 
 import java.net.InetSocketAddress;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -80,6 +98,7 @@ class OrdinaryFileWorkerLeaseIntegrationTest {
             var id = original.getAttempt().getTaskId();
             assertThatIllegalStateException().isThrownBy(() -> ordinary.bindTask(id, original));
             enrolled.bindTask(id, original);
+            ByteString scope;
             try {
                 var local = WorkerNativeStorageTasks.prepare(original, enrolled);
                 assertThat(original.getWorkerLocalStorageBindingsCount()).isZero();
@@ -87,15 +106,81 @@ class OrdinaryFileWorkerLeaseIntegrationTest {
                 var policy = local.getWorkerLocalStorageBindings(0).getOrdinaryOssWritePolicy();
                 assertThat(policy.getServerSideEncryption())
                         .isEqualTo(OrdinaryOssWritePolicy.ServerSideEncryption.AES256);
-                assertThat(policy.getScopeSha256().size()).isEqualTo(32);
+                scope = policy.getScopeSha256();
+                assertThat(scope.size()).isEqualTo(32);
                 assertThat(local.toBuilder().clearWorkerLocalStorageBindings().build()).isEqualTo(original);
             } finally {
                 enrolled.releaseTask(id);
             }
             assertThatIllegalStateException().isThrownBy(() -> WorkerNativeStorageTasks.prepare(original, enrolled));
+            reopenIndependentMetadataPublication(enrolled, ordinary, original, scope);
         } finally {
             server.stop(0);
         }
+    }
+
+    private static void reopenIndependentMetadataPublication(WorkerCatalogRuntime enrolled, WorkerCatalogRuntime normal,
+            TaskRequest original, ByteString scope) {
+        var attempt = original.getAttempt();
+        var allocated = original.getExecutionOptions().getWrite().getOutputBinding().getLance();
+        var logical = allocated.toBuilder().setTransactionStagingPrefix(allocated.getAllocationStagingPrefix())
+                .setOrdinaryFile(allocated.getOrdinaryFile().toBuilder().clearTaskAttempt().clearDataUri()).build();
+        var handle = new LanceOutputHandleCodec().deserialize(
+                allocated.getOutputHandle().getCodecVersion(), allocated.getOutputHandle().getPayload().toByteArray());
+        var source = handle.nativeDatasetFileSource().orElseThrow();
+        var fingerprint = Sha256Digests.sha256Hex("joint-candidate");
+        var scopeHex = HexFormat.of().formatHex(scope.toByteArray());
+        var reservation = new SourcePublicationReservation(source,
+                attempt.getQueryOrJobId(), fingerprint, "_pangrova/prepared/" + fingerprint + ".manifest",
+                Optional.empty(), scopeHex,
+                SourcePublicationReservation.WINNER_CHECKSUM_V3);
+        var data = receipt(allocated.getOrdinaryFile().getDataUri(), scopeHex, "original-data");
+        String fragmentDigest = Sha256Digests.sha256Hex("original-txn");
+        String relative = allocated.getTransactionStagingPrefix() + "/transaction-" + fragmentDigest + ".pb";
+        var txn = receipt(source.datasetUri() + "/" + relative, scopeHex, "original-txn");
+        var proof = new LanceOrdinaryPublication(reservation, List.of(
+                new LanceOrdinaryPublication.Winner(attempt, data, txn, 1, 32)),
+                1_700_000_000_000L);
+        var metadata = LanceWriteFragment.newBuilder().setContractVersion(2)
+                .setTaskAttempt(attempt).setDatasetUri(source.datasetUri()).setWriteId(allocated.getWriteId())
+                .setOperation(allocated.getOperation()).setSchemaFenceSha256(allocated.getSchemaFenceSha256().getDigest())
+                .setRowsWritten(1).setInputBytes(32).setTransaction(LanceTransactionReference
+                        .newBuilder().setRelativeObjectKey(relative).setGeneration(allocated.getGeneration())
+                        .setSizeBytes(txn.revision().sizeBytes()).setTenantId(source.key().tenant())
+                        .setWriteId(allocated.getWriteId()).setTaskAttempt(attempt)
+                        .setSha256(ProtocolChecksums.sha256("original-txn".getBytes(
+                                StandardCharsets.UTF_8)))
+                        .setExactRevision(ObjectRevisionCodec.encode(txn.revision())))
+                .build().toByteString();
+        var call = PrepareDistributedWriteRequest.newBuilder()
+                .setSecurity(original.getSecurity()).setExecutionId(reservation.executionId()).setCommitFingerprint(fingerprint)
+                .setOutputBinding(WriteOutputBinding.newBuilder().setLance(logical))
+                .setExecutionOwner(attempt.getExecutionOwner()).setIntentExecutionOwner(attempt.getExecutionOwner())
+                .setControlEpoch(attempt.getControlEpoch()).setObjectPageSize(512).setDeadlineEpochMs(original.getDeadlineEpochMs())
+                .setReservation(org.pangrova.protocol.v2.SourcePublicationReservation.newBuilder()
+                        .setTenantId(source.key().tenant()).setTableId(source.tableId())
+                        .setTableGeneration(source.generation()).setManifestRelativePath(reservation.manifestRelativePath())
+                        .setExactRevisionScopeSha256(scope)).addFragments(DistributedWriteFragment
+                        .newBuilder().setTaskAttempt(attempt).setCommitMetadata(metadata)
+                        .setSha256(ProtocolChecksums.sha256(metadata))).build();
+        var worker = URI.create("http://worker.example:9060/v1/native-dataset/control");
+        var invocation = new SourcePrepareInvocation(reservation.executionId(),
+                fingerprint, "a".repeat(32), 0, "", worker.toString(), Sha256Digests.sha256().digest(call.toByteArray()));
+        var issued = call.toBuilder().setInvocationId(invocation.invocationId()).build();
+        try (var lease = enrolled.leaseConfirmedOrdinaryPublication(worker, invocation, proof, issued)) {
+            assertThat(lease.storageBinding().getOrdinaryOssWritePolicy().getScopeSha256()).isEqualTo(scope);
+        }
+        assertThatIllegalStateException().isThrownBy(
+                () -> normal.leaseConfirmedOrdinaryPublication(worker, invocation, proof, issued));
+    }
+
+    private static ExactReceipt receipt(String uri,
+            String scope, String original) {
+        var bytes = original.getBytes(StandardCharsets.UTF_8);
+        return new ExactReceipt(uri,
+                new ExactObjectRevision(StorageType.OSS, scope,
+                        URI.create(uri).getRawPath().substring(1), original + "-v", bytes.length),
+                Sha256Digests.sha256Hex(bytes));
     }
 
     private static TaskRequest task(CatalogDescriptor descriptor) {
@@ -122,7 +207,7 @@ class OrdinaryFileWorkerLeaseIntegrationTest {
             return NativeWriteBinder.bindAttempt(TaskRequest.newBuilder().setAttempt(attempt)
                     .setProtocol(org.pangrova.protocol.descriptor.CanonicalProtocolIdentity.current())
                     .setSubstraitPlan(plan)
-                    .setSubstraitPlanChecksum(org.pangrova.protocol.checksum.ProtocolChecksums.sha256(plan))
+                    .setSubstraitPlanChecksum(ProtocolChecksums.sha256(plan))
                     .setDeadlineEpochMs(System.currentTimeMillis() + 120_000L)
                     .setTaskKind(TaskKind.TASK_KIND_WRITE)
                     .setSecurity(SecurityContext.newBuilder().setTenantId("tenant").setPrincipal("alice"))

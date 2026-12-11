@@ -1,0 +1,171 @@
+package org.pangrova.worker.catalog;
+
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
+import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
+import org.pangrova.connector.api.metadata.SourceTableState;
+import org.pangrova.connector.api.metadata.SourcePublicationReservation;
+import org.pangrova.protocol.catalog.LanceOrdinaryPublication;
+import org.pangrova.protocol.checksum.ProtocolChecksums;
+import org.pangrova.protocol.storage.ObjectRevisionCodec;
+import org.pangrova.protocol.v2.LanceWriteBinding;
+import org.pangrova.protocol.v2.LanceWriteFragment;
+import org.pangrova.protocol.v2.LanceWriteOperation;
+import org.pangrova.protocol.v2.DistributedWriteFragment;
+import org.pangrova.protocol.v2.TaskAttemptId;
+import org.pangrova.protocol.v2.PrepareDistributedWriteRequest;
+import org.pangrova.protocol.write.LanceOrdinaryFilePlan;
+
+import java.net.URI;
+import java.security.MessageDigest;
+import java.util.Arrays;
+import java.util.HexFormat;
+import java.util.HashMap;
+import java.util.List;
+
+/**
+ * A distinct catalog lease for an already issued initial publication. This is not a writer-task lease.
+ * The durable invocation and publication must come from the publication owner independently of the request.
+ * No generic dataset control or public capability is enabled by this projection.
+ */
+final class OrdinaryPublicationLease {
+    private OrdinaryPublicationLease() {}
+
+    static CatalogControlLease acquire(WorkerCatalogRegistry catalogs, URI localEndpoint,
+            SourcePrepareInvocation issued, LanceOrdinaryPublication confirmed, PrepareDistributedWriteRequest call) {
+        requireIssued(localEndpoint, issued, confirmed, call);
+        var output = call.getOutputBinding().getLance();
+        var source = confirmed.reservation().base();
+        var entry = catalogs.acquireCatalog(output.getCatalog(), source.key().tenant(), true);
+        boolean opened = false;
+        try {
+            var runtime = WorkerCatalogRegistry.awaitCatalog(entry);
+            var handle = WorkerCatalogRuntime.decodeOutput(runtime, output.getOutputHandle());
+            requireOutput(call, source, handle);
+            var storage = runtime.ordinaryFile().apply(source.datasetUri());
+            if (!storage.getOrdinaryOssWritePolicy().getScopeSha256()
+                    .equals(call.getReservation().getExactRevisionScopeSha256())) {
+                throw new IllegalArgumentException("Installed OSS policy differs from the issued publication");
+            }
+            // Both destinations were reserved by the publication owner, not by a winning write attempt.
+            NativeStorageScopeResolver.requireLocation(storage,
+                    source.datasetUri() + "/" + confirmed.reservation().manifestRelativePath());
+            NativeStorageScopeResolver.requireLocation(storage,
+                    source.datasetUri() + "/" + confirmed.transactionRelativePath());
+            var lease = new CatalogControlLease(() -> catalogs.releaseCatalog(entry), storage);
+            opened = true;
+            return lease;
+        } finally {
+            if (!opened) catalogs.releaseCatalog(entry);
+        }
+    }
+
+    private static void requireIssued(URI localEndpoint, SourcePrepareInvocation issued,
+            LanceOrdinaryPublication confirmed, PrepareDistributedWriteRequest call) {
+        var reserved = confirmed.reservation();
+        if (!issued.workerEndpoint().equals(localEndpoint.toString())
+                || !issued.executionId().equals(call.getExecutionId())
+                || !issued.fingerprint().equals(call.getCommitFingerprint())
+                || !issued.invocationId().equals(call.getInvocationId())
+                || issued.pageIndex() != call.getObjectPageIndex()
+                || !issued.afterPath().equals(call.getAfterObjectPath())
+                || !MessageDigest.isEqual(issued.requestSha256(), issuedDigest(call))) {
+            throw new IllegalArgumentException("Preparation does not match the original invocation at this Worker");
+        }
+        requireReservation(reserved, issued, call);
+        requireWinnerFragments(reserved.base().datasetUri(), confirmed.winners(), call.getFragmentsList());
+    }
+
+    private static void requireReservation(SourcePublicationReservation reserved, SourcePrepareInvocation issued,
+            PrepareDistributedWriteRequest call) {
+        var base = reserved.base();
+        var target = call.getReservation();
+        if (!reserved.executionId().equals(issued.executionId()) || !reserved.fingerprint().equals(issued.fingerprint())
+                || !call.getOutputBinding().hasLance() || !(call.hasSecurity() && call.hasReservation())
+                || call.getSecurity().getPrincipal().isBlank()
+                || !base.key().tenant().equals(call.getSecurity().getTenantId())
+                || !target.getTenantId().equals(base.key().tenant()) || !target.getTableId().equals(base.tableId())
+                || target.getTableGeneration() != base.generation() || target.hasBaseSnapshot()
+                || !target.getManifestRelativePath().equals(reserved.manifestRelativePath())
+                || !MessageDigest.isEqual(target.getExactRevisionScopeSha256().toByteArray(),
+                        HexFormat.of().parseHex(reserved.exactRevisionScopeSha256()))) {
+            throw new IllegalArgumentException("Preparation differs from the original publication reservation");
+        }
+    }
+
+    static void requireWinnerFragments(String dataset, List<LanceOrdinaryPublication.Winner> winners,
+            List<DistributedWriteFragment> fragments) {
+        var remaining = new HashMap<TaskAttemptId, LanceOrdinaryPublication.Winner>();
+        for (var winner : winners) remaining.put(winner.attempt(), winner);
+        if (remaining.size() != winners.size() || fragments.size() != winners.size()) {
+            throw new IllegalArgumentException("Preparation and original election have different winner counts");
+        }
+        for (var fragment : fragments) {
+            var winner = remaining.remove(fragment.getTaskAttempt());
+            if (winner == null || fragment.getCommitMetadata().isEmpty()
+                    || fragment.getCommitMetadata().size() > 64 * 1024
+                    || !fragment.getSha256().equals(ProtocolChecksums.sha256(fragment.getCommitMetadata()))) {
+                throw new IllegalArgumentException("Preparation differs from the originally elected fragment");
+            }
+            try {
+                requireTransaction(dataset, winner, LanceWriteFragment.parseFrom(fragment.getCommitMetadata()));
+            } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
+                throw new IllegalArgumentException("Malformed elected preparation fragment", malformed);
+            }
+        }
+    }
+
+    private static void requireTransaction(String dataset, LanceOrdinaryPublication.Winner winner,
+            LanceWriteFragment fragment) {
+        var txn = fragment.getTransaction();
+        var expected = winner.transaction();
+        if (!fragment.getTaskAttempt().equals(winner.attempt()) || !fragment.getDatasetUri().equals(dataset)
+                || fragment.getRowsWritten() != winner.rows() || fragment.getInputBytes() != winner.inputBytes()
+                || !txn.getTaskAttempt().equals(winner.attempt()) || !txn.hasExactRevision()
+                || !txn.getS3VersionId().isEmpty() || !expected.uri().equals(dataset + "/" + txn.getRelativeObjectKey())
+                || txn.getSizeBytes() != expected.revision().sizeBytes()
+                || !ObjectRevisionCodec.encode(expected.revision()).equals(txn.getExactRevision())
+                || txn.getSha256().getAlgorithm() != org.pangrova.protocol.v2.Checksum.Algorithm.ALGORITHM_SHA256
+                || !expected.sha256().equals(HexFormat.of().formatHex(txn.getSha256().getDigest().toByteArray()))) {
+            throw new IllegalArgumentException("Preparation differs from the retained exact winner sidecar");
+        }
+    }
+
+    // SourcePrepareInvocation hashes the original command before its nonce is assigned. Stream the
+    // same protobuf bytes without retaining an additional full copy of the bounded winner list.
+    private static byte[] issuedDigest(PrepareDistributedWriteRequest call) {
+        var digest = Sha256Digests.sha256();
+        try (var stream = new java.security.DigestOutputStream(java.io.OutputStream.nullOutputStream(), digest)) {
+            call.toBuilder().clearInvocationId().build().writeTo(stream);
+            return digest.digest();
+        } catch (java.io.IOException failure) {
+            throw new java.io.UncheckedIOException(failure);
+        }
+    }
+
+    private static void requireOutput(PrepareDistributedWriteRequest call, SourceTableState base,
+            ConnectorOutputTableHandle handle) {
+        var output = call.getOutputBinding().getLance();
+        requireInitialAllocation(output, handle);
+        var selected = handle.nativeDatasetFileSource().orElseThrow();
+        if (!base.key().equals(selected.key()) || !base.tableId().equals(selected.tableId())
+                || !base.datasetUri().equals(selected.datasetUri()) || base.generation() != selected.generation()
+                || base.rows() != selected.rows() || base.revision() != selected.revision() || selected.version() != 0
+                || !Arrays.equals(base.schemaSha256(), selected.schemaSha256())
+                || !Arrays.equals(base.payload(), selected.payload())) {
+            throw new IllegalArgumentException("Installed output does not describe the original initial publication");
+        }
+    }
+
+    private static void requireInitialAllocation(LanceWriteBinding output, ConnectorOutputTableHandle handle) {
+        if (output.getOperation() != LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE
+                || output.getExpectedReadVersion() != 0
+                || output.hasBaseSnapshot() || output.hasOriginalInputAllocation() || output.hasOriginalInputTask()
+                || !output.hasOrdinaryFile() || !output.getOrdinaryFile()
+                        .equals(LanceOrdinaryFilePlan.template(handle.nativeDatasetFileLimits().orElseThrow()))
+                || !output.getTransactionStagingPrefix().equals(output.getAllocationStagingPrefix())) {
+            throw new IllegalArgumentException("Publication has no logical initial OSS write allocation");
+        }
+        NativeOutputAllocationValidation.validateLanceAllocation(output, handle);
+    }
+}

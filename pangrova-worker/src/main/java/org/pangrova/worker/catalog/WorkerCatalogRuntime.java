@@ -186,11 +186,7 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
         try {
             var runtime = WorkerCatalogRegistry.awaitCatalog(entry);
             var serialized = original.getExecutionOptions().getWrite().getOutputBinding().getLance().getOutputHandle();
-            var codec = runtime.connector().getOutputHandleCodec();
-            var handle = decodeHandle(codec, serialized);
-            if (!codec.writeColumnNames(handle).equals(requireWriteColumns(serialized))) {
-                throw new IllegalArgumentException("Original file columns differ from the pinned handle");
-            }
+            var handle = decodeOutput(runtime, serialized);
             var lease = OrdinaryFileTaskLease.bind(original, handle, runtime.ordinaryFile());
             var task = new TaskCatalogResources(() -> catalogs.releaseCatalog(entry), null, lease);
             publish(taskId, task);
@@ -387,6 +383,19 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
         }
     }
 
+    /**
+     * Separate lease for the metadata publisher. The invocation and winner set are looked up by the
+     * original publication authority; they must never be decoded from the incoming control request.
+     */
+    @Internal
+    public CatalogControlLease leaseConfirmedOrdinaryPublication(java.net.URI registeredLocalEndpoint,
+            org.pangrova.connector.api.metadata.SourcePrepareInvocation issued,
+            org.pangrova.protocol.catalog.LanceOrdinaryPublication confirmed,
+            org.pangrova.protocol.v2.PrepareDistributedWriteRequest request) {
+        if (!ordinaryFileTransport) throw new IllegalStateException("No enrolled ordinary publication transport");
+        return OrdinaryPublicationLease.acquire(catalogs, registeredLocalEndpoint, issued, confirmed, request);
+    }
+
     /** Artifact-only lease, not an ordinary source, connector write or storage capability grant. */
     CatalogControlLease leaseQualifiedTrainingArtifact(ArtifactStorageAuthority authority, SecurityContext security) {
         if (!trainingArtifactQualification || !ArtifactStorageAuthorityContract.isOssCandidate(authority)
@@ -412,17 +421,21 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
         if (!binding.hasLance() && !binding.hasPhysical()) {
             throw new IllegalArgumentException("Publication requires a Native output binding");
         }
-        var serialized = WorkerWriteOutputs.outputHandle(binding);
-        var codec = runtime.connector().getOutputHandleCodec();
-        var handle = decodeHandle(codec, serialized);
-        if (!codec.writeColumnNames(handle).equals(requireWriteColumns(serialized))) {
-            throw new IllegalArgumentException("Output handle columns differ from pinned columns");
-        }
+        var handle = decodeOutput(runtime, WorkerWriteOutputs.outputHandle(binding));
         if (binding.hasPhysical()) {
             NativeOutputAllocationValidation.validate(binding.getPhysical(), handle);
         } else {
             NativeOutputAllocationValidation.validate(binding.getLance(), handle);
         }
+    }
+
+    static ConnectorOutputTableHandle decodeOutput(CatalogRuntime runtime, SerializedConnectorOutputHandle serialized) {
+        var codec = runtime.connector().getOutputHandleCodec();
+        var handle = decodeHandle(codec, serialized);
+        if (!codec.writeColumnNames(handle).equals(requireWriteColumns(serialized))) {
+            throw new IllegalArgumentException("Output handle columns differ from pinned columns");
+        }
+        return handle;
     }
 
     private static ConnectorOutputTableHandle decodeHandle(
