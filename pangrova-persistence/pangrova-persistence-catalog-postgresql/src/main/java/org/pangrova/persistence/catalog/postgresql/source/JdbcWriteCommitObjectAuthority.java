@@ -212,6 +212,17 @@ public final class JdbcWriteCommitObjectAuthority {
         });
     }
 
+    /** Exact zero-row ordinary APPEND, using only the original catalog/fence transaction. */
+    public void commitEmptyIssuedIcebergAppend(ExecutionAnchor owner, CatalogWriteObjectReservation.Plan plan,
+            String baseUri, SdkPlan verifyEmpty) {
+        Objects.requireNonNull(verifyEmpty);
+        authorizedContext(owner, plan, null, false, (c, intent, declaration) -> {
+            verifyEmpty.verify(intent, declaration, plan, null);
+            JdbcIcebergCatalogPublication.commitEmptyAppend(c, intent, declaration, plan, baseUri);
+            return null;
+        });
+    }
+
     private static void recoverOriginalAcknowledgements(CatalogWriteObjectReservation.Authority authority,
             SdkRecover recover) throws IOException {
         UUID after = null;

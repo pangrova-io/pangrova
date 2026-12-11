@@ -18,6 +18,7 @@ import org.pangrova.persistence.query.api.commit.WriteCommitFingerprint;
 import org.pangrova.protocol.catalog.IcebergCatalogPublication;
 import org.pangrova.protocol.catalog.enums.IcebergPublicationOperation;
 import org.pangrova.protocol.catalog.IcebergWorkerWriteReceipt;
+import org.pangrova.protocol.catalog.IcebergEmptyAppendReceipt;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -41,9 +42,10 @@ final class IcebergWriteFiles {
         var fragments = intent.fragments();
         verifyOriginal(intent, handle, fragments, operation);
         List<DataFile> files;
-        if (IcebergWorkerWriteReceipt.isEnvelope(fragments.get(0))) {
+        if (issued(fragments.get(0))) {
             files = new ArrayList<>();
             for (byte[] raw : fragments) {
+                if (empty(raw, operation)) continue;
                 var receipt = IcebergWorkerWriteReceipt.decode(raw);
                 receipt.requireOperation(operation);
                 var one = collect(base, handle, List.of(receipt.sdkFragment()), operation);
@@ -56,6 +58,7 @@ final class IcebergWriteFiles {
         } else {
             files = collect(base, handle, fragments, operation);
         }
+        if (files.isEmpty()) throw new IllegalArgumentException("Empty APPEND cannot prepare a physical snapshot");
         validateFiles(files, base.spec());
         return files;
     }
@@ -69,6 +72,7 @@ final class IcebergWriteFiles {
                 IcebergTableHandleFactory.parseSchema(handle), handle.partitionSpecJson());
         var files = new ArrayList<DataFile>();
         for (var raw : fragments) {
+            if (empty(raw, operation)) continue;
             var receipt = IcebergWorkerWriteReceipt.decode(raw);
             receipt.requireOperation(operation);
             var one = IcebergFragmentParser.committedOriginalDataFiles(spec, handle, receipt.sdkFragment(), operation);
@@ -82,6 +86,26 @@ final class IcebergWriteFiles {
         long rows = files.stream().mapToLong(DataFile::recordCount).reduce(0L, Math::addExact);
         return org.pangrova.connector.api.write.CommittedWrite.of(
                 operation == IcebergPublicationOperation.APPEND, rows);
+    }
+
+    static void requireEmptyAppend(IcebergOriginalWriteIntent intent, IcebergOutputTableHandle handle) {
+        var operation = IcebergReservedWritePlan.requireExactOperation(handle);
+        var fragments = intent.fragments();
+        verifyOriginal(intent, handle, fragments, operation);
+        if (operation != IcebergPublicationOperation.APPEND
+                || !fragments.stream().allMatch(raw -> empty(raw, operation))) {
+            throw new IllegalArgumentException("Original empty APPEND requires all elected zero-row receipts");
+        }
+    }
+
+    private static boolean issued(byte[] fragment) {
+        return IcebergWorkerWriteReceipt.isEnvelope(fragment) || IcebergEmptyAppendReceipt.isEnvelope(fragment);
+    }
+
+    private static boolean empty(byte[] fragment, IcebergPublicationOperation operation) {
+        if (!IcebergEmptyAppendReceipt.isEnvelope(fragment)) return false;
+        IcebergEmptyAppendReceipt.decode(fragment).requireOperation(operation);
+        return true;
     }
 
     private static List<DataFile> collect(Table base, IcebergOutputTableHandle handle, List<byte[]> fragments,

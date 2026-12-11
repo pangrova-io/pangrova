@@ -67,6 +67,12 @@ public final class CompositeOriginalSdkWriteRuntime implements OriginalSdkWriteR
         return write(catalog, tenant).prepare(owner, tenant, catalog, handle, output);
     }
 
+    @Override public void verifySelectedWriteReceipt(CatalogDescriptor catalog, String tenant,
+            ConnectorOutputTableHandle handle, org.pangrova.protocol.v2.TaskRequest original,
+            org.pangrova.protocol.rest.data.WriteResultDescriptor result) {
+        write(catalog, tenant).verifySelectedWriteReceipt(catalog, tenant, handle, original, result);
+    }
+
     @Override public CommittedWrite commit(ExecutionAnchor owner, CatalogDescriptor catalog,
             ConnectorOutputTableHandle handle, WriteCommitEntry intent) {
         return write(catalog, intent.tenantId()).commit(owner, catalog, handle, intent);

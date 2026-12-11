@@ -68,7 +68,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /** Actual SDK Worker Parquet PageSink -> existing durable V156 issuance -> elected journal -> V196/V192 -> V194. */
 public class IcebergIssuedWorkerIntegrationTest {
     private static final TableIdentifier TABLE = TableIdentifier.of("db", "docs");
-    private static final String WORKER = "fixture-worker";
+    static final String WORKER = "fixture-worker";
     private static final String WORKER_DOMAIN = UUID.randomUUID().toString();
     private static final String WORKER_INCARNATION = UUID.randomUUID().toString();
 
@@ -722,7 +722,7 @@ public class IcebergIssuedWorkerIntegrationTest {
         assertThat(accepted.members()).containsKey(empty.metadataFileLocation());
     }
 
-    private static Accepted originalRoleWrite(DataSource db, IcebergWriteObjectAuthorityIntegrationTest.Planned draft,
+    static Accepted originalRoleWrite(DataSource db, IcebergWriteObjectAuthorityIntegrationTest.Planned draft,
             TableMetadata previous, Map<String, CatalogObjectMembership.Receipt> previousMembers,
             Supplier<ObjectStoreAccessorProvider> stores, Path spool, long value, Long... expected) throws Exception {
         var binding = WriteOutputBinding.parseFrom(draft.binding());
@@ -797,7 +797,7 @@ public class IcebergIssuedWorkerIntegrationTest {
         return new Accepted(fixture, metadata, Map.copyOf(members), result, base);
     }
 
-    private static org.pangrova.coordination.api.membership.WorkerRegistrationIdentity registerOriginalWorker(
+    static org.pangrova.coordination.api.membership.WorkerRegistrationIdentity registerOriginalWorker(
             org.pangrova.persistence.coordination.postgresql.membership.JdbcWorkerRegistry registry) {
         var worker = new org.pangrova.coordination.api.membership.WorkerRegistrationIdentity(
                 WORKER, WORKER_DOMAIN, WORKER_INCARNATION);
@@ -921,7 +921,7 @@ public class IcebergIssuedWorkerIntegrationTest {
         return new Accepted(fixture, metadata, inventory, outcome, base);
     }
 
-    private record Accepted(IcebergWriteObjectAuthorityIntegrationTest.Fixture fixture, TableMetadata metadata,
+    record Accepted(IcebergWriteObjectAuthorityIntegrationTest.Fixture fixture, TableMetadata metadata,
             Map<String, CatalogObjectMembership.Receipt> members,
             org.pangrova.connector.api.commit.NativeWriteFinalization outcome, String initialBase) {}
 
@@ -1128,10 +1128,10 @@ public class IcebergIssuedWorkerIntegrationTest {
         }
     }
 
-    private record Issued(UUID eventId, TaskRequest request, IcebergIssuedWrite allocation,
+    record Issued(UUID eventId, TaskRequest request, IcebergIssuedWrite allocation,
             IcebergIssuedPageSink.Permit permit) {}
 
-    private static Issued issue(JdbcQueryStateJournal journal, IcebergWriteObjectAuthorityIntegrationTest.Planned p,
+    static Issued issue(JdbcQueryStateJournal journal, IcebergWriteObjectAuthorityIntegrationTest.Planned p,
             WriteOutputBinding binding, IcebergOutputTableHandle handle, int partition) {
         var owner = p.owner();
         String taskId = "issued-" + partition;
@@ -1167,7 +1167,7 @@ public class IcebergIssuedWorkerIntegrationTest {
         return new Issued(context.eventId(), request, allocation, new IcebergIssuedPageSink.Permit(allocation));
     }
 
-    private static void finish(JdbcQueryStateJournal journal, IcebergWriteObjectAuthorityIntegrationTest.Planned p,
+    static void finish(JdbcQueryStateJournal journal, IcebergWriteObjectAuthorityIntegrationTest.Planned p,
             Issued issued, String state) {
         var owner = p.owner();
         journal.appendTaskEventSync(new TaskStateEvent(JournalEventContext.create(System.currentTimeMillis(),
@@ -1231,7 +1231,7 @@ public class IcebergIssuedWorkerIntegrationTest {
         return catalog;
     }
 
-    private static Map<String, CatalogObjectMembership.Receipt> inventory(
+    static Map<String, CatalogObjectMembership.Receipt> inventory(
             IcebergWriteObjectAuthorityIntegrationTest.Fixture fixture) throws IOException {
         var authority = fixture.authority().bind(fixture.owner(), fixture.plan());
         var result = new HashMap<String, CatalogObjectMembership.Receipt>();
@@ -1254,7 +1254,7 @@ public class IcebergIssuedWorkerIntegrationTest {
         return assertRows(fixture, stores, spool, members, snapshot, true, expected);
     }
 
-    private static TableMetadata assertRowsUnordered(IcebergWriteObjectAuthorityIntegrationTest.Fixture fixture,
+    static TableMetadata assertRowsUnordered(IcebergWriteObjectAuthorityIntegrationTest.Fixture fixture,
             Supplier<ObjectStoreAccessorProvider> stores, Path spool,
             Map<String, CatalogObjectMembership.Receipt> members, Long snapshot, Long... expected) throws IOException {
         return assertRows(fixture, stores, spool, members, snapshot, false, expected);

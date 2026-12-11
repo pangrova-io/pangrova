@@ -26,6 +26,12 @@ public final class IssuedSdkWorkerTestDriver {
     /** The actual Arrow IPC batch and actual Worker session publish only the opaque sink-produced receipt. */
     public static byte[] produce(TaskRequest request, ConnectorOutputTableHandle handle,
             Supplier<ConnectorPageSink> open, long value) throws IOException {
+        return produce(request, handle, open, new Long[] {value});
+    }
+
+    /** One original allocation may have a complete zero-row input or multiple typed rows. */
+    public static byte[] produce(TaskRequest request, ConnectorOutputTableHandle handle,
+            Supplier<ConnectorPageSink> open, Long[] values) throws IOException {
         String task = request.getAttempt().getTaskId();
         var session = TaskConnectorSession.from(request.getSecurity(), request.getAttempt(), "lake", Map.of());
         ConnectorPageSinkProvider sinkProvider = new ConnectorPageSinkProvider() {
@@ -69,7 +75,8 @@ public final class IssuedSdkWorkerTestDriver {
                 bound = false;
             }
         };
-        return produce(request, handle, resolver, value, () -> {});
+        return values.length == 0 ? produceBatches(request, handle, resolver, () -> {})
+                : produceBatches(request, handle, resolver, () -> {}, values);
     }
 
     /** Uses the actual private Worker catalog runtime and its genuine task lease. */

@@ -59,7 +59,8 @@ public final class IcebergInitialCreateIntegrationTest {
         exercise(db, scratch, plugins, provider, false);
     }
 
-    public static void exerciseRestart(DataSource db, Path scratch, Path plugins, StorageType provider) throws Exception {
+    public static void exerciseRestart(DataSource db, Path scratch, Path plugins, StorageType provider)
+            throws Exception {
         exercise(db, scratch, plugins, provider, true);
     }
 
@@ -105,9 +106,9 @@ public final class IcebergInitialCreateIntegrationTest {
         };
         var inventory = new PluginConnectorHandleFactory(parent, ignored -> "fixture", ignored -> Optional.empty(),
                 ignored -> Optional.empty(), Optional.of(plugins));
+        var role = new IcebergOriginalSdkWriteDeployment(
+                (binding, tenant) -> qualifier.equals(binding) && "tenant".equals(tenant), drafts, 16L * 1024 * 1024);
         try {
-            var role = new IcebergOriginalSdkWriteDeployment(
-                    (binding, tenant) -> qualifier.equals(binding) && "tenant".equals(tenant), drafts, 16L * 1024 * 1024);
             var original = role.open(inventory, ignored -> "fixture", models, db, catalogs::getCatalogDescriptor);
             String sql = "CREATE TABLE lake.db.docs (id BIGINT) WITH ('format-version'='2')";
             try (var query = new PaimonInitialRegistrationFixture(db, "tenant", sql, true)) {
@@ -157,16 +158,23 @@ public final class IcebergInitialCreateIntegrationTest {
             assertThat(output.tableIdentity().orElseThrow().formatTableUuid()).isEqualTo(empty.uuid());
             var captured = IcebergOriginalEmptyReadFixture.capture(connector, session, key.table());
             var scope = new CatalogObjectMembership.Scope(location.revisionScopeSha256(), seed.identity().tableRoot());
-            var plan = IcebergWriteObjectAuthorityIntegrationTest.planInitialAppend(
-                    db, declaration, parentSeed.controlTableId(), empty, stores);
-            IcebergIssuedWorkerIntegrationTest.originalInitialRoleWrite(db, plan, empty,
-                    Map.of(seed.metadata().uri(), seed.metadata().toMembershipReceipt(scope)), stores, drafts);
+            var appendRoles = new PluginConnectorHandleFactory(parent, ignored -> "fixture",
+                    ignored -> Optional.empty(), ignored -> Optional.empty(), Optional.of(plugins));
+            try {
+                var runtime = role.open(appendRoles, ignored -> "fixture", models, db, catalogs::getCatalogDescriptor);
+                IcebergOriginalAppendCohortFixture.verify(db, descriptor, runtime, declaration,
+                        parentSeed.controlTableId(), empty,
+                        Map.of(seed.metadata().uri(), seed.metadata().toMembershipReceipt(scope)),
+                        stores, drafts, puts);
+            } finally {
+                appendRoles.shutdown();
+            }
             IcebergOriginalEmptyReadFixture.verifyAfterFirstAppend(connector, session, key.table(), captured);
         } finally {
             connector.shutdown();
         }
         assertThat(host.initialIcebergWriteSeed(key)).isEmpty();
-        assertThat(host.retainedIcebergSnapshot(key, OptionalLong.empty()).orElseThrow().sequence()).isOne();
+        assertThat(host.retainedIcebergSnapshot(key, OptionalLong.empty()).orElseThrow().sequence()).isEqualTo(2);
     }
 
     private static void recoverInitial(DataSource db, CatalogDescriptor descriptor,

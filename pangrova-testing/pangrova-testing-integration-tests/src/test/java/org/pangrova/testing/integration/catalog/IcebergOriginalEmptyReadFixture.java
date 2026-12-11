@@ -20,7 +20,8 @@ final class IcebergOriginalEmptyReadFixture {
     static Captured capture(Connector connector, ConnectorSession session, SchemaTableName name) {
         var metadata = connector.getMetadata(session);
         var discovered = metadata.discoverRead(session, name);
-        var bound = discovered.binder().bind(session, discovered.handle(), identity -> assertThat(identity).isPresent());
+        var bound = discovered.binder().bind(session, discovered.handle(),
+                identity -> assertThat(identity).isPresent());
         assertThat(bound.state()).isEqualTo(ReadSnapshotState.EMPTY);
         assertThat(bound.snapshotId()).isEmpty();
         assertThat(metadata.bindRead(session, discovered.handle()).state()).isEqualTo(ReadSnapshotState.EMPTY);

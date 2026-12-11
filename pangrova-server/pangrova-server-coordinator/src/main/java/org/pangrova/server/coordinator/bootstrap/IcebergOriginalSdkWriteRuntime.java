@@ -330,6 +330,34 @@ final class IcebergOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
 
 
     @Override
+    public void verifySelectedWriteReceipt(CatalogDescriptor descriptor, String tenant,
+            ConnectorOutputTableHandle handle, TaskRequest original,
+            org.pangrova.protocol.rest.data.WriteResultDescriptor result) {
+        if (!"INSERT".equals(handle.writeMode())) return;
+        if (!qualifies(descriptor, tenant) || !handle.requiresOriginalSdkPublication() || original == null
+                || original.getTaskKind() != org.pangrova.protocol.v2.TaskKind.TASK_KIND_WRITE
+                || !"INSERT".equals(original.getExecutionOptions().getWrite().getWriteMode())
+                || result == null || !result.commitFragments().isEmpty()) {
+            throw new IllegalArgumentException("Selected original Iceberg APPEND requires its exact task receipt");
+        }
+        byte[] metadata = result.commitMetadata();
+        var operation = org.pangrova.protocol.catalog.enums.IcebergPublicationOperation.APPEND;
+        org.pangrova.protocol.v2.TaskAdmissionSealRequest sealed;
+        if (org.pangrova.protocol.catalog.IcebergEmptyAppendReceipt.isEnvelope(metadata)) {
+            var receipt = org.pangrova.protocol.catalog.IcebergEmptyAppendReceipt.decode(metadata);
+            receipt.requireOperation(operation);
+            sealed = receipt.seal();
+        } else {
+            var receipt = org.pangrova.protocol.catalog.IcebergWorkerWriteReceipt.decode(metadata);
+            receipt.requireOperation(operation);
+            sealed = receipt.seal();
+        }
+        if (!org.pangrova.protocol.task.CanonicalTaskAdmissionSeals.create(original).equals(sealed)) {
+            throw new IllegalArgumentException("Selected Iceberg APPEND receipt differs from its original task");
+        }
+    }
+
+    @Override
     public CommittedWrite commit(ExecutionAnchor owner, CatalogDescriptor descriptor,
             ConnectorOutputTableHandle handle, WriteCommitEntry intent) {
         if (!sameOwner(owner, intent)) {
@@ -404,7 +432,14 @@ final class IcebergOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
                                 return format.verifyPublication(
                                         original, declaration, bound, request, members, resolved);
                             })));
-            if (cdc && emptyCdc(original)) {
+            if (!cdc && "INSERT".equals(intent.writeMode()) && emptyAppend(original)) {
+                authority.commitEmptyIssuedIcebergAppend(owner, plan, identity.metadataUri(),
+                        (entry, declaration, bound, uri) -> unchecked(sdk, format -> {
+                            requireIntent(entry, original);
+                            format.verifyEmptyAppend(original, declaration, bound);
+                            return null;
+                        }));
+            } else if (cdc && emptyCdc(original)) {
                 authority.commitEmptyIssuedIcebergCdc(owner, plan, identity.metadataUri(),
                         (entry, declaration, bound, uri) -> unchecked(sdk, format -> {
                             requireIntent(entry, original);
@@ -429,6 +464,12 @@ final class IcebergOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
         } catch (IOException failure) {
             throw new IllegalStateException("Original Iceberg durable publication is unconfirmed", failure);
         }
+    }
+
+    private static boolean emptyAppend(IcebergOriginalWriteIntent original) {
+        var fragments = original.fragments();
+        return !fragments.isEmpty() && fragments.stream().allMatch(
+                org.pangrova.protocol.catalog.IcebergEmptyAppendReceipt::isEnvelope);
     }
 
     private static boolean emptyCdc(IcebergOriginalWriteIntent original) {

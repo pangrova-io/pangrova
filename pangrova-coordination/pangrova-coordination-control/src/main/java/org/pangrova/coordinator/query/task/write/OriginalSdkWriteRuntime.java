@@ -38,6 +38,11 @@ public interface OriginalSdkWriteRuntime {
     OriginalSdkWritePlan prepare(ExecutionAnchor owner, String tenant, CatalogDescriptor catalog,
             ConnectorOutputTableHandle handle, WriteOutputBinding output);
 
+    /** A format may require an explicit receipt from every elected, completed originally issued write task. */
+    default void verifySelectedWriteReceipt(CatalogDescriptor catalog, String tenant, ConnectorOutputTableHandle handle,
+            org.pangrova.protocol.v2.TaskRequest original,
+            org.pangrova.protocol.rest.data.WriteResultDescriptor result) {}
+
     /** Publish only the original durable task receipts under the live fenced owner. */
     CommittedWrite commit(ExecutionAnchor owner, CatalogDescriptor catalog, ConnectorOutputTableHandle handle,
             WriteCommitEntry intent);

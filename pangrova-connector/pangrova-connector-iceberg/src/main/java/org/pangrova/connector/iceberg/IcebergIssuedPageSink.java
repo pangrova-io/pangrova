@@ -24,6 +24,7 @@ import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.enums.IcebergPublicationOperation;
 import org.pangrova.protocol.catalog.IcebergIssuedWrite;
+import org.pangrova.protocol.catalog.IcebergEmptyAppendReceipt;
 import org.pangrova.protocol.catalog.IcebergWorkerWriteReceipt;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
@@ -65,6 +66,7 @@ public final class IcebergIssuedPageSink implements ColumnarPageSink {
     private final IcebergReservedFileIO io;
     private final ColumnarPageSink delegate;
     private final IcebergPublicationOperation operation;
+    private final boolean originalPublication;
     private long rows;
     private byte[] finished;
     private boolean stopped;
@@ -158,7 +160,8 @@ public final class IcebergIssuedPageSink implements ColumnarPageSink {
                 case WHOLE_TABLE_OVERWRITE -> new IcebergOverwritePageSink(context, handle.baseSnapshotId(),
                         allocation.uri());
             };
-            return new IcebergIssuedPageSink(allocation, location, io, sink, operation);
+            return new IcebergIssuedPageSink(allocation, location, io, sink, operation,
+                    handle.requiresOriginalSdkPublication());
         } catch (RuntimeException | Error failure) {
             ResourceCloser.closeAll(failure, io::discardAbandonedDrafts, io::close);
             throw failure;
@@ -186,12 +189,14 @@ public final class IcebergIssuedPageSink implements ColumnarPageSink {
     }
 
     private IcebergIssuedPageSink(IcebergIssuedWrite allocation, ObjectLocation location,
-            IcebergReservedFileIO io, ColumnarPageSink delegate, IcebergPublicationOperation operation) {
+            IcebergReservedFileIO io, ColumnarPageSink delegate, IcebergPublicationOperation operation,
+            boolean originalPublication) {
         this.allocation = allocation;
         this.location = location;
         this.io = io;
         this.delegate = delegate;
         this.operation = operation;
+        this.originalPublication = originalPublication;
     }
 
     private void requireOpen() {
@@ -229,7 +234,8 @@ public final class IcebergIssuedPageSink implements ColumnarPageSink {
             if (!io.freeze().isEmpty()) {
                 throw new IllegalStateException("Empty issued Iceberg writer unexpectedly submitted an object");
             }
-            finished = new byte[0];
+            finished = originalPublication && operation == IcebergPublicationOperation.APPEND
+                    ? IcebergEmptyAppendReceipt.issued(allocation).encode() : new byte[0];
         } else {
             byte[] fragment = delegate.finishWithMetadata();
             var members = io.freeze();

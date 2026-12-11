@@ -67,6 +67,7 @@ final class NativeTaskWriteCompletion {
             return;
         }
         WriteResultDescriptor writeResult = report.writeResult();
+        verifySelectedOriginalReceipt(queryId, report, expected, writeResult);
         if (writeResult == null) {
             LOG.debug("event=write_task_no_commit_metadata queryId={} taskId={}",
                     queryId, report.taskId());
@@ -103,6 +104,22 @@ final class NativeTaskWriteCompletion {
         writeCommitTracker.addCommitFragment(queryId, commitMetadata);
         LOG.info("event=write_commit_metadata_collected queryId={} taskId={} metadataBytes={}",
                 queryId, report.taskId(), commitMetadata.length);
+    }
+
+    private void verifySelectedOriginalReceipt(String queryId, TaskStatusReport report,
+            org.pangrova.protocol.rest.task.SubmitTaskRequest expected, WriteResultDescriptor result) {
+        var state = writeCommitTracker.peekWriteState(queryId);
+        var runtime = originalSdkWrites;
+        if (state == null || runtime == null || !state.outputHandle().requiresOriginalSdkPublication()
+                || !"WRITE".equals(report.taskType())) return;
+        // Only this already elected attempt enters here, before the original stage is marked terminal.
+        var catalog = catalogRegistry.getCatalog(state.catalogName());
+        String tenant = state.session().getProperties().get("tenant_id");
+        if (catalog == null || tenant == null || !runtime.qualifies(catalog.getDescriptor(), tenant)) {
+            throw new IllegalStateException("Selected original SDK writer lost its admitted catalog role");
+        }
+        runtime.verifySelectedWriteReceipt(catalog.getDescriptor(), tenant, state.outputHandle(),
+                expected == null ? null : expected.taskRequest(), result);
     }
 
     /**

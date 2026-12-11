@@ -161,6 +161,13 @@ public final class IcebergSdkOriginalWriteFormat implements IcebergOriginalSdkWr
         return new WorkerResources(handle, new IcebergOutputHandleCodec().writeColumnNames(handle), resources);
     }
 
+    @Override public void verifyEmptyAppend(IcebergOriginalWriteIntent intent, SourceCatalogDeclaration declaration,
+            CatalogWriteObjectReservation.Plan plan) {
+        verifyPlan(intent, declaration, plan, null);
+        IcebergWriteFiles.requireEmptyAppend(intent,
+                IcebergReservedWritePlan.verifiedHandle(intent, declaration, plan));
+    }
+
     @Override public void verifyEmptyCdc(IcebergOriginalWriteIntent intent, SourceCatalogDeclaration declaration,
             CatalogWriteObjectReservation.Plan plan) {
         IcebergReservedWritePlan.verify(intent, declaration, plan, null);

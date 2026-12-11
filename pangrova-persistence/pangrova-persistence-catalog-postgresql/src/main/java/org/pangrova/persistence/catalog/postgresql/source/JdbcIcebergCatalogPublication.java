@@ -160,6 +160,21 @@ final class JdbcIcebergCatalogPublication {
         JdbcWriteCommitJournal.commitOriginalCdcNoChange(c, intent);
     }
 
+    /** Complete an explicit empty ordinary APPEND without transferring or publishing any provider object. */
+    static void commitEmptyAppend(Connection c, WriteCommitEntry intent, SourceCatalogDeclaration declaration,
+            CatalogWriteObjectReservation.Plan p, String baseUri) throws SQLException {
+        sameCatalog(c, declaration);
+        JdbcIcebergWorkerReceipts.requireEmptyAppend(c, intent, p);
+        if (intent.publication() != null || accepted(c, p.fingerprint()) != null) {
+            throw new IllegalStateException("Zero-row original APPEND cannot have a snapshot publication");
+        }
+        if (intent.state() == WriteCommitState.COMMITTED) return;
+        // The original input acquisition validates the committed CREATE seed or accepted positive parent,
+        // exact catalog pointer, original elected V156 receipts and journal state.
+        originalWrite(c, intent, declaration, p, baseUri);
+        JdbcWriteCommitJournal.commitOriginalAppendNoChange(c, intent);
+    }
+
     /** Original input acquisition before any candidate SDK write; no sealing or visible catalog mutation. */
     static WriteInput originalWrite(Connection c, WriteCommitEntry intent, SourceCatalogDeclaration declaration,
             CatalogWriteObjectReservation.Plan p, String baseUri) throws SQLException {

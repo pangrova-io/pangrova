@@ -83,6 +83,12 @@ public interface IcebergOriginalSdkWriteFormat {
         throw new UnsupportedOperationException("Original Iceberg CDC SDK role is not installed");
     }
 
+    /** Independently verify every explicit zero-row original APPEND receipt before its no-change decision. */
+    default void verifyEmptyAppend(IcebergOriginalWriteIntent intent, SourceCatalogDeclaration declaration,
+            CatalogWriteObjectReservation.Plan plan) {
+        throw new UnsupportedOperationException("Original Iceberg empty APPEND role is not installed");
+    }
+
     /** Independently confirm the original explicit empty SDK result before the existing no-change journal decision. */
     default void verifyEmptyCdc(IcebergOriginalWriteIntent intent, SourceCatalogDeclaration declaration,
             CatalogWriteObjectReservation.Plan plan) {
