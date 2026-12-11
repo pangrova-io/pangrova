@@ -662,7 +662,7 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
     public static void commitOriginalCdcNoChange(Connection connection, WriteCommitEntry intent) throws SQLException {
         if (connection.getAutoCommit() || intent.cdcSource() == null || intent.cdcSource().ranges().size() != 1
                 || intent.cdcSource().physicalSource().isEmpty() || intent.copyFile() != null
-                || !"MERGE".equals(intent.writeMode()) || intent.baseSnapshotId() <= 0) {
+                || !java.util.List.of("INSERT", "MERGE").contains(intent.writeMode()) || intent.baseSnapshotId() <= 0) {
             throw new IllegalArgumentException("Original empty CDC completion requires its exact fenced range");
         }
         try (var statement = connection.prepareStatement("""

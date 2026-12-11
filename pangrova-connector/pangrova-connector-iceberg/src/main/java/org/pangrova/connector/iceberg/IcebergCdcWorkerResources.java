@@ -61,8 +61,23 @@ final class IcebergCdcWorkerResources implements ConnectorPageSinkProvider {
         throw new UnsupportedOperationException("Original Iceberg CDC is a distinct row-kind sink");
     }
 
+    @Override public ConnectorPageSink createCdcAppendPageSink(ConnectorTransactionHandle transaction,
+            ConnectorSession current, ConnectorOutputTableHandle output) {
+        if (!original.allocation().appendOnly()) {
+            throw new UnsupportedOperationException("Original Iceberg mutation requires its ordered row-kind sink");
+        }
+        return openCdc(current, output);
+    }
+
     @Override public ConnectorCdcPageSink createCdcPageSink(ConnectorTransactionHandle transaction,
             ConnectorSession current, ConnectorOutputTableHandle output) {
+        if (original.allocation().appendOnly()) {
+            throw new UnsupportedOperationException("Original Iceberg INSERT CDC uses its single DATA sink");
+        }
+        return openCdc(current, output);
+    }
+
+    private IcebergCdcIssuedPageSink openCdc(ConnectorSession current, ConnectorOutputTableHandle output) {
         if (!session.equals(current) || !handle.equals(output) || !opened.compareAndSet(false, true)) {
             throw new IllegalArgumentException("Iceberg CDC sink differs from its one bound original task");
         }

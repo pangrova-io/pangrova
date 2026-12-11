@@ -83,8 +83,9 @@ public final class IcebergSdkOriginalWriteFormat implements IcebergOriginalSdkWr
         if (!codec.typeUrl().equals(wire.getTypeUrl()) || !codec.supportsDecodeVersion(wire.getCodecVersion())
                 || !ProtocolChecksums.sha256(wire.getPayload()).equals(wire.getPayloadChecksum())) return false;
         var handle = decodeCdc(wire);
-        return handle.requiresOriginalSdkPublication()
-                && IcebergOutputTableHandle.MODE_MERGE.equals(handle.writeMode());
+        var mode = IcebergCdcIssuedWrite.isAppendOnly(request.getCdcIngest())
+                ? IcebergOutputTableHandle.MODE_INSERT : IcebergOutputTableHandle.MODE_MERGE;
+        return handle.requiresOriginalSdkPublication() && mode.equals(handle.writeMode());
     }
 
     private static IcebergOutputTableHandle decodeCdc(SerializedConnectorOutputHandle wire) {
@@ -99,10 +100,11 @@ public final class IcebergSdkOriginalWriteFormat implements IcebergOriginalSdkWr
         var source = request.getCdcIngest();
         var binding = source.getWrite().getConnector();
         var handle = decodeCdc(binding.getOutputHandle());
+        boolean appendOnly = IcebergCdcIssuedWrite.isAppendOnly(source);
         if (source.getRangesCount() != 1 || source.getBaseSnapshotId() != handle.baseSnapshotId()
-                || source.getAllowedOperationsList().stream().noneMatch(op ->
+                || (!appendOnly && source.getAllowedOperationsList().stream().noneMatch(op ->
                         op == CdcWriteOperation.CDC_WRITE_OPERATION_DELETE
-                                || op == CdcWriteOperation.CDC_WRITE_OPERATION_UPDATE)
+                                || op == CdcWriteOperation.CDC_WRITE_OPERATION_UPDATE))
                 || org.apache.iceberg.PartitionSpecParser.fromJson(
                         org.pangrova.connector.iceberg.handle.IcebergTableHandleFactory.parseSchema(handle),
                         handle.partitionSpecJson()).isPartitioned()) {

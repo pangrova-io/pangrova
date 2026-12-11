@@ -15,7 +15,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 
-/** Original CDC logical fragment plus independent exact acknowledgements of its two fixed physical roles. */
+/** Original CDC logical fragment plus independent exact acknowledgements of its pre-issued physical roles. */
 @Internal
 public record IcebergCdcWorkerWriteReceipt(byte[] networkRequest, String allocationSha256,
         List<Output> outputs, byte[] sdkFragment) {
@@ -106,6 +106,12 @@ public record IcebergCdcWorkerWriteReceipt(byte[] networkRequest, String allocat
         var allocation = IcebergCdcIssuedWrite.forTask(original, request);
         requireAllocation(allocation);
         return allocation;
+    }
+
+    /** Exact public INSERT versus MERGE mode remains derived from the immutable original task source. */
+    public void requireOperation(String mode) {
+        String original = IcebergCdcIssuedWrite.isAppendOnly(task().getCdcIngest()) ? "INSERT" : "MERGE";
+        if (!original.equals(mode)) throw new IllegalArgumentException("Original CDC operation differs");
     }
 
     /** Original common CDC commit still verifies its checkpoint and ownership epoch independently. */

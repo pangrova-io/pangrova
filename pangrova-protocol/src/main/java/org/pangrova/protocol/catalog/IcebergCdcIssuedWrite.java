@@ -7,6 +7,7 @@ import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.CdcIngestBinding;
+import org.pangrova.protocol.v2.CdcWriteOperation;
 import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.v2.TaskRequest;
@@ -16,31 +17,43 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
 
-/** An original single-range SDK RowDelta task owns exactly DATA and POSITION_DELETE slots. */
+/** An original single-range SDK CDC task owns DATA only for INSERT or both original RowDelta roles. */
 @Internal
-public record IcebergCdcIssuedWrite(IcebergIssuedWrite original, String sourceIdentitySha256)
+public record IcebergCdcIssuedWrite(IcebergIssuedWrite original, String sourceIdentitySha256, boolean appendOnly)
         implements OriginalSdkWriteIssuance {
 
     public enum Slot { DATA, POSITION_DELETE }
+
+    public IcebergCdcIssuedWrite(IcebergIssuedWrite original, String sourceIdentitySha256) {
+        this(original, sourceIdentitySha256, false);
+    }
 
     public IcebergCdcIssuedWrite {
         Objects.requireNonNull(original);
         if (original.baseSnapshot() <= 0 || !Sha256Digests.isSha256Hex(sourceIdentitySha256)) {
             throw new IllegalArgumentException("Expected original accepted CDC parent and source identity");
         }
-        StorageObjectScope.object(URI.create(original.scope().tableRoot()).getScheme(),
-                original.scope().tableRoot(), deleteUri(original));
+        if (!appendOnly) {
+            StorageObjectScope.object(URI.create(original.scope().tableRoot()).getScheme(),
+                    original.scope().tableRoot(), deleteUri(original));
+        }
     }
 
-    /** Derive both immutable slots only after binding the exact original Worker request. */
+    /** Derive the exact immutable role set only after binding the original Worker request. */
     public static IcebergCdcIssuedWrite forTask(IcebergIssuedWrite original, TaskRequest task) {
         if (task.getTaskKind() != TaskKind.TASK_KIND_CDC_INGEST
                 || !original.matchesCanonicalSeal(CanonicalTaskAdmissionSeals.create(task).toByteArray())) {
             throw new IllegalArgumentException("Expected the original issued CDC task");
         }
-        var allocation = new IcebergCdcIssuedWrite(original, sourceDigest(task.getCdcIngest()));
+        var allocation = new IcebergCdcIssuedWrite(original, sourceDigest(task.getCdcIngest()),
+                isAppendOnly(task.getCdcIngest()));
         allocation.requireCdcSource(task.getCdcIngest());
         return allocation;
+    }
+
+    /** The existing INSERT-only source grammar, never inferred from whether the Worker emitted a delete. */
+    public static boolean isAppendOnly(CdcIngestBinding binding) {
+        return binding.getAllowedOperationsList().equals(List.of(CdcWriteOperation.CDC_WRITE_OPERATION_INSERT));
     }
 
     private static String sourceDigest(CdcIngestBinding binding) {
@@ -56,7 +69,7 @@ public record IcebergCdcIssuedWrite(IcebergIssuedWrite original, String sourceId
     @Override public TaskKind originalTaskKind() { return TaskKind.TASK_KIND_CDC_INGEST; }
 
     @Override public void requireCdcSource(CdcIngestBinding binding) {
-        if (binding.getRangesCount() != 1 || binding.hasRealtimeOutput()
+        if (binding.getRangesCount() != 1 || binding.hasRealtimeOutput() || appendOnly != isAppendOnly(binding)
                 || !binding.getTargetTableUuid().equals(original.tableUuid().toString())
                 || binding.getBaseSnapshotId() != original.baseSnapshot()
                 || !binding.getTenantId().equals(original.tenant())
@@ -73,7 +86,10 @@ public record IcebergCdcIssuedWrite(IcebergIssuedWrite original, String sourceId
     public String uri(Slot slot) {
         return switch (Objects.requireNonNull(slot)) {
             case DATA -> original.uri();
-            case POSITION_DELETE -> deleteUri(original);
+            case POSITION_DELETE -> {
+                if (appendOnly) throw new IllegalArgumentException("Original INSERT CDC has no delete slot");
+                yield deleteUri(original);
+            }
         };
     }
 
@@ -86,7 +102,9 @@ public record IcebergCdcIssuedWrite(IcebergIssuedWrite original, String sourceId
     @Override public CatalogObjectMembership.Scope scope() { return original.scope(); }
     @Override public String outputHandleSha256() { return original.outputHandleSha256(); }
     @Override public String uri() { return uri(Slot.DATA); }
-    @Override public List<String> uris() { return List.of(uri(Slot.DATA), uri(Slot.POSITION_DELETE)); }
+    @Override public List<String> uris() {
+        return appendOnly ? List.of(uri(Slot.DATA)) : List.of(uri(Slot.DATA), uri(Slot.POSITION_DELETE));
+    }
     @Override public String executionId() { return original.executionId(); }
     @Override public String taskId() { return original.taskId(); }
     @Override public String generation() { return original.generation(); }
@@ -97,10 +115,11 @@ public record IcebergCdcIssuedWrite(IcebergIssuedWrite original, String sourceId
 
     @Override public String allocationSha256() {
         var digest = Sha256Digests.sha256();
-        Sha256Digests.updateUtf8Frame(digest, "pangrova-iceberg-original-cdc-row-delta-slots-v1");
+        Sha256Digests.updateUtf8Frame(digest, appendOnly ? "pangrova-iceberg-original-cdc-insert-slot-v1"
+                : "pangrova-iceberg-original-cdc-row-delta-slots-v1");
         Sha256Digests.updateUtf8Frame(digest, original.allocationSha256());
         Sha256Digests.updateUtf8Frame(digest, sourceIdentitySha256);
-        for (Slot slot : Slot.values()) {
+        for (Slot slot : appendOnly ? List.of(Slot.DATA) : List.of(Slot.values())) {
             Sha256Digests.updateUtf8Frame(digest, slot.name());
             Sha256Digests.updateUtf8Frame(digest, uri(slot));
         }

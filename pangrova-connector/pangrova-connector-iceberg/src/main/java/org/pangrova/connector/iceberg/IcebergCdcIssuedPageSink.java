@@ -5,10 +5,14 @@ import org.apache.iceberg.Table;
 import org.pangrova.batch.api.page.Page;
 import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.connector.api.data.ConnectorCdcPageSink;
+import org.pangrova.connector.api.data.ConnectorPageSink;
 import org.pangrova.connector.api.enums.CdcRowKind;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata.Column;
 import org.pangrova.connector.iceberg.handle.IcebergOutputTableHandle;
 import org.pangrova.connector.iceberg.write.IcebergCdcPageSink;
+import org.pangrova.connector.iceberg.write.IcebergPageSink;
+import org.pangrova.connector.iceberg.write.IcebergWriteContext;
+import org.pangrova.connector.iceberg.handle.IcebergTableHandleFactory;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.IcebergCdcIssuedWrite;
@@ -27,7 +31,7 @@ final class IcebergCdcIssuedPageSink implements ConnectorCdcPageSink {
     private final Table table;
     private final IcebergOutputTableHandle handle;
     private final IcebergReservedFileIO io;
-    private final IcebergCdcPageSink delegate;
+    private final ConnectorPageSink delegate;
     private final ObjectLocation location;
     private final Map<String, CatalogObjectMembership.Receipt> parent;
     private byte[] finished;
@@ -44,14 +48,20 @@ final class IcebergCdcIssuedPageSink implements ConnectorCdcPageSink {
         this.io = io;
         this.location = location;
         this.parent = Map.copyOf(parent);
-        delegate = IcebergCdcPageSink.forIssued(table, handle, allocation, io::discardUnsubmittedDrafts);
+        delegate = allocation.appendOnly() ? new AppendDraft(table, handle, allocation.uri())
+                : IcebergCdcPageSink.forIssued(table, handle, allocation, io::discardUnsubmittedDrafts);
     }
 
-    @Override public List<Column> targetKeyColumns() { return delegate.targetKeyColumns(); }
+    @Override public List<Column> targetKeyColumns() {
+        return delegate instanceof ConnectorCdcPageSink mutation ? mutation.targetKeyColumns() : List.of();
+    }
 
     @Override public synchronized void appendRow(TypedRow row, CdcRowKind kind) {
         requireOpen();
-        delegate.appendRow(row, kind);
+        if (!(delegate instanceof ConnectorCdcPageSink mutation)) {
+            throw new UnsupportedOperationException("Original INSERT CDC uses its append page allocation");
+        }
+        mutation.appendRow(row, kind);
     }
 
     @Override public synchronized void appendPage(Page page) {
@@ -68,10 +78,7 @@ final class IcebergCdcIssuedPageSink implements ConnectorCdcPageSink {
         requireOpen();
         stopped = true;
         byte[] fragment = delegate.finishWithMetadata();
-        var files = IcebergFragmentParser.collectAllFragments(table, handle, List.of(fragment));
-        if (!IcebergFragmentParser.CDC_MERGE.equals(files.operation())) {
-            throw new IllegalStateException("Original CDC stage did not produce an actual row mutation fragment");
-        }
+        var files = IcebergFragmentParser.committedOriginalCdcFiles(table.spec(), handle, fragment);
         var all = io.freeze();
         if (!all.entrySet().containsAll(parent.entrySet())) {
             throw new IllegalStateException("Original Iceberg accepted member roster changed");
@@ -101,6 +108,42 @@ final class IcebergCdcIssuedPageSink implements ConnectorCdcPageSink {
                 receipt.version(), receipt.bytes());
         outputs.add(new IcebergCdcWorkerWriteReceipt.Output(slot,
                 new CatalogObjectMembership.ExactReceipt(uri, revision, receipt.sha256())));
+    }
+
+    /** Ordinary SDK INSERT writer is opened only on a real page, so empty completion has no physical output. */
+    private static final class AppendDraft implements ConnectorPageSink {
+        private final IcebergWriteContext context;
+        private final String uri;
+        private IcebergPageSink writer;
+
+        AppendDraft(Table table, IcebergOutputTableHandle handle, String uri) {
+            context = new IcebergWriteContext(table, IcebergTableHandleFactory.parseSchema(handle),
+                    handle.schemaName(), handle.tableName());
+            this.uri = uri;
+        }
+
+        @Override public void appendPage(Page page) {
+            if (page.rows().isEmpty()) return;
+            if (writer == null) writer = new IcebergPageSink(context, uri);
+            writer.appendPage(page);
+        }
+
+        @Override public byte[] finishWithMetadata() {
+            String data = "[]";
+            if (writer != null) {
+                byte[] raw = writer.finishWithMetadata();
+                if (raw.length == 0 || raw[0] != '[') {
+                    throw new IllegalStateException("Original INSERT CDC lost its SDK DATA descriptor");
+                }
+                data = new String(raw, java.nio.charset.StandardCharsets.UTF_8);
+            }
+            return ("{\"operation\":\"CDC_INSERT\",\"dataFiles\":" + data + "}")
+                    .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        }
+
+        @Override public void abort() { if (writer != null) writer.abort(); }
+
+        @Override public void close() { if (writer != null) writer.close(); }
     }
 
     @Override public synchronized void abort() {

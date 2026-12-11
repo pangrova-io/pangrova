@@ -55,12 +55,14 @@ final class IcebergCdcWriteFiles {
     private static IcebergCdcWorkerWriteReceipt receipt(IcebergOriginalWriteIntent intent,
             IcebergOutputTableHandle handle) {
         if (intent.cdcSource() == null || intent.cdcSource().ranges().size() != 1 || intent.copyFile() != null
-                || !handle.requiresOriginalSdkPublication() || !"MERGE".equals(handle.writeMode())
+                || !handle.requiresOriginalSdkPublication()
+                || !List.of("INSERT", "MERGE").contains(handle.writeMode())
                 || !intent.writeMode().equals(handle.writeMode()) || intent.fragments().size() != 1) {
             throw new IllegalArgumentException("Expected one original Iceberg CDC range winner");
         }
         var receipt = IcebergCdcWorkerWriteReceipt.decode(intent.fragments().get(0));
         receipt.requireSource(intent.cdcSource(), intent.writeOutputBinding());
+        receipt.requireOperation(intent.writeMode());
         return receipt;
     }
 
@@ -117,6 +119,10 @@ final class IcebergCdcWriteFiles {
 
     static void commit(Table table, IcebergOutputTableHandle handle, Mutation mutation,
             org.pangrova.connector.api.commit.DistributedWriteCommitContext context) {
+        if (IcebergOutputTableHandle.MODE_INSERT.equals(handle.writeMode())) {
+            IcebergWriteCommitter.appendFiles(table, handle, mutation.data(), context);
+            return;
+        }
         var delta = table.newRowDelta().validateFromSnapshot(handle.baseSnapshotId())
                 .validateDataFilesExist(mutation.referenced()).validateDeletedFiles()
                 .validateNoConflictingDataFiles().validateNoConflictingDeleteFiles();

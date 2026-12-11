@@ -124,7 +124,7 @@ public final class IcebergReservedWritePlan {
                     && !"OVERWRITE".equals(handle.writeMode()) && !"MERGE".equals(handle.writeMode()))) {
             throw new IllegalArgumentException("Reserved Iceberg write differs from its original v2 table handle");
         }
-        if ("MERGE".equals(handle.writeMode())) {
+        if (intent.cdcSource() != null || "MERGE".equals(handle.writeMode())) {
             requireCdc(intent, handle);
         } else if (!"DELETE".equals(handle.writeMode())) {
             requireExactOperation(handle);
@@ -133,6 +133,7 @@ public final class IcebergReservedWritePlan {
 
     private static void requireCdc(IcebergOriginalWriteIntent intent, IcebergOutputTableHandle handle) {
         if (intent.cdcSource() == null || intent.cdcSource().ranges().size() != 1
+                || !java.util.List.of("INSERT", "MERGE").contains(handle.writeMode())
                 || !handle.requiresOriginalSdkPublication() || handle.baseSnapshotId() <= 0
                 || org.apache.iceberg.PartitionSpecParser.fromJson(IcebergTableHandleFactory.parseSchema(handle),
                         handle.partitionSpecJson()).isPartitioned()) {

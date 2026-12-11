@@ -14,7 +14,7 @@ import java.util.List;
 import java.util.UUID;
 import java.util.function.Consumer;
 
-/** Sole original CDC range winner, adopting only its actual two pre-issued, independently verified slots. */
+/** Sole original CDC range winner, adopting only its actual pre-issued and independently verified roles. */
 final class JdbcIcebergCdcWorkerReceipts {
     private JdbcIcebergCdcWorkerReceipts() {}
 
@@ -61,7 +61,7 @@ final class JdbcIcebergCdcWorkerReceipts {
     private static Worker original(Connection c, WriteCommitEntry intent, CatalogWriteObjectReservation.Plan plan)
             throws SQLException {
         if (intent.copyFile() != null || intent.cdcSource() == null || intent.cdcSource().ranges().size() != 1
-                || !"MERGE".equals(intent.writeMode()) || intent.baseSnapshotId() <= 0
+                || !List.of("INSERT", "MERGE").contains(intent.writeMode()) || intent.baseSnapshotId() <= 0
                 || intent.fragments().size() != 1) {
             throw new IllegalArgumentException("Expected exactly one original Iceberg RowDelta range winner");
         }
@@ -75,6 +75,7 @@ final class JdbcIcebergCdcWorkerReceipts {
         }
         var receipt = IcebergCdcWorkerWriteReceipt.decode(fragments.get(0));
         receipt.requireSource(intent.cdcSource(), intent.writeOutputBinding());
+        receipt.requireOperation(intent.writeMode());
         var allocation = receipt.restoreAllocation(plan,
                 IcebergIssuedWrite.originalOutputHandleSha256(intent.writeOutputBinding()));
         if (!intent.queryId().equals(allocation.executionId()) || !allocation.matchesOriginalOwner(intent.ownerId(),

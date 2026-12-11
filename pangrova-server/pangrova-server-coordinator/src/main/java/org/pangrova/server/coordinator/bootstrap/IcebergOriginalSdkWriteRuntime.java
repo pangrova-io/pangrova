@@ -108,7 +108,7 @@ final class IcebergOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
 
     boolean canPublishCdc(String catalog, String tenant, ConnectorOutputTableHandle handle) {
         return deployment.cdcQualified() && handle.requiresOriginalSdkPublication()
-                && "MERGE".equals(handle.writeMode())
+                && java.util.List.of("INSERT", "MERGE").contains(handle.writeMode())
                 && catalogs.apply(catalog).filter(descriptor -> qualifies(descriptor, tenant)).isPresent();
     }
 
@@ -172,8 +172,9 @@ final class IcebergOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
                 || intent.cdcSource().ranges().size() != 1 || intent.cdcSource().physicalSource().isEmpty()) {
             return false;
         }
-        org.pangrova.protocol.catalog.IcebergCdcWorkerWriteReceipt.decode(intent.fragments().get(0))
-                .requireSource(intent.cdcSource(), intent.writeOutputBinding());
+        var receipt = org.pangrova.protocol.catalog.IcebergCdcWorkerWriteReceipt.decode(intent.fragments().get(0));
+        receipt.requireSource(intent.cdcSource(), intent.writeOutputBinding());
+        receipt.requireOperation(intent.writeMode());
         return true;
     }
 
