@@ -124,6 +124,58 @@ class CdcRangeIngestorTest {
     }
 
     @Test
+    void realtimeStageConsumesTheSameBoundSourceAndReturnsOnlyTypedStageReceipts() throws java.io.IOException {
+        var reader = new BatchReader(List.of(List.of(record("orders", 0, 10), record("orders", 1, 20)),
+                List.of(record("orders", 0, 13), record("orders", 1, 21))));
+        var imageType = new org.pangrova.types.DeclaredType(
+                org.pangrova.types.primitive.VarcharType.UNBOUNDED.getTypeSignature(), false, List.of());
+        var declaration = new org.pangrova.types.DeclaredType(new org.pangrova.types.TypeSignature("ROW", List.of(
+                org.pangrova.types.TypeSignature.TypeParameter.ofNamedType("payload", imageType.signature()))),
+                true, List.of(imageType));
+        var converter = new CdcRecordConverter() {
+            @Override public String formatId() { return CONVERTER.formatId(); }
+            @Override public CdcDecodedRecord decode(SourceRecord source) { return CONVERTER.decode(source); }
+            @Override public Optional<org.pangrova.streaming.api.cdc.CdcSourceImageSchema> observeImageSchema(
+                    SourceRecord source) {
+                String digest = org.pangrova.common.crypto.Sha256Digests.sha256Hex(source.value());
+                var pair = new org.pangrova.streaming.api.cdc.CdcSourceImageSchema.Images(declaration, declaration);
+                return Optional.of(new org.pangrova.streaming.api.cdc.CdcSourceImageSchema(digest, digest, List.of(pair)));
+            }
+        };
+        List<org.pangrova.connector.api.data.RealtimeCdcEventStage.Batch> staged = new ArrayList<>();
+        var eventStage = new org.pangrova.connector.api.data.RealtimeCdcEventStage() {
+            @Override public byte[] stage(Batch batch) {
+                staged.add(batch);
+                return new byte[]{(byte) staged.size()};
+            }
+            @Override public byte[] empty() { return new byte[]{0}; }
+            @Override public void close() {}
+        };
+        try (var allocator = new org.apache.arrow.memory.RootAllocator(8L * 1024 * 1024)) {
+            var writer = RealtimeCdcStageWriter.bind(spec(), allocator, eventStage);
+            var ingested = new CdcRangeIngestor(spec(), reader, converter, writer, () -> false).ingest();
+            assertThat(ingested.decodedEnvelopeCount()).isEqualTo(4);
+            assertThat(staged).extracting(batch -> batch.partition()).containsExactly(0, 1);
+            assertThat(staged).extracting(batch -> batch.rows()).containsExactly(2, 2);
+            assertThat(ingested.commitFragments()).containsExactly(new byte[]{1}, new byte[]{2});
+            assertThat(reader.commits).isZero();
+            for (var batch : staged) {
+                var data = batch.ipc();
+                byte[] bytes = new byte[data.remaining()];
+                data.get(bytes);
+                assertThat(batch.sha256()).isEqualTo(org.pangrova.common.crypto.Sha256Digests.sha256Hex(bytes));
+                try (var ipc = new org.apache.arrow.vector.ipc.ArrowStreamReader(
+                        new java.io.ByteArrayInputStream(bytes), allocator)) {
+                    assertThat(ipc.loadNextBatch()).isTrue();
+                    assertThat(ipc.getVectorSchemaRoot().getRowCount()).isEqualTo(2);
+                    assertThat(ipc.loadNextBatch()).isFalse();
+                }
+            }
+            assertThat(allocator.getAllocatedMemory()).isZero();
+        }
+    }
+
+    @Test
     void privatePositionedOrderedRangeKeepsOneOriginalTypedReceipt() {
         var reader = new BatchReader(List.of(List.of(record("orders", 0, 10)),
                 List.of(record("orders", 0, 11))));

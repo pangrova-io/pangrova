@@ -42,6 +42,28 @@ class CdcWriteAuthorityTest {
     }
 
     @Test
+    void explicitEventTableModeRemainsDistinctFromBusinessMutation() {
+        var ordinary = state("UPDATE,DELETE");
+        var events = ordinary.toBuilder().streamProperties(Map.of(CdcWriteAuthority.PRIVILEGES_PROPERTY,
+                "UPDATE,DELETE", StreamState.TARGET_KIND_PROPERTY, "EVENT_TABLE")).build();
+        assertThat(ordinary.targetKind()).isEqualTo(org.pangrova.streaming.api.enums.CdcTargetKind.BUSINESS_ROWS);
+        assertThat(events.targetKind()).isEqualTo(org.pangrova.streaming.api.enums.CdcTargetKind.EVENT_TABLE);
+        assertThat(CdcWriteAuthority.privileges(events)).containsExactlyInAnyOrder(Privilege.UPDATE, Privilege.DELETE);
+        var mode = new org.pangrova.coordinator.query.task.write.WriteAllocationIntent(
+                org.pangrova.connector.api.metadata.RealtimeCdcOutputHandle.MODE, Map.of());
+        org.pangrova.connector.api.metadata.RealtimeCdcOutputHandle handle = new EventHandle();
+        var binding = org.pangrova.protocol.v2.WriteOutputBinding.newBuilder()
+                .setConnector(org.pangrova.protocol.v2.ConnectorWriteBinding.getDefaultInstance()).build();
+        var receipt = new org.pangrova.connector.api.commit.WriteAuthorizationReceipt(new byte[]{1},
+                new org.pangrova.connector.api.commit.WriteDeclarationSnapshot(
+                        new org.pangrova.connector.api.metadata.table.QualifiedTableName("catalog", "schema", "target"),
+                        "0".repeat(64), "0".repeat(64), false));
+        var plan = new CdcWriteAuthority.CdcWritePlan(handle, binding, receipt, mode);
+        assertThat(plan.outputHandle().writeMode()).isEqualTo(mode.sqlWriteMode());
+        assertThat(plan.writeBinding()).isEqualTo(binding);
+    }
+
+    @Test
     void registeredPlanCarriesTheExactCdcSourceCommitIdentity() {
         var tracker = new org.pangrova.coordinator.query.task.write.NativeWriteCommitTracker();
         var source = new CdcSourceCommitIdentity("stream", "epoch",
@@ -64,6 +86,8 @@ class CdcWriteAuthorityTest {
 
         assertThat(tracker.peekWriteState("q-cdc").cdcSource()).isEqualTo(source);
     }
+
+    private static final class EventHandle implements org.pangrova.connector.api.metadata.RealtimeCdcOutputHandle { }
 
     private static final class Handle
             implements org.pangrova.connector.api.metadata.ConnectorOutputTableHandle { }

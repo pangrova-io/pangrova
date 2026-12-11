@@ -108,7 +108,12 @@ public final class DefaultWriteCommitReconciler implements WriteCommitReconciler
         ConnectorOutputTableHandle handle = null;
         try {
             metadata = catalog.getMetadata(session);
-            if (entry.cdcSource() != null && !"INSERT".equals(entry.writeMode())
+            boolean realtime = org.pangrova.connector.api.metadata.RealtimeCdcOutputHandle.MODE
+                    .equals(entry.writeMode());
+            if (realtime && entry.cdcSource() == null) {
+                throw new IllegalArgumentException("Realtime event publication has no original CDC source");
+            }
+            if (!realtime && entry.cdcSource() != null && !"INSERT".equals(entry.writeMode())
                     && !metadata.supportsCdcMutations()) {
                 LOG.error("event=write_commit_reconcile queryId={} table={} outcome=QUARANTINED "
                         + "reason=cdc_mutation_sink_unavailable", entry.queryId(), table);
@@ -119,8 +124,13 @@ public final class DefaultWriteCommitReconciler implements WriteCommitReconciler
                 confirmRecordedCopyPublication(metadata, session, handle, entry, recorded.orElseThrow());
                 return WriteRecoveryOutcome.COMMITTED;
             }
-            RequiredWritePublication.commit(journal, metadata, session, handle, entry, claimedToken,
-                    journal.requiresPublication(entry));
+            if (realtime) {
+                org.pangrova.coordinator.streaming.RealtimeCdcPublication.publish(
+                        journal, metadata, session, handle, entry, claimedToken);
+            } else {
+                RequiredWritePublication.commit(journal, metadata, session, handle, entry, claimedToken,
+                        journal.requiresPublication(entry));
+            }
             if (entry.copyFile() != null) {
                 if (!(metadata instanceof CopyFilePublicationMetadata copyMetadata)) {
                     throw new IllegalStateException("COPY target connector cannot prove snapshot publication");

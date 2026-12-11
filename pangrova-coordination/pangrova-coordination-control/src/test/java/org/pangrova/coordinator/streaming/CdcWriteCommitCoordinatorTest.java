@@ -1,7 +1,6 @@
 package org.pangrova.coordinator.streaming;
 
 import org.junit.jupiter.api.Test;
-import org.pangrova.connector.api.commit.WriteAuthorizationReceipt;
 import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
@@ -10,10 +9,15 @@ import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.persistence.query.api.commit.WriteCommitFingerprint;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal;
+import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
+import org.pangrova.security.api.enums.AuthorizedReadMode;
+import org.pangrova.security.api.enums.Privilege;
+import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -124,10 +128,22 @@ class CdcWriteCommitCoordinatorTest {
     }
 
     private static WriteCommitEntry intent(CdcSourceCommitIdentity source, boolean generated) {
-        var receipt = new WriteAuthorizationReceipt(new byte[]{1},
-                new WriteDeclarationSnapshot(
-                        new QualifiedTableName("catalog", "schema", "target"),
-                        "0".repeat(64), "0".repeat(64), generated));
+        var declaration = new WriteDeclarationSnapshot(new QualifiedTableName("catalog", "schema", "target"),
+                "0".repeat(64), "0".repeat(64), generated);
+        var permission = new DeferredAuthorizationScope.TablePermission(declaration.table(), Set.of(),
+                Privilege.INSERT, AuthorizedReadMode.NONE, DeferredAuthorizationScope.PolicySnapshot.empty());
+        List<DeferredAuthorizationScope.TablePermission> permissions = new ArrayList<>(List.of(permission));
+        List<DeferredAuthorizationScope.ModelSnapshot> models = new ArrayList<>();
+        if (generated) {
+            permissions.add(new DeferredAuthorizationScope.TablePermission(declaration.table(), Set.of("source_payload"),
+                    Privilege.SELECT, AuthorizedReadMode.SECURITY_TRANSFORMED,
+                    new DeferredAuthorizationScope.PolicySnapshot(Optional.empty(),
+                            java.util.Map.of("source_payload", Optional.empty()))));
+            models.add(new DeferredAuthorizationScope.ModelSnapshot("fixture-model", "fixture-incarnation", 1,
+                    "fixture-version", "1".repeat(64)));
+        }
+        var receipt = DeferredAuthorizationScopeCodec.encodeWriteReceipt(new DeferredAuthorizationScope(
+                permissions, Optional.of(new DeferredAuthorizationScope.DefinitionSnapshot(declaration, models))));
         String fingerprint = WriteCommitFingerprint.compute(
                 new WriteCommitFingerprint.Intent("q-cdc", "tenant-a", "catalog",
                         "schema.target", "INSERT", 42L, new byte[]{2}, "alice",

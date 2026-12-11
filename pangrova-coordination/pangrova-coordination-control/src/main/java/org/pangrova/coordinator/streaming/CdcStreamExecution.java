@@ -118,9 +118,12 @@ public final class CdcStreamExecution {
         plan.sourceIdentity(stream); // Verify the exact original stream before dispatch.
         List<byte[]> fragments = new ArrayList<>();
         var eventTimes = new ArrayList<RangeEvidence>();
-        int window = "INSERT".equals(writePlan.allocationIntent().sqlWriteMode())
-                && "INSERT".equals(writePlan.outputHandle().writeMode())
-                && !writePlan.outputHandle().requiresSingleCdcRange() ? MAX_IN_FLIGHT_APPEND_TASKS : 1;
+        boolean append = "INSERT".equals(writePlan.allocationIntent().sqlWriteMode())
+                && "INSERT".equals(writePlan.outputHandle().writeMode());
+        boolean events = writePlan.outputHandle()
+                instanceof org.pangrova.connector.api.metadata.RealtimeCdcOutputHandle;
+        int window = (append || events) && !writePlan.outputHandle().requiresSingleCdcRange()
+                ? MAX_IN_FLIGHT_APPEND_TASKS : 1;
         List<CdcPreparedExecution.JoinedTask> joinedTasks = new ArrayList<>();
         stageTasks(plan.tasks(), window, fragments, eventTimes, joinedTasks);
         String executionId = plan.tasks().get(0).getAttempt().getQueryOrJobId();

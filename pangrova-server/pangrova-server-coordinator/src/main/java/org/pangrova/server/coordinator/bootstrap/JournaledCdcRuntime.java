@@ -389,6 +389,9 @@ final class JournaledCdcRuntime implements AutoCloseable {
             CdcSourceReader reader, Map<TopicPartitionOffset, Long> starts,
             CdcTaskPlanner.SourceOffsets observed, BatchOwner owner) {
         ExecutionAnchor anchor = owner.anchor();
+        if (local != null && state.targetKind() == org.pangrova.streaming.api.enums.CdcTargetKind.EVENT_TABLE) {
+            throw new UnsupportedOperationException("Realtime event tables require the admitted Native Worker runtime");
+        }
         CdcWriteAuthority.CdcWritePlan writePlan = CdcWriteAuthority.allocate(
                 state, catalog, session, authorityResolver);
         String targetTableUuid = writePlan.outputHandle().tableIdentity()
@@ -429,10 +432,15 @@ final class JournaledCdcRuntime implements AutoCloseable {
         if (plan.tasks().isEmpty()) return false;
         var publisher = (CdcWriteCommitCoordinator.Publisher) intent -> {
             requireCurrentOwner(state, owner);
-            var context = metadata.requiresPublicationClaim()
-                    ? journal.publicationContext(intent, anchor.fencingToken())
-                    : intent.commitContext();
-            metadata.finishDistributedWrite(session, writePlan.outputHandle(), intent.fragments(), context);
+            if (writePlan.outputHandle() instanceof org.pangrova.connector.api.metadata.RealtimeCdcOutputHandle) {
+                org.pangrova.coordinator.streaming.RealtimeCdcPublication.publish(
+                        journal, metadata, session, writePlan.outputHandle(), intent, anchor.fencingToken());
+            } else {
+                var context = metadata.requiresPublicationClaim()
+                        ? journal.publicationContext(intent, anchor.fencingToken())
+                        : intent.commitContext();
+                metadata.finishDistributedWrite(session, writePlan.outputHandle(), intent.fragments(), context);
+            }
         };
         var acknowledger = (CdcWriteCommitCoordinator.OffsetAcker) (actualSource, fingerprint) -> {
             requireMaintenanceTerm(state, owner.maintenanceEpoch());

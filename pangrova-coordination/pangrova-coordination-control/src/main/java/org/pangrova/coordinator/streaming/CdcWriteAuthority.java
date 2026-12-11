@@ -4,6 +4,8 @@ import org.pangrova.connector.api.commit.WriteAuthorizationReceipt;
 import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
+import org.pangrova.connector.api.metadata.RealtimeCdcOutputHandle;
+import org.pangrova.connector.api.metadata.RealtimeCdcWriteMetadata;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.coordinator.metadata.ConnectorWriteBindingFactory;
@@ -18,6 +20,7 @@ import org.pangrova.query.api.write.WriteAuthorityResolver;
 import org.pangrova.security.api.enums.Privilege;
 import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.streaming.api.checkpoint.StreamState;
+import org.pangrova.streaming.api.enums.CdcTargetKind;
 
 import java.util.EnumSet;
 import java.util.List;
@@ -90,18 +93,30 @@ public final class CdcWriteAuthority {
         WriteDeclarationSnapshot declaration = WriteDeclarationSnapshot.capture(
                 table, tableMetadata, definitions.toByteArray(),
                 definitions.getDefinitionsCount() != 0);
+        boolean realtime = state.targetKind() == CdcTargetKind.EVENT_TABLE;
         boolean appendOnly = actions.equals(Set.of(Privilege.INSERT));
-        if (!appendOnly && !metadata.supportsCdcMutations()) {
+        RealtimeCdcWriteMetadata eventMetadata = null;
+        if (realtime) {
+            if (declaration.hasGeneratedColumns() || !(metadata instanceof RealtimeCdcWriteMetadata events)
+                    || !events.supportsRealtimeCdcEvents(session, tableHandle)) {
+                throw new UnsupportedOperationException("Connector has no qualified realtime event-table writer");
+            }
+            eventMetadata = events;
+        } else if (!appendOnly && !metadata.supportsCdcMutations()) {
             throw new UnsupportedOperationException("Connector does not support atomic CDC UPDATE/DELETE");
         }
-        String writeMode = appendOnly ? "INSERT" : "MERGE";
+        String writeMode = realtime ? RealtimeCdcOutputHandle.MODE : appendOnly ? "INSERT" : "MERGE";
+        // Every source operation remains explicitly admitted; an event-table sink additionally
+        // writes immutable rows and must possess the actual target INSERT privilege.
+        Set<Privilege> required = EnumSet.copyOf(actions);
+        if (realtime) required.add(Privilege.INSERT);
         WriteAuthorizationReceipt receipt = WriteAuthorityAdmission.resolve(
-                new WriteAuthorityRequest(table, session, writeMode, List.of(), actions,
-                        declaration, false),
-                definitions, resolver);
-        ConnectorOutputTableHandle outputHandle = appendOnly
-                ? metadata.beginInsert(session, tableHandle)
-                : metadata.beginCdcMerge(session, tableHandle);
+                new WriteAuthorityRequest(table, session, writeMode, List.of(), required,
+                        declaration, false), definitions, resolver);
+        ConnectorOutputTableHandle outputHandle = realtime
+                ? eventMetadata.beginRealtimeCdcEvents(session, tableHandle)
+                : appendOnly ? metadata.beginInsert(session, tableHandle)
+                        : metadata.beginCdcMerge(session, tableHandle);
         WriteOutputBinding binding = ConnectorWriteBindingFactory.create(
                 catalogHandle, outputHandle);
         return new CdcWritePlan(outputHandle, binding, receipt,
@@ -119,6 +134,13 @@ public final class CdcWriteAuthority {
             Objects.requireNonNull(writeBinding, "writeBinding");
             Objects.requireNonNull(authorizationReceipt, "authorizationReceipt");
             Objects.requireNonNull(allocationIntent, "allocationIntent");
+            boolean realtime = outputHandle instanceof RealtimeCdcOutputHandle;
+            if (realtime != RealtimeCdcOutputHandle.MODE.equals(allocationIntent.sqlWriteMode())
+                    || (realtime && (!writeBinding.hasConnector() || !RealtimeCdcOutputHandle.MODE.equals(
+                            outputHandle.writeMode()) || outputHandle.nativeWriteAllocation().isPresent()
+                            || outputHandle.nativePhysicalWriteAllocation().isPresent()))) {
+                throw new IllegalArgumentException("Event-table sink requires its original distinct connector binding");
+            }
         }
 
         /** Registers the exact allocated write context and its CDC source identity. */
