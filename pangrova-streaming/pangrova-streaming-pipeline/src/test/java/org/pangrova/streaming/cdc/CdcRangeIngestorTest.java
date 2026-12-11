@@ -84,6 +84,105 @@ class CdcRangeIngestorTest {
     }
 
     @Test
+    void privatePositionedStagingRetainsCompleteRecordPositionsAcrossPolls() {
+        var reader = new BatchReader(List.of(
+                List.of(record("orders", 0, 10), record("orders", 1, 20)),
+                List.of(record("orders", 0, 13), record("orders", 1, 21))));
+        List<CdcPositionedRecord> positioned = new ArrayList<>();
+        PositionedCdcRangeWriter writer = records -> {
+            positioned.addAll(records);
+            return List.of(new byte[]{1});
+        };
+        var result = new CdcRangeIngestor(spec(), reader, multiChangeConverter(),
+                writer, () -> false).ingest();
+
+        assertThat(positioned).extracting(CdcPositionedRecord::source).containsOnly(SOURCE);
+        assertThat(positioned).extracting(CdcPositionedRecord::topic).containsOnly("orders");
+        assertThat(positioned).extracting(CdcPositionedRecord::partition).containsExactly(0, 1, 0, 1);
+        assertThat(positioned).extracting(CdcPositionedRecord::offset).containsExactly(10L, 20L, 13L, 21L);
+        assertThat(positioned.get(0).envelopes()).extracting(row -> row.after().getString("payload"))
+                .containsExactly("10-first", "10-second");
+        assertThat(positioned.stream().flatMap(record -> record.envelopes().stream()).toList())
+                .extracting(row -> row.after().getString("payload"))
+                .containsExactly("10-first", "10-second", "20-first", "20-second",
+                        "13-first", "13-second", "21-first", "21-second");
+        assertThat(result.consumedRecordCount()).isEqualTo(4);
+        assertThat(result.decodedEnvelopeCount()).isEqualTo(8);
+        assertThat(reader.commits).isZero();
+    }
+
+    @Test
+    void privatePositionedOrderedRangeKeepsOneOriginalTypedReceipt() {
+        var reader = new BatchReader(List.of(List.of(record("orders", 0, 10)),
+                List.of(record("orders", 0, 11))));
+        List<CdcPositionedRecord> staged = new ArrayList<>();
+        var finished = new AtomicBoolean();
+        var closed = new AtomicBoolean();
+        PositionedCdcRangeWriter writer = new PositionedCdcRangeWriter() {
+            @Override
+            public List<byte[]> writePositionedBatch(List<CdcPositionedRecord> records) {
+                throw new AssertionError("Ordered range must use one original staging session");
+            }
+
+            @Override
+            public boolean requiresSingleRange() {
+                return true;
+            }
+
+            @Override
+            public Optional<OrderedRange> openOrderedRange() {
+                return Optional.of(new PositionedOrderedRange() {
+                    @Override
+                    public void appendPositioned(List<CdcPositionedRecord> records) {
+                        staged.addAll(records);
+                    }
+
+                    @Override
+                    public List<byte[]> finish() {
+                        finished.set(true);
+                        return List.of(new byte[]{1});
+                    }
+
+                    @Override
+                    public void close() {
+                        closed.set(true);
+                    }
+                });
+            }
+        };
+        var result = new CdcRangeIngestor(orderedSpec(), reader, multiChangeConverter(),
+                writer, () -> false).ingest();
+
+        assertThat(staged).extracting(CdcPositionedRecord::offset).containsExactly(10L, 11L);
+        assertThat(staged).allSatisfy(record -> assertThat(record.envelopes()).hasSize(2));
+        assertThat(result.commitFragments()).containsExactly(new byte[]{1});
+        assertThat(result.decodedEnvelopeCount()).isEqualTo(4);
+        assertThat(finished).isTrue();
+        assertThat(closed).isTrue();
+        assertThat(reader.commits).isZero();
+    }
+
+    private static CdcRecordConverter multiChangeConverter() {
+        return new CdcRecordConverter() {
+            @Override
+            public String formatId() {
+                return CONVERTER.formatId();
+            }
+
+            @Override
+            public CdcDecodedRecord decode(SourceRecord record) {
+                return CdcDecodedRecord.data(List.of(change(record, "first"), change(record, "second")));
+            }
+        };
+    }
+
+    private static CdcEnvelope change(SourceRecord record, String ordinal) {
+        return new CdcEnvelope(CdcOperation.INSERT, "target", null,
+                CdcRow.of(Map.of("payload", record.offset() + "-" + ordinal)),
+                Optional.of(Instant.EPOCH), 0, Map.of());
+    }
+
+    @Test
     void explicitAppendCoalescesShortPollsOnlyWithinTheOriginalRecordBudget() {
         var reader = new BatchReader(List.of(List.of(record("orders", 0, 10)),
                 List.of(record("orders", 0, 11)), List.of(record("orders", 0, 12)),

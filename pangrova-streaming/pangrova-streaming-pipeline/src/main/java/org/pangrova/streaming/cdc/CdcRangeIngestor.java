@@ -303,7 +303,10 @@ public final class CdcRangeIngestor {
         private final boolean ordered;
         private final boolean coalesce;
         private final Optional<CdcRangeBatchWriter.OrderedRange> orderedWriter;
-        private final List<CdcEnvelope> pending = new ArrayList<>();
+        private final boolean positioned;
+        private final List<CdcPositionedRecord> pendingRecordsWithPositions = new ArrayList<>();
+        private final List<CdcEnvelope> pendingEnvelopes = new ArrayList<>();
+        private int pendingRows;
         private final List<byte[]> fragments = new ArrayList<>();
         private long pendingPayloadBytes;
         private int pendingRecords;
@@ -315,6 +318,9 @@ public final class CdcRangeIngestor {
             this.ordered = ordered;
             this.coalesce = !ordered && writer.coalescesShortPolls();
             this.orderedWriter = ordered ? writer.openOrderedRange() : Optional.empty();
+            this.positioned = orderedWriter.isPresent()
+                    ? orderedWriter.orElseThrow() instanceof PositionedCdcRangeWriter.PositionedOrderedRange
+                    : writer instanceof PositionedCdcRangeWriter;
         }
 
         private void accept(SourceRecord record, Cursor cursor) {
@@ -338,13 +344,21 @@ public final class CdcRangeIngestor {
             if (changes.size() > MAX_DECODED_ROWS_PER_BATCH) {
                 throw new IllegalArgumentException("CDC source record exceeds its decoded row limit");
             }
-            if ((ordered ? orderedRows : pending.size()) + changes.size() > MAX_DECODED_ROWS_PER_BATCH) {
+            if ((ordered ? orderedRows : pendingRows) + changes.size() > MAX_DECODED_ROWS_PER_BATCH) {
                 if (ordered) {
                     throw new IllegalArgumentException("CDC ordered range exceeds its decoded row limit");
                 }
                 flush();
             }
-            pending.addAll(changes);
+            if (!changes.isEmpty()) {
+                if (positioned) {
+                    pendingRecordsWithPositions.add(
+                            CdcPositionedRecord.observed(spec.physicalSource(), record, changes));
+                } else {
+                    pendingEnvelopes.addAll(changes);
+                }
+                pendingRows += changes.size();
+            }
             pendingPayloadBytes += payload;
             if (coalesce) {
                 pendingRecords++;
@@ -360,20 +374,27 @@ public final class CdcRangeIngestor {
             if (orderedWriter.isPresent() || !ordered && (!coalesce
                     || pendingRecords >= spec.maxRecordsPerPoll()
                     || pendingPayloadBytes >= spec.bufferBudget().payloadBytes()
-                    || pending.size() >= MAX_DECODED_ROWS_PER_BATCH)) {
+                    || pendingRows >= MAX_DECODED_ROWS_PER_BATCH)) {
                 flush();
             }
         }
 
         private void flush() {
-            if (!pending.isEmpty()) {
+            if (pendingRows > 0) {
                 requireNotCancelled();
                 if (orderedWriter.isPresent()) {
-                    orderedWriter.orElseThrow().append(List.copyOf(pending));
+                    var range = orderedWriter.orElseThrow();
+                    if (range instanceof PositionedCdcRangeWriter.PositionedOrderedRange positionedRange) {
+                        positionedRange.appendPositioned(List.copyOf(pendingRecordsWithPositions));
+                    } else {
+                        range.append(List.copyOf(pendingEnvelopes));
+                    }
                 } else {
-                    retain(writer.writeBatch(List.copyOf(pending)));
+                    writeBatch();
                 }
-                pending.clear();
+                pendingRecordsWithPositions.clear();
+                pendingEnvelopes.clear();
+                pendingRows = 0;
             }
             pendingPayloadBytes = 0;
             pendingRecords = 0;
@@ -387,7 +408,15 @@ public final class CdcRangeIngestor {
             } else if (empty) {
                 // A fully traversed empty range still needs the owning connector's typed receipt.
                 requireNotCancelled();
-                retain(writer.writeBatch(List.of()));
+                writeBatch();
+            }
+        }
+
+        private void writeBatch() {
+            if (writer instanceof PositionedCdcRangeWriter positionedWriter) {
+                retain(positionedWriter.writePositionedBatch(List.copyOf(pendingRecordsWithPositions)));
+            } else {
+                retain(writer.writeBatch(List.copyOf(pendingEnvelopes)));
             }
         }
 
