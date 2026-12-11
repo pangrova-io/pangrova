@@ -6,6 +6,7 @@ import org.pangrova.coordinator.feature.enums.MaterializedReadAdmission;
 import org.pangrova.ai.control.feature.DatasetPhysicalManifest;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadLease;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadRequest;
 import org.pangrova.ai.control.enums.TrainingDatasetReadState;
 import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
@@ -62,6 +63,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentSkipListMap;
+import java.util.function.BiConsumer;
 import java.util.function.BiPredicate;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -84,6 +86,8 @@ public final class TrainingDatasetReadService {
     private final Function<String, QueryOperation> enterReadOperation;
     private final BiFunction<String, String, CoordinatorTaskTracker.IssuedTask> enteredHistoryReadTarget;
     private final BiPredicate<SubmitTaskRequest, WorkerInfo> retainsDirectReadResult;
+    private final Predicate<String> finishedRead;
+    private final BiConsumer<SubmitTaskRequest, WorkerInfo> releaseDirectReadResult;
     private final Supplier<WorkerSelector> workerPlacement;
     private final Supplier<TaskDispatcher> taskDispatch;
     private final Function<TaskDispatcher, DispatchCanceller> dispatchCanceller;
@@ -143,6 +147,30 @@ public final class TrainingDatasetReadService {
             return QueryDispatchOutcome.stream(endpoint);
         }
 
+        void releaseIfClosed(ReadLease observed, ReadRequest original, Predicate<String> finished,
+                BiConsumer<SubmitTaskRequest, WorkerInfo> release) {
+            if (observed.state() == TrainingDatasetReadState.CLOSING && observed.request().equals(original)
+                    && matchesOriginalRead(original) && finished.test(original.readId())) {
+                release.accept(task, worker);
+            }
+        }
+
+        private boolean matchesOriginalRead(ReadRequest read) {
+            var issued = task.taskRequest();
+            var attempt = issued.getAttempt();
+            var owner = attempt.getExecutionOwner();
+            return read.readId().equals(attempt.getQueryOrJobId())
+                    && read.ownerId().equals(owner.getOwnerId())
+                    && read.ownerIncarnation().equals(owner.getOwnerIncarnation())
+                    && read.ownerFence() == owner.getFencingToken()
+                    && read.key().id().tenantId().equals(issued.getSecurity().getTenantId())
+                    && read.principal().equals(issued.getSecurity().getPrincipal())
+                    && issued.getDeadlineEpochMs() <= read.expiresAt().toEpochMilli()
+                    && (read.strategy() == TrainingDatasetReadStrategy.SNAPSHOT
+                            || read.workerId().equals(worker.workerId())
+                                && read.workerIncarnation().equals(worker.workerExecutionIdentity().incarnationId()));
+        }
+
         private static void requireUnreleased(BooleanSupplier held) {
             if (!held.getAsBoolean()) {
                 throw new IllegalStateException("Dataset read no longer owns its exact Flight result");
@@ -189,6 +217,9 @@ public final class TrainingDatasetReadService {
         enterReadOperation = taskOwner::enterQueryOperation;
         enteredHistoryReadTarget = taskOwner::enteredHistoryReadTarget;
         retainsDirectReadResult = taskOwner::retainsDirectReadResult;
+        finishedRead = id -> queryOwner.getQueryState(id).filter(QueryState.FINISHED::equals).isPresent();
+        releaseDirectReadResult = (request, worker) ->
+                executionOwner.cancelRetrier().requestDirectReadRelease(request, worker);
         workerPlacement = executionOwner::workerSelector;
         taskDispatch = executionOwner::taskDispatcher;
         dispatchCanceller = dispatcher -> new DispatchCanceller(dispatcher, taskOwner, executionOwner.cancelRetrier());
@@ -1225,16 +1256,23 @@ public final class TrainingDatasetReadService {
 
     /** Persists close intent; only an exact physical drain proof releases the read lease. */
     public void close(String tenant, String readId, String principal) {
-        var lease = lifecycle.requestClose(tenant, readId, principal, clock.instant());
-        if (lease.isPresent() && lease.orElseThrow().state() != TrainingDatasetReadState.DRAINED) {
-            cancelRead.accept(readId);
-        }
+        lifecycle.requestClose(tenant, readId, principal, clock.instant())
+                .filter(lease -> lease.state() != TrainingDatasetReadState.DRAINED)
+                .ifPresent(this::closeReadLease);
+    }
+
+    private void closeReadLease(ReadLease lease) {
+        String readId = lease.request().readId();
+        cancelRead.accept(readId);
+        var pending = localReads.get(readId);
+        var result = pending == null ? null : pending.directResult;
+        if (result != null) result.releaseIfClosed(lease, pending.request, finishedRead, releaseDirectReadResult);
     }
 
     /** Observes local close intents and recovers durable retired reads after coordinator loss. */
     public void pollCloseRequests() {
         readReconciler.poll(localReads, pending -> pending.request,
-                lifecycle, queryRetired, cancelRead, clock);
+                lifecycle, queryRetired, cancelRead, this::closeReadLease, clock);
     }
 
     private void localDrained(TaskReport report) {

@@ -6,7 +6,9 @@ import org.pangrova.coordinator.CanonicalTaskRequestTestFixture;
 import org.pangrova.coordinator.query.execution.dispatch.dag.handler.DispatchCanceller;
 import org.pangrova.coordinator.query.execution.dispatch.dag.runtime.StagePartitionDispatcher;
 import org.pangrova.coordinator.scheduler.TaskDispatcher;
+import org.pangrova.coordinator.scheduler.contract.SchedulerCancelResult;
 import org.pangrova.coordinator.task.CoordinatorTaskTracker;
+import org.pangrova.coordinator.task.TaskCancelRetrier;
 import org.pangrova.execution.task.DispatchResult;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.v2.TaskExecutionOptions;
@@ -25,7 +27,9 @@ import org.pangrova.scheduler.api.exception.NoAvailableWorkerException;
 import org.pangrova.scheduler.api.resource.SpillBudget;
 import org.pangrova.scheduler.placement.TaskScheduler;
 import org.pangrova.scheduler.strategies.placement.LoadBalancedStrategy;
+import org.pangrova.ai.control.enums.TrainingDatasetReadState;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadLease;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.protocol.rest.task.TaskAttemptDescriptor;
 import org.pangrova.protocol.capability.BuiltInCapabilityCatalog;
@@ -127,6 +131,68 @@ class TrainingDatasetReadServiceTest {
         })).hasMessageContaining("exact Flight result");
     }
 
+    @Test
+    void explicitCloseAndReconcilerQueueOneOriginalFinishedResultAndWaitForItsDrain() {
+        var read = new DirectReadFixture();
+        read.finish();
+        var result = read.acknowledge();
+        var outcome = result.admit(read.query, () -> read.stillHeld(result), () -> true);
+        read.publish(outcome.resultEndpoint());
+        var task = read.issued.request().taskRequest();
+        var owner = task.getAttempt().getExecutionOwner();
+        var request = TrainingDatasetLifecycleStore.ReadRequest.snapshot(REQUEST.key(), MANIFEST,
+                task.getSecurity().getPrincipal(), task.getAttempt().getQueryOrJobId(), REQUEST.columns(),
+                owner.getOwnerId(),
+                owner.getOwnerIncarnation(), owner.getFencingToken(), Instant.ofEpochMilli(task.getDeadlineEpochMs()));
+        var closing = new ReadLease(request, null, TrainingDatasetReadState.CLOSING);
+        var active = new ReadLease(request, null, TrainingDatasetReadState.ACTIVE);
+        var sends = new AtomicInteger();
+        var confirmed = new AtomicInteger();
+        var receipt = read.releaseReceipt();
+        read.tracker.addExecutionDrainListener(observed -> {
+            assertThat(observed).isEqualTo(receipt);
+            confirmed.incrementAndGet();
+        });
+        var retrier = new TaskCancelRetrier(new TaskDispatcher() {
+            @Override public DispatchResult dispatch(SubmitTaskRequest issued, WorkerInfo worker) {
+                throw new AssertionError("Finishing a Dataset read must not submit another task");
+            }
+
+            @Override public SchedulerCancelResult cancelTask(SubmitTaskRequest issued, String host, int port) {
+                assertThat(issued).isEqualTo(read.issued.request());
+                assertThat(host).isEqualTo(read.worker.host());
+                assertThat(port).isEqualTo(read.worker.httpPort());
+                return sends.incrementAndGet() == 1 ? SchedulerCancelResult.pending()
+                        : SchedulerCancelResult.drained(receipt);
+            }
+        }, read.tracker);
+
+        result.releaseIfClosed(active, request, ignored -> true, retrier::requestDirectReadRelease);
+        result.releaseIfClosed(closing, request, ignored -> false, retrier::requestDirectReadRelease);
+        assertThat(retrier.pendingCount()).isZero();
+
+        Runnable observeClose = () -> result.releaseIfClosed(closing, request,
+                ignored -> read.query.getState() == QueryState.FINISHED, retrier::requestDirectReadRelease);
+        observeClose.run();
+        observeClose.run();
+        assertThat(retrier.pendingCount()).isOne();
+        assertThat(sends).hasValue(0);
+        assertThat(retrier.retryPendingCancels()).isZero();
+        assertThat(retrier.pendingCount()).isOne();
+        assertThat(confirmed).hasValue(0);
+        assertThat(read.stillHeld(result)).isTrue();
+
+        observeClose.run();
+        assertThat(retrier.retryPendingCancels()).isOne();
+        assertThat(retrier.pendingCount()).isZero();
+        assertThat(confirmed).hasValue(1);
+        assertThat(read.tracker.executionDrainReceipt(task.getAttempt().getTaskId())).contains(receipt);
+
+        observeClose.run();
+        assertThat(retrier.retryPendingCancels()).isZero();
+        assertThat(sends).hasValue(2);
+    }
+
     private static final class DirectReadFixture {
         private static final String READ_ID = "bounded-read";
         private static final String TASK_ID = "bounded-read-task";
@@ -183,11 +249,14 @@ class TrainingDatasetReadServiceTest {
         }
 
         private void release() {
-            tracker.recordExecutionDrain(issued.request(), TaskReport.newBuilder()
-                    .setAttempt(issued.request().taskRequest().getAttempt())
+            tracker.recordExecutionDrain(issued.request(), releaseReceipt());
+        }
+
+        private TaskReport releaseReceipt() {
+            return TaskReport.newBuilder().setAttempt(issued.request().taskRequest().getAttempt())
                     .setState(TaskState.TASK_STATE_FINISHED)
                     .setReportOrigin(TaskReportOrigin.TASK_REPORT_ORIGIN_NATIVE)
-                    .setExecutionDrainState(ExecutionDrainState.EXECUTION_DRAIN_STATE_NATIVE_OWNER_RELEASED).build());
+                    .setExecutionDrainState(ExecutionDrainState.EXECUTION_DRAIN_STATE_NATIVE_OWNER_RELEASED).build();
         }
     }
 

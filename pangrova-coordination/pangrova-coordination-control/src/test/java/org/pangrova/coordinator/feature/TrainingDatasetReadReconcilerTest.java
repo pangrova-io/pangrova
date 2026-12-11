@@ -43,6 +43,7 @@ class TrainingDatasetReadReconcilerTest {
     private final Store store = new Store();
     private final Set<String> retired = new HashSet<>();
     private final List<String> cancelled = new ArrayList<>();
+    private final List<ReadLease> observedClosing = new ArrayList<>();
     private final Map<String, RuntimeException> cancelFailures = new HashMap<>();
 
     /** A local registration is identity-based; two entries may contain the same request. */
@@ -72,11 +73,16 @@ class TrainingDatasetReadReconcilerTest {
 
     private void poll() {
         reconciler.poll(pending, entry -> entry.request, store.api(),
-                retired::contains, readId -> {
-                    var failure = cancelFailures.get(readId);
-                    if (failure != null) throw failure;
-                    cancelled.add(readId);
+                retired::contains, this::cancel, lease -> {
+                    observedClosing.add(lease);
+                    cancel(lease.request().readId());
                 }, CLOCK);
+    }
+
+    private void cancel(String readId) {
+        var failure = cancelFailures.get(readId);
+        if (failure != null) throw failure;
+        cancelled.add(readId);
     }
 
     @Test
@@ -149,6 +155,7 @@ class TrainingDatasetReadReconcilerTest {
         poll();
 
         assertEquals(List.of("b-expired", "c-closing"), cancelled);
+        assertEquals(List.of(store.leases.get("c-closing")), observedClosing);
         assertEquals(List.of("d-unproved", "e-proved"), store.reconciled);
         assertEquals(Set.of("a-active", "b-expired", "c-closing", "d-unproved", "g-replaced"),
                 pending.keySet());

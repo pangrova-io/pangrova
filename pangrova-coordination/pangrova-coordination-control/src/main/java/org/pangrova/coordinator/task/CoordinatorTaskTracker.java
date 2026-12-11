@@ -46,9 +46,14 @@ public class CoordinatorTaskTracker implements CompactionTaskDispatch, Compactio
     private final Object drainRetirementLock = new Object();
 
     /** Atomic task identity used for status fencing and optional speculative cloning. */
-    private final TaskIdentityRegistry taskIdentityStore = new TaskIdentityRegistry();
+    private final TaskIdentityRegistry taskIdentityStore;
 
     public CoordinatorTaskTracker() {
+        this(new TaskIdentityRegistry());
+    }
+
+    CoordinatorTaskTracker(TaskIdentityRegistry taskIdentityStore) {
+        this.taskIdentityStore = java.util.Objects.requireNonNull(taskIdentityStore);
         taskIdentityStore.onConnectorOperationExit(this::notifyQueryDrainProgress);
     }
 

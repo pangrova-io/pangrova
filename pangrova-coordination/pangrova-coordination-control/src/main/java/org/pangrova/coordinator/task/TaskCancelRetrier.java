@@ -6,6 +6,9 @@ import java.util.concurrent.ConcurrentHashMap;
 
 import org.pangrova.coordinator.scheduler.contract.SchedulerCancelResult;
 import org.pangrova.coordinator.scheduler.TaskDispatcher;
+import org.pangrova.coordinator.worker.WorkerInfo;
+import org.pangrova.protocol.rest.task.SubmitTaskRequest;
+import org.pangrova.query.api.lifecycle.QueryOperation;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -24,11 +27,22 @@ public final class TaskCancelRetrier {
     private final CoordinatorTaskTracker taskTracker;
 
     /**
-     * Tracks tasks whose cancel RPC failed and need retry.
+     * Tracks exact generic cancellation retries and queued closed Dataset result releases.
      * Key: taskId, Value: cancel target metadata.
      */
-    private final ConcurrentHashMap<String, CancelTarget> pendingCancels =
-            new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, PendingCancel> pendingCancels = new ConcurrentHashMap<>();
+    // A protected Dataset read owns at most one original direct output task.
+    // Only these queued releases need a keyed retirement lookup.
+    private final ConcurrentHashMap<String, PendingCancel> directReleasesByQuery = new ConcurrentHashMap<>();
+
+    private record PendingCancel(CancelTarget target, DirectReadRelease directRead) {}
+
+    /** Identity marker: an older removal cannot clear a later entry with the same target fields. */
+    private static final class DirectReadRelease {
+        private final String taskId;
+
+        private DirectReadRelease(String taskId) { this.taskId = taskId; }
+    }
 
     /**
      * Immutable snapshot of the information needed to retry a cancel RPC.
@@ -39,6 +53,14 @@ public final class TaskCancelRetrier {
                              CoordinatorTaskTracker taskTracker) {
         this.dispatcher = checkNotNull(dispatcher, "dispatcher must not be null");
         this.taskTracker = checkNotNull(taskTracker, "taskTracker must not be null");
+        taskTracker.addQueryRetirementListener(this::forgetRetiredDirectReads);
+    }
+
+    private void forgetRetiredDirectReads(String queryId) {
+        // Tracker retirement already proved every original task's physical drain and delivered observers.
+        // This only drops the now-redundant in-memory direct-result request; it does not report drain.
+        var retired = directReleasesByQuery.remove(queryId);
+        if (retired != null) pendingCancels.remove(retired.directRead().taskId, retired);
     }
 
     /**
@@ -52,9 +74,41 @@ public final class TaskCancelRetrier {
      */
     public void cancelWithRetry(String queryId, String taskId,
                                 String workerHost, int httpPort) {
-        var target = new CancelTarget(queryId, workerHost, httpPort);
-        pendingCancels.put(taskId, target);
-        retrySingleCancel(taskId, target);
+        var pending = new PendingCancel(new CancelTarget(queryId, workerHost, httpPort), null);
+        forgetDirectReadIndex(pendingCancels.put(taskId, pending));
+        retrySingleCancel(taskId, pending);
+    }
+
+    /** Queues only a previously acknowledged direct Dataset result whose original close is published. */
+    public void requestDirectReadRelease(SubmitTaskRequest issued, WorkerInfo worker) {
+        if (!taskTracker.retainsDirectReadResult(issued, worker)) return;
+        var attempt = issued.taskRequest().getAttempt();
+        var queryId = attempt.getQueryOrJobId();
+        QueryOperation operation;
+        try {
+            operation = taskTracker.enterQueryMetadataOperation(queryId);
+        } catch (IllegalStateException closed) {
+            if (taskTracker.retainsDirectReadResult(issued, worker)) throw closed;
+            return;
+        }
+        // No RPC here. This operation prevents retirement (and its queue cleanup) from
+        // completing between the exact result recheck and putting the pending entry.
+        try (operation) {
+            if (taskTracker.retainsDirectReadResult(issued, worker)) {
+                var target = new CancelTarget(queryId, worker.host(), worker.httpPort());
+                enqueueDirectRead(target, attempt.getTaskId());
+            }
+        }
+    }
+
+    private void enqueueDirectRead(CancelTarget target, String taskId) {
+        var pending = new PendingCancel(target, new DirectReadRelease(taskId));
+        // Publish the index before the retry loop can observe the entry. Any pre-existing generic
+        // cancellation remains the owner of the task queue, and must not acquire a direct marker.
+        if (directReleasesByQuery.putIfAbsent(target.queryId(), pending) == null
+                && pendingCancels.putIfAbsent(taskId, pending) != null) {
+            forgetDirectReadIndex(pending);
+        }
     }
 
     /**
@@ -71,7 +125,7 @@ public final class TaskCancelRetrier {
             return 0;
         }
         int cancelled = 0;
-        for (Map.Entry<String, CancelTarget> entry : pendingCancels.entrySet()) {
+        for (Map.Entry<String, PendingCancel> entry : pendingCancels.entrySet()) {
             if (retrySingleCancel(entry.getKey(), entry.getValue())) {
                 cancelled++;
             }
@@ -82,17 +136,21 @@ public final class TaskCancelRetrier {
         return cancelled;
     }
 
-    private boolean retrySingleCancel(String taskId, CancelTarget target) {
+    private boolean retrySingleCancel(String taskId, PendingCancel pending) {
+        var target = pending.target();
         try {
+            if (directReadRequestRemoved(taskId, pending)) return false;
             var retained = taskTracker.executionDrainReceipt(taskId);
             if (retained.filter(report -> report.getAttempt().getQueryOrJobId().equals(target.queryId())).isPresent()) {
                 // Physical receipt is not observer completion. A rejected
                 // durable consumer must be retried from the same receipt,
                 // without sending another cancellation to the Worker.
                 return taskTracker.retryRetainedExecutionDrain(taskId, target.queryId())
-                        && pendingCancels.remove(taskId, target);
+                        && removePending(taskId, pending);
             }
-            var request = requireIssuedRequest(taskId);
+            var request = taskTracker.getTaskRequest(taskId);
+            if (directReadRequestRemoved(taskId, pending)) return false;
+            if (request == null) throw new IllegalStateException("Cannot seal an unissued exact task: " + taskId);
             if (!request.taskRequest().getAttempt().getQueryOrJobId().equals(target.queryId())) {
                 throw new IllegalStateException("Cancellation belongs to another query");
             }
@@ -100,7 +158,7 @@ public final class TaskCancelRetrier {
             if (result.isSuccess()) {
                 taskTracker.recordExecutionDrain(request, result.executionDrainReceipt());
                 if (!taskTracker.retryRetainedExecutionDrain(taskId, target.queryId())) return false;
-                pendingCancels.remove(taskId, target);
+                removePending(taskId, pending);
                 LOG.info("event=cancel_retry_success queryId={} taskId={}", target.queryId(), taskId);
                 return true;
             }
@@ -113,10 +171,20 @@ public final class TaskCancelRetrier {
         return false;
     }
 
-    private org.pangrova.protocol.rest.task.SubmitTaskRequest requireIssuedRequest(String taskId) {
-        var request = taskTracker.getTaskRequest(taskId);
-        if (request == null) throw new IllegalStateException("Cannot seal an unissued exact task: " + taskId);
-        return request;
+    private boolean directReadRequestRemoved(String taskId, PendingCancel pending) {
+        return pending.directRead() != null && pendingCancels.get(taskId) != pending;
+    }
+
+    private boolean removePending(String taskId, PendingCancel pending) {
+        if (!pendingCancels.remove(taskId, pending)) return false;
+        forgetDirectReadIndex(pending);
+        return true;
+    }
+
+    private void forgetDirectReadIndex(PendingCancel pending) {
+        if (pending != null && pending.directRead() != null) {
+            directReleasesByQuery.remove(pending.target().queryId(), pending);
+        }
     }
 
     /**

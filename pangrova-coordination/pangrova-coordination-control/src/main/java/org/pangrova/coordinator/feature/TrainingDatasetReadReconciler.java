@@ -60,12 +60,13 @@ final class TrainingDatasetReadReconciler {
      */
     <T> void poll(ConcurrentNavigableMap<String, T> localReads, Function<T, ReadRequest> requestOf,
             TrainingDatasetLifecycleStore lifecycle, Predicate<String> queryRetired,
-            Consumer<String> cancelRead, Clock clock) {
+            Consumer<String> cancelRead, Consumer<ReadLease> closeRead, Clock clock) {
         if (!polling.compareAndSet(false, true)) return;
         try {
             RuntimeException localFailure;
             try {
-                localFailure = reconcilePage(localReads, requestOf, lifecycle, queryRetired, cancelRead, clock);
+                localFailure = reconcilePage(localReads, requestOf, lifecycle, queryRetired,
+                        cancelRead, closeRead, clock);
             } catch (RuntimeException failure) {
                 localFailure = failure;
             }
@@ -133,7 +134,7 @@ final class TrainingDatasetReadReconciler {
 
     private <T> RuntimeException reconcilePage(ConcurrentNavigableMap<String, T> localReads,
             Function<T, ReadRequest> requestOf, TrainingDatasetLifecycleStore lifecycle,
-            Predicate<String> queryRetired, Consumer<String> cancelRead, Clock clock) {
+            Predicate<String> queryRetired, Consumer<String> cancelRead, Consumer<ReadLease> closeRead, Clock clock) {
         var page = nextPage(localReads, requestOf);
         if (page.isEmpty()) return null;
         long started = nanoTime.getAsLong();
@@ -157,7 +158,7 @@ final class TrainingDatasetReadReconciler {
                 Optional<ReadLease> lease = observed.isPresent()
                         ? Optional.ofNullable(observed.orElseThrow().get(ReadIdentity.of(request)))
                         : lifecycle.findRead(request.key().id().tenantId(), request.readId());
-                if (reconcileLocal(request, lease, lifecycle, queryRetired, cancelRead, clock)) {
+                if (reconcileLocal(request, lease, lifecycle, queryRetired, cancelRead, closeRead, clock)) {
                     localReads.remove(entry.key(), entry.owner());
                 }
             } catch (RuntimeException failure) {
@@ -200,7 +201,7 @@ final class TrainingDatasetReadReconciler {
     /** True means the local registration may be forgotten; no new durable drain authority is created. */
     private static boolean reconcileLocal(ReadRequest request, Optional<ReadLease> lease,
             TrainingDatasetLifecycleStore lifecycle, Predicate<String> queryRetired,
-            Consumer<String> cancelRead, Clock clock) {
+            Consumer<String> cancelRead, Consumer<ReadLease> closeRead, Clock clock) {
         if (lease.isPresent() && !lease.orElseThrow().request().equals(request)) {
             throw new IllegalStateException("Observed Dataset read differs from its exact local owner");
         }
@@ -210,8 +211,9 @@ final class TrainingDatasetReadReconciler {
         if (lease.isPresent() && lease.orElseThrow().state() == TrainingDatasetReadState.DRAINED) {
             return true;
         }
-        if ((lease.isPresent() && lease.orElseThrow().state() == TrainingDatasetReadState.CLOSING)
-                || !request.expiresAt().isAfter(clock.instant())) {
+        if (lease.isPresent() && lease.orElseThrow().state() == TrainingDatasetReadState.CLOSING) {
+            closeRead.accept(lease.orElseThrow());
+        } else if (!request.expiresAt().isAfter(clock.instant())) {
             cancelRead.accept(request.readId());
         }
         return false;
