@@ -1,6 +1,7 @@
 package org.pangrova.protocol.catalog;
 
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 
 import java.util.List;
@@ -46,7 +47,12 @@ public interface IcebergCompactionPlanningFormat
         }
     }
 
-    /** Independently recover the ordinary group's exact SDK inputs on the trusted metadata host. */
-    List<CatalogObjectMembership.Required> ordinaryStageInputs(StageHeader original, Map<String, String> resolved,
+    enum GroupKind { ORDINARY, NATIVE_SORT, UNRECOGNIZED }
+
+    /** The installed format, not generic scheduling code, interprets the immutable group descriptor. */
+    GroupKind groupKind(CompactionPlan.Group group);
+
+    /** Independently recover the admitted group's exact SDK inputs on the trusted metadata host. */
+    List<CatalogObjectMembership.Required> originalStageInputs(StageHeader original, Map<String, String> resolved,
             int windowBytes, int readStreams, Runnable requireOwned);
 }

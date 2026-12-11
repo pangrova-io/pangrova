@@ -121,7 +121,7 @@ final class IcebergRetainedCompactionWorkerFixture {
             Map<String, String> resolved, Optional<ActualNativeTaskFixture> nativeRuntime,
             Optional<FinalizationCall> finalArtifact)
             throws Exception {
-        if (nativeRuntime.isEmpty() && finalArtifact.isPresent()) {
+        if (finalArtifact.isPresent()) {
             try (var remote = IcebergOriginalStageTransportFixture.start(db, context, finalArtifact.orElseThrow())) {
                 return verifyOnWorker(db, first, retained, wire, context, page, resolved, nativeRuntime, finalArtifact,
                         Optional.of(remote));
@@ -149,7 +149,7 @@ final class IcebergRetainedCompactionWorkerFixture {
         boolean sorted = nativeRuntime.isPresent();
         var sortBudget = nativeRuntime.map(ignored -> NATIVE);
         var sdk = remote.map(transport -> transport.resources(context.source().declaration(), original.tenant(),
-                resolved, drafts, 2 * MIB, 4 * MIB)).orElseGet(() -> new IcebergCompactionWorkerResources(
+                resolved, drafts, 2 * MIB, 4 * MIB, sortBudget)).orElseGet(() -> new IcebergCompactionWorkerResources(
                         context.source().declaration(), original.tenant(), resolved,
                         context.host()::openIcebergCompactionStage,
                         drafts, new IcebergReservedFileIO.Limits(2 * MIB, 4 * MIB, 4096, 4), sortBudget));
@@ -186,7 +186,7 @@ final class IcebergRetainedCompactionWorkerFixture {
             try (AutoCloseable serverOwner = server::stop) {
                 var identity = manager.workerExecutionIdentity().toProto();
                 register(db, identity, server.getPort());
-                remote.ifPresent(transport -> transport.register(WORKER, identity));
+                remote.ifPresent(transport -> transport.register(WORKER, identity, sortBudget));
                 var task = request(original, work, context, identity, sortBudget);
                 assertThat(manager.qualifiesCompactionStage(task)).isTrue();
                 assertThat(send(client, server.getPort(), secret, "POST", "/compaction-preflight", task.toByteArray())
@@ -348,7 +348,7 @@ final class IcebergRetainedCompactionWorkerFixture {
                 .setObjectStoreReadBytes(Math.addExact(budget.maxInputBytesPerGroup(),
                         budget.maxOutputBytesPerGroup()))
                 .setObjectStoreWriteBytes(budget.maxOutputBytesPerGroup());
-        sortBudget.ifPresent(nativeSort -> grant
+        sortBudget.ifPresent(nativeSort -> grant.setCompactionNativeSort(nativeSort.toWire())
                 .setNativeMemoryBytes(Math.addExact(nativeSort.hostArrowBytes(), nativeSort.veloxMemoryBytes()))
                 .setSpillBytes(Math.addExact(nativeSort.sdkSpoolBytes(), nativeSort.veloxSpillBytes())));
         return TaskRequest.newBuilder().setProtocol(CanonicalProtocolIdentity.current())

@@ -240,6 +240,7 @@ class NativeIcebergSortedCompactionIntegrationTest {
                 .setAttempt(attempt).setTaskKind(TaskKind.TASK_KIND_COMPACT_STAGE)
                 .setSecurity(SecurityContext.newBuilder().setTenantId("tenant").setPrincipal("actor"))
                 .setResourceGrant(StageResourceGrant.newBuilder().setGrantId("native-sort-grant").setCpuSlots(1)
+                        .setCompactionNativeSort(NATIVE.toWire())
                         .setNativeMemoryBytes(NATIVE.hostArrowBytes() + NATIVE.veloxMemoryBytes())
                         .setSpillBytes(NATIVE.veloxSpillBytes())
                         .setJvmHeapBytes(4 * MIB).setObjectStoreReadBytes(4 * MIB).setObjectStoreWriteBytes(4 * MIB))

@@ -92,7 +92,10 @@ public final class IcebergCompactionWorkerResources implements CompactionWorkerR
             int windowBytes, int readStreams, Optional<NativeSortBudget> nativeSort) {
         var budget = attempt.plan().budget();
         var grant = request.getResourceGrant();
-        nativeSort.ifPresent(resources -> resources.requireWithin(grant));
+        if (nativeSort.isPresent() != grant.hasCompactionNativeSort()
+                || nativeSort.isPresent() && !nativeSort.orElseThrow().equals(NativeSortBudget.original(grant))) {
+            return false;
+        }
         long output = budget.maxOutputBytesPerGroup();
         long input = attempt.group().inputBytes();
         long read = grant.getObjectStoreReadBytes();

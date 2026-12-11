@@ -1,6 +1,8 @@
 package org.pangrova.connector.iceberg;
 
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.connector.api.compaction.CompactionPlan;
+import org.pangrova.connector.iceberg.write.IcebergCompactionGroupCodec;
 import org.pangrova.filesystem.api.object.ObjectStoreProviders;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CompactionPlanningRequest;
@@ -37,11 +39,18 @@ public final class IcebergSdkCompactionPlanningFormat implements IcebergCompacti
     }
 
     @Override
-    public List<CatalogObjectMembership.Required> ordinaryStageInputs(StageHeader original,
+    public GroupKind groupKind(CompactionPlan.Group group) {
+        if (IcebergCompactionGroupCodec.isOrdinaryReference(group)) return GroupKind.ORDINARY;
+        if (IcebergCompactionGroupCodec.isSortedReference(group)) return GroupKind.NATIVE_SORT;
+        return GroupKind.UNRECOGNIZED;
+    }
+
+    @Override
+    public List<CatalogObjectMembership.Required> originalStageInputs(StageHeader original,
             Map<String, String> resolved, int windowBytes, int readStreams, Runnable requireOwned) {
         var scope = original.original().admission().parent().plan().scope();
         var profile = IcebergReservedWritePlan.resolvedCompactionProfile(original.declaration(), scope, resolved);
         return IcebergRetainedCompactionStage.readGroup(original, () -> ObjectStoreProviders.openExplicit(profile),
-                windowBytes, readStreams, false, requireOwned).members();
+                windowBytes, readStreams, original.request().nativeSort(), requireOwned).members();
     }
 }

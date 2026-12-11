@@ -394,6 +394,26 @@ public final class WorkerOptions {
                     .withDescription("Exact Worker compaction roles selected for this already qualified deployment")
                     .build();
 
+    public static final ConfigOption<Long> COMPACTION_SORT_HOST_ARROW_BYTES =
+            ConfigOptions.key("worker.compaction.stage.native-sort.host-arrow-bytes")
+                    .longType().withDescription("Explicit Native sort reservation: host-arrow-bytes").build();
+
+    public static final ConfigOption<Long> COMPACTION_SORT_VELOX_MEMORY_BYTES =
+            ConfigOptions.key("worker.compaction.stage.native-sort.velox-memory-bytes")
+                    .longType().withDescription("Explicit Native sort reservation: velox-memory-bytes").build();
+
+    public static final ConfigOption<Long> COMPACTION_SORT_SDK_SPOOL_BYTES =
+            ConfigOptions.key("worker.compaction.stage.native-sort.sdk-spool-bytes")
+                    .longType().withDescription("Explicit Native sort reservation: sdk-spool-bytes").build();
+
+    public static final ConfigOption<Long> COMPACTION_SORT_VELOX_SPILL_BYTES =
+            ConfigOptions.key("worker.compaction.stage.native-sort.velox-spill-bytes")
+                    .longType().withDescription("Explicit Native sort reservation: velox-spill-bytes").build();
+
+    public static final ConfigOption<Integer> COMPACTION_SORT_DRIVER_SLOTS =
+            ConfigOptions.key("worker.compaction.stage.native-sort.driver-slots")
+                    .intType().withDescription("Explicit Native sort reservation: driver-slots").build();
+
     public static final ConfigOption<String> COMPACTION_STAGE_ORIGIN =
             ConfigOptions.key("worker.compaction.stage.control-origin")
                     .stringType()

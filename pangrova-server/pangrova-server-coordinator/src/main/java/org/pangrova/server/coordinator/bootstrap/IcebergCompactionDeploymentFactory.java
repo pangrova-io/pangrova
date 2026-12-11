@@ -4,6 +4,8 @@ import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.coordinator.query.statement.IcebergWorkerStageOperations;
 import org.pangrova.protocol.catalog.IcebergCompactionFinalizationFormat;
 import org.pangrova.protocol.catalog.IcebergStageExchange;
+import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
+import org.pangrova.protocol.maintenance.CompactionWorkerResources.NativeSortBudget;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -31,8 +33,9 @@ public final class IcebergCompactionDeploymentFactory implements CoordinatorComp
         if (manifest.workers().stream().anyMatch(peer -> peer.readBytes() < requiredReads)) {
             throw new IllegalArgumentException("Iceberg Worker read budget must also cover the original output");
         }
+        var sorted = manifest.provisionedSort();
         var scopes = manifest.catalogs().stream().map(scope -> new IcebergCompactionQualification(
-                scope.binding(ConnectorFormat.ICEBERG), scope.tenant(), metadata)).toList();
+                scope.binding(ConnectorFormat.ICEBERG), scope.tenant(), metadata, sorted)).toList();
         var lease = StaticCompactionTransport.millis(manifest.run().leaseTtlMs());
         return new CoordinatorCompactionDeployment(admission::qualify, admission::grant,
                 manifest.run().maxActiveRuns(), lease, roles -> {
@@ -45,19 +48,40 @@ public final class IcebergCompactionDeploymentFactory implements CoordinatorComp
 
     record Manifest(int version, StaticCompactionTransport.Listener listener, StaticCompactionTransport.Run run,
             Metadata metadata, List<StaticCompactionAdmission.CatalogScope> catalogs,
-            List<StaticCompactionAdmission.PeerResources> workers) {
+            List<StaticCompactionAdmission.PeerResources> workers, List<SortPeer> nativeSort) {
         Manifest {
             java.util.Objects.requireNonNull(listener);
             java.util.Objects.requireNonNull(run);
             java.util.Objects.requireNonNull(metadata);
             catalogs = List.copyOf(catalogs);
             workers = List.copyOf(workers);
+            nativeSort = nativeSort == null ? List.of() : List.copyOf(nativeSort);
             if (version != 1 || catalogs.size() > StaticCompactionTransport.MAX_PEERS
-                    || workers.size() > StaticCompactionTransport.MAX_PEERS) {
+                    || workers.size() > StaticCompactionTransport.MAX_PEERS || nativeSort.size() > workers.size()) {
                 throw new IllegalArgumentException("Invalid Iceberg manifest version or deployment bound");
             }
         }
+        Map<IcebergCompactionQualification.Peer, NativeSortBudget> provisionedSort() {
+            var result = new java.util.HashMap<IcebergCompactionQualification.Peer, NativeSortBudget>();
+            var existing = workers.stream().collect(java.util.stream.Collectors.toMap(
+                    worker -> new IcebergCompactionQualification.Peer(worker.workerId(), worker.key().identity()),
+                    java.util.function.Function.identity()));
+            for (var entry : nativeSort) {
+                var peer = new IcebergCompactionQualification.Peer(entry.workerId(),
+                        new WorkerExecutionIdentity(entry.admissionDomainId(), entry.incarnationId()));
+                var actual = existing.get(peer);
+                var budget = entry.budget();
+                if (actual == null || budget == null || budget.driverSlots() > actual.cpuSlots()
+                        || Math.addExact(budget.sdkSpoolBytes(), budget.veloxSpillBytes()) > actual.spoolBytes()
+                        || result.putIfAbsent(peer, budget) != null) {
+                    throw new IllegalArgumentException("Native sort requires an exact bounded original Worker");
+                }
+            }
+            return Map.copyOf(result);
+        }
     }
+
+    record SortPeer(String workerId, String admissionDomainId, String incarnationId, NativeSortBudget budget) {}
 
     record Metadata(String directory, long fileBytes, long spoolBytes, int windowBytes, int readStreams) {
         IcebergCompactionFinalizationFormat.MetadataResources resources() {

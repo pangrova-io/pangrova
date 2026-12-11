@@ -14,6 +14,6 @@ public final class IcebergRetainedSortedCompactionFixture {
     public static void verify(Path root, ActualNativeTaskFixture runtime) throws Exception {
         S3SdkWireFixture.exercise(root, "fixture-bucket", wire ->
                 IcebergJdbcPublicationIntegrationTest.verifyRetainedBatches(MigratedPostgres.create(),
-                        Files.createDirectory(root.resolve("spool")), wire, 2, Optional.of(runtime)));
+                        Files.createDirectory(root.resolve("spool")), wire, 2, Optional.of(runtime), true));
     }
 }

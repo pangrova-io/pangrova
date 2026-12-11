@@ -40,7 +40,7 @@ public final class IcebergOriginalStageGroups {
         var host = ConnectorServiceLease.captureHostContext();
         try (var plugin = plugins.acquireService(header.declaration().provider(), IcebergCompactionPlanningFormat.class)
                 .orElseThrow(() -> new IllegalStateException("Original Iceberg group role is unavailable"))) {
-            var members = plugin.call(format -> format.ordinaryStageInputs(header, resolved, windowBytes,
+            var members = plugin.call(format -> format.originalStageInputs(header, resolved, windowBytes,
                     readStreams, host.callback(original.requireActive())));
             original.requireActive().run();
             return original.groups().open(members);

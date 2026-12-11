@@ -397,6 +397,16 @@ message OperatorResourceRequirement {
   uint64 provider_items = 14;
 }
 
+// Original per-attempt partition of the Native memory and spill grants for a COMPACT sort.
+// Presence is explicit: ordinary rewrites never consume one of these reservations.
+message CompactionNativeSortReservation {
+  uint64 host_arrow_bytes = 1;
+  uint64 velox_memory_bytes = 2;
+  uint64 sdk_spool_bytes = 3;
+  uint64 velox_spill_bytes = 4;
+  uint32 driver_slots = 5;
+}
+
 message StageResourceGrant {
   string grant_id = 1;
   uint32 cpu_slots = 2;
@@ -421,6 +431,7 @@ message StageResourceGrant {
   uint64 provider_request_bytes = 20;
   uint64 provider_response_bytes = 21;
   uint64 provider_items = 22;
+  CompactionNativeSortReservation compaction_native_sort = 23;
 }
 
 // Fixed-size evidence carried independently of service-supplied read frames.

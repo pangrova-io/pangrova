@@ -2771,6 +2771,14 @@ file {
     reserved_name: "provider_invocations"
   }
   message_type {
+    name: "CompactionNativeSortReservation"
+    field { name: "host_arrow_bytes" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "hostArrowBytes" }
+    field { name: "velox_memory_bytes" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "veloxMemoryBytes" }
+    field { name: "sdk_spool_bytes" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "sdkSpoolBytes" }
+    field { name: "velox_spill_bytes" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "veloxSpillBytes" }
+    field { name: "driver_slots" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "driverSlots" }
+  }
+  message_type {
     name: "StageResourceGrant"
     field { name: "grant_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "grantId" }
     field { name: "cpu_slots" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "cpuSlots" }
@@ -2791,6 +2799,7 @@ file {
     field { name: "provider_request_bytes" number: 20 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "providerRequestBytes" }
     field { name: "provider_response_bytes" number: 21 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "providerResponseBytes" }
     field { name: "provider_items" number: 22 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "providerItems" }
+    field { name: "compaction_native_sort" number: 23 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CompactionNativeSortReservation" json_name: "compactionNativeSort" }
     reserved_range { start: 13 end: 14 }
     reserved_range { start: 14 end: 15 }
     reserved_range { start: 17 end: 18 }

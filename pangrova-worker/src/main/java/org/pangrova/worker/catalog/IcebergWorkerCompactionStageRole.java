@@ -1,6 +1,7 @@
 package org.pangrova.worker.catalog;
 
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.config.PangrovaConfiguration;
 import org.pangrova.protocol.catalog.IcebergCompactionCatalogFormat;
 import org.pangrova.protocol.maintenance.CompactionWorkerResources;
 
@@ -13,7 +14,7 @@ public final class IcebergWorkerCompactionStageRole implements WorkerCompactionS
 
     @Override
     public CompactionWorkerResources resources(WorkerCatalogRuntime catalogs, CompactionStageChannel channel,
-            Path directory, long fileLimit, long spoolLimit) {
+            Path directory, long fileLimit, long spoolLimit, PangrovaConfiguration config) {
         var client = new IcebergStageControlClient(channel);
         return catalogs.compactionResources(IcebergCompactionCatalogFormat.class,
                 (declaration, tenant) -> client.access(declaration),

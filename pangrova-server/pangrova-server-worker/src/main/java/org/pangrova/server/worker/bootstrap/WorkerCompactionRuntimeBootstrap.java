@@ -53,7 +53,7 @@ public final class WorkerCompactionRuntimeBootstrap {
         try {
             var resources = WorkerCompactionStageRole.selected(config.getString(WorkerOptions.COMPACTION_STAGE_ROLES))
                     .stream().map(role -> role.resources(catalogs, stageControl, settings.directory(),
-                            settings.fileLimit(), settings.spoolLimit())).toList();
+                            settings.fileLimit(), settings.spoolLimit(), config)).toList();
             // The HTTP owner joins after stage leases and before the shared catalog inventory closes.
             bootstrap.installCompactionResources(resources, settings.concurrent(), settings.queue(),
                     closeDeployment, () -> accessors);

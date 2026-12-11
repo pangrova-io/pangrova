@@ -3,17 +3,35 @@ package org.pangrova.server.coordinator.bootstrap;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.protocol.catalog.IcebergCompactionFinalizationFormat;
+import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
+import org.pangrova.protocol.maintenance.CompactionWorkerResources.NativeSortBudget;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.Checksum;
 
+import java.util.Map;
 import java.util.Objects;
 
 /** Independent opt-in for one ordinary Iceberg original, never inferred from a Worker or another format. */
 @Internal
 public record IcebergCompactionQualification(CatalogExecutionBinding catalog, String tenant,
-        IcebergCompactionFinalizationFormat.MetadataResources metadata) {
+        IcebergCompactionFinalizationFormat.MetadataResources metadata, Map<Peer, NativeSortBudget> nativeSort) {
+    public IcebergCompactionQualification(CatalogExecutionBinding catalog, String tenant,
+            IcebergCompactionFinalizationFormat.MetadataResources metadata) {
+        this(catalog, tenant, metadata, Map.of());
+    }
+
+    public record Peer(String workerId, WorkerExecutionIdentity incarnation) {
+        public Peer {
+            Objects.requireNonNull(incarnation);
+            if (workerId == null || workerId.isBlank() || !workerId.equals(workerId.strip())) {
+                throw new IllegalArgumentException("Expected an exact provisioned Worker");
+            }
+        }
+    }
+
     public IcebergCompactionQualification {
         Objects.requireNonNull(metadata);
+        nativeSort = Map.copyOf(nativeSort);
         if (!ConnectorFormat.ICEBERG.connectorId().equals(catalog.getConnectorProvider())
                 || catalog.getCatalogName().isBlank()
                 || catalog.getCatalogRevision() <= 0 || catalog.getCatalogIncarnationId().isBlank()

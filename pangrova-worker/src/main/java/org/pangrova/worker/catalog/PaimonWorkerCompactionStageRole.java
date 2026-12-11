@@ -1,6 +1,7 @@
 package org.pangrova.worker.catalog;
 
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.config.PangrovaConfiguration;
 import org.pangrova.protocol.catalog.PaimonCatalogFormat;
 import org.pangrova.protocol.maintenance.CompactionWorkerResources;
 
@@ -13,7 +14,7 @@ public final class PaimonWorkerCompactionStageRole implements WorkerCompactionSt
 
     @Override
     public CompactionWorkerResources resources(WorkerCatalogRuntime catalogs, CompactionStageChannel channel,
-            Path directory, long fileLimit, long spoolLimit) {
+            Path directory, long fileLimit, long spoolLimit, PangrovaConfiguration config) {
         var client = new PaimonStageControlClient(channel);
         return catalogs.compactionResources(PaimonCatalogFormat.class,
                 (declaration, tenant) -> client.access(declaration),

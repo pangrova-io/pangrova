@@ -175,6 +175,9 @@ public final class CanonicalTaskRequests {
         requireSecurityContext(request.getSecurity());
         org.pangrova.protocol.source.ExactSourceReadContract.requireTaskReadersSupported(request);
         boolean compact = request.getTaskKind() == org.pangrova.protocol.v2.TaskKind.TASK_KIND_COMPACT_STAGE;
+        if (!compact && request.getResourceGrant().hasCompactionNativeSort()) {
+            throw new IllegalArgumentException("A Native sort reservation requires its original COMPACT stage");
+        }
         if (compact) {
             org.pangrova.protocol.maintenance.CompactionStageCodec.decodeTask(request);
         } else {

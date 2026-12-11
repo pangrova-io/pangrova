@@ -604,6 +604,7 @@ artifacts:
       org.pangrova.worker.catalog.WorkerCompactionStageRole:
         - org.pangrova.worker.catalog.PaimonWorkerCompactionStageRole
         - org.pangrova.worker.catalog.IcebergWorkerCompactionStageRole
+        - org.pangrova.worker.catalog.IcebergNativeSortWorkerRole
 
   pangrova-standalone:
     path: pangrova-standalone

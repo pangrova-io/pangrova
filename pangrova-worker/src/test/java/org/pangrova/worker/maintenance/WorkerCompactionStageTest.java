@@ -400,7 +400,8 @@ class WorkerCompactionStageTest {
         var work = work(input);
         var original = request(work);
         var request = original.toBuilder().setResourceGrant(original.getResourceGrant().toBuilder()
-                .setNativeMemoryBytes(arrowBytes + veloxBytes).setSpillBytes(spoolBytes + spillBytes)).build();
+                .setCompactionNativeSort(budget.toWire()).setNativeMemoryBytes(arrowBytes + veloxBytes)
+                .setSpillBytes(spoolBytes + spillBytes)).build();
         var closeAttempted = new CountDownLatch(1);
         var allowClose = new AtomicBoolean();
         var physicalClosed = new AtomicBoolean();

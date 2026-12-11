@@ -1,6 +1,7 @@
 package org.pangrova.worker.catalog;
 
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.config.PangrovaConfiguration;
 import org.pangrova.protocol.maintenance.CompactionWorkerResources;
 
 import java.nio.file.Path;
@@ -16,7 +17,7 @@ public interface WorkerCompactionStageRole {
     String name();
 
     CompactionWorkerResources resources(WorkerCatalogRuntime catalogs, CompactionStageChannel channel,
-            Path directory, long fileLimit, long spoolLimit);
+            Path directory, long fileLimit, long spoolLimit, PangrovaConfiguration config);
 
     /** Explicit name selection: discovery neither enables a role nor supplies a storage grant. */
     static List<WorkerCompactionStageRole> selected(String selection) {

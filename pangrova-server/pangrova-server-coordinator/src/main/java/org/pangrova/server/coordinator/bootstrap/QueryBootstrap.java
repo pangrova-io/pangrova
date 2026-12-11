@@ -201,7 +201,8 @@ final class QueryBootstrap {
         // Retain the opened owner if host installation fails. Bootstrap rollback joins
         // it before stage operations, catalog or persistence can be closed.
         var policy = iceberg.map(catalogs -> catalogs.policy(deployment.policy())).orElse(deployment.policy());
-        installWorkerCompaction(policy, deployment.grants(), deployment.maxActiveRuns(),
+        var grants = iceberg.map(catalogs -> catalogs.grants(deployment.grants())).orElse(deployment.grants());
+        installWorkerCompaction(policy, grants, deployment.maxActiveRuns(),
                 deployment.leaseTtl());
         if (compactionRecovery != null) compactionRecovery.enable();
     }

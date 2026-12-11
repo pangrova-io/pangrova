@@ -99,6 +99,7 @@ class ProtoMessageFieldGoldenPropertyTest {
         RESOURCE_LIMIT_GOLDEN.put(20, "uint64");
         RESOURCE_LIMIT_GOLDEN.put(21, "uint64");
         RESOURCE_LIMIT_GOLDEN.put(22, "uint64");
+        RESOURCE_LIMIT_GOLDEN.put(23, "CompactionNativeSortReservation");
     }
 
     private static final Map<Integer, String> SHUFFLE_CONFIG_GOLDEN = new LinkedHashMap<>();

@@ -48,7 +48,9 @@ final class WorkerCompactionNativeResources implements NativeSortResources, Auto
 
     static WorkerCompactionNativeResources open(NativeSortBudget budget, TaskRequest original, String spillDirectory,
             NodeMemoryPool node, MemoryArbitrator arbitrator) {
-        budget.requireWithin(original.getResourceGrant());
+        if (!budget.equals(NativeSortBudget.original(original.getResourceGrant()))) {
+            throw new IllegalArgumentException("Native sort must use the exact original Worker reservation");
+        }
         Objects.requireNonNull(node, "Installed Worker node memory pool");
         Objects.requireNonNull(arbitrator, "Installed Worker memory arbitrator");
         long bytes = budget.hostArrowBytes();

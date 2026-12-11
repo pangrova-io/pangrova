@@ -12,18 +12,32 @@ import java.nio.file.Path;
 import java.util.Map;
 import java.util.Optional;
 
-/** Isolated Worker-side ordinary rewrite: no sorted Native grant, JDBC or final publication role. */
+/** Isolated stage-only rewrite. Only the separately provisioned Native role accepts a matching sorted grant. */
 @Internal
 public final class IcebergSdkCompactionCatalogFormat implements IcebergCompactionCatalogFormat {
     // One stream per active ordinary stage. The same bounded working set is checked in preflight and open.
     private static final int WINDOW_BYTES = 64 * 1024;
     private static final int STREAMS = 1;
 
+    private final Optional<CompactionWorkerResources.NativeSortBudget> nativeSort;
+
+    public IcebergSdkCompactionCatalogFormat() {
+        this.nativeSort = Optional.empty();
+    }
+
+    private IcebergSdkCompactionCatalogFormat(CompactionWorkerResources.NativeSortBudget budget) {
+        this.nativeSort = Optional.of(budget);
+    }
+
+    @Override public IcebergCompactionCatalogFormat withNativeSort(CompactionWorkerResources.NativeSortBudget budget) {
+        return new IcebergSdkCompactionCatalogFormat(budget);
+    }
+
     @Override
     public boolean supportsWorkerCompaction(SourceCatalogDeclaration declaration, TaskRequest request,
             CompactionStageCodec.Work work, long spoolLimit) {
         return IcebergCompactionWorkerResources.supports(declaration, request.getSecurity().getTenantId(), request,
-                work, spoolLimit, WINDOW_BYTES, STREAMS, Optional.empty());
+                work, spoolLimit, WINDOW_BYTES, STREAMS, nativeSort);
     }
 
     @Override
@@ -31,6 +45,6 @@ public final class IcebergSdkCompactionCatalogFormat implements IcebergCompactio
             Map<String, String> resolvedCatalog, IcebergCompactionAdmission.WorkerAccess stages, Path drafts,
             long fileLimit, long spoolLimit) {
         return new IcebergCompactionWorkerResources(declaration, tenant, resolvedCatalog, stages, drafts,
-                new IcebergReservedFileIO.Limits(fileLimit, spoolLimit, WINDOW_BYTES, STREAMS), Optional.empty());
+                new IcebergReservedFileIO.Limits(fileLimit, spoolLimit, WINDOW_BYTES, STREAMS), nativeSort);
     }
 }

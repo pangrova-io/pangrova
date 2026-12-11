@@ -25,20 +25,23 @@ public final class IcebergStageDeploymentTestSupport {
     /** Provision and start the existing listener with the real fixture's exact Worker and catalog deployment. */
     public static CoordinatorCompactionDeployment.StageControlLifetime start(Path directory, int port, Path ca,
             TestTlsAuthority.Identity server, Path credential, String worker, WorkerExecutionIdentity identity,
-            CompactionPlanningRequest original, IcebergWorkerStageOperations operations) {
+            CompactionPlanningRequest original, IcebergWorkerStageOperations operations,
+            java.util.Optional<org.pangrova.protocol.maintenance.CompactionWorkerResources.NativeSortBudget> nativeSort) {
         var binding = original.catalog();
         var scope = new StaticCompactionAdmission.CatalogScope(binding.getCatalogName(), binding.getCatalogIncarnationId(),
                 binding.getCatalogRevision(), HexFormat.of().formatHex(binding.getConfigurationFingerprint()
                         .getDigest().toByteArray()), original.tenant());
         var peer = new StaticCompactionAdmission.PeerResources(worker, identity.getAdmissionDomainId(),
                 identity.getIncarnationId(), credential.toString(), Set.of(original.tenant()), 1,
-                8 * MIB, 4 * MIB, 16 * MIB, 4 * MIB);
+                8 * MIB, nativeSort.map(b -> Math.addExact(b.sdkSpoolBytes(), b.veloxSpillBytes())).orElse(4 * MIB),
+                16 * MIB, 4 * MIB);
         var listener = new StaticCompactionTransport.Listener("localhost", port,
                 server.certificateChain().toString(), server.privateKey().toString(), ca.toString(), 4, 2, 4, 8000);
         var run = new StaticCompactionTransport.Run(1, 30000, original.budget(), 60000, 2, 2, 200, 100);
         var metadata = new IcebergCompactionDeploymentFactory.Metadata(directory.toString(), 2 * MIB, 4 * MIB, 4096, 4);
         var manifest = new IcebergCompactionDeploymentFactory.Manifest(1, listener, run, metadata,
-                List.of(scope), List.of(peer));
+                List.of(scope), List.of(peer), nativeSort.stream().map(b -> new IcebergCompactionDeploymentFactory.SortPeer(
+                        worker, identity.getAdmissionDomainId(), identity.getIncarnationId(), b)).toList());
         var path = directory.resolve("iceberg-compaction.json");
         try {
             JsonMapperFactory.writer().writeValue(path.toFile(), manifest);
@@ -50,7 +53,8 @@ public final class IcebergStageDeploymentTestSupport {
                 "coordinator.compaction.deployment.properties.manifest-file", path.toString()));
         var deployment = CoordinatorCompactionDeployments.prepare(configured,
                 CoordinatorBootstrapConfig.withDefaults("test-coordinator", 0)).orElseThrow();
-        var expected = new IcebergCompactionQualification(binding, original.tenant(), metadata.resources());
+        var expected = new IcebergCompactionQualification(binding, original.tenant(), metadata.resources(),
+                manifest.provisionedSort());
         if (!deployment.ordinaryIceberg().equals(List.of(expected)) || deployment.preparedRecovery().isPresent()) {
             throw new IllegalStateException("Configured Iceberg deployment differs from the original single format");
         }

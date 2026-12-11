@@ -17,6 +17,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Objects;
 import java.util.function.BiFunction;
+import java.util.function.Function;
 
 /** One format service qualified by trusted host policy, selected by the immutable, tenant-checked catalog. */
 @Internal
@@ -26,6 +27,7 @@ public final class CatalogCompactionResources<A, S extends CompactionCatalogForm
     private final ConnectorPluginInventory plugins;
     private final Class<S> service;
     private final BiFunction<SourceCatalogDeclaration, String, A> authorities;
+    private final Function<S, CompactionCatalogFormat<A>> role;
     private final Path drafts;
     private final long fileLimit;
     private final long spoolLimit;
@@ -33,6 +35,13 @@ public final class CatalogCompactionResources<A, S extends CompactionCatalogForm
     CatalogCompactionResources(WorkerCatalogRegistry catalogs, ConnectorPluginInventory plugins,
             Class<S> service, BiFunction<SourceCatalogDeclaration, String, A> authorities,
             Path drafts, long fileLimit, long spoolLimit) {
+        this(catalogs, plugins, service, authorities, drafts, fileLimit, spoolLimit, format -> format);
+    }
+
+    private CatalogCompactionResources(WorkerCatalogRegistry catalogs, ConnectorPluginInventory plugins,
+            Class<S> service, BiFunction<SourceCatalogDeclaration, String, A> authorities, Path drafts,
+            long fileLimit, long spoolLimit, Function<S, CompactionCatalogFormat<A>> role) {
+        this.role = Objects.requireNonNull(role);
         this.catalogs = Objects.requireNonNull(catalogs);
         this.plugins = Objects.requireNonNull(plugins);
         this.service = Objects.requireNonNull(service);
@@ -45,13 +54,20 @@ public final class CatalogCompactionResources<A, S extends CompactionCatalogForm
         this.spoolLimit = spoolLimit;
     }
 
+    /** Run the selected projection inside each acquired plugin scope, never on a leaked plugin object. */
+    CatalogCompactionResources<A, S> withRole(Function<S, CompactionCatalogFormat<A>> projection) {
+        return new CatalogCompactionResources<>(catalogs, plugins, service, authorities, drafts,
+                fileLimit, spoolLimit, projection);
+    }
+
     @Override public boolean supports(TaskRequest request, CompactionStageCodec.Work work) {
         validate(request, work);
         var selected = plugins.acquireService(work.catalog().getConnectorProvider(), service);
         if (selected.isEmpty()) return false;
         try (var owner = selected.orElseThrow()) {
             var declaration = catalogs.inspectDeclaration(work.catalog(), request.getSecurity().getTenantId());
-            return owner.call(format -> format.supportsWorkerCompaction(declaration, request, work, spoolLimit));
+            return owner.call(format -> role.apply(format)
+                    .supportsWorkerCompaction(declaration, request, work, spoolLimit));
         }
     }
 
@@ -62,7 +78,8 @@ public final class CatalogCompactionResources<A, S extends CompactionCatalogForm
         try {
             var tenant = request.getSecurity().getTenantId();
             var declaration = catalogs.acquirePrivateDeclaration(work.catalog(), tenant, raw -> {
-                if (!serviceOwner.call(format -> format.supportsWorkerCompaction(raw, request, work, spoolLimit))) {
+                if (!serviceOwner.call(format -> role.apply(format)
+                        .supportsWorkerCompaction(raw, request, work, spoolLimit))) {
                     throw new IllegalArgumentException("Catalog deployment does not qualify this compaction stage");
                 }
             });
@@ -70,7 +87,7 @@ public final class CatalogCompactionResources<A, S extends CompactionCatalogForm
                 var selected = declaration.declaration();
                 var access = Objects.requireNonNull(authorities.apply(selected.declaration(), tenant));
                 var physical = serviceOwner.call(format -> {
-                    var resources = format.workerCompactionResources(selected.declaration(), tenant,
+                    var resources = role.apply(format).workerCompactionResources(selected.declaration(), tenant,
                             selected.resolved(), access, drafts, fileLimit, spoolLimit);
                     if (!resources.supports(request, work)) {
                         throw new IllegalStateException("Compaction resources rejected the exact issued task");

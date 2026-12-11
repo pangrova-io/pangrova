@@ -31,6 +31,7 @@ public final class CompactionStageRequest {
     private final long deadlineEpochMs;
     private final String attemptSha256;
     private final byte[] canonical;
+    private final boolean nativeSort;
 
     private CompactionStageRequest(TaskRequest request, CompactionStageCodec.Work work) {
         var binding = work.catalog();
@@ -47,6 +48,7 @@ public final class CompactionStageRequest {
         pageOrdinal = work.pageOrdinal();
         deadlineEpochMs = request.getDeadlineEpochMs();
         attemptSha256 = Sha256Digests.sha256Hex(CanonicalTaskAdmissionSeals.create(request).getAttempt().toByteArray());
+        nativeSort = request.getResourceGrant().hasCompactionNativeSort();
         canonical = request.toByteArray();
     }
 
@@ -60,6 +62,9 @@ public final class CompactionStageRequest {
     public String principal() { return principal; }
     public SourceCatalogDeployment deployment() { return deployment; }
     public CompactionStage.Attempt attempt() { return attempt; }
+    /** Presence in the validated, re-opened original grant; never inferred from a remote peer's URI or flags. */
+    public boolean nativeSort() { return nativeSort; }
+
     public long pageOrdinal() { return pageOrdinal; }
     public long deadlineEpochMs() { return deadlineEpochMs; }
     public String attemptSha256() { return attemptSha256; }

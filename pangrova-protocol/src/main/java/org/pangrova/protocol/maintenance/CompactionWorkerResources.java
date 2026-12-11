@@ -5,6 +5,7 @@ import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.connector.api.compaction.CompactionStage;
+import org.pangrova.protocol.v2.CompactionNativeSortReservation;
 import org.pangrova.protocol.v2.StageResourceGrant;
 import org.pangrova.protocol.v2.TaskRequest;
 
@@ -39,6 +40,26 @@ public interface CompactionWorkerResources {
                     || veloxSpillBytes <= 0 || driverSlots <= 0) {
                 throw new IllegalArgumentException("Native compaction sorting requires finite positive resources");
             }
+        }
+
+        /** Serialize all five independent allocations into the original task, not a separate grant. */
+        public CompactionNativeSortReservation toWire() {
+            return CompactionNativeSortReservation.newBuilder().setHostArrowBytes(hostArrowBytes)
+                    .setVeloxMemoryBytes(veloxMemoryBytes).setSdkSpoolBytes(sdkSpoolBytes)
+                    .setVeloxSpillBytes(veloxSpillBytes).setDriverSlots(driverSlots).build();
+        }
+
+        /** Decode the original exact reservation and check the parent resources before stage admission. */
+        public static NativeSortBudget original(StageResourceGrant grant) {
+            if (!grant.hasCompactionNativeSort()
+                    || !grant.getCompactionNativeSort().getUnknownFields().asMap().isEmpty()) {
+                throw new IllegalArgumentException("Original known Native sort reservation is required");
+            }
+            var exact = grant.getCompactionNativeSort();
+            var budget = new NativeSortBudget(exact.getHostArrowBytes(), exact.getVeloxMemoryBytes(),
+                    exact.getSdkSpoolBytes(), exact.getVeloxSpillBytes(), exact.getDriverSlots());
+            budget.requireWithin(grant);
+            return budget;
         }
 
         /** The Worker rechecks the original grant before allocating any child resources. */

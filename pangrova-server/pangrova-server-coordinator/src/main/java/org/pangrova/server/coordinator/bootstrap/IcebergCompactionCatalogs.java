@@ -15,7 +15,10 @@ import org.pangrova.coordinator.query.statement.WorkerCompactionRunHost;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.enums.CatalogDeploymentUse;
 import org.pangrova.metadata.api.enums.CatalogState;
+import org.pangrova.coordinator.query.statement.WorkerCompactionAdmissionSelector;
 import org.pangrova.protocol.catalog.IcebergCompactionAdmission;
+import org.pangrova.protocol.catalog.IcebergCompactionPlanningFormat;
+import org.pangrova.protocol.v2.StageResourceGrant;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 
 import java.util.List;
@@ -81,6 +84,44 @@ public final class IcebergCompactionCatalogs {
         return new Current(descriptor, scopes.get(key), new SourceCatalogDeclaration(key.deployment(),
                 descriptor.provider(), descriptor.properties(), descriptor.allowedTenants(),
                 descriptor.storageContract()));
+    }
+
+    /** Refine the existing finite grant for a format-recognized sorted group only. */
+    public WorkerCompactionAdmissionSelector.QualifiedGrantPolicy grants(
+            WorkerCompactionAdmissionSelector.QualifiedGrantPolicy original) {
+        return (worker, security, work) -> {
+            var existing = original.grant(worker, security, work);
+            if (existing.isEmpty() || !ConnectorFormat.ICEBERG.connectorId().equals(
+                    work.catalog().getConnectorProvider())) {
+                return existing;
+            }
+            var tenant = security.getTenantId();
+            if (!admits(work.catalog(), tenant) || worker.workerExecutionIdentity() == null) return Optional.empty();
+            var fixed = current(work.catalog(), tenant);
+            var service = plugins.acquireService(fixed.declaration().provider(), IcebergCompactionPlanningFormat.class);
+            if (service.isEmpty()) return Optional.empty();
+            try (var owner = service.orElseThrow()) {
+                var kind = owner.call(format -> format.groupKind(work.attempt().group()));
+                if (kind == IcebergCompactionPlanningFormat.GroupKind.ORDINARY) {
+                    return existing.filter(grant -> !grant.hasCompactionNativeSort());
+                }
+                if (kind != IcebergCompactionPlanningFormat.GroupKind.NATIVE_SORT) return Optional.empty();
+                var peer = new IcebergCompactionQualification.Peer(worker.workerId(), worker.workerExecutionIdentity());
+                return sortedGrant(existing.orElseThrow(), fixed.qualification().nativeSort().get(peer),
+                        worker.availableMemoryBytes());
+            }
+        };
+    }
+
+    static Optional<StageResourceGrant> sortedGrant(StageResourceGrant existing,
+            org.pangrova.protocol.maintenance.CompactionWorkerResources.NativeSortBudget budget, long available) {
+        if (budget == null || existing.hasCompactionNativeSort()) return Optional.empty();
+        long nativeBytes = Math.addExact(budget.hostArrowBytes(), budget.veloxMemoryBytes());
+        if (nativeBytes > available || existing.getJvmHeapBytes() > available - nativeBytes) return Optional.empty();
+        var exact = existing.toBuilder().setNativeMemoryBytes(nativeBytes)
+                .setCompactionNativeSort(budget.toWire()).build();
+        budget.requireWithin(exact);
+        return Optional.of(exact);
     }
 
     /** Narrow the existing deployment policy; its independent Worker resource grants remain required. */
