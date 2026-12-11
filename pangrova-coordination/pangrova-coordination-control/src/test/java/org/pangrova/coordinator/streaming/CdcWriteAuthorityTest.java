@@ -87,7 +87,17 @@ class CdcWriteAuthorityTest {
         assertThat(tracker.peekWriteState("q-cdc").cdcSource()).isEqualTo(source);
     }
 
-    private static final class EventHandle implements org.pangrova.connector.api.metadata.RealtimeCdcOutputHandle { }
+    private static final class EventHandle implements org.pangrova.connector.api.metadata.RealtimeCdcOutputHandle {
+        @Override public org.pangrova.connector.api.metadata.RealtimeCdcEventAllocation eventAllocation() {
+            var base = new org.pangrova.connector.api.metadata.AcceptedSourceSnapshot(
+                    new org.pangrova.connector.api.metadata.SourceCatalogDeployment("catalog", "fixture", 1),
+                    "tenant-a", "event-table", 1, "file:///fixture/events", 7,
+                    "_pangrova/prepared/" + "1".repeat(64) + ".manifest", new byte[32], new byte[32], 20,
+                    "V2", "1".repeat(64), 1);
+            return new org.pangrova.connector.api.metadata.RealtimeCdcEventAllocation(base, "fixture-memwal",
+                    java.util.UUID.fromString("00112233-4455-6677-8899-aabbccddeeff"));
+        }
+    }
 
     private static final class Handle
             implements org.pangrova.connector.api.metadata.ConnectorOutputTableHandle { }

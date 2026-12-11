@@ -7,6 +7,9 @@ import org.pangrova.common.api.annotation.Experimental;
 public interface RealtimeCdcOutputHandle extends ConnectorOutputTableHandle {
     String MODE = "CDC_EVENT_APPEND";
 
+    /** Exact original accepted base and immutable staging owner. */
+    RealtimeCdcEventAllocation eventAllocation();
+
     @Override
     default String writeMode() {
         return MODE;

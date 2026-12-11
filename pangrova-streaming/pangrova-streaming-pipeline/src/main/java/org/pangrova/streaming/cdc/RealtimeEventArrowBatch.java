@@ -8,6 +8,7 @@ import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.pangrova.batch.arrow.ArrowRowImageWriter;
 import org.pangrova.batch.arrow.ArrowScalarWriter;
+import org.pangrova.connector.api.metadata.RealtimeCdcEventSchema;
 import org.pangrova.streaming.api.cdc.CdcEnvelope;
 import org.pangrova.streaming.api.cdc.CdcRow;
 import org.pangrova.streaming.api.cdc.CdcSourceImageSchema;
@@ -24,20 +25,8 @@ import java.util.UUID;
 /** Builds an immutable bounded, partition-local standard Arrow IPC event fragment for staging. */
 final class RealtimeEventArrowBatch {
     private static final int MAX_EVENTS = 10_000;
-    private static final Schema EVENT_SCHEMA = new Schema(List.of(
-            required("event_id", ArrowType.Utf8.INSTANCE),
-            required("source_provider", ArrowType.Utf8.INSTANCE),
-            required("source_incarnation", ArrowType.Utf8.INSTANCE),
-            required("topic", ArrowType.Utf8.INSTANCE),
-            required("partition", new ArrowType.Int(Integer.SIZE, true)),
-            required("offset", new ArrowType.Int(Long.SIZE, true)),
-            required("decode_ordinal", new ArrowType.Int(Integer.SIZE, true)),
-            required("operation", ArrowType.Utf8.INSTANCE),
-            Field.nullable("before_image", ArrowType.Binary.INSTANCE),
-            Field.nullable("after_image", ArrowType.Binary.INSTANCE),
-            required("source_table", ArrowType.Utf8.INSTANCE),
-            required("source_schema_sha256", ArrowType.Utf8.INSTANCE),
-            required("source_record_sha256", ArrowType.Utf8.INSTANCE)));
+    private static final Schema EVENT_SCHEMA = new Schema(RealtimeCdcEventSchema.columns().stream()
+            .map(RealtimeEventArrowBatch::field).toList());
 
     private RealtimeEventArrowBatch() {}
 
@@ -122,8 +111,15 @@ final class RealtimeEventArrowBatch {
         }
     }
 
-    private static Field required(String name, ArrowType type) {
-        return Field.notNullable(name, type);
+    private static Field field(RealtimeCdcEventSchema.Column column) {
+        ArrowType type = switch (column.type()) {
+            case VARCHAR -> ArrowType.Utf8.INSTANCE;
+            case INTEGER -> new ArrowType.Int(Integer.SIZE, true);
+            case BIGINT -> new ArrowType.Int(Long.SIZE, true);
+            case VARBINARY -> ArrowType.Binary.INSTANCE;
+            default -> throw new IllegalArgumentException("Unsupported typed realtime event column");
+        };
+        return column.nullable() ? Field.nullable(column.name(), type) : Field.notNullable(column.name(), type);
     }
 
     private static final class ImageBudget {

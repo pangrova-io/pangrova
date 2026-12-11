@@ -15,6 +15,10 @@ import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
 import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
+import org.pangrova.connector.api.metadata.RealtimeCdcWriteMetadata;
+import org.pangrova.connector.api.metadata.RealtimeCdcPublicationControl;
+import org.pangrova.connector.api.metadata.RealtimeCdcOutputHandle;
+import org.pangrova.connector.api.metadata.RealtimeCdcEventAllocation;
 import org.pangrova.connector.api.metadata.SourceSchemaEvolutionIntent;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.connector.api.metadata.SourceScalarIndexIntent;
@@ -40,7 +44,8 @@ import java.util.UUID;
 import java.util.function.Supplier;
 
 /** Tenant-scoped SQL metadata and catalog CAS after one journaled Native publication. */
-public final class LanceMetadata implements ConnectorMetadata {
+public final class LanceMetadata implements ConnectorMetadata,
+        RealtimeCdcWriteMetadata {
     private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(LanceMetadata.class);
     private final String catalog;
     private final String warehouse;
@@ -198,7 +203,8 @@ public final class LanceMetadata implements ConnectorMetadata {
     public List<FileColumnDeclaration> getFileColumnDeclarations(ConnectorSession session, ConnectorTableHandle table) {
         return getTableReadMetadata(session, table).requireExactDeclaration().fileColumns();
     }
-    @Override public ConnectorTableReadMetadata getTableReadMetadata(ConnectorSession session, ConnectorTableHandle table) {
+    @Override public ConnectorTableReadMetadata getTableReadMetadata(
+            ConnectorSession session, ConnectorTableHandle table) {
         return new ConnectorTableReadMetadata(getTableMetadata(session, table),
                 TableDeclarationEvidence.EXACT);
     }
@@ -474,6 +480,61 @@ public final class LanceMetadata implements ConnectorMetadata {
         var next = new LanceTableHandle(catalog, current.tenantId(), current.table(), current.tableId(),
                 current.datasetUri(), columns, properties, schema, 0, Math.addExact(current.revision(), 1), 0);
         store.get().replaceUnpublishedDefinition(current, next);
+    }
+
+    private Optional<RealtimeCdcPublicationControl> realtimeControl() {
+        // The existing host control object may expose this separate shared SPI.
+        // Merely having ordinary Native metadata control never qualifies realtime writes.
+        return controlPlane.filter(RealtimeCdcPublicationControl.class::isInstance)
+                .map(RealtimeCdcPublicationControl.class::cast);
+    }
+
+    @Override
+    public boolean supportsRealtimeCdcEvents(ConnectorSession session, ConnectorTableHandle table) {
+        var pinned = requireTable(session, table);
+        return pinned.version() > 0 && LanceRealtimeCdcOutputHandle.exactColumns(pinned)
+                && realtimeControl().filter(
+                        RealtimeCdcPublicationControl::realtimeEventsQualified)
+                        .isPresent();
+    }
+
+    @Override
+    public RealtimeCdcOutputHandle beginRealtimeCdcEvents(
+            ConnectorSession session, ConnectorTableHandle table) {
+        var pinned = requireTable(session, table);
+        if (!supportsRealtimeCdcEvents(session, pinned)) {
+            throw new UnsupportedOperationException("Lance realtime event runtime is not qualified");
+        }
+        var accepted = store.get().loadSnapshot(pinned).reference();
+        var directory = realtimeControl().orElseThrow().observeRealtimeEventStore(session, accepted);
+        var allocation = new RealtimeCdcEventAllocation(
+                accepted, directory, UUID.randomUUID());
+        return new LanceRealtimeCdcOutputHandle(pinned, allocation,
+                RealtimeCdcOutputHandle.MODE);
+    }
+
+    @Override
+    public CommittedWrite finishRealtimeCdcEvents(ConnectorSession session,
+            RealtimeCdcOutputHandle output, List<byte[]> fragments,
+            DistributedWriteCommitContext context) {
+        if (!(output instanceof LanceRealtimeCdcOutputHandle event)) {
+            throw new IllegalArgumentException("Expected the original Lance realtime output handle");
+        }
+        var table = requireTable(session, event.table());
+        var allocation = event.eventAllocation();
+        if (context.cdcSource() == null || context.cdcSource().physicalSource().isEmpty() || context.copyFile() != null
+                || !context.tenantId().equals(table.tenantId()) || context.baseSnapshotId() != table.version()
+                || !allocation.matchesAcceptedBase(store.get().loadSnapshot(table).reference())) {
+            throw new IllegalArgumentException(
+                    "Lance realtime intent differs from its original accepted source and table");
+        }
+        var control = realtimeControl().filter(
+                RealtimeCdcPublicationControl::realtimeEventsQualified)
+                .orElseThrow(() -> new UnsupportedOperationException(
+                        "Original realtime event runtime is not qualified"));
+        // Native control consumes the current original journal claim and actual independent reopen proof.
+        // No ordinary APPEND, base snapshot publication or source offset acknowledgement occurs here.
+        return control.publishRealtimeEvents(session, allocation, fragments, context);
     }
 
     @Override public ConnectorOutputTableHandle beginInsert(ConnectorSession session, ConnectorTableHandle table) {
