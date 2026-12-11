@@ -252,7 +252,8 @@ final class IcebergAcceptedReads {
                 || !seed.metadataUri().equals(requested.metadataFileLocation())) {
             throw new IllegalArgumentException("Initial Iceberg view has only its exact empty selection");
         }
-        return withInitialTable(seed, table -> IcebergReadBinder.bindDiscoveredData(table, discovered, requested, check));
+        return withInitialTable(seed,
+                table -> IcebergReadBinder.bindDiscoveredData(table, discovered, requested, check));
     }
 
     ConnectorReadDiscovery discover(ConnectorMetadata metadata, ConnectorSession session,
