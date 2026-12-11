@@ -972,7 +972,12 @@ public final class TrainingDatasetStatementService {
         var export = version.export().orElseThrow();
         var job = jobs.findJob(key.id().tenantId(), export.jobId()).orElseThrow();
         if (job.state() == GenerationJobState.PUBLISHED) {
-            validateRetainedSource(version);
+            var retained = validateRetainedSource(version);
+            if (version.definition().publicMaterializedVector(retained.size())) {
+                // Automatic reconciliation must still use the independently accepted release.
+                // An unavailable release leaves the existing publication retry obligation intact.
+                requirePublicMaterializedSources(sources(retained));
+            }
             var storage = storageAuthority.requireCurrent(version);
             var manifest = manifest(version);
             return lifecycle.markPublished(key, manifest, version.intent().orElseThrow(),
@@ -984,7 +989,7 @@ public final class TrainingDatasetStatementService {
         return version;
     }
 
-    private void validateRetainedSource(Version version) {
+    private List<SourceHoldStatus> validateRetainedSource(Version version) {
         var key = version.definition().key();
         var stored = lifecycle.sourceHolds(key);
         if (version.definition().publicSnapshotVector()
@@ -993,10 +998,11 @@ public final class TrainingDatasetStatementService {
             var members = DatasetRetainedSourceAuthority.validate(version, logical, stored);
             DatasetRetainedSourceAuthority.requirePinned(version, members);
             members.forEach(member -> retention.validate(version, member));
-            return;
+            return members;
         }
         DatasetRetainedSourceAuthority.requireSinglePinned(version, stored);
         retention.validate(version, stored.get(0));
+        return stored;
     }
 
     private void requireSourceDeployment(Version version) {
