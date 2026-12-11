@@ -91,10 +91,8 @@ final class AppendRetainedReadFixture {
         var baseSource = new SourceRef("iceberg", physical.catalog(), physical.schema(), physical.table());
         var targetSelected = fixture.selectedAt(SOURCE.schema(), SOURCE.table(), input.target());
         var beforeSelected = fixture.selectedAt(SOURCE.schema(), SOURCE.table(), input.before());
-        var baseSelected = fixture.selectedAt(baseSource.schema(), baseSource.table(), input.baseSnapshot());
         String tenant = fixture.actor().tenantId();
         var observed = provider.describeExactSelected(SOURCE, tenant, targetSelected, before.policyFingerprint());
-        var baseObserved = provider.describeExactSelected(baseSource, tenant, baseSelected, before.policyFingerprint());
         var id = AttemptId.random();
         try (var drain = MaterializationRetainedExecutionDrainFixture.open(fixture.db(), mode)) {
             var next = AffectedKeyInsertReadFenceIntegrationTest.reserve(repository, fixture,
@@ -104,6 +102,12 @@ final class AppendRetainedReadFixture {
                             context.destination()),
                     new AffectedKeyInsertReadFenceIntegrationTest.ReservationFence(context.epoch(), drain.incarnation(),
                             Optional.empty(), CommandId.random()), List.of());
+            var logicalBase = RetainedIncrementalReadFixture.originalBase(fixture, published);
+            var baseSelected = logicalBase.read();
+            assertThat(logicalBase.source()).isEqualTo(baseSource);
+            assertThat(baseSelected.snapshotId().orElseThrow()).isEqualTo(input.baseSnapshot());
+            var baseObserved = logicalBase.token();
+            assertThat(baseObserved.policyFingerprint()).isNotEqualTo(before.policyFingerprint());
             repository.pinReader(new ReaderPin(published.id(), ReaderId.refreshAttempt(id),
                     "materialization-attempt:" + id.value(), Instant.now().plusSeconds(900), Instant.now()));
             var pins = drain.acquireInterval(fixture, next, published, List.of(

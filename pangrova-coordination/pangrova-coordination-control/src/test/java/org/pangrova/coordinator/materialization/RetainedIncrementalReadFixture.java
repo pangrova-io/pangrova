@@ -66,6 +66,16 @@ final class RetainedIncrementalReadFixture {
         }
     }
 
+    static PublishedMaterializationBaseRead originalBase(AffectedKeyInsertReadFenceIntegrationTest.Fixture fixture,
+            Generation generation) {
+        var actor = fixture.actor();
+        var requester = new QuerySession(actor.queryId(), actor.sessionProperties(), actor.userIdentity(),
+                actor.tenantId(), actor.queryAuthority(), actor.traceContext());
+        return PublishedMaterializationBaseRead.observe(generation, requester, fixture.registry(),
+                new org.pangrova.persistence.materialization.postgresql.JdbcNativeMaterializationCommits(fixture.db()),
+                fixture::compiler, fixture.sourceAuthority());
+    }
+
     static void requireNoReleaseCandidate(AffectedKeyInsertReadFenceIntegrationTest.Fixture fixture,
             AttemptId id) throws Exception {
         var store = new JdbcMaterializationRetainedReadReleases(fixture.db());

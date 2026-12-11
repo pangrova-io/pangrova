@@ -133,7 +133,7 @@ final class MaterializationRetainedAdmission implements MaterializationInsertAdm
             throw MaterializationException.fenceRejected("Original interval execution owner changed");
         }
         try (var permit = query.enterOperation()) {
-            return Optional.of(qualifyInterval(request, requester.withInternalMaterializationExecution(),
+            return Optional.of(qualifyInterval(request, requester,
                     catalogs, runtime, recorded.reservation()));
         }
     }
@@ -223,7 +223,7 @@ final class MaterializationRetainedAdmission implements MaterializationInsertAdm
     /** Resolves the producing generation only inside the confirmed operation. */
     private static MaterializationRetainedAdmission qualifyInterval(ExecutionRequest request, QuerySession requester,
             CatalogRegistry catalogs, RuntimeAuthority runtime, MaterializationRetainedReadHolds reservation) {
-        if (!requester.internalMaterializationExecution() || requester.queryAuthority().isEmpty()
+        if (requester.internalMaterializationExecution() || requester.queryAuthority().isEmpty()
                 || requester.snapshotReadFence().isPresent()
                 || reservation.scope().kind() != request.attempt().refreshKind()) {
             throw MaterializationException.fenceRejected("Interval requires its confirmed internal execution");
@@ -243,11 +243,24 @@ final class MaterializationRetainedAdmission implements MaterializationInsertAdm
         var generation = runtime.generation().apply(reference.generation())
                 .filter(value -> value.producingAttempt().equals(reference.producingAttempt())).orElseThrow(() ->
                         MaterializationException.evidenceMismatch("Original retained base generation is absent"));
+        var observed = PublishedMaterializationBaseRead.observe(generation, requester, catalogs, runtime.commits(),
+                runtime.definitionCompiler(), runtime.accessControl());
+        var physical = reservation.selection(RetainedReadRole.BASE_PHYSICAL);
+        if (!physical.source().equals(observed.source()) || !observed.token().pinnable()
+                || !physical.snapshot().connectorId().equals(observed.token().connectorId())
+                || !physical.snapshot().snapshotToken().equals(observed.token().snapshotToken())
+                || !physical.snapshot().hasSameShape(observed.token())
+                || physical.selectedSnapshot() != observed.read().snapshotId().orElseThrow()
+                || !physical.sourceIdentity().equals(observed.read().sourceIdentity())) {
+            throw MaterializationException.evidenceMismatch(
+                    "Original base hold differs from its protected logical read");
+        }
         var base = new MaterializationAdmissionEvidence.BaseRead(generation,
-                reservation.selection(RetainedReadRole.BASE_PHYSICAL).expectedPin(scope),
+                physical.expectedPin(scope),
                 reservation.selection(RetainedReadRole.BEFORE).expectedPin(scope));
-        return new MaterializationRetainedAdmission(catalogs, runtime, request, requester, target, provider,
-                Optional.of(base), Optional.of(reservation));
+        return new MaterializationRetainedAdmission(catalogs, runtime, request,
+                requester.withInternalMaterializationExecution(), target, provider, Optional.of(base),
+                Optional.of(reservation));
     }
 
     private static void requireAffectedRequest(ExecutionRequest request, QuerySession requester,
