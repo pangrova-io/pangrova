@@ -32,7 +32,8 @@ public record CoordinatorBootstrapConfig(
         String indexBasePath,
         IndexingConfig indexingConfig,
         org.pangrova.coordinator.generation.DurableGenerationDispatcher.Settings artifactDispatchSettings,
-        org.pangrova.coordinator.generation.DurableGenerationPublisher.PollSettings artifactPublicationSettings) {
+        org.pangrova.coordinator.generation.DurableGenerationPublisher.PollSettings artifactPublicationSettings,
+        long trainingDatasetSourceReadBytesPerTask) {
 
     public CoordinatorBootstrapConfig {
         if (core == null) {
@@ -56,9 +57,24 @@ public record CoordinatorBootstrapConfig(
         if (artifactPublicationSettings == null) {
             throw new IllegalArgumentException("artifactPublicationSettings must not be null");
         }
+        if (trainingDatasetSourceReadBytesPerTask < 0) {
+            throw new IllegalArgumentException("Dataset compute source read budget must not be negative");
+        }
         // metadataJdbcConfig, securityConfig, observabilityBootstrapConfig are
         // nullable — they are only required when the corresponding feature flag
         // is enabled. Callers must check featureFlags before accessing them.
+    }
+
+    /** Default unqualified retained source I/O for existing bootstrap callers. */
+    public CoordinatorBootstrapConfig(CoreConfig core, FeatureFlags featureFlags, QueryConfig query,
+            TransportConfig transport, WorkerHealthConfig workerHealth, MetadataJdbcConfig metadataJdbcConfig,
+            SecurityConfig securityConfig, ObservabilityConfig observabilityBootstrapConfig,
+            String indexBasePath, IndexingConfig indexingConfig,
+            org.pangrova.coordinator.generation.DurableGenerationDispatcher.Settings artifactDispatchSettings,
+            org.pangrova.coordinator.generation.DurableGenerationPublisher.PollSettings artifactPublicationSettings) {
+        this(core, featureFlags, query, transport, workerHealth, metadataJdbcConfig, securityConfig,
+                observabilityBootstrapConfig, indexBasePath, indexingConfig, artifactDispatchSettings,
+                artifactPublicationSettings, 0);
     }
 
     /** Creates a configuration with indexing and artifact maintenance unconfigured. */

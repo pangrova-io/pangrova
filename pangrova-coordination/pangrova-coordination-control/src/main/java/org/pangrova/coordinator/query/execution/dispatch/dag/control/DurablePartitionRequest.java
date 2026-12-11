@@ -90,7 +90,7 @@ public final class DurablePartitionRequest {
 
     private static StageResourceGrant resourceGrant(PreparedPartition partition, List<OperatorBinding> bindings) {
         var spec = partition.authority().dispatchSpec();
-        long reads = 0;
+        long reads = spec.stageGraph().requireStage(partition.lease().stageId()).exactSourceReadBytesPerTask();
         long writes = 0;
         for (var binding : bindings) {
             reads = Math.addExact(reads, binding.getResources().getObjectStoreReadBytes());

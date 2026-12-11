@@ -268,7 +268,7 @@ public final class DurableStageRuntime {
                 return prepared.stream().map(partition -> {
                     if (!(partition instanceof PreparedTask task)) return partition;
                     var request = hydrated.next();
-                    if (!dependencies.sourceReads().requiresTerminalReader(request)) return task;
+                    if (!dependencies.sourceReads().requiresRetainedReader(request)) return task;
                     var worker = reselectQualifiedWorker(task, request, placement, support);
                     return (WindowPartition) new PreparedTask(task.evidence(), worker, request);
                 }).toList();

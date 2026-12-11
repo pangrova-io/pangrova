@@ -42,6 +42,10 @@ void attachOriginalSelectedLanceReads(TaskExecutorConfig& config) {
     const auto& partition = detail.scan_partition();
     const auto& accepted = partition.accepted_snapshot();
     const bool read = config.task_type == TASK_KIND_READ && config.operator_bindings.empty();
+    const bool retainedCompute = config.task_type == TASK_KIND_SHUFFLE_WRITE &&
+        config.operator_bindings.empty() && !config.is_result_task && config.shuffle_execution.has_value() &&
+        config.num_shuffle_partitions > 0 && config.control_epoch != 0 && config.attempt_id != 0 &&
+        config.fencing_token != 0;
     bool exportPartition = false;
     if (config.task_type == TASK_KIND_BACKGROUND_EXPORT && config.operator_bindings.size() == 1) {
       const auto& binding = config.operator_bindings.begin()->second;
@@ -50,7 +54,7 @@ void attachOriginalSelectedLanceReads(TaskExecutorConfig& config) {
           output.execution_kind() == ARTIFACT_EXECUTION_KIND_EXPORT &&
           output.work_kind() == ARTIFACT_WORK_KIND_RELATIONAL_PARTITION;
     }
-    if ((!read && !exportPartition) || split.selected_lance || !partition.has_accepted_snapshot() || !accepted.has_catalog() ||
+    if ((!read && !exportPartition && !retainedCompute) || split.selected_lance || !partition.has_accepted_snapshot() || !accepted.has_catalog() ||
         accepted.tenant_id() != config.tenant_id || config.tenant_id.empty() ||
         accepted.dataset_uri() != split.file_path || std::to_string(accepted.version()) != split.source_snapshot ||
         split.data_object_id != accepted.table_id() + ":" + std::to_string(accepted.version()) + ":" +

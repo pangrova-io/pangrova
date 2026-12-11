@@ -179,7 +179,17 @@ final class FeatureExportStageGraph {
             OperatorBinding sink, int maxAttempts,
             Optional<TrainingExportPartitionPlanner.Allocation> independentAllocation,
             Optional<FixedAllocation> fixedAllocation) {
+        return prepare(graph, jobId, sources, sink, maxAttempts, independentAllocation, fixedAllocation, 0);
+    }
+
+    static Prepared prepare(AuthorizedStageGraph graph, String jobId, Map<String, List<GenerationSplit>> sources,
+            OperatorBinding sink, int maxAttempts,
+            Optional<TrainingExportPartitionPlanner.Allocation> independentAllocation,
+            Optional<FixedAllocation> fixedAllocation, long retainedComputeSourceReadBytesPerTask) {
         requireSourceAllocations(graph, sources);
+        if (retainedComputeSourceReadBytesPerTask < 0) {
+            throw new IllegalArgumentException("Negative source read budget");
+        }
         if (independentAllocation.isPresent() && fixedAllocation.isPresent()) {
             throw new IllegalArgumentException("An export cannot use two partition allocation contracts");
         }
@@ -221,10 +231,14 @@ final class FeatureExportStageGraph {
             var bound = new BoundExecutionPlan(plan, terminal ? List.of(sink) : List.of());
             var kind = terminal ? GenerationPageKind.RELATIONAL_PARTITION : GenerationPageKind.RELATIONAL_COMPUTE;
             int parallelism = independentAllocation.map(value -> value.pages().size()).orElse(stage.parallelism());
-            stages.add(GenerationStageGraph.StagePlan.of(stage.stageId(), parallelism, kind, plan,
+            var frozenStage = GenerationStageGraph.StagePlan.of(stage.stageId(), parallelism, kind, plan,
                     GenerationStageTemplateCodec.freeze(bound, List.of()),
                     stage.sources().stream().map(source -> source.qualifiedName()).toList(),
-                    stage.outputNames(), terminal, stage.coalescibleHashInputs(), stage.splittableHashInputs()));
+                    stage.outputNames(), terminal, stage.coalescibleHashInputs(), stage.splittableHashInputs());
+            if (!terminal && !stage.sources().isEmpty()) {
+                frozenStage = frozenStage.withExactSourceReadBytesPerTask(retainedComputeSourceReadBytesPerTask);
+            }
+            stages.add(frozenStage);
             var allocations = independentAllocation.map(TrainingExportPartitionPlanner.Allocation::pages)
                     .orElseGet(() -> frozen.pages(stage.stageId()));
             pages.addAll(pages(stage.stageId(), jobId, allocations, kind, maxAttempts, pages.size()));

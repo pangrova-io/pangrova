@@ -212,6 +212,15 @@ class DatasetNativePartitionPlanTest {
 
     @Test
     void qualifiedTerminalExportHydratesOnlyOriginalReceiptsWithinItsCommittedGrant() throws Exception {
+        verifyRetainedStage(false);
+    }
+
+    @Test
+    void qualifiedComputeProducerUsesTheOriginalShuffleTaskAndExplicitSourceGrant() throws Exception {
+        verifyRetainedStage(true);
+    }
+
+    private void verifyRetainedStage(boolean compute) throws Exception {
         var original = split(7);
         var iceberg = icebergFile();
         var paimon = paimonFile();
@@ -225,16 +234,28 @@ class DatasetNativePartitionPlanTest {
                         .setTabularOutputSchema(SubstraitRelationLayout.rootSchema(
                                 Plan.parseFrom(relational).getRelations(0).getRoot()))).build();
         Instant now = Instant.now();
-        var task = TaskRequest.newBuilder().setTaskKind(TaskKind.TASK_KIND_BACKGROUND_EXPORT)
+        var taskBuilder = TaskRequest.newBuilder()
+                .setTaskKind(compute ? TaskKind.TASK_KIND_SHUFFLE_WRITE : TaskKind.TASK_KIND_BACKGROUND_EXPORT)
                 .setDeadlineEpochMs(now.plusSeconds(60).toEpochMilli())
                 .setAttempt(TaskAttemptId.newBuilder().setTaskId("original-task").setQueryOrJobId("original-job")
                         .setAttemptId(1).setFencingToken(2).setControlEpoch(3).setPlanEpoch(4)
                         .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId("owner")
                                 .setOwnerIncarnation("owner-incarnation").setFencingToken(5)))
-                .setSubstraitPlan(ByteString.copyFrom(exported.planBytes())).addOperatorBindings(binding)
+                .setSubstraitPlan(ByteString.copyFrom(compute ? relational : exported.planBytes()))
                 .setResourceGrant(StageResourceGrant.newBuilder().setCpuSlots(1)
-                        .setNativeMemoryBytes(1024L * 1024 * 1024).setObjectStoreReadBytes(1024L * 1024 * 1024))
-                .addSplits(original).addSplits(iceberg).addSplits(paimon).build();
+                        .setNativeMemoryBytes(1024L * 1024 * 1024)
+                        .setObjectStoreReadBytes(compute ? 4096 : 1024L * 1024 * 1024))
+                .addSplits(original).addSplits(iceberg).addSplits(paimon);
+        if (compute) {
+            taskBuilder.setExecutionOptions(org.pangrova.protocol.v2.TaskExecutionOptions.newBuilder().setShuffle(
+                    org.pangrova.protocol.v2.ShuffleTaskOptions.newBuilder().setPartitionCount(2)
+                            .setExecutionBinding(org.pangrova.protocol.v2.ShuffleExecutionBinding.newBuilder()
+                                    .setShuffleId("original-shuffle").setPlanEpoch(4)
+                                    .setExecutionOwner(taskBuilder.getAttempt().getExecutionOwner()))));
+        } else {
+            taskBuilder.addOperatorBindings(binding);
+        }
+        var task = taskBuilder.build();
         var job = new GenerationJob("tenant", "original-job", "training-dataset/test",
                 GenerationOutputTypeIds.TABULAR_EXPORT, "generation", SOURCE, "3", GenerationExecutionKind.EXPORT,
                 GenerationDependencySet.sourceSnapshotsWithOutputSchema(
@@ -251,7 +272,8 @@ class DatasetNativePartitionPlanTest {
                     return candidates.stream().map(candidate -> fixture.planReadSplit(session(), candidate.split(),
                             candidate.projection(), new NativeDatasetReadReceiptPort.ReadPlanningLimits(
                                     candidate.deadline(), 1024))).toList();
-                }, actor -> Optional.of(inventoryDigest));
+                }, actor -> compute ? Optional.empty() : Optional.of(inventoryDigest),
+                actor -> compute ? Optional.of(inventoryDigest) : Optional.empty());
         var restored = preparation.revalidate(job, List.of(SubmitTaskRequest.from(task))).get(0);
         var actual = restored.taskRequest();
         assertThat(observed).containsExactly(job);

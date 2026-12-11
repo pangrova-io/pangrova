@@ -205,23 +205,33 @@ public final class ExactSourceReadContract {
                 || split.getSplitId().startsWith(ID_PREFIX);
     }
 
-    /** The full original task contract is required for retained terminal exports, never the task kind alone. */
+    /** Exact selected partition metadata remains distinct from an ordinary unqualified Lance scan. */
+    public static boolean requiresRetainedPartitionReader(DataSplit split) {
+        if (!split.hasFileDetail() || !split.getFileDetail().hasScanPartition()) return false;
+        var partition = split.getFileDetail().getScanPartition();
+        return partition.hasExactReadReceipts() || (partition.hasAcceptedSnapshot()
+                && !partition.getAcceptedSnapshot().getExactRevisionScopeSha256().isEmpty());
+    }
+
+    /** The full original task contract is required for retained export stages, never the task kind alone. */
     public static void requireTaskReadersSupported(TaskRequest request) {
-        boolean terminal = request.getTaskKind() == TaskKind.TASK_KIND_BACKGROUND_EXPORT
-                && request.getSplitsList().stream().anyMatch(ExactSourceReadContract::requiresExactFileReader);
-        if (!terminal) {
+        boolean retained = (request.getTaskKind() == TaskKind.TASK_KIND_BACKGROUND_EXPORT
+                || request.getTaskKind() == TaskKind.TASK_KIND_SHUFFLE_WRITE)
+                && request.getSplitsList().stream().anyMatch(split ->
+                        requiresExactFileReader(split) || requiresRetainedPartitionReader(split));
+        if (!retained) {
             request.getSplitsList().forEach(split -> requireTaskReaderSupported(split, request.getTaskKind()));
             return;
         }
-        var projection = NativeDatasetReadPlanCodec.terminalExportProjection(request);
-        NativeDatasetReadPlanCodec.requireTerminalReadBudget(request, projection);
+        var projection = NativeDatasetReadPlanCodec.retainedExportProjection(request);
+        NativeDatasetReadPlanCodec.requireRetainedReadBudget(request, projection);
         for (var split : request.getSplitsList()) {
             if (!requiresExactFileReader(split)) continue;
             var source = publicationScope(split).orElseThrow(() ->
-                    new IllegalArgumentException("Terminal exact file requires its original retained table root"));
+                    new IllegalArgumentException("Retained exact file requires its original retained table root"));
             if (locatorKind(source.format().name()) != ExactSourceLocatorKind.OBJECT_REVISION
                     || require(split).provider() != StorageType.S3) {
-                throw new IllegalArgumentException("Terminal exact file must use its qualified original S3 reader");
+                throw new IllegalArgumentException("Retained exact file must use its qualified original S3 reader");
             }
         }
     }

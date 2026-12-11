@@ -284,6 +284,15 @@ public final class CoordinatorOptions {
                             + "Requires worker.spill.directory and is bounded by Worker-local policy.")
                     .build();
 
+    /** Explicit I/O grant for each retained Dataset compute task, independent of its memory allowance. */
+    public static final ConfigOption<Long> TRAINING_DATASET_SOURCE_READ_BYTES_PER_TASK =
+            ConfigOptions.key("coordinator.training-dataset.source-read.max-bytes-per-task")
+                    .longType()
+                    .defaultValue(0L)
+                    .withDescription("Exact retained source read bytes per compute task; zero is unavailable. "
+                            + "Requires independent same-release Native qualification.")
+                    .build();
+
     // ---- Worker Management ----
 
     public static final ConfigOption<Duration> WORKER_HEARTBEAT_TIMEOUT =

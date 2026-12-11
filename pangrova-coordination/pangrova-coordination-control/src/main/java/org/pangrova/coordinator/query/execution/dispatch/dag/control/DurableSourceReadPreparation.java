@@ -8,7 +8,6 @@ import org.pangrova.generation.api.exception.GenerationSourceUnsupportedExceptio
 import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptCodec;
 import org.pangrova.protocol.source.ExactSourceReadContract;
-import org.pangrova.protocol.substrait.SubstraitPlanCodec;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.v2.CapabilityInventory;
@@ -30,6 +29,7 @@ public final class DurableSourceReadPreparation {
     private final Clock clock;
     private final CandidatePlanner receiptPlanner;
     private final Function<GenerationJob, Optional<String>> terminalQualification;
+    private final Function<GenerationJob, Optional<String>> computeQualification;
 
     /** Exact metadata only, not the independent Native task admission. */
     @FunctionalInterface
@@ -57,7 +57,15 @@ public final class DurableSourceReadPreparation {
     /** Original receipt planning plus independent release qualification, absent by default. */
     public DurableSourceReadPreparation(Consumer<GenerationJob> snapshotValidator, Clock clock,
             CandidatePlanner receiptPlanner, Function<GenerationJob, Optional<String>> terminalQualification) {
+        this(snapshotValidator, clock, receiptPlanner, terminalQualification, job -> Optional.empty());
+    }
+
+    /** Both qualifications are supplied by the same existing deployment release owner. */
+    public DurableSourceReadPreparation(Consumer<GenerationJob> snapshotValidator, Clock clock,
+            CandidatePlanner receiptPlanner, Function<GenerationJob, Optional<String>> terminalQualification,
+            Function<GenerationJob, Optional<String>> computeQualification) {
         this.terminalQualification = Objects.requireNonNull(terminalQualification, "terminal qualification");
+        this.computeQualification = Objects.requireNonNull(computeQualification, "compute qualification");
         this.snapshotValidator = Objects.requireNonNull(snapshotValidator, "snapshotValidator");
         this.clock = Objects.requireNonNull(clock, "clock");
         this.receiptPlanner = Objects.requireNonNull(receiptPlanner, "receiptPlanner");
@@ -76,37 +84,44 @@ public final class DurableSourceReadPreparation {
         // serves all newly claimed partitions in this same bounded window.
         snapshotValidator.accept(job);
         requireCurrentDeadlines(requests);
+        var exactTasks = requests.stream().filter(this::requiresRetainedReader).toList();
+        if (exactTasks.isEmpty()) return requests;
+        var kind = exactTasks.get(0).taskRequest().getTaskKind();
+        if (exactTasks.stream().anyMatch(task -> task.taskRequest().getTaskKind() != kind)) {
+            throw new IllegalStateException("Retained source dispatch window crosses original stage kinds");
+        }
         var candidates = new ArrayList<ReadCandidate>();
-        for (var request : requests) collectReceiptCandidates(request, candidates);
-        if (candidates.isEmpty() && requests.stream().noneMatch(this::requiresTerminalReader)) return requests;
-        var selected = candidates.isEmpty() ? List.<DataSplit>of() : receiptPlanner.plan(job, List.copyOf(candidates));
-        requireOriginalSelections(candidates, selected);
-        requireCurrentDeadlines(requests);
-        var qualified = terminalInventory(job);
+        for (var request : exactTasks) collectReceiptCandidates(request, candidates);
+        var qualified = retainedInventory(job, kind);
         if (qualified.isEmpty()) {
             // Preserve the original private metadata-only qualification until the independent release is admitted.
             throw new GenerationSourceUnsupportedException("Durable export of exact retained receipts has no"
                     + " qualified Native materialized reader; the job cannot dispatch until one is admitted");
         }
+        // Validate the exact frozen task grant before materializing selected source receipts.
+        for (var request : exactTasks) NativeDatasetReadPlanCodec.retainedExportProjection(request.taskRequest());
+        var selected = candidates.isEmpty() ? List.<DataSplit>of() : receiptPlanner.plan(job, List.copyOf(candidates));
+        requireOriginalSelections(candidates, selected);
+        requireCurrentDeadlines(requests);
         var updated = new ArrayList<SubmitTaskRequest>(requests.size());
         int cursor = 0;
         for (var request : requests) {
-            if (!requiresTerminalReader(request)) {
+            if (!requiresRetainedReader(request)) {
                 updated.add(request);
                 continue;
             }
             var task = request.taskRequest().toBuilder();
-            var projection = NativeDatasetReadPlanCodec.terminalExportProjection(request.taskRequest());
+            var projection = NativeDatasetReadPlanCodec.retainedExportProjection(request.taskRequest());
             for (int index = 0; index < task.getSplitsCount(); index++) {
                 if (needsExactManifest(task.getSplits(index))) task.setSplits(index, selected.get(cursor++));
             }
             var hydrated = task.build();
-            NativeDatasetReadPlanCodec.requireTerminalReadBudget(hydrated, projection);
+            NativeDatasetReadPlanCodec.requireRetainedReadBudget(hydrated, projection);
             ExactSourceReadContract.requireTaskReadersSupported(hydrated);
             updated.add(request.withBoundTask(hydrated));
         }
-        if (cursor != selected.size() || !qualified.equals(terminalInventory(job))) {
-            throw new IllegalStateException("Retained terminal export changed its original qualification cohort");
+        if (cursor != selected.size() || !qualified.equals(retainedInventory(job, kind))) {
+            throw new IllegalStateException("Retained export changed its original qualification cohort");
         }
         requireCurrentDeadlines(updated);
         return List.copyOf(updated);
@@ -116,21 +131,27 @@ public final class DurableSourceReadPreparation {
     public java.util.function.Predicate<CapabilityInventory> workerSupport(GenerationJob job,
             SubmitTaskRequest request) {
         if (!GenerationOutputTypeIds.TABULAR_EXPORT.equals(job.artifactType())
-                || job.dependencySet().tabularInputs().isEmpty() || !requiresTerminalReader(request)) {
+                || job.dependencySet().tabularInputs().isEmpty() || !requiresRetainedReader(request)) {
             return inventory -> true;
         }
-        var digest = terminalInventory(job).orElseThrow(() -> new GenerationSourceUnsupportedException(
-                "Retained export no longer has its original same-release Native owner"));
+        var digest = retainedInventory(job, request.taskRequest().getTaskKind())
+                .orElseThrow(() -> new GenerationSourceUnsupportedException(
+                        "Retained export no longer has its original same-release Native owner"));
         return inventory -> Sha256Digests.matchesSha256(inventory.toByteArray(), digest);
     }
 
-    public boolean requiresTerminalReader(SubmitTaskRequest request) {
+    public boolean requiresRetainedReader(SubmitTaskRequest request) {
         return request.taskRequest().getSplitsList().stream().anyMatch(split -> needsExactManifest(split)
                 || ExactSourceReadContract.requiresExactFileReader(split));
     }
 
-    private Optional<String> terminalInventory(GenerationJob job) {
-        return terminalQualification.apply(job).filter(Sha256Digests::isSha256Hex);
+    private Optional<String> retainedInventory(GenerationJob job, TaskKind kind) {
+        Optional<String> qualification = switch (kind) {
+            case TASK_KIND_BACKGROUND_EXPORT -> terminalQualification.apply(job);
+            case TASK_KIND_SHUFFLE_WRITE -> computeQualification.apply(job);
+            default -> Optional.empty();
+        };
+        return qualification.filter(Sha256Digests::isSha256Hex);
     }
 
     private static boolean needsExactManifest(DataSplit split) {
@@ -145,7 +166,7 @@ public final class DurableSourceReadPreparation {
         var retained = task.getSplitsList().stream().filter(DurableSourceReadPreparation::needsExactManifest).toList();
         if (retained.isEmpty()) return;
         try {
-            var plan = SubstraitPlanCodec.parse(task.getSubstraitPlan());
+            var plan = org.pangrova.protocol.substrait.SubstraitPlanCodec.parse(task.getSubstraitPlan());
             var projection = task.getTaskKind() == TaskKind.TASK_KIND_BACKGROUND_EXPORT
                     ? NativeDatasetReadPlanCodec.physicalExportProjection(plan, task.getOperatorBindingsList())
                     : NativeDatasetReadPlanCodec.physicalProjection(plan);

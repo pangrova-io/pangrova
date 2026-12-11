@@ -50,12 +50,20 @@ public record GenerationStageGraph(int formatVersion, GenerationGraphPurpose pur
     public record StagePlan(int stageId, int parallelism, GenerationPageKind pageKind,
             String planBase64, String planSha256, GenerationStageTemplate template,
             List<String> sourceKeys, List<String> outputNames, boolean publicationOutput,
-            boolean coalescibleHashInputs, List<String> splittableHashInputs) {
+            boolean coalescibleHashInputs, List<String> splittableHashInputs, long exactSourceReadBytesPerTask) {
         public StagePlan(int stageId, int parallelism, GenerationPageKind pageKind, String planBase64,
                 String planSha256, GenerationStageTemplate template, List<String> sourceKeys,
                 List<String> outputNames, boolean publicationOutput) {
             this(stageId, parallelism, pageKind, planBase64, planSha256, template, sourceKeys,
-                    outputNames, publicationOutput, false, List.of());
+                    outputNames, publicationOutput, false, List.of(), 0);
+        }
+
+        public StagePlan(int stageId, int parallelism, GenerationPageKind pageKind, String planBase64,
+                String planSha256, GenerationStageTemplate template, List<String> sourceKeys,
+                List<String> outputNames, boolean publicationOutput,
+                boolean coalescibleHashInputs, List<String> splittableHashInputs) {
+            this(stageId, parallelism, pageKind, planBase64, planSha256, template, sourceKeys,
+                    outputNames, publicationOutput, coalescibleHashInputs, splittableHashInputs, 0);
         }
 
         public StagePlan {
@@ -66,6 +74,12 @@ public record GenerationStageGraph(int formatVersion, GenerationGraphPurpose pur
             if (stageId < 0 || parallelism < 0
                     || (parallelism == 0 && pageKind != GenerationPageKind.SOURCE_MAP)) {
                 throw new IllegalArgumentException("Invalid durable stage coordinates");
+            }
+            if (exactSourceReadBytesPerTask < 0 || (exactSourceReadBytesPerTask > 0
+                    && (pageKind != GenerationPageKind.RELATIONAL_COMPUTE || sourceKeys.isEmpty()
+                            || publicationOutput))) {
+                throw new IllegalArgumentException(
+                        "Exact source read budget belongs to a retained local compute stage");
             }
             if (coalescibleHashInputs && (pageKind != GenerationPageKind.RELATIONAL_COMPUTE
                     || parallelism < 2 || !sourceKeys.isEmpty())) {
@@ -112,6 +126,12 @@ public record GenerationStageGraph(int formatVersion, GenerationGraphPurpose pur
             return new StagePlan(stageId, parallelism, kind, Base64.getEncoder().encodeToString(plan),
                     Sha256Digests.sha256Hex(plan), template,
                     sourceKeys, outputNames, publicationOutput, coalescibleHashInputs, splittableHashInputs);
+        }
+
+        /** Freezes the deployment's explicit per-task source I/O allowance with the original graph. */
+        public StagePlan withExactSourceReadBytesPerTask(long bytes) {
+            return new StagePlan(stageId, parallelism, pageKind, planBase64, planSha256, template,
+                    sourceKeys, outputNames, publicationOutput, coalescibleHashInputs, splittableHashInputs, bytes);
         }
 
         public byte[] planBytes() {

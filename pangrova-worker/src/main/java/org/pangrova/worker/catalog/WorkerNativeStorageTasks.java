@@ -42,11 +42,12 @@ public final class WorkerNativeStorageTasks {
         if (bindings.isEmpty()) return request;
         if (catalogs == null) throw new IllegalStateException("Native dataset task requires Worker catalog runtime");
         var local = request.toBuilder();
-        boolean retainedTerminal = request.getTaskKind() == TaskKind.TASK_KIND_BACKGROUND_EXPORT;
+        boolean retainedExport = request.getTaskKind() == TaskKind.TASK_KIND_BACKGROUND_EXPORT
+                || request.getTaskKind() == TaskKind.TASK_KIND_SHUFFLE_WRITE;
         PhysicalProjection projection = request.getSplitsList().stream().anyMatch(split -> {
             if (!split.hasFileDetail() || !split.getFileDetail().hasScanPartition()) return false;
             var partition = split.getFileDetail().getScanPartition();
-            return partition.hasExactReadReceipts() || (retainedTerminal && partition.hasAcceptedSnapshot()
+            return partition.hasExactReadReceipts() || (retainedExport && partition.hasAcceptedSnapshot()
                     && !partition.getAcceptedSnapshot().getExactRevisionScopeSha256().isEmpty());
         }) ? selectedProjection(request) : null;
         for (var entry : bindings.entrySet()) {
@@ -208,8 +209,9 @@ public final class WorkerNativeStorageTasks {
         }
         var source = partition.getAcceptedSnapshot();
         boolean readTask = request.getTaskKind() == TaskKind.TASK_KIND_READ;
-        boolean terminalExport = request.getTaskKind() == TaskKind.TASK_KIND_BACKGROUND_EXPORT;
-        if ((!readTask && !terminalExport)
+        boolean retainedExport = request.getTaskKind() == TaskKind.TASK_KIND_BACKGROUND_EXPORT
+                || request.getTaskKind() == TaskKind.TASK_KIND_SHUFFLE_WRITE;
+        if ((!readTask && !retainedExport)
                 || !"lance".equals(split.getConnectorId())
                 || split.getFileDetail().getFileFormat() != FileFormat.FILE_FORMAT_LANCE
                 || !source.getTenantId().equals(request.getSecurity().getTenantId())
@@ -226,9 +228,10 @@ public final class WorkerNativeStorageTasks {
     }
 
     private static PhysicalProjection selectedProjection(TaskRequest request) {
-        if (request.getTaskKind() == TaskKind.TASK_KIND_BACKGROUND_EXPORT) {
-            var projection = NativeDatasetReadPlanCodec.terminalExportProjection(request);
-            NativeDatasetReadPlanCodec.requireTerminalReadBudget(request, projection);
+        if (request.getTaskKind() == TaskKind.TASK_KIND_BACKGROUND_EXPORT
+                || request.getTaskKind() == TaskKind.TASK_KIND_SHUFFLE_WRITE) {
+            var projection = NativeDatasetReadPlanCodec.retainedExportProjection(request);
+            NativeDatasetReadPlanCodec.requireRetainedReadBudget(request, projection);
             return projection;
         }
         if (request.getOperatorBindingsCount() != 0 || request.getSubstraitPlan().isEmpty()) {

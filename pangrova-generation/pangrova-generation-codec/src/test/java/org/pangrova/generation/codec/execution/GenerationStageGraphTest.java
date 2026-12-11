@@ -79,6 +79,15 @@ class GenerationStageGraphTest {
         assertThat(GenerationStageGraphCodec.decode(GenerationStageGraphCodec.encode(graph), GenerationStageGraphCodec.sha256(graph))).isEqualTo(graph);
         assertThat(graph.stages()).extracting(GenerationStageGraph.StagePlan::stageId).containsExactly(0, 5);
         assertThat(graph.requireStage(5).sourceKeys()).containsExactly("lake.raw.events", "lake.raw.accounts");
+        assertThat(new String(GenerationStageGraphCodec.encode(graph), java.nio.charset.StandardCharsets.UTF_8))
+                .doesNotContain("exactSourceReadBytesPerTask");
+        var configured = new GenerationStageGraph(graph.formatVersion(), graph.purpose(),
+                List.of(source.withExactSourceReadBytesPerTask(123_456), terminal), graph.exchanges(), List.of());
+        var configuredBytes = GenerationStageGraphCodec.encode(configured);
+        var restored = GenerationStageGraphCodec.decode(configuredBytes, GenerationStageGraphCodec.sha256(configured));
+        assertThat(restored.requireStage(5).exactSourceReadBytesPerTask()).isEqualTo(123_456);
+        assertThat(restored.requireStage(0).exactSourceReadBytesPerTask()).isZero();
+        assertThat(GenerationStageGraphCodec.sha256(restored)).isNotEqualTo(GenerationStageGraphCodec.sha256(graph));
         byte[] corrupt = GenerationStageGraphCodec.encode(graph);
         corrupt[0] ^= 1;
         assertThatThrownBy(() -> GenerationStageGraphCodec.decode(corrupt, GenerationStageGraphCodec.sha256(graph)))

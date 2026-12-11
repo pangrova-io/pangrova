@@ -120,6 +120,15 @@ class FeatureExportAllocationTest {
         assertThat(prepared.pages().stream().filter(page -> page.stageId() == 1).flatMap(page -> page.splits().stream()))
                 .containsExactlyInAnyOrderElementsOf(left);
         assertThat(prepared.graph().exchanges()).hasSize(1);
+        long sourceBudget = 8L * 1024 * 1024;
+        var configured = FeatureExportStageGraph.prepare(graph, "vector-job", source, sink, 2,
+                Optional.empty(), Optional.of(allocation), sourceBudget);
+        assertThat(configured.graph().requireStage(1).exactSourceReadBytesPerTask()).isEqualTo(sourceBudget);
+        assertThat(configured.graph().requireStage(0).exactSourceReadBytesPerTask()).isZero();
+        assertThat(configured.graph().requireStage(1).planSha256())
+                .isEqualTo(prepared.graph().requireStage(1).planSha256());
+        assertThat(configured.pages()).isEqualTo(prepared.pages());
+        assertThat(prepared.graph().requireStage(1).exactSourceReadBytesPerTask()).isZero();
     }
 
     @Test

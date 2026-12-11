@@ -102,7 +102,26 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
             org.pangrova.coordinator.query.execution.dispatch.dag.control.DurableSourceReadPreparation
                     .CandidatePlanner receiptPlanner,
             java.util.function.Function<org.pangrova.generation.api.job.GenerationJob,
-                    Optional<String>> terminalQualification) {
+                    Optional<String>> terminalQualification,
+            java.util.function.Function<org.pangrova.generation.api.job.GenerationJob,
+                    Optional<String>> computeQualification) {
+        public Dependencies(GenerationJobStore store, TaskScheduler scheduler, WorkerManager workerManager,
+                TaskDispatcher taskDispatcher, CoordinatorTaskTracker taskTracker, String coordinatorId,
+                LongSupplier epochSupplier, GenerationExecutionOwnership executionOwnership,
+                org.pangrova.persistence.generation.api.execution.GenerationStageExecutionStore stages,
+                org.pangrova.persistence.generation.api.exchange.GenerationStageExchangeStore exchanges,
+                GenerationMultipartJournal multipartJournal,
+                org.pangrova.coordinator.query.execution.dispatch.dag.DAGDispatchEngine dagEngine,
+                Consumer<org.pangrova.generation.api.job.GenerationJob> snapshotValidator,
+                org.pangrova.coordinator.query.execution.dispatch.dag.control.DurableSourceReadPreparation
+                        .CandidatePlanner receiptPlanner,
+                java.util.function.Function<org.pangrova.generation.api.job.GenerationJob,
+                        Optional<String>> terminalQualification) {
+            this(store, scheduler, workerManager, taskDispatcher, taskTracker, coordinatorId, epochSupplier,
+                    executionOwnership, stages, exchanges, multipartJournal, dagEngine, snapshotValidator,
+                    receiptPlanner, terminalQualification, job -> Optional.empty());
+        }
+
         public Dependencies(GenerationJobStore store, TaskScheduler scheduler, WorkerManager workerManager,
                 TaskDispatcher taskDispatcher, CoordinatorTaskTracker taskTracker, String coordinatorId,
                 LongSupplier epochSupplier, GenerationExecutionOwnership executionOwnership,
@@ -115,7 +134,7 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
                         .CandidatePlanner receiptPlanner) {
             this(store, scheduler, workerManager, taskDispatcher, taskTracker, coordinatorId, epochSupplier,
                     executionOwnership, stages, exchanges, multipartJournal, dagEngine, snapshotValidator,
-                    receiptPlanner, job -> Optional.empty());
+                    receiptPlanner, job -> Optional.empty(), job -> Optional.empty());
         }
     }
 
@@ -174,7 +193,7 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
         this.sourceReads = new org.pangrova.coordinator.query.execution.dispatch.dag.control
                 .DurableSourceReadPreparation(snapshotValidator, clock, dependencies.receiptPlanner(),
-                        dependencies.terminalQualification());
+                        dependencies.terminalQualification(), dependencies.computeQualification());
         this.requestFactory = new GenerationDispatchRequestFactory(dependencies.stages(), traceContexts, sourceReads);
         var runtime = new org.pangrova.coordinator.query.execution.dispatch.dag.control
                 .DurableStageRuntime.Dependencies(

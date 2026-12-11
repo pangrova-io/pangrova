@@ -697,16 +697,36 @@ bool retainedTerminalExport(const proto::TaskRequest& request) {
       output.work_kind() == proto::ARTIFACT_WORK_KIND_RELATIONAL_PARTITION;
 }
 
-void requireRetainedTerminalReadBudget(const proto::TaskRequest& request) {
-  if (request.task_kind() != proto::TASK_KIND_BACKGROUND_EXPORT) return;
+// A retained compute stage already owns a durable external Shuffle producer
+// and its independently configured source I/O budget. Ordinary READ is unchanged.
+bool retainedComputeExport(const proto::TaskRequest& request) {
+  if (request.task_kind() != proto::TASK_KIND_SHUFFLE_WRITE || request.operator_bindings_size() != 0 ||
+      request.execution_options().direct_result_output() || request.execution_options().has_write() ||
+      request.deadline_epoch_ms() == 0 || request.resource_grant().object_store_read_bytes() == 0 ||
+      request.resource_grant().object_store_write_bytes() != 0 || request.resource_grant().native_memory_bytes() == 0 ||
+      request.attempt().control_epoch() == 0 || request.attempt().attempt_id() == 0 ||
+      request.attempt().fencing_token() == 0 || !request.attempt().has_execution_owner()) return false;
+  const auto& owner = request.attempt().execution_owner();
+  const auto& shuffle = request.execution_options().shuffle();
+  return !owner.owner_id().empty() && !owner.owner_incarnation().empty() && owner.fencing_token() != 0 &&
+      shuffle.has_execution_binding() && shuffle.partition_count() != 0;
+}
+
+bool retainedExportStage(const proto::TaskRequest& request) {
+  return retainedTerminalExport(request) || retainedComputeExport(request);
+}
+
+void requireRetainedExportReadBudget(const proto::TaskRequest& request) {
+  if (request.task_kind() != proto::TASK_KIND_BACKGROUND_EXPORT &&
+      request.task_kind() != proto::TASK_KIND_SHUFFLE_WRITE) return;
   uint64_t bytes = 0;
   bool retained = false;
   bool ordinary = false;
   const uint64_t grant = request.resource_grant().object_store_read_bytes();
   auto charge = [&](const proto::ExactObjectRevisionRef& revision) {
-    if (!retainedTerminalExport(request) || !revision.has_size_bytes() ||
+    if (!retainedExportStage(request) || !revision.has_size_bytes() ||
         revision.provider() != proto::ExactObjectRevisionRef::PROVIDER_S3 || revision.size_bytes() > grant - bytes) {
-      throw std::runtime_error("Retained terminal read requires its original bounded exact object grant");
+      throw std::runtime_error("Retained export read requires its original bounded exact object grant");
     }
     bytes += revision.size_bytes();
     retained = true;
@@ -726,14 +746,14 @@ void requireRetainedTerminalReadBudget(const proto::TaskRequest& request) {
       continue;
     }
     if (!partition.has_exact_read_receipts() || !partition.exact_read_receipts().has_manifest()) {
-      throw std::runtime_error("Retained terminal read lacks its original selected object receipts");
+      throw std::runtime_error("Retained export read lacks its original selected object receipts");
     }
     const auto& receipts = partition.exact_read_receipts();
     charge(receipts.manifest().revision());
     for (const auto& object : receipts.objects()) charge(object.revision());
   }
   if (retained && (ordinary || bytes == 0)) {
-    throw std::runtime_error("Retained terminal read requires every original exact object receipt");
+    throw std::runtime_error("Retained export read requires every original exact object receipt");
   }
 }
 
@@ -741,7 +761,7 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
   // The ordinary DWIO path opens current keys and caches by path. It cannot
   // honor an exact provider revision, even if the file length still matches.
   if (pangrova::split::requiresExactSourceReader(split) &&
-      ((request.task_kind() != proto::TASK_KIND_READ && !retainedTerminalExport(request)) ||
+      ((request.task_kind() != proto::TASK_KIND_READ && !retainedExportStage(request)) ||
        !(split.has_iceberg_exact_table_root() || split.has_paimon_exact_table_root()) ||
        split.exact_source_revision().provider() != proto::ExactObjectRevisionRef::PROVIDER_S3)) {
     throw std::runtime_error("Exact source-file revision requires a qualified version-aware Native reader");
@@ -2144,7 +2164,7 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request) {
   config.substrait_plan.assign(
       request.substrait_plan().begin(), request.substrait_plan().end());
 
-  requireRetainedTerminalReadBudget(request);
+  requireRetainedExportReadBudget(request);
   config.splits.reserve(request.splits_size());
   std::unordered_set<std::string> split_ids;
   std::unordered_set<std::string> manifest_partitions;

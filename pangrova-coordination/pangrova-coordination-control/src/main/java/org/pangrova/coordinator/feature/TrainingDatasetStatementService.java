@@ -133,15 +133,25 @@ public final class TrainingDatasetStatementService {
 
     /** Export configuration and its metadata-only current profile lookup, never provider credentials. */
     public record ExportStorage(String artifactUri, CurrentStorageProfile profiles,
-            DatasetPhysicalServingPolicy servingPolicy) {
+            DatasetPhysicalServingPolicy servingPolicy, long sourceReadBytesPerComputeTask) {
         public ExportStorage(String artifactUri, CurrentStorageProfile profiles) {
-            this(artifactUri, profiles, DatasetPhysicalServingPolicy.unavailable());
+            this(artifactUri, profiles, DatasetPhysicalServingPolicy.unavailable(), 0);
+        }
+
+        public ExportStorage(String artifactUri, CurrentStorageProfile profiles, long sourceReadBytesPerComputeTask) {
+            this(artifactUri, profiles, DatasetPhysicalServingPolicy.unavailable(), sourceReadBytesPerComputeTask);
+        }
+
+        public ExportStorage(String artifactUri, CurrentStorageProfile profiles,
+                DatasetPhysicalServingPolicy servingPolicy) {
+            this(artifactUri, profiles, servingPolicy, 0);
         }
 
         public ExportStorage {
             Objects.requireNonNull(artifactUri);
             Objects.requireNonNull(profiles);
             Objects.requireNonNull(servingPolicy);
+            if (sourceReadBytesPerComputeTask < 0) throw new IllegalArgumentException("Negative source read budget");
         }
     }
 
@@ -189,7 +199,8 @@ public final class TrainingDatasetStatementService {
         this.access = Objects.requireNonNull(access);
         this.compiler = Objects.requireNonNull(compiler);
         servingPolicy = storage.servingPolicy();
-        planner = new DurableTabularExportPlanner(splitPlanner, storage.artifactUri(), catalogs, storage.profiles());
+        planner = new DurableTabularExportPlanner(splitPlanner, storage.artifactUri(), catalogs, storage.profiles(),
+                storage.sourceReadBytesPerComputeTask());
         retention = new TrainingDatasetSourceRetention(catalogs, paimonSourceAuthority);
         qualification = DatasetRetainedSourceAuthority.qualificationPlanner(catalogs, retention);
         storageAuthority = version -> TrainingDatasetStorageAuthority.requireCurrent(catalogs, version,
@@ -749,7 +760,18 @@ public final class TrainingDatasetStatementService {
     /** Returns only the release's independently qualified Native inventory for the existing original job. */
     @org.pangrova.common.api.annotation.Internal
     public Optional<String> terminalExportInventory(GenerationJob job) {
-        if (!servingPolicy.terminalExportEnabled() || !job.artifactId().startsWith("training-dataset/")) {
+        return retainedExportInventory(job, false);
+    }
+
+    /** Separate release proof for the original Intermediate Native + Shuffle stage. */
+    @org.pangrova.common.api.annotation.Internal
+    public Optional<String> computeExportInventory(GenerationJob job) {
+        return retainedExportInventory(job, true);
+    }
+
+    private Optional<String> retainedExportInventory(GenerationJob job, boolean compute) {
+        if (!(compute ? servingPolicy.computeExportEnabled() : servingPolicy.terminalExportEnabled())
+                || !job.artifactId().startsWith("training-dataset/")) {
             return Optional.empty();
         }
         var version = requireExportVersion(job);
@@ -764,7 +786,8 @@ public final class TrainingDatasetStatementService {
         if (sources.stream().anyMatch(source -> !"s3".equals(java.net.URI.create(source.location()).getScheme()))) {
             return Optional.empty();
         }
-        return servingPolicy.terminalExportInventory(sources.stream().map(SourceVersion::from).toList());
+        var cohort = sources.stream().map(SourceVersion::from).toList();
+        return compute ? servingPolicy.computeExportInventory(cohort) : servingPolicy.terminalExportInventory(cohort);
     }
 
     /** Metadata only for the original private retained materialized job, after its committed claim. */

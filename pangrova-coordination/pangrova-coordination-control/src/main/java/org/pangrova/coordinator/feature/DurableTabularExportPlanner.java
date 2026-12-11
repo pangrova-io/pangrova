@@ -90,6 +90,7 @@ final class DurableTabularExportPlanner {
     private final ProtectedSourceSchemaVerifier sourceSchemaVerifier;
     private final CatalogRegistry catalogs;
     private final CurrentStorageProfile profiles;
+    private final long retainedComputeSourceReadBytesPerTask;
 
     /** Uses actual pinned connector splits and the sole durable artifact store. */
     DurableTabularExportPlanner(SnapshotGenerationSplitPlanner splitPlanner,
@@ -100,6 +101,16 @@ final class DurableTabularExportPlanner {
     /** The new export planner borrows only its existing current profile metadata authority. */
     DurableTabularExportPlanner(SnapshotGenerationSplitPlanner splitPlanner,
             String baseArtifactUri, CatalogRegistry catalogRegistry, CurrentStorageProfile profiles) {
+        this(splitPlanner, baseArtifactUri, catalogRegistry, profiles, 0);
+    }
+
+    DurableTabularExportPlanner(SnapshotGenerationSplitPlanner splitPlanner,
+            String baseArtifactUri, CatalogRegistry catalogRegistry, CurrentStorageProfile profiles,
+            long retainedComputeSourceReadBytesPerTask) {
+        if (retainedComputeSourceReadBytesPerTask < 0) {
+            throw new IllegalArgumentException("Negative source read budget");
+        }
+        this.retainedComputeSourceReadBytesPerTask = retainedComputeSourceReadBytesPerTask;
         this.splitPlanner = Objects.requireNonNull(splitPlanner, "splitPlanner must not be null");
         if (baseArtifactUri == null || baseArtifactUri.isBlank()) {
             throw new IllegalArgumentException("baseArtifactUri must not be blank");
@@ -194,6 +205,16 @@ final class DurableTabularExportPlanner {
         String allocationDigest = fixedAllocation.map(FeatureExportStageGraph.FixedAllocation::sha256)
                 .orElseGet(() -> allocation.map(TrainingExportPartitionPlanner.Allocation::sha256)
                         .orElse("fixed-topology"));
+        long sourceReadBudget = members.size() > 1 && compiled.stageGraph().stages().stream()
+                .anyMatch(stage -> !"OUTPUT".equals(stage.taskType()) && !stage.sources().isEmpty())
+                        ? retainedComputeSourceReadBytesPerTask : 0;
+        if (sourceReadBudget > 0) {
+            var digest = Sha256Digests.sha256();
+            Sha256Digests.updateUtf8Frame(digest, "retained-source-read-budget-v1");
+            Sha256Digests.updateUtf8Frame(digest, allocationDigest);
+            Sha256Digests.updateUtf8Frame(digest, Long.toString(sourceReadBudget));
+            allocationDigest = HexFormat.of().formatHex(digest.digest());
+        }
         GenerationPlan plan = TabularExportPlanBuilder.build(compiled.planBytes());
         DeferredAuthorizationScope authorizationScope = authorizationScope(feature, compiled);
         var physicalSchema = storageScope == null ? null : trainingOutputSchema(compiled);
@@ -235,7 +256,7 @@ final class DurableTabularExportPlanner {
         }
         OperatorBinding sink = sinkBuilder.build();
         var prepared = FeatureExportStageGraph.prepare(compiled.stageGraph(), identity.jobId(), splits, sink,
-                MAX_ATTEMPTS, allocation, fixedAllocation);
+                MAX_ATTEMPTS, allocation, fixedAllocation, sourceReadBudget);
         List<GenerationPage> pages = prepared.pages();
         Instant now = Instant.now();
         GenerationJob job = buildJob(

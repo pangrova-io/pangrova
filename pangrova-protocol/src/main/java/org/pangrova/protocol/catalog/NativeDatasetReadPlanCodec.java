@@ -207,8 +207,42 @@ public final class NativeDatasetReadPlanCodec {
         }
     }
 
+    /** Existing durable Shuffle producer; no ordinary READ task gains an additional grant. */
+    public static PhysicalProjection computeExportProjection(TaskRequest request) {
+        var attempt = request.getAttempt();
+        var owner = attempt.getExecutionOwner();
+        var shuffle = request.getExecutionOptions().getShuffle();
+        if (request.getTaskKind() != TaskKind.TASK_KIND_SHUFFLE_WRITE || !request.hasAttempt()
+                || !attempt.hasExecutionOwner() || owner.getOwnerId().isBlank()
+                || owner.getOwnerIncarnation().isBlank() || owner.getFencingToken() <= 0
+                || attempt.getControlEpoch() <= 0 || attempt.getAttemptId() <= 0 || attempt.getFencingToken() <= 0
+                || request.getDeadlineEpochMs() <= 0 || request.getResourceGrant().getObjectStoreReadBytes() <= 0
+                || request.getResourceGrant().getNativeMemoryBytes() <= 0
+                || request.getResourceGrant().getObjectStoreWriteBytes() != 0
+                || request.getOperatorBindingsCount() != 0 || request.getExecutionOptions().getDirectResultOutput()
+                || request.getExecutionOptions().hasWrite() || !shuffle.hasExecutionBinding()
+                || shuffle.getPartitionCount() <= 0) {
+            throw new IllegalArgumentException("Retained compute requires the original bounded durable Shuffle task");
+        }
+        try {
+            return physicalProjection(org.pangrova.protocol.substrait.SubstraitPlanCodec.parse(
+                    request.getSubstraitPlan()));
+        } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
+            throw new IllegalArgumentException("Retained compute plan is malformed", malformed);
+        }
+    }
+
+    /** Separate retained task shapes; ordinary READ continues through its original reader. */
+    public static PhysicalProjection retainedExportProjection(TaskRequest request) {
+        return switch (request.getTaskKind()) {
+            case TASK_KIND_BACKGROUND_EXPORT -> terminalExportProjection(request);
+            case TASK_KIND_SHUFFLE_WRITE -> computeExportProjection(request);
+            default -> throw new IllegalArgumentException("Unsupported retained durable task kind");
+        };
+    }
+
     /** Counts the originally admitted exact receipt closure without increasing its existing I/O grant. */
-    public static void requireTerminalReadBudget(TaskRequest request, PhysicalProjection projection) {
+    public static void requireRetainedReadBudget(TaskRequest request, PhysicalProjection projection) {
         long bytes = 0;
         for (var split : request.getSplitsList()) {
             if (ExactSourceReadContract.requiresExactFileReader(split)) {
@@ -218,7 +252,7 @@ public final class NativeDatasetReadPlanCodec {
             }
             if (!split.hasFileDetail() || !split.getFileDetail().hasScanPartition()) {
                 throw new IllegalArgumentException(
-                        "Retained terminal source lacks its exact original physical receipt");
+                        "Retained source lacks its exact original physical receipt");
             }
             var partition = split.getFileDetail().getScanPartition();
             if (!partition.hasExactReadReceipts()) {
@@ -226,7 +260,7 @@ public final class NativeDatasetReadPlanCodec {
             }
             var selection = NativeDatasetReadReceiptCodec.decodeOriginalSelection(partition);
             if (!projection.requireSplit(split).equals(partition.getExactReadReceipts().getPhysicalProjectionList())) {
-                throw new IllegalArgumentException("Terminal export receipt differs from its exact source projection");
+                throw new IllegalArgumentException("Retained export receipt differs from its exact source projection");
             }
             bytes = Math.addExact(bytes, selection.manifest().revision().sizeBytes());
             for (var object : selection.objects()) {
