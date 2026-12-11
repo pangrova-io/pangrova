@@ -95,6 +95,7 @@
                                 <include>org/pangrova/connector/lance/LanceHistoricalReadFixture*.class</include>
                                 <include>org/pangrova/connector/lance/LanceHistoricalReadTestData*.class</include>
                                 <include>org/pangrova/connector/lance/LanceScanTestSupport*.class</include>
+                                <include>org/pangrova/connector/lance/OrdinaryPublicationAcceptanceProbe.class</include>
                             </includes>
                         </configuration>
                     </execution>

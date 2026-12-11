@@ -660,6 +660,8 @@ artifacts:
     providers:
       "org.pangrova.connector.api.plugin.ConnectorFactory":
         - org.pangrova.connector.iceberg.IcebergConnectorFactory
+      "org.pangrova.protocol.catalog.IcebergCompactionCatalogFormat":
+        - org.pangrova.connector.iceberg.IcebergSdkCompactionCatalogFormat
       "org.pangrova.protocol.catalog.IcebergCompactionFinalizationFormat":
         - org.pangrova.connector.iceberg.IcebergSdkCompactionFinalizationFormat
       "org.pangrova.protocol.catalog.IcebergCompactionPlanningFormat":
@@ -4712,6 +4714,7 @@ artifacts:
     providers:
       "org.pangrova.server.coordinator.bootstrap.CoordinatorCompactionDeploymentFactory":
         - org.pangrova.server.coordinator.bootstrap.PaimonCompactionDeploymentFactory
+        - org.pangrova.server.coordinator.bootstrap.IcebergCompactionDeploymentFactory
   pangrova-server-worker:
     path: pangrova-server/pangrova-server-worker
     mainPackages:
@@ -5793,7 +5796,9 @@ artifacts:
       - org.pangrova.worker.task.report
       - org.pangrova.worker.write
     providers:
-      {}
+      "org.pangrova.worker.catalog.WorkerCompactionStageRole":
+        - org.pangrova.worker.catalog.PaimonWorkerCompactionStageRole
+        - org.pangrova.worker.catalog.IcebergWorkerCompactionStageRole
 unresolvedImports:
   main:
     []
