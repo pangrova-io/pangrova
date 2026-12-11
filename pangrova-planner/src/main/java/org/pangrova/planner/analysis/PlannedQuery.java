@@ -190,7 +190,29 @@ public final class PlannedQuery {
 
     /** Serializes this protected relation without reparsing an unprotected SQL string. */
     public byte[] serializeValidated(SqlCompiler compiler) {
-        return compiler.convertValidateAndSerializeFragment(plan, columnNames).planBytes();
+        return serializeValidatedFragment(compiler).planBytes();
+    }
+
+    private org.pangrova.planner.api.fragment.SerializedPlanFragment serializeValidatedFragment(SqlCompiler compiler) {
+        return compiler.convertValidateAndSerializeFragment(plan, columnNames);
+    }
+
+    /** The compiler-owned protected write input and its exact synchronous INSERT observations. */
+    @org.pangrova.common.api.annotation.Internal
+    public record CompiledWriteInput(org.pangrova.planner.api.fragment.SerializedPlanFragment serialized,
+                                     Optional<GeneratedSynchronousInsertProof> synchronousInsert) { }
+
+    /** Observes the actual protected compilation once; callers cannot supply a different serialized plan. */
+    public CompiledWriteInput observeWriteInput(SqlCompiler compiler) {
+        var fragment = serializeValidatedFragment(compiler);
+        if (!(plan instanceof TableModify modify) || modify.getOperation() != TableModify.Operation.INSERT) {
+            return new CompiledWriteInput(fragment, Optional.empty());
+        }
+        var metadata = org.pangrova.planner.declaration.CompiledWriteDeclaration.metadata(modify);
+        var declaration = org.pangrova.planner.declaration.CompiledWriteDeclaration.capture(modify);
+        var proof = metadata.flatMap(value -> declaration.flatMap(current ->
+                GeneratedSynchronousInsertProof.observe(current, value, fragment)));
+        return new CompiledWriteInput(fragment, proof);
     }
 
     /** Whether this plan can be evaluated independently on each source partition. */

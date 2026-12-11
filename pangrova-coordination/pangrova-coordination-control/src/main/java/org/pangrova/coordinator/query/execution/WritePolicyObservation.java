@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.query.execution;
 import org.pangrova.planner.analysis.DmlWriteTarget;
+import org.pangrova.planner.analysis.GeneratedSynchronousInsertProof;
 import org.pangrova.planner.substrait.CompiledScanSchemas;
 
 import io.substrait.proto.NamedStruct;
@@ -21,22 +22,37 @@ import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 
 /** Actual policy observations and original SQL actions from the single dispatched compilation. */
 public record WritePolicyObservation(List<TablePermission> reads, Set<Privilege> writePrivileges,
-                                     WriteDeclarationSnapshot declaration) {
+                                     WriteDeclarationSnapshot declaration,
+                                     Optional<GeneratedSynchronousInsertProof> synchronousInsert) {
     public WritePolicyObservation {
         reads = List.copyOf(reads);
         writePrivileges = Set.copyOf(writePrivileges);
         java.util.Objects.requireNonNull(declaration, "declaration");
+        synchronousInsert = java.util.Objects.requireNonNull(synchronousInsert, "synchronousInsert");
+        synchronousInsert.ifPresent(proof -> {
+            if (!proof.declaration().equals(declaration)) {
+                throw new IllegalArgumentException(
+                        "Synchronous write observation differs from its compiled declaration");
+            }
+        });
         if (writePrivileges.isEmpty()) {
             throw new IllegalArgumentException("Original write actions are required");
         }
     }
 
+    public WritePolicyObservation(List<TablePermission> reads, Set<Privilege> writePrivileges,
+            WriteDeclarationSnapshot declaration) {
+        this(reads, writePrivileges, declaration, Optional.empty());
+    }
+
     static WritePolicyObservation capture(ObservedPlan observed, SqlCompiler compiler, Statement statement) {
-        var schemas = CompiledScanSchemas.extract(observed.plan().serializeValidated(compiler));
+        var input = observed.plan().observeWriteInput(compiler);
+        var schemas = CompiledScanSchemas.extract(input.serialized().planBytes());
         if (!schemas.keySet().equals(observed.policies().keySet())) {
             throw new org.pangrova.security.api.exception.AccessDeniedException(
                     "Write source policy observations are incomplete");
@@ -73,7 +89,8 @@ public record WritePolicyObservation(List<TablePermission> reads, Set<Privilege>
         var declaration = observed.plan().dmlWriteTarget().flatMap(DmlWriteTarget::declaration)
                 .orElseThrow(() -> new org.pangrova.security.api.exception.AccessDeniedException(
                         "Write target lacks its compiled connector declaration"));
-        return new WritePolicyObservation(reads, actions(statement), declaration);
+        return new WritePolicyObservation(reads, actions(statement), declaration,
+                input.synchronousInsert());
     }
 
     private static Set<Privilege> actions(Statement statement) {

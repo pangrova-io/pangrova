@@ -104,9 +104,13 @@ public final class GeneratedValueReadResolver {
     private void bindRead(QuerySession actor, ReadSite site, int ordinal, ReadSource source,
                           Map<PublicationRead, Optional<ResolvedRead>> publications,
                           List<GeneratedValuesOverlayPlanBinder.ReadOverlay> overlays) {
-        if (source.definitions.getDefinitionsCount() == 0) return;
+        var deferred = source.definitions.getDefinitionsList().stream().filter(definition ->
+                definition.getExecutionMode() == org.pangrova.protocol.v2.ExecutionMode.EXECUTION_MODE_ASYNC).toList();
+        // A synchronous target is a physically stored value from its own table commit.
+        // Only the explicitly deferred definitions may consult the separate generation publication.
+        if (deferred.isEmpty()) return;
         source.captureGeneratedDeclaration();
-        for (var definition : source.definitions.getDefinitionsList()) {
+        for (var definition : deferred) {
             if (!site.usesColumn(definition.getTargetColumn())) continue;
             String node = actor.queryId() + ":generated-read:" + ordinal + ":" + definition.getTargetColumn();
             var publication = new PublicationRead(source.table, definition.getTargetColumn(), source.snapshot);
