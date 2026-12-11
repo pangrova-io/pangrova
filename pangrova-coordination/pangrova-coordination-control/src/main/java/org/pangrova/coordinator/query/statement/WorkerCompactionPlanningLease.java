@@ -23,6 +23,7 @@ public final class WorkerCompactionPlanningLease implements CompactionMaintenanc
     private final RecordedCompactionPlanningFactory.Lease physical;
     private final CompactionPlanningRequest original;
     private final Optional<PublicationInvoker> publication;
+    private final Optional<NoRewriteInvoker> noRewrite;
     private final Optional<CompactionStageReadBudget> stageReads;
     private int cursors;
     private int opening;
@@ -32,11 +33,13 @@ public final class WorkerCompactionPlanningLease implements CompactionMaintenanc
 
     private WorkerCompactionPlanningLease(ConnectorServiceLease<?> service,
             RecordedCompactionPlanningFactory.Lease physical, CompactionPlanningRequest original,
-            Optional<PublicationInvoker> publication, Optional<CompactionStageReadBudget> stageReads) {
+            Optional<PublicationInvoker> publication, Optional<NoRewriteInvoker> noRewrite,
+            Optional<CompactionStageReadBudget> stageReads) {
         this.service = service;
         this.physical = physical;
         this.original = original;
         this.publication = Objects.requireNonNull(publication);
+        this.noRewrite = Objects.requireNonNull(noRewrite);
         this.stageReads = Objects.requireNonNull(stageReads);
     }
 
@@ -44,6 +47,12 @@ public final class WorkerCompactionPlanningLease implements CompactionMaintenanc
     @FunctionalInterface
     public interface PublicationInvoker {
         Publication publish(CompactionPlan plan, SettlementSource settlements, Runnable requireOwned);
+    }
+
+    /** Original host-owned empty settlement; never a connector-local rewrite or synthetic publication. */
+    @FunctionalInterface
+    public interface NoRewriteInvoker {
+        void complete(CompactionPlan plan, CompactionPlanPage emptyPage, Runnable requireOwned);
     }
 
     /** Only the already qualified host selects the actual service and supplies the original access. */
@@ -67,15 +76,26 @@ public final class WorkerCompactionPlanningLease implements CompactionMaintenanc
             ConnectorServiceLease<S> service, CompactionPlanningRequest request, A originalAccess,
             Map<String, String> resolvedCatalog, Optional<PublicationInvoker> publication,
             Optional<CompactionStageReadBudget> stageReads, Runnable requireOwned) {
+        return open(service, request, originalAccess, resolvedCatalog, publication, Optional.empty(), stageReads,
+                requireOwned);
+    }
+
+    /** The installed original host owner may settle its own exact empty plan. */
+    public static <A, S extends RecordedCompactionPlanningFactory<A>> WorkerCompactionPlanningLease open(
+            ConnectorServiceLease<S> service, CompactionPlanningRequest request, A originalAccess,
+            Map<String, String> resolvedCatalog, Optional<PublicationInvoker> publication,
+            Optional<NoRewriteInvoker> noRewrite, Optional<CompactionStageReadBudget> stageReads,
+            Runnable requireOwned) {
         Objects.requireNonNull(service);
         try {
             Objects.requireNonNull(publication);
+            Objects.requireNonNull(noRewrite);
             Objects.requireNonNull(stageReads);
             requireOwned.run();
             var checkpoint = ConnectorServiceLease.hostCallback(requireOwned);
             var physical = service.call(format -> Objects.requireNonNull(
                     format.open(request, originalAccess, resolvedCatalog, checkpoint)));
-            return new WorkerCompactionPlanningLease(service, physical, request, publication, stageReads);
+            return new WorkerCompactionPlanningLease(service, physical, request, publication, noRewrite, stageReads);
         } catch (RuntimeException | Error failure) {
             try {
                 service.close();
@@ -165,10 +185,21 @@ public final class WorkerCompactionPlanningLease implements CompactionMaintenanc
     }
 
     @Override public boolean settlesDurableNoRewrite() {
-        return service.call(ignored -> physical.settlesDurableNoRewrite());
+        return noRewrite.isPresent() || service.call(ignored -> physical.settlesDurableNoRewrite());
     }
 
     @Override public void completeNoRewrite(CompactionPlan plan, CompactionPlanPage emptyPage, Runnable requireOwned) {
+        if (noRewrite.isPresent()) {
+            if (!original.run().equals(plan.run()) || !original.table().equals(plan.table())
+                    || !original.budget().equals(plan.budget())
+                    || !emptyPage.cursor().equals(CompactionPlanPage.Cursor.start(plan))
+                    || !emptyPage.groups().isEmpty() || emptyPage.next().isPresent()) {
+                throw new IllegalArgumentException("Empty compaction differs from its original recorded plan");
+            }
+            requireOwned.run();
+            noRewrite.orElseThrow().complete(plan, emptyPage, requireOwned);
+            return;
+        }
         var checkpoint = ConnectorServiceLease.hostCallback(requireOwned);
         service.call(ignored -> {
             physical.completeNoRewrite(plan, emptyPage, checkpoint);

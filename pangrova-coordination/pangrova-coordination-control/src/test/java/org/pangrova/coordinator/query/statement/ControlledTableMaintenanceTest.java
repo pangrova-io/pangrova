@@ -626,7 +626,7 @@ class ControlledTableMaintenanceTest {
     }
 
     @Test
-    void workerBindingRequiresTheConnectorToOwnNoLocalCompactionPath() {
+    void workerBindingRequiresAnExplicitConnectorCandidate() {
         var record = registerManagedOrders();
         var session = StatementTestSessions.connector("test_cat", "default");
         var source = new WorkerCompactionStatement.Source(
@@ -639,6 +639,13 @@ class ControlledTableMaintenanceTest {
                 .isEmpty();
         assertThat(metadata.compactionCalls).isZero();
 
+        metadata.optionalWorkerCompaction = true;
+        assertThat(metadata.requiresQualifiedWorkerCompaction(session, source.handle())).isFalse();
+        var optional = WorkerCompactionStatement.bind(registry, control, source, MaintenanceOperation.COMPACT, "manual");
+        assertThat(optional).isPresent();
+        assertThat(optional.orElseThrow().table().tableId()).isEqualTo(record.tableId());
+
+        metadata.optionalWorkerCompaction = false;
         metadata.workerOnlyCompaction = true;
         var hosted = WorkerCompactionStatement.bind(registry, control, source, MaintenanceOperation.COMPACT, "manual");
         assertThat(hosted).isPresent();
@@ -648,7 +655,8 @@ class ControlledTableMaintenanceTest {
     @Test
     void uninstalledDistributedRouteKeepsEstablishedGuardedConnectorCompaction() {
         var record = registerManagedOrders();
-        // The connector declares an experimental page SPI, but the Worker route is not installed.
+        // An optional candidate still has its established guarded path if no Worker route is provisioned.
+        metadata.optionalWorkerCompaction = true;
         var candidate = new PagedCompaction(3, ordinal -> 500);
         metadata.compaction = Optional.of(candidate);
         assertThat(compactOrders()).singleElement().satisfies(row ->
@@ -860,6 +868,7 @@ class ControlledTableMaintenanceTest {
         private Optional<CompactionMaintenance> compaction = Optional.empty();
         private int compactionCalls;
         private boolean workerOnlyCompaction;
+        private boolean optionalWorkerCompaction;
         private Supplier<Optional<TableVersionToken>> version =
                 () -> Optional.of(TableVersionToken.of("ICEBERG", "uuid", "v1"));
 
@@ -949,6 +958,11 @@ class ControlledTableMaintenanceTest {
         @Override
         public boolean requiresQualifiedWorkerCompaction(ConnectorSession session, ConnectorTableHandle table) {
             return workerOnlyCompaction;
+        }
+
+        @Override
+        public boolean supportsQualifiedWorkerCompaction(ConnectorSession session, ConnectorTableHandle table) {
+            return optionalWorkerCompaction || ConnectorMetadata.super.supportsQualifiedWorkerCompaction(session, table);
         }
 
         @Override

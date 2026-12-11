@@ -467,6 +467,16 @@ public interface ConnectorMetadata
         return false;
     }
 
+    /**
+     * True if this selected table is a candidate for the independent Worker route.
+     * The exact deployment must still qualify the table, resources and original publication owner.
+     * A candidate that does not require the Worker keeps its existing guarded connector path
+     * when no deployment is qualified.
+     */
+    default boolean supportsQualifiedWorkerCompaction(ConnectorSession session, ConnectorTableHandle table) {
+        return requiresQualifiedWorkerCompaction(session, table);
+    }
+
 
     /**
      * Returns snapshot-aware metadata for snapshot-diff based incremental indexing

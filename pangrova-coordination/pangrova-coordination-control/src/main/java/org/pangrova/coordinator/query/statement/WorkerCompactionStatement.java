@@ -51,10 +51,9 @@ final class WorkerCompactionStatement {
         if (!descriptor.allowedTenants().isEmpty() && !descriptor.allowedTenants().contains(tenant)) {
             throw new AccessDeniedException("Maintenance tenant does not own the catalog deployment");
         }
-        if (!metadata.requiresQualifiedWorkerCompaction(session, source.handle())) {
-            // Hosting compaction transfers the table's rewrite authority to the Worker run, so it requires the
-            // format's own durable admission and terminal. A connector that still declares its guarded local
-            // procedure path must keep that path instead of admitting a Worker run it cannot settle.
+        if (!metadata.supportsQualifiedWorkerCompaction(session, source.handle())) {
+            // Only an explicit format candidate can be considered for the independent Worker.
+            // The host still qualifies the exact deployment and its original durable owner.
             return Optional.empty();
         }
         var security = SecurityContext.newBuilder().setTenantId(tenant).setPrincipal(session.getUser())
@@ -63,7 +62,8 @@ final class WorkerCompactionStatement {
         return Optional.of(new WorkerCompactionRunHost.Target(
                 source.record(), operation, mode, version, physical.orElseThrow(),
                 CatalogExecutionBindingFactory.from(descriptor), security,
-                run -> CompactionMaintenanceProvider.resolve(metadata, session, source.handle(), run), () -> {
+                run -> CompactionMaintenanceProvider.resolve(metadata, session, source.handle(), run),
+                !metadata.requiresQualifiedWorkerCompaction(session, source.handle()), () -> {
                     requireActive.run();
                     var fresh = ConnectorTableLookup.requireTableHandle(metadata, session, ref);
                     control.requireActiveIdentity(

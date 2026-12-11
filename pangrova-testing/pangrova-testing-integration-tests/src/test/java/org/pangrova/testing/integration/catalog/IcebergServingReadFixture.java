@@ -134,6 +134,11 @@ final class IcebergServingReadFixture {
 
     static List<DataSplit> streamRetainedBatches(DataSource db,
             IcebergWriteObjectAuthorityIntegrationTest.Fixture first, long snapshot) {
+        return streamRetainedBatches(db, first, snapshot, true);
+    }
+
+    static List<DataSplit> streamRetainedBatches(DataSource db,
+            IcebergWriteObjectAuthorityIntegrationTest.Fixture first, long snapshot, boolean expectRemaining) {
         var host = authority(db, first);
         var context = new ConnectorContext() {
             @Override public Optional<NativeDatasetControlPlane> nativeDatasetControlPlane() { return Optional.empty(); }
@@ -156,7 +161,7 @@ final class IcebergServingReadFixture {
                     Constraint.EMPTY, SplitPlanningBudget.standard());
             try {
                 assertThat(source.getNextBatch(1)).hasSize(1);
-                assertThat(source.isFinished()).isFalse();
+                if (expectRemaining) assertThat(source.isFinished()).isFalse();
             } finally {
                 source.close();
             }
@@ -172,6 +177,11 @@ final class IcebergServingReadFixture {
     }
 
     static String observeVersion(DataSource db, IcebergWriteObjectAuthorityIntegrationTest.Fixture first) {
+        return observeVersion(db, first, Optional.empty());
+    }
+
+    static String observeVersion(DataSource db, IcebergWriteObjectAuthorityIntegrationTest.Fixture first,
+            Optional<ConnectorMaintenanceRun> noWork) {
         var host = authority(db, first);
         var context = new ConnectorContext() {
             @Override public Optional<NativeDatasetControlPlane> nativeDatasetControlPlane() { return Optional.empty(); }
@@ -186,6 +196,13 @@ final class IcebergServingReadFixture {
                     "db", "UTC", "en", Map.of(), first.plan().tenant(), "", "maintenance-observation"));
             var metadata = connector.getMetadata(session);
             var handle = metadata.getTableHandle(session, new SchemaTableName("db", "docs"));
+            assertThat(metadata.supportsQualifiedWorkerCompaction(session, handle)).isTrue();
+            assertThat(metadata.requiresQualifiedWorkerCompaction(session, handle)).isFalse();
+            noWork.ifPresent(run -> assertThat(metadata.executeCompaction(session, Map.of("arg0", "db.docs"), run))
+                    .singleElement().satisfies(row -> {
+                        assertThat(row.getLong("files_compacted")).isZero();
+                        assertThat(row.getLong("files_produced")).isZero();
+                    }));
             return metadata.observeVersion(session, handle).orElseThrow().token();
         } finally {
             connector.shutdown();
@@ -239,6 +256,9 @@ final class IcebergServingReadFixture {
                     "db", "UTC", "en", Map.of(), first.plan().tenant(), "", "historical-read"));
             var metadata = connector.getMetadata(session);
             if (verifyUnqualifiedRewrites) {
+                var current = metadata.getTableHandle(session, new SchemaTableName("db", "docs"));
+                assertThat(metadata.supportsQualifiedWorkerCompaction(session, current)).isTrue();
+                assertThat(metadata.requiresQualifiedWorkerCompaction(session, current)).isFalse();
                 assertThatThrownBy(() -> metadata.executeProcedure(session, "rewrite_manifests",
                         Map.of("arg0", "db.docs")))
                         .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("receipt-backed");

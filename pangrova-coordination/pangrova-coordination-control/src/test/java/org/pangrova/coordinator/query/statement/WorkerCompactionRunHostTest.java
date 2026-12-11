@@ -147,6 +147,22 @@ class WorkerCompactionRunHostTest {
     }
 
     @Test
+    void optionalCandidateWithoutOriginalRecordedPlannerKeepsTheGuardedConnectorPath() {
+        try (var fixture = new HostFixture()) {
+            var ordinary = target(fixture.history, new AtomicInteger(), true, false);
+            var candidate = new WorkerCompactionRunHost.Target(ordinary.table(), ordinary.operation(),
+                    ordinary.mode(), ordinary.version(), ordinary.physical(), ordinary.catalog(),
+                    ordinary.security(), run -> {
+                        throw new AssertionError("Optional candidate must not substitute a local planner");
+                    }, true, () -> {});
+            assertThat(fixture.host.qualifiesForScheduling(candidate)).isFalse();
+            assertThat(fixture.host.execute(candidate)).isEmpty();
+            assertThat(fixture.history.findPendingWorkerCompaction(ordinary.table().tableId())).isEmpty();
+            assertThat(fixture.leases.currentHolder("table-maintenance:" + ordinary.table().tableId())).isEmpty();
+        }
+    }
+
+    @Test
     void hostRefusesAFormatThatCannotSettleItsOwnDurableNoRewriteTerminal() {
         try (var fixture = new HostFixture()) {
             var qualified = target(fixture.history, new AtomicInteger(), true, false);

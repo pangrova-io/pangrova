@@ -276,7 +276,7 @@ final class IcebergRetainedCompactionWorkerFixture {
         assertThat(artifact.prepare(resumed, settlements)).isEqualTo(prepared);
         assertThat(wire.wire().requests().stream().filter(r -> "PUT".equals(r.method())).count()).isEqualTo(puts);
         // The actual existing CompactionMaintenance.publish bridge runs the original host-owned finalization.
-        assertThat(finalization.planner().settlesDurableNoRewrite()).isFalse();
+        assertThat(finalization.planner().settlesDurableNoRewrite()).isTrue();
         var publication = finalization.planner().publish(input.plan(), settlements, source.settled().requireActive());
         assertThat(publication).isEqualTo(new CompactionMaintenance.Publication(2, 1, false));
         var terminal = prepared.terminal();

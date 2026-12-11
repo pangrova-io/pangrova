@@ -20,6 +20,7 @@ import org.pangrova.protocol.catalog.IcebergCompactionAdmission;
 import org.pangrova.protocol.catalog.IcebergCompactionPlanningFormat;
 import org.pangrova.protocol.v2.StageResourceGrant;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
+import org.pangrova.table.api.enums.MaintenanceOperation;
 
 import java.util.List;
 import java.util.Map;
@@ -113,12 +114,17 @@ public final class IcebergCompactionCatalogs {
         return Optional.of(exact);
     }
 
+    /** The installed format owner settles the original COMPACT operation, not a broader maintenance alias. */
+    private boolean qualifiesOriginalCompact(WorkerCompactionRunHost.Target target) {
+        return target.operation() == MaintenanceOperation.COMPACT && target.qualifiesCatalog(this::admits);
+    }
+
     /** Narrow the existing deployment policy; its independent Worker resource grants remain required. */
     public WorkerCompactionRunHost.Policy policy(WorkerCompactionRunHost.Policy original) {
         return new WorkerCompactionRunHost.Policy() {
             @Override public Optional<WorkerCompactionRunHost.Limits> qualify(WorkerCompactionRunHost.Target target) {
-                if (ConnectorFormat.ICEBERG.formatName().equals(target.physical().format()) && !target.qualifiesCatalog(
-                        IcebergCompactionCatalogs.this::admits)) {
+                if (ConnectorFormat.ICEBERG.formatName().equals(target.physical().format())
+                        && !qualifiesOriginalCompact(target)) {
                     return Optional.empty();
                 }
                 return original.qualify(target);
@@ -129,7 +135,7 @@ public final class IcebergCompactionCatalogs {
                 if (!ConnectorFormat.ICEBERG.formatName().equals(target.physical().format())) {
                     return original.recordedPlanner(target);
                 }
-                if (!target.qualifiesCatalog(IcebergCompactionCatalogs.this::admits)) {
+                if (!qualifiesOriginalCompact(target)) {
                     return Optional.empty();
                 }
                 return Optional.of((request, checkpoint) -> {

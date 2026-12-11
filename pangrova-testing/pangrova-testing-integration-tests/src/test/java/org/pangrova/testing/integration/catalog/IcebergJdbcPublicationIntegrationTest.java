@@ -147,6 +147,13 @@ public class IcebergJdbcPublicationIntegrationTest {
                         Files.createDirectory(directory.resolve("spool")), wire, 2, Optional.empty(), true));
     }
 
+    @Test
+    void originalRetainedCompactionCompletesEmptyWorkerPlanAndReopensSameTerminal() throws Exception {
+        S3SdkWireFixture.exercise(directory, "fixture-bucket", wire ->
+                verifyRetainedBatches(MigratedPostgres.create(),
+                        Files.createDirectory(directory.resolve("spool")), wire, 1, Optional.empty(), true));
+    }
+
     static void verifyRetainedBatches(DataSource db, Path spool, S3SdkWireFixture.Session wire,
             int fileCount, Optional<ActualNativeTaskFixture> nativeRuntime, boolean finishCompaction) throws Exception {
         PaimonCatalogAuthorityIntegrationTest.installSecurity(db);
@@ -191,8 +198,8 @@ public class IcebergJdbcPublicationIntegrationTest {
         assertThat(expected).hasSize(fileCount);
         var originalPointer = pointer(db);
         int start = wire.wire().requests().size();
-        assertThat(IcebergServingReadFixture.streamRetainedBatches(db, first, retained.snapshot()))
-                .containsExactlyInAnyOrderElementsOf(expected);
+        var reopened = IcebergServingReadFixture.streamRetainedBatches(db, first, retained.snapshot(), fileCount > 1);
+        assertThat(reopened).containsExactlyInAnyOrderElementsOf(expected);
         assertThat(pointer(db)).isEqualTo(originalPointer);
         var requests = wire.wire().requests();
         var reads = requests.subList(start, requests.size()).stream()
@@ -205,13 +212,13 @@ public class IcebergJdbcPublicationIntegrationTest {
                 : Optional.<Path>empty();
         var rewrite = IcebergRetainedCompactionPlanningFixture.verify(db, first, retained, wire, fileCount,
                 nativeRuntime, finalSpool);
-        if (finishCompaction) {
+        if (finishCompaction && fileCount > 1) {
             var compact = rewrite.orElseThrow();
             verifyCompactionPublication(db, first, retained, wire, spool, compact);
         } else {
             assertThat(rewrite).isEmpty();
             assertThat(pointer(db)).isEqualTo(originalPointer);
-            if (fileCount == 2) {
+            if (fileCount <= 2) {
                 historicalRows(first, retained.members(), wire::provider, spool, retained.snapshot(), values);
             }
         }
@@ -451,7 +458,7 @@ public class IcebergJdbcPublicationIntegrationTest {
     @Test
     void officialS3RetainedCompactionAdmission() throws Exception {
         var db = MigratedPostgres.create();
-        exerciseCompactionAdmission(db, directory);
+        exerciseCompactionAdmission(db, directory, true);
         assertObjectOwners(db);
     }
 
@@ -507,6 +514,10 @@ public class IcebergJdbcPublicationIntegrationTest {
 
     /** Actual same-PostgreSQL catalog, original SDK publication and current maintenance lease. */
     public static void exerciseCompactionAdmission(DataSource db, Path directory) throws Exception {
+        exerciseCompactionAdmission(db, directory, false);
+    }
+
+    static void exerciseCompactionAdmission(DataSource db, Path directory, boolean verifyNoWork) throws Exception {
         S3SdkWireFixture.exercise(directory, "fixture-bucket", fixture -> {
             PaimonCatalogAuthorityIntegrationTest.installSecurity(db);
             var spool = Files.createDirectory(directory.resolve("spool"));
@@ -558,6 +569,14 @@ public class IcebergJdbcPublicationIntegrationTest {
             assertThat(count(db, "iceberg_catalog_publications")).isEqualTo(originalPublications);
             assertThat(fixture.wire().completedObjects()).isEqualTo(originalObjects);
             assertThat(fixture.wire().requests()).hasSize(originalRequests);
+            if (verifyNoWork) {
+                assertThat(IcebergServingReadFixture.observeVersion(db, first, Optional.of(admission.run())))
+                        .isEqualTo(version);
+                assertThat(pointer(db)).isEqualTo(originalPointer);
+                assertThat(slots(db, first)).isEqualTo(originalSlots);
+                assertThat(count(db, "iceberg_catalog_publications")).isEqualTo(originalPublications);
+                assertThat(fixture.wire().completedObjects()).isEqualTo(originalObjects);
+            }
         });
     }
 

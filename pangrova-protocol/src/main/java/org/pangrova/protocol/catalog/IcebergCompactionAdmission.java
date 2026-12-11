@@ -5,6 +5,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.connector.api.compaction.CompactionPlan;
+import org.pangrova.connector.api.compaction.CompactionPlanPage;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
@@ -342,6 +343,9 @@ public record IcebergCompactionAdmission(String principal, ConnectorMaintenanceR
 
         /** Original canonical V249 stage; read existing parent admission before any physical output. */
         StageSource openIcebergCompactionStage(CompactionStageRequest request);
+
+        /** The same original sealed empty plan settles the original run, with no physical rewrite or publication. */
+        void completeIcebergCompactionNoRewrite(PublicationInput input, CompactionPlanPage empty);
 
         /** Original complete issued/drained settlement for read-only private final preparation. */
         SettledSource openIcebergCompactionSettlements(PublicationInput input,

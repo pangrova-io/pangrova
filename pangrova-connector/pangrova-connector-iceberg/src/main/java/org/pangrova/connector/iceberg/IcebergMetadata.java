@@ -221,6 +221,14 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
                 session, acceptedPublications));
     }
 
+    /** The exact accepted publication can use the original recorded Worker planner if provisioned. */
+    @Override
+    public boolean supportsQualifiedWorkerCompaction(ConnectorSession session, ConnectorTableHandle table) {
+        return table instanceof IcebergTableHandle handle && acceptedPublications.lookup(session,
+                new SchemaTableName(handle.schemaName(), handle.tableName()), java.util.OptionalLong.empty())
+                .isPresent();
+    }
+
     @Override
     public Optional<org.pangrova.connector.api.compaction.CompactionMaintenance> compactionMaintenance(
             ConnectorSession session, ConnectorTableHandle table, ConnectorMaintenanceRun run) {

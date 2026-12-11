@@ -109,6 +109,7 @@ public final class WorkerCompactionRunHost implements WorkerCompactionExecution,
         private final TableIdentity physical;
         private final Scope scope;
         private final Function<ConnectorMaintenanceRun, Optional<CompactionMaintenance>> connector;
+        private final boolean recordedPlannerRequired;
         private final Runnable requireAuthority;
 
         /** Captures the original immutable deployment and policy together with the governed connector operation. */
@@ -116,6 +117,14 @@ public final class WorkerCompactionRunHost implements WorkerCompactionExecution,
                 TableIdentity physical, CatalogExecutionBinding catalog, SecurityContext security,
                 Function<ConnectorMaintenanceRun, Optional<CompactionMaintenance>> connector,
                 Runnable requireAuthority) {
+            this(table, operation, mode, version, physical, catalog, security, connector, false, requireAuthority);
+        }
+
+        /** Optional format candidates may not substitute a local connector for the original recorded owner. */
+        Target(TableControlRecord table, MaintenanceOperation operation, String mode, String version,
+                TableIdentity physical, CatalogExecutionBinding catalog, SecurityContext security,
+                Function<ConnectorMaintenanceRun, Optional<CompactionMaintenance>> connector,
+                boolean recordedPlannerRequired, Runnable requireAuthority) {
             this.table = Objects.requireNonNull(table);
             this.operation = Objects.requireNonNull(operation);
             this.mode = Objects.requireNonNull(mode);
@@ -123,6 +132,7 @@ public final class WorkerCompactionRunHost implements WorkerCompactionExecution,
             this.physical = Objects.requireNonNull(physical);
             scope = new Scope(Objects.requireNonNull(catalog), Objects.requireNonNull(security));
             this.connector = Objects.requireNonNull(connector);
+            this.recordedPlannerRequired = recordedPlannerRequired;
             this.requireAuthority = Objects.requireNonNull(requireAuthority);
             if (!operation.isCompaction() || version.isBlank()) {
                 throw new IllegalArgumentException("Worker maintenance requires an exact source version");
@@ -213,10 +223,16 @@ public final class WorkerCompactionRunHost implements WorkerCompactionExecution,
                 if (isClosed() || !installed) return false;
             }
             target.requireAuthority().run();
-            return policy.qualify(target).isPresent();
+            return qualify(target).isPresent();
         } finally {
             visitor.unlock();
         }
+    }
+
+    private Optional<Limits> qualify(Target target) {
+        var limits = policy.qualify(target);
+        return limits.isPresent() && target.recordedPlannerRequired && policy.recordedPlanner(target).isEmpty()
+                ? Optional.empty() : limits;
     }
 
     /**
@@ -239,7 +255,7 @@ public final class WorkerCompactionRunHost implements WorkerCompactionExecution,
         target.requireAuthority().run();
         var pending = history.findPendingWorkerCompaction(target.table().tableId());
         requirePendingTarget(target, pending);
-        var limits = policy.qualify(target);
+        var limits = qualify(target);
         // Only the ordinary qualified path can clear an original run that is proven
         // never to have issued physical work. No lease or anchor is acquired here.
         if (limits.isPresent() && pending.isPresent() && !hasActiveSession(target.table().tableId())) {
@@ -400,6 +416,7 @@ public final class WorkerCompactionRunHost implements WorkerCompactionExecution,
         void requireTarget(Target target) {
             if (!tableId.equals(target.table().tableId()) || !original.operation().equals(target.operation())
                     || !original.mode().equals(target.mode()) || !original.physical().equals(target.physical())
+                    || original.recordedPlannerRequired != target.recordedPlannerRequired
                     || !original.catalog().equals(target.catalog()) || !original.security().equals(target.security())) {
                 throw new IllegalStateException("Original Worker compaction must retain its admitted target and actor");
             }
@@ -522,6 +539,8 @@ public final class WorkerCompactionRunHost implements WorkerCompactionExecution,
                             originalAdmission.budget(), target.catalog(), target.security(),
                             originalAdmission.deadline().toEpochMilli());
                     planningLease = Objects.requireNonNull(selected.orElseThrow().open(request, checkpoint));
+                } else if (target.recordedPlannerRequired) {
+                    throw new IllegalStateException("Original recorded compaction planner is unavailable");
                 }
             }
             return planningLease == null ? target.connector().apply(source).orElseThrow(() ->

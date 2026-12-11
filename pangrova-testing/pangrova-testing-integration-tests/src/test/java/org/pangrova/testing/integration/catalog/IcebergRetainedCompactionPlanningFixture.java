@@ -128,7 +128,7 @@ final class IcebergRetainedCompactionPlanningFixture {
             plan = planner.plan(original.run(), original.table(), original.budget(), checkpoints::incrementAndGet);
             assertThat(plan.table()).isEqualTo(original.table());
             assertThat(plan.source().token()).isEqualTo(original.run().versionBefore());
-            assertThat(planner.settlesDurableNoRewrite()).isFalse();
+            assertThat(planner.settlesDurableNoRewrite()).isEqualTo(finalArtifact.isPresent());
             try (var preparation = new CompactionPlanPreparation(plan, planner, pages)) {
                 var cursor = CompactionPlanPage.Cursor.start(plan);
                 while (preparation.prepareVisit(cursor, 8, Duration.ofSeconds(30), checkpoints::incrementAndGet)) {
@@ -178,6 +178,11 @@ final class IcebergRetainedCompactionPlanningFixture {
                     .collect(java.util.stream.Collectors.toSet());
             assertThat(metadataReads).containsExactlyInAnyOrderElementsOf(retained.members().keySet().stream()
                     .filter(uri -> uri.startsWith(metadata)).map(uri -> java.net.URI.create(uri).getPath()).toList());
+            if (expectedFiles == 1 && finalArtifact.isPresent()) {
+                verifyNoRewrite(db, retained, wire, context, pages, planner,
+                        prepared.page(CompactionPlanPage.Cursor.start(plan)));
+                return Optional.empty();
+            }
             if (expectedFiles == GROUP_FILES) {
                 var completed = IcebergRetainedCompactionWorkerFixture.verify(db, first, retained, wire, context,
                         prepared.page(CompactionPlanPage.Cursor.start(plan)), resolved, nativeRuntime,
@@ -192,6 +197,40 @@ final class IcebergRetainedCompactionPlanningFixture {
             }
             return Optional.empty();
         }
+    }
+
+    private static void verifyNoRewrite(DataSource db, IcebergCatalogPublication.Retained retained,
+            S3SdkWireFixture.Session wire, PlanningContext context, JdbcCompactionPageAuthority pages,
+            WorkerCompactionPlanningLease planner, CompactionPlanPage empty) throws Exception {
+        var plan = empty.cursor().plan();
+        assertThat(empty.groups()).isEmpty();
+        assertThat(empty.next()).isEmpty();
+        var puts = wire.wire().requests().stream().filter(r -> "PUT".equals(r.method())).count();
+        var original = context.source();
+        var input = new IcebergCompactionAdmission.PublicationInput(original.original(), original.request(), plan);
+        var issued = pages.issue(empty).issued();
+        assertThat(issued.attempts()).isEmpty();
+        assertThat(pages.settleAfterDrains(issued, java.util.List.of()).settled())
+                .contains(java.util.List.of());
+        planner.completeNoRewrite(plan, empty, original.requireActive());
+        // Reopen the durable terminal with the same original owner; a replay must not produce another PUT.
+        context.host().completeIcebergCompactionNoRewrite(input, empty);
+        var terminal = new JdbcTableControlMaintenanceStore(db).findRun(plan.run().runId()).orElseThrow();
+        assertThat(terminal.state()).isEqualTo(MaintenanceRunState.SKIPPED);
+        assertThat(terminal.versionAfter()).isEqualTo(plan.run().versionBefore());
+        assertThat(terminal.details()).containsEntry("iceberg_no_rewrite", original.original().admission().plan().fingerprint())
+                .containsEntry("iceberg_no_rewrite_plan", plan.fingerprint());
+        try (var c = db.getConnection(); var query = c.prepareStatement("""
+                SELECT count(*) FROM write_commit_reserved_objects WHERE execution_id=?
+                """)) {
+            query.setString(1, plan.run().runId().toString());
+            try (var rows = query.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getLong(1)).isZero();
+            }
+        }
+        assertThat(wire.wire().requests().stream().filter(r -> "PUT".equals(r.method())).count()).isEqualTo(puts);
+        assertThat(original.original().admission().parent().metadataUri()).isEqualTo(retained.metadataUri());
     }
 
     private static IcebergCompactionCatalogs qualifiedCatalogs(DataSource db, PluginConnectorHandleFactory inventory,

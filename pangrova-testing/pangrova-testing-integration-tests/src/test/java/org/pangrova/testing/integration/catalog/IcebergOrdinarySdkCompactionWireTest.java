@@ -113,6 +113,10 @@ class IcebergOrdinarySdkCompactionWireTest {
             assertThat(originalFiles).hasSize(10);
             assertThat(rows(table, original)).containsExactly(1L, 2L, 3L, 4L, 5L, 6L, 7L, 8L, 9L, 10L);
 
+            var handle = metadata.getTableHandle(SESSION, new org.pangrova.connector.api.metadata.table.SchemaTableName(
+                    TABLE.namespace().toString(), TABLE.name()));
+            assertThat(metadata.supportsQualifiedWorkerCompaction(SESSION, handle)).isFalse();
+            assertThat(metadata.requiresQualifiedWorkerCompaction(SESSION, handle)).isFalse();
             var result = metadata.executeProcedure(SESSION, "compact", Map.of("arg0", TABLE.toString()));
             assertThat(result).singleElement().satisfies(row -> {
                 assertThat(row.getString("result")).isEqualTo("compact succeeded");

@@ -84,6 +84,7 @@ import java.util.function.Function;
 import org.pangrova.protocol.catalog.enums.SourceMutationOutputKind;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.connector.api.compaction.CompactionPlan;
+import org.pangrova.connector.api.compaction.CompactionPlanPage;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
 import org.pangrova.protocol.catalog.CompactionPlanningRequest;
@@ -557,6 +558,31 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                     return new IcebergCompactionAdmission.StageObjects(members,
                             new JdbcMaintenanceObjectSlots(request, scope, transactions));
                 });
+    }
+
+    @Override
+    public void completeIcebergCompactionNoRewrite(IcebergCompactionAdmission.PublicationInput input,
+            CompactionPlanPage empty) {
+        if (icebergFinalVerifier == NO_ICEBERG_FINAL_PUBLICATION) {
+            throw new UnsupportedOperationException("Exact Iceberg final publication SDK is not installed");
+        }
+        JdbcIcebergNoRewrite.requireEmpty(input, empty);
+        var expected = currentOwner.apply(input.plan().run().runId().toString());
+        transaction(c -> {
+            AuthorizationTransactionGate.lockPublication(c);
+            requireExecutionOwner(c, expected);
+            requireIcebergFinalOriginal(c, input);
+            JdbcIcebergNoRewrite.lockRun(c, input.plan().run().runId());
+            if (JdbcIcebergNoRewrite.completed(c, input, empty)) return null;
+            JdbcIcebergRetainedSnapshots.requirePlanningCurrent(c, deployment, input.original(), input.request(),
+                    expected);
+            requireIssuedIcebergPlan(c, input.plan());
+            JdbcIcebergNoRewrite.complete(c, input, empty);
+            if (!JdbcIcebergNoRewrite.completed(c, input, empty)) {
+                throw new IllegalStateException("Original Iceberg empty settlement is not durably completed");
+            }
+            return null;
+        });
     }
 
     @Override

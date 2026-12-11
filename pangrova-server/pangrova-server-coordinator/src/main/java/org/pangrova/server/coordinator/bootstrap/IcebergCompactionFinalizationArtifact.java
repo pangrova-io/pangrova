@@ -78,12 +78,17 @@ public final class IcebergCompactionFinalizationArtifact
                     throw new UncheckedIOException(failure);
                 }
             };
+            WorkerCompactionPlanningLease.NoRewriteInvoker completeOriginal = (plan, empty, checkpoint) -> {
+                checkpoint.run();
+                authority.completeIcebergCompactionNoRewrite(
+                        new IcebergCompactionAdmission.PublicationInput(recorded, request, plan), empty);
+            };
             var service = inventory.acquireService(declaration.provider(), IcebergCompactionPlanningFormat.class)
                     .orElseThrow(() -> new IllegalStateException("Original Iceberg planner is not installed"));
             var planning = new IcebergCompactionPlanningFormat.PlanningInput(bound,
                     resources.windowBytes(), resources.readStreams());
             return WorkerCompactionPlanningLease.open(service, request, planning, resolvedCatalog,
-                    Optional.of(publishOriginal), Optional.of(stageReads), requireOwned);
+                    Optional.of(publishOriginal), Optional.of(completeOriginal), Optional.of(stageReads), requireOwned);
         };
     }
 
