@@ -13,6 +13,8 @@ import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.session.ConnectorSession;
 
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -89,7 +91,9 @@ public interface RealtimeEventHistoryAuthority {
             for (var stage : stages) {
                 var shard = CdcEventIdentity.shardId(source, stage.topic(), stage.partition())
                         .toString().replace("-", "");
-                if (stage.stageSha256().compareTo(previous) <= 0 || !stage.shardId().equals(shard)) {
+                if (stage.stageSha256().compareTo(previous) <= 0
+                        || !MessageDigest.isEqual(HexFormat.of().parseHex(stage.shardId()),
+                                HexFormat.of().parseHex(shard))) {
                     throw new IllegalArgumentException("Original event page order or source shard differs");
                 }
                 previous = stage.stageSha256();

@@ -21,6 +21,7 @@ import org.pangrova.protocol.v2.LanceRealtimeHistoryStageSelection;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 
 import java.net.URI;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
@@ -77,7 +78,8 @@ public final class NativeRealtimeHistoryReadCodec {
         }
         var identity = new CdcSourceIncarnation(stage.getSourceProvider(), stage.getSourceIncarnation());
         var shard = CdcEventIdentity.shardId(identity, stage.getTopic(), stage.getPartition());
-        if (!HEX.formatHex(stage.getShardId().toByteArray()).equals(shard.toString().replace("-", ""))) {
+        if (!MessageDigest.isEqual(stage.getShardId().toByteArray(),
+                HEX.parseHex(shard.toString().replace("-", "")))) {
             throw new IllegalArgumentException("Original history source partition differs from the committed shard");
         }
         var fragment = decode(source, stage.getStagedFragment());
