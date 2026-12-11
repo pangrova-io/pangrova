@@ -658,6 +658,8 @@ artifacts:
       - org.pangrova.connector.iceberg.write
       - org.pangrova.testfixtures.iceberg
     providers:
+      "org.pangrova.connector.api.metadata.ExternalTableMetadataFormat":
+        - org.pangrova.connector.iceberg.IcebergExternalTableMetadataFormat
       "org.pangrova.connector.api.plugin.ConnectorFactory":
         - org.pangrova.connector.iceberg.IcebergConnectorFactory
       "org.pangrova.protocol.catalog.IcebergCompactionCatalogFormat":
@@ -783,6 +785,8 @@ artifacts:
       - org.pangrova.connector.paimon.write
       - org.pangrova.testfixtures.tableformat
     providers:
+      "org.pangrova.connector.api.metadata.ExternalTableMetadataFormat":
+        - org.pangrova.connector.paimon.PaimonExternalTableMetadataFormat
       "org.pangrova.connector.api.plugin.ConnectorFactory":
         - org.pangrova.connector.paimon.PaimonConnectorFactory
       "org.pangrova.protocol.catalog.PaimonCatalogFormat":
