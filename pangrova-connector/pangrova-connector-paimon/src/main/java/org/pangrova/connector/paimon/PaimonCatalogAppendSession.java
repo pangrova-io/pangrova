@@ -302,13 +302,31 @@ public final class PaimonCatalogAppendSession {
     static AcceptedInput openAccepted(PaimonAcceptedRequest accepted, Iterator<CatalogObjectMembership.Receipt> members,
             ObjectLocation location, Supplier<ObjectStoreAccessorProvider> stores, Runnable checkpoint)
             throws IOException {
+        return openAccepted(accepted, location, stores, checkpoint,
+                () -> retained(accepted.accepted().root().scope(), location, checkpointed(members, checkpoint)));
+    }
+
+    /** Only the durable original COMPACT ordinal cursor guarantees canonical ordering. */
+    static AcceptedInput openOriginalCompact(PaimonAcceptedRequest accepted,
+            Iterator<CatalogObjectMembership.Receipt> originalOrdinals,
+            ObjectLocation location, Supplier<ObjectStoreAccessorProvider> stores, Runnable checkpoint)
+            throws IOException {
+        var proof = accepted.accepted();
+        return openAccepted(accepted, location, stores, checkpoint,
+                () -> PaimonRetainedObjects.captureOrdered(proof.root().scope(), proof.memberCount(),
+                        proof.membershipSha256(), location, checkpointed(originalOrdinals, checkpoint)));
+    }
+
+    private static AcceptedInput openAccepted(PaimonAcceptedRequest accepted, ObjectLocation location,
+            Supplier<ObjectStoreAccessorProvider> stores, Runnable checkpoint,
+            Supplier<PaimonRetainedObjects> capture) throws IOException {
         checkpoint.run();
         var proof = accepted.accepted();
         var root = proof.root();
         requireRetainedRoute(root.scope(), location);
         var head = head(root, proof.revision(), proof.snapshot());
         var loader = PaimonOriginalAppendParent.from(head, root, root.schemaFingerprint(), Optional.of(accepted));
-        var inventory = retained(root.scope(), location, checkpointed(members, checkpoint));
+        var inventory = capture.get();
         checkpoint.run();
         var io = owned(stores, owner -> PaimonSharedObjectFileIO.published(root.scope().tableRoot(), location,
                 owner, inventory, loader));

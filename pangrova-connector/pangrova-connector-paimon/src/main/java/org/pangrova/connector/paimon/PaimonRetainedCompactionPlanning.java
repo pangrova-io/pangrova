@@ -129,7 +129,7 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
             source.requireActive();
             var admission = recorded.admission();
             var publication = admission.publication();
-            input = PaimonCatalogAppendSession.openAccepted(admission.source(),
+            input = PaimonCatalogAppendSession.openOriginalCompact(admission.source(),
                     originalMembers(source), location, () -> {
                         provider = Objects.requireNonNull(stores.get());
                         return provider;

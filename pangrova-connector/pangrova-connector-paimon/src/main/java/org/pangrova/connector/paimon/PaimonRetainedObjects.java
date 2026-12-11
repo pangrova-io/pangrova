@@ -1,6 +1,7 @@
 package org.pangrova.connector.paimon;
 
 import org.apache.paimon.fs.Path;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.filesystem.api.object.FileStat;
@@ -8,6 +9,7 @@ import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 
 import java.io.IOException;
+import java.util.Iterator;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Map;
@@ -24,6 +26,7 @@ final class PaimonRetainedObjects {
     private final CatalogObjectMembership.Scope scope;
     private final Map<String, Member> exact;
     private final long identityBytes;
+    private final CapturedPublication capturedPublication;
 
     PaimonRetainedObjects(CatalogObjectMembership.Scope scope, Map<String, Member> source) {
         this.scope = Objects.requireNonNull(scope);
@@ -49,6 +52,79 @@ final class PaimonRetainedObjects {
         }
         exact = Map.copyOf(copy);
         identityBytes = bytes;
+        capturedPublication = null;
+    }
+
+    private PaimonRetainedObjects(CatalogObjectMembership.Scope scope, OrderedCapture capture,
+            ObjectLocation location, CatalogObjectMembership sealed) {
+        this.scope = scope;
+        this.exact = Map.copyOf(capture.members);
+        this.identityBytes = capture.identityBytes;
+        this.capturedPublication = new CapturedPublication(location.revisionScopeSha256(), sealed.digest(scope));
+    }
+
+    private record CapturedPublication(String route, String membership) {}
+
+    /**
+     * The original compact owner reads durable canonical ordinals in order. Seal
+     * those exact rows while constructing the private immutable SDK lookup,
+     * rather than sorting a second inventory and copying every receipt again
+     * for each accepted snapshot or SDK stage opening.
+     */
+    static PaimonRetainedObjects captureOrdered(CatalogObjectMembership.Scope scope, long count,
+            String membership, ObjectLocation location, Iterator<CatalogObjectMembership.Receipt> rows) {
+        PaimonCatalogAppendSession.requireRetainedRoute(scope, location);
+        if (count <= 0 || count > PaimonManifestClosure.Budget.MAX_OBJECTS) {
+            throw new IllegalArgumentException("Paimon original catalog member inventory exceeds its bound");
+        }
+        var capture = new OrderedCapture(scope, count, location, rows);
+        var sealed = CatalogObjectMembership.retained(scope, capture);
+        if (sealed.objectCount(scope) != count
+                || !Sha256Digests.equalSha256(sealed.digest(scope), membership)) {
+            throw new IllegalArgumentException("Paimon publication inventory does not match its accepted membership");
+        }
+        return new PaimonRetainedObjects(scope, capture, location, sealed);
+    }
+
+    /** Every row is checked as it enters the same digest and the same exact SDK lookup. */
+    private static final class OrderedCapture implements Iterator<CatalogObjectMembership.Receipt> {
+        private final CatalogObjectMembership.Scope scope;
+        private final long count;
+        private final String scheme;
+        private final ObjectLocation location;
+        private final Iterator<CatalogObjectMembership.Receipt> rows;
+        private final Map<String, Member> members = new HashMap<>();
+        private long identityBytes;
+
+        private OrderedCapture(CatalogObjectMembership.Scope scope, long count, ObjectLocation location,
+                Iterator<CatalogObjectMembership.Receipt> rows) {
+            this.scope = scope;
+            this.count = count;
+            this.scheme = java.net.URI.create(scope.tableRoot()).getScheme();
+            this.location = location;
+            this.rows = Objects.requireNonNull(rows);
+        }
+
+        @Override public boolean hasNext() { return rows.hasNext(); }
+
+        @Override public CatalogObjectMembership.Receipt next() {
+            var row = rows.next();
+            String uri = StorageObjectScope.object(scheme, scope.tableRoot(), row.uri());
+            if (!scope.namespaceId().equals(row.namespaceId()) || members.size() >= count) {
+                throw new IllegalArgumentException(
+                        "Paimon original receipt differs from its bounded namespace or count");
+            }
+            String relative = uri.substring(scope.tableRoot().length() + 1);
+            var revision = location.exactRevision(relative, row.version(), row.bytes());
+            var member = new Member(row.namespaceId(), revision, row.sha256());
+            long size = uri.getBytes(StandardCharsets.UTF_8).length + member.identityBytes();
+            if (size > PaimonManifestClosure.Budget.MAX_PATH_BYTES - identityBytes
+                    || members.putIfAbsent(uri, member) != null) {
+                throw new IllegalArgumentException("Paimon original catalog member inventory exceeds its bound");
+            }
+            identityBytes += size;
+            return row;
+        }
     }
 
     void requireScope(CatalogObjectMembership.Scope expected) {
@@ -60,6 +136,17 @@ final class PaimonRetainedObjects {
             ObjectLocation location, String warehouse) {
         requireScope(expected);
         if (count != exact.size()) throw new IllegalArgumentException("Paimon publication inventory count differs");
+        // A captured proof is reusable only for this exact immutable map and
+        // the very same route and original root. Other callers continue to
+        // verify every retained identity through the general inventory path.
+        if (capturedPublication != null && scope.tableRoot().equals(warehouse)
+                && Sha256Digests.equalSha256(capturedPublication.route(), location.revisionScopeSha256())) {
+            if (!Sha256Digests.equalSha256(capturedPublication.membership(), membership)) {
+                throw new IllegalArgumentException(
+                        "Paimon publication inventory does not match its accepted membership");
+            }
+            return;
+        }
         var ordered = exact.entrySet().stream().map(entry -> {
             var item = entry.getValue();
             var rev = item.revision();
@@ -72,7 +159,7 @@ final class PaimonRetainedObjects {
             return Map.entry(entry.getKey().getBytes(StandardCharsets.UTF_8), row);
         }).sorted(Map.Entry.comparingByKey(java.util.Arrays::compareUnsigned)).map(Map.Entry::getValue).iterator();
         var sealed = CatalogObjectMembership.retained(scope, ordered);
-        if (!org.pangrova.common.crypto.Sha256Digests.equalSha256(sealed.digest(scope), membership)) {
+        if (!Sha256Digests.equalSha256(sealed.digest(scope), membership)) {
             throw new IllegalArgumentException("Paimon publication inventory does not match its accepted membership");
         }
     }
@@ -82,7 +169,7 @@ final class PaimonRetainedObjects {
         public Member {
             Objects.requireNonNull(revision);
             if (namespace == null || namespace.isBlank()
-                    || !org.pangrova.common.crypto.Sha256Digests.isSha256Hex(sha256)) {
+                    || !Sha256Digests.isSha256Hex(sha256)) {
                 throw new IllegalArgumentException("Invalid Paimon retained object witness");
             }
         }
