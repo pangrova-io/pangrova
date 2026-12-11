@@ -2,6 +2,7 @@
 #include "engine/columnar/ArrowCData.h"
 #include "engine/resource/FileContentIdentity.h"
 #include "lance/LanceDatasetPublication.h"
+#include "lance/LanceBlobCandidateVersion.h"
 #include "lance/LanceOrdinaryFileStage.h"
 #include "pangrova/protocol/v2/task.pb.h"
 
@@ -186,3 +187,11 @@ TEST(LanceOrdinaryFileStageTest, ProducesOneDeterministicOfficialTransactionFrom
 }
 }  // namespace
 }  // namespace pangrova::lance
+
+
+TEST(LanceBlobCandidateVersionTest, OriginalCreateAndAcceptedAppendUseTheirExactNextVersion) {
+  using pangrova::lance::originalBlobCandidateVersionMatches;
+  EXPECT_TRUE(originalBlobCandidateVersionMatches(1, false, 0));
+  EXPECT_TRUE(originalBlobCandidateVersionMatches(2, true, 1));
+  EXPECT_TRUE(originalBlobCandidateVersionMatches(3, true, 2));
+}

@@ -1,4 +1,5 @@
 #include "lance/LanceDatasetPublication.h"
+#include "lance/LanceBlobCandidateVersion.h"
 #include "lance/LanceStorageContext.h"
 
 #include <algorithm>
@@ -991,6 +992,10 @@ proto::LanceBlobCandidateObserveResult LanceDatasetPublication::observeBlobCandi
   const auto& stage = request.stage();
   const auto& selection = request.selection();
   const auto& inventory = selection.inventory();
+  const bool append = selection.has_append_base();
+  require(!append || selection.append_base().has_snapshot(),
+      "Blob APPEND candidate requires its original accepted parent version");
+  const uint64_t baseVersion = append ? selection.append_base().snapshot().version() : 0;
   validateCatalog(stage.catalog());
   validateSecurity(stage.security());
   validateDeadline(stage.deadline_epoch_ms());
@@ -1003,7 +1008,9 @@ proto::LanceBlobCandidateObserveResult LanceDatasetPublication::observeBlobCandi
       inventory.publication_intent_sha256().size() == 32 && inventory.transaction_uuid().size() == 16 &&
       inventory.inventory_sha256().size() == 32 && inventory.physical_schema_sha256().size() == 32 &&
       inventory.semantic_schema_sha256().size() == 32 && inventory.blob_field_ids_size() == 1 &&
-      inventory.blob_field_ids(0) >= 0 && inventory.version() == 1 && inventory.rows() > 0 && inventory.rows() <= 4096 &&
+      inventory.blob_field_ids(0) >= 0 &&
+      originalBlobCandidateVersionMatches(inventory.version(), append, baseVersion) &&
+      inventory.rows() > 0 && inventory.rows() <= 4096 &&
       selection.retirement_response_sha256().size() == 32 && selection.metadata_budget_bytes() >= 64 * 1024 &&
       selection.metadata_budget_bytes() <= 8 * 1024 * 1024 && selection.data_and_media_size() > 0 &&
       selection.data_and_media_size() <= 256 && inventory.members_size() == selection.data_and_media_size() + 2,

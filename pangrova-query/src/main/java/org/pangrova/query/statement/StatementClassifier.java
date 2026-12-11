@@ -15,7 +15,8 @@ public final class StatementClassifier {
     public static StatementCategory categorize(Statement statement) {
         return switch (statement.type()) {
             case CREATE_CATALOG, ALTER_CATALOG, DROP_CATALOG, CREATE_SCHEMA, CREATE_TABLE, CREATE_TABLE_AS_SELECT,
-                    DROP_TABLE, ALTER_TABLE, CREATE_BRANCH, DROP_BRANCH, CREATE_TAG, DROP_TAG,
+                    DROP_TABLE, ALTER_TABLE, REGISTER_TABLE, UNREGISTER_TABLE,
+                    CREATE_BRANCH, DROP_BRANCH, CREATE_TAG, DROP_TAG,
                     CREATE_VIEW, DROP_VIEW, CREATE_EMBEDDING_MODEL, ALTER_EMBEDDING_MODEL,
                     DROP_EMBEDDING_MODEL, CREATE_STORAGE_PROFILE, DROP_STORAGE_PROFILE,
                     CREATE_SEMANTIC_VIEW, PUBLISH_SEMANTIC_VIEW, CREATE_FEATURE_VIEW,

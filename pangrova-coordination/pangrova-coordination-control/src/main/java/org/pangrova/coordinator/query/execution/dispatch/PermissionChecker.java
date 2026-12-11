@@ -33,6 +33,7 @@ import org.pangrova.parser.api.ast.statement.DropCatalogStatement;
 import org.pangrova.parser.api.ast.statement.CreateStorageProfileStatement;
 import org.pangrova.parser.api.ast.statement.DropStorageProfileStatement;
 import org.pangrova.parser.api.ast.statement.DropTableStatement;
+import org.pangrova.parser.api.ast.statement.ExternalTableStatement;
 import org.pangrova.parser.api.ast.statement.dml.DeleteStatement;
 import org.pangrova.parser.api.ast.statement.dml.MergeStatement;
 import org.pangrova.parser.api.ast.statement.dml.UpdateStatement;
@@ -96,6 +97,10 @@ public final class PermissionChecker {
             }
             checkCatalogPrivilege(stmt, accessControl, user);
             return;
+        }
+        if (stmt instanceof ExternalTableStatement && (accessControl == null || user == null)) {
+            throw new AccessDeniedException(
+                    "Authenticated external table principal and access-control provider are required");
         }
         boolean viewMutation = stmt instanceof org.pangrova.parser.api.ast.statement.CreateViewStatement
                 || stmt instanceof org.pangrova.parser.api.ast.statement.DropViewStatement;
@@ -287,7 +292,8 @@ public final class PermissionChecker {
             ac.checkCanDropView(user, c, s, t);
         } else if (stmt instanceof DropTableStatement) {
             ac.checkCanDropTable(user, c, s, t);
-        } else if (stmt instanceof CreateTableStatement || stmt instanceof CreateTableAsSelectStatement) {
+        } else if (stmt instanceof CreateTableStatement || stmt instanceof CreateTableAsSelectStatement
+                || stmt instanceof ExternalTableStatement.Register) {
             ac.checkCanCreateTable(user, c, s, t);
         } else if (stmt instanceof AlterTableStatement.RenameTable rename) {
             var target = QualifiedTableNames.resolveRenameTarget(rename.newName().parts(), source);

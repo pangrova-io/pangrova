@@ -8,6 +8,7 @@ import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 
 import java.util.List;
 import java.util.OptionalLong;
+import java.util.Optional;
 
 /**
  * Metadata-only control of a Native dataset through authenticated Worker execution.
@@ -20,6 +21,11 @@ public interface NativeDatasetControlPlane {
      * A logical/JSON schema hash is not a substitute for the physical storage schema.
      */
     byte[] schemaFingerprint(ConnectorSession session, List<ConnectorTableMetadata.Column> columns);
+
+    /** Native metadata registration is available only from the qualified original host. */
+    default Optional<ExternalSourceRegistrationService> externalSourceRegistration(ConnectorSession session) {
+        return Optional.empty();
+    }
 
     /** The formal original event CREATE and independent SDK initialization must both be installed. */
     default boolean supportsRealtimeEventTableCreate() {

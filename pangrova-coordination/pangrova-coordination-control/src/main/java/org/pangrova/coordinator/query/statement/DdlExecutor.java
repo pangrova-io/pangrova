@@ -269,6 +269,34 @@ public final class DdlExecutor {
         return List.of();
     }
 
+    /** Registers or retires an external reference only; never a managed CREATE or DROP. */
+    public List<TypedRow> executeExternalTable(org.pangrova.parser.api.ast.statement.ExternalTableStatement stmt,
+            QuerySession context) {
+        QualifiedTableName ref = SessionTableNames.resolveTableRef(stmt.tableName().parts(), context);
+        ConnectorSession session = SessionContextConverter.toConnectorSession(context, ref.catalog(), ref.schema());
+        var scope = org.pangrova.coordinator.metadata.RetainedCatalogDeployment.open(
+                catalogRegistry, ref.catalog(), context.tenantId());
+        var metadata = scope.queryCatalog(session).metadata();
+        var service = metadata.externalSourceRegistration(session).orElseThrow(
+                () -> new UnsupportedOperationException("External registration has no qualified release"));
+        var name = new SchemaTableName(ref.schema(), ref.table());
+        // The ordinary DDL dispatcher already checks CREATE or ALTER/UNLINK and the reserved generation namespace.
+        var authority = session.getQueryAuthority().orElseThrow(
+                () -> new IllegalStateException("External registration requires its original query owner"));
+        try (var operation = authority.enterOperation()) {
+            if (stmt instanceof org.pangrova.parser.api.ast.statement.ExternalTableStatement.Register register) {
+                catalogRegistry.tableControl().registrations().requireCreatableName(
+                        ref.catalog(), ref.schema(), ref.table());
+                service.register(session, name, register.location(), register.version());
+            } else {
+                service.unregister(session, name);
+            }
+            scope.verifyCurrent();
+        }
+        invalidateSchemaCache();
+        return List.of();
+    }
+
     /** Alters a table using the resolved catalog and session. */
     public List<TypedRow> executeAlterTable(
             AlterTableStatement stmt, QuerySession context) {

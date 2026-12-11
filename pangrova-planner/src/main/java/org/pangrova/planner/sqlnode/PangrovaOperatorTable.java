@@ -22,6 +22,8 @@ public final class PangrovaOperatorTable {
     public static final SqlFunction ALTER_CATALOG = createOp("ALTER_CATALOG");
     public static final SqlFunction CALL = createOp("CALL");
     public static final SqlFunction CREATE_TABLE = createOp("CREATE_TABLE");
+    public static final SqlFunction REGISTER_TABLE = createOp("REGISTER_TABLE");
+    public static final SqlFunction UNREGISTER_TABLE = createOp("UNREGISTER_TABLE");
     public static final SqlFunction DROP_TABLE = createOp("DROP_TABLE");
     public static final SqlFunction INSERT_INTO = createOp("INSERT_INTO");
     public static final SqlFunction INSERT_OVERWRITE = createOp("INSERT_OVERWRITE");

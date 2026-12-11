@@ -35,6 +35,8 @@ statement
     | alterTable                     #alterTableStatement
     | callStatement                  #callProcedureStatement
     | createTable                    #createTableStatement
+    | registerTable                  #registerTableStatement
+    | unregisterTable                #unregisterTableStatement
     | createView                     #createViewStatement
     | createSemanticView             #createSemanticViewStatement
     | publishSemanticView            #publishSemanticViewStatement
@@ -1111,6 +1113,14 @@ createTable
       AS setQuery                                                   #createTableAsSelect
     ;
 
+registerTable
+    : REGISTER TABLE qualifiedName LOCATION STRING_LITERAL VERSION INTEGER_LITERAL
+    ;
+
+unregisterTable
+    : UNREGISTER TABLE qualifiedName
+    ;
+
 createSchema
     : CREATE SCHEMA (IF NOT EXISTS)? qualifiedName
     ;
@@ -1634,6 +1644,8 @@ BRANCHES    : B R A N C H E S;
 TAG         : T A G;
 TAGS        : T A G S;
 ADOPT       : A D O P T;
+REGISTER    : R E G I S T E R;
+UNREGISTER  : U N R E G I S T E R;
 UNLINK      : U N L I N K;
 MAIN        : M A I N;
 USE         : U S E;
@@ -1806,5 +1818,6 @@ nonReservedKeyword
     | STORAGE | STORAGE_PROFILE | PROFILE | PROFILES | COPY | FILE_FORMAT | PATTERN
     | VOLUME | VOLUMES | STAGE | STAGES | MANAGED | EXTERNAL | INTERNAL
     | LOCATION | URL | OWNER | DIRECTORY | ENABLE | SUBPATH | LIST | REMOVE
+    | REGISTER | UNREGISTER
     | RETAIN | DAYS | REPLACE
     ;

@@ -43,6 +43,11 @@ public interface ConnectorSnapshotMetadata {
         return Optional.empty();
     }
 
+    /** Qualified metadata-only external source registration; default is not available. */
+    default Optional<ExternalSourceRegistrationService> externalSourceRegistration(ConnectorSession session) {
+        return Optional.empty();
+    }
+
     /** Independent retained generation output contract, absent for unqualified connectors. */
     default Optional<RetainedGenerationOutput> generationOutputRetention(ConnectorSession session) {
         return Optional.empty();

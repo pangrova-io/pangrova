@@ -91,6 +91,7 @@ import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
 import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
+import org.pangrova.connector.api.metadata.ExternalSourceRegistrationService;
 import org.pangrova.connector.api.metadata.SplitPlanningBudget;
 import org.pangrova.connector.api.exception.ConnectorException;
 import org.pangrova.common.enums.PangrovaErrorCode;
@@ -235,6 +236,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     private final Optional<OrdinaryPublicationStorage> ordinaryStorage;
     private final Optional<WorkerRealtimeEventPublisher> realtimeEvents;
     private final Optional<OfficialIndexWorkerQualification> officialIndexQualification;
+    private final Optional<ExternalSourceRegistrationService> externalRegistration;
 
     /** The original private installation must qualify each registered process for this exact SDK profile. */
     interface OfficialIndexWorkerQualification {
@@ -268,6 +270,17 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 Optional.of(new OrdinaryPublicationStorage(secrets)), realtimeEvents);
     }
 
+    /** Only the original release owner installs the external metadata registration service. */
+    public WorkerNativeDatasetControl(CatalogDescriptor catalog, Dependencies dependencies,
+            NativeDatasetControlClient client, ManagedSourceCatalog sourceCatalog,
+            org.pangrova.security.api.secret.SecretResolver secrets,
+            Optional<WorkerRealtimeEventPublisher> realtimeEvents,
+            Optional<ExternalSourceRegistrationService> externalRegistration) {
+        this(catalog, dependencies, client, sourceCatalog, Optional.of(new ManagedSourceMutationStorage(secrets)),
+                Optional.of(new OrdinaryPublicationStorage(secrets)), realtimeEvents, Optional.empty(),
+                externalRegistration);
+    }
+
     private WorkerNativeDatasetControl(CatalogDescriptor catalog, Dependencies dependencies,
             NativeDatasetControlClient client, ManagedSourceCatalog sourceCatalog,
             Optional<ManagedSourceMutationStorage> mutationStorage,
@@ -299,6 +312,18 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             Optional<OrdinaryPublicationStorage> ordinaryStorage,
             Optional<WorkerRealtimeEventPublisher> realtimeEvents,
             Optional<OfficialIndexWorkerQualification> officialIndexQualification) {
+        this(catalog, dependencies, client, sourceCatalog, mutationStorage, ordinaryStorage,
+                realtimeEvents, officialIndexQualification, Optional.empty());
+    }
+
+    private WorkerNativeDatasetControl(CatalogDescriptor catalog, Dependencies dependencies,
+            NativeDatasetControlClient client, ManagedSourceCatalog sourceCatalog,
+            Optional<ManagedSourceMutationStorage> mutationStorage,
+            Optional<OrdinaryPublicationStorage> ordinaryStorage,
+            Optional<WorkerRealtimeEventPublisher> realtimeEvents,
+            Optional<OfficialIndexWorkerQualification> officialIndexQualification,
+            Optional<ExternalSourceRegistrationService> externalRegistration) {
+        this.externalRegistration = Objects.requireNonNull(externalRegistration);
         this.officialIndexQualification = Objects.requireNonNull(officialIndexQualification);
         this.realtimeEvents = Objects.requireNonNull(realtimeEvents);
         this.catalog = Objects.requireNonNull(catalog);
@@ -316,24 +341,47 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         this.client = Objects.requireNonNull(client);
     }
 
+    @Override public Optional<ExternalSourceRegistrationService> externalSourceRegistration(ConnectorSession session) {
+        return externalRegistration;
+    }
+
     /** Private format-only observation. The host owns external scope and original provider receipts. */
     @org.pangrova.common.api.annotation.Internal
     public LanceExternalManifestObservationResult observeExternalManifest(ConnectorSession session,
-            LanceExternalManifestObservationRequest request) {
+            LanceExternalManifestObservationRequest request, String workerId,
+            org.pangrova.protocol.execution.identity.WorkerExecutionIdentity workerIdentity) {
         LanceExternalManifestCodec.requireRequest(request);
         if (!catalogBinding().equals(request.getCatalog()) || !security(session).equals(request.getSecurity())) {
             throw new SecurityException("External observation differs from its exact original catalog or principal");
         }
-        var response = client.call(endpoint(),
+        var worker = exactExternalWorker(workerId, workerIdentity);
+        var response = client.call(workerEndpoint(worker),
                 command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_EXTERNAL_MANIFEST_OBSERVE, request),
                 request.getDeadlineEpochMs());
         try {
             var observed = response.getPayload().unpack(LanceExternalManifestObservationResult.class);
             LanceExternalManifestCodec.requireResult(request, observed);
+            var current = exactExternalWorker(workerId, workerIdentity);
+            if (!workerEndpoint(worker).equals(workerEndpoint(current))) {
+                throw new IllegalStateException("External observation Worker changed endpoint before settlement");
+            }
             return observed;
         } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
             throw new IllegalArgumentException("Native external observation response is malformed", malformed);
         }
+    }
+
+    /** Only the exact registered process chosen by independent release qualification may observe the manifest. */
+    private WorkerInfo exactExternalWorker(String workerId,
+            org.pangrova.protocol.execution.identity.WorkerExecutionIdentity identity) {
+        Objects.requireNonNull(identity);
+        if (workerId == null || workerId.isBlank()) {
+            throw new IllegalArgumentException("External observation requires its original registered Worker");
+        }
+        return dependencies.workers().get().stream()
+                .filter(worker -> worker.healthState() == HealthState.ACTIVE && workerId.equals(worker.workerId())
+                        && identity.equals(worker.workerExecutionIdentity())).findFirst()
+                .orElseThrow(NativeDatasetWorkerUnavailableException::new);
     }
 
     @Override

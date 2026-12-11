@@ -40,6 +40,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
     private final org.pangrova.security.api.secret.SecretResolver secrets;
     private boolean closed;
     private org.pangrova.coordinator.metadata.WorkerRealtimeEventPublisher realtimeEvents;
+    private ExternalLanceRegistry.ReleaseAuthority externalRegistrations;
 
     NativeDatasetControlBootstrap(String secret, Supplier<QueryBootstrap> queries,
                                  Supplier<HighAvailabilityCoordinationService> coordination,
@@ -60,8 +61,27 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
         if (closed) {
             throw new IllegalStateException("Native metadata control bootstrap is closed");
         }
-        return Optional.of(new WorkerNativeDatasetControl(
-                catalog, dependencies, client, sourceCatalog(catalog), secrets, Optional.ofNullable(realtimeEvents)));
+        var source = sourceCatalog(catalog);
+        Optional<org.pangrova.connector.api.metadata.ExternalSourceRegistrationService> external =
+                Optional.ofNullable(externalRegistrations).map(release ->
+                    new ExternalLanceRegistry(catalog, source, release, this::observeExternalLance,
+                            () -> requireExternalRelease(release)));
+        return Optional.of(new WorkerNativeDatasetControl(catalog, dependencies, client, source, secrets,
+                Optional.ofNullable(realtimeEvents), external));
+    }
+
+    /** Only the independent trusted release owner may install the qualified metadata registration role. */
+    synchronized void installExternalRegistration(ExternalLanceRegistry.ReleaseAuthority release) {
+        if (closed || externalRegistrations != null) {
+            throw new IllegalStateException("Original external registration release cannot be replaced");
+        }
+        externalRegistrations = java.util.Objects.requireNonNull(release);
+    }
+
+    private synchronized void requireExternalRelease(ExternalLanceRegistry.ReleaseAuthority expected) {
+        if (closed || externalRegistrations != expected) {
+            throw new IllegalStateException("Original external registration release is not current");
+        }
     }
 
     /**
@@ -98,13 +118,15 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
                     .setManifestSha256(ProtocolChecksums.sha256(bytes)).setMetadataBudgetBytes(bytes.length)
                     .setDeadlineEpochMs(deadline).build();
             return org.pangrova.protocol.catalog.LanceExternalManifestCodec.observed(
-                    request, control.observeExternalManifest(session, request));
+                    request, control.observeExternalManifest(session, request,
+                            registration.workerId(), registration.workerIdentity()));
         });
     }
 
     /** No provider route, credential or fabricated observation enters the host registration adapter. */
     record ExternalLanceRegistration(SourceTableKey key, String registrationId, String datasetUri, long version,
-            long byteBudget, long deadlineEpochMs) {}
+            long byteBudget, long deadlineEpochMs, String workerId,
+            org.pangrova.protocol.execution.identity.WorkerExecutionIdentity workerIdentity) {}
 
     private ObjectLocation externalLanceRoute(CatalogDescriptor catalog, ExternalLanceRegistration intent) {
         var properties = catalog.properties();

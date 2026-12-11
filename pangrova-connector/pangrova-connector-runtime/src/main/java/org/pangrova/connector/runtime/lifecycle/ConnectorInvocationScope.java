@@ -31,6 +31,7 @@ import org.pangrova.connector.api.metadata.DistributedWriteStagingCleanup;
 import org.pangrova.connector.api.metadata.IncrementalScanCapability;
 import org.pangrova.connector.api.metadata.NativePhysicalWriteProvider;
 import org.pangrova.connector.api.metadata.RetainedGenerationOutput;
+import org.pangrova.connector.api.metadata.ExternalSourceRegistrationService;
 import org.pangrova.connector.api.metadata.TableProcedure;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
@@ -81,7 +82,7 @@ final class ConnectorInvocationScope {
             NativePhysicalWriteProvider.class, IncrementalScanCapability.class,
             SourceProvider.class, ConnectorIndexCapabilities.class, FileSystemAccessor.class, ColumnValueReader.class,
             ColumnValueReader.RowCursor.class, SnapshotAwareMetadata.class, SnapshotPinProvider.class,
-            RetainedGenerationOutput.class,
+            RetainedGenerationOutput.class, ExternalSourceRegistrationService.class,
             NativeIndexEvaluator.class, ClusteringCapability.class, ClusteringMaintenance.class,
             CompactionMaintenanceProvider.class, CompactionMaintenance.class,
             CompactionMaintenance.PlanPageSource.class, CompactionMaintenance.PlanPageCursor.class);

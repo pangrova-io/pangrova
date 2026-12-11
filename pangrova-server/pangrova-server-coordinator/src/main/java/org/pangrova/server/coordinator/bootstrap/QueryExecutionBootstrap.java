@@ -452,6 +452,9 @@ final class QueryExecutionBootstrap {
         var createSchemaTask = new CreateSchemaTask(ddlExecutor);
         tasks.put(org.pangrova.parser.api.ast.statement.CreateTableStatement.class, createTableTask);
         tasks.put(org.pangrova.parser.api.ast.statement.DropTableStatement.class, dropTableTask);
+        var external = new org.pangrova.coordinator.query.execution.dispatch.task.ExternalTableTask(ddlExecutor);
+        tasks.put(org.pangrova.parser.api.ast.statement.ExternalTableStatement.Register.class, external);
+        tasks.put(org.pangrova.parser.api.ast.statement.ExternalTableStatement.Unregister.class, external);
         tasks.put(org.pangrova.parser.api.ast.statement.AlterTableStatement.AddColumn.class, alterTableTask);
         tasks.put(org.pangrova.parser.api.ast.statement.AlterTableStatement.DropColumn.class, alterTableTask);
         tasks.put(org.pangrova.parser.api.ast.statement.AlterTableStatement.RenameColumn.class, alterTableTask);

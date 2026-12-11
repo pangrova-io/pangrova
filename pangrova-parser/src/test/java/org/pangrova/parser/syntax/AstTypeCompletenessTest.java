@@ -203,6 +203,8 @@ class AstTypeCompletenessTest {
             case CREATE_VOLUME -> "cvol";
             case CREATE_TABLE -> "ct";
             case CREATE_TABLE_AS_SELECT -> "ctas";
+            case REGISTER_TABLE -> "rtab";
+            case UNREGISTER_TABLE -> "utab";
             case CREATE_TAG -> "ctag";
             case CREATE_VIEW -> "cv";
             case DESCRIBE_CATALOG -> "dc";

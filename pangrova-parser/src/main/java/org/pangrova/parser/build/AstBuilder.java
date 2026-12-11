@@ -69,6 +69,7 @@ import org.pangrova.parser.api.ast.statement.DropDynamicTableStatement;
 import org.pangrova.parser.api.ast.statement.DropCatalogStatement;
 import org.pangrova.parser.api.ast.statement.DropMaterializedViewStatement;
 import org.pangrova.parser.api.ast.statement.DropTableStatement;
+import org.pangrova.parser.api.ast.statement.ExternalTableStatement;
 import org.pangrova.parser.api.ast.statement.RefreshMaterializedViewStatement;
 import org.pangrova.parser.api.ast.statement.ShowMaterializedViewsStatement;
 import org.pangrova.parser.api.ast.statement.dml.MergeStatement;
@@ -357,6 +358,16 @@ public class AstBuilder extends PangrovaSqlBaseVisitor<Object> {
     }
     @Override public Statement visitCreateTableStatement(PangrovaSqlParser.CreateTableStatementContext ctx) {
         return withLocation((Statement) ddlDml.visit(ctx.createTable()), ctx);
+    }
+    @Override public Statement visitRegisterTableStatement(PangrovaSqlParser.RegisterTableStatementContext ctx) {
+        var registration = ctx.registerTable();
+        return withLocation(new ExternalTableStatement.Register(visitQualifiedName(registration.qualifiedName()),
+                AstDdlDmlBuilder.stripQuotes(registration.STRING_LITERAL().getText()),
+                Long.parseLong(registration.INTEGER_LITERAL().getText())), ctx);
+    }
+    @Override public Statement visitUnregisterTableStatement(PangrovaSqlParser.UnregisterTableStatementContext ctx) {
+        return withLocation(new ExternalTableStatement.Unregister(
+                visitQualifiedName(ctx.unregisterTable().qualifiedName())), ctx);
     }
     @Override public Statement visitDropTableStatement(PangrovaSqlParser.DropTableStatementContext ctx) {
         return withLocation((DropTableStatement) ddlDml.visitDropTable(ctx.dropTable()), ctx);

@@ -42,6 +42,7 @@ import org.pangrova.parser.api.ast.statement.DropDynamicTableStatement;
 import org.pangrova.parser.api.ast.statement.DropIndexStatement;
 import org.pangrova.parser.api.ast.statement.DropMaterializedViewStatement;
 import org.pangrova.parser.api.ast.statement.DropTableStatement;
+import org.pangrova.parser.api.ast.statement.ExternalTableStatement;
 import org.pangrova.parser.api.ast.statement.IncrementalReadStatement;
 import org.pangrova.parser.api.ast.statement.MaterializeFeatureViewStatement;
 import org.pangrova.parser.api.ast.statement.PublishFeatureViewStatement;
@@ -173,6 +174,11 @@ final class StatementPrinter {
                 Map.entry(CreateTableAsSelectStatement.class,
                         s -> printCreateTableAsSelect((CreateTableAsSelectStatement) s)),
                 Map.entry(DropTableStatement.class, s -> printDropTable((DropTableStatement) s)),
+                Map.entry(ExternalTableStatement.Register.class,
+                        s -> printRegisterTable((ExternalTableStatement.Register) s)),
+                Map.entry(ExternalTableStatement.Unregister.class,
+                        s -> "UNREGISTER TABLE "
+                                + printer.printId(((ExternalTableStatement.Unregister) s).tableName())),
                 Map.entry(AlterTableStatement.AddColumn.class, s -> printAlterTableAddColumn((
                         AlterTableStatement.AddColumn) s)),
                 Map.entry(AlterTableStatement.DropColumn.class, s -> printAlterTableDropColumn((
@@ -473,6 +479,10 @@ final class StatementPrinter {
         }
     }
 
+    private String printRegisterTable(ExternalTableStatement.Register s) {
+        return "REGISTER TABLE " + printer.printId(s.tableName()) + " LOCATION '"
+                + s.location().replace("'", "''") + "' VERSION " + s.version();
+    }
     private String printDropTable(DropTableStatement s) {
         var sb = new StringBuilder("DROP TABLE ");
         if (s.ifExists()) sb.append("IF EXISTS ");
