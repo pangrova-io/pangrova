@@ -1,12 +1,16 @@
 package org.pangrova.persistence.materialization.api.publication;
 
+import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.connector.api.materialization.CommitEvidence;
+import org.pangrova.materialization.api.domain.Generation;
+import org.pangrova.materialization.api.domain.MaterializationPlanAdmission.BaseEvidence;
 import org.pangrova.materialization.api.domain.RefreshAttempt;
 
 import java.time.Instant;
 import java.util.Optional;
 
 /** Read-only observations of the existing native write journal and its durable materialization capture. */
+@Internal
 public interface NativeMaterializationCommits {
     /** One original capture from the commit transaction, not a reconstructed result from the current table. */
     record Capture(String tenant, String catalog, String table, String fingerprint, String manifestSha256,
@@ -33,6 +37,9 @@ public interface NativeMaterializationCommits {
 
     /** The execution anchor is the durable query identifier; no later attempt can be substituted. */
     Optional<Capture> capture(String anchor);
+
+    /** Reopens the published head's original allocation and capture. Unproven bases stay absent. */
+    Optional<BaseEvidence> publishedBase(Generation base);
 
     /** Only a positive abort or independent evidence of absence may settle an uncaptured write. */
     Optional<String> journalState(String anchor);

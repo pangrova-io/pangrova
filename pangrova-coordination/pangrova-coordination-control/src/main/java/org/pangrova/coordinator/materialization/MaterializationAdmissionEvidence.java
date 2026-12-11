@@ -12,6 +12,7 @@ import org.pangrova.connector.api.materialization.SourceRef;
 import org.pangrova.connector.api.materialization.SourceProvider;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.coordinator.metadata.ConnectorWriteBindingFactory;
 import org.pangrova.coordinator.metadata.RetainedCatalogDeployment;
@@ -31,6 +32,7 @@ import org.pangrova.materialization.api.domain.RefreshPlan;
 import org.pangrova.materialization.api.enums.RefreshKind;
 import org.pangrova.materialization.api.enums.GenerationState;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
+import org.pangrova.persistence.materialization.api.publication.NativeMaterializationCommits;
 import org.pangrova.planner.analysis.PlannedQuery;
 import org.pangrova.planner.analysis.SqlCompiler;
 import org.pangrova.planner.metadata.catalog.PlanningSnapshotSelectors;
@@ -262,6 +264,30 @@ final class MaterializationAdmissionEvidence {
                 || !MaterializationSourceReadAdmission.supportsOriginalReadContract(pin.source(), provider)) {
             throw new IllegalArgumentException("Admission requires this attempt's exact qualified retained source");
         }
+    }
+
+    /** Reopens the original published version through the connector SPI; the held read must resolve to that base. */
+    static MaterializationPlanAdmission.BaseEvidence reopenPublishedBase(NativeMaterializationCommits commits,
+            CatalogRegistry registry, QuerySession query, Generation generation) {
+        var origin = commits.publishedBase(generation).orElseThrow(() ->
+                new IllegalArgumentException("Incremental base lacks its original admitted publication"));
+        var table = generation.physicalTable();
+        var tenant = generation.object().tenant().value();
+        var deployment = RetainedCatalogDeployment.open(registry, table.catalog(), tenant)
+                .requireExpected(origin.identity().catalogSha256());
+        var session = SessionContextConverter.toConnectorSession(query, table.catalog(), table.schema());
+        var connector = registry.metadataForQuery(table.catalog(), session);
+        var name = new SchemaTableName(table.schema(), table.table());
+        var handle = connector.getPhysicalTableHandle(session, name)
+                .withTimeTravelSnapshot(Long.toString(origin.publishedSnapshot()));
+        var selected = connector.bindRead(session, handle);
+        var actual = connector.getTableIdentity(session, selected.handle()).orElseThrow();
+        if (selected.snapshotId().orElseThrow() != origin.publishedSnapshot()
+                || !origin.identity().equals(physical(deployment.fingerprint(), actual))) {
+            throw new IllegalArgumentException("Held physical base differs from its original admitted publication");
+        }
+        deployment.verifyCurrent();
+        return origin;
     }
 
     private static MaterializationPlanAdmission.BaseEvidence appendBase(RefreshAttempt attempt, RetainedInput source,

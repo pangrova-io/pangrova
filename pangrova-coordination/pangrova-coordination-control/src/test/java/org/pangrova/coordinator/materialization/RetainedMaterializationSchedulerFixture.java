@@ -16,6 +16,7 @@ import org.pangrova.materialization.api.port.ExecutionRequest;
 import org.pangrova.materialization.strategy.RefreshSql;
 import org.pangrova.persistence.materialization.api.lifecycle.MaterializationPlanAdmissionStore;
 import org.pangrova.persistence.materialization.postgresql.JdbcMaterializationPlanAdmissions;
+import org.pangrova.persistence.materialization.postgresql.JdbcNativeMaterializationCommits;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.security.policy.authorization.DynamicRbacAccessControl;
 
@@ -194,7 +195,8 @@ final class RetainedMaterializationSchedulerFixture {
         MaterializationPlanAdmissionStore admissions = base.isEmpty() && retainedRead.isPresent()
                 ? concurrentOriginalAdmission(input) : input.store();
         var authority = new MaterializationRetainedAdmission.RuntimeAuthority(admissions,
-                holdStore, query -> anchors.current(query).orElseThrow(), (query, token) -> anchors.current(query)
+                holdStore, new JdbcNativeMaterializationCommits(fixture.db()),
+                query -> anchors.current(query).orElseThrow(), (query, token) -> anchors.current(query)
                         .filter(current -> current.fencingToken() == token).isPresent(),
                 org.pangrova.materialization.extension.MaterializationExtensionRegistry.discover(
                         RetainedMaterializationSchedulerFixture.class.getClassLoader()), fixture::compiler, access);

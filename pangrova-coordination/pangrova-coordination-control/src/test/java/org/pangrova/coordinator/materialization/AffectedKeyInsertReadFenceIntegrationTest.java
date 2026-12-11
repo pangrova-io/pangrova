@@ -63,6 +63,7 @@ import org.pangrova.metadata.catalog.CatalogMetadata;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.metadata.connector.ConnectorCatalogHandle;
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
+import org.pangrova.persistence.materialization.postgresql.JdbcNativeMaterializationCommits;
 import org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore;
 import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
 import org.pangrova.persistence.security.postgresql.policy.JdbcRoleStore;
@@ -100,9 +101,9 @@ import org.pangrova.materialization.api.domain.ExecutionFence;
 import org.pangrova.materialization.api.domain.MaterializationObject;
 import org.pangrova.materialization.api.domain.MaterializationPlanAdmission;
 import org.pangrova.materialization.api.domain.MaterializationWriteCapability;
-import org.pangrova.materialization.api.domain.RefreshAttempt;
 import org.pangrova.materialization.api.domain.ReaderId;
 import org.pangrova.materialization.api.domain.ReaderPin;
+import org.pangrova.materialization.api.domain.RefreshAttempt;
 import org.pangrova.materialization.api.domain.RefreshPlan;
 import org.pangrova.materialization.api.domain.Schedule;
 import org.pangrova.materialization.api.domain.ScheduleClaim;
@@ -113,7 +114,6 @@ import org.pangrova.materialization.api.enums.RefreshMode;
 import org.pangrova.materialization.api.enums.TriggerKind;
 import org.pangrova.materialization.api.identity.StrategyId;
 import org.pangrova.materialization.api.port.MaterializationEvent;
-import org.pangrova.query.api.write.WriteAuthorityResolver;
 import org.pangrova.materialization.api.port.PublishCommand;
 import org.pangrova.materialization.strategy.FullRefreshStrategyFactory;
 import org.pangrova.persistence.ai.postgresql.embedding.JdbcCurrentModelAuthority;
@@ -130,6 +130,7 @@ import org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore;
 import org.pangrova.persistence.security.postgresql.tenant.PostgresDeferredTenantAuthority;
 import org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate;
 import org.pangrova.query.api.write.WriteAuthorityRequest;
+import org.pangrova.query.api.write.WriteAuthorityResolver;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
 import org.pangrova.security.api.enums.AuthorizedReadMode;
 import org.pangrova.security.api.enums.TenantRole;
@@ -363,6 +364,17 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
         assertThat(published.newlyPublished()).isTrue();
         baseTable.refresh();
         assertThat(baseTable.currentSnapshot().snapshotId()).isEqualTo(nativePublication.finalization().publishedVersion());
+        if (runtime == MaterializationRuntimeQualification.ORIGINAL_BASE_REOPEN) {
+            long originalSnapshot = nativePublication.finalization().publishedVersion();
+            baseTable.newAppend().appendFile(aggregateFile(baseTable, "second", 1, 8)).commit();
+            assertThat(baseTable.currentSnapshot().snapshotId()).isNotEqualTo(originalSnapshot);
+            var original = MaterializationAdmissionEvidence.reopenPublishedBase(
+                    new JdbcNativeMaterializationCommits(fixture.db()), fixture.registry(), fixture.actor(), published.generation());
+            assertThat(original.publishedSnapshot()).isEqualTo(originalSnapshot);
+            assertThat(original.identity()).isEqualTo(allocated.admission().output().identity());
+            provider.unpin(initial);
+            return;
+        }
         if (enrolled) {
             assertThat(store.admit(allocated.admission())).isEqualTo(PlanAdmissionOutcome.REPLAYED);
             var changed = allocated.admission();

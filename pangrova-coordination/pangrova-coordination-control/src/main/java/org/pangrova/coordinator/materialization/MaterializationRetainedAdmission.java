@@ -8,6 +8,7 @@ import org.pangrova.coordinator.query.execution.dispatch.MaterializationInsertAd
 import org.pangrova.coordinator.query.execution.split.RetainedScanEvidence;
 import org.pangrova.coordinator.query.execution.security.SecurityPolicyApplier;
 import org.pangrova.coordinator.query.security.AccessControlEnforcer;
+import org.pangrova.persistence.materialization.api.publication.NativeMaterializationCommits;
 import org.pangrova.planner.security.ColumnMaskApplier;
 import org.pangrova.planner.security.RowFilterApplier;
 import org.pangrova.security.api.authorization.AccessControl;
@@ -39,12 +40,14 @@ import java.util.function.Function;
 /** Original exact retained Iceberg admission, shared by the qualified FULL and private incremental cohorts. */
 final class MaterializationRetainedAdmission implements MaterializationInsertAdmission {
     record RuntimeAuthority(MaterializationPlanAdmissionStore store, MaterializationRetainedReadHoldStore holds,
+            NativeMaterializationCommits commits,
             Function<String, ExecutionAnchor> currentAnchor, BiPredicate<String, Long> durablyCurrent,
             MaterializationExtensionRegistry extensions, Function<QuerySession, SqlCompiler> definitionCompiler,
             AccessControl accessControl) {
         RuntimeAuthority {
             java.util.Objects.requireNonNull(store, "store");
             java.util.Objects.requireNonNull(holds, "holds");
+            java.util.Objects.requireNonNull(commits, "commits");
             java.util.Objects.requireNonNull(currentAnchor, "currentAnchor");
             java.util.Objects.requireNonNull(durablyCurrent, "durablyCurrent");
             java.util.Objects.requireNonNull(extensions, "extensions");
@@ -80,6 +83,12 @@ final class MaterializationRetainedAdmission implements MaterializationInsertAdm
                 catalogs, requester, provider, target, base, roleHolds);
         qualified = MaterializationAdmissionEvidence.qualifyReads(
                 request.attempt(), request.plan().orElseThrow(), owner, input);
+        if (base.isPresent() && !MaterializationAdmissionEvidence.reopenPublishedBase(
+                runtime.commits(), catalogs, requester, base.orElseThrow().generation())
+                .equals(qualified.base().orElseThrow())) {
+            throw MaterializationException.evidenceMismatch(
+                    "Admitted base does not match the held physical generation");
+        }
         requireCurrent();
     }
 

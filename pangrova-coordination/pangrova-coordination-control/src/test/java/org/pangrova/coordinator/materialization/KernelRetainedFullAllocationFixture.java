@@ -57,6 +57,7 @@ import org.pangrova.persistence.materialization.postgresql.JdbcMaterializationPl
 import org.pangrova.persistence.materialization.postgresql.JdbcMaterializationRepository;
 import org.pangrova.persistence.materialization.postgresql.JdbcMaterializationRetainedReadHolds;
 import org.pangrova.persistence.materialization.postgresql.JdbcMaterializationRetainedReadReleases;
+import org.pangrova.persistence.materialization.postgresql.JdbcNativeMaterializationCommits;
 import org.pangrova.persistence.query.api.state.StateJournalConfig;
 import org.pangrova.persistence.coordination.postgresql.lease.JdbcDistributedLease;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
@@ -262,6 +263,7 @@ final class KernelRetainedFullAllocationFixture {
                 PartitionSpec.unpartitioned(), Map.of("format-version", "2"));
         fixture.adopt(candidate.schema(), candidate.table());
         var authority = new MaterializationRetainedAdmission.RuntimeAuthority(runtime.admissions(), runtime.holds(),
+                new JdbcNativeMaterializationCommits(fixture.db()),
                 query -> runtime.anchors().current(query).orElseThrow(), (query, token) -> runtime.anchors().current(query)
                         .filter(current -> current.fencingToken() == token).isPresent(), extensions,
                 fixture::compiler, runtime.access());
