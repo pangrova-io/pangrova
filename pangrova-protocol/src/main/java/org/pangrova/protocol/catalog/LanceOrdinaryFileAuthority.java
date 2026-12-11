@@ -37,12 +37,41 @@ public interface LanceOrdinaryFileAuthority {
     /** Persist the exact original request and its selected registered Worker before dispatch. */
     org.pangrova.connector.api.metadata.SourcePrepareInvocation issueOrdinaryPreparation(
             org.pangrova.connector.api.metadata.SourcePublicationReservation reservation,
-            org.pangrova.protocol.v2.PrepareDistributedWriteRequest original, String endpoint);
+            LanceOrdinaryPreparationRequest original, String endpoint);
+
+    default org.pangrova.connector.api.metadata.SourcePrepareInvocation issueOrdinaryPreparation(
+            org.pangrova.connector.api.metadata.SourcePublicationReservation reservation,
+            org.pangrova.protocol.v2.PrepareDistributedWriteRequest original, String endpoint) {
+        return issueOrdinaryPreparation(reservation, LanceOrdinaryPreparationRequest.from(original), endpoint);
+    }
 
     /** Reopen only that actual ISSUED invocation from the authenticated original Worker transport. */
     LanceOrdinaryPublicationInvocation reopenOrdinaryPreparation(
+            LanceOrdinaryPreparationRequest.Authenticated original);
+
+    default LanceOrdinaryPublicationInvocation reopenOrdinaryPreparation(
             org.pangrova.protocol.v2.PrepareDistributedWriteRequest original,
-            org.pangrova.protocol.execution.identity.WorkerExecutionIdentity authenticatedWorker);
+            org.pangrova.protocol.execution.identity.WorkerExecutionIdentity authenticatedWorker) {
+        return reopenOrdinaryPreparation(LanceOrdinaryPreparationRequest.from(original)
+                .authenticated(authenticatedWorker));
+    }
+
+    /** The original publication owner may transfer only its actual joined SDK metadata. */
+    LanceOrdinaryFinalObjects.Session openOrdinaryFinalObjects(LanceOrdinaryPreparationRequest.Authenticated original,
+            LanceOrdinaryFinalObjects.Candidate candidate);
+
+    default LanceOrdinaryFinalObjects.Session openOrdinaryFinalObjects(
+            org.pangrova.protocol.v2.PrepareDistributedWriteRequest original,
+            org.pangrova.protocol.execution.identity.WorkerExecutionIdentity authenticatedWorker,
+            org.pangrova.protocol.http.OrdinaryInitialCandidate candidate) {
+        return openOrdinaryFinalObjects(
+                LanceOrdinaryPreparationRequest.from(original).authenticated(authenticatedWorker),
+                LanceOrdinaryFinalObjects.Candidate.from(candidate));
+    }
+
+    /** Reopen the complete sealed original preparation, including both final physical receipts. */
+    Optional<org.pangrova.connector.api.metadata.PreparedSourcePublication> preparedOrdinaryPublication(
+            org.pangrova.connector.api.metadata.SourcePublicationReservation reservation);
 
     /** Canonical original source metadata and existing admitted write observation, retained by its host. */
     record Original(byte[] task, byte[] logicalOutput, SourceTableState source, WriteAuthorizationReceipt authority) {

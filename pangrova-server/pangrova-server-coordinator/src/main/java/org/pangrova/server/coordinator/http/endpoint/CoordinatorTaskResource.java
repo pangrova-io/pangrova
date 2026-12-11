@@ -86,6 +86,19 @@ public final class CoordinatorTaskResource {
             }
             return exchange.reopenPublication(worker, OrdinaryPublicationProofRequest.parseFrom(payload));
         }
+
+        /** Only original authenticated Worker joined candidate bytes reach the real final owner. */
+        public org.pangrova.protocol.v2.PrepareDistributedWriteResult completePublication(
+                X509Certificate peer, InputStream body) throws IOException {
+            var worker = verifiedPeers.apply(Objects.requireNonNull(peer))
+                    .orElseThrow(jakarta.ws.rs.ForbiddenException::new);
+            var payload = body.readNBytes(OrdinaryPublicationWire.MAX_SUBMISSION_BYTES + 1);
+            if (payload.length > OrdinaryPublicationWire.MAX_SUBMISSION_BYTES) {
+                throw new jakarta.ws.rs.WebApplicationException(Response.Status.REQUEST_ENTITY_TOO_LARGE);
+            }
+            return exchange.completePublication(worker,
+                    org.pangrova.protocol.http.OrdinaryPublicationCandidateSubmission.parseFrom(payload));
+        }
     }
 
     public CoordinatorTaskResource(TaskStatusReceiver receiver) {
@@ -133,6 +146,29 @@ public final class CoordinatorTaskResource {
         }
         try {
             var reply = custody.orElseThrow().reopenPublication(chain[0], body);
+            return Response.ok(reply.toByteArray(), TaskStatusWire.MEDIA_TYPE).build();
+        } catch (InvalidProtocolBufferException | IllegalArgumentException malformed) {
+            return Response.status(Response.Status.BAD_REQUEST).build();
+        } catch (SecurityException denied) {
+            return Response.status(Response.Status.FORBIDDEN).build();
+        } catch (IllegalStateException unavailable) {
+            return Response.status(Response.Status.CONFLICT).build();
+        }
+    }
+
+    /** Actual joined metadata on the same authenticated registered Worker connection. */
+    @POST
+    @Path("/ordinary-publication/complete")
+    public Response ordinaryPublicationComplete(InputStream body, @Context ContainerRequestContext context,
+            @Context HttpServletRequest transport) throws IOException {
+        AuthenticationFilter.requireInternalServiceIdentity(context);
+        if (custody.isEmpty()) return Response.status(Response.Status.SERVICE_UNAVAILABLE).build();
+        if (!transport.isSecure() || !(transport.getAttribute("jakarta.servlet.request.X509Certificate")
+                instanceof X509Certificate[] chain) || chain.length == 0) {
+            return Response.status(Response.Status.FORBIDDEN).build();
+        }
+        try {
+            var reply = custody.orElseThrow().completePublication(chain[0], body);
             return Response.ok(reply.toByteArray(), TaskStatusWire.MEDIA_TYPE).build();
         } catch (InvalidProtocolBufferException | IllegalArgumentException malformed) {
             return Response.status(Response.Status.BAD_REQUEST).build();

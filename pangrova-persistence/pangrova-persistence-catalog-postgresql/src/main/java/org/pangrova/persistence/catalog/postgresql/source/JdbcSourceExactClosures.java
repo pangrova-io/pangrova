@@ -77,6 +77,38 @@ final class JdbcSourceExactClosures {
         }
         byte[] ack = SourceExactClosureAck.digest(reservation, prepared, invocation, manifest, count, dataSha256);
         JdbcSourcePreparationInvocations.requireJoinedResponse(connection, invocation, ack);
+        admitReceiptClosure(connection, reservation, invocation, manifest, count, dataSha256,
+                selected, receipts, inheritance, ack);
+    }
+
+    /** The actual ordinary SDK response is retained separately from the final owner provider receipts. */
+    static void admitOriginalOrdinary(Connection connection,
+            org.pangrova.protocol.catalog.LanceOrdinaryPublicationInvocation original,
+            PreparedSourcePublication prepared, ExactReceipt manifest, long count, String dataSha256,
+            Iterator<Required> selected, Iterator<ExactReceipt> receipts, byte[] joinedCandidateSha256)
+            throws SQLException {
+        var reservation = original.publication().reservation();
+        requireTransaction(connection);
+        if (reservation.base().version() != 0 || !reservation.base().datasetUri().startsWith("oss://")
+                || !requireReservation(connection, prepared.candidate().deployment(), reservation).isEmpty()
+                || !enrolled(connection, reservation) || !prepared.inheritedMembership().isEmpty()
+                || !manifest.uri().equals(reservation.base().datasetUri() + "/" + reservation.manifestRelativePath())
+                || manifest.revision().provider() != StorageType.OSS
+                || manifest.revision().sizeBytes() != prepared.candidate().manifestSize()
+                || !manifest.sha256().equals(java.util.HexFormat.of().formatHex(
+                        prepared.candidate().manifestSha256()))) {
+            throw new IllegalStateException("Original ordinary closure differs from its enrolled final owner");
+        }
+        JdbcSourceObjectRegistrar.requireHeader(connection, reservation, prepared, true);
+        JdbcSourcePreparationInvocations.requireJoinedResponse(connection, original.issuance(), joinedCandidateSha256);
+        admitReceiptClosure(connection, reservation, original.issuance(), manifest, count, dataSha256,
+                selected, receipts, "", joinedCandidateSha256);
+    }
+
+    private static void admitReceiptClosure(Connection connection, SourcePublicationReservation reservation,
+            SourcePrepareInvocation invocation, ExactReceipt manifest, long count, String dataSha256,
+            Iterator<Required> selected, Iterator<ExactReceipt> receipts, String inheritance, byte[] ack)
+            throws SQLException {
         var save = connection.setSavepoint();
         try {
             if (alreadySealed(connection, reservation.fingerprint(), invocation, ack)) {

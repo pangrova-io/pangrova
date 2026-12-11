@@ -675,7 +675,13 @@ public final class CoordinatorBootstrap {
         }
         return new org.pangrova.coordinator.query.task.write.OrdinaryFileCustodyExchange(
                 query.taskTracker()::getTaskRequest, query.writeCommitTracker(),
-                nativeDatasetControl::catalogAuthority);
+                nativeDatasetControl::catalogAuthority, (owner, candidate) -> {
+                    var source = owner.original().publication().reservation().base();
+                    var catalog = metadataBootstrap.catalogRegistry().requireVisibleDescriptor(
+                            owner.deployment().catalog(), source.key().tenant());
+                    new org.pangrova.coordinator.metadata.OrdinaryPublicationStorage(secretResolver)
+                            .transfer(catalog, owner, candidate);
+                });
     }
 
     DataSource metadataDataSource() { return metadataDataSource; }

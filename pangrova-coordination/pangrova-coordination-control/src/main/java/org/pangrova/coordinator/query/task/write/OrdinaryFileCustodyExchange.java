@@ -6,6 +6,11 @@ import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority.Issued;
 import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority.Output;
 import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority.Session;
 import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority;
+import org.pangrova.protocol.catalog.LanceOrdinaryFinalObjects;
+import org.pangrova.protocol.http.OrdinaryPublicationCandidateSubmission;
+import org.pangrova.protocol.v2.PrepareDistributedWriteRequest;
+import org.pangrova.protocol.v2.PrepareDistributedWriteResult;
+import java.io.IOException;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.http.FilePutPermission;
@@ -34,13 +39,29 @@ public final class OrdinaryFileCustodyExchange {
     private final Function<String, SubmitTaskRequest> tasks;
     private final NativeWriteCommitTracker writes;
     private final Function<SourceCatalogDeployment, LanceOrdinaryFileAuthority> authorities;
+    private final Completion completion;
+
+    @FunctionalInterface
+    public interface Completion {
+        void transfer(LanceOrdinaryFinalObjects.Session owner, LanceOrdinaryFinalObjects.Candidate candidate)
+                throws IOException;
+    }
 
     /** Resolve all metadata from the original coordinator owners, not from the wire. */
     public OrdinaryFileCustodyExchange(Function<String, SubmitTaskRequest> tasks, NativeWriteCommitTracker writes,
             Function<SourceCatalogDeployment, LanceOrdinaryFileAuthority> authorities) {
+        this(tasks, writes, authorities, (owner, candidate) -> {
+            throw new IllegalStateException("Original ordinary final publication is not installed");
+        });
+    }
+
+    /** The existing Coordinator installs its real final storage owner. */
+    public OrdinaryFileCustodyExchange(Function<String, SubmitTaskRequest> tasks, NativeWriteCommitTracker writes,
+            Function<SourceCatalogDeployment, LanceOrdinaryFileAuthority> authorities, Completion completion) {
         this.tasks = Objects.requireNonNull(tasks);
         this.writes = Objects.requireNonNull(writes);
         this.authorities = Objects.requireNonNull(authorities);
+        this.completion = Objects.requireNonNull(completion);
     }
 
     /** Resolve the retained original task and transact its one existing slot for this authenticated Worker. */
@@ -105,15 +126,38 @@ public final class OrdinaryFileCustodyExchange {
             throw new IllegalArgumentException("Malformed original publication callback");
         }
         var original = request.getOriginal();
+        var confirmed = authorities.apply(deployment(original))
+                .reopenOrdinaryPreparation(original, authenticatedWorker);
+        return OrdinaryPublicationWire.encodeProof(confirmed);
+    }
+
+    /** Retain only the actual joined candidate in its original publication owner. */
+    public PrepareDistributedWriteResult completePublication(WorkerExecutionIdentity authenticatedWorker,
+            OrdinaryPublicationCandidateSubmission request) throws IOException {
+        if (!request.getUnknownFields().asMap().isEmpty() || !request.hasOriginal() || !request.hasCandidate()
+                || request.getSerializedSize() > OrdinaryPublicationWire.MAX_SUBMISSION_BYTES) {
+            throw new IllegalArgumentException("Malformed original ordinary candidate submission");
+        }
+        var original = request.getOriginal();
+        var candidate = LanceOrdinaryFinalObjects.Candidate.from(request.getCandidate());
+        var authority = authorities.apply(deployment(original));
+        var owner = authority.openOrdinaryFinalObjects(original, authenticatedWorker, request.getCandidate());
+        completion.transfer(owner, candidate);
+        owner.seal();
+        return PrepareDistributedWriteResult.newBuilder()
+                .setOutcome(org.pangrova.protocol.v2.WritePreparationOutcome.WRITE_PREPARATION_OUTCOME_PREPARED)
+                .setCommitFingerprint(original.getCommitFingerprint()).setInvocationId(original.getInvocationId())
+                .setSdkJoined(true).build();
+    }
+
+    private static SourceCatalogDeployment deployment(PrepareDistributedWriteRequest original) {
         if (!original.hasOutputBinding() || !original.getOutputBinding().hasLance()
                 || !original.getOutputBinding().getLance().hasCatalog()) {
             throw new IllegalArgumentException("Original publication callback lacks its exact Catalog descriptor");
         }
         var catalog = original.getOutputBinding().getLance().getCatalog();
-        var deployment = new SourceCatalogDeployment(catalog.getCatalogName(), catalog.getCatalogIncarnationId(),
+        return new SourceCatalogDeployment(catalog.getCatalogName(), catalog.getCatalogIncarnationId(),
                 catalog.getCatalogRevision());
-        var confirmed = authorities.apply(deployment).reopenOrdinaryPreparation(original, authenticatedWorker);
-        return OrdinaryPublicationWire.encodeProof(confirmed);
     }
 
     private static void start(Session session, Output output, TaskFileCustodyReply.Builder reply) {

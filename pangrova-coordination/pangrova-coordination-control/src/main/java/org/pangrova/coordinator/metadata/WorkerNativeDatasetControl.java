@@ -692,6 +692,10 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 || !catalogBinding().equals(request.getOutputBinding().getLance().getCatalog())) {
             throw new SecurityException("Preparation deployment or tenant differs from durable intent");
         }
+        if (request.getOutputBinding().getLance().hasOrdinaryFile()
+                && request.getOutputBinding().getLance().getDatasetUri().startsWith("oss://")) {
+            return prepareOrdinaryInitial(request, reservation, context, deadline);
+        }
         var receiptAdmission = sourceReceiptAdmission(reservation, request);
         Set<WorkerExecutionIdentity> stagedBy = request.getFragmentsList().stream()
                 .map(DistributedWriteFragment::getTaskAttempt)
@@ -758,6 +762,57 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             after = page.objects().lastPath();
         }
         throw new IllegalStateException("SDK object registration exceeds its admitted page bound");
+    }
+
+    /** Ordinary initial metadata uses the original terminal elected writer and separately verified final owner. */
+    private NativeWritePreparation prepareOrdinaryInitial(PrepareDistributedWriteRequest request,
+            SourcePublicationReservation reservation, DistributedWriteCommitContext context, long deadline) {
+        if (!(sourceCatalog instanceof org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority ordinary)
+                || reservation.base().version() != 0 || reservation.baseSnapshot().isPresent()) {
+            throw new IllegalStateException("Original ordinary initial source authority is not installed");
+        }
+        var retained = ordinary.preparedOrdinaryPublication(reservation);
+        if (retained.isPresent()) return new NativeWritePreparation(NativeWritePreparationOutcome.PREPARED, retained);
+        Set<WorkerExecutionIdentity> stagedBy = request.getFragmentsList().stream()
+                .map(DistributedWriteFragment::getTaskAttempt)
+                .filter(org.pangrova.protocol.v2.TaskAttemptId::hasWorkerExecutionIdentity)
+                .map(org.pangrova.protocol.v2.TaskAttemptId::getWorkerExecutionIdentity)
+                .collect(Collectors.toUnmodifiableSet());
+        var worker = dependencies.workers().get().stream()
+                .filter(candidate -> candidate.healthState() == HealthState.ACTIVE
+                        && candidate.workerExecutionIdentity() != null
+                        && stagedBy.contains(candidate.workerExecutionIdentity().toProto()))
+                .min(Comparator.comparingInt(WorkerInfo::inFlightTaskCount).thenComparing(WorkerInfo::workerId))
+                .orElseThrow(NativeDatasetWorkerUnavailableException::new);
+        URI endpoint = workerEndpoint(worker);
+        var original = request.toBuilder().setObjectPageIndex(0).setAfterObjectPath("")
+                .setObjectPageSize(SourceObjectPage.MAX_PAGE_OBJECTS)
+                .setOrdinaryTargetWorker(worker.workerExecutionIdentity().toProto())
+                .setOrdinaryTargetWorkerId(worker.workerId()).build();
+        var invocation = ordinary.issueOrdinaryPreparation(reservation, original, endpoint.toString());
+        try {
+            var response = client.call(endpoint, command(
+                    RuntimeCommandType.RUNTIME_COMMAND_TYPE_PREPARE_DISTRIBUTED_WRITE,
+                    original.toBuilder().setInvocationId(invocation.invocationId()).build()), deadline);
+            var marker = response.getPayload().unpack(PrepareDistributedWriteResult.class);
+            if (!marker.getSdkJoined() || !marker.getCommitFingerprint().equals(context.commitFingerprint())
+                    || !marker.getInvocationId().equals(invocation.invocationId())
+                    || marker.getOutcome()
+                    != org.pangrova.protocol.v2.WritePreparationOutcome.WRITE_PREPARATION_OUTCOME_PREPARED
+                    || marker.hasPublication() || marker.hasObjectPage()) {
+                throw new IllegalArgumentException("Ordinary worker marker differs from its original preparation");
+            }
+        } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
+            throw new IllegalArgumentException("Ordinary worker marker is malformed", malformed);
+        } catch (NativeDatasetControlRpcException uncertain) {
+            LOG.warn("event=ordinary_preparation_unknown queryId={} fingerprint={}",
+                    context.executionId(), context.commitFingerprint(), uncertain);
+        }
+        // The outer HTTP marker is not a publisher receipt and never creates a durable candidate.
+        // A lost response may still resolve through the exact original final owner.
+        retained = ordinary.preparedOrdinaryPublication(reservation);
+        return retained.isPresent() ? new NativeWritePreparation(NativeWritePreparationOutcome.PREPARED, retained)
+                : new NativeWritePreparation(NativeWritePreparationOutcome.UNKNOWN, Optional.empty());
     }
 
     /** Drive the private producer's actual durable V269 -> V281 -> V286 chain. */

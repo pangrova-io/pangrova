@@ -111,6 +111,16 @@ public final class RequestLimitFilter implements ContainerRequestFilter {
                 && (STATUS_REPORT_PATH.equals(path) || ("/" + STATUS_REPORT_PATH).equals(path))) {
             return TaskStatusReport.MAX_HTTP_BODY_BYTES;
         }
+        if (AuthenticationFilter.hasInternalServiceIdentity(requestContext)
+                && "POST".equals(requestContext.getMethod())) {
+            String normalized = path.startsWith("/") ? path.substring(1) : path;
+            if ("v1/task/ordinary-publication/proof".equals(normalized)) {
+                return org.pangrova.protocol.rest.task.OrdinaryPublicationWire.MAX_REQUEST_BYTES + 1024;
+            }
+            if ("v1/task/ordinary-publication/complete".equals(normalized)) {
+                return org.pangrova.protocol.rest.task.OrdinaryPublicationWire.MAX_SUBMISSION_BYTES;
+            }
+        }
         return maxRequestSizeBytes;
     }
 

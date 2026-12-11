@@ -30,7 +30,16 @@ public record AcceptedSourceSnapshot(SourceCatalogDeployment deployment, String 
         requireSourceIdentity(tenant, tableId, generation, datasetUri);
         // Strict historical Lance output handles omit the optional scope field.
         exactRevisionScopeSha256 = java.util.Objects.requireNonNullElse(exactRevisionScopeSha256, "");
-        requireRevisionScope(datasetUri, exactRevisionScopeSha256);
+        // The initial ordinary OSS identity is a metadata shape only. Its actual original V191/V192
+        // authority and exact version receipts must independently be verified before a catalog accepts it.
+        if (datasetUri.startsWith("oss://") && version == 1 && !exactRevisionScopeSha256.isEmpty()) {
+            if (!Sha256Digests.isSha256Hex(exactRevisionScopeSha256) || !"V2".equals(namingScheme)
+                    || acceptedOriginRevision != deployment.revision()) {
+                throw new IllegalArgumentException("Invalid original initial OSS source identity");
+            }
+        } else {
+            requireRevisionScope(datasetUri, exactRevisionScopeSha256);
+        }
         if (version <= 0 || manifestSize <= 0 || manifestSize > 256L * 1024 * 1024
                 || manifestSha256.length != 32 || schemaSha256.length != 32
                 || !("V1".equals(namingScheme) || "V2".equals(namingScheme))
