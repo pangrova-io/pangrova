@@ -51,9 +51,11 @@ import java.util.OptionalInt;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.UUID;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Exercises the original bounded window with the official SDK's actual fixed MOW bucket inventory. */
 class PaimonMowPageSdkIntegrationTest {
@@ -132,11 +134,72 @@ class PaimonMowPageSdkIntegrationTest {
             var page = session.nextPage(CompactionPlanPage.Cursor.start(plan), () -> {});
             assertThat(page.groups()).hasSize(BUCKETS);
             assertThat(session.retainedInputs(page, page.groups().get(0), () -> {})).isNotEmpty();
+            verifyWorkerGroupConstruction(fixture, location, members, recorded, page.groups().get(0), limits);
             assertThat(closes).hasValue(0);
         }
         opening.close();
         assertThat(closes).hasValue(1);
         assertThat(fixture.store.reservedPuts).isZero();
+    }
+
+    private static void verifyWorkerGroupConstruction(PaimonSharedObjectFileIOTest.Owner fixture,
+            ObjectLocation location, List<CatalogObjectMembership.Receipt> members,
+            PaimonCompactionAuthority.Recorded recorded, CompactionPlan.Group issued,
+            PaimonCompactionGroupBudget budget) throws Exception {
+        var admission = recorded.admission();
+        var root = admission.publication().root();
+        try (var input = PaimonCatalogAppendSession.openOriginalCompact(admission.source(), members.iterator(),
+                location, () -> new PaimonSharedObjectFileIOTest.Owner(fixture.storageType(), fixture.store),
+                ignored -> {}, () -> {})) {
+            var parent = input.loader().load().orElseThrow();
+            var bound = PaimonRetainedSchema.open(input.head(), root.schemaFingerprint(), parent, input.io(),
+                    PaimonManifestClosure.Budget.maximum());
+            var selected = PaimonSnapshotCommitPolicy.mowReadMembership(input.head(), parent, bound, input.io(),
+                    () -> {});
+            var table = selected.table();
+            var retained = input.io().retainedInventory();
+            var source = new PaimonAppendCompactionStage.OriginalMowGroup(issued, retained, root.scope());
+            var groupChecks = new AtomicInteger();
+            var group = PaimonMowCompactionEffects.group(table, parent, selected.inventory(),
+                    issued.scope().bucket().orElseThrow(), budget.maxInputObjects(), budget.maxInputBytes(),
+                    groupChecks::incrementAndGet);
+            var referenceChecks = new AtomicInteger();
+            var reference = PaimonMowCompactionGroupCodec.reference(table, parent, group, retained, root.scope(),
+                    referenceChecks::incrementAndGet);
+            assertThat(PaimonMowCompactionReference.fromOriginalGroup(issued)).contains(reference);
+            assertThat(groupChecks.get()).isGreaterThan(1);
+            int finalCheck = groupChecks.get() + referenceChecks.get() + 1;
+            assertWorkerAssemblyDoesNotOpenStorage(fixture.store, parent, selected, source, budget, finalCheck);
+        }
+    }
+
+    private static void assertWorkerAssemblyDoesNotOpenStorage(PaimonSharedObjectFileIOTest.Store store,
+            Snapshot parent, PaimonSnapshotCommitPolicy.MowVerified selected,
+            PaimonAppendCompactionStage.OriginalMowGroup source, PaimonCompactionGroupBudget budget,
+            int finalCheck) throws Exception {
+        int stats = store.exactStats();
+        int ranges = store.ranges.size();
+        int heads = store.heads;
+        int lists = store.lists;
+        var checks = new AtomicInteger();
+        var spill = Path.of("unused-ordinary-mow-stage-fixture");
+        try (var stage = PaimonAppendCompactionStage.fixedMow(selected.table(), parent, selected.inventory(),
+                source, "original", spill, budget, 64 * 1024, checks::incrementAndGet)) {
+            assertThat(stage).isNotNull();
+            assertThat(checks).hasValue(finalCheck);
+        }
+        checks.set(0);
+        assertThatThrownBy(() -> PaimonAppendCompactionStage.fixedMow(selected.table(), parent, selected.inventory(),
+                source, "original", spill, budget, 64 * 1024, () -> {
+                    if (checks.incrementAndGet() == finalCheck) throw new CancellationException("Worker stopped");
+                })).isInstanceOf(CancellationException.class).hasMessage("Worker stopped");
+        assertThat(checks).hasValue(finalCheck);
+        assertThat(store.exactStats()).isEqualTo(stats);
+        assertThat(store.ranges).hasSize(ranges);
+        assertThat(store.heads).isEqualTo(heads);
+        assertThat(store.lists).isEqualTo(lists);
+        assertThat(store.reservedPuts).isZero();
+        assertThat(store.createCalls).isZero();
     }
 
     private static List<CatalogObjectMembership.Receipt> transferSdkMembers(FileStoreTable table,

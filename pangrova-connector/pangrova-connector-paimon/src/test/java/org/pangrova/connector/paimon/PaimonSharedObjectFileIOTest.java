@@ -792,6 +792,8 @@ class PaimonSharedObjectFileIOTest {
             this.conditional = conditional;
         }
 
+        int exactStats() { return exactStats; }
+
         FileStat replace(String path, String version, byte[] bytes) {
             var stat = new FileStat(path, bytes.length, Instant.EPOCH, "etag", null, version, null, version);
             current.put(path, stat);

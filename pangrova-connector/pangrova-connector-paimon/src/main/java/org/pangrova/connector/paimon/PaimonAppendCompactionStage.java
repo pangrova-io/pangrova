@@ -130,10 +130,7 @@ final class PaimonAppendCompactionStage implements AutoCloseable {
             PaimonCompactionGroupBudget budget, long maxRowBytes, Runnable checkpoint) throws IOException {
         var group = PaimonMowCompactionEffects.group(table, parent, original, bucket,
                 budget.maxInputObjects(), budget.maxInputBytes(), checkpoint);
-        if (maxRowBytes <= 0) throw new IOException("MOW stage requires its original logical row bound");
-        return new PaimonAppendCompactionStage(table, parent, original.bucketFiles(bucket), BinaryRow.EMPTY_ROW,
-                group.files(), commitUser, spillDirectory, budget, PaimonCompactionPlanAlgorithm.COMPLETE_GROUP,
-                new MowInput(group, maxRowBytes));
+        return newMowStage(table, parent, original, group, commitUser, spillDirectory, budget, maxRowBytes);
     }
 
     record OriginalMowGroup(org.pangrova.connector.api.compaction.CompactionPlan.Group issued,
@@ -149,8 +146,17 @@ final class PaimonAppendCompactionStage implements AutoCloseable {
                 budget.maxInputObjects(), budget.maxInputBytes(), checkpoint);
         PaimonMowCompactionGroupCodec.require(source.issued(), PaimonMowCompactionGroupCodec.reference(
                 table, parent, group, source.retained(), source.scope(), checkpoint));
-        return fixedMow(table, parent, original, reference.bucket(), commitUser, spillDirectory, budget,
-                maxRowBytes, checkpoint);
+        checkpoint.run();
+        return newMowStage(table, parent, original, group, commitUser, spillDirectory, budget, maxRowBytes);
+    }
+
+    private static PaimonAppendCompactionStage newMowStage(FileStoreTable table, Snapshot parent,
+            PaimonManifestClosure.MowSelection original, PaimonMowCompactionEffects.Group group, String commitUser,
+            Path spillDirectory, PaimonCompactionGroupBudget budget, long maxRowBytes) throws IOException {
+        if (maxRowBytes <= 0) throw new IOException("MOW stage requires its original logical row bound");
+        return new PaimonAppendCompactionStage(table, parent, original.bucketFiles(group.bucket()),
+                BinaryRow.EMPTY_ROW, group.files(), commitUser, spillDirectory, budget,
+                PaimonCompactionPlanAlgorithm.COMPLETE_GROUP, new MowInput(group, maxRowBytes));
     }
 
     /** Actual SDK effect and observed object counts, not durable output or exit evidence. */
