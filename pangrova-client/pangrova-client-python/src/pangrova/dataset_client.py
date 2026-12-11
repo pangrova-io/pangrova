@@ -232,7 +232,7 @@ def _open_dataset_query_stream(client: Client, read_id: str, endpoint_wire: dict
     with client.open_result(endpoint, timeout=flight_timeout) as flight:
         _check_expiry(expires)
         _remaining_timeout(operation_deadline)
-        with QueryBatchStream(query, flight, deadline, None) as stream:
+        with QueryBatchStream(query, flight, deadline, None, dataset_endpoint=endpoint) as stream:
             yield stream
 
 

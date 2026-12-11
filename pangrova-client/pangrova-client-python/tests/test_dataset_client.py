@@ -95,6 +95,8 @@ class FixtureRest:
         self.echo_changes = {}
         self.close_status = 204
         self.snapshot_state = "FINISHED"
+        self.snapshot_terminal_stream_mode = "exact"
+        self.snapshot_endpoint = None
         self.range_state = "FINISHED"
         self.range_states = []
         self.range_observations = []
@@ -117,8 +119,14 @@ class FixtureRest:
             def do_GET(self):
                 owner.events.append(("GET", self.path))
                 if self.path.startswith("/v1/query/fixture-snapshot/state"):
+                    endpoint = owner.snapshot_endpoint
+                    if owner.snapshot_terminal_stream_mode == "different-stream":
+                        endpoint = endpoint | {"ticket": "fixture-other-attempt"}
+                    stream = owner.snapshot_state == "FINISHED" and owner.snapshot_terminal_stream_mode != "resultless"
                     self._send(200, {"query_id": "fixture-snapshot", "state": owner.snapshot_state,
-                                     "result_disposition": "NONE", "version": 2, "drained": True,
+                                     "result_disposition": "STREAM" if stream else "NONE",
+                                     "version": 2, "drained": True,
+                                     **({"result_endpoint": endpoint} if stream else {}),
                                      **({"error": {"code": "FIXTURE_FAILURE"}} if owner.snapshot_state == "FAILED" else {})})
                     return
                 if self.path.startswith("/v1/query/fixture-read-"):
@@ -134,10 +142,11 @@ class FixtureRest:
                                          "message": "Exact read owner unavailable"})
                         return
                     terminal = state in ("FINISHED", "FAILED", "CANCELLED")
+                    stream = state not in ("FAILED", "CANCELLED")
                     self._send(200, {"query_id": read_id, "state": state,
-                                     "result_disposition": "NONE" if terminal else "STREAM",
+                                     "result_disposition": "STREAM" if stream else "NONE",
                                      "version": len(owner.range_observations), "drained": terminal,
-                                     **({} if terminal else {"result_endpoint": owner.range_endpoints[read_id]}),
+                                     **({"result_endpoint": owner.range_endpoints[read_id]} if stream else {}),
                                      **({"error": {"code": "FIXTURE_FAILURE"}} if state == "FAILED" else {})})
                     return
                 version_path = "/v1/training-datasets/lake/training/samples/versions/7"
@@ -148,6 +157,16 @@ class FixtureRest:
                     self._send(404, {"code": "NOT_FOUND"})
                 else:
                     self._send(200, owner.manifest)
+
+            def _send_physical_page(self, response):
+                opened = response.get("read", {})
+                read_id = opened.get("readId")
+                endpoint = opened.get("resultEndpoint")
+                if read_id == "fixture-snapshot":
+                    owner.snapshot_endpoint = endpoint
+                elif read_id is not None and endpoint is not None:
+                    owner.range_endpoints[read_id] = endpoint
+                self._send(200, response)
 
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -160,18 +179,21 @@ class FixtureRest:
                     self._send(200, owner.qualification_members.pop(0))
                     return
                 if self.path.endswith("/qualification/physical-page") and owner.qualification_pages:
-                    self._send(200, owner.qualification_pages.pop(0))
+                    self._send_physical_page(owner.qualification_pages.pop(0))
                     return
                 if (self.path.endswith("/physical-page") and "/qualification/" not in self.path
                         and owner.physical_pages):
-                    self._send(200, owner.physical_pages.pop(0))
+                    self._send_physical_page(owner.physical_pages.pop(0))
                     return
                 if self.path.endswith("/open-snapshot"):
                     owner.opened += 1
+                    owner.snapshot_endpoint = {
+                        "host": owner.flight_server.endpoint_host, "port": owner.flight_server.port,
+                        "ticket": "fixture-range-ticket:0:3", "protocol": owner.flight_server.endpoint_protocol,
+                    }
                     self._send(200, {"manifestSha256": body["manifestSha256"], "readId": "fixture-snapshot",
                                      "admissionDeadlineEpochMs": owner.read_expiry,
-                                     "resultEndpoint": {"host": owner.flight_server.endpoint_host, "port": owner.flight_server.port,
-                                                        "ticket": "fixture-range-ticket:0:3", "protocol": owner.flight_server.endpoint_protocol}})
+                                     "resultEndpoint": owner.snapshot_endpoint})
                     return
                 if self.path == "/v1/training-datasets/next-page":
                     start, stop = body["start"], body["stop"]
@@ -1044,6 +1066,23 @@ class DatasetClientTest(unittest.TestCase):
                 self.assertEqual(stream.terminal_status.state, "FINISHED")
             self.assertEqual(self.rest.events[-1], ("DELETE", "/v1/training-datasets/reads/fixture-snapshot"))
             self.assertTrue(any(event[1].startswith("/v1/query/fixture-snapshot/state") for event in self.rest.events))
+
+    def test_snapshot_finished_status_must_confirm_the_original_flight_result(self):
+        with self.rest.client() as client:
+            snapshot = self._snapshot(client)
+            close = ("DELETE", "/v1/training-datasets/reads/fixture-snapshot")
+            for index, mode in enumerate(("different-stream", "resultless"), 1):
+                with self.subTest(mode=mode):
+                    self.rest.snapshot_terminal_stream_mode = mode
+                    received = []
+                    with self.assertRaisesRegex(ProtocolError, "completion differs from its admitted Flight result"):
+                        with open_snapshot_dataset(client, snapshot) as stream:
+                            for batch in stream:
+                                received.extend(batch.column("id").to_pylist())
+                    self.assertEqual(received, [0, 1, 2])
+                    self.assertIsNone(stream.terminal_status)
+                    self.assertEqual(self.rest.events.count(close), index)
+                    self.assertEqual(self.rest.events[-1], close)
 
     def test_snapshot_late_failure_and_early_close_do_not_claim_success(self):
         with self.rest.client() as client:

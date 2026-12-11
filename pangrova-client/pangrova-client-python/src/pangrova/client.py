@@ -1124,11 +1124,13 @@ class QueryBatchStream:
     """Arrow batch iterator that confirms FINISHED after reading actual EOF."""
 
     def __init__(self, query: Query, stream: FlightBatchStream | None,
-                 deadline: float, terminal: QueryStatus | None):
+                 deadline: float, terminal: QueryStatus | None, *,
+                 dataset_endpoint: ResultEndpoint | None = None):
         self._query = query
         self._stream = stream
         self._deadline = deadline
         self._terminal = terminal
+        self._dataset_endpoint = dataset_endpoint
         self._closed = False
         self.schema = stream.schema if stream is not None else None
 
@@ -1163,6 +1165,8 @@ class QueryBatchStream:
             self._closed = True
             terminal = self._query._wait_deadline("TERMINAL", self._deadline)
             _require_success(terminal)
+            if self._dataset_endpoint is not None and terminal.endpoint != self._dataset_endpoint:
+                raise ProtocolError("Dataset read completion differs from its admitted Flight result")
             self._terminal = terminal
             raise
         except BaseException as primary:

@@ -8,6 +8,8 @@ from unittest.mock import patch
 
 from pangrova.dataset import DatasetRangeExpired, DatasetSourceVersion, SnapshotDatasetManifest, _check_expiry
 from pangrova.dataset_client import open_snapshot_dataset
+from pangrova.errors import ProtocolError
+from pangrova.models import QueryStatus, ResultEndpoint
 
 
 class SnapshotCloseLifecycleTest(unittest.TestCase):
@@ -21,12 +23,16 @@ class SnapshotCloseLifecycleTest(unittest.TestCase):
         self.observed = []
         self.finished = True
         self.advance_on_close = False
+        self.query_timeout = 60
+        self.endpoint = {"host": "localhost", "port": 9876, "protocol": "grpc+tls", "ticket": "fixture-first"}
+        self.terminal_endpoint = self.endpoint
+        self.flight_closes = 0
 
     def _request_json(self, method, path, **kwargs):
         self.events.append(method)
         if method == "POST":
             return 200, {"readId": "original-read", "manifestSha256": self.manifest.manifest_sha256,
-                "admissionDeadlineEpochMs": int(self.expiry.timestamp() * 1000), "resultEndpoint": {}}
+                "admissionDeadlineEpochMs": int(self.expiry.timestamp() * 1000), "resultEndpoint": self.endpoint}
         self.assertEqual(path, "/v1/training-datasets/reads/original-read")
         self.assertEqual(kwargs["accepted"], (204,))
         if self.advance_on_close:
@@ -48,6 +54,53 @@ class SnapshotCloseLifecycleTest(unittest.TestCase):
                 patch("pangrova.dataset_client._check_expiry", self.check):
             with open_snapshot_dataset(self, self.manifest, timeout=60):
                 pass
+
+    def resume_query(self, receipt):
+        self.assertEqual(receipt["query_id"], "original-read")
+        self.assertEqual(receipt["result_endpoint"], self.endpoint)
+        return SimpleNamespace(query_id="original-read", _wait_deadline=self.terminal)
+
+    def terminal(self, target, deadline):
+        self.assertEqual(target, "TERMINAL")
+        endpoint = self.terminal_endpoint
+        return QueryStatus.from_wire({"query_id": "original-read", "state": "FINISHED",
+            "result_disposition": "NONE" if endpoint is None else "STREAM",
+            "result_endpoint": endpoint, "version": 3, "drained": True})
+
+    class EmptyFlight:
+        schema = SimpleNamespace(names=["id"])
+
+        def __next__(self):
+            raise StopIteration
+
+    @contextmanager
+    def open_result(self, endpoint, *, timeout):
+        self.assertEqual(endpoint, ResultEndpoint.from_wire(self.endpoint))
+        self.assertGreater(timeout, 0)
+        try:
+            yield self.EmptyFlight()
+        finally:
+            self.flight_closes += 1
+
+    def test_exact_live_flight_completion_is_required_before_publishing_terminal_status(self):
+        for endpoint in (self.endpoint, self.endpoint | {"ticket": "fixture-second"}, None):
+            with self.subTest(matches=endpoint == self.endpoint):
+                self.events.clear()
+                before = self.flight_closes
+                self.terminal_endpoint = endpoint
+                with patch("pangrova.dataset_client._check_expiry", self.check):
+                    with open_snapshot_dataset(self, self.manifest, timeout=60) as stream:
+                        if endpoint == self.endpoint:
+                            with self.assertRaises(StopIteration):
+                                next(stream)
+                            self.assertEqual(stream.terminal_status.version, 3)
+                        else:
+                            with self.assertRaisesRegex(
+                                    ProtocolError, "completion differs from its admitted Flight result"):
+                                next(stream)
+                            self.assertIsNone(stream.terminal_status)
+                self.assertEqual(self.flight_closes, before + 1)
+                self.assertEqual(self.events, ["POST", "DELETE"])
 
     def test_successful_eof_checks_original_expiry_after_exact_close(self):
         self.read()
