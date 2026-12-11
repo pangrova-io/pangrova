@@ -24,8 +24,9 @@ import org.pangrova.scheduler.api.exception.NoAvailableWorkerException;
 import org.pangrova.protocol.execution.BoundExecutionPlan;
 import org.pangrova.protocol.substrait.SubstraitPlanCodec;
 import org.pangrova.protocol.v2.DataSplit;
-import org.pangrova.protocol.v2.FileFormat;
 import org.pangrova.query.api.session.QuerySession;
+
+import static org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec.requiresPartitionReceiptPlanning;
 
 /**
  * Plans each ordinary retained Lance scan's exact Native object receipts
@@ -97,7 +98,7 @@ final class NativePartitionReadPlanner {
                 && ports.hasScalarQualification() && session.snapshotReadFence().isEmpty()
                 && boundPlan.operatorBindings().isEmpty() && !splits.isEmpty()
                 && splits.size() <= NativeScalarIndexReadCodec.MAX_SELECTED_OBJECTS
-                && splits.stream().allMatch(split -> eligible(split.data()));
+                && splits.stream().allMatch(split -> requiresPartitionReceiptPlanning(split.data()));
     }
 
     private static Optional<ScalarSource> singleScalarSource(List<QuerySplit> splits) {
@@ -140,7 +141,7 @@ final class NativePartitionReadPlanner {
 
     List<QuerySplit> plan(QuerySession session, BoundExecutionPlan boundPlan, List<QuerySplit> splits) {
         if (session == null || boundPlan == null || splits.isEmpty()
-                || splits.stream().noneMatch(split -> eligible(split.data()))) {
+                || splits.stream().noneMatch(split -> requiresPartitionReceiptPlanning(split.data()))) {
             return splits;
         }
         boolean retainedDataset = session.snapshotReadFence().isPresent();
@@ -159,7 +160,7 @@ final class NativePartitionReadPlanner {
         var planned = new ArrayList<QuerySplit>(splits.size());
         for (QuerySplit split : splits) {
             DataSplit data = split.data();
-            if (!eligible(data)) {
+            if (!requiresPartitionReceiptPlanning(data)) {
                 planned.add(split);
                 continue;
             }
@@ -181,7 +182,7 @@ final class NativePartitionReadPlanner {
             var projection = NativeDatasetReadPlanCodec.physicalProjection(SubstraitPlanCodec.parse(plan.planBytes()));
             // Resolve every applicable source projection before the first receipt RPC.
             for (var split : splits) {
-                if (eligible(split.data())) projection.requireSplit(split.data());
+                if (requiresPartitionReceiptPlanning(split.data())) projection.requireSplit(split.data());
             }
             return Optional.of(projection);
         } catch (IllegalArgumentException | InvalidProtocolBufferException notAnOrdinaryRead) {
@@ -198,7 +199,7 @@ final class NativePartitionReadPlanner {
         var authorities = new HashMap<String, NativeDatasetReadReceiptPort>();
         for (var split : splits) {
             DataSplit data = split.data();
-            if (!eligible(data)) continue;
+            if (!requiresPartitionReceiptPlanning(data)) continue;
             String catalogName = data.getCatalog().getCatalogName();
             if (authorities.containsKey(catalogName)) continue;
             var authority = ports.forCatalog(catalogs.apply(catalogName));
@@ -215,24 +216,4 @@ final class NativePartitionReadPlanner {
         return Optional.of(Map.copyOf(authorities));
     }
 
-    /** Mirrors the retained read admission predicate; ineligible splits keep their current shape. */
-    static boolean eligible(DataSplit data) {
-        if (!"lance".equals(data.getConnectorId()) || !data.hasCatalog() || !data.hasFileDetail()
-                || data.getPartitionValuesCount() != 0) {
-            return false;
-        }
-        var detail = data.getFileDetail();
-        if (detail.getFileFormat() != FileFormat.FILE_FORMAT_LANCE || !detail.hasScanPartition()
-                || !detail.getScanPartition().hasAcceptedSnapshot()) {
-            return false;
-        }
-        // Exact receipt planning needs the original revision scope; an ordinary local or
-        // historical Lance snapshot carries none and must keep its existing split contract.
-        if (detail.getScanPartition().getAcceptedSnapshot().getExactRevisionScopeSha256().isEmpty()) {
-            return false;
-        }
-        return !detail.getScanPartition().hasExactReadReceipts()
-                && !detail.hasSchemaEvolution() && !detail.hasSchemaDescriptorRef()
-                && detail.getIndexEvalHintsCount() == 0 && detail.getRequiredSubfieldsCount() == 0;
-    }
 }

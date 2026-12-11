@@ -15,6 +15,7 @@ import org.pangrova.protocol.v2.ScanPartitionDetail;
 import org.pangrova.protocol.v2.SchemaEvolution;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec.requiresPartitionReceiptPlanning;
 
 class NativePartitionReadPlannerTest {
 
@@ -60,6 +61,14 @@ class NativePartitionReadPlannerTest {
                 org.pangrova.protocol.substrait.SubstraitPlanCodec.parse(plan.serializeValidated(compiler)));
         assertThat(full.requireSplit(first)).containsExactly("id", "score");
         assertThat(full.requireSplit(second)).containsExactly("id", "weight");
+        assertThat(requiresPartitionReceiptPlanning(first)).isTrue();
+        assertThat(requiresPartitionReceiptPlanning(second)).isTrue();
+        var firstPlanned = first.toBuilder().setFileDetail(first.getFileDetail().toBuilder()
+                .setScanPartition(first.getFileDetail().getScanPartition().toBuilder()
+                        .setExactReadReceipts(LancePartitionReadReceipts.newBuilder()))).build();
+        assertThat(requiresPartitionReceiptPlanning(firstPlanned)).isFalse();
+        // A completed receipt must still be accepted by the existing final projection contract.
+        assertThat(full.requireSplit(firstPlanned)).isEqualTo(full.requireSplit(first));
 
         var observed = new java.util.HashSet<String>();
         var graph = plan.serializeAuthorizedStageGraph(compiler, 2);
@@ -115,7 +124,7 @@ class NativePartitionReadPlannerTest {
 
     @Test
     void admitsAnOrdinaryUnplannedLanceSplitWithItsExactRevisionScope() {
-        assertThat(NativePartitionReadPlanner.eligible(ordinarySplit().build())).isTrue();
+        assertThat(requiresPartitionReceiptPlanning(ordinarySplit().build())).isTrue();
     }
 
     @Test
@@ -124,7 +133,7 @@ class NativePartitionReadPlannerTest {
                 ordinaryDetail().getScanPartition().toBuilder()
                         .setAcceptedSnapshot(AcceptedSourceSnapshotRef.newBuilder()
                                 .setMembershipId("a".repeat(64)))));
-        assertThat(NativePartitionReadPlanner.eligible(scopeLess)).isFalse();
+        assertThat(requiresPartitionReceiptPlanning(scopeLess)).isFalse();
     }
 
     @Test
@@ -132,31 +141,31 @@ class NativePartitionReadPlannerTest {
         var planned = withDetail(ordinaryDetail().setScanPartition(
                 ordinaryDetail().getScanPartition().toBuilder()
                         .setExactReadReceipts(LancePartitionReadReceipts.newBuilder())));
-        assertThat(NativePartitionReadPlanner.eligible(planned)).isFalse();
+        assertThat(requiresPartitionReceiptPlanning(planned)).isFalse();
     }
 
     @Test
     void refusesIndexEvaluatedSchemaEvolvedAndSubfieldSplits() {
-        assertThat(NativePartitionReadPlanner.eligible(
+        assertThat(requiresPartitionReceiptPlanning(
                 withDetail(ordinaryDetail().addIndexEvalHints(IndexEvalHintDetail.newBuilder())))).isFalse();
-        assertThat(NativePartitionReadPlanner.eligible(
+        assertThat(requiresPartitionReceiptPlanning(
                 withDetail(ordinaryDetail().setSchemaEvolution(SchemaEvolution.newBuilder())))).isFalse();
-        assertThat(NativePartitionReadPlanner.eligible(
+        assertThat(requiresPartitionReceiptPlanning(
                 withDetail(ordinaryDetail().putRequiredSubfields("column", RequiredSubfields.getDefaultInstance()))))
                 .isFalse();
-        assertThat(NativePartitionReadPlanner.eligible(
+        assertThat(requiresPartitionReceiptPlanning(
                 withDetail(ordinaryDetail().setSchemaDescriptorRef(4)))).isFalse();
     }
 
     @Test
     void refusesPartitionedAnotherConnectorAndUnboundSplits() {
-        assertThat(NativePartitionReadPlanner.eligible(
+        assertThat(requiresPartitionReceiptPlanning(
                 ordinarySplit().addPartitionValues(PartitionValue.newBuilder()).build())).isFalse();
-        assertThat(NativePartitionReadPlanner.eligible(
+        assertThat(requiresPartitionReceiptPlanning(
                 ordinarySplit().setConnectorId("paimon").build())).isFalse();
-        assertThat(NativePartitionReadPlanner.eligible(
+        assertThat(requiresPartitionReceiptPlanning(
                 ordinarySplit().clearCatalog().build())).isFalse();
-        assertThat(NativePartitionReadPlanner.eligible(withDetail(ordinaryDetail().setScanPartition(
+        assertThat(requiresPartitionReceiptPlanning(withDetail(ordinaryDetail().setScanPartition(
                 ScanPartitionDetail.newBuilder().setPartitionId(3))))).isFalse();
     }
 }

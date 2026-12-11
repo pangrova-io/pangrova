@@ -70,6 +70,33 @@ public final class NativeDatasetReadPlanCodec {
         return source;
     }
 
+    /**
+     * The Coordinator plans only previously unhydrated ordinary retained partitions.
+     * This is a structural selection, not publication, permission, or execution admission.
+     */
+    public static boolean requiresPartitionReceiptPlanning(DataSplit split) {
+        if (!ordinaryPartitionReadShape(split)) {
+            return false;
+        }
+        var partition = split.getFileDetail().getScanPartition();
+        // Ordinary local or historical snapshots carry no exact revision scope.
+        return !partition.getAcceptedSnapshot().getExactRevisionScopeSha256().isEmpty()
+                && !partition.hasExactReadReceipts();
+    }
+
+    /** Shared ordinary shape for receipt planning and the final physical projection. */
+    private static boolean ordinaryPartitionReadShape(DataSplit split) {
+        if (!"lance".equals(split.getConnectorId()) || !split.hasCatalog() || !split.hasFileDetail()
+                || split.getPartitionValuesCount() != 0) {
+            return false;
+        }
+        var detail = split.getFileDetail();
+        return detail.getFileFormat() == FileFormat.FILE_FORMAT_LANCE && detail.hasScanPartition()
+                && detail.getScanPartition().hasAcceptedSnapshot()
+                && !detail.hasSchemaEvolution() && !detail.hasSchemaDescriptorRef()
+                && detail.getIndexEvalHintsCount() == 0 && detail.getRequiredSubfieldsCount() == 0;
+    }
+
     private static final int MAX_STAGE_RELATIONS = 4096;
     private static final int MAX_STAGE_SOURCES = 256;
 
@@ -93,13 +120,7 @@ public final class NativeDatasetReadPlanCodec {
         /** Verifies the split against its own original final ReadRel, not another scan's output. */
         public List<String> requireSplit(DataSplit split) {
             var source = sources.get(split.getSourceId());
-            var detail = split.getFileDetail();
-            if (source == null || !"lance".equals(split.getConnectorId()) || !split.hasCatalog()
-                    || !split.hasFileDetail() || detail.getFileFormat() != FileFormat.FILE_FORMAT_LANCE
-                    || !detail.hasScanPartition() || !detail.getScanPartition().hasAcceptedSnapshot()
-                    || detail.hasSchemaEvolution() || detail.hasSchemaDescriptorRef()
-                    || detail.getIndexEvalHintsCount() != 0 || detail.getRequiredSubfieldsCount() != 0
-                    || split.getPartitionValuesCount() != 0
+            if (source == null || !ordinaryPartitionReadShape(split)
                     || !source.catalog().equals(split.getCatalog().getCatalogName())) {
                 throw new IllegalArgumentException("Exact retained read requires its original ordinary scan");
             }
