@@ -10,6 +10,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
@@ -29,6 +32,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.atomic.AtomicBoolean;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -94,6 +98,8 @@ import org.pangrova.connector.api.materialization.CommitEvidence;
 import org.pangrova.connector.api.materialization.SourceRef;
 import org.pangrova.connector.api.materialization.SourceSnapshotRef;
 import org.pangrova.testing.testkit.ContainerTestBase;
+import org.pangrova.testing.testkit.PostgresCommitWireFault;
+import org.postgresql.ds.PGSimpleDataSource;
 
 /**
  * Exercises the JDBC authority against the actual canonical migration chain.
@@ -146,6 +152,160 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
     }
 
     static void verifyConcurrentExactPublicationReplay(DataSource dataSource) throws Exception {
+        var fixture = committedPublication(dataSource);
+        var repository = fixture.repository();
+        var publish = fixture.command();
+        var audit = fixture.audit();
+        var header = fixture.header();
+        var definition = fixture.definition();
+        var now = fixture.audit().occurredAt();
+        var attempt = publish.attempt();
+        var object = publish.object();
+        var evidence = publish.evidence();
+        var results = publishAgainstSameLockedHead(dataSource, publish, audit);
+        assertThat(results).extracting(PublicationResult::newlyPublished).containsExactlyInAnyOrder(true, false);
+        assertThat(results).allSatisfy(result -> {
+            assertThat(result.generation().id()).isEqualTo(publish.generation().id());
+            assertThat(result.generation().producingAttempt()).isEqualTo(attempt.id());
+            assertThat(result.generation().evidence()).contains(evidence);
+        });
+        assertThat(repository.findObject(object).orElseThrow().revision()).isEqualTo(header.revision() + 1);
+        assertThat(repository.findGenerations(object)).hasSize(1);
+        requireExactReplayIdentity(repository, publish, audit, header, definition, now);
+    }
+
+    @Test
+    void acknowledgesTheExactPublicationWhenPostgresLosesTheCommitReply() throws Exception {
+        verifyLostPublicationReply((PGSimpleDataSource) MigratedPostgres.create());
+    }
+
+    static void verifyLostPublicationReply(PGSimpleDataSource dataSource) throws Exception {
+        var fixture = committedPublication(dataSource);
+        var command = fixture.command();
+        try (var wire = new PostgresCommitWireFault(dataSource.getServerNames()[0], dataSource.getPortNumbers()[0])) {
+            var relayed = new PGSimpleDataSource();
+            relayed.setURL(dataSource.getURL());
+            relayed.setServerNames(new String[]{java.net.InetAddress.getLoopbackAddress().getHostAddress()});
+            relayed.setPortNumbers(new int[]{wire.port()});
+            relayed.setUser(dataSource.getUser());
+            relayed.setPassword(dataSource.getPassword());
+            relayed.setCurrentSchema(dataSource.getCurrentSchema());
+            relayed.setSslMode("disable");
+            relayed.setGssEncMode("disable");
+            wire.armCommitResponseLoss();
+            var caller = Executors.newSingleThreadExecutor();
+            try {
+                var pending = caller.submit(() -> new JdbcMaterializationRepository(relayed)
+                        .publish(command, fixture.audit()));
+                try {
+                    assertThat(wire.awaitActualCommit()).isTrue();
+                    assertOriginalPublication(fixture);
+                } finally {
+                    wire.allowReconciliation();
+                }
+                var recovered = pending.get(10, TimeUnit.SECONDS);
+                assertThat(recovered.newlyPublished()).isFalse();
+                assertThat(recovered.generation().id()).isEqualTo(command.generation().id());
+                assertThat(recovered.generation().evidence()).contains(command.evidence());
+                assertOriginalPublication(fixture);
+            } finally {
+                caller.shutdownNow();
+            }
+        }
+    }
+
+    @Test
+    void rolledBackPublicationDoesNotRecoverAnUnrelatedOwnersReceipt() throws Exception {
+        verifyRejectedPublicationReply(MigratedPostgres.create(), true);
+    }
+
+    @Test
+    void rolledBackPublicationWithNoReceiptRetainsTheOriginalConnectionFailure() throws Exception {
+        verifyRejectedPublicationReply(MigratedPostgres.create(), false);
+    }
+
+    static void verifyRejectedPublicationReply(DataSource dataSource, boolean successorPublished) throws Exception {
+        var fixture = committedPublication(dataSource);
+        var command = fixture.command();
+        var failure = new SQLException("lost connection before commit", "08006");
+        var failingSource = failBeforeCommit(dataSource, failure, () -> {
+            if (!successorPublished) return;
+            long nextEpoch = CONTROL_EPOCH + 1;
+            var authority = seedCoordinatorAuthority(dataSource, nextEpoch, "coordinator-2", "incarnation-2", 12);
+            var successorFence = new ExecutionFence(
+                    authority.anchor(), nextEpoch, fixture.audit().occurredAt().plusSeconds(60));
+            var successor = new PublishCommand(command.object(), command.generation(), command.attempt(),
+                    command.evidence(), successorFence);
+            var audit = publicationAudit(successor, fixture.audit().occurredAt());
+            assertThat(fixture.repository().publish(successor, audit).newlyPublished()).isTrue();
+        });
+        assertThatThrownBy(() -> new JdbcMaterializationRepository(failingSource).publish(command, fixture.audit()))
+                .isInstanceOf(MaterializationException.class).hasCause(failure);
+        if (successorPublished) {
+            // Matching command, generation, evidence and timestamp do not identify the failed invocation.
+            assertOriginalPublication(fixture);
+        } else {
+            assertThat(fixture.repository().findObject(command.object())).contains(fixture.header());
+            assertThat(fixture.repository().findGeneration(command.generation().id()))
+                    .hasValueSatisfying(generation -> assertThat(generation.state()).isEqualTo(GenerationState.COMMITTED));
+            assertThat(fixture.repository().findAttemptCommand(command.object().tenant(), command.attempt().commandId())
+                    .orElseThrow().publication()).isEmpty();
+        }
+    }
+
+    @FunctionalInterface
+    private interface RollbackCallback {
+        void run() throws SQLException;
+    }
+
+    private static DataSource failBeforeCommit(DataSource delegate, SQLException failure, RollbackCallback afterRollback) {
+        var armed = new AtomicBoolean(true);
+        return (DataSource) Proxy.newProxyInstance(JdbcMaterializationRepositoryTest.class.getClassLoader(),
+                new Class<?>[]{DataSource.class}, (source, method, arguments) -> {
+                    Object value = invokeJdbc(delegate, method, arguments);
+                    if (!(value instanceof Connection connection)) return value;
+                    return Proxy.newProxyInstance(JdbcMaterializationRepositoryTest.class.getClassLoader(),
+                            new Class<?>[]{Connection.class}, (wrapper, operation, parameters) -> {
+                                if (operation.getName().equals("commit") && armed.compareAndSet(true, false)) {
+                                    connection.rollback();
+                                    afterRollback.run();
+                                    throw failure;
+                                }
+                                return invokeJdbc(connection, operation, parameters);
+                            });
+                });
+    }
+
+    private static Object invokeJdbc(Object target, Method method, Object[] arguments) throws Throwable {
+        try {
+            return method.invoke(target, arguments);
+        } catch (InvocationTargetException failure) {
+            throw failure.getCause();
+        }
+    }
+
+    private static void assertOriginalPublication(CommittedPublication fixture) {
+        var command = fixture.command();
+        var repository = fixture.repository();
+        assertThat(repository.findObject(command.object())).hasValueSatisfying(header -> {
+            assertThat(header.revision()).isEqualTo(fixture.header().revision() + 1);
+            assertThat(header.publishedGeneration()).contains(command.generation().id());
+        });
+        assertThat(repository.findGenerations(command.object())).singleElement().satisfies(generation -> {
+            assertThat(generation.id()).isEqualTo(command.generation().id());
+            assertThat(generation.evidence()).contains(command.evidence());
+        });
+        assertThat(repository.findAttemptCommand(command.object().tenant(), command.attempt().commandId())
+                .orElseThrow().publication()).hasValueSatisfying(original -> {
+                    assertThat(original.attempt()).isEqualTo(command.attempt().id());
+                    assertThat(original.generation()).isEqualTo(command.generation().id());
+                });
+    }
+
+    private record CommittedPublication(MaterializationRepository repository, PublishCommand command,
+            MaterializationEvent audit, MaterializationObject header, DefinitionRevision definition) { }
+
+    private static CommittedPublication committedPublication(DataSource dataSource) throws Exception {
         var repository = new JdbcMaterializationRepository(dataSource);
         var now = Instant.now().truncatedTo(ChronoUnit.MICROS);
         var object = objectId(uniqueTenant());
@@ -170,17 +330,14 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
                 attempt.candidateTable(), evidence, now);
         repository.recordCommitEvidence(attempt.id(), evidence, now);
         var publish = new PublishCommand(object, reserved.generation(), attempt, evidence, attempt.fence());
-        var audit = event(MaterializationEventType.GENERATION_PUBLISHED, object, principal, principal, now);
-        var results = publishAgainstSameLockedHead(dataSource, publish, audit);
-        assertThat(results).extracting(PublicationResult::newlyPublished).containsExactlyInAnyOrder(true, false);
-        assertThat(results).allSatisfy(result -> {
-            assertThat(result.generation().id()).isEqualTo(reserved.generation().id());
-            assertThat(result.generation().producingAttempt()).isEqualTo(attempt.id());
-            assertThat(result.generation().evidence()).contains(evidence);
-        });
-        assertThat(repository.findObject(object).orElseThrow().revision()).isEqualTo(header.revision() + 1);
-        assertThat(repository.findGenerations(object)).hasSize(1);
-        requireExactReplayIdentity(repository, publish, audit, header, definition, now);
+        return new CommittedPublication(repository, publish, publicationAudit(publish, now), header, definition);
+    }
+
+    private static MaterializationEvent publicationAudit(PublishCommand publish, Instant now) {
+        var attempt = publish.attempt();
+        return new MaterializationEvent(UUID.randomUUID().toString(), MaterializationEventType.GENERATION_PUBLISHED,
+                publish.object(), Optional.of(attempt.commandId()), Optional.of(attempt.id()),
+                Optional.of(publish.generation().id()), Optional.empty(), attempt.requesting(), attempt.definer(), "", now);
     }
 
     private static void requireExactReplayIdentity(MaterializationRepository repository, PublishCommand original,
@@ -1570,24 +1727,33 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
     }
 
     private static Authority seedCoordinatorAuthority(DataSource dataSource) throws SQLException {
+        return seedCoordinatorAuthority(dataSource, CONTROL_EPOCH, "coordinator-1", "incarnation-1", 11);
+    }
+
+    private static Authority seedCoordinatorAuthority(DataSource dataSource, long epoch, String coordinator,
+            String incarnation, long token) throws SQLException {
         String anchor = "anchor-" + UUID.randomUUID();
         try (Connection connection = dataSource.getConnection()) {
             try (PreparedStatement statement = connection.prepareStatement(
                     "INSERT INTO distributed_lease (lease_key, holder_id, epoch, acquired_at, "
-                            + "expires_at, version) VALUES ('coordinator_leader', 'coordinator-1', "
+                            + "expires_at, version) VALUES ('coordinator_leader', ?, "
                             + "?, clock_timestamp(), clock_timestamp() + interval '1 hour', 1) "
                             + "ON CONFLICT (lease_key) DO UPDATE SET epoch=EXCLUDED.epoch, "
                             + "holder_id=EXCLUDED.holder_id, "
                             + "expires_at=EXCLUDED.expires_at")) {
-                statement.setLong(1, CONTROL_EPOCH);
+                statement.setString(1, coordinator);
+                statement.setLong(2, epoch);
                 statement.executeUpdate();
             }
             try (PreparedStatement statement = connection.prepareStatement(
                     "INSERT INTO execution_anchor (execution_id, owner_id, owner_incarnation, "
                             + "fencing_token, acquired_at, expires_at, version) VALUES "
-                            + "(?, 'coordinator-1', 'incarnation-1', 11, clock_timestamp(), "
+                            + "(?, ?, ?, ?, clock_timestamp(), "
                             + "clock_timestamp() + interval '1 hour', 1)")) {
                 statement.setString(1, anchor);
+                statement.setString(2, coordinator);
+                statement.setString(3, incarnation);
+                statement.setLong(4, token);
                 statement.executeUpdate();
             }
         }

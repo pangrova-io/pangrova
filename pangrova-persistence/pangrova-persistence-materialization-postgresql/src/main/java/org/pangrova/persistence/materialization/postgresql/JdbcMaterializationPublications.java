@@ -8,6 +8,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.materialization.api.domain.AttemptId;
 import org.pangrova.materialization.api.domain.ExecutionFence;
@@ -114,18 +115,71 @@ final class JdbcMaterializationPublications {
             return published.orElseThrow();
         }
         Instant now = canonicalInstant(event.occurredAt());
+        var readyToCommit = new AtomicBoolean();
         try {
-            return sql.inTransaction("publish", connection ->
-                    publishInTransaction(connection, command, event, now));
-        } catch (MaterializationException conflict) {
-            if (conflict.getErrorCode() != PangrovaErrorCode.MATERIALIZATION_CONCURRENT_PUBLICATION
-                    || conflict.getSuppressed().length != 0) {
-                throw conflict;
+            return sql.inTransaction("publish", connection -> {
+                var result = publishInTransaction(connection, command, event, now);
+                readyToCommit.set(true);
+                return result;
+            });
+        } catch (MaterializationException failure) {
+            if (readyToCommit.get() && isCommitResponseUnknown(failure)) {
+                return recoverCommitResponse(command, event, now, failure);
+            }
+            if (failure.getErrorCode() != PangrovaErrorCode.MATERIALIZATION_CONCURRENT_PUBLICATION
+                    || failure.getSuppressed().length != 0) {
+                throw failure;
             }
             // A peer may have committed the same original command while we waited for the head lock.
             // Observe only its exact durable result after rollback; never retry the publication write.
-            return replayIfPublished(command).orElseThrow(() -> conflict);
+            return replayIfPublished(command).orElseThrow(() -> failure);
         }
+    }
+
+    private static boolean isCommitResponseUnknown(MaterializationException failure) {
+        if (failure.getErrorCode() != PangrovaErrorCode.MATERIALIZATION_REPOSITORY_FAILURE
+                || !(failure.getCause() instanceof SQLException cause)) {
+            return false;
+        }
+        return "08006".equals(cause.getSQLState()) || "08007".equals(cause.getSQLState());
+    }
+
+    private PublicationResult recoverCommitResponse(PublishCommand command, MaterializationEvent event,
+            Instant publishedAt, MaterializationException originalFailure) {
+        try {
+            // The exact audit id was written in the same transaction as the receipt and head CAS.
+            // A recovery owner can publish the same attempt, but cannot supply this invocation's event.
+            var ownEvent = sql.queryOne("observe original publication response", """
+                    WITH original AS MATERIALIZED (
+                        SELECT tenant_id,object_name,event_type,occurred_at,requesting_principal,effective_principal,
+                            command_id,attempt_id,generation_id
+                        FROM materialization.events WHERE event_id=? LIMIT 1
+                    )
+                    SELECT 1 FROM original WHERE tenant_id=? AND object_name=? AND event_type=? AND occurred_at=?
+                        AND requesting_principal=? AND effective_principal=?
+                        AND command_id IS NOT DISTINCT FROM ? AND attempt_id IS NOT DISTINCT FROM ?
+                        AND generation_id IS NOT DISTINCT FROM ?
+                    """, statement -> {
+                        statement.setObject(1, UUID.fromString(event.eventId()));
+                        JdbcMaterializationRows.bindObjectId(statement, 2, command.object());
+                        statement.setString(4, event.eventType().name());
+                        setInstant(statement, 5, publishedAt);
+                        statement.setString(6, event.requesting().name());
+                        statement.setString(7, event.effective().name());
+                        statement.setString(8, event.command().map(value -> value.value()).orElse(null));
+                        statement.setObject(9, event.attempt().map(AttemptId::value).orElse(null));
+                        statement.setObject(10, event.generation().map(value -> value.value()).orElse(null));
+                    }, row -> true);
+            if (ownEvent.isPresent()) {
+                var replay = replayIfPublished(command)
+                        .filter(result -> result.generation().publishedAt().filter(publishedAt::equals).isPresent()
+                                && result.generation().physicalTable().equals(command.generation().physicalTable()));
+                if (replay.isPresent()) return replay.orElseThrow();
+            }
+        } catch (RuntimeException unavailable) {
+            if (unavailable != originalFailure) originalFailure.addSuppressed(unavailable);
+        }
+        throw originalFailure;
     }
 
     private Optional<PublicationResult> replayIfPublished(PublishCommand command) {
