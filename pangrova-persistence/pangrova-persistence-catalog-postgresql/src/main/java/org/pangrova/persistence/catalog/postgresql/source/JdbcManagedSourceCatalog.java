@@ -2855,7 +2855,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
 
     /** Private read-only evidence authority bound to this catalog deployment's external registrations. */
     public JdbcExternalLanceEvidence externalLanceEvidence() {
-        return new JdbcExternalLanceEvidence(dataSource, deployment);
+        return new JdbcExternalLanceEvidence(dataSource, deployment, executionFence);
     }
 
     @Override public void registerExternal(ExternalSourceRegistration registration) {
@@ -2877,6 +2877,20 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         transaction(connection -> {
             guard.requireCatalog(connection, expected.key().tenant());
             externalSources.unregister(connection, expected);
+            return null;
+        });
+    }
+
+    /** Original DDL retirement releases only the exact reference under its own transaction fence. */
+    public void unregisterExternal(ExternalSourceRegistration expected, ExecutionAnchor owner, Runnable requireLocal) {
+        Objects.requireNonNull(requireLocal);
+        transaction(connection -> {
+            requireExecutionOwner(connection, owner);
+            requireLocal.run();
+            guard.requireCatalog(connection, expected.key().tenant());
+            externalSources.unregister(connection, expected);
+            requireExecutionOwner(connection, owner);
+            requireLocal.run();
             return null;
         });
     }

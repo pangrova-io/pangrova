@@ -26,6 +26,8 @@ import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreProviders;
 import org.pangrova.persistence.jdbc.operation.JdbcOperations;
+import org.pangrova.persistence.jdbc.api.query.ExecutionTransactionFence;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
 
 /** Retains original observations for an external registration. These receipts confer no external object ownership. */
 @Internal
@@ -34,11 +36,14 @@ public final class JdbcExternalLanceEvidence {
     private final DataSource data;
     private final SourceCatalogDeployment deployment;
     private final JdbcExternalSourceRegistrationAuthority external;
+    private final ExecutionTransactionFence executionFence;
 
-    JdbcExternalLanceEvidence(DataSource data, SourceCatalogDeployment deployment) {
+    JdbcExternalLanceEvidence(DataSource data, SourceCatalogDeployment deployment,
+            ExecutionTransactionFence executionFence) {
         this.data = Objects.requireNonNull(data);
         this.deployment = Objects.requireNonNull(deployment);
         this.external = new JdbcExternalSourceRegistrationAuthority(deployment);
+        this.executionFence = Objects.requireNonNull(executionFence);
     }
 
     /** Exact registration and immutable encoded observation, independent of a name being reused. */
@@ -94,6 +99,24 @@ public final class JdbcExternalLanceEvidence {
     /** The admitted original host keeps its exact query and release current through both reads and final CAS. */
     public ExternalSourceRegistration observeAndRegister(ObservationIntent intent, ManifestObserver observer,
             Runnable requireOwner) throws IOException {
+        return observeAndRegister(intent, observer, requireOwner, Optional.empty());
+    }
+
+    /** Formal DDL uses the original durable execution owner on the same catalog transaction. */
+    public ExternalSourceRegistration observeAndRegister(ObservationIntent intent, ManifestObserver observer,
+            Runnable requireOwner, OriginalRegistrationOwner owner) throws IOException {
+        return observeAndRegister(intent, observer, requireOwner, Optional.of(owner));
+    }
+
+    public record OriginalRegistrationOwner(ExecutionAnchor anchor, Runnable requireLocal) {
+        public OriginalRegistrationOwner {
+            Objects.requireNonNull(anchor);
+            Objects.requireNonNull(requireLocal);
+        }
+    }
+
+    private ExternalSourceRegistration observeAndRegister(ObservationIntent intent, ManifestObserver observer,
+            Runnable requireOwner, Optional<OriginalRegistrationOwner> owner) throws IOException {
         Objects.requireNonNull(observer);
         Objects.requireNonNull(requireOwner);
         Runnable requireCurrent = () -> {
@@ -118,7 +141,7 @@ public final class JdbcExternalLanceEvidence {
         // Independent exact provider readback and original current deployment/registration CAS.
         long consumed = observation.objects().stream().mapToLong(Receipt::bytes).reduce(0L, Math::addExact);
         long remaining = Math.subtractExact(intent.byteBudget(), consumed);
-        enroll(observation, intent.location(), remaining, true, requireCurrent);
+        enroll(observation, intent.location(), remaining, true, requireCurrent, owner);
         return observation.registration();
     }
 
@@ -252,11 +275,11 @@ public final class JdbcExternalLanceEvidence {
 
     private Reference enroll(ExternalLanceObservation observation, ObjectLocation location, long byteBudget,
             boolean register) throws IOException {
-        return enroll(observation, location, byteBudget, register, () -> {});
+        return enroll(observation, location, byteBudget, register, () -> {}, Optional.empty());
     }
 
     private Reference enroll(ExternalLanceObservation observation, ObjectLocation location, long byteBudget,
-            boolean register, Runnable requireCurrent) throws IOException {
+            boolean register, Runnable requireCurrent, Optional<OriginalRegistrationOwner> owner) throws IOException {
         requireCurrent.run();
         var registration = observation.registration();
         var bytes = JsonMapperFactory.shared().writeValueAsBytes(observation);
@@ -274,7 +297,7 @@ public final class JdbcExternalLanceEvidence {
         verifyObjects(observation, location, byteBudget, requireCurrent);
         requireCurrent.run();
         return transaction(c -> {
-            requireCurrent.run();
+            requireFinalOwner(c, owner, requireCurrent);
             if (register) {
                 requireCatalog(c, observation);
                 external.registerObserved(c, registration);
@@ -290,9 +313,23 @@ public final class JdbcExternalLanceEvidence {
                 sql.executeUpdate();
             }
             requireStored(c, ref);
-            requireCurrent.run();
+            requireFinalOwner(c, owner, requireCurrent);
             return ref;
         });
+    }
+
+    private void requireFinalOwner(Connection connection, Optional<OriginalRegistrationOwner> owner,
+            Runnable requireCurrent) throws SQLException {
+        if (owner.isEmpty()) {
+            requireCurrent.run();
+            return;
+        }
+        var original = owner.orElseThrow();
+        var anchor = original.anchor();
+        executionFence.requireCurrent(connection, anchor.executionId(), anchor.ownerId(),
+                anchor.ownerIncarnation(), anchor.fencingToken());
+        // Only the already admitted local lifetime is checked here; no second JDBC checkout.
+        original.requireLocal().run();
     }
 
     /** A fresh evidence owner requires an active registration containing the original observation. */

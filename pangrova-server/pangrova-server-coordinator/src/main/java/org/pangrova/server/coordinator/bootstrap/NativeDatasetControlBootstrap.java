@@ -67,7 +67,8 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
         Optional<org.pangrova.connector.api.metadata.ExternalSourceRegistrationService> external =
                 Optional.ofNullable(externalRegistrations).map(release ->
                     new ExternalLanceRegistry(catalog, source, release, this::observeExternalLance,
-                            () -> requireExternalRelease(release)));
+                            (registration, owner) -> source.unregisterExternal(registration, owner.anchor(),
+                                    owner.requireLocal()), () -> requireExternalRelease(release)));
         return Optional.of(new WorkerNativeDatasetControl(catalog, dependencies, client, source, secrets,
                 Optional.ofNullable(realtimeEvents), external, Optional.ofNullable(realtimeInitializer),
                 Optional.ofNullable(originalOssBlobReader)));
@@ -107,7 +108,8 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
      * independent same-version external registration qualification; ordinary startup never calls this method.
      */
     ExternalSourceRegistration observeExternalLance(CatalogDescriptor catalog, ConnectorSession session,
-            ExternalLanceRegistration registration, Runnable requireCurrent) throws IOException {
+            ExternalLanceRegistration registration, ExternalLanceRegistry.OriginalOwner owner) throws IOException {
+        Runnable requireCurrent = owner.requireCurrent();
         requireCurrent.run();
         JdbcManagedSourceCatalog source;
         WorkerNativeDatasetControl control;
@@ -142,7 +144,8 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
                             registration.workerId(), registration.workerIdentity()));
             requireCurrent.run();
             return observed;
-        }, requireCurrent);
+        }, requireCurrent, new JdbcExternalLanceEvidence.OriginalRegistrationOwner(owner.anchor(),
+                owner.requireLocal()));
     }
 
     /** No provider route, credential or fabricated observation enters the host registration adapter. */
@@ -242,7 +245,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
         return Optional.of(sourceCatalog(catalog));
     }
 
-    private org.pangrova.connector.api.metadata.ManagedSourceCatalog sourceCatalog(CatalogDescriptor catalog) {
+    private JdbcManagedSourceCatalog sourceCatalog(CatalogDescriptor catalog) {
         return catalogAuthority(new org.pangrova.connector.api.metadata.SourceCatalogDeployment(
                 catalog.name(), catalog.incarnationId(), catalog.revision()));
     }

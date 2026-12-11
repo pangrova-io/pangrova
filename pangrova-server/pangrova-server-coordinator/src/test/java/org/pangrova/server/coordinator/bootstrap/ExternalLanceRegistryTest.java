@@ -5,6 +5,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.time.Instant;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
@@ -16,6 +17,7 @@ import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 import org.pangrova.connector.api.query.ConnectorQueryOperation;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogType;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
@@ -50,8 +52,11 @@ class ExternalLanceRegistryTest {
         var catalog = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "lance", CatalogState.ACTIVE,
                 Map.of(), "", Set.of("tenant"));
         var worker = new WorkerExecutionIdentity(UUID.randomUUID().toString(), UUID.randomUUID().toString());
-        var budget = new ExternalLanceRegistry.ObservationBudget(1024, System.currentTimeMillis() + 60_000,
-                "fixture-worker", worker);
+        var now = Instant.now();
+        var anchor = new ExecutionAnchor("external-registration-fixture", "owner", "incarnation", 1,
+                now, now.plusSeconds(60));
+        var budget = new ExternalLanceRegistry.ObservationBudget(1024, anchor.expiresAt().toEpochMilli(),
+                "fixture-worker", worker, new ExternalLanceRegistry.OriginalOwner(anchor, () -> { }, () -> { }));
         var original = registry(catalog, registrations, current, invocations, budget);
         var session = session();
         original.register(session, TABLE, LOCATION, 7L);
@@ -77,14 +82,15 @@ class ExternalLanceRegistryTest {
                 assertThat(version).isEqualTo(7L);
                 return budget;
             }
-            @Override public void requireUnregister(CatalogDescriptor descriptor, ConnectorSession session,
-                    ExternalSourceRegistration expected) {
+            @Override public ExternalLanceRegistry.OriginalOwner requireUnregister(CatalogDescriptor descriptor,
+                    ConnectorSession session, ExternalSourceRegistration expected) {
                 assertThat(expected.sameRegistration(current.get())).isTrue();
+                return budget.owner();
             }
         };
         return new ExternalLanceRegistry(catalog, registrations, release,
-                (descriptor, session, request, requireCurrent) -> {
-                requireCurrent.run();
+                (descriptor, session, request, owner) -> {
+                owner.requireCurrent().run();
                 invocations.incrementAndGet();
                 assertThat(request.key()).isEqualTo(KEY);
                 assertThat(request.workerId()).isEqualTo(budget.workerId());
@@ -94,8 +100,12 @@ class ExternalLanceRegistryTest {
                         request.datasetUri(), request.version(), new byte[32], new byte[32], new byte[] {1},
                         descriptor.revision());
                 current.set(registered);
-                requireCurrent.run();
+                owner.requireLocal().run();
+                owner.requireCurrent().run();
                 return registered;
+            }, (registration, owner) -> {
+                owner.requireLocal().run();
+                registrations.unregisterExternal(registration);
             }, () -> { });
     }
 

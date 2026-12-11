@@ -7,6 +7,7 @@ import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HexFormat;
@@ -41,6 +42,9 @@ import org.pangrova.persistence.catalog.postgresql.source.ExternalLanceObservati
 import org.pangrova.persistence.catalog.postgresql.source.JdbcExternalLanceEvidence;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog;
 import org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority;
+import org.pangrova.persistence.jdbc.api.query.ExecutionTransactionFence;
+import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
+import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.Receipt;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope.ModelSnapshot;
@@ -200,15 +204,18 @@ class ExternalLanceEvidenceIntegrationTest {
         assertThat(registry.loadExternal(next.registration().key())).isEmpty();
         assertThat(storage.objectCount().getAsInt()).isEqualTo(receipts.size());
         if (storage.type() == StorageType.S3) {
-            exerciseNativeObservationJoin(deployment, registry, storage, input, receipts);
+            exerciseNativeObservationJoin(db, deployment, storage, input, receipts);
         }
     }
 
     /** Positive provider/DB contract using the original official SDK captured manifest/member inventory.
      * Full execution of the official Native parser has its own Rust fixture. */
-    private static void exerciseNativeObservationJoin(SourceCatalogDeployment deployment,
-            JdbcManagedSourceCatalog registry, ObservedStorage storage, JsonNode input, Map<String, Receipt> receipts)
-            throws Exception {
+    private static void exerciseNativeObservationJoin(DataSource db, SourceCatalogDeployment deployment,
+            ObservedStorage storage, JsonNode input, Map<String, Receipt> receipts) throws Exception {
+        var anchors = new JdbcExecutionAnchorStore(db);
+        var owner = anchors.tryAcquire(UUID.randomUUID().toString(), "fixture-coordinator", "fixture-instance",
+                Duration.ofMinutes(2)).orElseThrow();
+        var registry = registry(db, deployment, new JdbcExecutionTransactionFence());
         var original = observation(deployment, input, 1, storage.datasetRoot(), receipts);
         var registration = original.registration();
         long deadline = System.currentTimeMillis() + 60_000;
@@ -218,6 +225,7 @@ class ExternalLanceEvidenceIntegrationTest {
                 UUID.randomUUID().toString(), registration.datasetUri(), registration.version(), storage.location(),
                 totalBudget, deadline);
         var currentChecks = new java.util.concurrent.atomic.AtomicInteger();
+        var localChecks = new java.util.concurrent.atomic.AtomicInteger();
         var verified = registry.externalLanceEvidence().observeAndRegister(intent, (path, bytes, version, end) -> {
             var selected = input.path("snapshots").path("1");
             assertThat(path).isEqualTo(selected.path("manifest").asText());
@@ -244,12 +252,20 @@ class ExternalLanceEvidenceIntegrationTest {
                     .setRowCount(selected.path("rows").size());
             selected.path("paths").forEach(value -> result.addRequiredRelativePaths(value.asText()));
             return org.pangrova.protocol.catalog.LanceExternalManifestCodec.observed(request, result.build());
-        }, currentChecks::incrementAndGet);
+        }, currentChecks::incrementAndGet,
+                new JdbcExternalLanceEvidence.OriginalRegistrationOwner(owner, localChecks::incrementAndGet));
         assertThat(currentChecks.get()).isGreaterThan(10);
+        assertThat(localChecks.get()).isEqualTo(2);
         assertThat(registry.loadExternal(verified.key()).orElseThrow().sameRegistration(verified)).isTrue();
         assertThat(verified.version()).isEqualTo(registration.version());
         assertThat(verified.manifestSha256()).isEqualTo(registration.manifestSha256());
-        registry.unregisterExternal(verified);
+        assertThat(anchors.release(owner)).isTrue();
+        var retirement = anchors.tryAcquire(UUID.randomUUID().toString(), "fixture-coordinator", "fixture-instance",
+                Duration.ofMinutes(2)).orElseThrow();
+        var retirementChecks = new java.util.concurrent.atomic.AtomicInteger();
+        registry.unregisterExternal(verified, retirement, retirementChecks::incrementAndGet);
+        assertThat(retirementChecks.get()).isEqualTo(2);
+        assertThat(anchors.release(retirement)).isTrue();
         assertThat(registry.loadExternal(verified.key())).isEmpty();
         assertThat(storage.objectCount().getAsInt()).isEqualTo(receipts.size());
     }
@@ -382,8 +398,12 @@ class ExternalLanceEvidenceIntegrationTest {
     }
 
     private static JdbcManagedSourceCatalog registry(DataSource db, SourceCatalogDeployment deployment) {
-        return new JdbcManagedSourceCatalog(db, deployment, ignored -> { throw new AssertionError(); },
-                (c, execution, owner, incarnation, fence) -> { throw new AssertionError(); },
+        return registry(db, deployment, (c, execution, owner, incarnation, fence) -> { throw new AssertionError(); });
+    }
+
+    private static JdbcManagedSourceCatalog registry(DataSource db, SourceCatalogDeployment deployment,
+            ExecutionTransactionFence fence) {
+        return new JdbcManagedSourceCatalog(db, deployment, ignored -> { throw new AssertionError(); }, fence,
                 new CurrentModelAuthority() {
                     @Override public List<ModelSnapshot> observe(Connection c, String user, Set<String> names) {
                         throw new AssertionError();
