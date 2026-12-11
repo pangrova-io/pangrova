@@ -158,11 +158,45 @@ public final class DatasetClient {
     /** Discovers bounded physical member starts without acquiring a data lease or advancing application state. */
     public DatasetPhysicalMemberPage physicalMembers(DatasetVersionStatus status,
             DatasetPhysicalMemberPage.Cursor after, int limit, Duration timeout) {
-        requirePhysical(status, after == null ? null : after.planSha256());
-        if (limit <= 0 || limit > DatasetPhysicalMemberPage.MAX_MEMBERS) {
-            throw new IllegalArgumentException("Invalid physical member page limit");
-        }
+        requirePhysicalMembers(status, after, limit);
+        return physicalMembers(status, after, limit, new QueryObservation(timeout));
+    }
+
+    /**
+     * Lazily discovers physical members of one immutable plan under one overall deadline.
+     * A null start begins discovery; a returned metadata continuation can resume it.
+     * No call to hasNext admits a read or fetches a page; stopping the iterator needs no cleanup.
+     */
+    public Iterator<DatasetPhysicalMemberPage> iteratePhysicalMembers(DatasetVersionStatus status,
+            DatasetPhysicalMemberPage.Cursor after, int limit, Duration timeout) {
+        requirePhysicalMembers(status, after, limit);
         var observation = new QueryObservation(timeout);
+        return new Iterator<>() {
+            private DatasetPhysicalMemberPage.Cursor cursor = after;
+            private boolean remaining = true;
+
+            @Override
+            public boolean hasNext() {
+                return remaining;
+            }
+
+            @Override
+            public DatasetPhysicalMemberPage next() {
+                if (!remaining) {
+                    throw new NoSuchElementException("Physical Dataset metadata pages exhausted");
+                }
+                requirePhysicalMembers(status, cursor, limit);
+                var page = physicalMembers(status, cursor, limit, observation);
+                cursor = page.next().orElse(null);
+                remaining = cursor != null;
+                return page;
+            }
+        };
+    }
+
+    private DatasetPhysicalMemberPage physicalMembers(DatasetVersionStatus status,
+            DatasetPhysicalMemberPage.Cursor after, int limit, QueryObservation observation) {
+        observation.checkActive();
         var body = new java.util.HashMap<String, Object>();
         body.put("manifestSha256", status.manifestSha256());
         body.put("after", after);
@@ -172,6 +206,14 @@ public final class DatasetClient {
         observation.checkActive();
         requireRetained(status);
         return page;
+    }
+
+    private static void requirePhysicalMembers(DatasetVersionStatus status,
+            DatasetPhysicalMemberPage.Cursor after, int limit) {
+        requirePhysical(status, after == null ? null : after.planSha256());
+        if (limit <= 0 || limit > DatasetPhysicalMemberPage.MAX_MEMBERS) {
+            throw new IllegalArgumentException("Invalid physical member page limit");
+        }
     }
 
     /** The application owns an uncommitted draft; never publish rows before a successful candidate return. */

@@ -15,6 +15,8 @@ import org.pangrova.common.client.exception.PangrovaConnectionException;
 import org.pangrova.common.client.exception.PangrovaProtocolException;
 import org.pangrova.common.client.exception.PangrovaServerException;
 import org.pangrova.common.client.dataset.DatasetPage;
+import org.pangrova.common.client.dataset.DatasetPhysicalCheckpoint;
+import org.pangrova.common.client.dataset.DatasetPhysicalRead;
 import org.pangrova.common.client.dataset.DatasetRangeRequest;
 import org.pangrova.common.client.dataset.DatasetVersionId;
 import org.pangrova.common.client.dataset.DatasetVersionStatus;
@@ -53,6 +55,10 @@ class DatasetNextPageClientTest {
     private static final long STOP = START + 5;
     private static final String DIGEST = "a".repeat(64);
     private static final String TOKEN = "fixture-dataset-token";
+    private static final String MEMBERS = "/v1/training-datasets/lake%20data/training/samples/versions/"
+            + ID.version() + "/physical-members";
+    private static final String PHYSICAL_PLAN = "b".repeat(64);
+    private static final List<String> MEMBER_IDS = List.of("1".repeat(64), "2".repeat(64), "3".repeat(64));
     private static final List<String> PROJECTION = List.of("媒体", "id");
 
     @TempDir
@@ -138,6 +144,122 @@ class DatasetNextPageClientTest {
         } finally {
             server.stop(0);
         }
+    }
+
+    @Test
+    void lazyPhysicalDiscoveryResumesExactShortPagesAndNeverOpensARead() throws Exception {
+        var requests = new CopyOnWriteArrayList<JsonNode>();
+        var server = physicalServer(exchange -> {
+            var body = read(exchange);
+            requests.add(body);
+            var after = body.path("after");
+            int index = after.isNull() ? 0 : MEMBER_IDS.indexOf(after.path("lastMemberId").asText()) + 1;
+            send(exchange, 200, physicalPage(index));
+        });
+        try (var rest = rest(server, Duration.ofSeconds(5))) {
+            var datasets = rest.trainingDatasets();
+            var version = physicalVersion();
+            var initial = datasets.iteratePhysicalMembers(version, null, 2, Duration.ofSeconds(5));
+            assertThat(initial.hasNext()).isTrue();
+            assertThat(initial.hasNext()).isTrue();
+            assertThat(requests).isEmpty();
+            var first = initial.next();
+            assertThat(first.members()).containsExactly(new DatasetPhysicalCheckpoint(PHYSICAL_PLAN,
+                    MEMBER_IDS.get(0), -1, false));
+            assertThat(initial.hasNext()).isTrue();
+            assertThat(requests).hasSize(1);
+            try {
+                Thread.currentThread().interrupt();
+                assertThatThrownBy(initial::next).isInstanceOf(PangrovaClientException.class)
+                        .satisfies(error -> assertThat(((PangrovaClientException) error).errorCode())
+                                .isEqualTo("QUERY_OBSERVATION_INTERRUPTED"));
+            } finally {
+                Thread.interrupted();
+            }
+            assertThat(requests).hasSize(1);
+
+            var resumed = datasets.iteratePhysicalMembers(version, first.next().orElseThrow(), 2,
+                    Duration.ofSeconds(5));
+            assertThat(resumed.next().members().get(0).memberId()).isEqualTo(MEMBER_IDS.get(1));
+            assertThat(resumed.hasNext()).isTrue();
+            var last = resumed.next();
+            assertThat(last.members().get(0).memberId()).isEqualTo(MEMBER_IDS.get(2));
+            assertThat(last.next()).isEmpty();
+            assertThat(resumed.hasNext()).isFalse();
+            assertThatThrownBy(resumed::next).isInstanceOf(java.util.NoSuchElementException.class);
+            assertThat(requests).hasSize(3);
+            assertThat(requests.get(0).path("after").isNull()).isTrue();
+            for (int index = 1; index < requests.size(); index++) {
+                var cursor = requests.get(index).path("after");
+                assertThat(cursor.path("planSha256").asText()).isEqualTo(PHYSICAL_PLAN);
+                assertThat(cursor.path("lastMemberId").asText()).isEqualTo(MEMBER_IDS.get(index - 1));
+            }
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void physicalDiscoverySharesDeadlineAcrossPagesAndReportsEmptyEnd() throws Exception {
+        var calls = new AtomicInteger();
+        var server = physicalServer(exchange -> {
+            read(exchange);
+            int call = calls.incrementAndGet();
+            send(exchange, 200, physicalPage(call == 1 ? 0 : MEMBER_IDS.size()));
+        });
+        try (var rest = rest(server, Duration.ofSeconds(5))) {
+            var datasets = rest.trainingDatasets();
+            var version = physicalVersion();
+            var budget = Duration.ofSeconds(2);
+            var pages = datasets.iteratePhysicalMembers(version, null, 2, budget);
+            var first = pages.next();
+            assertThat(first.next()).isPresent();
+            TimeUnit.MILLISECONDS.sleep(budget.toMillis() + 20);
+            assertThatThrownBy(pages::next).isInstanceOf(PangrovaClientException.class)
+                    .satisfies(error -> assertThat(((PangrovaClientException) error).errorCode())
+                            .isEqualTo("QUERY_STATUS_DEADLINE_EXCEEDED"));
+            assertThat(calls).hasValue(1);
+
+            var empty = datasets.iteratePhysicalMembers(version, null, 2, Duration.ofSeconds(5));
+            assertThat(empty.next().members()).isEmpty();
+            assertThat(empty.hasNext()).isFalse();
+            assertThat(calls).hasValue(2);
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    private static HttpServer physicalServer(HttpHandler handler) throws IOException {
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/v1/training-datasets", exchange -> {
+            assertThat(exchange.getRequestMethod()).isEqualTo("POST");
+            assertThat(exchange.getRequestURI().getRawPath()).isEqualTo(MEMBERS);
+            handler.handle(exchange);
+        });
+        server.start();
+        return server;
+    }
+
+    private static ObjectNode physicalPage(int index) {
+        var page = JsonMapperFactory.create().createObjectNode();
+        page.put("manifestSha256", DIGEST);
+        page.put("planSha256", PHYSICAL_PLAN);
+        var members = page.putArray("checkpointTokens");
+        if (index < MEMBER_IDS.size()) {
+            members.add(new DatasetPhysicalCheckpoint(PHYSICAL_PLAN, MEMBER_IDS.get(index), -1, false).token());
+        }
+        if (index + 1 < MEMBER_IDS.size()) page.put("nextMemberId", MEMBER_IDS.get(index));
+        else page.putNull("nextMemberId");
+        return page;
+    }
+
+    private static DatasetVersionStatus physicalVersion() {
+        return new DatasetVersionStatus(ID, DatasetVersionState.PUBLISHED, DatasetReadStrategy.SNAPSHOT,
+                DatasetReadCapability.SNAPSHOT_SQL, DIGEST, DIGEST, PROJECTION, null, null, null,
+                Instant.now().plusSeconds(60).toEpochMilli(), null, null,
+                List.of(new SourceVersion("lake.raw.first", "ICEBERG", "1"),
+                        new SourceVersion("lake.raw.second", "LANCE", "2")),
+                new DatasetPhysicalRead(DatasetPhysicalRead.CONTRACT_VERSION, null, 128));
     }
 
     @Test
