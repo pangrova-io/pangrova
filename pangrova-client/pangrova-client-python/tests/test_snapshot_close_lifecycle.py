@@ -5,11 +5,14 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
+from pangrova import Client
 from pangrova.dataset import DatasetRangeExpired, DatasetSourceVersion, SnapshotDatasetManifest, _check_expiry
 from pangrova.dataset_client import open_snapshot_dataset
 from pangrova.errors import ProtocolError
 from pangrova.models import QueryStatus, ResultEndpoint
+from test_client import CoordinatorFixture, coordinator
 
 
 class SnapshotCloseLifecycleTest(unittest.TestCase):
@@ -55,9 +58,9 @@ class SnapshotCloseLifecycleTest(unittest.TestCase):
             with open_snapshot_dataset(self, self.manifest, timeout=60):
                 pass
 
-    def resume_query(self, receipt):
-        self.assertEqual(receipt["query_id"], "original-read")
-        self.assertEqual(receipt["result_endpoint"], self.endpoint)
+    def _resume_dataset_query(self, read_id, endpoint_wire):
+        self.assertEqual(read_id, "original-read")
+        self.assertEqual(endpoint_wire, self.endpoint)
         return SimpleNamespace(query_id="original-read", _wait_deadline=self.terminal)
 
     def terminal(self, target, deadline):
@@ -101,6 +104,43 @@ class SnapshotCloseLifecycleTest(unittest.TestCase):
                             self.assertIsNone(stream.terminal_status)
                 self.assertEqual(self.flight_closes, before + 1)
                 self.assertEqual(self.events, ["POST", "DELETE"])
+
+    def test_live_dataset_completion_preserves_session_and_releases_original_read(self):
+        fixture = CoordinatorFixture()
+        fixture.query_id = "original-read"
+        fixture.state = "FINISHED"
+        fixture.disposition = "STREAM"
+        fixture.version = 3
+        fixture.drained = True
+        open_path = "/v1/training-datasets/lake/training/samples/versions/7/open-snapshot"
+        state_path = "/v1/query/original-read/state"
+        close_path = "/v1/training-datasets/reads/original-read"
+        self.expiry = datetime.now(timezone.utc) + timedelta(minutes=1)
+        admission = {"readId": fixture.query_id, "manifestSha256": self.manifest.manifest_sha256,
+            "admissionDeadlineEpochMs": int(self.expiry.timestamp() * 1000), "resultEndpoint": self.endpoint}
+
+        def respond(method, path, body):
+            route = urlsplit(path).path
+            if method == "POST" and route == open_path:
+                return 200, admission
+            if method == "GET" and route == state_path:
+                return 200, fixture.status() | {"result_endpoint": self.endpoint}
+            if method == "DELETE" and route == close_path:
+                return 204, None
+            return 404, {"message": "unknown route"}
+
+        fixture.override = respond
+        with coordinator(fixture) as url, Client(url, allow_insecure=True, catalog="lake") as client, \
+                patch.object(client, "open_result", self.open_result):
+            with open_snapshot_dataset(client, self.manifest, timeout=60) as stream:
+                self.assertIsNone(stream.terminal_status)
+                with self.assertRaises(StopIteration):
+                    next(stream)
+                self.assertEqual(stream.terminal_status.endpoint, ResultEndpoint.from_wire(self.endpoint))
+            self.assertEqual(client.session_properties, {"catalog": "lake"})
+        self.assertEqual(self.flight_closes, 1)
+        self.assertEqual([(method, urlsplit(path).path) for method, path, _, _ in fixture.requests],
+                         [("POST", open_path), ("GET", state_path), ("DELETE", close_path)])
 
     def test_successful_eof_checks_original_expiry_after_exact_close(self):
         self.read()

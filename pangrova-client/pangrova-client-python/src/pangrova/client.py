@@ -449,6 +449,11 @@ class Client:
         self._require_open()
         return Query(self, receipt)
 
+    def _resume_dataset_query(self, read_id: str, endpoint_wire: dict) -> Query:
+        self._require_open()
+        return _DatasetQuery(self, {"query_id": read_id, "state": "RUNNING",
+            "result_disposition": "STREAM", "result_endpoint": endpoint_wire})
+
     def open_result(self, endpoint: ResultEndpoint, *, timeout: float | None = None) -> FlightBatchStream:
         """Open one authorized Flight ticket. EOF is transport-only, not query success."""
         self._require_open()
@@ -1113,6 +1118,15 @@ class Query:
         stream = self._client.open_result(status.endpoint, timeout=remaining)
         self._batch_stream = QueryBatchStream(self, stream, deadline, None)
         return self._batch_stream
+
+
+class _DatasetQuery(Query):
+    """Observe the original Dataset read without accepting SQL session changes."""
+
+    def _observe(self, status: QueryStatus) -> None:
+        if status.branch_selection is not None:
+            raise ProtocolError("Dataset read status cannot select a SQL branch")
+        super()._observe(status)
 
 
 def _require_success(status: QueryStatus) -> None:

@@ -223,8 +223,7 @@ def _open_dataset_query_stream(client: Client, read_id: str, endpoint_wire: dict
     # readId is the server's exact ordinary query execution. These receipts do
     # not carry a signed HA owner route: never invent one, follow a replacement
     # ingress, or replay a consumed Flight result after owner unavailability.
-    query = client.resume_query({"query_id": read_id, "state": "RUNNING",
-                                 "result_disposition": "STREAM", "result_endpoint": endpoint_wire})
+    query = client._resume_dataset_query(read_id, endpoint_wire)
     deadline = monotonic() + remaining
     if operation_deadline is not None:
         deadline = min(deadline, operation_deadline)
