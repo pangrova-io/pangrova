@@ -378,9 +378,17 @@ public final class PaimonAuthoritativeCatalogFactory {
 
         private static boolean ordinaryCreate(CreateTableStatement statement) {
             return statement.tableName().parts().size() == 3 && !statement.ifNotExists()
-                    && statement.primaryKeyColumns().isEmpty() && statement.sortColumns().isEmpty()
+                    && statement.sortColumns().isEmpty()
+                    && (statement.primaryKeyColumns().isEmpty()
+                            ? !statement.properties().containsKey("primary-key")
+                            : new java.util.HashSet<>(statement.primaryKeyColumns()).size()
+                                    == statement.primaryKeyColumns().size()
+                                && (!statement.properties().containsKey("primary-key")
+                                    || String.join(",", statement.primaryKeyColumns()).equals(
+                                            statement.properties().get("primary-key"))))
                     && !statement.useZOrder() && statement.comment().isEmpty()
-                    && statement.columns().stream().allMatch(column -> column.nullable()
+                    && statement.columns().stream().allMatch(column ->
+                            (column.nullable() || statement.primaryKeyColumns().contains(column.name()))
                             && column.defaultValue().isEmpty() && column.embeddingSpec().isEmpty());
         }
 
@@ -455,7 +463,7 @@ public final class PaimonAuthoritativeCatalogFactory {
             requireDeployment(planned.root().deployment());
             return new org.pangrova.execution.authority.OriginalSdkWritePlan(owner, planned.root().tenant(),
                     com.google.protobuf.ByteString.copyFrom(planned.outputWire()),
-                    request -> allocateWorker(planned, request));
+                    request -> allocateWorker(planned, request), format.requiresSingleIssuedWriter(planned.seed()));
         }
 
         /** Private original allocation for the shared durable dispatcher, never a second latest-table selection. */

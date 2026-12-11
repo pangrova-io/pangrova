@@ -91,6 +91,14 @@ final class PaimonIssuedDraft implements FileIO {
                 }
             };
         }
+        var local = locals.get(path);
+        if (slots.primaryKeyInsert() && local != null) {
+            if (local.active || local.digest == null || local.position <= 0
+                    || Files.size(local.path) != local.position) {
+                throw new IOException("Paimon original primary-key draft is not a completed immutable slot");
+            }
+            return new org.apache.paimon.fs.local.LocalFileIO().newInputStream(new Path(local.path.toString()));
+        }
         if (parent != null) return parent.newInputStream(path);
         throw new FileNotFoundException("No original Paimon parent object " + path);
     }
@@ -171,6 +179,7 @@ final class PaimonIssuedDraft implements FileIO {
     }
 
     String targetFingerprint() { return slots.fingerprint(); }
+    long logicalRowLimit() { return fileLimit; }
 
     record CompletedSlot(Path sdkPath, PaimonAppendOutputSlots.Slot target, Completed draft) {}
 

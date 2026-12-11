@@ -14,13 +14,22 @@ import java.util.Objects;
 /** Exact pre-dispatch Paimon fixed append output set; bucket layout is owned by the qualified SDK format. */
 @Internal
 public record PaimonFixedIssuedOutputs(PaimonIssuedWrite original, String seedSha256,
-        int bucketCount, int slotsPerBucket) implements OriginalSdkWriteIssuance {
+        int bucketCount, int slotsPerBucket, Mode mode) implements OriginalSdkWriteIssuance {
     public static final int MAX_SLOTS = 256;
+
+    /** The exact format-owned insertion mode determines whether this task is the sole bucket writer. */
+    public enum Mode { APPEND, PRIMARY_KEY_INSERT }
 
     public record Slot(int bucket, int ordinal, String uri) {}
 
+    public PaimonFixedIssuedOutputs(PaimonIssuedWrite original, String seedSha256, int bucketCount,
+            int slotsPerBucket) {
+        this(original, seedSha256, bucketCount, slotsPerBucket, Mode.APPEND);
+    }
+
     public PaimonFixedIssuedOutputs {
         Objects.requireNonNull(original);
+        Objects.requireNonNull(mode);
         if (!Sha256Digests.isSha256Hex(seedSha256) || bucketCount <= 0 || slotsPerBucket <= 0
                 || bucketCount > MAX_SLOTS / slotsPerBucket || bucketCount * slotsPerBucket < 2) {
             throw new IllegalArgumentException("Invalid exact fixed Paimon output set");
@@ -78,9 +87,13 @@ public record PaimonFixedIssuedOutputs(PaimonIssuedWrite original, String seedSh
         return original.matchesCanonicalSeal(originalSeal);
     }
 
+    public boolean requiresExclusiveWriter() { return mode == Mode.PRIMARY_KEY_INSERT; }
+
     @Override public String allocationSha256() {
         var digest = Sha256Digests.sha256();
-        Sha256Digests.updateUtf8Frame(digest, "pangrova-paimon-fixed-output-slots-v1");
+        Sha256Digests.updateUtf8Frame(digest, requiresExclusiveWriter()
+                ? "pangrova-paimon-fixed-primary-key-output-slots-v1"
+                : "pangrova-paimon-fixed-output-slots-v1");
         Sha256Digests.updateUtf8Frame(digest, original.allocationSha256());
         Sha256Digests.updateUtf8Frame(digest, seedSha256);
         for (var slot : slots()) {

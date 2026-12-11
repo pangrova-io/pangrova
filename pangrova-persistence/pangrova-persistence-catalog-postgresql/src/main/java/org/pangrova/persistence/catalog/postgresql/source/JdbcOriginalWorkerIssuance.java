@@ -20,7 +20,11 @@ final class JdbcOriginalWorkerIssuance {
     private JdbcOriginalWorkerIssuance() {}
 
     static UUID requireEvent(Connection c, OriginalSdkWriteIssuance a) throws SQLException {
-        return requireFinishedEvent(c, a.executionId(), a.taskId(), row -> matchesIssuance(row, a));
+        var event = requireFinishedEvent(c, a.executionId(), a.taskId(), row -> matchesIssuance(row, a));
+        if (a instanceof PaimonFixedIssuedOutputs fixed && fixed.requiresExclusiveWriter()) {
+            requireExclusiveOriginalWriter(c, fixed);
+        }
+        return event;
     }
 
     /** Joins a typed Native original-input winner to the same V156 event inventory. */
@@ -74,7 +78,29 @@ final class JdbcOriginalWorkerIssuance {
     }
 
     static UUID requireActive(Connection c, PaimonFixedIssuedOutputs a) throws SQLException {
-        return requireActive(c, a, a.original().deadlineEpochMs());
+        var event = requireActive(c, a, a.original().deadlineEpochMs());
+        if (a.requiresExclusiveWriter()) requireExclusiveOriginalWriter(c, a);
+        return event;
+    }
+
+    /** The original fixed PK cohort has one issued task for all buckets, in the existing retained inventory. */
+    private static void requireExclusiveOriginalWriter(Connection c, PaimonFixedIssuedOutputs allocation)
+            throws SQLException {
+        try (var read = c.prepareStatement("""
+                SELECT count(*) FROM physical_write_issuance_inventory i
+                WHERE i.query_id=? AND i.physical_write_allocation->>'provider'='paimon'
+                  AND i.physical_write_allocation->>'catalogName'=?
+                  AND i.physical_write_allocation->>'targetTable'=?
+                """)) {
+            read.setString(1, allocation.executionId());
+            read.setString(2, allocation.deployment().catalog());
+            read.setString(3, allocation.qualifiedTable());
+            try (var rows = read.executeQuery()) {
+                if (!rows.next() || rows.getLong(1) != 1) {
+                    throw new IllegalStateException("Paimon fixed primary-key original write is not its sole writer");
+                }
+            }
+        }
     }
 
     private static UUID requireActive(Connection c, OriginalSdkWriteIssuance a, long deadline) throws SQLException {

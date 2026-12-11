@@ -27,12 +27,13 @@ final class PaimonAppendOutputSlots {
     record Slot(int bucket, int ordinal, String uri) {}
 
     private PaimonAppendOutputSlots(PaimonIssuedWrite identity, int bucketCount, int slotsPerBucket,
-            boolean fixed, String seedSha256) {
+            boolean fixed, String seedSha256, PaimonFixedIssuedOutputs.Mode mode) {
         this.identity = identity;
         this.bucketCount = bucketCount;
         this.slotsPerBucket = slotsPerBucket;
         this.seedSha256 = seedSha256;
-        fixedOutputs = fixed ? new PaimonFixedIssuedOutputs(identity, seedSha256, bucketCount, slotsPerBucket) : null;
+        fixedOutputs = fixed
+                ? new PaimonFixedIssuedOutputs(identity, seedSha256, bucketCount, slotsPerBucket, mode) : null;
         if (bucketCount < 1 || slotsPerBucket < 1 || bucketCount > MAX_SLOTS / slotsPerBucket) {
             throw new IllegalArgumentException("Paimon original append exceeds its preallocated output bound");
         }
@@ -49,7 +50,7 @@ final class PaimonAppendOutputSlots {
     }
 
     static PaimonAppendOutputSlots single(PaimonIssuedWrite original) {
-        return new PaimonAppendOutputSlots(original, 1, 1, false, "");
+        return new PaimonAppendOutputSlots(original, 1, 1, false, "", PaimonFixedIssuedOutputs.Mode.APPEND);
     }
 
     /** Fixed unpartitioned ordinary append has all physical output buckets known before dispatch. */
@@ -64,7 +65,9 @@ final class PaimonAppendOutputSlots {
         }
         SchemaValidation.validateTableSchema(schema);
         var options = new org.apache.paimon.CoreOptions(org.apache.paimon.options.Options.fromMap(schema.options()));
-        if (schema.id() != original.root().schemaId() || !schema.primaryKeys().isEmpty()
+        boolean primaryKey = !schema.primaryKeys().isEmpty();
+        if (schema.id() != original.root().schemaId()
+                || (primaryKey && !PaimonFixedPrimaryKeyCompaction.supports(schema))
                 || !schema.partitionKeys().isEmpty() || options.bucket() <= 0
                 || !"parquet".equals(schema.options().get("file.format"))
                 || !PaimonManifestClosure.ordinaryStorage(options)
@@ -74,7 +77,8 @@ final class PaimonAppendOutputSlots {
                         original.root().schemaFingerprint())) {
             throw new IllegalArgumentException("Expected the exact original ordinary fixed Paimon append schema");
         }
-        return new PaimonAppendOutputSlots(original, options.bucket(), slotsPerBucket, true, seed.sha256());
+        var mode = primaryKey ? PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_INSERT : PaimonFixedIssuedOutputs.Mode.APPEND;
+        return new PaimonAppendOutputSlots(original, options.bucket(), slotsPerBucket, true, seed.sha256(), mode);
     }
 
     PaimonFixedIssuedOutputs fixedOutputs() {
@@ -84,6 +88,7 @@ final class PaimonAppendOutputSlots {
     PaimonIssuedWrite identity() { return identity; }
     List<Slot> slots() { return slots; }
     int bucketCount() { return bucketCount; }
+    boolean primaryKeyInsert() { return fixedOutputs != null && fixedOutputs.requiresExclusiveWriter(); }
     boolean matchesSeed(PaimonInitialSchema seed) {
         return seedSha256.isEmpty() || seedSha256.equals(seed.sha256());
     }

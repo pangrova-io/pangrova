@@ -22,7 +22,8 @@ import java.util.Map;
 final class PaimonFixedAppendMessages {
     private PaimonFixedAppendMessages() {}
 
-    record Prepared(int bucket, byte[] sdkMessage, List<PaimonIssuedDraft.CompletedSlot> outputs) {
+    record Prepared(int bucket, byte[] sdkMessage, List<PaimonIssuedDraft.CompletedSlot> outputs,
+            PaimonFixedWorkerWriteReceipt.PrimaryKeyEffect primaryKeyEffect) {
         Prepared {
             sdkMessage = sdkMessage.clone();
             outputs = List.copyOf(outputs);
@@ -34,6 +35,12 @@ final class PaimonFixedAppendMessages {
     static List<Prepared> reconcile(FileStoreTable table, PaimonAppendOutputSlots slots,
             List<CommitMessage> sdk, List<PaimonIssuedDraft.CompletedSlot> drafts, Map<Integer, Long> rows)
             throws IOException {
+        return reconcile(table, slots, sdk, drafts, rows, Map.of(), 0);
+    }
+
+    static List<Prepared> reconcile(FileStoreTable table, PaimonAppendOutputSlots slots,
+            List<CommitMessage> sdk, List<PaimonIssuedDraft.CompletedSlot> drafts, Map<Integer, Long> rows,
+            Map<Integer, Long> parentSequences, long logicalRowLimit) throws IOException {
         var remaining = new HashMap<Path, PaimonIssuedDraft.CompletedSlot>();
         for (var draft : drafts) {
             if (!slots.requireSlot(draft.target().bucket(), draft.target().ordinal()).equals(draft.target())
@@ -44,18 +51,20 @@ final class PaimonFixedAppendMessages {
         var result = new ArrayList<Prepared>();
         var observed = new HashMap<Integer, Long>();
         for (var message : sdk) {
-            var prepared = reconcileBucket(table, slots, message, remaining, observed);
+            var prepared = reconcileBucket(table, slots, message, remaining, observed, rows,
+                    parentSequences, logicalRowLimit);
             if (prepared != null) result.add(prepared);
         }
-        if (!remaining.isEmpty() || !observed.equals(rows)) {
+        if (!remaining.isEmpty() || (slots.primaryKeyInsert()
+                ? !observed.keySet().equals(rows.keySet()) : !observed.equals(rows))) {
             throw new IOException("Paimon SDK append did not conserve the original per-bucket row/draft inventory");
         }
         return List.copyOf(result);
     }
 
     private static Prepared reconcileBucket(FileStoreTable table, PaimonAppendOutputSlots slots,
-            CommitMessage message, Map<Path, PaimonIssuedDraft.CompletedSlot> remaining, Map<Integer, Long> observed)
-            throws IOException {
+            CommitMessage message, Map<Path, PaimonIssuedDraft.CompletedSlot> remaining, Map<Integer, Long> observed,
+            Map<Integer, Long> rows, Map<Integer, Long> parentSequences, long logicalRowLimit) throws IOException {
         var original = ordinaryMessage(slots, message);
         var increment = original.newFilesIncrement();
         if (increment.newFiles().isEmpty()) return null;
@@ -82,7 +91,10 @@ final class PaimonFixedAppendMessages {
                 PaimonCommitMessageCodec.encode(withFiles(relocated, restored)))) {
             throw new IOException("Paimon fixed SDK relocation changed original non-name metadata");
         }
-        return new Prepared(original.bucket(), PaimonCommitMessageCodec.encode(relocated), outputs);
+        var effect = slots.primaryKeyInsert() ? PaimonFixedPrimaryKeyWriteEffect.inspect(table, original,
+                Math.max(0, slots.identity().baseSnapshot()), parentSequences.getOrDefault(original.bucket(), -1L),
+                rows.getOrDefault(original.bucket(), 0L), logicalRowLimit) : null;
+        return new Prepared(original.bucket(), PaimonCommitMessageCodec.encode(relocated), outputs, effect);
     }
 
     private static CommitMessageImpl ordinaryMessage(PaimonAppendOutputSlots slots, CommitMessage message)

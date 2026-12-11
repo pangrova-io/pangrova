@@ -78,7 +78,8 @@ final class PaimonFixedAppendSubmission {
                             new CatalogObjectMembership.ExactReceipt(slot.uri(), revision, draft.sha256())));
                 }
             }
-            result.add(new PaimonFixedWorkerWriteReceipt.Bucket(bucket.bucket(), outputs, bucket.sdkMessage()));
+            result.add(new PaimonFixedWorkerWriteReceipt.Bucket(bucket.bucket(), outputs, bucket.sdkMessage(),
+                bucket.primaryKeyEffect()));
         }
         return PaimonFixedWorkerWriteReceipt.issued(allocation, result).encode();
     }

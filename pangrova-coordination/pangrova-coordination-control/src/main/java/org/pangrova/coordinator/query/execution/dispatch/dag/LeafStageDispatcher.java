@@ -274,6 +274,9 @@ final class LeafStageDispatcher {
                 .anyMatch(binding -> binding.getArtifactsCount() > 0);
         var artifactGroups = hasArtifactBindings ? groupSourceObjects(splits) : List.<SourceObjectSplits>of();
         int taskCount = taskCount(input, shuffleConfig, leafStage, hasArtifactBindings, artifactGroups.size());
+        if (input.writeConfig() != null && input.execution() instanceof StageExecutionContext.Live live) {
+            live.sdkWrite().ifPresent(sdk -> sdk.requireWriterCohort(taskCount));
+        }
         if (input.synchronousInsert().isPresent() && taskCount != 1) {
             throw new IllegalStateException("Synchronous generated INSERT requires one qualified original writer");
         }

@@ -141,7 +141,9 @@ public final class PaimonIssuedPageSink implements ColumnarPageSink {
     }
 
     private static void requireHandle(PaimonRetainedPublication.Root root, PaimonOutputTableHandle handle) {
-        if (!"INSERT".equals(handle.writeMode()) || !handle.primaryKeys().isEmpty()
+        var schema = TableSchema.fromJson(handle.authoritativeAppend().orElseThrow().seed().json());
+        if (!"INSERT".equals(handle.writeMode()) || !schema.primaryKeys().equals(handle.primaryKeys())
+                || (!handle.primaryKeys().isEmpty() && !PaimonFixedPrimaryKeyCompaction.supports(schema))
                 || !handle.partitionKeys().isEmpty()
                 || handle.nativePhysicalWriteAllocation().isPresent() || !handle.overwritePartition().isEmpty()
                 || !root.schema().equals(handle.schemaName()) || !root.table().equals(handle.tableName())
@@ -221,9 +223,8 @@ public final class PaimonIssuedPageSink implements ColumnarPageSink {
                     throw new IllegalArgumentException(
                             "Paimon Worker original parent schema differs from enrolled seed");
                 }
-                PaimonCatalogAppendSession.requireAcceptedClosure(parent.orElseThrow(),
-                        new PaimonCatalogAppendSession.AcceptedInput(head, selected, historical),
-                        selected.load().orElseThrow(), proven);
+                verifyParentClosure(parent.orElseThrow(),
+                        new PaimonCatalogAppendSession.AcceptedInput(head, selected, historical), proven, schema);
             } else if (parentMembers.hasNext()) {
                 throw new IllegalArgumentException("Paimon empty original parent has unexpected members");
             }
@@ -246,6 +247,17 @@ public final class PaimonIssuedPageSink implements ColumnarPageSink {
             if (historical != null) ResourceCloser.closeOnFailure(failure, historical);
             ResourceCloser.closeOnFailure(failure, owner);
             throw failure;
+        }
+    }
+
+    private static void verifyParentClosure(PaimonAcceptedRequest parent,
+            PaimonCatalogAppendSession.AcceptedInput input, PaimonRetainedSchema.Bound proven, TableSchema schema)
+            throws IOException {
+        var original = input.loader().load().orElseThrow();
+        if (schema.primaryKeys().isEmpty()) {
+            PaimonCatalogAppendSession.requireAcceptedClosure(parent, input, original, proven);
+        } else {
+            PaimonCatalogAppendSession.requireAcceptedFixedClosure(parent, input, original, proven, () -> {});
         }
     }
 
@@ -278,7 +290,9 @@ public final class PaimonIssuedPageSink implements ColumnarPageSink {
         PaimonCatalogAppendSession.requireSchema(schema, allocation.root());
         var expectedSchemaPath = new org.apache.paimon.schema.FileSystemSchemaManager(null,
                 new org.apache.paimon.fs.Path(allocation.scope().tableRoot()), "main").toSchemaPath(schema.id());
-        if (!seed.objectUri().equals(expectedSchemaPath.toString()) || !schema.primaryKeys().isEmpty()
+        if (!seed.objectUri().equals(expectedSchemaPath.toString())
+                || !schema.primaryKeys().equals(handle.primaryKeys())
+                || (!schema.primaryKeys().isEmpty() && (!fixed || !PaimonFixedPrimaryKeyCompaction.supports(schema)))
                 || !schema.partitionKeys().isEmpty()
                 || (!fixed && !"-1".equals(schema.options().get("bucket")))
                 || !"parquet".equals(schema.options().get("file.format"))

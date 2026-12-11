@@ -24,12 +24,16 @@ final class PaimonFixedAppendDraftSession {
     private final PaimonAppendOutputSlots targets;
     private final PaimonIssuedDraft drafts;
     private final Map<Integer, Long> observed = new HashMap<>();
+    private final Map<Integer, Long> parentSequences;
+    private final long logicalRowLimit;
 
     private PaimonFixedAppendDraftSession(FileStoreTable table, PaimonAppendOutputSlots targets,
-            PaimonIssuedDraft drafts) {
+            PaimonIssuedDraft drafts, Map<Integer, Long> parentSequences, long logicalRowLimit) {
         this.table = table;
         this.targets = targets;
         this.drafts = drafts;
+        this.parentSequences = Map.copyOf(parentSequences);
+        this.logicalRowLimit = logicalRowLimit;
     }
 
     /** This writer is shared by the page sink and the original SDK draft qualification below. */
@@ -48,7 +52,8 @@ final class PaimonFixedAppendDraftSession {
     }
 
     List<PaimonFixedAppendMessages.Prepared> reconcile(List<CommitMessage> messages) throws IOException {
-        return PaimonFixedAppendMessages.reconcile(table, targets, messages, drafts.completedSlots(), observed);
+        return PaimonFixedAppendMessages.reconcile(table, targets, messages, drafts.completedSlots(), observed,
+                parentSequences, logicalRowLimit);
     }
 
     static List<PaimonFixedAppendMessages.Prepared> stage(PaimonAppendOutputSlots targets, PaimonInitialSchema seed,
@@ -70,7 +75,7 @@ final class PaimonFixedAppendDraftSession {
     }
 
     static PaimonFixedAppendDraftSession open(PaimonAppendOutputSlots targets, PaimonInitialSchema seed,
-            PaimonIssuedDraft drafts, PaimonOriginalAppendParent parent) {
+            PaimonIssuedDraft drafts, PaimonOriginalAppendParent parent) throws IOException {
         var schema = TableSchema.fromJson(seed.json());
         var original = targets.identity();
         if (!targets.matchesSeed(seed) || !seed.fingerprint().equals(original.root().schemaFingerprint())
@@ -85,6 +90,9 @@ final class PaimonFixedAppendDraftSession {
         if (table.bucketMode() != BucketMode.HASH_FIXED || table.coreOptions().bucket() != targets.bucketCount()) {
             throw new IllegalArgumentException("Paimon SDK table differs from the original fixed bucket layout");
         }
-        return new PaimonFixedAppendDraftSession(table, targets, drafts);
+        var prior = targets.primaryKeyInsert()
+                ? PaimonFixedPrimaryKeyWriteEffect.parentSequences(table, parent.load(), drafts, () -> {})
+                : Map.<Integer, Long>of();
+        return new PaimonFixedAppendDraftSession(table, targets, drafts, prior, drafts.logicalRowLimit());
     }
 }

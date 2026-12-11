@@ -16,10 +16,19 @@ public final class OriginalSdkWritePlan {
     private final String tenant;
     private final ByteString output;
     private final Function<TaskRequest, OriginalSdkWriteAdmission> allocation;
+    private final boolean singleWriter;
+    private String singleOriginalAllocation;
 
     /** Creates a write plan bound to its original execution, tenant and connector output. */
     public OriginalSdkWritePlan(ExecutionAnchor owner, String tenant, ByteString output,
             Function<TaskRequest, OriginalSdkWriteAdmission> allocation) {
+        this(owner, tenant, output, allocation, false);
+    }
+
+    /** A format-owned immutable single-writer declaration retains its ordinary original task policy. */
+    public OriginalSdkWritePlan(ExecutionAnchor owner, String tenant, ByteString output,
+            Function<TaskRequest, OriginalSdkWriteAdmission> allocation, boolean singleWriter) {
+        this.singleWriter = singleWriter;
         this.owner = Objects.requireNonNull(owner);
         this.tenant = Objects.requireNonNull(tenant);
         this.output = ByteString.copyFrom(Objects.requireNonNull(output).toByteArray());
@@ -43,8 +52,15 @@ public final class OriginalSdkWritePlan {
         }
     }
 
+    /** The existing complete issuance cohort is checked before any original Worker is dispatched. */
+    public void requireWriterCohort(int taskCount) {
+        if (singleWriter && taskCount != 1) {
+            throw new IllegalStateException("The original SDK declaration requires one issued writer");
+        }
+    }
+
     /** Allocates a write task from the original durable plan. */
-    public OriginalSdkWriteAdmission allocate(TaskRequest request) {
+    public synchronized OriginalSdkWriteAdmission allocate(TaskRequest request) {
         var attempt = request.getAttempt();
         requireQuery(attempt.getQueryOrJobId(), request.getSecurity().getTenantId());
         var actual = attempt.getExecutionOwner();
@@ -55,6 +71,14 @@ public final class OriginalSdkWritePlan {
                 || !output.equals(request.getExecutionOptions().getWrite().getOutputBinding().toByteString())) {
             throw new IllegalArgumentException("SDK write request differs from its planned owner or output");
         }
-        return Objects.requireNonNull(allocation.apply(request), "Missing original SDK allocation");
+        var admitted = Objects.requireNonNull(allocation.apply(request), "Missing original SDK allocation");
+        if (singleWriter) {
+            String identity = admitted.allocation().allocationSha256();
+            if (singleOriginalAllocation != null && !singleOriginalAllocation.equals(identity)) {
+                throw new IllegalStateException("The original SDK declaration already has its single issued writer");
+            }
+            singleOriginalAllocation = identity;
+        }
+        return admitted;
     }
 }

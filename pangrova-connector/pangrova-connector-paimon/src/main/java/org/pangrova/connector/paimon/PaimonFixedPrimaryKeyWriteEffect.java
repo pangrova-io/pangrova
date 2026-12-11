@@ -1,0 +1,108 @@
+package org.pangrova.connector.paimon;
+
+import org.apache.paimon.Snapshot;
+import org.apache.paimon.data.serializer.InternalRowSerializer;
+import org.apache.paimon.fs.FileIO;
+import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.sink.CommitMessageImpl;
+import org.apache.paimon.table.source.DataSplit;
+import org.apache.paimon.utils.SerializationUtils;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.protocol.catalog.PaimonFixedWorkerWriteReceipt;
+
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.security.DigestOutputStream;
+import java.util.HashMap;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+
+/** Exact official fixed primary-key INSERT evidence; no new storage or task authority. */
+final class PaimonFixedPrimaryKeyWriteEffect {
+    private PaimonFixedPrimaryKeyWriteEffect() {}
+
+    static Map<Integer, Long> parentSequences(FileStoreTable table, Optional<Snapshot> parent,
+            FileIO retained, Runnable checkpoint) throws IOException {
+        if (!PaimonFixedPrimaryKeyCompaction.supports(table)) {
+            throw new IOException("Paimon primary-key INSERT differs from its qualified SDK declaration");
+        }
+        if (parent.isEmpty()) return Map.of();
+        var selected = PaimonManifestClosure.inspectFixedPrimaryKeySelection(table, parent.orElseThrow(),
+                retained, PaimonManifestClosure.Budget.maximum(), checkpoint);
+        var result = new HashMap<Integer, Long>();
+        for (var bucket : selected.bucketIds()) {
+            for (var file : selected.completeBucket(bucket)) {
+                checkpoint.run();
+                result.merge(bucket, file.maxSequenceNumber(), Math::max);
+            }
+        }
+        return Map.copyOf(result);
+    }
+
+    static long physicalRows(List<DataFileMeta> files, long schema, long priorMax, long inputRows)
+            throws IOException {
+        if (priorMax < -1 || inputRows <= 0 || files.isEmpty()) {
+            throw new IOException("Paimon primary-key INSERT needs its original nonempty bucket input");
+        }
+        long maximum = Math.addExact(priorMax, inputRows);
+        long physical = 0;
+        for (var file : files) {
+            PaimonIssuedMessage.requireFile(file, schema);
+            if (file.level() != 0 || file.minSequenceNumber() <= priorMax
+                    || file.maxSequenceNumber() < file.minSequenceNumber() || file.maxSequenceNumber() > maximum
+                    || file.minKey() == null || file.maxKey() == null) {
+                throw new IOException("Paimon primary-key INSERT sequence or key metadata differs from its parent");
+            }
+            physical = Math.addExact(physical, file.rowCount());
+        }
+        if (physical > inputRows) throw new IOException("Paimon primary-key physical output exceeds input count");
+        return physical;
+    }
+
+    /** Read solely the actual SDK-authored new group; the accepted historical parent is not counted twice. */
+    static PaimonFixedWorkerWriteReceipt.PrimaryKeyEffect inspect(FileStoreTable table, CommitMessageImpl message,
+            long parentSnapshot, long priorMax, long inputRows, long maxRowBytes) throws IOException {
+        if (!PaimonFixedPrimaryKeyCompaction.supports(table) || maxRowBytes <= 0) {
+            throw new IOException("Paimon primary-key INSERT needs its original bounded SDK reader");
+        }
+        var files = message.newFilesIncrement().newFiles();
+        long physical = physicalRows(files, table.schema().id(), priorMax, inputRows);
+        var path = table.store().pathFactory().createDataFilePathFactory(message.partition(), message.bucket());
+        var split = DataSplit.builder().withSnapshot(Math.max(1, parentSnapshot)).withPartition(message.partition())
+                .withBucket(message.bucket()).withTotalBuckets(message.totalBuckets())
+                .withBucketPath(path.parent().toString())
+                .withDataFiles(files).rawConvertible(false).isStreaming(false).build();
+        var serializer = new InternalRowSerializer(table.rowType());
+        var digest = Sha256Digests.sha256();
+        long logical = 0;
+        try (var reader = table.newReadBuilder().newRead().createReader(split);
+                var output = new DataOutputStream(new DigestOutputStream(OutputStream.nullOutputStream(), digest))) {
+            for (var batch = reader.readBatch(); batch != null; batch = reader.readBatch()) {
+                try {
+                    for (var row = batch.next(); row != null; row = batch.next()) {
+                        if (logical == physical || row.getRowKind() != org.apache.paimon.types.RowKind.INSERT) {
+                            throw new IOException(
+                                    "Paimon primary-key INSERT logical new group differs from physical rows");
+                        }
+                        var binary = serializer.toBinaryRow(row);
+                        if (binary.getSizeInBytes() > maxRowBytes) {
+                            throw new IOException("Paimon primary-key logical proof exceeds the original row bound");
+                        }
+                        byte[] bytes = SerializationUtils.serializeBinaryRow(binary);
+                        output.writeInt(bytes.length);
+                        output.write(bytes);
+                        logical++;
+                    }
+                } finally {
+                    batch.releaseBatch();
+                }
+            }
+        }
+        return new PaimonFixedWorkerWriteReceipt.PrimaryKeyEffect(priorMax, inputRows, physical, logical,
+                HexFormat.of().formatHex(digest.digest()));
+    }
+}

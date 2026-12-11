@@ -118,6 +118,12 @@ public final class PaimonSnapshotCommitPolicy {
             PaimonSharedObjectFileIO historical, boolean compactHistory, Runnable checkpoint) throws IOException {
         checkpoint.run();
         historical.requireRetainedScope(head.scope());
+        if (PaimonFixedPrimaryKeyCompaction.supports(bound.table())) {
+            if (snapshot.commitKind() != Snapshot.CommitKind.APPEND) {
+                throw new IOException("Expected original fixed primary-key INSERT successor");
+            }
+            return fixedPrimaryKeyReadMembership(head, snapshot, bound, historical, checkpoint).sealed();
+        }
         var selection = compactHistory
                 ? PaimonManifestClosure.inspectAppendCompactedBase(
                         bound.table(), snapshot, historical, bound.remaining(), checkpoint)

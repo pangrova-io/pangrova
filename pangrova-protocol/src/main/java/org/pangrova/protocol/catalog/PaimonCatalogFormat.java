@@ -73,6 +73,9 @@ public interface PaimonCatalogFormat extends CompactionCatalogFormat<PaimonCompa
     /** The original output must describe the SDK row declaration that the authoritative seed actually contains. */
     void requireSeedOutput(JournalIntent intent, PaimonInitialSchema seed);
 
+    /** The exact installed format may require a single original writer for its selected immutable seed. */
+    default boolean requiresSingleIssuedWriter(PaimonInitialSchema seed) { return false; }
+
     /** Allocate the actual bound original NETWORK request against the selected authoritative parent and seed. */
     OriginalSdkWriteAdmission.PaimonAppend allocateWorker(org.pangrova.protocol.v2.TaskRequest request,
             SourceCatalogDeclaration declaration, PaimonAppendSelection selection);

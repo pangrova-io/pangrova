@@ -148,9 +148,11 @@ public final class PaimonCatalogAppendSession {
                     }
                     for (var worker : original) io.admitVerified(worker.slot(), worker.receipt().object());
                 } else if (issued == IssuedMode.FIXED) {
-                    admitFixed(plan, decoder, fixed, io, messages);
+                    admitFixed(plan, decoder, fixed, io, messages, parent, limits.fileBytes());
                 }
-                if (head.snapshotId() == 0) seedOriginalSchema(io, decoder, head);
+                if (head.snapshotId() == 0 && issued != IssuedMode.FIXED) {
+                    seedOriginalSchema(io, decoder, head);
+                }
                 // The official SDK may retry both false CAS and callback exceptions. The original
                 // journal alone owns replay; an SDK rebase would create another candidate.
                 // The runtime copy never changes the retained schema bytes or ordinary connector options.
@@ -213,6 +215,21 @@ public final class PaimonCatalogAppendSession {
         }
     }
 
+    static PaimonSnapshotCommitPolicy.FixedKeyVerified requireAcceptedFixedClosure(PaimonAcceptedRequest accepted,
+            AcceptedInput selected, Snapshot snapshot, PaimonRetainedSchema.Bound bound, Runnable checkpoint)
+            throws IOException {
+        var verified = PaimonSnapshotCommitPolicy.fixedPrimaryKeyReadMembership(
+                selected.head(), snapshot, bound, selected.io(), checkpoint);
+        var scope = accepted.accepted().root().scope();
+        String actual = CatalogObjectMembership.retained(scope,
+                checkpointed(verified.sealed().receipts().iterator(), checkpoint)).digest(scope);
+        checkpoint.run();
+        if (!Sha256Digests.equalSha256(actual, accepted.accepted().membershipSha256())) {
+            throw new IOException("Paimon fixed primary-key read differs from its accepted manifest closure");
+        }
+        return verified;
+    }
+
     /** Reuse the same admitted closure for ordinary rows and manifest-derived metadata. */
     static PaimonSnapshotCommitPolicy.VerifiedSelection requireAcceptedClosure(PaimonAcceptedRequest accepted,
             AcceptedInput selected, Snapshot snapshot, PaimonRetainedSchema.Bound bound) throws IOException {
@@ -253,16 +270,16 @@ public final class PaimonCatalogAppendSession {
 
     private static void admitFixed(PaimonStagedObject.Plan plan, TableSchema decoder,
             java.util.List<PaimonAppendAuthority.IssuedFixedBatch> fixed, PaimonSharedObjectFileIO io,
-            java.util.List<org.apache.paimon.table.sink.CommitMessage> messages) throws IOException {
+            java.util.List<org.apache.paimon.table.sink.CommitMessage> messages,
+            PaimonOriginalAppendParent parent, long logicalRowLimit) throws IOException {
         var options = new CoreOptions(org.apache.paimon.options.Options.fromMap(decoder.options()));
         String seed = Sha256Digests.sha256Hex(JsonSerdeUtil.toJson(decoder));
-        if (options.bucket() <= 0 || !decoder.primaryKeys().isEmpty() || !decoder.partitionKeys().isEmpty()
-                || !PaimonManifestClosure.ordinaryCompaction(options)
-                || !PaimonManifestClosure.ordinaryStorage(options)) {
-            throw new IllegalArgumentException("Fixed Paimon append requires its exact ordinary SDK schema");
-        }
+        boolean primaryKey = !decoder.primaryKeys().isEmpty();
+        requireFixedSchema(decoder, options, primaryKey, fixed.size());
+        var mode = primaryKey ? org.pangrova.protocol.catalog.PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_INSERT
+                : org.pangrova.protocol.catalog.PaimonFixedIssuedOutputs.Mode.APPEND;
         for (var worker : fixed) {
-            if (!seed.equals(worker.receipt().seedSha256())) {
+            if (!seed.equals(worker.receipt().seedSha256()) || worker.receipt().mode() != mode) {
                 throw new IllegalArgumentException("Fixed Paimon publication differs from original SDK seed");
             }
             for (var bucket : worker.receipt().results()) {
@@ -274,6 +291,39 @@ public final class PaimonCatalogAppendSession {
             var receipts = worker.receipt().results().stream().flatMap(bucket -> bucket.outputs().stream()).toList();
             for (int i = 0; i < receipts.size(); i++) {
                 io.admitVerified(worker.objects().get(i), receipts.get(i).object());
+            }
+        }
+        if (plan.parentSnapshot() == 0) {
+            seedOriginalSchema(io, decoder, head(plan.root(), plan.parentRevision(), 0));
+        }
+        if (primaryKey) verifyPrimaryKeyEffects(plan, decoder, fixed.get(0), io, messages, parent, logicalRowLimit);
+    }
+
+    private static void requireFixedSchema(TableSchema decoder, CoreOptions options, boolean primaryKey,
+            int workerCount) {
+        if (options.bucket() <= 0 || !decoder.partitionKeys().isEmpty()
+                || (primaryKey && (!PaimonFixedPrimaryKeyCompaction.supports(decoder) || workerCount != 1))
+                || !PaimonManifestClosure.ordinaryCompaction(options)
+                || !PaimonManifestClosure.ordinaryStorage(options)) {
+            throw new IllegalArgumentException("Fixed Paimon append requires its exact ordinary SDK schema");
+        }
+    }
+
+    private static void verifyPrimaryKeyEffects(PaimonStagedObject.Plan plan, TableSchema decoder,
+            PaimonAppendAuthority.IssuedFixedBatch worker, PaimonSharedObjectFileIO io,
+            java.util.List<org.apache.paimon.table.sink.CommitMessage> messages,
+            PaimonOriginalAppendParent parent, long logicalRowLimit) throws IOException {
+        var table = FileStoreTableFactory.create(io, new Path(plan.root().scope().tableRoot()), decoder,
+                environment(parent, null));
+        var sequences = PaimonFixedPrimaryKeyWriteEffect.parentSequences(table, parent.load(), io, () -> {});
+        var effects = worker.receipt().results();
+        for (int i = 0; i < messages.size(); i++) {
+            var expected = effects.get(i).primaryKeyEffect();
+            var message = (org.apache.paimon.table.sink.CommitMessageImpl) messages.get(i);
+            var actual = PaimonFixedPrimaryKeyWriteEffect.inspect(table, message, plan.parentSnapshot(),
+                    sequences.getOrDefault(message.bucket(), -1L), expected.inputRows(), logicalRowLimit);
+            if (!actual.equals(expected)) {
+                throw new IOException("Paimon primary-key original SDK logical output differs after readback");
             }
         }
     }
