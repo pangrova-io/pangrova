@@ -15,6 +15,7 @@ import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Version;
 import org.pangrova.common.client.result.ResultEndpoint;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.JsonMapperFactory;
+import org.pangrova.coordinator.feature.DatasetPhysicalSplitPlan;
 import org.pangrova.coordinator.feature.TrainingDatasetReadService;
 import org.pangrova.coordinator.feature.TrainingDatasetStatementService.SourceVersion;
 import org.pangrova.coordinator.feature.TrainingDatasetStatementService.VersionDescription;
@@ -113,6 +114,59 @@ class TrainingDatasetsResourceTest {
         assertThat(deliveries).singleElement().isInstanceOfSatisfying(WebApplicationException.class, error ->
                 assertThat(error.getSuppressed()).containsExactly(closeFailure));
         assertThat(closes).hasValue(1);
+    }
+
+    @Test
+    void materializedRangeOnlyDeliversItsExactReceiptWhileItsIssuedLeaseIsLive() throws Exception {
+        var deadline = Instant.parse("2026-01-01T01:00:00Z");
+        var snapshot = snapshotReceipt(deadline);
+        var range = TrainingDatasetsResource.parseRange(JsonMapperFactory.create().readTree(BODY));
+        var opened = new TrainingDatasetReadService.OpenedRange(
+                range, snapshot.readId(), snapshot.resultEndpoint(), deadline.toEpochMilli());
+        assertOriginalDelivery(deadline, opened, "Training Dataset version is not readable",
+                (response, clock, close) -> TrainingDatasetsResource.resumeRange(response, opened, clock, close));
+    }
+
+    @Test
+    void eitherPhysicalPageRouteOnlyDeliversTheNestedSnapshotReceiptWhileItsIssuedLeaseIsLive() {
+        var deadline = Instant.parse("2026-01-01T01:00:00Z");
+        var token = new DatasetPhysicalSplitPlan.Checkpoint("b".repeat(64), "c".repeat(64), -1).token();
+        var scope = new TrainingDatasetReadService.PhysicalPageScope(
+                "lake", "training", "samples", 1, "d".repeat(64), List.of("id"), token, 128);
+        var opened = new TrainingDatasetReadService.OpenedPhysicalPage(snapshotReceipt(deadline), scope);
+        assertOriginalDelivery(deadline, opened, "Dataset snapshot version is not readable",
+                (response, clock, close) -> TrainingDatasetsResource.resumePhysicalPage(response, opened, clock, close));
+    }
+
+    @FunctionalInterface
+    private interface ReceiptDelivery {
+        void resume(AsyncResponse response, Clock clock, Runnable close);
+    }
+
+    private static void assertOriginalDelivery(Instant deadline, Object opened, String conflict, ReceiptDelivery deliver) {
+        for (boolean accepted : List.of(true, false)) {
+            var deliveries = new ArrayList<Object>();
+            var closes = new AtomicInteger();
+            deliver.resume(recordingResponse(deliveries, accepted), Clock.fixed(deadline.minusMillis(1), ZoneOffset.UTC),
+                    closes::incrementAndGet);
+            assertThat(deliveries).singleElement().isInstanceOfSatisfying(Response.class, live -> {
+                assertThat(live.getStatus()).isEqualTo(Response.Status.OK.getStatusCode());
+                assertThat(live.getHeaderString("Cache-Control")).isEqualTo("no-store");
+                assertThat(live.getEntity()).isSameAs(opened);
+            });
+            assertThat(closes).hasValue(accepted ? 0 : 1);
+            deliveries.clear();
+            closes.set(0);
+            deliver.resume(recordingResponse(deliveries, accepted), Clock.fixed(deadline, ZoneOffset.UTC),
+                    closes::incrementAndGet);
+            assertThat(deliveries).singleElement().isInstanceOfSatisfying(WebApplicationException.class, expired -> {
+                assertThat(expired.getMessage()).isEqualTo(conflict);
+                assertThat(expired.getResponse().getStatus()).isEqualTo(Response.Status.CONFLICT.getStatusCode());
+                assertThat(expired.getResponse().getHeaderString("Cache-Control")).isEqualTo("no-store");
+                assertThat(expired.getResponse().getEntity()).isNull();
+            });
+            assertThat(closes).hasValue(1);
+        }
     }
 
     private static TrainingDatasetReadService.OpenedSnapshot snapshotReceipt(Instant deadline) {

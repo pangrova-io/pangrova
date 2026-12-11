@@ -49,6 +49,8 @@ import java.util.concurrent.CompletionException;
 public final class TrainingDatasetsResource {
     private static final int MAX_PHYSICAL_PROJECTION_COLUMNS = 4096;
     private static final int MAX_PHYSICAL_COLUMN_NAME = 256;
+    private static final String RANGE_NOT_READABLE = "Training Dataset version is not readable";
+    private static final String SNAPSHOT_NOT_READABLE = "Dataset snapshot version is not readable";
     private final TrainingDatasetReadService reads;
     private final TenantResolver tenants;
     private final ExecutionTraceContextFactory traces;
@@ -135,10 +137,8 @@ public final class TrainingDatasetsResource {
         requireReadableVersion(range, session);
         reads.open(range, session).whenComplete((result, failure) -> {
             if (failure == null) {
-                if (!response.resume(noStore(Response.ok(result)).build())) {
-                    // The sole receipt was not delivered. Persist close intent, not a false drain.
-                    reads.close(session.tenantId(), result.readId(), session.userIdentity().principal());
-                }
+                resumeRange(response, result, clock,
+                        () -> reads.close(session.tenantId(), result.readId(), session.userIdentity().principal()));
             } else {
                 response.resume(failure instanceof CompletionException && failure.getCause() != null
                         ? failure.getCause() : failure);
@@ -165,7 +165,7 @@ public final class TrainingDatasetsResource {
                 || selected.state() != TrainingDatasetState.PUBLISHED
                 || !selected.definition().retentionUntil().isAfter(clock.instant())
                 || !selected.readManifestSha256().filter(manifestSha::equals).isPresent()) {
-            throw new WebApplicationException("Dataset snapshot version is not readable", Response.Status.CONFLICT);
+            throw new WebApplicationException(SNAPSHOT_NOT_READABLE, Response.Status.CONFLICT);
         }
         reads.openSnapshot(key, manifestSha, session).whenComplete((result, failure) -> {
             if (failure == null) {
@@ -180,16 +180,32 @@ public final class TrainingDatasetsResource {
 
     static void resumeSnapshot(AsyncResponse response, TrainingDatasetReadService.OpenedSnapshot result,
             Clock clock, Runnable close) {
-        // Activation checks the instant passed into its transaction. The immutable lease can expire
-        // while that transaction waits for its row locks or before this response is published.
-        if (result.admissionDeadlineEpochMs() <= clock.millis()) {
-            var expired = new WebApplicationException("Dataset snapshot version is not readable",
+        resumeAdmittedRead(response, result, result.admissionDeadlineEpochMs(), clock, SNAPSHOT_NOT_READABLE, close);
+    }
+
+    static void resumeRange(AsyncResponse response, TrainingDatasetReadService.OpenedRange result,
+            Clock clock, Runnable close) {
+        resumeAdmittedRead(response, result, result.expiresAtEpochMs(), clock, RANGE_NOT_READABLE, close);
+    }
+
+    static void resumePhysicalPage(AsyncResponse response, TrainingDatasetReadService.OpenedPhysicalPage result,
+            Clock clock, Runnable close) {
+        resumeAdmittedRead(response, result, result.read().admissionDeadlineEpochMs(), clock,
+                SNAPSHOT_NOT_READABLE, close);
+    }
+
+    private static void resumeAdmittedRead(AsyncResponse response, Object originalReceipt, long deadlineEpochMs,
+            Clock clock, String unreadable, Runnable close) {
+        // The original issued lease can expire after activation or while its success callback waits to deliver.
+        if (deadlineEpochMs <= clock.millis()) {
+            var expired = new WebApplicationException(unreadable,
                     noStore(Response.status(Response.Status.CONFLICT)).build());
             ResourceCloser.closeAll(expired, close);
             response.resume(expired);
             return;
         }
-        if (!response.resume(noStore(Response.ok(result)).build())) {
+        if (!response.resume(noStore(Response.ok(originalReceipt)).build())) {
+            // The exact receipt was not delivered. Persist only its original close intent, not a drain.
             close.run();
         }
     }
@@ -305,9 +321,8 @@ public final class TrainingDatasetsResource {
                         scope.maxRows(), scope.columns(), session);
         stage.whenComplete((result, failure) -> {
             if (failure == null) {
-                if (!response.resume(noStore(Response.ok(result)).build())) {
-                    reads.close(session.tenantId(), result.read().readId(), session.userIdentity().principal());
-                }
+                resumePhysicalPage(response, result, clock, () ->
+                        reads.close(session.tenantId(), result.read().readId(), session.userIdentity().principal()));
             } else {
                 response.resume(failure instanceof CompletionException && failure.getCause() != null
                         ? failure.getCause() : failure);
@@ -381,7 +396,7 @@ public final class TrainingDatasetsResource {
                 || version.state() != TrainingDatasetState.PUBLISHED
                     || !version.definition().retentionUntil().isAfter(clock.instant())
                 || !version.published().orElseThrow().manifestSha256().equals(range.manifestSha256())) {
-            throw new WebApplicationException("Training Dataset version is not readable", Response.Status.CONFLICT);
+            throw new WebApplicationException(RANGE_NOT_READABLE, Response.Status.CONFLICT);
         }
     }
 
