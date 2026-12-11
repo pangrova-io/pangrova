@@ -9,7 +9,7 @@ use std::{
 };
 
 use arrow_array::{Array, BinaryArray, Int32Array, Int64Array, RecordBatch, StringArray, UInt32Array};
-use arrow_schema::Schema;
+use arrow_schema::{DataType, Schema};
 use arrow_select::take::take;
 use futures::TryStreamExt;
 use lance::{
@@ -18,9 +18,13 @@ use lance::{
     Dataset,
 };
 use lance_core::{Error, Result};
+use lance_io::object_store::{ObjectStore as LanceStore, ObjectStoreRegistry};
 use object_store::path::Path;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
+
+use crate::{canonical::pangrova::protocol::v2::AcceptedSourceSnapshotRef,
+    modern_managed, storage::StorageContext};
 
 const EVENT_KEY: &str = "event_id";
 const MAX_EVENTS: usize = 10_000;
@@ -132,22 +136,88 @@ where
 }
 
 fn require_table(dataset: &Dataset, batch: &RecordBatch) -> Result<()> {
+    require_event_schema(dataset)?;
+    let schema = Schema::from(dataset.schema());
+    let incoming = batch.schema();
+    if !same_fields(&schema, &incoming) {
+        return Err(invalid("Realtime event rows differ from the original typed table schema"));
+    }
+    Ok(())
+}
+
+fn same_fields(schema: &Schema, incoming: &Schema) -> bool {
+    schema.fields().len() == incoming.fields().len()
+        && schema.fields().iter().zip(incoming.fields()).all(|(a, b)|
+            a.name() == b.name() && a.data_type() == b.data_type()
+                && a.is_nullable() == b.is_nullable())
+}
+
+fn require_event_schema(dataset: &Dataset) -> Result<()> {
     dataset.schema().verify_primary_key()?;
     let keys = dataset.schema().unenforced_primary_key();
     if keys.len() != 1 || keys[0].name != EVENT_KEY {
         return Err(invalid("Realtime event dataset has no exact event identity key"));
     }
     let schema = Schema::from(dataset.schema());
-    let incoming = batch.schema();
-    if schema.fields().len() != incoming.fields().len()
-        || schema.fields().iter().zip(incoming.fields()).any(|(a, b)|
-            a.name() != b.name() || a.data_type() != b.data_type()
-                || a.is_nullable() != b.is_nullable()) {
-        return Err(invalid("Realtime event rows differ from the original typed table schema"));
+    let required = [
+        (EVENT_KEY, DataType::Utf8, false),
+        ("source_provider", DataType::Utf8, false),
+        ("source_incarnation", DataType::Utf8, false),
+        ("topic", DataType::Utf8, false),
+        ("partition", DataType::Int32, false),
+        ("offset", DataType::Int64, false),
+        ("decode_ordinal", DataType::Int32, false),
+        ("operation", DataType::Utf8, false),
+        ("before_image", DataType::Binary, true),
+        ("after_image", DataType::Binary, true),
+        ("source_table", DataType::Utf8, false),
+        ("source_schema_sha256", DataType::Utf8, false),
+        ("source_record_sha256", DataType::Utf8, false),
+    ];
+    if schema.fields().len() != required.len()
+        || schema.fields().iter().zip(required).any(|(actual, (name, kind, nullable))|
+            actual.name() != name || actual.data_type() != &kind || actual.is_nullable() != nullable) {
+        return Err(invalid("Dataset does not declare the exact realtime event schema"));
     }
-    // No generic Blob/JSON coercion, system columns, or mutable sparse cells:
-    // typed before/after images are supplied as exact Arrow data by the owner.
     Ok(())
+}
+
+/// Uses the existing accepted immutable manifest and official SDK index metadata.
+/// No current-version lookup, ordinary data append, or catalog publication is involved.
+pub(crate) async fn observe_admitted_event_store(storage: &StorageContext,
+    reference: &AcceptedSourceSnapshotRef) -> std::result::Result<String, String> {
+    let dataset = modern_managed::open_for_uncommitted_write(storage, reference).await?;
+    event_store_incarnation(&dataset).await.map_err(|error| error.to_string())
+}
+
+async fn event_store_incarnation(dataset: &Dataset) -> Result<String> {
+    require_event_schema(dataset)?;
+    let details = dataset.mem_wal_index_details().await?
+        .ok_or_else(|| invalid("Realtime event table has no official MemWAL"))?;
+    if details.dir_id.trim().is_empty() || !details.sharding_specs.is_empty() {
+        return Err(invalid("Realtime event table has no original partition-local MemWAL store"));
+    }
+    Ok(details.dir_id)
+}
+
+/// Native execution of an original pending event intent. The accepted catalog
+/// manifest remains frozen; only official MemWAL shard state is writable. Every
+/// observation independently reopens that same original accepted manifest.
+pub(crate) async fn publish_admitted_events(storage: &StorageContext,
+    reference: &AcceptedSourceSnapshotRef, original_dir: &str, shard: Uuid,
+    expected: RecordBatch, memory_bytes: usize) -> std::result::Result<EventPublication, String> {
+    let dataset = modern_managed::open_for_uncommitted_write(storage, reference).await?;
+    if event_store_incarnation(&dataset).await.map_err(|error| error.to_string())? != original_dir {
+        return Err("Realtime event store differs from its original Native observation".into());
+    }
+    // Resolve the base path using the identical immutable SDK storage route as
+    // the accepted-manifest opener, not a mutable listing or new warehouse.
+    let (_, base) = LanceStore::from_uri_and_params(Arc::new(ObjectStoreRegistry::default()),
+        &reference.dataset_uri, &storage.static_params()).await.map_err(|error| error.to_string())?;
+    publish_events(&dataset, &base, shard, expected, memory_bytes, || async {
+        modern_managed::open_for_uncommitted_write(storage, reference).await.map(Arc::new)
+            .map_err(|error| Error::invalid_input(error))
+    }).await.map_err(|error| error.to_string())
 }
 
 fn column<'a, T: Array + 'static>(batch: &'a RecordBatch, name: &str) -> Result<&'a T> {
@@ -268,7 +338,7 @@ impl EventLookup<'_> {
             .ok_or_else(|| invalid("Reopened realtime event table has no MemWAL"))?;
         if reader.uri() != original.uri() || details.dir_id != dir_id
             || !details.sharding_specs.is_empty()
-            || reader.latest_version_id().await? != reader.version_id() {
+            || reader.version_id() != original.version_id() {
             return Err(invalid("Reopened realtime event table differs from the admitted incarnation"));
         }
         let store = ShardManifestStore::new(reader.object_store(None).await?,
@@ -314,7 +384,7 @@ impl EventLookup<'_> {
         }
         let final_manifest = store.refresh_latest().await?
             .ok_or_else(|| invalid("MemWAL shard disappeared during independent observation"))?;
-        if final_manifest != manifest || reader.latest_version_id().await? != reader.version_id() {
+        if final_manifest != manifest || reader.version_id() != original.version_id() {
             return Err(invalid("MemWAL source changed during independent observation"));
         }
         Ok(Observation { base_version: reader.version_id(), shard_version: manifest.version, found })
@@ -344,7 +414,7 @@ mod tests {
     use super::*;
     use arrow_array::RecordBatchIterator;
     use arrow_ipc::writer::StreamWriter;
-    use arrow_schema::{DataType, Field};
+    use arrow_schema::Field;
     use lance::dataset::WriteParams;
     use lance_core::datatypes::LANCE_UNENFORCED_PRIMARY_KEY;
     use std::collections::HashMap;

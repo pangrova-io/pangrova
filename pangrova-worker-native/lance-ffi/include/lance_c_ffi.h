@@ -137,7 +137,7 @@ int32_t lance_ffi_blob_stage_retire(LanceCBlobStage* stage);
 void lance_ffi_blob_stage_close(LanceCBlobStage* stage);
 
 /** ABI implemented by the pinned Rust crate and required by Native. */
-#define PANGROVA_LANCE_C_FFI_ABI_VERSION 24u
+#define PANGROVA_LANCE_C_FFI_ABI_VERSION 25u
 #define PANGROVA_LANCE_C_FFI_MAX_BLOB_FACTS 4096u
 #define PANGROVA_LANCE_C_FFI_MAX_BATCH_ROWS 1048576u
 
@@ -150,6 +150,34 @@ typedef enum LanceWriteOperation {
 
 /** Owned bytes returned by the FFI. Release exactly once with buffer_free. */
 typedef PangrovaFsBuffer LanceCBuffer;
+
+/* Private original event-table authority. The accepted catalog manifest
+ * is frozen. All input rows come from one already journaled stage receipt;
+ * only the original current-owner Worker may enter this bridge. */
+typedef struct LanceCRealtimeEventOptions {
+  const uint8_t* accepted_base;
+  size_t accepted_base_len;
+  const char* event_store_incarnation;
+  uint8_t shard[16];
+  uint8_t fragment_sha256[32];
+  uint64_t native_memory_bytes;
+} LanceCRealtimeEventOptions;
+typedef struct LanceCRealtimeEventReceipt {
+  uint64_t base_version;
+  uint64_t shard_version;
+  uint64_t writer_epoch;
+  uint64_t matched_rows;
+  uint64_t inserted_rows;
+  uint8_t fragment_sha256[32];
+} LanceCRealtimeEventReceipt;
+/* Output contains the actual observed official MemWAL directory identity. */
+int32_t lance_ffi_realtime_event_store_observe(const LanceCStorage* storage,
+    const uint8_t* accepted, size_t accepted_len, LanceCBuffer* output);
+/* Receives exactly one complete original bounded standard Arrow IPC batch. */
+int32_t lance_ffi_realtime_events_publish(const LanceCStorage* storage,
+    const LanceCRealtimeEventOptions* options, const uint8_t* ipc, size_t ipc_len,
+    LanceCRealtimeEventReceipt* output);
+
 /** One official transaction from the original contiguous verified DATA receipts.
  * Empty completed stages pass NULL and zero count; no DATA receipt exists.
  * Does not write the sidecar or publish a Dataset. Caller owns the buffer. */
@@ -410,7 +438,7 @@ int32_t lance_ffi_selected_partition_next(LanceCSelectedPartition* reader,
 // Release this cursor only, not the governing task or sibling cursor.
 void lance_ffi_selected_partition_close(LanceCSelectedPartition* reader);
 
-// Private ordinary maintenance role of the same official ABI24 candidate.
+// Private ordinary maintenance role of the same official ABI25 candidate.
 // Host holds complete original accepted source receipts, canonical plan and
 // V249 attempt authority, resource grants and actual retirement. No public
 // COMPACT admission, provider mutation, publication or terminal receipt.

@@ -194,6 +194,11 @@ jobs:
           grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/ordinary-dataset-test.log"
           cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
             --features qualification \
+            realtime_event_memwal::tests::official_memwal_reopens_the_same_events_and_replay_does_not_rewrite \
+            -- --exact --test-threads=1 2>&1 | tee "$work/realtime-memwal-durable-reopen.log"
+          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/realtime-memwal-durable-reopen.log"
+          cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
+            --features qualification \
             exact_version_range::tests::released_modern_sdk_reads_actual_original_stat_and_large_bounded_range \
             -- --exact --test-threads=1 2>&1 | tee "$work/shared-filesystem-range.log"
           grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/shared-filesystem-range.log"
