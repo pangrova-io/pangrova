@@ -9,7 +9,7 @@ import socket
 import ssl
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, BinaryIO
 from threading import Lock
 from time import monotonic, sleep
 from uuid import uuid4
@@ -21,6 +21,7 @@ from .catalog import (CatalogCollectionLimits, CatalogMetadataCursor, ExtendedCo
                       DEFAULT_COLLECTION_LIMITS, MAX_SCHEMA_NAMES, MAX_SCHEMA_BYTES,
                       collect, remaining, require_schema_bounds, sorted_unique)
 from ._http import RestTransport
+from ._arrow_ipc import require_ipc_output, write_ipc_batches
 from .lineage import QueryLineage
 from ._sql import bind_parameters
 from .errors import ConnectionError, PangrovaError, ProtocolError, RequestError, QueryError, _close_preserving
@@ -1057,6 +1058,33 @@ class Query:
         """Open a query's one-shot result; exhaust it to establish terminal success."""
         deadline = monotonic() + (self._client.query_timeout if timeout is None else _positive(timeout, "timeout"))
         return self._batches_deadline(deadline)
+
+    def export_arrow_ipc(self, output: BinaryIO, *, timeout: float | None = None) -> int:
+        """Consume this one-shot result into a caller-owned Arrow IPC draft.
+
+        Returns observed rows only after Flight EOF, terminal FINISHED and
+        closure of the IPC writer. An empty result set retains its schema;
+        a resultless successful statement writes nothing and returns zero.
+        The caller publishes or discards the still-open output. On failure
+        release the entered result and request the original logical query
+        cancellation when necessary; physical drain remains independent.
+        """
+        require_ipc_output(output)
+        if self._closed or self._opened:
+            raise PangrovaError("Query handle is closed or its result has already been opened")
+        deadline = monotonic() + (self._client.query_timeout if timeout is None else _positive(timeout, "timeout"))
+        try:
+            with self._batches_deadline(deadline) as stream:
+                rows = 0 if stream.schema is None else write_ipc_batches(output, stream, stream.schema)
+                terminal = stream.terminal_status
+                if terminal is None or terminal.state != "FINISHED":
+                    raise ProtocolError("Arrow IPC export lacks confirmed query completion")
+            if monotonic() >= deadline:
+                raise TimeoutError(f"Query {self.query_id} export deadline exceeded")
+            return rows
+        except BaseException as failure:
+            _close_preserving(self.close, failure)
+            raise
 
     def _batches_deadline(self, deadline: float) -> QueryBatchStream:
         if self._closed:

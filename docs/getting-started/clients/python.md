@@ -468,6 +468,29 @@ cancellation intent is not a physical drain receipt. A complete traversal
 requires actual terminal success, and does not open another schema until
 physical drain is confirmed.
 
+## Streaming SQL results into Arrow IPC
+
+For a result that must be persisted or handed to another Arrow-aware
+application, use a caller-owned draft rather than collecting all rows:
+
+```python
+with client.submit("SELECT id, embedding FROM lake.training.samples") as query:
+    with open("samples.arrow.draft", "xb") as output:
+        rows = query.export_arrow_ipc(output)
+        output.flush()
+    print(rows)
+    # Publish the completed draft according to the application's own policy.
+```
+
+The same streaming IPC writer is used for SQL and Dataset exports. It borrows a
+native Arrow sink or a direct synchronous binary sink, finishes a short write,
+and never closes the caller's destination. Success requires actual Flight EOF
+and the Coordinator's terminal FINISHED confirmation, not just local bytes
+written. A failed export leaves a possibly partial draft to discard. A valid
+empty result still writes its exact Arrow schema; a resultless statement writes
+no Arrow stream and returns zero (use `update_count` for affected rows). The
+export does not replay a query or advance an application checkpoint.
+
 ## Query lineage
 
 The Coordinator's durable logical lineage can be read without reopening a query
@@ -511,7 +534,7 @@ the Dataset version's `source_versions` and its published read contract.
 | Query diagnostics, health | Own query profile JSON/SVG, history, health/liveness | No global unscoped query/task management |
 | Durable logical query lineage | `lineage_by_query`, `lineage_by_source`, `lineage_by_target` | Own terminal lineage, not physical version authority |
 | JDBC catalog/schema/table/column discovery and patterns | Authorized SQL metadata helpers | No fabricated fields from incomplete legacy REST catalog adapter |
-| CLI SQL file, output, success receipt | Executable Arrow IPC file example | No terminal UI, Java-specific formatter, or multi-statement script parser |
+| SQL / CLI Arrow IPC output, success receipt | `Query.export_arrow_ipc`, executable SQL file example | No terminal UI, Java-specific formatter, or multi-statement script parser |
 | Stage/Volume FILE data plane | `FileClient` metadata, bounded listing, conditional range, explicit byte checkpoint and seekable reads, single/content-bound multipart write, exact-version delete, URL grants | Signed Worker data-plane only, explicit TLS and allowed origins; bounded binary loader, no internal Worker RPC or historical provider access |
 | Stage imports / versioned Dataset | `StageClient`, Dataset snapshot / materialized range interfaces | Enabled same-revision cohorts and actual server connector limits |
 | Java driver-only interfaces | Not applicable | No JDBC ResultSet scrolling, callable statements, generated keys, batch execution or Java trust-store formats |

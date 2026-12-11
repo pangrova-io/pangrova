@@ -9,12 +9,12 @@ from dataclasses import dataclass, replace
 from re import fullmatch
 from datetime import datetime, timezone
 from hashlib import sha256
-from io import RawIOBase
 from time import monotonic
 from typing import TYPE_CHECKING, BinaryIO
 from urllib.parse import quote
 
 from .client import Client, QueryBatchStream, _positive
+from ._arrow_ipc import require_ipc_output, CompleteIpcOutput, write_ipc_batches
 from .errors import ProtocolError
 from .models import ResultEndpoint, integer, object_value, text
 from .dataset import (
@@ -470,79 +470,6 @@ def _open_dataset_range(client: Client, request: DatasetRangeRequest,
             raise primary from cleanup
 
 
-def _require_ipc_output(output: BinaryIO) -> None:
-    from pyarrow import BufferedOutputStream, CompressedOutputStream, PythonFile
-
-    # These bridges can hide a Python sink that legitimately reports a short
-    # synchronous write. The Arrow wrapper then reports a complete write even
-    # though the underlying draft is incomplete, and exposes no reliable
-    # underlying byte count. Borrow the Python sink directly instead.
-    if isinstance(output, (PythonFile, BufferedOutputStream, CompressedOutputStream)):
-        raise ValueError("Arrow IPC export requires the direct Python binary sink or a native "
-                         "Arrow output such as OSFile or BufferOutputStream, not an opaque Arrow wrapper")
-    if output.closed or not output.writable():
-        raise ValueError("Arrow IPC output must be an open writable binary stream")
-
-
-class _CompleteIpcOutput(RawIOBase):
-    """Borrow a Python binary sink whose ordinary writes may commit a prefix."""
-
-    def __init__(self, output: BinaryIO):
-        self._output = output
-
-    def writable(self) -> bool:
-        return self._output.writable()
-
-    def write(self, data) -> int:
-        size = len(data)
-        if size == 0:
-            return 0
-        written = self._output.write(data)
-        if type(written) is int and written == size:
-            return size
-        # PyArrow's Python file bridge assumes a synchronous write consumes the
-        # complete buffer. Finish a short write without copying the remainder;
-        # a sink that cannot make progress must fail instead of losing bytes.
-        view = memoryview(data)
-        offset = 0
-        while True:
-            if written is None or written == 0:
-                raise BlockingIOError("Arrow IPC output could not complete a synchronous write")
-            if type(written) is not int or not 0 < written <= size - offset:
-                raise OSError("Arrow IPC output reported an invalid byte count")
-            offset += written
-            if offset == size:
-                return size
-            written = self._output.write(view[offset:])
-
-
-def _write_ipc_batches(ipc, output: BinaryIO, batches: Iterator[RecordBatch], schema=None) -> int:
-    # An admitted materialized page is nonempty. Its exact first batch
-    # supplies the schema; logical snapshots may be empty and supply it
-    # directly from the Flight stream instead.
-    first = next(batches) if schema is None else None
-    if first is not None:
-        schema = first.schema
-    rows = 0
-    # Keep Arrow's actual native output stream path and borrow only Python sinks.
-    # Closing the IPC writer must not close the caller-owned destination.
-    from pyarrow import NativeFile
-
-    sink = output if isinstance(output, NativeFile) else _CompleteIpcOutput(output)
-    with ipc.new_stream(sink, schema) as writer:
-        if first is not None:
-            writer.write_batch(first)
-            rows += first.num_rows
-            del first
-        for batch in batches:
-            if not batch.schema.equals(schema, check_metadata=True):
-                raise DatasetReadError("Dataset Arrow IPC batches differ from the exact export schema")
-            writer.write_batch(batch)
-            rows += batch.num_rows
-            del batch
-    return rows
-
-
 def export_dataset_range_arrow_ipc(client: Client, request: DatasetRangeRequest, output: BinaryIO, *,
                                    timeout: float | None = None) -> int:
     """Stream one already planned exact materialized page into a caller-owned Arrow IPC draft.
@@ -551,12 +478,10 @@ def export_dataset_range_arrow_ipc(client: Client, request: DatasetRangeRequest,
     read close. The caller publishes or discards the draft; this function does
     not close the output, retry a read or advance a consumer checkpoint.
     """
-    from pyarrow import ipc
-
-    _require_ipc_output(output)
+    require_ipc_output(output)
     deadline = _dataset_deadline(timeout)
     with _open_dataset_range(client, request, deadline) as session:
-        rows = _write_ipc_batches(ipc, output, session.batches)
+        rows = write_ipc_batches(output, session.batches, schema_error=DatasetReadError)
     _remaining_timeout(deadline)
     return rows
 
@@ -569,12 +494,10 @@ def export_snapshot_dataset_arrow_ipc(client: Client, manifest: SnapshotDatasetM
     read close, never a stable snapshot ordinal or cardinality guarantee.
     Even an empty snapshot retains the exact Flight schema.
     """
-    from pyarrow import ipc
-
-    _require_ipc_output(output)
+    require_ipc_output(output)
     deadline = _dataset_deadline(timeout)
     with _open_snapshot_dataset(client, manifest, deadline) as stream:
-        rows = _write_ipc_batches(ipc, output, stream, stream.schema)
+        rows = write_ipc_batches(output, stream, stream.schema, schema_error=DatasetReadError)
     _remaining_timeout(deadline)
     return rows
 
@@ -677,9 +600,7 @@ def export_logical_dataset_range_arrow_ipc(client_factory: Callable[[], Client],
     intent; the caller owns draft publication and any application checkpoint.
     Optional timeout is one overall monotonic budget, not renewed per page.
     """
-    from pyarrow import ipc
-
-    _require_ipc_output(output)
+    require_ipc_output(output)
     deadline = _dataset_deadline(timeout)
     with _iter_dataset_range(client_factory, request, deadline) as stream:
         def batches():
@@ -690,7 +611,7 @@ def export_logical_dataset_range_arrow_ipc(client_factory: Callable[[], Client],
                     del batch
 
         with closing(batches()) as payload:
-            rows = _write_ipc_batches(ipc, output, payload)
+            rows = write_ipc_batches(output, payload, schema_error=DatasetReadError)
     _remaining_timeout(deadline)
     return rows
 
@@ -798,12 +719,12 @@ def export_empty_dataset_arrow_ipc(client: Client, manifest: MaterializedDataset
     """
     if not isinstance(manifest, MaterializedDatasetManifest):
         raise ValueError("An exact zero-row materialized Dataset manifest is required")
-    _require_ipc_output(output)
+    require_ipc_output(output)
     deadline = _dataset_deadline(timeout)
     _, payload = _empty_materialized_schema_stream(client, manifest, deadline)
     # Borrow any supported synchronous sink. Preserve the actual published IPC
     # stream bytes, including padding and metadata, just as the Java client does.
-    _CompleteIpcOutput(output).write(payload)
+    CompleteIpcOutput(output).write(payload)
     _remaining_timeout(deadline)
     _check_expiry(manifest.retention_until)
     return 0
