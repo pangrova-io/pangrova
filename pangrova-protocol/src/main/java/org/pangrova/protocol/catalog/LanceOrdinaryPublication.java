@@ -1,0 +1,89 @@
+package org.pangrova.protocol.catalog;
+
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.connector.api.metadata.SourcePublicationReservation;
+import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
+import org.pangrova.protocol.v2.TaskAttemptId;
+
+import java.nio.ByteBuffer;
+import java.util.HashSet;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Objects;
+import java.util.UUID;
+
+/** Original catalog owner's retained ordinary initial CREATE cohort, after the Worker has finished. */
+@Internal
+public record LanceOrdinaryPublication(SourcePublicationReservation reservation,
+        List<Winner> winners, long timestampMs) {
+    public static final int MAX_WINNERS = 256;
+    public static final long MAX_METADATA_BYTES = 8L * 1024 * 1024;
+    private static final long UUID_VERSION_MASK = 0xffffffffffff0fffL;
+    private static final long UUID_VERSION = 0x0000000000004000L;
+    private static final long UUID_VARIANT_MASK = 0x3fffffffffffffffL;
+    private static final long UUID_VARIANT = 0x8000000000000000L;
+
+    public record Winner(TaskAttemptId attempt, ExactReceipt data, ExactReceipt transaction, long rows,
+            long inputBytes) {
+        public Winner {
+            Objects.requireNonNull(attempt);
+            Objects.requireNonNull(data);
+            Objects.requireNonNull(transaction);
+            if (rows <= 0 || inputBytes < 0 || data.uri().equals(transaction.uri())
+                    || data.revision().sizeBytes() <= 0 || transaction.revision().sizeBytes() <= 0) {
+                throw new IllegalArgumentException("Ordinary publication requires both original closed files");
+            }
+        }
+    }
+
+    public LanceOrdinaryPublication {
+        Objects.requireNonNull(reservation);
+        winners = List.copyOf(winners);
+        var base = reservation.base();
+        if (base.version() != 0 || reservation.baseSnapshot().isPresent()
+                || !base.datasetUri().startsWith("oss://") || winners.isEmpty() || winners.size() > MAX_WINNERS
+                || timestampMs <= 0 || !Sha256Digests.isSha256Hex(reservation.fingerprint())
+                || !Sha256Digests.isSha256Hex(reservation.exactRevisionScopeSha256())) {
+            throw new IllegalArgumentException("Ordinary publication requires its exact initial OSS reservation");
+        }
+        var scope = new CatalogObjectMembership.Scope(reservation.exactRevisionScopeSha256(), base.datasetUri());
+        var attempts = new HashSet<String>();
+        var partitions = new HashSet<String>();
+        var locations = new HashSet<String>();
+        long totalMetadata = 0;
+        for (var winner : winners) {
+            var attempt = winner.attempt();
+            if (!attempt.getQueryOrJobId().equals(reservation.executionId()) || !attempts.add(attempt.getTaskId())
+                    || !partitions.add(attempt.getStageId() + ":" + attempt.getPartitionId())) {
+                throw new IllegalArgumentException("Ordinary publication differs from its unique elected cohort");
+            }
+            for (var receipt : List.of(winner.data(), winner.transaction())) {
+                if (receipt.revision().provider() != StorageType.OSS || !locations.add(receipt.uri())) {
+                    throw new IllegalArgumentException("Ordinary publication requires distinct original OSS keys");
+                }
+                receipt.toMembershipReceipt(scope);
+            }
+            totalMetadata = Math.addExact(totalMetadata, winner.transaction().revision().sizeBytes());
+        }
+        if (totalMetadata > MAX_METADATA_BYTES) {
+            throw new IllegalArgumentException("Ordinary publication exceeds the original bounded metadata cohort");
+        }
+    }
+
+    /** Stable final SDK transaction identity, derived from the original immutable commit fingerprint. */
+    public UUID transactionId() {
+        var bytes = ByteBuffer.wrap(HexFormat.of().parseHex(reservation.fingerprint()));
+        return new UUID((bytes.getLong() & UUID_VERSION_MASK) | UUID_VERSION,
+                (bytes.getLong() & UUID_VARIANT_MASK) | UUID_VARIANT);
+    }
+
+    public String transactionRelativePath() {
+        return "_transactions/0-" + transactionId() + ".txn";
+    }
+
+    public long rows() {
+        return winners.stream().mapToLong(Winner::rows).reduce(0, Math::addExact);
+    }
+}

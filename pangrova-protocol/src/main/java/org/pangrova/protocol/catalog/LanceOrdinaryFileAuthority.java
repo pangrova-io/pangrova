@@ -30,6 +30,10 @@ public interface LanceOrdinaryFileAuthority {
     /** Only the original host supplies its retained connector output and authority, before its Worker submits. */
     Session openOrdinaryFile(Original original);
 
+    /** Reopen the original elected terminal cohort; this neither creates slots nor publishes the source. */
+    LanceOrdinaryPublication reopenOrdinaryPublication(
+            org.pangrova.connector.api.metadata.SourcePublicationReservation reservation);
+
     /** Canonical original source metadata and existing admitted write observation, retained by its host. */
     record Original(byte[] task, byte[] logicalOutput, SourceTableState source, WriteAuthorizationReceipt authority) {
         public Original {

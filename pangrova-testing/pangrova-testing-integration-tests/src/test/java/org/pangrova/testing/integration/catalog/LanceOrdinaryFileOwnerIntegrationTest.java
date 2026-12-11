@@ -19,6 +19,14 @@ import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
+import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
+import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
+import org.pangrova.persistence.query.api.commit.WriteCommitFingerprint;
+import org.pangrova.persistence.query.api.enums.WriteCommitState;
+import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
+import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
+import org.pangrova.protocol.v2.LanceWriteFragment;
+import org.pangrova.protocol.v2.LanceTransactionReference;
 import org.pangrova.connector.api.data.ConnectorPageSourceProvider;
 import org.pangrova.connector.api.enums.NativeWriteOperation;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
@@ -196,7 +204,7 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
             try (var control = new OrdinaryFileCustodyTestTransport(ca, registry, enrollment, original.exchange())) {
                 var nativeReceipts = control.callbacks(task, com.google.protobuf.ByteString.copyFrom(
                         HexFormat.of().parseHex(original.location().revisionScopeSha256())));
-                transfer(db, directory.resolve("exact-readback.lance"), sdkFile,
+                var data = transfer(db, directory.resolve("exact-readback.lance"), sdkFile,
                         LanceOrdinaryFileAuthority.Role.DATA, original, stage, nativeReceipts, wire, trust);
 
                 // This is real SDK-produced transaction bytes for the local fixture (not yet
@@ -205,15 +213,20 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
                 try (var paths = Files.list(sdkFile.getParent().getParent().resolve("_transactions"))) {
                     transaction = paths.filter(Files::isRegularFile).findFirst().orElseThrow();
                 }
-                transfer(db, directory.resolve("exact-readback.txn"), transaction,
+                var sidecar = transfer(db, directory.resolve("exact-readback.txn"), transaction,
                         LanceOrdinaryFileAuthority.Role.TRANSACTION, original, stage, nativeReceipts, wire, trust);
                 assertThat(wire.requests().stream().filter(request -> request.method().equals("PUT"))).hasSize(2);
+                try (var allocator = new RootAllocator();
+                        var sdk = Dataset.open(allocator, sdkFile.getParent().getParent().toString(),
+                                new com.lancedb.lance.ReadOptions.Builder().build())) {
+                    reopenTerminalPublication(db, original, task, data, sidecar, sdk.countRows());
+                }
             }
         }
     }
 
-    private static void transfer(DataSource db, Path readback, Path sdkFile, LanceOrdinaryFileAuthority.Role role,
-            Original original, LanceOrdinaryFileAuthority.Session stage,
+    private static ExactReceipt transfer(DataSource db, Path readback, Path sdkFile,
+            LanceOrdinaryFileAuthority.Role role, Original original, LanceOrdinaryFileAuthority.Session stage,
             org.pangrova.worker.jni.NativeOrdinaryFileCallbacks nativeReceipts, OssVersionedObjectFixture wire,
             javax.net.ssl.SSLContext trust) throws Exception {
         var digest = digest(sdkFile);
@@ -276,6 +289,84 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
         assertThat(wire.historicalObject(objectPath, revision.versionId())).isPresent();
         assertThat(digest(readback)).isEqualTo(digest);
         verifyLedger(db, slot);
+        return new ExactReceipt(issuance.objectUri(output), revision, digest);
+    }
+
+    /** The original terminal journal plus the unchanged durable write context, not a live Worker authorization. */
+    private static void reopenTerminalPublication(DataSource db, Original original, TaskRequest task,
+            ExactReceipt data, ExactReceipt transaction, long rows) {
+        var attempt = task.getAttempt();
+        var owner = attempt.getExecutionOwner();
+        var binding = task.getExecutionOptions().getWrite().getOutputBinding().getLance();
+        String execution = attempt.getQueryOrJobId();
+        var config = new StateJournalConfig("JDBC", "", 50, 20, 24, 50000);
+        try (var journal = new JdbcQueryStateJournal(db, config)) {
+            journal.appendTaskEventSync(new TaskStateEvent(JournalEventContext.create(System.currentTimeMillis(),
+                    owner.getOwnerId()), execution, attempt.getTaskId(), original.worker().id(), "FINISHED", 1, 1,
+                    null, new TaskStateEvent.ReportAuthority(owner.getOwnerIncarnation(), owner.getFencingToken())));
+        }
+        var reference = LanceTransactionReference.newBuilder()
+                .setRelativeObjectKey(transaction.uri().substring(binding.getDatasetUri().length() + 1))
+                .setGeneration(binding.getGeneration()).setSizeBytes(transaction.revision().sizeBytes())
+                .setSha256(org.pangrova.protocol.v2.Checksum.newBuilder()
+                        .setAlgorithm(org.pangrova.protocol.v2.Checksum.Algorithm.ALGORITHM_SHA256)
+                        .setDigest(com.google.protobuf.ByteString.copyFrom(
+                                HexFormat.of().parseHex(transaction.sha256()))))
+                .setTenantId("tenant").setWriteId(binding.getWriteId()).setTaskAttempt(attempt)
+                .setExactRevision(ObjectRevisionCodec.encode(transaction.revision())).build();
+        var fragment = LanceWriteFragment.newBuilder().setContractVersion(2).setDatasetUri(binding.getDatasetUri())
+                .setWriteId(binding.getWriteId()).setTaskAttempt(attempt).setOperation(binding.getOperation())
+                .setReadVersion(0).setSchemaFenceSha256(binding.getSchemaFenceSha256().getDigest())
+                .setRowsWritten(rows).setInputBytes(data.revision().sizeBytes()).setTransaction(reference).build();
+        var winners = List.of(fragment.toByteArray());
+        var auth = original.task().authority();
+        byte[] output = original.task().logicalOutput();
+        String fingerprint = WriteCommitFingerprint.compute(new WriteCommitFingerprint.Intent(execution,
+                "tenant", "lake", "db.docs", "INSERT", 0, output, "alice", auth, null), winners);
+        var intent = new WriteCommitEntry(execution, "lake", "db.docs", WriteCommitState.PENDING,
+                System.currentTimeMillis(), winners, "INSERT", fingerprint, "tenant", "alice", auth, 0,
+                output, fingerprint, owner.getOwnerId(), owner.getOwnerIncarnation(), owner.getFencingToken(),
+                null, null, null);
+        var commitJournal = new JdbcWriteCommitJournal(db);
+        assertThat(commitJournal.recordIntent(intent)).isEqualTo(WriteCommitState.PENDING);
+        assertThat(commitJournal.tryBeginPublication(intent, owner.getFencingToken())).isTrue();
+        var context = new DistributedWriteCommitContext(execution, "tenant", 0, output, fingerprint,
+                "alice", auth, null, null);
+        var reservation = original.catalog().reserve(original.task().source(), winners, context);
+        var elected = original.catalog().reopenOrdinaryPublication(reservation);
+        assertThat(elected.reservation().exactRevisionScopeSha256())
+                .isEqualTo(original.location().revisionScopeSha256());
+        assertThat(elected.rows()).isEqualTo(rows);
+        assertThat(elected.timestampMs()).isEqualTo(intent.timestampMs());
+        assertThat(elected.winners()).hasSize(1).allSatisfy(winner -> {
+            assertThat(winner.attempt()).isEqualTo(attempt);
+            assertThat(winner.data()).isEqualTo(data);
+            assertThat(winner.transaction()).isEqualTo(transaction);
+        });
+        // Still only unpublished PREPARING: no Native final manifest or CAS has occurred.
+        assertThat(original.catalog().reopenOrdinaryPublication(reservation)).isEqualTo(elected);
+        try (var c = db.getConnection(); var read = c.prepareStatement("""
+                SELECT p.state,p.exact_revision_scope_sha256,o.ordinary_publication_fingerprint,
+                    ordinary_final_transaction_relative(p.fingerprint) AS final_transaction,
+                    (SELECT count(*) FROM write_commit_reserved_objects s
+                        WHERE s.fingerprint=p.fingerprint) AS final_slots
+                FROM managed_source_publications p
+                JOIN managed_source_exact_closure_intents ci USING(fingerprint)
+                JOIN iceberg_object_owners o USING(fingerprint)
+                WHERE p.fingerprint=?
+                """)) {
+            read.setString(1, fingerprint);
+            try (var row = read.executeQuery()) {
+                assertThat(row.next()).isTrue();
+                assertThat(row.getString("state")).isEqualTo("PREPARING");
+                assertThat(row.getString("ordinary_publication_fingerprint")).isEqualTo(fingerprint);
+                assertThat(row.getString("final_transaction")).isEqualTo(elected.transactionRelativePath());
+                assertThat(row.getLong("final_slots")).isZero();
+                assertThat(row.next()).isFalse();
+            }
+        } catch (java.sql.SQLException failure) {
+            throw new IllegalStateException("Cannot confirm original final publication owner", failure);
+        }
     }
 
     private static org.pangrova.worker.jni.NativeOrdinaryFileCallbacks.StartReceipt start(

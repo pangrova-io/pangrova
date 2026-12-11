@@ -27,7 +27,13 @@ public record SourcePublicationReservation(SourceTableState base, String executi
     public SourcePublicationReservation {
         java.util.Objects.requireNonNull(base);
         java.util.Objects.requireNonNull(baseSnapshot);
-        AcceptedSourceSnapshot.requireRevisionScope(base.datasetUri(), exactRevisionScopeSha256);
+        // A private initial OSS reservation freezes its actual route before any exact closure.
+        // This is not an accepted snapshot, public source qualification, or provider observation.
+        if (!(base.version() == 0 && base.datasetUri().startsWith("oss://")
+                && Sha256Digests.isSha256Hex(exactRevisionScopeSha256)
+                && receiptProtocol == WINNER_CHECKSUM_V3)) {
+            AcceptedSourceSnapshot.requireRevisionScope(base.datasetUri(), exactRevisionScopeSha256);
+        }
         requireReceiptProtocol(exactRevisionScopeSha256, receiptProtocol);
         if (executionId == null || executionId.isBlank() || fingerprint == null
                 || !Sha256Digests.isSha256Hex(fingerprint)
