@@ -307,7 +307,7 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
             var io = physicalStage.open(stagedPlan, prior, reservations, drafts, fileBytes, spoolBytes, active);
             var table = FileStoreTableFactory.create(io, new Path(publication.root().scope().tableRoot()), schema,
                     PaimonCatalogAppendSession.environment(input.loader(), null));
-            physicalStage.sdk = openSdkStage(table, attempt, spill, active);
+            physicalStage.sdk = openSdkStage(table, page, attempt, spill, active);
             if (cancellationRequested) physicalStage.requestCancellation();
             var executed = physicalStage.sdk.execute(active);
             physicalStage.closeSdk();
@@ -336,8 +336,8 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
         return result;
     }
 
-    private PaimonAppendCompactionStage openSdkStage(FileStoreTable table, CompactionStage.Attempt attempt,
-            java.nio.file.Path spill, Runnable active) throws IOException {
+    private PaimonAppendCompactionStage openSdkStage(FileStoreTable table, CompactionPlanPage page,
+            CompactionStage.Attempt attempt, java.nio.file.Path spill, Runnable active) throws IOException {
         if (mow != null) {
             if (workerReads == null || rowBound <= 0) {
                 throw new IOException("MOW stage requires the original cumulative Worker grant");
@@ -348,7 +348,7 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
         if (workerReads == null || rowBound <= 0) {
             throw new IOException("Fixed primary-key stage requires the original cumulative Worker grant");
         }
-        return maintenance.openFixedKeyStage(table, attempt, spill, rowBound, active);
+        return maintenance.openFixedKeyStage(table, page, attempt, spill, rowBound, active);
     }
 
     /**

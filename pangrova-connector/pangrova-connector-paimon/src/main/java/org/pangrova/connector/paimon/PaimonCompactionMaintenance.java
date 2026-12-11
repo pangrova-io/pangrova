@@ -347,8 +347,8 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
      * Private original fixed-key stage factory. The caller must supply its already
      * admitted table/I/O, dedicated spill directory and explicit row bound; no production role is installed here.
      */
-    PaimonAppendCompactionStage openFixedKeyStage(FileStoreTable table, CompactionStage.Attempt attempt,
-            Path spill, long maxRowBytes, Runnable requireActive) throws IOException {
+    PaimonAppendCompactionStage openFixedKeyStage(FileStoreTable table, CompactionPlanPage page,
+            CompactionStage.Attempt attempt, Path spill, long maxRowBytes, Runnable requireActive) throws IOException {
         if (!fixedPrimaryKey) throw new IOException("Paimon fixed primary-key stage has no original planner");
         requireActive.run();
         var plan = attempt.plan();
@@ -358,8 +358,10 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
         var parent = requireSnapshotMatching(plan, original);
         requireIdentity(plan, table);
         requireSnapshotMatching(plan, table);
-        var selected = planPage(issuedCursor(plan, group.ordinal()), original, parent, requireActive);
-        if (selected.groups().isEmpty() || !selected.groups().get(0).equals(group)) {
+        // Revalidate the actual issued page (already checked against the retained input members),
+        // not a synthetic page that starts at the selected group and encodes unrelated buckets again.
+        if (!page.cursor().plan().equals(plan) || !page.groups().contains(group)
+                || !page.equals(planPage(page.cursor(), original, parent, requireActive))) {
             throw new IOException("Paimon fixed primary-key stage differs from its original complete group");
         }
         var fixed = originalGroups(original, parent, plan.budget(), requireActive).fixedKey().orElseThrow();

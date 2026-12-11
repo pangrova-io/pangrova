@@ -112,7 +112,7 @@ class PaimonFixedPrimaryKeyCompactionTest {
             assertThat(group.inputInventorySha256()).isEqualTo(encoded.sha256());
             assertThat(Base64.getDecoder().decode(group.inputReference())).isEqualTo(encoded.bytes());
             var attempt = new CompactionStage.Attempt(plan, group, UUID.randomUUID());
-            var result = executeInOriginalWorkerSpill(table, maintenance, attempt);
+            var result = executeInOriginalWorkerSpill(table, maintenance, page, attempt);
             assertThat(result.message().removed()).hasSize(decoded.files().size());
             assertThat(result.message().produced()).isNotEmpty();
             assertThat(result.output().physicalObjects()).isPositive();
@@ -161,11 +161,12 @@ class PaimonFixedPrimaryKeyCompactionTest {
     }
 
     private PaimonAppendCompactionStage.Result executeInOriginalWorkerSpill(FileStoreTable table,
-            PaimonCompactionMaintenance maintenance, CompactionStage.Attempt attempt) throws Exception {
+            PaimonCompactionMaintenance maintenance, CompactionPlanPage page,
+            CompactionStage.Attempt attempt) throws Exception {
         try (var owned = PaimonCompactionScratch.open(directory)) {
             var spill = owned.createSpill();
             PaimonAppendCompactionStage.Result result;
-            try (var stage = maintenance.openFixedKeyStage(table, attempt, spill, 1024 * 1024, () -> {})) {
+            try (var stage = maintenance.openFixedKeyStage(table, page, attempt, spill, 1024 * 1024, () -> {})) {
                 result = stage.execute(() -> {});
                 // All three source runs overlap and exceed the official spill threshold of two.
                 assertThat(spillChildren(spill)).anyMatch(path -> path.getFileName().toString()
@@ -231,7 +232,17 @@ class PaimonFixedPrimaryKeyCompactionTest {
             String user = Sha256Digests.sha256Hex("fixed-bucket-one-" + UUID.randomUUID());
             var attempt = new CompactionStage.Attempt(plan, group, UUID.randomUUID());
             PaimonAppendCompactionStage.Result result;
-            try (var stage = maintenance.openFixedKeyStage(table, attempt,
+            // The selected bucket also appears after another group in a legal wider page.
+            var widePlan = maintenance.plan(run, identity, new CompactionPlan.Budget(2, 1_000_000, 16, 16_000_000,
+                    1_000_000_000L, 8, 16_000_000), () -> {});
+            var originalPage = maintenance.nextPage(CompactionPlanPage.Cursor.start(widePlan), () -> {});
+            assertThat(originalPage.groups()).containsExactly(first.groups().get(0), group);
+            var stageAttempt = new CompactionStage.Attempt(widePlan, group, UUID.randomUUID());
+            try (var stage = maintenance.openFixedKeyStage(table, originalPage, stageAttempt,
+                    directory, 1024 * 1024, () -> {})) {
+                assertThat(stage).isNotNull();
+            }
+            try (var stage = maintenance.openFixedKeyStage(table, second, attempt,
                     Files.createDirectory(directory.resolve("multi-spill")), 1024 * 1024, () -> {})) {
                 result = stage.execute(() -> {});
             }
