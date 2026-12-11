@@ -432,20 +432,37 @@ mod initial_ordinary_tests {
                     Arc::new(StringArray::from(vec![Some("alpha"), None, Some("gamma")])),
                 ]).unwrap();
                 writer.write(&batch).await.unwrap();
-                writer.finish().await.unwrap().unwrap();
+                let summary = writer.finish().await.unwrap().unwrap();
+                let (stage, staged_facts) = writer.into_completed_local_file()
+                    .unwrap_or_else(|_| panic!("Official completed owner cannot be transferred"));
                 let mut bytes = Vec::new();
-                writer.closed_stage().unwrap().transfer_into(&mut bytes, &mut [0; 257]).unwrap();
+                stage.transfer_into(&mut bytes, &mut [0; 257]).unwrap();
                 let data_sha256: [u8; 32] = Sha256::digest(&bytes).into();
+                assert_eq!(summary.num_rows, staged_facts.summary.num_rows);
+                assert_eq!(summary.size_bytes, bytes.len() as u64);
+                assert_eq!(staged_facts.content_sha256, data_sha256);
+                {
+                    use std::io::Read;
+                    let mut retained_input = stage.open_completed_input().unwrap();
+                    let mut window = [0; 257];
+                    let mut digest = Sha256::new();
+                    loop {
+                        let count = retained_input.read(&mut window).unwrap();
+                        if count == 0 { break; }
+                        digest.update(&window[..count]);
+                    }
+                    assert_eq!(<[u8; 32]>::from(digest.finalize()), data_sha256);
+                }
                 let name = format!("attempt-{ordinal}.lance");
                 let data_path = root.clone().join("data").join(name.as_str());
-                let fragment = writer.closed_facts().unwrap()
-                    .fragment_after_readback(&schema, ConcreteFileVersion::V2_0, &name, data_sha256).unwrap();
+                let fragment = staged_facts.fragment_after_readback(&schema, ConcreteFileVersion::V2_0, &name, data_sha256).unwrap();
                 store.put(&data_path, bytes.into()).await.unwrap();
                 let data = crate::exact_object::ExactObject::new(store.clone(),
                     crate::control_metadata::observe(store.as_ref(), &data_path, None).await.unwrap(),
                     64 * 1024).unwrap();
 
-                writer.close_completed_stage().unwrap();
+                stage.close().unwrap();
+                stage.close().unwrap(); // Same terminal owner can retry successful local cleanup.
                 data_files.push((data, data_sha256));
                 fragments.push(fragment);
             }

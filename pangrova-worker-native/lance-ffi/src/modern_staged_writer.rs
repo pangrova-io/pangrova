@@ -512,6 +512,20 @@ impl ModernStagedWriter {
         })
     }
 
+    /// Move an actually closed nonempty encoder's two retained components
+    /// into the original private ordinary file owner. The finished encoder,
+    /// duplicate schema and metrics can then drop immediately. Any other
+    /// state returns the exact untouched owner, never losing its cleanup.
+    #[cfg(feature = "official-candidate")]
+    pub(crate) fn into_completed_local_file(self)
+        -> std::result::Result<(FileStage, StagedFileFacts), Box<Self>> {
+        match self {
+            Self { writer: None, state: StageState::Closed(Some(_)), stage,
+                facts: Some(facts), .. } => Ok((stage, facts)),
+            owner => Err(Box::new(owner)),
+        }
+    }
+
     pub(crate) fn closed_stage(&self) -> Result<&FileStage> {
         if matches!(self.state, StageState::Closed(Some(_))) {
             Ok(&self.stage)

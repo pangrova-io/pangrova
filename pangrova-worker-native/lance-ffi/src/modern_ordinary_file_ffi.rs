@@ -20,7 +20,8 @@ use crate::{
     canonical::pangrova::protocol::v2::{checksum, exact_object_revision_ref::Provider,
         ExactObjectRevisionRef, LanceWriteBinding, LanceWriteOperation},
     modern_read_ffi::{ffi, runtime},
-    modern_staged_writer::ModernStagedWriter,
+    modern_staged_writer::{ModernStagedWriter, StagedFileFacts},
+    physical_stage::FileStage,
     modern_storage_ffi::{into_c_buffer, LanceCBuffer},
     physical_schema::{import_native_rows, take_native_array},
     write_identity::{parse_required_string, parse_task_attempt},
@@ -76,7 +77,8 @@ pub(crate) struct LanceCOrdinaryVerifiedData {
 }
 
 struct ClosedOrdinaryFile {
-    writer: ModernStagedWriter,
+    stage: FileStage,
+    staged_facts: StagedFileFacts,
     reader: Option<File>,
     facts: LanceCOrdinaryFileFacts,
 }
@@ -143,7 +145,14 @@ impl LanceCOrdinaryFileStage {
                 columnar_conversion_copied_bytes: writer.conversion_copied_bytes(),
             };
             let writer = self.writer.take().ok_or("Missing original closed file owner")?;
-            self.closed.push(ClosedOrdinaryFile { writer, reader: Some(reader), facts });
+            let (stage, staged_facts) = match writer.into_completed_local_file() {
+                Ok(closed) => closed,
+                Err(owner) => {
+                    self.writer = Some(*owner);
+                    return Err("Ordinary closed stage lost its terminal owner".into());
+                }
+            };
+            self.closed.push(ClosedOrdinaryFile { stage, staged_facts, reader: Some(reader), facts });
         } else {
             if writer.metrics().rows != 0 { return Err("Ordinary empty encoder has observed rows".into()); }
             writer.close_completed_stage().map_err(|error| error.to_string())?;
@@ -439,8 +448,7 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_file_prepare_transaction(
             let observed: [u8; 32] = unsafe { std::slice::from_raw_parts(receipt.observed_sha256, 32) }
                 .try_into().map_err(|_| "Expected original independent SHA-256")?;
             let name = actual_uri.rsplit('/').next().ok_or("Missing original allocated filename")?;
-            let fragment = sealed.writer.closed_facts().map_err(|error| error.to_string())?
-                .fragment_after_readback(&stage.schema, ConcreteFileVersion::V2_0, name, observed)
+            let fragment = sealed.staged_facts.fragment_after_readback(&stage.schema, ConcreteFileVersion::V2_0, name, observed)
                 .map_err(|error| error.to_string())?;
             fragments.push(fragment);
         }
@@ -538,7 +546,7 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_file_close(stage: *mut LanceC
         // Never drop an outstanding owner merely because one file closed.
         for file in &mut owner.closed {
             file.reader = None;
-            file.writer.close_completed_stage().map_err(|error| error.to_string())?;
+            file.stage.close()?;
         }
         drop(unsafe { Box::from_raw(stage) });
         Ok(0)
