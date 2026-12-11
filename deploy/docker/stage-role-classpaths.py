@@ -440,8 +440,16 @@ public class ReleaseIsolatedLanceProbe {
 
 
 PAIMON_MODULE = Path("pangrova-connector/pangrova-connector-paimon")
-# Published core/common and codegen-loader POMs resolve these thin SDK modules.
-PAIMON_RUNTIME_MODULES = ("core", "common", "api", "format", "arrow", "codegen-loader", "codegen")
+# The official codegen-loader POM embeds the optional codegen dependency
+# under paimon-codegen/; it is not a separate thin-runtime artifact.
+PAIMON_RUNTIME_MODULES = ("core", "common", "api", "format", "arrow", "codegen-loader")
+PAIMON_CODEGEN_CLASSES = (
+    "org/apache/paimon/codegen/CodeGenLoader.class",
+    "paimon-codegen/org/apache/paimon/codegen/CodeGeneratorImpl.class",
+    "paimon-codegen/org/apache/paimon/codegen/ComparatorCodeGenerator.class",
+    "paimon-codegen/org/apache/paimon/codegen/ProjectionCodeGenerator.class",
+    "paimon-codegen/org/apache/paimon/codegen/EqualiserCodeGenerator.class",
+)
 ICEBERG_MODULE = Path("pangrova-connector/pangrova-connector-iceberg")
 ISOLATED_CATALOG_PROBE = """import java.nio.file.Path;
 import java.util.ArrayList;
@@ -525,7 +533,49 @@ public class ReleaseIsolatedCatalogProbe {
         }
     }
 
-    private static void verifyPrivatePaimonService(ConnectorPluginInventory inventory, ClassLoader owner) {
+    private static void verifyPaimonCodegen(ClassLoader plugin, Candidate candidate) {
+        // Exercise the official embedded code generator through its own loader.
+        // The host has no Paimon SDK classes and this shared probe admits no write capability.
+        try {
+            var codegenLoader = plugin.loadClass("org.apache.paimon.codegen.CodeGenLoader");
+            Path origin = Path.of(codegenLoader.getProtectionDomain().getCodeSource().getLocation().toURI())
+                    .toRealPath();
+            require(origin.getParent().equals(candidate.artifact().getParent())
+                            && origin.getFileName().toString().equals(
+                                "paimon-codegen-loader-" + candidate.sdkVersion() + ".jar"),
+                    "Paimon embedded code generation did not use its pinned private SDK loader");
+            var generator = codegenLoader.getMethod("getCodeGenerator").invoke(null);
+            require(generator.getClass().getName().equals("org.apache.paimon.codegen.CodeGeneratorImpl"),
+                    "Paimon SDK embedded code generator did not initialize");
+            var dataType = plugin.loadClass("org.apache.paimon.types.DataType");
+            var dataTypes = plugin.loadClass("org.apache.paimon.types.DataTypes");
+            var rowTypeClass = plugin.loadClass("org.apache.paimon.types.RowType");
+            var types = java.lang.reflect.Array.newInstance(dataType, 2);
+            var integer = dataTypes.getMethod("INT").invoke(null);
+            java.lang.reflect.Array.set(types, 0, integer);
+            java.lang.reflect.Array.set(types, 1, integer);
+            var rowType = rowTypeClass.getMethod("of", types.getClass()).invoke(null, types);
+            var generatorType = plugin.loadClass("org.apache.paimon.codegen.CodeGenerator");
+            var generated = generatorType.getMethod("generateProjection", rowTypeClass, int[].class)
+                    .invoke(generator, rowType, new int[] {1, 0});
+            var projection = plugin.loadClass("org.apache.paimon.codegen.GeneratedClass")
+                    .getMethod("newInstance", ClassLoader.class).invoke(generated, plugin);
+            var genericRow = plugin.loadClass("org.apache.paimon.data.GenericRow");
+            var row = genericRow.getMethod("of", Object[].class).invoke(null, (Object) new Object[] {11, 22});
+            var internalRow = plugin.loadClass("org.apache.paimon.data.InternalRow");
+            var projected = plugin.loadClass("org.apache.paimon.codegen.Projection")
+                    .getMethod("apply", internalRow).invoke(projection, row);
+            require(internalRow.getMethod("getInt", int.class).invoke(projected, 0).equals(22)
+                            && internalRow.getMethod("getInt", int.class).invoke(projected, 1).equals(11),
+                    "Official Paimon generated projection returned different values");
+            System.out.println("Private Paimon embedded SDK generated projection verified");
+        } catch (ReflectiveOperationException | java.net.URISyntaxException | java.io.IOException failure) {
+            throw new IllegalStateException("Unable to execute the pinned private Paimon code generator", failure);
+        }
+    }
+
+    private static void verifyPrivatePaimonService(ConnectorPluginInventory inventory, ClassLoader owner,
+            Candidate candidate) {
         // This exact artifact-scoped internal service's schema-only SDK call
         // grants no publication or task admission authority.
         try (var service = inventory.acquireService("paimon", PaimonCatalogFormat.class).orElseThrow()) {
@@ -541,6 +591,7 @@ public class ReleaseIsolatedCatalogProbe {
                 var initial = format.initialSchema(DEFINITION, "s3://release-probe/warehouse/events");
                 require(initial.objectUri().endsWith("/schema/schema-0") && initial.wire().length > 0,
                         "Actual Paimon SDK did not return an initial schema");
+                verifyPaimonCodegen(plugin, candidate);
                 return null;
             });
         }
@@ -736,6 +787,12 @@ public class ReleaseIsolatedCatalogProbe {
             } catch (ClassNotFoundException expected) {
                 // Only each actual installed artifact supplies its own factory.
             }
+            try {
+                host.loadClass(format.sdk);
+                throw new IllegalStateException(format + " SDK still has an owner in the candidate host");
+            } catch (ClassNotFoundException expected) {
+                // The exact official SDK cohort is private to the selected plugin.
+            }
             candidates.add(candidate);
         }
         var previousRole = new HashMap<Format, ClassLoader>();
@@ -764,7 +821,7 @@ public class ReleaseIsolatedCatalogProbe {
                         require(owner != previousRole.put(format, owner) && !owners.contains(owner),
                                 "Roles or co-resident formats reused a connector loader");
                         owners.add(owner);
-                        if (format == Format.PAIMON) verifyPrivatePaimonService(inventory, owner);
+                        if (format == Format.PAIMON) verifyPrivatePaimonService(inventory, owner, candidate);
                         require(connector.getOutputHandleCodec().codecVersion() > 0
                                         && connector.getSplitManager() != null,
                                 format + " did not initialize its runtime SPI");
@@ -829,13 +886,57 @@ def connector_runtime_closure(project, module, provider):
     return closure
 
 
-def connector_role_host(role, role_dir, applications):
+def require_thin_paimon_sdk(closure, version):
+    artifacts = catalog_sdk_artifacts("paimon", closure)
+    required = {f"paimon-{module}-{version}.jar" for module in PAIMON_RUNTIME_MODULES}
+    sdk_modules = {name for name in artifacts if not name.startswith("paimon-shade-")}
+    if (not required <= sdk_modules
+            or f"paimon-codegen-{version}.jar" in sdk_modules
+            or any(name.startswith("paimon-bundle-") or not name.endswith(f"-{version}.jar")
+                   for name in sdk_modules)):
+        raise ValueError("Isolated Paimon requires the pinned thin SDK runtime without bundled fallback")
+    with ZipFile(artifacts[f"paimon-codegen-loader-{version}.jar"]) as loader:
+        for prefix, module in (("", "paimon-codegen-loader"), ("paimon-codegen/", "paimon-codegen")):
+            metadata = f"{prefix}META-INF/maven/org.apache.paimon/{module}/pom.properties"
+            try:
+                fields = dict(line.split("=", 1) for line in loader.read(metadata).decode("utf-8").splitlines()
+                              if line and not line.startswith("#"))
+            except (KeyError, ValueError) as failure:
+                raise ValueError(f"Missing official Paimon codegen metadata for {module}") from failure
+            if fields.get("groupId") != "org.apache.paimon" or fields.get("artifactId") != module \
+                    or fields.get("version") != version:
+                raise ValueError(f"Paimon embedded codegen identity differs: {module}")
+        if any(name not in loader.namelist() or not loader.getinfo(name).file_size for name in PAIMON_CODEGEN_CLASSES):
+            raise ValueError("Official Paimon codegen-loader does not contain the embedded SDK classes")
+
+
+def catalog_sdk_artifacts(provider, closure):
+    """Select only the format SDK's actual independently resolved artifact cohort.
+
+    The pinned Iceberg / thin Paimon checks validate those artifact names before
+    selection. Other dependencies, including the OSS SDK shared by the filesystem,
+    Arrow, Hadoop and AWS libraries, are not owned exclusively by a table format.
+    """
+    return {artifact.name: artifact for artifact in closure if artifact.name.startswith(f"{provider}-")}
+
+
+def connector_role_host(role, role_dir, applications, sdk_owners=()):
     names = (role_dir / "classpath.list").read_text().splitlines()
     excluded = set()
     for application, provider in applications:
         if application.name not in names or not filecmp.cmp(application, role_dir / application.name, shallow=False):
             raise ValueError(f"{provider} plugin module differs from the staged {role} artifact")
         excluded.add(application.name)
+    # Host copies may only be dropped when that exact resolved SDK artifact is
+    # also present in the private closure. An unexpected host version cannot be
+    # silently removed or borrowed by a plugin.
+    for provider, artifacts in sdk_owners:
+        for name in names:
+            if name.startswith(f"{provider}-"):
+                artifact = artifacts.get(name)
+                if artifact is None or not filecmp.cmp(artifact, role_dir / name, shallow=False):
+                    raise ValueError(f"{provider} SDK differs from the staged {role} artifact: {name}")
+                excluded.add(name)
     return [name for name in names if name not in excluded]
 
 
@@ -895,11 +996,7 @@ def qualify_catalog_roles(project, library, modules, install=False):
         if not version or f"{provider}-core-{version}.jar" not in names:
             raise ValueError(f"Missing pinned {provider} core in independently resolved plugin runtime")
         if provider == "paimon":
-            required = {f"paimon-{module}-{version}.jar" for module in PAIMON_RUNTIME_MODULES}
-            sdk_modules = {name for name in names if name.startswith("paimon-") and not name.startswith("paimon-shade-")}
-            if not required <= sdk_modules or any(name.startswith("paimon-bundle-")
-                    or not name.endswith(f"-{version}.jar") for name in sdk_modules):
-                raise ValueError("Isolated Paimon requires the pinned thin SDK runtime without bundled fallback")
+            require_thin_paimon_sdk(closure, version)
         release = IcebergRelease(project) if provider == "iceberg" else None
         if release is not None:
             # The private Iceberg closure must itself satisfy the official release
@@ -907,13 +1004,14 @@ def qualify_catalog_roles(project, library, modules, install=False):
             release.require_runtime("isolated Iceberg", names)
         candidates.append((provider, version, closure, release))
     applications = [(closure[0], provider.capitalize()) for provider, _, closure, _ in candidates]
+    sdk_owners = [(provider, catalog_sdk_artifacts(provider, closure)) for provider, _, closure, _ in candidates]
     with tempfile.TemporaryDirectory(prefix="pangrova-catalog-plugin-candidate-") as work:
         warehouse = Path(work) / "warehouse"
         for provider, _, _, _ in candidates:
             (warehouse / provider).mkdir(parents=True)
         for role in ("coordinator", "worker", "standalone"):
             role_dir = (library / role).resolve()
-            host = connector_role_host(role, role_dir, applications)
+            host = connector_role_host(role, role_dir, applications, sdk_owners)
             root = role_dir / "plugins" if install else Path(work) / role
             arguments = [str(warehouse), str(role == "coordinator").lower(), str(len(candidates))]
             for provider, version, closure, release in candidates:
@@ -923,7 +1021,7 @@ def qualify_catalog_roles(project, library, modules, install=False):
                         release.verify(f"isolated Iceberg {role}", artifact.parent / dependency.name)
                 arguments.extend([provider, str(artifact), version])
             if install:
-                host = install_connector_role_inventory(role_dir, host, applications)
+                host = install_connector_role_inventory(role_dir, host, applications, sdk_owners)
             probe_isolated_connector(role_dir, host, root, "ReleaseIsolatedCatalogProbe", ISOLATED_CATALOG_PROBE,
                                      (*arguments, *CONNECTOR_ROLES[role]))
 
@@ -963,10 +1061,15 @@ def verify_installed_isolated_roles(project, library, selected):
     catalog_names = tuple(name for name in selected if name != "lance")
     properties = ET.parse(project / "pom.xml").getroot().find("{*}properties") if catalog_names else None
     applications = {}
+    sdk_owners = {}
     for name in selected:
         closure = connector_runtime_closure(project, modules[name], name.capitalize())
         version = properties.findtext(f"{{*}}{name}.version") if name in catalog_names else None
         applications[name] = (closure[0], version)
+        if name in catalog_names:
+            if name == "paimon":
+                require_thin_paimon_sdk(closure, version)
+            sdk_owners[name] = catalog_sdk_artifacts(name, closure)
     with tempfile.TemporaryDirectory(prefix="pangrova-installed-role-replay-") as work:
         warehouse = Path(work) / "warehouse"
         for name in catalog_names:
@@ -981,6 +1084,13 @@ def verify_installed_isolated_roles(project, library, selected):
                 if application.name in names or not filecmp.cmp(application, installed, shallow=False):
                     raise ValueError(f"Installed {name} provider differs from the selected {role} layout")
                 artifacts[name] = installed
+                if name in sdk_owners:
+                    if any(entry.startswith(f"{name}-") for entry in names) or any(
+                            child.name.startswith(f"{name}-") for child in role_dir.glob("*.jar")):
+                        raise ValueError(f"Installed {name} SDK still has a host owner in {role}")
+                    for sdk_name, artifact in sdk_owners[name].items():
+                        if not filecmp.cmp(artifact, root / name / sdk_name, shallow=False):
+                            raise ValueError(f"Installed {name} SDK differs from the selected {role} layout: {sdk_name}")
             if catalog_names:
                 arguments = [str(warehouse), str(role == "coordinator").lower(), str(len(catalog_names))]
                 for name in catalog_names:
@@ -991,14 +1101,20 @@ def verify_installed_isolated_roles(project, library, selected):
                 probe_isolated_lance(role, role_dir, names, root, artifacts["lance"])
 
 
-def install_connector_role_inventory(role_dir, names, applications):
+def install_connector_role_inventory(role_dir, names, applications, sdk_owners=()):
     """Stage the exact launcher manifest while keeping the flat regression inventory untouched."""
     manifest = role_dir / "classpath.list"
+    original = manifest.read_text().splitlines()
+    excluded = [name for name in original if name not in names]
+    allowed = {artifact.name for artifact, _ in applications}
+    allowed.update(name for _, artifacts in sdk_owners for name in artifacts)
+    if not set(excluded) <= allowed:
+        raise ValueError("Isolated role installation would remove a shared or unrelated artifact")
     replacement = role_dir / "classpath.list.next"
     replacement.write_text("\n".join(names) + "\n")
     replacement.replace(manifest)
-    for application, _ in applications:
-        (role_dir / application.name).unlink()
+    for name in excluded:
+        (role_dir / name).unlink()
     return manifest.read_text().splitlines()
 
 

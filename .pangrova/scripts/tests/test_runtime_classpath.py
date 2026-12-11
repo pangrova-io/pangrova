@@ -245,8 +245,22 @@ class RuntimeClasspathTest(unittest.TestCase):
         paimon_sdks = []
         for module in stage.PAIMON_RUNTIME_MODULES:
             sdk = self.home / f"paimon-{module}-2.1.1.jar"
-            sdk.write_bytes(f"resolved Paimon {module} dependency".encode())
+            if module == "codegen-loader":
+                # Packaging fixture mirrors the official SDK's embedded layout;
+                # the real release probe separately executes the actual generated projection.
+                with ZipFile(sdk, "w") as jar:
+                    for prefix, component in (("", "paimon-codegen-loader"),
+                                              ("paimon-codegen/", "paimon-codegen")):
+                        jar.writestr(f"{prefix}META-INF/maven/org.apache.paimon/{component}/pom.properties",
+                                     f"groupId=org.apache.paimon\nartifactId={component}\nversion=2.1.1\n")
+                    for name in stage.PAIMON_CODEGEN_CLASSES:
+                        jar.writestr(name, b"fixture class entry")
+            else:
+                sdk.write_bytes(f"resolved Paimon {module} dependency".encode())
             paimon_sdks.append(sdk)
+        paimon_shade = self.home / "paimon-shade-guava-0.8.0.jar"
+        paimon_shade.write_bytes(b"resolved Paimon private shaded dependency")
+        paimon_sdks.append(paimon_shade)
         iceberg_sdks = []
         lock_entries = []
         for module in stage.ICEBERG_RUNTIME_MODULES:
@@ -281,32 +295,48 @@ class RuntimeClasspathTest(unittest.TestCase):
                 else:
                     library = self.home / "lib" / "-".join(selected)
                 manifests = {}
+                expected_hosts = {}
+                shared = self.home / "shared-filesystem.jar"
+                shared.write_bytes(b"actual role shared dependency")
                 for role in stage.CONNECTOR_ROLES:
                     directory = library / role
                     directory.mkdir(parents=True)
                     (directory / f"{role}.jar").write_bytes(role.encode())
                     names = [f"{role}.jar"]
-                    for provider in selected:
-                        application, _, _ = candidates[provider]
-                        (directory / application.name).write_bytes(application.read_bytes())
-                        if installed:
-                            (library / application.name).write_bytes(application.read_bytes())
-                        names.append(application.name)
+                    retained = list(names)
+                    for dependency in (shared, oss):
+                        (directory / dependency.name).write_bytes(dependency.read_bytes())
+                        names.append(dependency.name)
+                        retained.append(dependency.name)
+                    for provider, (application, _, dependencies) in candidates.items():
+                        private = [application, *[dependency for dependency in dependencies
+                                                if dependency.name.startswith(f"{provider}-")]]
+                        for dependency in private:
+                            (directory / dependency.name).write_bytes(dependency.read_bytes())
+                            if installed:
+                                (library / dependency.name).write_bytes(dependency.read_bytes())
+                            names.append(dependency.name)
+                            if provider not in selected:
+                                retained.append(dependency.name)
+                    expected_hosts[role] = retained
                     manifests[role] = "\n".join(names) + "\n"
                     (directory / "classpath.list").write_text(manifests[role])
 
                 evidence = []
 
                 def probe(role_dir, names, root, class_name, source, arguments):
-                    self.assertEqual(names, [f"{role_dir.name}.jar"])
+                    self.assertEqual(names, expected_hosts[role_dir.name])
                     if installed:
                         self.assertEqual(root, role_dir / "plugins")
-                        self.assertEqual((role_dir / "classpath.list").read_text(), f"{role_dir.name}.jar\n")
+                        self.assertEqual((role_dir / "classpath.list").read_text().splitlines(),
+                                         expected_hosts[role_dir.name])
                     self.assertEqual(class_name, "ReleaseIsolatedCatalogProbe")
                     self.assertIn("metadata.createTable(session, DEFINITION)", source)
                     self.assertIn("metadata.getTableMetadata(session, handle)", source)
                     self.assertIn("inventory.acquireService", source)
                     self.assertIn("requireIndependentDependencies", source)
+                    self.assertIn("host.loadClass(format.sdk)", source)
+                    self.assertIn("generateProjection", source)
                     self.assertIn("active.get(remaining).reopen()", source)
                     self.assertTrue(Path(arguments[0]).is_dir())
                     self.assertEqual(int(arguments[2]), len(selected))
@@ -337,21 +367,25 @@ class RuntimeClasspathTest(unittest.TestCase):
                     self.assertFalse(Path(evidence[0][1][0]).exists())
                 for role, manifest in manifests.items():
                     role_dir = library / role
-                    self.assertEqual((role_dir / "classpath.list").read_text(),
-                                     f"{role}.jar\n" if installed else manifest)
-                    for provider in selected:
-                        application, _, _ = candidates[provider]
-                        if installed:
-                            self.assertFalse((role_dir / application.name).exists())
-                            self.assertEqual((role_dir / "plugins" / provider / application.name).read_bytes(),
-                                             application.read_bytes())
-                            self.assertEqual((library / application.name).read_bytes(), application.read_bytes())
-                        else:
-                            self.assertEqual((role_dir / application.name).read_bytes(), application.read_bytes())
+                    self.assertEqual((role_dir / "classpath.list").read_text().splitlines(),
+                                     expected_hosts[role] if installed else manifest.splitlines())
+                    for provider, (application, _, dependencies) in candidates.items():
+                        for dependency in [application, *[item for item in dependencies
+                                                          if item.name.startswith(f"{provider}-")]]:
+                            if installed and provider in selected:
+                                self.assertFalse((role_dir / dependency.name).exists())
+                                self.assertEqual((role_dir / "plugins" / provider / dependency.name).read_bytes(),
+                                                 dependency.read_bytes())
+                                self.assertEqual((library / dependency.name).read_bytes(), dependency.read_bytes())
+                            else:
+                                self.assertEqual((role_dir / dependency.name).read_bytes(), dependency.read_bytes())
+                    for dependency in (shared, oss):
+                        self.assertEqual((role_dir / dependency.name).read_bytes(), dependency.read_bytes())
                     if installed:
                         result = self.resolve(role, library.parent)
                         self.assertEqual(result.returncode, 0, result.stderr)
-                        self.assertEqual(result.stdout.strip(), str(role_dir / f"{role}.jar"))
+                        self.assertEqual(result.stdout.strip().split(":"), [
+                            str(role_dir / name) for name in expected_hosts[role]])
 
     def test_selected_catalog_and_lance_install_replays_final_co_resident_roles(self):
         spec = importlib.util.spec_from_file_location("stage", ROOT / "deploy/docker/stage-role-classpaths.py")
