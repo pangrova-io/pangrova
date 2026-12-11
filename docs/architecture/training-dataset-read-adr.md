@@ -416,6 +416,13 @@ example, a full page ending at position 17 resumes on the same file with
 Preparing a page does not dispatch it or persist progress. No public snapshot
 checkpoint or row order is promised.
 
+For ordinary scans in a Native stage with qualified table names, each incoming
+split is assigned by its complete source ID. Two catalogs may both have an
+`events` table without sharing their scans. Repeated ordinary reads of the same
+source each get their own occurrence of its assigned splits; scan-specific
+overrides keep their own assignments. This routing rule does not grant an
+independent physical paging cursor for multi-source queries.
+
 Ordinary retained Lance snapshot stages derive each selected partition's
 physical projection from its own final named ReadRel, not the overall query
 output schema. A bounded stage-local qualified-source map covers existing

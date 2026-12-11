@@ -5,6 +5,7 @@
 #include "CanonicalTestPlan.h"
 #include "velox/expression/FunctionRegistrySnapshot.h"
 
+#include <algorithm>
 #include <atomic>
 #include <thread>
 #include <unordered_map>
@@ -321,6 +322,56 @@ class LanceFilterExecutionTest : public LanceDatasetTestFixture {
     EXPECT_NE(std::string(error).find("after scanning starts"), std::string::npos);
   }
 };
+
+TEST_F(LanceFilterExecutionTest, SameNamedTablesInTwoCatalogsReceiveOnlyTheirOriginalPartitions) {
+  // Use one immutable two-fragment dataset. The source vector assigns one
+  // fragment to each table, so routing by the short name duplicates real rows.
+  auto config = copyTaskConfig(writeBitmapDataset());
+  ASSERT_EQ(config.splits.size(), 2);
+  config.splits[0].table_name = "west.raw.events";
+  config.splits[1].table_name = "east.raw.events";
+  auto plan = filterPlan(ROW({"id", "flag"}, {BIGINT(), BOOLEAN()}),
+      predicate(0, field(0), integer(0)), {"gt"});
+  auto* root = plan.mutable_relations(0)->mutable_root();
+  const auto original = root->input();
+  auto* set = root->mutable_input()->mutable_set();
+  set->set_op(substrait::SetRel::SET_OP_UNION_ALL);
+  for (const auto* catalog : {"west", "east"}) {
+    auto* branch = set->add_inputs();
+    *branch = original;
+    auto* named = branch->mutable_filter()->mutable_input()->mutable_read()->mutable_named_table();
+    named->clear_names();
+    named->add_names(catalog);
+    named->add_names("raw");
+    named->add_names("events");
+  }
+  // The west input owns IDs 1..16. Its filter removes all of them.
+  *set->mutable_inputs(0)->mutable_filter()->mutable_condition() = predicate(0, field(0), integer(16));
+  const auto bytes = pangrova::test::canonicalTestPlan(plan).SerializeAsString();
+  config.substrait_plan.assign(bytes.begin(), bytes.end());
+  pangrova::executor::TaskExecutor executor(config);
+  executor.start();
+  std::vector<int64_t> actual;
+  bool eof = false;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+  while (!eof && std::chrono::steady_clock::now() < deadline) {
+    RowVectorPtr batch;
+    const auto rc = executor.getNextBatch(batch);
+    ASSERT_NE(rc, pangrova::executor::kError) << executor.errorMessage();
+    if (rc == pangrova::executor::kDataAvailable) {
+      ASSERT_NE(batch, nullptr);
+      DecodedVector ids(*batch->childAt(0));
+      for (vector_size_t i = 0; i < batch->size(); ++i) actual.push_back(ids.valueAt<int64_t>(i));
+    } else {
+      eof = rc == pangrova::executor::kEof;
+    }
+  }
+  executor.release();
+  ASSERT_TRUE(eof);
+  std::sort(actual.begin(), actual.end());
+  ASSERT_EQ(actual.size(), 16);
+  for (int64_t i = 0; i < 16; ++i) EXPECT_EQ(actual[i], i + 17);
+}
 
 TEST_F(LanceFilterExecutionTest, ActualCopiesReachTaskReportAcrossSplitsAndRelease) {
   const auto path = writeBitmapDataset();

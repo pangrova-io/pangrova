@@ -21,6 +21,7 @@
 #include "engine/shuffle/SerializedShuffleQueue.h"
 #include "engine/shuffle/ShuffleBatchSerializer.h"
 
+#include "engine/velox/runner/QualifiedScanRoutes.h"
 #include "engine/velox/runner/TaskStatsEncoding.h"
 #include "engine/result/FlightResultServer.h"
 #include "engine/result/ResultPayloadProducer.h"
@@ -879,10 +880,10 @@ void VeloxTaskRunner::start(const std::vector<split::SplitConfig>& splits) {
         "Retrieval split override references an unknown scan node");
   }
 
-  // Route splits to scan nodes by matching split table name to scan node
-  // table name.  Supports both exact match and suffix match (the split may
-  // carry "schema.table" while the scan node only has "table").
-  // If no match is found, broadcast to all leaf nodes as fallback.
+  QualifiedScanRoutes routes;
+  for (const auto& leaf : splitLeafNodes) {
+    routes.add(leaf.tableName, leaf.nodeId, overridden_nodes.contains(leaf.nodeId));
+  }
   for (const auto& splitConfig : splits) {
     if (splitConfig.selected_lance) continue;  // Exact original occurrence above.
     bool index_evaluated = false;
@@ -898,6 +899,14 @@ void VeloxTaskRunner::start(const std::vector<split::SplitConfig>& splits) {
     auto connectorSplit = std::make_shared<PangrovaConnectorSplit>(
         PangrovaVeloxConnector::kConnectorId, splitConfig);
 
+    if (routes.qualified()) {
+      for (const auto& node : routes.occurrences(splitConfig.table_name)) {
+        velox_task_->addSplit(node, facebook::velox::exec::Split(connectorSplit));
+      }
+      continue;
+    }
+
+    // This path is only for plans containing no qualified scan identifiers.
     bool routed = false;
     if (!splitConfig.table_name.empty()) {
       for (const auto& leaf : splitLeafNodes) {

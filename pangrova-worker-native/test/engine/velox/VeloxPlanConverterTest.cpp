@@ -161,6 +161,7 @@ TEST_F(VeloxPlanConverterTest, DistinctReadEmitNarrowsTheAssignedScanAndKeepsBas
   expectLogicalOutputField(converter, output, 1, "id");
   auto handle = std::dynamic_pointer_cast<const PangrovaTableHandle>(scan->tableHandle());
   ASSERT_NE(handle, nullptr);
+  EXPECT_EQ(handle->name(), "catalog.schema.orders");
   EXPECT_EQ(handle->scanSchema()->names(),
       (std::vector<std::string>{"order_id", "customer_id", "status"}));
 }

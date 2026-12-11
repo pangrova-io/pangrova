@@ -257,7 +257,14 @@ std::shared_ptr<const core::PlanNode> VeloxPlanConverter::namedTableScan(
   }
   std::string tableName = "default_table";
   if (read.has_named_table() && read.named_table().names_size() > 0) {
-    tableName = read.named_table().names(read.named_table().names_size() - 1);
+    // The TaskRequest source_id is the complete named table, not its final component.
+    // Preserve it through ordinary scans and the distinct-field emit fast path.
+    const auto& names = read.named_table().names();
+    tableName = names.Get(0);
+    for (int i = 1; i < names.size(); ++i) {
+      tableName += ".";
+      tableName += names.Get(i);
+    }
   }
   const auto scanId = nextNodeId();
   auto handle = std::make_shared<const PangrovaTableHandle>(
