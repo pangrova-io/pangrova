@@ -105,10 +105,9 @@ final class PaimonFixedPrimaryKeyCompaction {
      * outputs remain outside this first cohort. The caller owns all I/O limits.
      */
     static Verified verify(FileStoreTable table, Snapshot parent, BinaryRow partition, int bucket,
-            PaimonManifestClosure.Budget manifestBudget, CommitMessage message, IOManager io, long maxRowBytes,
-            Runnable checkpoint) throws IOException {
-        var selected = PaimonManifestClosure.inspectFixedPrimaryKeySelection(
-                table, parent, table.fileIO(), manifestBudget, checkpoint);
+            PaimonManifestClosure.FixedPrimaryKeySelection selected, CommitMessage message,
+            IOManager io, long maxRowBytes, Runnable checkpoint) throws IOException {
+        selected.requireOriginal(table, parent);
         var expected = selected.completeBucket(bucket);
         if (!supports(table) || parent.schemaId() != table.schema().id() || parent.version() != 3
                 || partition.getFieldCount() != 0 || bucket < 0 || bucket >= table.coreOptions().bucket()

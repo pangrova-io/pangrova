@@ -2,6 +2,7 @@ package org.pangrova.connector.paimon;
 
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.io.DataFilePathFactory;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.manifest.FileKind;
@@ -66,6 +67,27 @@ final class PaimonCompactionStageMessage {
         var verified = inspect(table, parent, expected, message);
         byte[] wire = PaimonCommitMessageCodec.encode(message);
         return new Encoded(wire, Sha256Digests.sha256Hex(wire), verified.removed(), verified.produced());
+    }
+
+    /** Private fixed-key effect: physical inputs/outputs and actual SDK logical merge proof are distinct. */
+    static Encoded encodeFixedPrimaryKey(FileStoreTable table, Snapshot parent,
+            PaimonManifestClosure.FixedPrimaryKeySelection selected, int bucket, CommitMessage message,
+            IOManager spill, long maxRowBytes, Runnable checkpoint) throws IOException {
+        var verified = PaimonFixedPrimaryKeyCompaction.verify(table, parent, BinaryRow.EMPTY_ROW, bucket,
+                selected, message, spill, maxRowBytes, checkpoint);
+        int total = table.coreOptions().bucket();
+        var removed = new ArrayList<PaimonManifestClosure.DataFile>();
+        var produced = new ArrayList<PaimonManifestClosure.DataFile>();
+        for (var file : verified.before()) {
+            checkpoint.run();
+            removed.add(PaimonCompactionMaintenance.buildDataFile(table, BinaryRow.EMPTY_ROW, bucket, total, file));
+        }
+        for (var file : verified.after()) {
+            checkpoint.run();
+            produced.add(PaimonCompactionMaintenance.buildDataFile(table, BinaryRow.EMPTY_ROW, bucket, total, file));
+        }
+        byte[] wire = PaimonCommitMessageCodec.encode(message);
+        return new Encoded(wire, Sha256Digests.sha256Hex(wire), removed, produced);
     }
 
     /** Revalidates the original Worker receipt and returns the same verified SDK message to its owner. */

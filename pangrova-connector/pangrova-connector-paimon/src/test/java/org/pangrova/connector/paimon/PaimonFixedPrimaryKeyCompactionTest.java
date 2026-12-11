@@ -1,13 +1,10 @@
 package org.pangrova.connector.paimon;
 
-import org.apache.paimon.CoreOptions;
 import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.CatalogFactory;
 import org.apache.paimon.catalog.Identifier;
-import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
-import org.apache.paimon.disk.IOManagerImpl;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.schema.Schema;
@@ -21,6 +18,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
@@ -68,24 +66,21 @@ class PaimonFixedPrimaryKeyCompactionTest {
                     table, parent, reopened, encoded.bytes(), encoded.sha256(), () -> {});
             assertThat(decoded.files().stream().map(DataFileMeta::fileName))
                     .containsExactlyElementsOf(selected.completeBucket(0).stream().map(DataFileMeta::fileName).toList());
-            var compact = table.copy(Map.of(CoreOptions.WRITE_ONLY.key(), "false",
-                    CoreOptions.COMPACTION_FORCE_REWRITE_ALL_FILES.key(), "true"));
             var user = "compact-" + UUID.randomUUID();
-            try (var io = new IOManagerImpl(Files.createDirectory(directory.resolve("spill")).toString());
-                    var writer = compact.newWrite(user);
-                    var commit = table.newCommit(user)) {
-                writer.withIOManager(io);
-                var partition = BinaryRow.EMPTY_ROW;
-                writer.compact(partition, 0, true);
-                var messages = writer.prepareCommit();
-                assertThat(messages).hasSize(1);
-                var proof = PaimonFixedPrimaryKeyCompaction.verify(table, parent, partition, 0, budget,
-                        messages.get(0), io, 1024 * 1024, () -> {});
-                assertThat(proof.rows().count()).isEqualTo(2);
-                assertThat(proof.before().stream().map(DataFileMeta::fileName))
-                        .containsExactlyInAnyOrderElementsOf(decoded.files().stream().map(DataFileMeta::fileName).toList());
-                assertThat(proof.after()).isNotEmpty();
-                commit.commit(messages);
+            var physicalBudget = new PaimonCompactionGroupBudget(64, 16L * 1024 * 1024,
+                    64, 16L * 1024 * 1024);
+            PaimonAppendCompactionStage.Result result;
+            try (var stage = PaimonAppendCompactionStage.fixedPrimaryKey(table, parent, reopened,
+                    encoded.bytes(), encoded.sha256(), user, Files.createDirectory(directory.resolve("spill")),
+                    physicalBudget, 1024 * 1024, () -> {})) {
+                result = stage.execute(() -> {});
+                assertThat(result.message().removed()).hasSize(decoded.files().size());
+                assertThat(result.message().produced()).isNotEmpty();
+                assertThat(result.output().physicalObjects()).isPositive();
+            }
+            // The original stage has joined its owned SDK executor before the separate publication.
+            try (var commit = table.newCommit(user)) {
+                commit.commit(List.of(PaimonCommitMessageCodec.decode(result.message().wire())));
             }
             catalog.invalidateTable(TABLE);
             var current = (FileStoreTable) catalog.getTable(TABLE);
