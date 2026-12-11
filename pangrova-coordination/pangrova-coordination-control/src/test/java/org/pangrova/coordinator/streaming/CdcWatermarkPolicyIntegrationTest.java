@@ -49,6 +49,61 @@ class CdcWatermarkPolicyIntegrationTest extends ContainerTestBase {
     }
 
     @Test
+    void contiguousRangeLatenessDoesNotDependOnReceiptGrouping() throws Exception {
+        verifyContiguousRangeOrder(MigratedPostgres.create());
+    }
+
+    static void verifyContiguousRangeOrder(DataSource db) {
+        var grouped = activeAtFiveSeconds(db);
+        var groupedLate = grouped.commit(INCARNATION, 0, 3, 0, 1,
+                known(0, 1, 2, 100, 100), known(0, 2, 3, 94, 94));
+        var accepted = Map.of(FIRST, 3L, SECOND, 1L);
+        assertThat(grouped.store.acknowledgeCommitted(grouped.stream, groupedLate.commitFingerprint()))
+                .containsExactlyInAnyOrderEntriesOf(accepted);
+        // The grouped transaction never publishes the first range's candidate maximum.
+        assertStatus(grouped, CdcWatermarkState.BLOCKED_LATE, Optional.of(Instant.ofEpochSecond(5)));
+        grouped.journal.acknowledgeNoDeferredWork(groupedLate.commitFingerprint());
+        grouped.journal.purge(groupedLate.queryId());
+        assertThat(grouped.journal.getEntry(groupedLate.queryId())).isEmpty();
+        var replacement = grouped.stream.withReacquisition("grouped-recovery-owner");
+        new JdbcStreamStateStore(db).saveStateIfEpoch(replacement, grouped.stream.epoch());
+        var reopened = new JdbcStreamOffsetStore(db);
+        assertThat(reopened.acknowledgeCommitted(replacement, groupedLate.commitFingerprint()))
+                .containsExactlyInAnyOrderEntriesOf(accepted);
+        assertThat(reopened.watermarkSnapshot(replacement)).hasValueSatisfying(status -> {
+            assertThat(status.state()).isEqualTo(CdcWatermarkState.BLOCKED_LATE);
+            assertThat(status.historicalFrontier()).contains(Instant.ofEpochSecond(5));
+            assertThat(status.currentFrontier()).isEmpty();
+        });
+
+        var separate = activeAtFiveSeconds(db);
+        var high = separate.commit(INCARNATION, 0, 2, 0, 1, known(0, 1, 2, 100, 100));
+        assertThat(separate.store.acknowledgeCommitted(separate.stream, high.commitFingerprint()))
+                .containsExactlyInAnyOrderEntriesOf(Map.of(FIRST, 2L, SECOND, 1L));
+        assertStatus(separate, CdcWatermarkState.ACTIVE, Optional.of(Instant.ofEpochSecond(15)));
+        var late = separate.commit(INCARNATION, 0, 3, 0, 1, known(0, 2, 3, 94, 94));
+        assertThat(separate.store.acknowledgeCommitted(separate.stream, late.commitFingerprint()))
+                .containsExactlyInAnyOrderEntriesOf(accepted);
+        assertStatus(separate, CdcWatermarkState.BLOCKED_LATE, Optional.of(Instant.ofEpochSecond(15)));
+
+        var onBound = activeAtFiveSeconds(db);
+        var inOrder = onBound.commit(INCARNATION, 0, 3, 0, 1,
+                known(0, 1, 2, 100, 100), known(0, 2, 3, 95, 95));
+        assertThat(onBound.store.acknowledgeCommitted(onBound.stream, inOrder.commitFingerprint()))
+                .containsExactlyInAnyOrderEntriesOf(accepted);
+        assertStatus(onBound, CdcWatermarkState.ACTIVE, Optional.of(Instant.ofEpochSecond(15)));
+    }
+
+    private static Fixture activeAtFiveSeconds(DataSource db) {
+        var f = new Fixture(db);
+        var original = f.commit(INCARNATION, 0, 1, 0, 1, known(0, 0, 1, 10, 10), known(1, 0, 1, 20, 20));
+        assertThat(f.store.acknowledgeCommitted(f.stream, original.commitFingerprint()))
+                .containsExactlyInAnyOrderEntriesOf(Map.of(FIRST, 1L, SECOND, 1L));
+        assertStatus(f, CdcWatermarkState.ACTIVE, Optional.of(Instant.ofEpochSecond(5)));
+        return f;
+    }
+
+    @Test
     void enrollmentRequiresCompleteOriginalZeroPositionVector() throws Exception {
         verifyInitialOrigin(MigratedPostgres.create());
     }

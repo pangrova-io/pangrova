@@ -361,8 +361,7 @@ final class JdbcCdcWatermarkProgress {
 
         private void observe(TopicPartitionOffset key, long start, long end, long missing,
                 BigInteger earliest, BigInteger latest) {
-            var prior = previous.get(key);
-            var point = updates.getOrDefault(key, prior);
+            var point = updates.getOrDefault(key, previous.get(key));
             if (point == null) {
                 blocked = CdcWatermarkState.BLOCKED_SOURCE_CHANGED;
                 return;
@@ -378,8 +377,10 @@ final class JdbcCdcWatermarkProgress {
                 blocked = CdcWatermarkState.BLOCKED_UNKNOWN;
                 return;
             }
-            if (earliest != null && ((prior.maximum() != null
-                    && earliest.compareTo(prior.maximum().subtract(delay)) < 0)
+            // Earlier contiguous ranges of this partition have known offset order even
+            // when they share one receipt; extrema do not prove order within a range.
+            if (earliest != null && ((point.maximum() != null
+                    && earliest.compareTo(point.maximum().subtract(delay)) < 0)
                     || (header.frontier() != null && earliest.compareTo(header.frontier()) < 0))) {
                 blocked = CdcWatermarkState.BLOCKED_LATE;
                 return;
