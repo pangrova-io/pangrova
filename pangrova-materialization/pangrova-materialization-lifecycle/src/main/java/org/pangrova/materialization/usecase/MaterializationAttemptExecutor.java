@@ -284,6 +284,12 @@ final class MaterializationAttemptExecutor {
             throw MaterializationException.incrementalUnsupported(compatibility.reason());
         }
         RefreshPlan plan = resolution.strategy().plan(context);
+        // SQL generation belongs to the strategy, but only the connector supplied and verified
+        // the actual held interval, changed partitions, or exact typed key membership.
+        if (plan.kind() != resolution.kind() || !context.changeSets().equals(plan.changeSets())) {
+            throw MaterializationException.requestRejected(
+                    "refresh strategy did not retain the admitted connector change sets");
+        }
         resolution.strategy().verify(plan, proof);
         return plan;
     }

@@ -124,6 +124,7 @@ class MaterializationServiceIncrementalTest {
                     .contains("SELECT * FROM \"lake\".")
                     .contains("UNION ALL SELECT id, name FROM orders");
             assertThat(plan.changeSets()).containsOnlyKeys(ORDERS);
+            assertThat(plan.changeSets().get(ORDERS)).isEqualTo(pins.changeSets().get(0));
         });
         assertThat(pins.changeSets()).singleElement().satisfies(plan -> {
             assertThat(plan.mode()).isEqualTo(ChangeSetMode.APPEND_ONLY);
