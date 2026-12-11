@@ -250,23 +250,33 @@ public final class TrainingDatasetStatementService {
         return createCandidate(statement, session, DatasetCreationMode.MATERIALIZED_QUALIFICATION);
     }
 
-    /** Only the original process-selected history owner may create an immutable history definition. */
-    @org.pangrova.common.api.annotation.Internal
-    public Version createRealtimeHistoryCandidate(CreateTrainingDatasetStatement statement, QuerySession session,
-            RealtimeEventHistoryAuthority.Selection original) {
+    /** Only the original read owner can resolve the actual journal receipt into an immutable history definition. */
+    Version createRealtimeHistoryCandidate(CreateTrainingDatasetStatement statement, QuerySession session,
+            org.pangrova.persistence.query.api.commit.WriteCommitReceipt receipt) {
         var owner = session.queryAuthority().orElseThrow();
         try (var operation = owner.enterOperation()) {
             var key = key(statement.datasetName(), statement.version(), session);
             var id = key.id();
             access.checkCanCreateTable(session.userIdentity(), id.catalogName(), id.schemaName(), id.datasetName());
-            var selector = TrainingDatasetSourceRetention.historySelector(original);
-            var definition = validator.enrollRealtimeHistory(statement.definitionJson(), selector).definition();
-            if (!definition.retentionUntil().isAfter(clock.instant())) {
-                throw invalid("Retained history retention must be in the future");
+            var requested = validator.validate(statement.definitionJson());
+            if (requested.sources().size() != 1 || requested.strategy() != TrainingDatasetReadStrategy.SNAPSHOT
+                    || !requested.retentionUntil().isAfter(clock.instant())) {
+                throw invalid("Retained history requires one fixed source and future retention");
             }
-            var selectedSession = sourceSession(session, definition);
+            var selectedSession = sourceSession(session, requested);
             var pinOwner = SnapshotPinOwner.forTrainingDataset(keyDigest(key)).id();
-            var context = retention.historyContext(selectedSession, definition.primary(), selector, pinOwner);
+            var original = requireOriginalHistoryReceipt(session, requested.primary(), receipt);
+            var context = retention.historyContext(selectedSession, requested.primary(), pinOwner);
+            var sourceName = requested.primary().name();
+            var selected = new RealtimeEventHistoryAuthority.Selection(
+                    new org.pangrova.connector.api.metadata.SourceTableKey(session.tenantId(),
+                            new org.pangrova.connector.api.metadata.table.SchemaTableName(
+                                    sourceName.schema(), sourceName.table())),
+                    context.base().publication(), SnapshotPinOwner.fromId(pinOwner), receipt.commitFingerprint(),
+                    original.streamId(), original.sourceEpoch(), original.physicalSource().orElseThrow());
+            var selector = TrainingDatasetSourceRetention.historySelector(selected);
+            context.restore(selector);
+            var definition = validator.enrollRealtimeHistory(statement.definitionJson(), selector).definition();
             var relation = compileHistory(definition, selectedSession, context);
             var output = validator.verifyCompiled(definition, relation);
             var candidate = new TrainingDatasetVersion(id, key.version(), principal(session),
@@ -282,6 +292,25 @@ public final class TrainingDatasetStatementService {
             return lifecycle.createWithSources(candidate, durable, List.of(hold), statement.ifNotExists(),
                     clock.instant());
         }
+    }
+
+    static org.pangrova.connector.api.commit.CdcSourceCommitIdentity requireOriginalHistoryReceipt(
+            QuerySession session, TrainingDatasetDefinitionValidator.SourceSelector source,
+            org.pangrova.persistence.query.api.commit.WriteCommitReceipt receipt) {
+        var name = source.name();
+        if (receipt.state() != org.pangrova.persistence.query.api.enums.WriteCommitState.COMMITTED
+                || !receipt.tenantId().equals(session.tenantId()) || !receipt.catalogName().equals(name.catalog())
+                || !receipt.tableName().equals(name.schema() + "." + name.table())
+                || !org.pangrova.connector.api.metadata.RealtimeCdcOutputHandle.MODE.equals(receipt.writeMode())
+                || receipt.baseSnapshotId() != source.snapshotId()) {
+            throw invalid("Original committed event receipt differs from the retained Dataset source");
+        }
+        if (!receipt.cdcWrite() || receipt.cdcSource() == null
+                || receipt.cdcSource().physicalSource().isEmpty()
+                || receipt.cdcSource().eventTimeEvidence().isEmpty()) {
+            throw invalid("Original committed event receipt differs from the retained Dataset source");
+        }
+        return receipt.cdcSource();
     }
 
     private AuthorizedRelation compileHistory(TrainingDatasetDefinitionValidator.Definition definition,

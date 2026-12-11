@@ -457,12 +457,19 @@ final class QueryBootstrap {
             stageImports.start(queryManager, stateJournal, writeCommitJournal,
                     remoteTaskDispatcher);
         }
+        if (releasePolicies.retainedRealtimeHistory().isPresent()
+                && (queryExecutionBootstrap.trainingDatasetService() == null || moduleBootstrap == null
+                    || moduleBootstrap.getTenantResolver() == null || writeCommitJournal == null)) {
+            throw new IllegalStateException("Retained event history requires its original Dataset and journal owners");
+        }
         if (queryExecutionBootstrap.trainingDatasetService() != null && moduleBootstrap != null
                 && moduleBootstrap.getTenantResolver() != null) {
             trainingDatasetReads = new org.pangrova.coordinator.feature.TrainingDatasetReadService(
                     queryExecutionBootstrap.trainingDatasetService(), queryManager, queryDispatcher, taskTracker,
                     stateJournal::appendTaskIssuancesSync,
-                    java.time.Duration.ofSeconds(config.effectiveTaskTimeoutSeconds()), java.time.Clock.systemUTC());
+                    java.time.Duration.ofSeconds(config.effectiveTaskTimeoutSeconds()), java.time.Clock.systemUTC(),
+                    releasePolicies.retainedRealtimeHistory(), executionId -> writeCommitJournal == null
+                            ? java.util.Optional.empty() : writeCommitJournal.getReceipt(executionId));
         }
         startTimeoutScheduler();
         terminalCleanupExecutor = ManagedExecutorFactory.newBoundedThreadPool(
@@ -1033,6 +1040,11 @@ final class QueryBootstrap {
             throw new IllegalStateException("Original retained history query owner is not installed");
         }
         return trainingDatasetReads.proveOriginalHistoryRead(peer, proof, retained);
+    }
+
+    java.util.Optional<org.pangrova.coordinator.feature.TrainingDatasetReadService.RetainedHistoryAccess>
+            retainedRealtimeHistory() {
+        return trainingDatasetReads == null ? java.util.Optional.empty() : trainingDatasetReads.retainedHistoryAccess();
     }
 
     record DatasetQualificationServices(

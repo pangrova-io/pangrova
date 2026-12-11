@@ -113,6 +113,12 @@ final class TrainingDatasetSourceRetention {
 
     HistoryContext historyContext(QuerySession session, SourceSelector selector,
             DatasetRealtimeHistorySelector history, String owner) {
+        var context = historyContext(session, selector, owner);
+        context.restore(history);
+        return context;
+    }
+
+    HistoryContext historyContext(QuerySession session, SourceSelector selector, String owner) {
         var name = selector.name();
         var connector = SessionContextConverter.toConnectorSession(session, name.catalog(), name.schema());
         var deployment = deployment(name, connector, null);
@@ -130,7 +136,6 @@ final class TrainingDatasetSourceRetention {
         var hold = new DatasetSourceHold(source, deployment.fingerprint(), selected.sourceIdentity(), owner);
         var context = new HistoryContext(new SourceContext(selector, connector, deployment, Optional.empty(), false),
                 base, hold);
-        context.restore(history);
         provider(metadata, connector);
         deployment.verifyCurrent();
         return context;

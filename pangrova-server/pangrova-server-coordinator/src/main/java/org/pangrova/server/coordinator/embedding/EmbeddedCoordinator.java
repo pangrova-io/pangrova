@@ -76,10 +76,27 @@ public final class EmbeddedCoordinator implements AutoCloseable {
     public static EmbeddedCoordinator startQualifiedRelease(PangrovaConfiguration configuration,
             Optional<PaimonOriginalSdkWriteDeployment> paimon, Optional<IcebergOriginalSdkWriteDeployment> iceberg,
             Optional<TrustedReleaseEvidence.VerifiedRole> synchronousAcceptance, TrustedDatasetRelease datasets) {
+        return startQualifiedRelease(configuration, paimon, iceberg, synchronousAcceptance, datasets,
+                Optional.empty());
+    }
+
+    /** The separately verified original history role remains an internal embedding operation only. */
+    @org.pangrova.common.api.annotation.Internal
+    public static EmbeddedCoordinator startQualifiedRelease(PangrovaConfiguration configuration,
+            Optional<PaimonOriginalSdkWriteDeployment> paimon, Optional<IcebergOriginalSdkWriteDeployment> iceberg,
+            Optional<TrustedReleaseEvidence.VerifiedRole> synchronousAcceptance, TrustedDatasetRelease datasets,
+            Optional<TrustedReleaseEvidence.VerifiedRole> retainedHistoryAcceptance) {
         validator().validate(configuration);
         var config = PangrovaCoordinatorMain.buildBootstrapConfig(configuration);
         return start(config, PangrovaCoordinatorMain.configuredBootstrap(configuration, config, paimon, iceberg,
-                synchronousAcceptance, datasets));
+                synchronousAcceptance, datasets, retainedHistoryAcceptance));
+    }
+
+    /** Only an installed independent history reader supplies this private original Dataset owner. */
+    @org.pangrova.common.api.annotation.Internal
+    public Optional<org.pangrova.coordinator.feature.TrainingDatasetReadService.RetainedHistoryAccess>
+            retainedRealtimeHistory() {
+        return bootstrap.retainedRealtimeHistory();
     }
 
     /** Starts a coordinator from an already-built bootstrap configuration. */

@@ -158,7 +158,8 @@ public final class CoordinatorBootstrap {
         this.originalIcebergWriteDeployment = icebergWrites;
         this.releasePolicies = java.util.Objects.requireNonNull(releasePolicies, "releasePolicies");
         if ((releasePolicies.synchronousGeneratedWrites().isPresent()
-                || releasePolicies.datasetPhysicalServing().isPresent()) && !config.role().isQuery()) {
+                || releasePolicies.datasetPhysicalServing().isPresent()
+                || releasePolicies.retainedRealtimeHistory().isPresent()) && !config.role().isQuery()) {
             throw new IllegalArgumentException("Qualified query releases require the query owner");
         }
         if ((ordinaryWrites != null || icebergWrites != null) && !config.role().isQuery()) {
@@ -289,6 +290,13 @@ public final class CoordinatorBootstrap {
     }
 
     private QueryBootstrap buildQueryBootstrap() {
+        if (releasePolicies.retainedRealtimeHistory().isPresent()) {
+            config.requireAuthenticatedTenancy();
+            if (metadataDataSource == null || ha.haService() == null
+                    || config.transport().fileCustodyPeerRoster().isEmpty()) {
+                throw new IllegalStateException("Retained event history requires its durable original mTLS read owner");
+            }
+        }
         var paimonSourceAuthority = paimonCatalogFactory.map(PaimonAuthoritativeCatalogFactory::datasetSourceAuthority);
         var result = new QueryBootstrap(config,
                 observability.tracingProvider(), observability.metricsProvider(),
@@ -799,6 +807,13 @@ public final class CoordinatorBootstrap {
     DataSource metadataDataSource() { return metadataDataSource; }
     QueryBootstrap.DatasetQualificationServices datasetQualificationServices() {
         return query.datasetQualificationServices();
+    }
+
+    /** Explicit private embedding access; ordinary startup carries no retained history release. */
+    @org.pangrova.common.api.annotation.Internal
+    public java.util.Optional<org.pangrova.coordinator.feature.TrainingDatasetReadService.RetainedHistoryAccess>
+            retainedRealtimeHistory() {
+        return !isStarted() || query == null ? java.util.Optional.empty() : query.retainedRealtimeHistory();
     }
     TransportServerLifecycle getCoordinatorTransportServer() {
         return query != null ? query.coordinatorTransportServer() : null;

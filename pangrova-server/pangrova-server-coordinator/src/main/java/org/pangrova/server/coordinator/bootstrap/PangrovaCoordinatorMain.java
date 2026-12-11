@@ -105,13 +105,54 @@ public final class PangrovaCoordinatorMain {
             java.util.Optional<IcebergOriginalSdkWriteDeployment> icebergWrites,
             java.util.Optional<TrustedReleaseEvidence.VerifiedRole> synchronousAcceptance,
             TrustedDatasetRelease datasetAcceptance) {
+        return configuredBootstrap(configuration, config, ordinaryWrites, icebergWrites, synchronousAcceptance,
+                datasetAcceptance, java.util.Optional.empty());
+    }
+
+    /** The independent retained history cohort is neither an ordinary SQL nor a public Dataset role. */
+    @org.pangrova.common.api.annotation.Internal
+    public static CoordinatorBootstrap configuredBootstrap(PangrovaConfiguration configuration,
+            CoordinatorBootstrapConfig config, java.util.Optional<PaimonOriginalSdkWriteDeployment> ordinaryWrites,
+            java.util.Optional<IcebergOriginalSdkWriteDeployment> icebergWrites,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> synchronousAcceptance,
+            TrustedDatasetRelease datasetAcceptance,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> retainedHistoryAcceptance) {
+        retainedHistoryAcceptance.ifPresent(history -> requireSameHistoryCoordinatorRelease(history,
+                synchronousAcceptance, datasetAcceptance));
         var roles = new CoordinatorQueryReleasePolicies(
                 synchronousAcceptance.map(PangrovaCoordinatorMain::synchronousPolicy),
-                datasetAcceptance.policy(synchronousAcceptance));
+                datasetAcceptance.policy(synchronousAcceptance), retainedHistoryAcceptance.map(proof ->
+                        retainedHistoryPolicy(proof, config.trainingDatasetSourceReadBytesPerTask())));
         var deployment = CoordinatorCompactionDeployments.prepare(configuration, config);
         return new CoordinatorBootstrap(config,
                 Path.of(configuration.getString(CoordinatorOptions.ADMISSION_STATE_DIRECTORY)),
                 deployment.orElse(null), ordinaryWrites.orElse(null), icebergWrites.orElse(null), roles);
+    }
+
+    private static void requireSameHistoryCoordinatorRelease(TrustedReleaseEvidence.VerifiedRole history,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> synchronous, TrustedDatasetRelease datasets) {
+        java.util.stream.Stream.of(synchronous, datasets.physicalVector(), datasets.terminalExport(),
+                datasets.computeExport(), datasets.publicMaterialized()).flatMap(java.util.Optional::stream)
+                .forEach(other -> {
+                    String coordinator = history.observedArtifacts().coordinatorSha256();
+                    if (!history.acceptance().release().equals(other.acceptance().release())
+                            || !org.pangrova.common.crypto.Sha256Digests.equalSha256(coordinator,
+                                    other.observedArtifacts().coordinatorSha256())) {
+                        throw new IllegalArgumentException("Retained history requires the same Coordinator release");
+                    }
+                });
+    }
+
+    static org.pangrova.coordinator.feature.TrainingDatasetReadService.HistoryReadRole retainedHistoryPolicy(
+            TrustedReleaseEvidence.VerifiedRole verified, long explicitSourceReadBytesPerTask) {
+        var accepted = verified.acceptance();
+        if (accepted.role() != TrustedReleaseEvidence.Role.REALTIME_HISTORY_READ
+                || !accepted.cohorts().equals(java.util.Set.of("S3"))) {
+            throw new IllegalArgumentException("Expected independently accepted fixed S3 history read cohort");
+        }
+        return new org.pangrova.coordinator.feature.TrainingDatasetReadService.HistoryReadRole(
+                accepted.acceptanceSha256(), verified.observedArtifacts().inventorySha256(),
+                explicitSourceReadBytesPerTask);
     }
 
     static SynchronousGeneratedWritePolicy synchronousPolicy(TrustedReleaseEvidence.VerifiedRole verified) {

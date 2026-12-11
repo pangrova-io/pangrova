@@ -43,6 +43,22 @@ class TrustedDatasetReleaseBootstrapTest {
                 Optional.empty(), Optional.empty(), roles).isStarted()).isFalse();
     }
 
+    @Test
+    void independentlyVerifiedHistoryRoleCarriesOnlyItsOwnOriginalReadBudget(@TempDir Path location)
+            throws Exception {
+        var release = new TrustedReleaseEvidence.Release("c".repeat(40), "history-fixture",
+                "linux-x86_64", "2", "1");
+        var fixture = new EvidenceFixture(location, release);
+        var proof = fixture.verify(TrustedReleaseEvidence.Role.REALTIME_HISTORY_READ, Set.of("S3"));
+        var role = PangrovaCoordinatorMain.retainedHistoryPolicy(proof, 128L * 1024 * 1024);
+        assertThat(role.acceptanceEvidenceSha256()).isEqualTo(proof.acceptance().acceptanceSha256());
+        assertThat(role.nativeInventorySha256()).isEqualTo(proof.observedArtifacts().inventorySha256());
+        assertThat(role.sourceReadBytesPerTask()).isEqualTo(128L * 1024 * 1024);
+        assertThat(new CoordinatorQueryReleasePolicies(Optional.empty(), Optional.empty(), Optional.of(role))
+                .retainedRealtimeHistory()).containsSame(role);
+        assertThat(CoordinatorQueryReleasePolicies.unavailable().retainedRealtimeHistory()).isEmpty();
+    }
+
     private static final class EvidenceFixture {
         private final Path directory;
         private final TrustedReleaseEvidence.Release release;
