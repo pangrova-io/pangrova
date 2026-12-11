@@ -111,6 +111,40 @@ class RuntimeClasspathTest(unittest.TestCase):
                 argv = json.loads(result.stdout.splitlines()[-1])
                 self.assertEqual(argv[argv.index('--config') + 1:], [config])
 
+    def test_role_launchers_export_the_relocated_home_to_the_yaml_resolver(self):
+        import shutil
+        scripts = self.home / "bin"
+        scripts.mkdir()
+        for name in ("pangrova-classpath.sh", "pangrova-java-options.sh",
+                     "pangrova-coordinator.sh", "pangrova-worker.sh", "pangrova-standalone.sh"):
+            shutil.copyfile(ROOT / "bin" / name, scripts / name)
+        (self.home / "etc").mkdir()
+        java = self.home / "jdk/bin/java"
+        java.parent.mkdir(parents=True)
+        java.write_text(f"#!{sys.executable}\nimport json, os, sys\n"
+                        "if '-version' in sys.argv: print('java version \"17\"')\n"
+                        "else: print(json.dumps([os.environ['PANGROVA_HOME'], sys.argv[1:]]))\n")
+        java.chmod(0o755)
+        env = {**os.environ, "JAVA_HOME": str(java.parents[1])}
+        for name in ("PANGROVA_HOME", "PANGROVA_CONF_DIR", "PANGROVA_LOG_DIR"):
+            env.pop(name, None)
+
+        for role in ("coordinator", "worker", "standalone"):
+            with self.subTest(role=role):
+                config = self.home / "etc" / f"{role}.yml"
+                config.write_text("connector:\n  plugin-directory: "
+                                  f'"${{PANGROVA_HOME}}/lib/{role}/plugins"\n')
+                lib = self.home / "lib" / role
+                lib.mkdir(parents=True)
+                (lib / "entry.jar").touch()
+                (lib / "classpath.list").write_text("entry.jar\n")
+                result = subprocess.run(["bash", str(scripts / f"pangrova-{role}.sh")],
+                                        cwd=self.home.parent, env=env, text=True, capture_output=True)
+                self.assertEqual(0, result.returncode, result.stderr)
+                home, args = json.loads(result.stdout.splitlines()[-1])
+                self.assertEqual(str(self.home), home)
+                self.assertEqual([str(config)], args[args.index("--config") + 1:])
+
     def test_stager_probes_only_staged_roles_without_inherited_classpath(self):
         spec = importlib.util.spec_from_file_location("stage", ROOT / "deploy/docker/stage-role-classpaths.py")
         stage = importlib.util.module_from_spec(spec)

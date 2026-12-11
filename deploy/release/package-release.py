@@ -275,6 +275,7 @@ def verify_archive(archive, root_name, metadata, run_probes=True, project=None):
             verify_runtime(distribution)
             selected = metadata.get("isolatedConnectors", [])
             if selected:
+                require_isolated_connector_roles(distribution)
                 if project is None:
                     fail("Isolated connector candidate replay requires its same-source project")
                 subprocess.run(role_replay_command(project, distribution / "lib", selected), check=True)
@@ -315,6 +316,39 @@ def runtime_verification(isolated_connectors):
     return proof
 
 
+def isolated_connector_template(role):
+    # The role launcher exports its existing PANGROVA_HOME. The existing YAML
+    # resolver then finds this role's own installed private plugin directory
+    # at its extracted location, not a path on the packaging runner.
+    return (f'\n# Explicit isolated connector candidate\nconnector:\n'
+            f'  plugin-directory: "${{PANGROVA_HOME}}/lib/{role}/plugins"\n').encode("utf-8")
+
+
+def configure_isolated_connector_roles(distribution, connectors):
+    if not connectors:
+        return
+    for role in ROLE_MAINS:
+        path = check_file(distribution / "etc" / f"{role}.yml")
+        data = path.read_bytes()
+        # These are trusted, copied release templates. Refuse a second root
+        # connector configuration rather than overriding a future source setting.
+        if re.search(rb'(?m)^["\']?connector(?:\.plugin-directory)?["\']?[ \t]*:', data):
+            fail(f"Isolated candidate already configures connector in {path.name}")
+        path.write_bytes(data + (b"" if data.endswith(b"\n") else b"\n") + isolated_connector_template(role))
+    require_isolated_connector_roles(distribution)
+
+
+def require_isolated_connector_roles(distribution):
+    for role in ROLE_MAINS:
+        path = check_file(distribution / "etc" / f"{role}.yml")
+        block = isolated_connector_template(role)
+        data = path.read_bytes()
+        if not data.endswith(block) or data.count(block) != 1:
+            fail(f"Missing exact isolated connector configuration in {path.name}")
+        if not (distribution / "lib" / role / "plugins").is_dir():
+            fail(f"Missing installed isolated connector directory for {role}")
+
+
 def write_isolated_connector_instructions(distribution, connectors):
     if not connectors:
         return
@@ -324,8 +358,10 @@ def write_isolated_connector_instructions(distribution, connectors):
         "Selected private connectors: " + ", ".join(connectors) + ".",
         "",
         "This candidate retains the flat regression inventory, but each role uses its own",
-        "private provider installation. Before starting a role, set the existing YAML",
-        "configuration option connector.plugin-directory to the absolute extracted path:",
+        "private provider installation. The copied role YAML templates already select",
+        "their installed directories relative to PANGROVA_HOME exported by the launcher.",
+        "If you supply your own --config, set connector.plugin-directory to the",
+        "absolute extracted path for that role instead:",
         "",
     ]
     for role in ROLE_MAINS:
@@ -368,6 +404,7 @@ def assemble(project, tag, source, classifier, native_dir, bundle_dir, output, r
             copy_source_tree(project, name, distribution)
         for name in ("LICENSE", "NOTICE"):
             shutil.copyfile(check_file(project / name), distribution / name)
+        configure_isolated_connector_roles(distribution, isolated_connectors)
         write_isolated_connector_instructions(distribution, isolated_connectors)
         (distribution / "cli").mkdir()
         (distribution / "lib/shuffle").mkdir()

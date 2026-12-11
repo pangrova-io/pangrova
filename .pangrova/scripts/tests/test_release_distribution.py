@@ -93,6 +93,32 @@ class ReleaseDistributionTest(unittest.TestCase):
         release.write_isolated_connector_instructions(default, ())
         self.assertEqual([], list(default.iterdir()))
 
+    def test_isolated_candidate_role_configuration_is_relocatable_and_bundle_defaults_unchanged(self):
+        distribution = self.root / "stage"
+        (distribution / "etc").mkdir(parents=True)
+        originals = {}
+        for role in release.ROLE_MAINS:
+            source = ROOT / "etc" / f"{role}.yml"
+            path = distribution / "etc" / source.name
+            shutil.copyfile(source, path)
+            originals[role] = path.read_bytes()
+            (distribution / "lib" / role / "plugins" / "iceberg").mkdir(parents=True)
+
+        release.configure_isolated_connector_roles(distribution, ())
+        for role in release.ROLE_MAINS:
+            self.assertEqual(originals[role], (distribution / "etc" / f"{role}.yml").read_bytes())
+
+        release.configure_isolated_connector_roles(distribution, ("iceberg",))
+        extracted = self.root / "relocated candidate with spaces"
+        distribution.rename(extracted)
+        release.require_isolated_connector_roles(extracted)
+        for role in release.ROLE_MAINS:
+            data = (extracted / "etc" / f"{role}.yml").read_bytes()
+            self.assertTrue(data.startswith(originals[role]))
+            self.assertTrue(data.endswith(
+                (f'connector:\n  plugin-directory: "${{PANGROVA_HOME}}/lib/{role}/plugins"\n').encode()))
+            self.assertNotIn(str(distribution).encode(), data)
+
     def test_explicit_isolated_selection_cli_forwards_repeated_connectors(self):
         args = ["package-release.py", "assemble", "--project", str(self.root), "--classifier", "linux-x86_64",
                 "--native-dir", str(self.root / "native"), "--bundle-dir", str(self.root / "bundle"),
