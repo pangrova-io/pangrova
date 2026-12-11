@@ -34,8 +34,9 @@ class PythonSdkContractGateTest(unittest.TestCase):
         result = self.run_gate()
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertIn("Ran 1 test ", result.stderr)
-        self.assertIn("Ran 8 tests ", result.stderr)
-        self.assertEqual(9, result.stderr.count("test_contract ("))
+        core_count = len(gate.CORE_SUITES) + len(gate.ACCEPTANCE_SUITES) - 1
+        self.assertIn(f"Ran {core_count} tests ", result.stderr)
+        self.assertEqual(core_count + 1, result.stderr.count("test_contract ("))
 
     def test_file_consumer_runs_in_fresh_interpreter_with_same_isolation_mode(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -82,7 +83,8 @@ class PythonSdkContractGateTest(unittest.TestCase):
                 path.write_text(PASSING)
 
     def test_failed_or_skipped_test_is_rejected(self):
-        for path in (self.core / "test_client.py", self.acceptance / gate.FILE_CONSUMER_SUITE):
+        for path in (self.core / "test_client.py", self.core / "test_external_training_framework_examples.py",
+                     self.acceptance / gate.FILE_CONSUMER_SUITE):
             for statement in ("self.fail('ordinary failure')", "self.skipTest('required dependency missing')"):
                 with self.subTest(suite=path.name, statement=statement):
                     path.write_text(PASSING.replace("self.assertTrue(True)", statement))

@@ -9,6 +9,7 @@ import unittest
 CORE_SUITES = frozenset({
     "test_client.py", "test_flight.py", "test_sql.py",
     "test_dataset_client.py", "test_files.py", "test_stage.py",
+    "test_external_training_framework_examples.py",
 })
 FILE_CONSUMER_SUITE = "test_file_consumer_contract.py"
 ACCEPTANCE_SUITES = frozenset({

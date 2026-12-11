@@ -1,10 +1,9 @@
-"""Optional real CPU framework integration through the ordinary TLS Arrow supply.
+"""Required real CPU application framework integration through ordinary TLS Arrow supply.
 
-The base SDK/Arrow test environment does not depend on either training runtime.
-Install the application's JAX/PyTorch packages to execute these integration tests.
+The base SDK stays dependency-free. The permanent SDK contract job installs the
+explicit CPU application runtimes; absent dependencies fail this required suite.
 """
 
-from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
@@ -53,7 +52,6 @@ class ExternalTrainingFrameworkExamplesTest(unittest.TestCase):
         self.assertEqual(closed, opened)
         self.assertGreater(opened, 0)
 
-    @unittest.skipUnless(find_spec("jax") is not None, "Optional application JAX runtime not installed")
     def test_jax_consumes_standard_arrow_reader_without_int64_conversion_loss(self):
         import jax
         import numpy as np
@@ -74,7 +72,6 @@ class ExternalTrainingFrameworkExamplesTest(unittest.TestCase):
         finally:
             jax.config.update("jax_enable_x64", previous)
 
-    @unittest.skipUnless(find_spec("torch") is not None, "Optional application PyTorch runtime not installed")
     def test_pytorch_dataloader_resumes_the_application_checkpoint_after_early_close(self):
         import torch
         from torch.utils.data import DataLoader
