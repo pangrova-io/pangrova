@@ -16,8 +16,10 @@ public record SourceOfficialIndexIntent(String executionId, SourceSnapshot base,
     public sealed interface Specification permits IvfFlatL2, Utf8Bm25 {}
 
     public record IvfFlatL2(int dimensions) implements Specification {
+        private static final int MAX_DIMENSIONS = 4096;
+
         public IvfFlatL2 {
-            if (dimensions <= 0 || dimensions > 4096) {
+            if (dimensions <= 0 || dimensions > MAX_DIMENSIONS) {
                 throw new IllegalArgumentException("Invalid original finite F32 dimensions");
             }
         }

@@ -51,7 +51,9 @@ class OriginalRetainedMediaHoldsTest {
         var key = new SourceTableKey("tenant", new SchemaTableName("schema", "media"));
         var identity = new SourceRetentionIdentity(2, "1a".repeat(32), "2b".repeat(32), "3c".repeat(32));
         // An ordinary lost RPC completion does not provide Native drain proof.
-        try (var unknown = holds.begin(owner, key, identity)) { }
+        try (var unknown = holds.begin(owner, key, identity)) {
+            assertThat(unknown).isNotNull();
+        }
         try (var retried = holds.begin(owner, key, identity)) {
             retried.joined();
         }
@@ -71,6 +73,7 @@ class OriginalRetainedMediaHoldsTest {
     private static final class Owner implements ConnectorQueryAuthority {
         private boolean closed;
         private boolean drained;
+
         @Override public String queryId() { return "exact-original-query"; }
         @Override public boolean isClosed() { return closed; }
         @Override public void requireDrained() { drained = true; }

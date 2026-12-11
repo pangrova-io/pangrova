@@ -35,6 +35,7 @@ public final class NativeOfficialIndexControl implements AutoCloseable {
     private static final long DECODED_BYTES = 64L * 1024 * 1024;
     private static final long INDEX_BYTES = 64L * 1024 * 1024;
     private static final long METADATA_BYTES = 8L * 1024 * 1024;
+    private static final int MAX_VECTOR_DIMENSIONS = 4096;
 
     /** Reopens the exact original invocation through the qualified registered Worker control channel. */
     @FunctionalInterface
@@ -266,7 +267,7 @@ public final class NativeOfficialIndexControl implements AutoCloseable {
                 || (!original.getSpec().hasVector() && !original.getSpec().hasText())
                 || (original.getSpec().hasVector()
                         && (original.getSpec().getVector().getDimensions() <= 0
-                            || original.getSpec().getVector().getDimensions() > 4096))
+                            || original.getSpec().getVector().getDimensions() > MAX_VECTOR_DIMENSIONS))
                 || (original.getSpec().hasText()
                         && original.getSpec().getText().getTokenizerProfileValue() != 1)
                 || original.getSourceReadBudgetBytes() <= 0

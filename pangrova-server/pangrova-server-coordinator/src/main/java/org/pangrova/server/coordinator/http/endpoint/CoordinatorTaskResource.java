@@ -304,6 +304,7 @@ public final class CoordinatorTaskResource {
         }
     }
 
+    /** Read-only original official index command proof on the existing private task listener. */
     @POST
     @Path("/official-index/proof")
     public Response officialIndexProof(InputStream body, @Context ContainerRequestContext context,
