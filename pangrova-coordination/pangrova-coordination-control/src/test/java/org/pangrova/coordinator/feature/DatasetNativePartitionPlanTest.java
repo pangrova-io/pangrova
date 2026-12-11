@@ -101,7 +101,10 @@ class DatasetNativePartitionPlanTest {
                 .page(checkpoint.confirmedPosition(), 64);
         var raw = split(7);
         var fixture = new ReceiptFixture(route, accepted);
-        var prepared = DatasetNativePartitionPlan.hydrate(checkpoint, page, raw, route, session(), fixture);
+        var expiresAt = Instant.now().plusSeconds(15);
+        var prepared = DatasetNativePartitionPlan.hydrate(checkpoint, page, raw, route, session(), fixture, expiresAt);
+        assertThat(fixture.observedLimits.deadlineEpochMs()).isEqualTo(expiresAt.toEpochMilli());
+        assertThat(fixture.observedLimits.metadataBytes()).isEqualTo(NativeDatasetReadPlanCodec.MAX_METADATA_BYTES);
         assertThat(prepared.from()).isEqualTo(checkpoint);
         assertThat(prepared.planBytes()).isEqualTo(page);
         assertThat(prepared.split().getSplitId()).isEqualTo(raw.getSplitId());
@@ -161,7 +164,11 @@ class DatasetNativePartitionPlanTest {
                 .page(checkpoint.confirmedPosition(), 64, List.of("key"));
         var fixture = new ReceiptFixture(route, accepted);
         var raw = split(7);
-        var prepared = DatasetNativePartitionPlan.hydrate(checkpoint, page, raw, route, session(), fixture);
+        long before = System.currentTimeMillis();
+        var prepared = DatasetNativePartitionPlan.hydrate(
+                checkpoint, page, raw, route, session(), fixture, Instant.now().plusSeconds(300));
+        long after = System.currentTimeMillis();
+        assertThat(fixture.observedLimits.deadlineEpochMs()).isBetween(before + 60_000, after + 60_000);
         assertThat(NativeDatasetReadPlanCodec.physicalProjection(Plan.parseFrom(page)).requireSplit(raw))
                 .containsExactly("key", "$pangrova$row_position");
         var selected = NativeDatasetReadReceiptCodec.decodeOriginalSelection(
@@ -179,16 +186,19 @@ class DatasetNativePartitionPlanTest {
         var checkpoint = new DatasetPhysicalSplitPlan.Checkpoint("a".repeat(64), "b".repeat(64), 1);
         byte[] page = new PhysicalLocatorPagePlan(protectedPlan(), List.of("lake", "db", "records"))
                 .page(checkpoint.confirmedPosition(), 16);
+        Instant now = Instant.now();
+        var expiresAt = now.plusSeconds(15);
+        var fixture = new ReceiptFixture(route, accepted);
         var prepared = DatasetNativePartitionPlan.hydrate(checkpoint, page, split(7), route,
-                session(), new ReceiptFixture(route, accepted));
-        Instant now = Instant.parse("2026-01-01T00:00:00Z");
+                session(), fixture, expiresAt);
+        assertThat(fixture.observedLimits.deadlineEpochMs()).isEqualTo(expiresAt.toEpochMilli());
         var query = querySession();
         var key = new org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key(
                 new org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId(
                         "tenant", "lake", "db", "training"), 1);
         var lease = org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadRequest.snapshot(
                 key, "d".repeat(64), "trainer", query.queryId(), List.of("key"),
-                "coordinator", "instance", 3, now.plusSeconds(60));
+                "coordinator", "instance", 3, expiresAt);
         var grant = org.pangrova.protocol.v2.StageResourceGrant.newBuilder().setGrantId("grant").setCpuSlots(1)
                 .setNativeMemoryBytes(64L * 1024 * 1024).setShuffleBufferBytes(1024 * 1024)
                 .setObjectStoreReadBytes(prepared.exactObjectBytes()).build();

@@ -629,7 +629,7 @@ public final class TrainingDatasetReadService {
             Consumer<PhysicalPageScope> admittedScope, boolean publicSupply) {
         if (!state.tryTransition(QueryState.PLANNING)) return cancelled();
         var plan = statements.prepareVectorManifest(read);
-        var page = plan.preparePage(from, maxRows, projection.columns(), nativeReadReceipts);
+        var page = plan.preparePage(from, maxRows, projection.columns(), lease.expiresAt(), nativeReadReceipts);
         admittedScope.accept(PhysicalPageScope.of(lease, read.version().definition().outputSchemaSha256(),
                 page.from(), maxRows, projection.columns()));
         var selector = workerPlacement.get().bindStagePlacement(read.session().tenantId());
@@ -666,7 +666,7 @@ public final class TrainingDatasetReadService {
             Consumer<PhysicalPageScope> admittedScope) {
         if (!state.tryTransition(QueryState.PLANNING)) return cancelled();
         var plan = statements.preparePartitionManifest(read);
-        var page = plan.preparePage(from, maxRows, projection.columns(), nativeReadReceipts);
+        var page = plan.preparePage(from, maxRows, projection.columns(), lease.expiresAt(), nativeReadReceipts);
         admittedScope.accept(PhysicalPageScope.of(lease, read.version().definition().outputSchemaSha256(),
                 page.from(), maxRows, projection.columns()));
         var selector = workerPlacement.get().bindStagePlacement(read.session().tenantId());

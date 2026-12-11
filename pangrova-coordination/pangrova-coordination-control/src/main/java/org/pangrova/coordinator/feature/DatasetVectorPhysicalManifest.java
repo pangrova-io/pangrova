@@ -25,6 +25,7 @@ import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.coordinator.feature.enums.RetainedDescriptorUse;
 
 import java.time.Clock;
+import java.time.Instant;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -233,7 +234,7 @@ final class DatasetVectorPhysicalManifest {
         }
 
         Prepared preparePage(DatasetPhysicalSplitPlan.Checkpoint from, int maxRows, List<String> columns,
-                Function<CatalogDescriptor, Optional<NativeDatasetReadReceiptPort>> authorities) {
+                Instant expiresAt, Function<CatalogDescriptor, Optional<NativeDatasetReadReceiptPort>> authorities) {
             return owned(read, () -> {
                 if (from.exhausted()) throw new IllegalStateException("Physical Dataset member is exhausted");
                 var selected = manifest.requireCheckpoint(from).descriptor();
@@ -262,7 +263,7 @@ final class DatasetVectorPhysicalManifest {
                 var receipt = authorities.apply(route.catalog()).orElseThrow(() ->
                         new IllegalStateException("Original Native partition receipt authority is unavailable"));
                 var prepared = DatasetNativePartitionPlan.hydrate(
-                        from, page, split, route.location(), session, receipt);
+                        from, page, split, route.location(), session, receipt, expiresAt);
                 return new Prepared(from, page, prepared.split(), prepared.exactObjectBytes(),
                         prepared.exactObjectCount());
             });

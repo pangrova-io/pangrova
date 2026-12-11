@@ -18,12 +18,14 @@ import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptCodec;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort;
+import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.ReadPlanningLimits;
 import org.pangrova.protocol.source.ExactSourceReadContract;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.substrait.SubstraitPlanCodec;
 import org.pangrova.protocol.v2.DataSplit;
 
 import java.time.Clock;
+import java.time.Instant;
 import java.util.Map;
 import java.util.List;
 import java.util.Optional;
@@ -154,7 +156,8 @@ final class DatasetNativePartitionPlan {
         }
 
         PreparedPage preparePage(DatasetPhysicalSplitPlan.Checkpoint checkpoint, int maxRows,
-                List<String> columns, Function<CatalogDescriptor, Optional<NativeDatasetReadReceiptPort>> authorities) {
+                List<String> columns, Instant expiresAt,
+                Function<CatalogDescriptor, Optional<NativeDatasetReadReceiptPort>> authorities) {
             return owned(read, () -> {
                 var receipts = authorities.apply(catalog).orElseThrow(() ->
                         new IllegalStateException("Original Native partition receipt authority is unavailable"));
@@ -168,7 +171,7 @@ final class DatasetNativePartitionPlan {
                 var source = read.relation().sources().get(0);
                 var connectorSession = SessionContextConverter.toConnectorSession(
                         read.session(), source.catalogName(), source.schemaName());
-                return hydrate(checkpoint, page, partition.split(), route, connectorSession, receipts);
+                return hydrate(checkpoint, page, partition.split(), route, connectorSession, receipts, expiresAt);
             });
         }
     }
@@ -191,10 +194,15 @@ final class DatasetNativePartitionPlan {
     /** Reuse the actual projection/receipt transport; count exactly the original selected objects. */
     static PreparedPage hydrate(DatasetPhysicalSplitPlan.Checkpoint checkpoint, byte[] page, DataSplit split,
             ObjectLocation route, org.pangrova.connector.api.session.ConnectorSession session,
-            NativeDatasetReadReceiptPort receipts) {
+            NativeDatasetReadReceiptPort receipts, Instant expiresAt) {
+        // The original read owns the callback deadline throughout metadata hydration.
+        // Keep the port's ordinary metadata and time ceiling when that read lives longer.
+        var standard = ReadPlanningLimits.standard();
+        var limits = new ReadPlanningLimits(Math.min(expiresAt.toEpochMilli(), standard.deadlineEpochMs()),
+                standard.metadataBytes());
         try {
             var projection = NativeDatasetReadPlanCodec.physicalProjection(SubstraitPlanCodec.parse(page));
-            var planned = receipts.planReadSplit(session, split, projection);
+            var planned = receipts.planReadSplit(session, split, projection, limits);
             var partition = planned.getFileDetail().getScanPartition();
             var selection = NativeDatasetReadReceiptCodec.decodeOriginalSelection(partition);
             route.requireRevisionPath(StorageType.S3, selection.manifest().revision());
