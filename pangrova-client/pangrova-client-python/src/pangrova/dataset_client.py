@@ -363,13 +363,15 @@ def iter_dataset_pages(client_factory: Callable[[], Client],
         position = page.request.stop
 
 
-def _verified_page_batches(stream: QueryBatchStream, request: DatasetRangeRequest, expires: datetime):
+def _verified_page_batches(stream: QueryBatchStream, request: DatasetRangeRequest, expires: datetime,
+                           finish_read: Callable[[], None]):
     """Verify the transport page itself, including direct SDK callers.
 
     Earlier delivered batches cannot be recalled after a later failure. The
-    final batch is withheld until clean EOF proves the exact page cardinality
-    and the authoritative live query confirms FINISHED. This iterator retains
-    only the current Arrow batch and the final EOF/status probe.
+    final batch is withheld until clean EOF proves exact page cardinality,
+    the authoritative live query confirms FINISHED, and the original read-close
+    intent is accepted. This iterator retains only the current Arrow batch and
+    the final EOF/status probe.
     """
     position = request.start
     while position < request.stop:
@@ -400,6 +402,8 @@ def _verified_page_batches(stream: QueryBatchStream, request: DatasetRangeReques
             else:
                 raise DatasetReadError("dataset stream contains extra rows after the requested range")
             _check_expiry(expires)
+            finish_read()
+            _check_expiry(expires)
         try:
             yield batch
         finally:
@@ -416,7 +420,7 @@ def open_dataset_range(client: Client, request: DatasetRangeRequest, *,
 
     Direct callers receive streaming bounded batches; the last one is not
     exposed until exact cardinality, clean Flight EOF and the exact query's
-    terminal FINISHED status are verified. A successful DELETE acknowledges
+    terminal FINISHED status and close intent are verified. A successful DELETE acknowledges
     close/cancel intent; physical Worker drain
     remains the server's responsibility. No request or expired ticket is retried.
     """
@@ -435,6 +439,20 @@ def _open_dataset_range(client: Client, request: DatasetRangeRequest,
     # receipt fields are malformed or the Flight stream cannot be opened.
     read_id = text(response.get("readId"), "dataset read ID")
     close_path = "/v1/training-datasets/reads/" + _component(read_id)
+    close_attempted = False
+
+    def close_read() -> None:
+        nonlocal close_attempted
+        if not close_attempted:
+            # A failed response may mean the server received the original close.
+            # Never send a second DELETE or present this page as completed.
+            close_attempted = True
+            client._request_json("DELETE", close_path, accepted=(204,))
+
+    def finish_read() -> None:
+        close_read()
+        _remaining_timeout(deadline)
+
     primary = None
     try:
         _remaining_timeout(deadline)  # The original read ID is already owned for cleanup.
@@ -453,14 +471,14 @@ def _open_dataset_range(client: Client, request: DatasetRangeRequest,
             # Close the suspended generator before releasing its transport and
             # admission. Retaining a session after context exit must not retain
             # the last delivered Arrow batch or leave a readable iterator.
-            with closing(_verified_page_batches(stream, request, expires)) as batches:
+            with closing(_verified_page_batches(stream, request, expires, finish_read)) as batches:
                 yield DatasetRangeSession(request, expires, batches)
     except BaseException as exc:
         primary = exc
         raise
     finally:
         try:
-            client._request_json("DELETE", close_path, accepted=(204,))
+            close_read()
         except Exception as cleanup:
             # On primary failure preserve both the original error and failed
             # close. GeneratorExit is invisible to callers of generator.close(),

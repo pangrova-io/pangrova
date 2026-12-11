@@ -543,8 +543,30 @@ class DatasetClientTest(unittest.TestCase):
                 self.assertEqual(next(stream).column("id").to_pylist(), [2])
                 self.assertEqual(self.rest.range_observations, [
                     ("fixture-read-1", "RUNNING"), ("fixture-read-1", "FINISHING"), ("fixture-read-1", "FINISHED")])
+                # The final delivered batch is now the page's complete successful payload,
+                # not a speculative checkpoint that still awaits read-close acceptance.
+                self.assertEqual(self.rest.events[-1], ("DELETE", "/v1/training-datasets/reads/fixture-read-1"))
                 self.assertEqual(list(stream), [])
-        self.assertEqual(self.rest.events[-1], ("DELETE", "/v1/training-datasets/reads/fixture-read-1"))
+        self.assertEqual(self.rest.events.count(("DELETE", "/v1/training-datasets/reads/fixture-read-1")), 1)
+
+    def test_materialized_final_batch_waits_for_exact_read_close_acceptance(self):
+        request = self._request()
+        self.rest.close_status = 503
+        checkpoint = DatasetRangeCheckpoint.begin(request)
+        with self.assertRaises(RequestError) as failure:
+            with iter_dataset_range(self.rest.client, request) as stream:
+                start, stop, batch = next(stream)
+                self.assertEqual(batch.column("id").to_pylist(), [0, 1])
+                checkpoint = checkpoint.advance(start, stop)
+                # Exact EOF and FINISHED alone cannot expose the final batch when
+                # this original read-close confirmation is unavailable.
+                next(stream)
+        self.assertEqual(failure.exception.status, 503)
+        self.assertFalse(checkpoint.complete)
+        self.assertEqual(self.rest.range_observations, [("fixture-read-1", "FINISHED")])
+        self.assertEqual(self.rest.events.count(("DELETE", "/v1/training-datasets/reads/fixture-read-1")), 1)
+        self.assertEqual(self.flight_server.calls, 1)
+        self.assertEqual(self.rest.opened, 1)
 
     def test_materialized_unsigned_owner_loss_never_replays_or_completes(self):
         request = self._request()
