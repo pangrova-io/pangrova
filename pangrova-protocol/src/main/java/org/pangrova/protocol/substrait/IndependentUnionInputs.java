@@ -1,11 +1,12 @@
-package org.pangrova.coordinator.feature;
+package org.pangrova.protocol.substrait;
 
 import com.google.protobuf.Descriptors;
 import com.google.protobuf.Message;
 import io.substrait.proto.Expression;
 import io.substrait.proto.Rel;
 import io.substrait.proto.SetRel;
-import org.pangrova.protocol.substrait.SubstraitPlanCodec;
+import io.substrait.proto.Plan;
+import org.pangrova.common.api.annotation.Internal;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -14,11 +15,12 @@ import java.util.Optional;
 import java.util.Set;
 
 /** Structural proof for independently allocating an ordinary protected UNION ALL stage. */
-final class IndependentUnionInputs {
+@Internal
+public final class IndependentUnionInputs {
     private IndependentUnionInputs() {}
 
     /** A branch retains its original protected wire relation rather than reconstructing its SELECT. */
-    record Branch(int ordinal, String sourceId, Rel relation) {}
+    public record Branch(int ordinal, String sourceId, Rel relation) {}
 
     /**
      * Only distinct, independently evaluated named sources are admitted. No new scan or expression
@@ -26,7 +28,7 @@ final class IndependentUnionInputs {
      * Functions without a replay proof, nested set operations and other stateful relations retain
      * the original allocation rule.
      */
-    static Optional<List<Branch>> prove(byte[] planBytes, Set<String> expectedSources) {
+    public static Optional<List<Branch>> prove(byte[] planBytes, Set<String> expectedSources) {
         try {
             var plan = SubstraitPlanCodec.parse(planBytes);
             if (plan.getRelationsCount() != 1 || !plan.getRelations(0).hasRoot() || !localFields(plan)) {
@@ -47,6 +49,39 @@ final class IndependentUnionInputs {
             return observed.equals(expectedSources) ? Optional.of(List.copyOf(branches)) : Optional.empty();
         } catch (com.google.protobuf.InvalidProtocolBufferException failure) {
             throw new IllegalArgumentException("Independent union must be a server-compiled plan", failure);
+        }
+    }
+
+    /** Exact one-branch wire used only after the complete admitted occurrence set has been proved. */
+    public static byte[] branchPlan(byte[] admittedPlan, Set<String> expectedSources, int ordinal) {
+        return branchPlans(admittedPlan, expectedSources).get(ordinal).clone();
+    }
+
+    /** Reuses the original parsed plan and output schema across all physical occurrence specializations. */
+    public static List<byte[]> branchPlans(byte[] admittedPlan, Set<String> expectedSources) {
+        var branches = prove(admittedPlan, expectedSources).orElseThrow(
+                () -> new IllegalArgumentException("Physical source pages require a proven independent union"));
+        try {
+            Plan plan = SubstraitPlanCodec.parse(admittedPlan);
+            var root = plan.getRelations(0).getRoot();
+            var set = root.getInput().getSet();
+            if (set.hasCommon() && set.getCommon().hasEmit()) {
+                throw new IllegalArgumentException("Independent physical union requires direct output fields");
+            }
+            var schema = SubstraitRelationLayout.rootSchema(root);
+            var result = new ArrayList<byte[]>(branches.size());
+            for (var branch : branches) {
+                var selected = root.toBuilder().setInput(branch.relation()).build();
+                if (!schema.equals(SubstraitRelationLayout.rootSchema(selected))) {
+                    throw new IllegalArgumentException(
+                            "Independent physical branch must preserve the union output schema");
+                }
+                result.add(plan.toBuilder().setRelations(0,
+                        plan.getRelations(0).toBuilder().setRoot(selected)).build().toByteArray());
+            }
+            return List.copyOf(result);
+        } catch (com.google.protobuf.InvalidProtocolBufferException failure) {
+            throw new IllegalArgumentException("Invalid original protected union", failure);
         }
     }
 

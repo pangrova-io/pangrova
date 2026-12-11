@@ -30,8 +30,8 @@ final class JdbcDatasetPhysicalManifestIntakes {
         static Progress empty() { return new Progress(0, 0, 0); }
     }
 
-    record StagedMember(DatasetPhysicalManifest.Member member, DatasetPhysicalLocator.Identity locator,
-            long retainedBytes) {}
+    record StagedMember(DatasetPhysicalManifest.Member member, int occurrenceId,
+            DatasetPhysicalLocator.Identity locator, long retainedBytes) {}
 
     record Segment(Progress before, List<StagedMember> members, long retainedBytes) {
         Segment {
@@ -112,6 +112,7 @@ final class JdbcDatasetPhysicalManifestIntakes {
             throws SQLException {
         int count = members.size();
         String[] ids = new String[count];
+        Integer[] occurrences = new Integer[count];
         String[] domains = new String[count];
         String[] keys = new String[count];
         String[] revisions = new String[count];
@@ -123,6 +124,7 @@ final class JdbcDatasetPhysicalManifestIntakes {
             var entry = members.get(index);
             var member = entry.member();
             ids[index] = member.memberId();
+            occurrences[index] = entry.occurrenceId();
             domains[index] = entry.locator().domain().name();
             keys[index] = entry.locator().key();
             revisions[index] = entry.locator().revision();
@@ -132,22 +134,23 @@ final class JdbcDatasetPhysicalManifestIntakes {
             retained[index] = entry.retainedBytes();
         }
         try (var insert = connection.prepareStatement("""
-                INSERT INTO dataset_physical_manifest_intake_members(build_id,member_id,locator_domain,locator_key,
-                    locator_revision,data_object_id,split_base64,split_sha256,retained_bytes)
-                SELECT ?,batch.* FROM unnest(?::text[],?::text[],?::text[],?::text[],?::text[],
+                INSERT INTO dataset_physical_manifest_intake_members(build_id,member_id,occurrence_id,
+                    locator_domain,locator_key,locator_revision,data_object_id,split_base64,split_sha256,retained_bytes)
+                SELECT ?,batch.* FROM unnest(?::text[],?::integer[],?::text[],?::text[],?::text[],?::text[],
                     ?::text[],?::text[],?::bigint[])
-                    AS batch(member_id,locator_domain,locator_key,locator_revision,data_object_id,
+                    AS batch(member_id,occurrence_id,locator_domain,locator_key,locator_revision,data_object_id,
                         split_base64,split_sha256,retained_bytes)
                 """)) {
             insert.setString(1, buildId);
             insert.setObject(2, ids);
-            insert.setObject(3, domains);
-            insert.setObject(4, keys);
-            insert.setObject(5, revisions);
-            insert.setObject(6, objects);
-            insert.setObject(7, descriptors);
-            insert.setObject(8, digests);
-            insert.setObject(9, retained);
+            insert.setObject(3, occurrences);
+            insert.setObject(4, domains);
+            insert.setObject(5, keys);
+            insert.setObject(6, revisions);
+            insert.setObject(7, objects);
+            insert.setObject(8, descriptors);
+            insert.setObject(9, digests);
+            insert.setObject(10, retained);
             if (insert.executeUpdate() != count) {
                 throw new IllegalStateException("Physical Dataset staged member batch differs");
             }
@@ -252,7 +255,8 @@ final class JdbcDatasetPhysicalManifestIntakes {
         void accept(DatasetPhysicalManifest.Member member) {
             if (failed) throw new IllegalStateException("Physical Dataset intake is aborted");
             try {
-                var locator = verifier.require(member);
+                var verified = verifier.verify(member);
+                var locator = verified.locator();
                 long cost = locator.retainedBytes(member.split());
                 if (progress.members() + members.size() >= DatasetPhysicalManifest.MAX_ROOT_MEMBERS
                         || cost > DatasetPhysicalManifest.MAX_ROOT_BYTES - progress.retainedBytes() - bytes
@@ -261,7 +265,7 @@ final class JdbcDatasetPhysicalManifestIntakes {
                 }
                 if (members.size() == DatasetPhysicalManifest.MAX_PAGE_MEMBERS
                         || cost > DatasetPhysicalManifest.MAX_PAGE_BYTES - bytes) flush();
-                members.add(new StagedMember(member, locator.identity(), cost));
+                members.add(new StagedMember(member, verified.occurrenceId(), locator.identity(), cost));
                 bytes += cost;
             } catch (RuntimeException | Error failure) {
                 failed = true;

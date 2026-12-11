@@ -529,11 +529,32 @@ public final class TrainingDatasetReadService {
             TrainingDatasetStatementService.SnapshotRead read, ReadRequest lease,
             DatasetPhysicalSplitPlan.Checkpoint from, int maxRows, PhysicalLocatorPagePlan.Projection projection,
             Consumer<PhysicalPageScope> admittedScope) {
+        if (read.members().size() > 1) {
+            return dispatchVectorPage(state, read, lease, from, maxRows, projection, admittedScope);
+        }
         return switch (TrainingDatasetStatementService.locatorDomain(read)) {
             case OBJECT_REVISION -> dispatchPhysicalPage(state, read, lease, from, maxRows, projection, admittedScope);
             case MANIFEST_PARTITION -> dispatchNativePartitionPage(
                     state, read, lease, from, maxRows, projection, admittedScope);
         };
+    }
+
+    private CompletionStage<QueryDispatchOutcome> dispatchVectorPage(QueryStateMachine state,
+            TrainingDatasetStatementService.SnapshotRead read, ReadRequest lease,
+            DatasetPhysicalSplitPlan.Checkpoint from, int maxRows, PhysicalLocatorPagePlan.Projection projection,
+            Consumer<PhysicalPageScope> admittedScope) {
+        if (!state.tryTransition(QueryState.PLANNING)) return cancelled();
+        var plan = statements.prepareVectorManifest(read);
+        var page = plan.preparePage(from, maxRows, projection.columns(), nativeReadReceipts);
+        admittedScope.accept(PhysicalPageScope.of(lease, read.version().definition().outputSchemaSha256(),
+                page.from(), maxRows, projection.columns()));
+        var selector = workerPlacement.get().bindStagePlacement(read.session().tenantId());
+        var placement = selectPageWorker(selector, read.session().tenantId(),
+                page.objectBytes(), PhysicalLocatorPagePlan::supportsPage);
+        var logicalTypes = projection.logicalTypes(read.relation().stageGraph().stages().get(0).resultColumnTypes());
+        var task = DatasetReadPageTasks.vector(read.session(), page, placement.grant(), lease, logicalTypes,
+                clock.instant());
+        return issuePhysicalPage(state, lease, placement.worker(), task);
     }
 
     private CompletionStage<QueryDispatchOutcome> dispatchPhysicalPage(QueryStateMachine state,

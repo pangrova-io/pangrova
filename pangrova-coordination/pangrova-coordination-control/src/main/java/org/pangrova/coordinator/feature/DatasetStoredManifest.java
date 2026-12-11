@@ -54,16 +54,24 @@ final class DatasetStoredManifest<T> {
             DatasetPhysicalManifest.Store store, TrainingDatasetLifecycleStore.Key key,
             TrainingDatasetLifecycleStore.Intent intent, Clock clock,
             DatasetPhysicalManifest.Members enumerate, Decoder<T> decoder) {
+        return openOrSeal(context.manifestSha256(), context.storageScopeSha256(), store, key, intent, clock,
+                enumerate, decoder);
+    }
+
+    static <T> DatasetStoredManifest<T> openOrSeal(String logicalManifest, String storageScope,
+            DatasetPhysicalManifest.Store store, TrainingDatasetLifecycleStore.Key key,
+            TrainingDatasetLifecycleStore.Intent intent, Clock clock,
+            DatasetPhysicalManifest.Members enumerate, Decoder<T> decoder) {
         var header = store.find(key, intent, clock.instant()).orElseGet(() -> {
-            var sealed = store.sealMembers(key, intent, context.storageScopeSha256(), enumerate, clock);
+            var sealed = store.sealMembers(key, intent, storageScope, enumerate, clock);
             var reopened = store.find(key, intent, clock.instant()).orElseThrow();
             if (!sealed.equals(reopened)) {
                 throw new IllegalStateException("Persisted physical Dataset header differs from its seal");
             }
             return reopened;
         });
-        if (!header.logicalManifestSha256().equals(context.manifestSha256())
-                || !header.storageScopeSha256().equals(context.storageScopeSha256())) {
+        if (!header.logicalManifestSha256().equals(logicalManifest)
+                || !header.storageScopeSha256().equals(storageScope)) {
             throw new IllegalStateException("Stored physical Dataset manifest differs from its admitted context");
         }
         return new DatasetStoredManifest<>(header, store, key, intent, clock, decoder);

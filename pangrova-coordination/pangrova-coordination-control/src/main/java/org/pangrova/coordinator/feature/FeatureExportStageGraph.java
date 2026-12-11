@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.feature;
 
+import org.pangrova.protocol.substrait.IndependentUnionInputs;
 import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.coordinator.query.execution.split.SplitPlacementWeight;

@@ -1,5 +1,23 @@
 package org.pangrova.persistence.ai.postgresql.feature;
 
+import io.substrait.proto.NamedStruct;
+import io.substrait.proto.Plan;
+import io.substrait.proto.PlanRel;
+import io.substrait.proto.ReadRel;
+import io.substrait.proto.Rel;
+import io.substrait.proto.RelRoot;
+import io.substrait.proto.SetRel;
+import io.substrait.proto.Type;
+import org.pangrova.ai.control.feature.DatasetPhysicalManifest;
+import org.pangrova.ai.control.feature.DatasetPhysicalSourceVector;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.protocol.source.DataSplitProtoCodec;
+import org.pangrova.protocol.source.ExactSourceReadContract;
+import org.pangrova.protocol.v2.CatalogExecutionBinding;
+import org.pangrova.protocol.v2.DataSplit;
+import org.pangrova.protocol.v2.FileFormat;
+import org.pangrova.protocol.v2.FileSplitDetail;
 import java.nio.charset.StandardCharsets;
 import java.sql.SQLException;
 import java.time.Instant;
@@ -51,6 +69,102 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
     @Test
     void atomicallyReservesCompletePolicyAndRetiresOnlyAfterEverySourceIsProven() throws Exception {
         verify(MigratedPostgres.create());
+    }
+
+    @Test
+    void physicalUnionReopensOriginalOccurrencesUsingTheExistingStagedManifest() throws Exception {
+        verifyPhysicalUnion(MigratedPostgres.create());
+    }
+
+    /** Two ordinary immutable table selections sharing one physical object retain UNION ALL multiplicity. */
+    static void verifyPhysicalUnion(DataSource db) {
+        String root = "s3://bucket/table";
+        String scopeSha = Sha256Digests.sha256Hex("original-shared-source-route");
+        var catalog = CatalogExecutionBinding.newBuilder().setCatalogName("cat").setCatalogIncarnationId("instance")
+                .setCatalogRevision(1).setConnectorProvider("iceberg").setConfigurationFingerprint(
+                        org.pangrova.protocol.checksum.ProtocolChecksums.sha256(new byte[32])).build();
+        String catalogSha = Sha256Digests.sha256Hex(catalog.toByteArray());
+        var first = new Source("cat.raw.a", "4", "ICEBERG", "uuid-a", root, "schema-a");
+        var second = new Source("cat.raw.b", "7", "ICEBERG", "uuid-b", root, "schema-b");
+        var key = new Key(new TrainingDatasetId("tenant-a", "lake", "ml", "physical_union"), 312);
+        var base = definition(key, first);
+        var rowSchema = NamedStruct.newBuilder().addNames("label").setStruct(Type.Struct.newBuilder()
+                .setNullability(Type.Nullability.NULLABILITY_REQUIRED).addTypes(Type.newBuilder()
+                        .setI64(Type.I64.newBuilder().setNullability(Type.Nullability.NULLABILITY_REQUIRED)))).build();
+        byte[] schema = rowSchema.toByteArray();
+        var definition = new Definition(key, first, List.of("label"),
+                java.util.Base64.getEncoder().encodeToString(schema), Sha256Digests.sha256Hex(schema),
+                base.retentionUntil(), base.pinOwner(), TrainingDatasetReadStrategy.SNAPSHOT, catalogSha, false, true);
+        var a = new DatasetSourceHold(first, catalogSha, "manifest-a", definition.pinOwner());
+        var b = new DatasetSourceHold(second, catalogSha, "manifest-b", SnapshotPinOwner.forTrainingDataset(
+                DatasetSourceHold.ownerDigest(definition.pinOwner(), second.id())).id());
+        var set = SetRel.newBuilder().setOp(SetRel.SetOp.SET_OP_UNION_ALL);
+        // Compiled occurrence order is intentionally different from canonical retention owner order.
+        for (var source : List.of(second, first)) {
+            set.addInputs(Rel.newBuilder().setRead(ReadRel.newBuilder().setNamedTable(
+                    ReadRel.NamedTable.newBuilder().addAllNames(List.of(source.id().split("\\."))))
+                    .setBaseSchema(rowSchema)));
+        }
+        byte[] plan = Plan.newBuilder().addRelations(PlanRel.newBuilder().setRoot(RelRoot.newBuilder()
+                .setInput(Rel.newBuilder().setSet(set)).addNames("label"))).build().toByteArray();
+        var old = catalog(key, first, second);
+        var logical = new TrainingDatasetVersion(key.id(), key.version(), old.ownerPrincipal(),
+                old.sourceSnapshots(), old.featureVersions(), old.labelColumn(), plan, Sha256Digests.sha256Hex(plan),
+                old.splitKind(), old.splitSeed(), old.splitSpecJson(), old.schemaJson(), old.lineageJson(),
+                old.definitionJson(), old.definitionSha256(), NOW);
+        var target = new TablePermission(new QualifiedTableName("lake", "ml", "physical_union"), Set.of(),
+                Privilege.ALTER, AuthorizedReadMode.NONE, PolicySnapshot.empty());
+        var authorization = new DeferredAuthorizationScope(List.of(select("a"), select("b"), target), Optional.empty());
+        var intent = new Intent("owner", authorization);
+        var owner = store(db);
+        owner.createWithSources(logical, definition, List.of(b, a), false, NOW);
+        owner.reservePublication(key, intent, NOW);
+        for (var hold : List.of(a, b)) owner.confirmSourceHold(key, intent, hold, ignored -> {}, NOW);
+        String authSha = DeferredAuthorizationScopeCodec.sha256(authorization);
+        String manifest = TrainingDatasetLifecycleStore.publishedVectorManifest(
+                definition, logical, intent, authSha, List.of(a, b));
+        var version = owner.markSnapshotPublished(key,
+                new SnapshotPublication(manifest, a.readIdentity(), NOW), intent, NOW);
+        var vector = DatasetPhysicalSourceVector.from(version, logical, owner.sourceHolds(key),
+                Map.of(first.id(), scopeSha, second.id(), scopeSha), authSha);
+        assertThat(vector.occurrences()).extracting(value -> value.hold().source().id())
+                .containsExactly(second.id(), first.id());
+        var verifier = new DatasetPhysicalManifest.MemberVerifier(version, vector);
+        String uri = root + "/same.parquet";
+        var revision = new ExactObjectRevision(StorageType.S3, scopeSha, "table/same.parquet", "v1", 200);
+        var members = new java.util.ArrayList<DatasetPhysicalManifest.Member>();
+        for (var source : List.of(first, second)) {
+            DataSplit descriptor = DataSplitProtoCodec.buildFileSplit(
+                    new DataSplitProtoCodec.FileSplitInput("iceberg", source.id(), source.snapshot(), uri, uri,
+                            0, 200, Map.of(), FileSplitDetail.newBuilder().setFileFormat(FileFormat.FILE_FORMAT_PARQUET)
+                                    .setIceberg(org.pangrova.protocol.v2.IcebergSplitDetail.newBuilder()
+                                            .setReadMode(org.pangrova.protocol.v2.IcebergReadMode.ICEBERG_READ_MODE_SNAPSHOT)
+                                            .setSnapshotId(Long.parseLong(source.snapshot())).setDataFileSizeBytes(200))
+                                    .build())).toBuilder().setCatalog(catalog).build();
+            members.add(verifier.enroll(ExactSourceReadContract.attachIceberg(descriptor, revision, root)));
+        }
+        assertThat(members).extracting(DatasetPhysicalManifest.Member::memberId).doesNotHaveDuplicates();
+        var committed = owner.physicalManifests().forSourceVector(vector);
+        var header = committed.sealMembers(key, intent, vector.sha256(),
+                visitor -> members.forEach(visitor), java.time.Clock.fixed(NOW, java.time.ZoneOffset.UTC));
+        assertThat(header.memberCount()).isEqualTo(2);
+        var reopened = store(db).physicalManifests().forSourceVector(vector);
+        assertThat(reopened.find(key, intent, NOW)).contains(header);
+        var page = reopened.page(key, intent, header.planSha256(), "", NOW).orElseThrow();
+        assertThat(page.finalPage()).isTrue();
+        var verification = new DatasetPhysicalManifest.Verification(header, version, vector);
+        verification.accept(page.page());
+        assertThat(verification.finish()).isOne();
+        assertThat(page.page().members()).containsExactlyInAnyOrderElementsOf(members);
+        var verified = page.page().members().stream().map(verifier::verify).toList();
+        assertThat(verified).extracting(DatasetPhysicalManifest.MemberVerifier.VerifiedMember::occurrenceId)
+                .containsExactlyInAnyOrder(0, 1);
+        assertThat(verified).extracting(member -> member.locator().identity()).containsOnly(
+                new org.pangrova.ai.control.feature.DatasetPhysicalLocator.WholeObject(revision).identity());
+        for (var member : members) {
+            assertThat(reopened.pageContaining(key, intent, header.planSha256(), member.memberId(), NOW))
+                    .contains(page);
+        }
     }
 
     static void verify(DataSource db) throws Exception {

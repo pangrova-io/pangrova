@@ -726,3 +726,20 @@ rewriting existing receipts. The only read handoff is the private PREPARING
 metadata lease under the existing whole-query retirement. Public publication,
 Native/Flight admission and physical GC remain gated; ordinary single-source
 Iceberg and Lance qualification is unchanged.
+
+### Private independent source-vector locator qualification
+
+A retained UNION ALL can independently page distinct named source occurrences only when the original
+protected wire plan proves a single-stage, linear row-local branch for each source and an identical
+output schema. Expressions without a structural replay proof, repeated named sources, nested sets,
+joins and aggregates remain outside this private locator cohort. Ordinary SQL and materialized output
+retain their respective roles.
+
+Each physical occurrence is committed in compiler traversal order, independently of the retention lock
+order: source revision, original catalog deployment and read identity, retained owner, exact storage
+scope and protected one-branch plan hash. The existing durable manifest root commits this complete
+vector, including empty sources. V312 qualifies staging uniqueness by occurrence ID while retaining the
+real locator domain, key and revision. The ordinary scalar member format and commitment do not change.
+The existing bounded member index and application-confirmed checkpoint select exactly one original
+occurrence; the real Native whole-object or selected partition path forms its result task under the
+original retained read lease. This is a private qualification path, not a public capability promotion.

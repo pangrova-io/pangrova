@@ -102,6 +102,11 @@ public final class DatasetPhysicalManifest {
 
     /** Durable metadata only; every operation is bound to the existing exact Dataset lifecycle and intent. */
     public interface Store {
+        /** Explicit internal vector ownership; implementations may not treat this as a scalar manifest. */
+        default Store forSourceVector(DatasetPhysicalSourceVector vector) {
+            throw new UnsupportedOperationException("Physical source vector store is unavailable");
+        }
+
         Header seal(TrainingDatasetLifecycleStore.Key key, TrainingDatasetLifecycleStore.Intent intent,
                 Header header, Pages pages, java.time.Instant now);
 
@@ -138,8 +143,14 @@ public final class DatasetPhysicalManifest {
 
         /** Begin the canonical ordered member commitment without accumulating descriptor inventory. */
         public java.security.MessageDigest begin(int memberCount) {
+            return begin(memberCount, false);
+        }
+
+        /** Separately commits a source-vector root without changing scalar plan identities. */
+        public java.security.MessageDigest begin(int memberCount, boolean sourceVector) {
             var digest = Sha256Digests.sha256();
-            frame(digest, "dataset-physical-plan-v2", ORDER, logicalManifestSha256, schemaSha256,
+            frame(digest, sourceVector ? "dataset-physical-plan-vector-v1" : "dataset-physical-plan-v2",
+                    ORDER, logicalManifestSha256, schemaSha256,
                     normalizedPlanSha256, qualifiedSource, snapshot, sourceIdentity, catalogSha256,
                     storageScopeSha256, Integer.toString(memberCount));
             return digest;
@@ -173,20 +184,58 @@ public final class DatasetPhysicalManifest {
     public static final class MemberVerifier {
         private final TrainingDatasetLifecycleStore.Version version;
         private final DatasetPhysicalLocator.Publication publication;
+        private final DatasetPhysicalSourceVector vector;
+        private final String vectorSha256;
+        private final java.util.Map<String, DatasetPhysicalLocator.Publication> publications;
 
         /** Binds verification to the Dataset version and selected storage scope. */
         public MemberVerifier(TrainingDatasetLifecycleStore.Version version, String storageScopeSha256) {
             this.version = Objects.requireNonNull(version);
             this.publication = DatasetPhysicalLocator.forVersion(version, storageScopeSha256);
+            this.vector = null;
+            this.vectorSha256 = null;
+            this.publications = java.util.Map.of();
+        }
+
+        /** Verifies each member against its original occurrence-specific retained publication. */
+        public MemberVerifier(TrainingDatasetLifecycleStore.Version version, DatasetPhysicalSourceVector vector) {
+            this.version = Objects.requireNonNull(version);
+            this.vector = Objects.requireNonNull(vector);
+            this.vectorSha256 = vector.sha256();
+            this.publication = null;
+            var selected = new java.util.HashMap<String, DatasetPhysicalLocator.Publication>();
+            for (var occurrence : vector.occurrences()) {
+                selected.put(occurrence.hold().source().id(), DatasetPhysicalLocator.forOccurrence(
+                        version.definition().key().id().tenantId(), occurrence));
+            }
+            this.publications = java.util.Map.copyOf(selected);
+        }
+
+        private DatasetPhysicalLocator originalLocator(DataSplit split) {
+            requireSelectedSource(split);
+            return (vector == null ? publication : publications.get(split.getSourceId())).require(split);
+        }
+
+        private String memberIdentity(DatasetPhysicalLocator locator, DataSplit split, byte[] descriptor) {
+            String original = locator.memberId(version.snapshot().orElseThrow().manifestSha256(), descriptor);
+            if (vector == null) return original;
+            var occurrence = vector.requireSource(split.getSourceId());
+            var hash = Sha256Digests.sha256();
+            frame(hash, "dataset-physical-occurrence-member-v1", vectorSha256,
+                    Integer.toString(occurrence.id()), original);
+            return HexFormat.of().formatHex(hash.digest());
+        }
+
+        private int occurrenceId(DataSplit split) {
+            return vector == null ? 0 : vector.requireSource(split.getSourceId()).id();
         }
 
         /** Enrolls one descriptor from the already retained source iterator, before any projection hydration. */
         public Member enroll(DataSplit split) {
-            var locator = publication.require(split);
-            requireSelectedSource(split);
+            var locator = originalLocator(split);
             byte[] descriptor = canonical(split);
             var encoded = GenerationSplit.of(split.getDataObjectId(), descriptor);
-            return new Member(locator.memberId(version.snapshot().orElseThrow().manifestSha256(), descriptor), encoded);
+            return new Member(memberIdentity(locator, split, descriptor), encoded);
         }
 
         /** Verifies the member descriptor and commitment, returning its typed physical identity. */
@@ -195,7 +244,7 @@ public final class DatasetPhysicalManifest {
         }
 
         /** One verified immutable descriptor and its typed locator; consumers need not parse it again. */
-        public record VerifiedMember(DatasetPhysicalLocator locator, DataSplit descriptor) {
+        public record VerifiedMember(DatasetPhysicalLocator locator, DataSplit descriptor, int occurrenceId) {
             public VerifiedMember {
                 Objects.requireNonNull(locator);
                 descriptor = DataSplit.newBuilder(Objects.requireNonNull(descriptor)).build();
@@ -212,29 +261,30 @@ public final class DatasetPhysicalManifest {
             byte[] descriptor = member.split().canonicalSplitBytes();
             try {
                 var split = DataSplit.parseFrom(descriptor);
-                var locator = publication.require(split);
-                requireSelectedSource(split);
+                var locator = originalLocator(split);
                 if (!java.util.Arrays.equals(canonical(split), descriptor)
                         || !member.split().dataObjectId().equals(split.getDataObjectId())) {
                     throw new IllegalStateException("Physical manifest member differs from its enrolled source");
                 }
                 if (!Sha256Digests.equalSha256(member.memberId(),
-                        locator.memberId(version.snapshot().orElseThrow().manifestSha256(), descriptor))) {
+                        memberIdentity(locator, split, descriptor))) {
                     throw new IllegalStateException("Physical manifest member commitment differs");
                 }
-                return new VerifiedMember(locator, split);
+                return new VerifiedMember(locator, split, occurrenceId(split));
             } catch (com.google.protobuf.InvalidProtocolBufferException failure) {
                 throw new IllegalArgumentException("Invalid retained physical descriptor", failure);
             }
         }
 
         private void requireSelectedSource(DataSplit split) {
-            var source = version.definition().source();
+            var held = vector == null ? null : vector.requireSource(split.getSourceId()).hold();
+            var source = held == null ? version.definition().source() : held.source();
+            var catalog = held == null ? version.definition().sourceCatalogSha256() : held.catalogSha256();
             if (!source.id().equals(split.getSourceId())
                     || !source.snapshot().equals(split.getSourceSnapshot())
                     || !source.format().equalsIgnoreCase(split.getConnectorId())
                     || !Sha256Digests.matchesSha256(split.getCatalog().toByteArray(),
-                            version.definition().sourceCatalogSha256())) {
+                            catalog)) {
                 throw new IllegalStateException("Physical manifest member differs from its enrolled source");
             }
         }
@@ -245,7 +295,10 @@ public final class DatasetPhysicalManifest {
         private final Header header;
         private final java.security.MessageDigest hash;
         private final MemberVerifier members;
-        private final java.util.HashSet<DatasetPhysicalLocator.Identity> locators = new java.util.HashSet<>();
+
+        private record OccurrenceLocator(int occurrence, DatasetPhysicalLocator.Identity locator) {}
+
+        private final java.util.HashSet<OccurrenceLocator> locators = new java.util.HashSet<>();
         private int count;
         private int pages;
         private long bytes;
@@ -255,17 +308,29 @@ public final class DatasetPhysicalManifest {
 
         /** Begin verification from immutable logical publication and selected storage scope. */
         public Verification(Header header, TrainingDatasetLifecycleStore.Version version, String normalizedPlanSha256) {
+            this(header, version, normalizedPlanSha256, Optional.empty());
+        }
+
+        public Verification(Header header, TrainingDatasetLifecycleStore.Version version,
+                DatasetPhysicalSourceVector vector) {
+            this(header, version, vector.planSha256(), Optional.of(vector));
+        }
+
+        private Verification(Header header, TrainingDatasetLifecycleStore.Version version, String normalizedPlanSha256,
+                Optional<DatasetPhysicalSourceVector> vector) {
             this.header = Objects.requireNonNull(header);
             if (header.memberCount() > MAX_MEMBERS) {
                 throw new IllegalArgumentException("Physical Dataset in-memory verification exceeds its member budget");
             }
-            members = new MemberVerifier(version, header.storageScopeSha256());
+            members = vector.map(value -> new MemberVerifier(version, value))
+                    .orElseGet(() -> new MemberVerifier(version, header.storageScopeSha256()));
             if (!Sha256Digests.equalSha256(header.logicalManifestSha256(),
-                    version.snapshot().orElseThrow().manifestSha256())) {
+                    version.snapshot().orElseThrow().manifestSha256())
+                    || vector.filter(value -> !value.sha256().equals(header.storageScopeSha256())).isPresent()) {
                 throw new IllegalStateException("Physical manifest differs from the published logical Dataset");
             }
             this.hash = PlanIdentity.forVersion(version, normalizedPlanSha256, header.storageScopeSha256())
-                    .begin(header.memberCount());
+                    .begin(header.memberCount(), vector.isPresent());
         }
 
         /** Verify the exact next bounded descriptor page. */
@@ -293,8 +358,9 @@ public final class DatasetPhysicalManifest {
         }
 
         private void acceptMember(Member member) {
-            var locator = members.require(member);
-            if (!locators.add(locator.identity())) {
+            var verified = members.verify(member);
+            var locator = verified.locator();
+            if (!locators.add(new OccurrenceLocator(verified.occurrenceId(), locator.identity()))) {
                 throw new IllegalStateException("Physical manifest repeats a retained physical member");
             }
             bytes += locator.retainedBytes(member.split());

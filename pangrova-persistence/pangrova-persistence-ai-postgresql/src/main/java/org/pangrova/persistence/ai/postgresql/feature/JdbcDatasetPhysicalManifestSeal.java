@@ -28,6 +28,12 @@ final class JdbcDatasetPhysicalManifestSeal {
     static Preparation prepare(Connection connection, Version version,
             JdbcDatasetPhysicalManifestIntakes.Claim claim, JdbcDatasetPhysicalManifestIntakes.Progress progress,
             Clock clock) throws SQLException {
+        return prepare(connection, version, claim, progress, clock, false);
+    }
+
+    static Preparation prepare(Connection connection, Version version,
+            JdbcDatasetPhysicalManifestIntakes.Claim claim, JdbcDatasetPhysicalManifestIntakes.Progress progress,
+            Clock clock, boolean vector) throws SQLException {
         String storageScopeSha256 = claim.storageScopeSha256();
         JdbcDatasetPhysicalManifestIntakes.requireFrozen(connection, claim, progress, clock.instant());
         var key = version.definition().key();
@@ -45,7 +51,7 @@ final class JdbcDatasetPhysicalManifestSeal {
             return new Preparation(header, true);
         }
         var header = new DatasetPhysicalManifest.Header(
-                digest(connection, identity, claim.buildId(), progress), identity.logicalManifestSha256(),
+                digest(connection, identity, claim.buildId(), progress, vector), identity.logicalManifestSha256(),
                 identity.storageScopeSha256(), progress.members());
         JdbcDatasetPhysicalManifests.prepareHeader(connection, claim, header);
         JdbcDatasetPhysicalManifestIntakes.renewFrozen(connection, claim, progress, clock.instant());
@@ -66,8 +72,8 @@ final class JdbcDatasetPhysicalManifestSeal {
 
     /** The complete seal hash uses the original version and ordered member IDs, not descriptor heap state. */
     private static String digest(Connection connection, DatasetPhysicalManifest.PlanIdentity identity,
-            String buildId, JdbcDatasetPhysicalManifestIntakes.Progress progress) throws SQLException {
-        var hash = identity.begin(progress.members());
+            String buildId, JdbcDatasetPhysicalManifestIntakes.Progress progress, boolean vector) throws SQLException {
+        var hash = identity.begin(progress.members(), vector);
         int actual = 0;
         long retainedBytes = 0;
         try (var statement = connection.prepareStatement("""

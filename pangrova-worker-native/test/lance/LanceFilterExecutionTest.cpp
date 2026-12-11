@@ -373,6 +373,68 @@ TEST_F(LanceFilterExecutionTest, SameNamedTablesInTwoCatalogsReceiveOnlyTheirOri
   for (int64_t i = 0; i < 16; ++i) EXPECT_EQ(actual[i], i + 17);
 }
 
+TEST_F(LanceFilterExecutionTest, IndependentUnionTasksPreserveRowsWithEmptySiblingBranches) {
+  const auto path = writeBitmapDataset();
+  // Retain the complete ordinary UNION ALL plan in every stage partition.
+  // The original assignment may contain input for only one of its branches.
+  auto plan = filterPlan(ROW({"id", "flag"}, {BIGINT(), BOOLEAN()}),
+      predicate(0, field(0), integer(0)), {"gt"});
+  const auto originalRead = plan.relations(0).root().input().filter().input();
+  plan.clear_extensions();
+  auto* set = plan.mutable_relations(0)->mutable_root()->mutable_input()->mutable_set();
+  set->set_op(substrait::SetRel::SET_OP_UNION_ALL);
+  for (const auto* catalog : {"west", "east"}) {
+    auto* branch = set->add_inputs();
+    *branch = originalRead;
+    auto* named = branch->mutable_read()->mutable_named_table();
+    named->clear_names();
+    named->add_names(catalog);
+    named->add_names("raw");
+    named->add_names("events");
+  }
+  const auto wire = pangrova::test::canonicalTestPlan(plan).SerializeAsString();
+  std::vector<int64_t> actual;
+  for (size_t partition = 0; partition < 2; ++partition) {
+    auto config = copyTaskConfig(path);
+    ASSERT_EQ(config.splits.size(), 2);
+    auto split = config.splits[partition];
+    split.table_name = partition == 0 ? "west.raw.events" : "east.raw.events";
+    config.splits = {split};
+    config.substrait_plan.assign(wire.begin(), wire.end());
+    pangrova::executor::TaskExecutor executor(config);
+    executor.start();
+    auto cleanup = folly::makeGuard([&] { executor.release(); });
+    std::vector<int64_t> rows;
+    bool eof = false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (!eof && std::chrono::steady_clock::now() < deadline) {
+      RowVectorPtr batch;
+      const auto rc = executor.getNextBatch(batch);
+      ASSERT_NE(rc, pangrova::executor::kError) << executor.errorMessage();
+      if (rc == pangrova::executor::kDataAvailable) {
+        ASSERT_NE(batch, nullptr);
+        DecodedVector ids(*batch->childAt(0));
+        for (vector_size_t index = 0; index < batch->size(); ++index) {
+          rows.push_back(ids.valueAt<int64_t>(index));
+        }
+      } else {
+        eof = rc == pangrova::executor::kEof;
+      }
+    }
+    ASSERT_TRUE(eof);
+    std::sort(rows.begin(), rows.end());
+    ASSERT_EQ(rows.size(), 16);
+    for (size_t index = 0; index < rows.size(); ++index) {
+      EXPECT_EQ(rows[index], static_cast<int64_t>(partition * 16 + index + 1));
+    }
+    actual.insert(actual.end(), rows.begin(), rows.end());
+  }
+  ASSERT_EQ(actual.size(), 32);
+  for (size_t index = 0; index < actual.size(); ++index) {
+    EXPECT_EQ(actual[index], static_cast<int64_t>(index + 1));
+  }
+}
+
 TEST_F(LanceFilterExecutionTest, ActualCopiesReachTaskReportAcrossSplitsAndRelease) {
   const auto path = writeBitmapDataset();
   const auto expected = actualCopyBytes(path);

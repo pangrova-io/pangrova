@@ -43,6 +43,22 @@ final class DatasetReadPageTasks {
         return physicalPageTask(session, page.planBytes(), split, objectBytes, grant, lease, originalTypes, now);
     }
 
+    static SubmitTaskRequest vector(QuerySession session, DatasetVectorPhysicalManifest.Prepared page,
+            StageResourceGrant grant, ReadRequest lease, List<ResultColumnLogicalType> originalTypes, Instant now) {
+        if (page.split().getFileDetail().hasScanPartition()) {
+            return nativePartition(session, new DatasetNativePartitionPlan.PreparedPage(
+                    page.from(), page.planBytes(), page.split(), page.objectBytes(), page.objectCount()),
+                    grant, lease, originalTypes, now);
+        }
+        var file = new DatasetPhysicalSplitPlan.QualifiedFile(page.split());
+        if (page.objectCount() != 1 || page.objectBytes() != file.revision().sizeBytes()) {
+            throw new IllegalArgumentException("Physical union object budget differs from its original receipt");
+        }
+        return wholeObject(session, new DatasetPhysicalSplitPlan.PreparedPage(
+                new DatasetPhysicalSplitPlan.Member(page.from().memberId(), file), page.from(), page.planBytes()),
+                grant, lease, originalTypes, now);
+    }
+
     private static SubmitTaskRequest physicalPageTask(QuerySession session, byte[] page, DataSplit split,
             long objectBytes, StageResourceGrant grant, ReadRequest lease,
             List<ResultColumnLogicalType> originalTypes, Instant now) {

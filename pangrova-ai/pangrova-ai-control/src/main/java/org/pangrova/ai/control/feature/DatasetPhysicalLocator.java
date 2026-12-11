@@ -100,6 +100,17 @@ public sealed interface DatasetPhysicalLocator {
     /** Select the private, format-specific row domain once per enrolled source. */
     static Publication forVersion(TrainingDatasetLifecycleStore.Version version, String scopeSha256) {
         var source = version.definition().source();
+        return publication(version.definition().key().id().tenantId(), source,
+                version.snapshot().orElseThrow().sourceReadIdentity(), scopeSha256);
+    }
+
+    static Publication forOccurrence(String tenant, DatasetPhysicalSourceVector.Occurrence occurrence) {
+        return publication(tenant, occurrence.hold().source(), occurrence.hold().readIdentity(),
+                occurrence.scopeSha256());
+    }
+
+    private static Publication publication(String tenant, TrainingDatasetLifecycleStore.Source source,
+            String readIdentity, String scopeSha256) {
         return switch (ExactSourceReadContract.locatorKind(source.format())) {
             case OBJECT_REVISION -> {
                 var publication = ExactSourceReadContract.PhysicalLocatorPublication.forSelectedSource(
@@ -112,15 +123,9 @@ public sealed interface DatasetPhysicalLocator {
                         || !Sha256Digests.isSha256Hex(scopeSha256)) {
                     throw new IllegalArgumentException("Partition locator requires an exact managed source scope");
                 }
-                yield split -> requirePartition(version, scopeSha256, split);
+                yield split -> requirePartition(tenant, source, readIdentity, scopeSha256, split);
             }
         };
-    }
-
-    private static ManifestPartition requirePartition(TrainingDatasetLifecycleStore.Version version,
-            String scopeSha256, DataSplit split) {
-        return requirePartition(version.definition().key().id().tenantId(), version.definition().source(),
-                version.snapshot().orElseThrow().sourceReadIdentity(), scopeSha256, split);
     }
 
     /** Verify one enrolled source of an immutable vector without replacing the original member identity. */
@@ -182,7 +187,8 @@ public sealed interface DatasetPhysicalLocator {
                 version.snapshot().orElseThrow().sourceReadIdentity(), scopeSha256, accepted);
     }
 
-    private static void requireAcceptedPublication(String tenant, TrainingDatasetLifecycleStore.Source source,
+    /** Checks the originally accepted source independently, including an empty occurrence. */
+    static void requireAcceptedPublication(String tenant, TrainingDatasetLifecycleStore.Source source,
             String expectedIdentity, String scopeSha256, SourceSnapshotCodec.AcceptedPublication accepted) {
         var publication = accepted.identity();
         String readIdentity = "lance-v1:" + publication.membershipId() + ":" + publication.manifestSha256();

@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.feature;
 
+import org.pangrova.protocol.substrait.IndependentUnionInputs;
 import com.google.protobuf.Any;
 import io.substrait.proto.ExchangeRel;
 import io.substrait.proto.ExtensionLeafRel;
@@ -208,6 +209,15 @@ class FeatureExportAllocationTest {
         var branches = IndependentUnionInputs.prove(stage.serializedPlan().planBytes(), sourceIds).orElseThrow();
         assertThat(branches).extracting(IndependentUnionInputs.Branch::ordinal).containsExactly(0, 1);
         assertThat(branches).extracting(IndependentUnionInputs.Branch::sourceId).containsExactly(SOURCE, right);
+        // The physical member path specializes this exact compiler output, not freshly authored SQL.
+        for (var branch : branches) {
+            byte[] one = IndependentUnionInputs.branchPlan(stage.serializedPlan().planBytes(),
+                    sourceIds, branch.ordinal());
+            byte[] page = new PhysicalLocatorPagePlan(one, List.of(branch.sourceId().split("\\.")))
+                    .page(-1, 2, List.of("id"));
+            assertThat(CompiledScanSchemas.occurrences(page))
+                    .extracting(CompiledScanSchemas.ReadOccurrence::sourceId).containsExactly(branch.sourceId());
+        }
         var leftSplits = List.of(partition(SOURCE, "left-0", 1200), partition(SOURCE, "left-1", 60));
         var rightSplits = List.of(partition(right, "right-0", 300), partition(right, "right-1", 40));
         var allocations = Map.of(SOURCE, leftSplits, right, rightSplits);

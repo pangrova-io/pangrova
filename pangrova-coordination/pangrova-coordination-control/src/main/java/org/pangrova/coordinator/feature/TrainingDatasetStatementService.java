@@ -76,6 +76,7 @@ public final class TrainingDatasetStatementService {
     private final StorageAuthorityResolver storageAuthority;
     private final PhysicalManifestPlanner physicalManifestPlanner;
     private final PartitionManifestPlanner partitionManifestPlanner;
+    private final VectorManifestPlanner vectorManifestPlanner;
     private final TrainingDatasetRetentionMaintenance retentionMaintenance;
     private final TrainingDatasetDefinitionValidator validator = new TrainingDatasetDefinitionValidator();
     private final Clock clock;
@@ -93,6 +94,11 @@ public final class TrainingDatasetStatementService {
     @FunctionalInterface
     private interface PartitionManifestPlanner {
         DatasetNativePartitionPlan.Stored prepare(SnapshotRead read, Clock clock);
+    }
+
+    @FunctionalInterface
+    private interface VectorManifestPlanner {
+        DatasetVectorPhysicalManifest.Stored prepare(SnapshotRead read, Clock clock);
     }
 
     /** Borrowed V215/V180 authority for accepted Paimon metadata and durable Dataset owners. */
@@ -174,6 +180,8 @@ public final class TrainingDatasetStatementService {
         physicalManifestPlanner = (read, lifecycleClock) -> DatasetPhysicalSplitPlan.prepareStored(
                 read, catalogs, retention, lifecycle, lifecycleClock);
         partitionManifestPlanner = (read, lifecycleClock) -> DatasetNativePartitionPlan.prepare(
+                read, catalogs, retention, lifecycle, lifecycleClock);
+        vectorManifestPlanner = (read, lifecycleClock) -> DatasetVectorPhysicalManifest.prepare(
                 read, catalogs, retention, lifecycle, lifecycleClock);
         this.clock = Objects.requireNonNull(clock);
         retentionMaintenance = new TrainingDatasetRetentionMaintenance(lifecycle, jobs, this::releaseSources,
@@ -888,7 +896,13 @@ public final class TrainingDatasetStatementService {
 
     /** Server-authored ordinary snapshot read, not an ordered split/range cursor. */
     record SnapshotRead(Version version, QuerySession session, String sql, Intent intent, AuthorizedRelation relation,
-            List<SourceHoldStatus> members, Consumer<DatasetSourceHold> validateOwner) {}
+            List<SourceHoldStatus> members, Consumer<DatasetSourceHold> validateOwner,
+            TrainingDatasetVersion logical) {
+        SnapshotRead(Version version, QuerySession session, String sql, Intent intent, AuthorizedRelation relation,
+                List<SourceHoldStatus> members, Consumer<DatasetSourceHold> validateOwner) {
+            this(version, session, sql, intent, relation, members, validateOwner, null);
+        }
+    }
 
     SnapshotRead snapshotRead(Key key, QuerySession caller, String manifestSha256) {
         var candidate = requireOwner(key, caller);
@@ -917,7 +931,7 @@ public final class TrainingDatasetStatementService {
         var fence = DatasetRetainedSourceAuthority.pinnedFence(version, candidate, members, compiled.relation(),
                 validateOwner);
         return new SnapshotRead(version, compiled.selectedSession().withSnapshotReadFence(fence),
-                compiled.definition().query(), intent, compiled.relation(), members, validateOwner);
+                compiled.definition().query(), intent, compiled.relation(), members, validateOwner, candidate);
     }
 
     /**
@@ -932,6 +946,7 @@ public final class TrainingDatasetStatementService {
             if (caller.queryAuthority().orElseThrow().isClosed()) {
                 throw invalid("Dataset physical metadata query closed during compilation");
             }
+            if (read.members().size() > 1) return prepareVectorManifest(read);
             return switch (locatorDomain(read)) {
                 case OBJECT_REVISION -> preparePhysicalManifest(read);
                 case MANIFEST_PARTITION -> preparePartitionManifest(read);
@@ -952,6 +967,10 @@ public final class TrainingDatasetStatementService {
     /** The private page dispatch already holds its admitted read operation and durable lease. */
     DatasetNativePartitionPlan.Stored preparePartitionManifest(SnapshotRead read) {
         return partitionManifestPlanner.prepare(read, clock);
+    }
+
+    DatasetVectorPhysicalManifest.Stored prepareVectorManifest(SnapshotRead read) {
+        return vectorManifestPlanner.prepare(read, clock);
     }
 
     private static ConnectorReadSelection exactSelection(AuthorizedRelation relation, SourceSelector selector) {
