@@ -6,7 +6,9 @@ import org.apache.paimon.Snapshot;
 public enum PaimonManifestSelectionKind {
     APPEND(Snapshot.CommitKind.APPEND, "append", false),
     APPEND_COMPACTED_BASE(Snapshot.CommitKind.APPEND, "append-after-compaction", true),
-    COMPACT(Snapshot.CommitKind.COMPACT, "compaction", true);
+    COMPACT(Snapshot.CommitKind.COMPACT, "compaction", true),
+    FIXED_PRIMARY_KEY_APPEND(Snapshot.CommitKind.APPEND, "fixed-primary-key-append", true),
+    FIXED_PRIMARY_KEY_COMPACT(Snapshot.CommitKind.COMPACT, "fixed-primary-key-compaction", true);
 
     private final Snapshot.CommitKind commitKind;
     private final String label;
@@ -23,8 +25,13 @@ public enum PaimonManifestSelectionKind {
     public String label() { return label; }
     public boolean mergesHistory() { return mergesHistory; }
 
-    /** APPEND delta is always additive, even when its original base has accepted compaction history. */
+    public boolean fixedPrimaryKey() {
+        return this == FIXED_PRIMARY_KEY_APPEND || this == FIXED_PRIMARY_KEY_COMPACT;
+    }
+
+    /** APPEND delta is additive; the original base may contain compacted history. */
     public boolean allowsDeletes(boolean base) {
-        return this == COMPACT || (base && this == APPEND_COMPACTED_BASE);
+        return this == COMPACT || this == FIXED_PRIMARY_KEY_COMPACT
+                || (base && (this == APPEND_COMPACTED_BASE || this == FIXED_PRIMARY_KEY_APPEND));
     }
 }

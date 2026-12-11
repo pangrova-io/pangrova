@@ -55,6 +55,12 @@ class PaimonFixedPrimaryKeyCompactionTest {
             var entries = table.store().newScan().withSnapshot(parent).readFileIterator();
             while (entries.hasNext()) source.add(entries.next().file());
             assertThat(source).hasSizeGreaterThan(1);
+            var budget = PaimonManifestClosure.Budget.maximum();
+            var selected = PaimonManifestClosure.inspectFixedPrimaryKeySelection(
+                    table, parent, table.fileIO(), budget, () -> {});
+            assertThat(selected.completeBucket(0).stream().map(DataFileMeta::fileName))
+                    .containsExactlyInAnyOrderElementsOf(source.stream().map(DataFileMeta::fileName).toList());
+            assertThat(selected.physical().dataFiles()).hasSize(source.size());
             var compact = table.copy(Map.of(CoreOptions.WRITE_ONLY.key(), "false",
                     CoreOptions.COMPACTION_FORCE_REWRITE_ALL_FILES.key(), "true"));
             var user = "compact-" + UUID.randomUUID();
@@ -66,7 +72,7 @@ class PaimonFixedPrimaryKeyCompactionTest {
                 writer.compact(partition, 0, true);
                 var messages = writer.prepareCommit();
                 assertThat(messages).hasSize(1);
-                var proof = PaimonFixedPrimaryKeyCompaction.verify(table, parent, partition, 0, source,
+                var proof = PaimonFixedPrimaryKeyCompaction.verify(table, parent, partition, 0, budget,
                         messages.get(0), io, 1024 * 1024, () -> {});
                 assertThat(proof.rows().count()).isEqualTo(2);
                 assertThat(proof.before()).hasSize(source.size());
@@ -76,6 +82,16 @@ class PaimonFixedPrimaryKeyCompactionTest {
             catalog.invalidateTable(TABLE);
             var current = (FileStoreTable) catalog.getTable(TABLE);
             assertThat(rows(current)).isEqualTo(expected(2L, "back", 7L, null));
+            var snapshot = current.latestSnapshot().orElseThrow();
+            var currentSelection = PaimonManifestClosure.inspectFixedPrimaryKeySelection(
+                    current, snapshot, current.fileIO(), budget, () -> {});
+            var live = new ArrayList<String>();
+            var currentEntries = current.store().newScan().withSnapshot(snapshot).readFileIterator();
+            while (currentEntries.hasNext()) live.add(currentEntries.next().file().fileName());
+            assertThat(currentSelection.completeBucket(0).stream().map(DataFileMeta::fileName))
+                    .containsExactlyInAnyOrderElementsOf(live);
+            assertThat(currentSelection.physical().dataFiles().keySet())
+                    .doesNotContainAnyElementsOf(selected.physical().dataFiles().keySet());
             assertThat(rows(current.copy(Map.of("scan.snapshot-id", Long.toString(old)))))
                     .isEqualTo(expected(2L, "removed", 7L, "first"));
         }

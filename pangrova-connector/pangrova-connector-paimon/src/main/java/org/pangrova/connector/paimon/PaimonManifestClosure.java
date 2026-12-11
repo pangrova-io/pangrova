@@ -5,6 +5,7 @@ import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.FileEntry;
@@ -69,6 +70,7 @@ final class PaimonManifestClosure {
     private final TreeMap<String, CatalogObjectMembership.Required> selected =
             new TreeMap<>(PaimonManifestClosure::utf8Order);
     private final TreeMap<String, DataFile> dataFiles = new TreeMap<>(PaimonManifestClosure::utf8Order);
+    private final Map<String, DataFileMeta> fixedPrimaryKeyFiles = new LinkedHashMap<>();
     private long pathBytes;
     private long encoded;
     private int opens;
@@ -113,6 +115,34 @@ final class PaimonManifestClosure {
         }
     }
 
+    /** A private fixed-key cohort carries the actual detached SDK metadata as well as exact object membership. */
+    record FixedPrimaryKeySelection(Selection physical, Map<String, DataFileMeta> sdkFiles) {
+        FixedPrimaryKeySelection {
+            sdkFiles = Map.copyOf(sdkFiles);
+            if (!physical.dataFiles().keySet().equals(sdkFiles.keySet())) {
+                throw new IllegalArgumentException("Fixed primary-key manifest metadata differs from its objects");
+            }
+        }
+
+        List<DataFileMeta> completeBucket(int bucket) {
+            return physical.dataFiles().values().stream().filter(file -> file.bucket() == bucket)
+                    .sorted(java.util.Comparator.comparing(DataFile::uri, PaimonManifestClosure::utf8Order))
+                    .map(file -> sdkFiles.get(file.uri())).toList();
+        }
+    }
+
+    /** Reopen only the requested official fixed primary-key snapshot; the append contracts are unchanged. */
+    static FixedPrimaryKeySelection inspectFixedPrimaryKeySelection(FileStoreTable table, Snapshot snapshot,
+            FileIO reader, Budget budget, Runnable checkpoint) throws IOException {
+        var kind = switch (snapshot.commitKind()) {
+            case APPEND -> PaimonManifestSelectionKind.FIXED_PRIMARY_KEY_APPEND;
+            case COMPACT -> PaimonManifestSelectionKind.FIXED_PRIMARY_KEY_COMPACT;
+            default -> throw new UnsupportedOperationException("Unsupported fixed primary-key snapshot kind");
+        };
+        var walk = walk(table, snapshot, reader, budget, checkpoint, kind);
+        return new FixedPrimaryKeySelection(walk.selection(), walk.fixedPrimaryKeyFiles);
+    }
+
     static Selection inspectAppendSelection(FileStoreTable table, Snapshot s, FileIO reader, Budget budget)
             throws IOException {
         return inspectAppendSelection(table, s, reader, budget, () -> {});
@@ -140,11 +170,20 @@ final class PaimonManifestClosure {
 
     private static Selection inspect(FileStoreTable table, Snapshot s, FileIO reader, Budget budget,
             Runnable checkpoint, PaimonManifestSelectionKind kind) throws IOException {
+        return walk(table, s, reader, budget, checkpoint, kind).selection();
+    }
+
+    private static PaimonManifestClosure walk(FileStoreTable table, Snapshot s, FileIO reader, Budget budget,
+            Runnable checkpoint, PaimonManifestSelectionKind kind) throws IOException {
         checkpoint.run();
         var walk = new PaimonManifestClosure(table, reader, budget, checkpoint, kind);
         walk.inspect(s);
         checkpoint.run();
-        return new Selection(List.copyOf(walk.selected.values()), walk.dataFiles);
+        return walk;
+    }
+
+    private Selection selection() {
+        return new Selection(List.copyOf(selected.values()), dataFiles);
     }
 
     private void inspect(Snapshot s) throws IOException {
@@ -156,7 +195,9 @@ final class PaimonManifestClosure {
     }
 
     private void requireSnapshotScope(Snapshot s) {
-        if (s.version() != 3 || s.commitKind() != kind.commitKind() || !table.primaryKeys().isEmpty()
+        if (s.version() != 3 || s.commitKind() != kind.commitKind()
+                || (kind.fixedPrimaryKey() ? !PaimonFixedPrimaryKeyCompaction.supports(table)
+                        : !table.primaryKeys().isEmpty())
                 || s.changelogManifestList() != null || s.changelogManifestListSize() != null
                 || s.indexManifest() != null || s.statistics() != null
                 || table.schema().id() != s.schemaId() || !ordinarySchema(table.rowType())
@@ -303,6 +344,7 @@ final class PaimonManifestClosure {
         String primary = members.get(0).toString();
         dataFiles.put(primary, new DataFile(primary, file.fileSize(), file.rowCount(), file.schemaId(),
                 entry.partition(), entry.bucket(), entry.totalBuckets(), physicalFingerprint(entry), aligned));
+        if (kind.fixedPrimaryKey()) fixedPrimaryKeyFiles.put(primary, file);
     }
 
     private org.apache.paimon.io.DataFilePathFactory requireFile(ManifestEntry entry) {
@@ -317,21 +359,26 @@ final class PaimonManifestClosure {
         return layout;
     }
 
-    private void mergeCompactionEntry(ManifestEntry entry) {
+    private void mergeCompactionEntry(ManifestEntry entry) throws IOException {
         requireFile(entry);
         var file = entry.file();
-        if (!SimpleStats.EMPTY_STATS.equals(file.keyStats()) || file.firstRowId() != null
+        if ((!kind.fixedPrimaryKey() && !SimpleStats.EMPTY_STATS.equals(file.keyStats()))
+                || file.firstRowId() != null
                 || (file.writeCols() != null && !file.writeCols().isEmpty())
                 || (file.writeColsSequences() != null && file.writeColsSequences().length != 0)) {
             throw unsupported();
         }
-        // Detach the partition, drop value statistics, and require the original
-        // append-only empty key stats. Retained keys and embedded index bytes
-        // are charged to the bounded merge metadata budget.
+        // Detach keys and metadata under the original bounded merge budget.
+        // Append keeps its original empty-key condition; the separate fixed-key
+        // route preserves exact SDK key bounds, sequence intervals and levels.
         var detached = ManifestEntry.create(entry.kind(), entry.partition().copy(), entry.bucket(),
                 entry.totalBuckets(), file.copyWithoutStats());
         if (!entry.identifier().equals(detached.identifier())) throw unsupported();
         accountMergedIdentity(detached);
+        if (kind.fixedPrimaryKey()) {
+            PaimonFixedPrimaryKeyCompaction.descriptor(table, detached.partition(), detached.bucket(),
+                    detached.totalBuckets(), detached.file());
+        }
         if (!merged.containsKey(detached.identifier()) && merged.size() >= budget.uniqueObjects()) {
             throw unsupported();
         }
