@@ -23,6 +23,8 @@ import org.pangrova.ai.control.feature.DatasetPhysicalLocator;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
+import org.pangrova.connector.api.metadata.SplitPlanningBudget;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.coordinator.generation.SnapshotGenerationSplitPlanner;
@@ -30,6 +32,7 @@ import org.pangrova.coordinator.metadata.RetainedCatalogDeployment;
 import org.pangrova.generation.api.page.GenerationSplit;
 import org.pangrova.metadata.api.enums.CatalogDeploymentUse;
 import org.pangrova.planner.analysis.AuthorizedRelation;
+import org.pangrova.protocol.catalog.PaimonRetainedFileRead;
 import org.pangrova.planner.analysis.SplitSourceDescriptor;
 import org.pangrova.planner.substrait.CompiledScanSchemas;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
@@ -39,6 +42,7 @@ import org.pangrova.protocol.v2.TaskKind;
 import io.substrait.proto.NamedStruct;
 import com.google.protobuf.InvalidProtocolBufferException;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
@@ -46,12 +50,24 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.Optional;
+import java.util.function.Consumer;
 
 /** Exact, bounded serving inputs for protected relational export. Ordered outputs are NOT input row unions. */
 final class RetainedTrainingExportSources {
     private RetainedTrainingExportSources() {}
 
-    record Member(DatasetSourceHold hold, ConnectorSession session, RetainedCatalogDeployment deployment) {}
+    @FunctionalInterface
+    interface PaimonPublicationReader {
+        ConnectorReadSelection inspect(Runnable checkpoint, Consumer<PaimonRetainedFileRead> visitor);
+    }
+
+    record Member(DatasetSourceHold hold, ConnectorSession session, RetainedCatalogDeployment deployment,
+            Optional<PaimonPublicationReader> authoritative) {
+        Member(DatasetSourceHold hold, ConnectorSession session, RetainedCatalogDeployment deployment) {
+            this(hold, session, deployment, Optional.empty());
+        }
+    }
 
     static Selection plan(String tenant, String principal, AuthorizedRelation relation, List<Member> members,
             SnapshotGenerationSplitPlanner splitPlanner) {
@@ -66,18 +82,7 @@ final class RetainedTrainingExportSources {
                 || !scans.keySet().equals(relation.sourceSchemaNames())) {
             throw invalid("Training export differs from its exact set of compiled retained inputs");
         }
-        // Check the entire protected scope before the first connector is allowed to enumerate.
-        for (var member : members) {
-            var hold = member.hold();
-            var id = hold.source().id();
-            if (!principal.equals(member.session().getUser())
-                    || !tenant.equals(member.session().getProperties().get("tenant_id"))
-                    || member.deployment().descriptor().deploymentUse() != CatalogDeploymentUse.SERVING
-                    || !member.deployment().fingerprint().equals(hold.catalogSha256())) {
-                throw invalid("Retained export requires its principal, tenant and exact serving deployment");
-            }
-            DatasetSelectedSourceEvidence.requireSelection(hold, scans.get(id), relation.requireSourceSchema(id));
-        }
+        validateMembers(tenant, principal, relation, members, scans);
         requireStageOccurrences(relation, scans.keySet());
         var splits = new LinkedHashMap<String, List<GenerationSplit>>();
         var snapshots = new LinkedHashMap<String, String>();
@@ -89,9 +94,12 @@ final class RetainedTrainingExportSources {
             var source = hold.source();
             var scan = scans.get(source.id());
             var name = new QualifiedTableName(scan.catalogName(), scan.schemaName(), scan.tableName());
-            var parts = splitPlanner.enumerateSelected(name, source.snapshot(), member.session(),
-                    scan.readBinding().orElseThrow(), member.deployment(),
-                    budget.forSource(remaining, budget.fileGranularity()));
+            var sourceBudget = budget.forSource(remaining, budget.fileGranularity());
+            var selected = scan.readBinding().orElseThrow();
+            var parts = member.authoritative().isPresent()
+                    ? enumeratePaimon(member, selected, sourceBudget)
+                    : splitPlanner.enumerateSelected(name, source.snapshot(), member.session(), selected,
+                            member.deployment(), sourceBudget);
             remaining = Math.subtractExact(remaining, parts.size());
             snapshots.put(source.id(), source.snapshot());
             splits.put(source.id(), parts);
@@ -102,6 +110,54 @@ final class RetainedTrainingExportSources {
         }
         return new Selection(Map.copyOf(splits), Map.copyOf(snapshots),
                 members.size() == 1 ? "" : HexFormat.of().formatHex(digest.digest()));
+    }
+
+    private static void validateMembers(String tenant, String principal, AuthorizedRelation relation,
+            List<Member> members, Map<String, SplitSourceDescriptor> scans) {
+        // Check the entire protected scope before the first connector is allowed to enumerate.
+        for (var member : members) {
+            var hold = member.hold();
+            var id = hold.source().id();
+            if (!principal.equals(member.session().getUser())
+                    || !tenant.equals(member.session().getProperties().get("tenant_id"))
+                    || member.deployment().descriptor().deploymentUse() != CatalogDeploymentUse.SERVING
+                    || !member.deployment().fingerprint().equals(hold.catalogSha256())) {
+                throw invalid("Retained export requires its principal, tenant and exact serving deployment");
+            }
+            DatasetSelectedSourceEvidence.requireSelection(hold, scans.get(id), relation.requireSourceSchema(id));
+            if ("PAIMON".equals(hold.source().format()) != member.authoritative().isPresent()) {
+                throw invalid("Exact Paimon export requires its authoritative retained publication reader");
+            }
+            if (member.authoritative().isPresent()) {
+                if (members.size() < 2) throw invalid("Paimon export requires a retained source vector");
+                TrainingDatasetSourceRetention.requireServingPaimon(member.deployment());
+            }
+        }
+    }
+
+    private static List<GenerationSplit> enumeratePaimon(Member member, ConnectorReadSelection selected,
+            SplitPlanningBudget budget) {
+        var splits = new ArrayList<GenerationSplit>();
+        var objects = new HashSet<String>();
+        Runnable checkpoint = () -> {
+            budget.check(splits.size());
+            member.deployment().verifyCurrent();
+        };
+        checkpoint.run();
+        var actual = member.authoritative().orElseThrow().inspect(checkpoint, file -> {
+            budget.check((long) splits.size() + 1);
+            var split = file.submissionSplit();
+            DatasetSelectedSourceEvidence.requireSplit(member.hold(), split);
+            int encodedBytes = split.getSerializedSize();
+            if (budget.encodedMetadata().reserve(encodedBytes) != encodedBytes) {
+                throw invalid("Retained Paimon export exceeds its shared encoded metadata budget");
+            }
+            splits.add(SnapshotGenerationSplitPlanner.canonicalGenerationSplit(
+                    split, member.hold().source().snapshot(), objects));
+        });
+        DatasetRetainedSourceAuthority.requirePaimonSelection(actual, selected);
+        checkpoint.run();
+        return List.copyOf(splits);
     }
 
     /**

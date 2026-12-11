@@ -541,20 +541,24 @@ public final class DatasetRetainedSourceAuthority {
             for (var scan : relation.sources()) {
                 if (hold.source().id().equals(scan.qualifiedName())) {
                     var compiled = scan.readBinding().orElseThrow();
-                    if (!actual.declaration().equals(compiled.declaration())
-                            || !actual.schemaIdentity().equals(compiled.schemaIdentity())
-                            || !actual.snapshotId().equals(compiled.snapshotId())
-                            || !actual.sourceIdentity().equals(compiled.sourceIdentity())
-                            || !actual.handle().equals(compiled.handle())) {
-                        throw new IllegalStateException(
-                                "Paimon inspected declaration differs from the protected selection");
-                    }
+                    requirePaimonSelection(actual, compiled);
                 }
             }
         }
         // A SQL PINNED receipt is never a live physical owner proof after connector I/O either.
         retained.forEach(member -> validateOwner.accept(member.hold()));
         checkpoint.run();
+    }
+
+    static void requirePaimonSelection(org.pangrova.connector.api.metadata.table.ConnectorReadSelection actual,
+            org.pangrova.connector.api.metadata.table.ConnectorReadSelection compiled) {
+        if (!actual.declaration().equals(compiled.declaration())
+                || !actual.schemaIdentity().equals(compiled.schemaIdentity())
+                || !actual.snapshotId().equals(compiled.snapshotId())
+                || !actual.sourceIdentity().equals(compiled.sourceIdentity())
+                || !actual.handle().equals(compiled.handle())) {
+            throw new IllegalStateException("Paimon inspected declaration differs from the protected selection");
+        }
     }
 
     private static void verifyPlanningSchemas(TrainingDatasetLifecycleStore.SnapshotPlanningReceipt receipt,

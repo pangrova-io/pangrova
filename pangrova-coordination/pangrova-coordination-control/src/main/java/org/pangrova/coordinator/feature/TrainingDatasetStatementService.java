@@ -271,7 +271,8 @@ public final class TrainingDatasetStatementService {
         QuerySession sourceSession = sourceSession(session, definition);
         var contexts = definition.sources().stream()
                 .map(selector -> retention.sourceContext(sourceSession, selector,
-                        mode.metadataQualification())).toList();
+                        mode.metadataQualification(), definition.strategy() == TrainingDatasetReadStrategy.MATERIALIZED
+                                && definition.sources().size() > 1)).toList();
         boolean privateSingleton = mode.metadataQualification() && contexts.size() == 1;
         if (privateSingleton) requirePrivateSingleton(contexts);
         var compiled = compileSelected(definition.query(), sourceSession, contexts, mode);
@@ -312,6 +313,7 @@ public final class TrainingDatasetStatementService {
     private AuthorizedRelation compileSelected(String query, QuerySession session,
             List<SourceContext> contexts, DatasetCreationMode mode) {
         return mode.metadataQualification()
+                || contexts.stream().anyMatch(context -> context.materializedVector() && context.paimon().isPresent())
                 ? compiler.compile(query, session, retention.selectContexts(contexts),
                         retention.metadataOnlyDeployments(contexts))
                 : compiler.compile(query, session);
@@ -405,15 +407,14 @@ public final class TrainingDatasetStatementService {
             var member = statuses.get(i);
             var context = publication.contexts().get(i);
             retention.verifySourceContext(context);
-            retention.validate(version, member);
-            inputs.add(new RetainedTrainingExportSources.Member(member.hold(), context.connector(),
-                    context.deployment()));
+            retention.validate(version, member, statuses.size());
+            inputs.add(retention.exportMember(version, member, statuses.size(), context, checkOwner));
         }
         var prepared = planner.prepareRetained(
                 publication.exportDefinition(), principal, publication.relation(), inputs,
                 version.definition().retainedMaterializedVector(statuses.size()),
                 version.definition().privateMaterializedVector(statuses.size()));
-        statuses.forEach(member -> retention.validate(version, member));
+        statuses.forEach(member -> retention.validate(version, member, statuses.size()));
         if (prepared.declaredProfile().isPresent()) {
             checkOwner.run();
             planner.verifyPreparedStorageProfile(prepared, key.id().tenantId());
@@ -570,7 +571,8 @@ public final class TrainingDatasetStatementService {
         var selectedSession = sourceSession(session, definition);
         var contexts = definition.sources().stream()
                 .map(selector -> retention.sourceContext(selectedSession, selector,
-                        mode.metadataQualification())).toList();
+                        mode.metadataQualification(), definition.strategy() == TrainingDatasetReadStrategy.MATERIALIZED
+                                && definition.sources().size() > 1)).toList();
         if (version.definition().privateSingletonQualification()) requirePrivateSingleton(contexts);
         if (definition.strategy() == TrainingDatasetReadStrategy.MATERIALIZED) {
             if (mode == DatasetCreationMode.MATERIALIZED_QUALIFICATION) {
@@ -997,7 +999,7 @@ public final class TrainingDatasetStatementService {
             var logical = catalog.findTrainingDataset(key.id(), key.version()).orElseThrow();
             var members = DatasetRetainedSourceAuthority.validate(version, logical, stored);
             DatasetRetainedSourceAuthority.requirePinned(version, members);
-            members.forEach(member -> retention.validate(version, member));
+            members.forEach(member -> retention.validate(version, member, members.size()));
             return members;
         }
         DatasetRetainedSourceAuthority.requireSinglePinned(version, stored);

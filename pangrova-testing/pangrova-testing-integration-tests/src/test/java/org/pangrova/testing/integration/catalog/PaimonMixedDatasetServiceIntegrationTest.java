@@ -69,6 +69,7 @@ import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
 import org.pangrova.persistence.security.postgresql.policy.JdbcRoleStore;
 import org.pangrova.persistence.table.postgresql.provider.PostgresTableStoreFactory;
 import org.pangrova.persistence.workflow.postgresql.generation.PostgresGenerationStores;
+import org.pangrova.persistence.jdbc.api.generation.GenerationJobSubmissionTransactions;
 import org.pangrova.persistence.workflow.postgresql.security.PostgresTableControlWriteAuthority;
 import org.pangrova.persistence.workflow.postgresql.security.PostgresTableReadPolicyAuthority;
 import org.pangrova.planner.analysis.PangrovaPlanner;
@@ -192,6 +193,8 @@ class PaimonMixedDatasetServiceIntegrationTest {
         grants.addGrant(PrivilegeGrant.of(role, Privilege.ALL, "SCHEMA", "ice", "ml", null, null));
         grants.addGrant(PrivilegeGrant.of(role, Privilege.SELECT, "TABLE", "ice", "db", "labels", null));
         grants.addGrant(PrivilegeGrant.of(role, Privilege.SELECT, "TABLE", "lake", "db", "docs", null));
+        grants.addGrant(PrivilegeGrant.of(role, Privilege.CREATE_TABLE, "SCHEMA", "lake", "db", null, null));
+        grants.addGrant(PrivilegeGrant.of(role, Privilege.ALTER, "TABLE", "lake", "db", "mixed_export", null));
         return new DynamicRbacAccessControl(grants, roles,
                 new PostgresTableReadPolicyAuthority(db, registry::requireLocalDeployment,
                         registry::requireRetainedMetadataPolicyTarget, new MetadataTableControlPolicyProjections(),
@@ -297,6 +300,12 @@ class PaimonMixedDatasetServiceIntegrationTest {
                 assertThat(reopenedStore.sourceHolds(plannedKey)).hasSize(2).allSatisfy(member ->
                         assertThat(member.state()).isEqualTo(TrainingDatasetPinState.RELEASED));
                 verifyOwners(db, reopenedStore, key, iceberg, snapshots, false);
+                var exportJobs = generation.builds(db);
+                var exportStore = exportLifecycle(db, generation, exportJobs);
+                var exportService = materializedService(db, exportStore, exportJobs, access, dispatch, registry, paimon);
+                var exportKey = verifyMaterializedExport(db, exportStore, exportJobs, exportService, caller, sql,
+                        snapshots, Instant.now().plusSeconds(120), selectedPaimon);
+                verifySelectedSourceRows(exportStore, exportKey, factory, selectedPaimon, iceberg, snapshots);
             } finally {
                 state.tryTransition(QueryState.CANCELLED);
                 tracker.sealQueryIssuance(queryId);
@@ -327,6 +336,75 @@ class PaimonMixedDatasetServiceIntegrationTest {
         assertThat(version.export()).isEmpty();
         assertThat(version.readManifestSha256()).isEmpty();
         assertThat(service.retire(key, caller).state()).isEqualTo(TrainingDatasetState.RETIRING);
+        return key;
+    }
+
+    private static JdbcTrainingDatasetLifecycleStore exportLifecycle(DataSource db,
+            PostgresGenerationStores generation, GenerationJobSubmissionTransactions jobs) {
+        return new JdbcTrainingDatasetLifecycleStore(db, jobs, generation.authority(),
+                new JdbcExecutionTransactionFence());
+    }
+
+    private static TrainingDatasetStatementService materializedService(DataSource db,
+            JdbcTrainingDatasetLifecycleStore store, org.pangrova.persistence.generation.api.job.GenerationJobStore jobs,
+            DynamicRbacAccessControl access, QueryDispatcher dispatch, CatalogRegistry registry,
+            TrainingDatasetStatementService.PaimonSourceAuthority paimon) {
+        return new TrainingDatasetStatementService(new JdbcFeatureCatalogStore(db), store, jobs, access,
+                dispatch::compileAuthorizedRelation, new SnapshotGenerationSplitPlanner(registry),
+                new TrainingDatasetStatementService.ExportStorage("s3://fixture-bucket/warehouse/exports",
+                        ignored -> Optional.empty(), 64L * 1024 * 1024),
+                registry, ignored -> { throw new AssertionError("Literal fixture declaration"); }, Optional.of(paimon));
+    }
+
+    /** The same original public read fixtures also exercise actual private materialized job enrollment. */
+    private static Key verifyMaterializedExport(DataSource db, JdbcTrainingDatasetLifecycleStore store,
+            org.pangrova.persistence.generation.api.job.GenerationJobStore jobs, TrainingDatasetStatementService service,
+            QuerySession caller, String sql, Map<String, String> snapshots, Instant retention,
+            PaimonRetainedPublication selectedPaimon) throws Exception {
+        var name = Identifier.of("lake", "db", "mixed_export");
+        var key = TrainingDatasetStatementService.key(name, 1, caller);
+        var definition = CanonicalJsonMapper.writeValueAsStringUnchecked(Map.of("source_query", sql,
+                "source_snapshots", snapshots, "schema", Map.of("id", "BIGINT"),
+                "lineage", List.of("ice.db.labels", "lake.db.docs"),
+                "retention_until_epoch_ms", retention.toEpochMilli(), "read_strategy", "MATERIALIZED"));
+        var created = service.createMaterializedQualificationCandidate(
+                new CreateTrainingDatasetStatement(name, 1, false, definition), caller);
+        assertThat(created.definition().privateMaterializedVector(2)).isTrue();
+        var pending = service.publishMaterializedQualificationCandidate(key, caller);
+        assertThat(pending.state()).isEqualTo(TrainingDatasetState.PUBLISHING);
+        assertThat(pending.pinState()).isEqualTo(TrainingDatasetPinState.PINNED);
+        assertThat(store.sourceHolds(key)).hasSize(2).allSatisfy(status ->
+                assertThat(status.state()).isEqualTo(TrainingDatasetPinState.PINNED));
+        var job = jobs.findJob("tenant", pending.export().orElseThrow().jobId()).orElseThrow();
+        assertThat(job.dependencySet().tabularInputs().orElseThrow().snapshots()).isEqualTo(snapshots);
+        assertThat(jobs.loadAuthorizedDispatchSpec("tenant", job.jobId()).stageGraph().stages())
+                .anySatisfy(stage -> assertThat(stage.sourceKeys()).contains("lake.db.docs"));
+        var exactPaimon = new java.util.LinkedHashSet<String>();
+        var actualSnapshots = new java.util.LinkedHashMap<String, String>();
+        try (var connection = db.getConnection()) {
+            var pages = new org.pangrova.persistence.generation.postgresql.query.PostgresGenerationQueries()
+                    .loadPages(connection, "tenant", job.jobId());
+            for (var page : pages) {
+                for (var input : page.splits()) {
+                    var split = org.pangrova.protocol.v2.DataSplit.parseFrom(input.canonicalSplitBytes());
+                    actualSnapshots.put(split.getSourceId(), split.getSourceSnapshot());
+                    if ("lake.db.docs".equals(split.getSourceId())) {
+                        org.pangrova.protocol.source.ExactSourceReadContract.requireTaskReaderSupported(
+                                split, org.pangrova.protocol.v2.TaskKind.TASK_KIND_READ);
+                        assertThat(org.pangrova.protocol.source.ExactSourceReadContract.publicationRoot(split))
+                                .contains(selectedPaimon.root().scope().tableRoot());
+                        exactPaimon.add(split.getDataObjectId());
+                    }
+                }
+            }
+        }
+        assertThat(actualSnapshots).isEqualTo(snapshots);
+        assertThat(exactPaimon).hasSize(1);
+        // Reconciliation revalidates the original independently pinned owner and immutable job.
+        service.validateExportSnapshot(job);
+        assertThat(service.publishMaterializedQualificationCandidate(key, caller)).isEqualTo(pending);
+        assertThat(service.terminalExportInventory(job)).isEmpty();
+        assertThat(service.computeExportInventory(job)).isEmpty();
         return key;
     }
 

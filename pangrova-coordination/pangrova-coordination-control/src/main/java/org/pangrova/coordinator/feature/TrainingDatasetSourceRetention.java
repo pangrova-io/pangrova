@@ -44,21 +44,39 @@ final class TrainingDatasetSourceRetention {
     }
 
     record SourceContext(SourceSelector selector, ConnectorSession connector,
-            RetainedCatalogDeployment deployment, Optional<ObservedMetadata> paimon) {}
+            RetainedCatalogDeployment deployment, Optional<ObservedMetadata> paimon,
+            boolean materializedVector) {}
 
     SourceContext sourceContext(QuerySession session, SourceSelector selector, boolean qualification) {
+        return sourceContext(session, selector, qualification, false);
+    }
+
+    SourceContext sourceContext(QuerySession session, SourceSelector selector, boolean qualification,
+            boolean materializedVector) {
+        if (qualification && materializedVector) {
+            throw new IllegalArgumentException("Materialized vectors require serving source contexts");
+        }
         var name = selector.name();
         var connector = SessionContextConverter.toConnectorSession(session, name.catalog(), name.schema());
         var deployment = qualification ? qualificationDeployment(name, connector) : deployment(name, connector, null);
         boolean paimon = "paimon".equals(deployment.descriptor().provider());
-        var properties = deployment.descriptor().properties();
-        if (paimon && !qualification && (!"pangrova".equals(properties.get("metastore"))
-                || !properties.getOrDefault("warehouse", "").startsWith("s3://"))) {
-            throw new IllegalStateException("Public Paimon Dataset reads require the enrolled S3 catalog");
-        }
+        if (paimon && !qualification) requireServingPaimon(deployment);
         Optional<ObservedMetadata> observed = paimon
                 ? Optional.of(observePaimon(selector, connector, deployment)) : Optional.empty();
-        return new SourceContext(selector, connector, deployment, observed);
+        return new SourceContext(selector, connector, deployment, observed, materializedVector);
+    }
+
+    /** Both enrollment and retained export require the original serving S3 metadata owner. */
+    static void requireServingPaimon(RetainedCatalogDeployment deployment) {
+        var descriptor = deployment.descriptor();
+        var properties = descriptor.properties();
+        if (!"paimon".equals(descriptor.provider())
+                || descriptor.deploymentUse()
+                        != org.pangrova.metadata.api.enums.CatalogDeploymentUse.SERVING
+                || !"pangrova".equals(properties.get("metastore"))
+                || !properties.getOrDefault("warehouse", "").startsWith("s3://")) {
+            throw new IllegalStateException("Serving Paimon Dataset inputs require the enrolled S3 catalog");
+        }
     }
 
     private ObservedMetadata observePaimon(SourceSelector selector, ConnectorSession connector,
@@ -121,21 +139,24 @@ final class TrainingDatasetSourceRetention {
 
     Source observe(SourceContext context, TrainingDatasetReadStrategy strategy, ConnectorReadSelection selected) {
         var selector = context.selector();
+        if (context.paimon().isPresent() && strategy != TrainingDatasetReadStrategy.SNAPSHOT) {
+            if (!context.materializedVector()) {
+                throw new IllegalStateException("Paimon materialized input requires a retained source vector");
+            }
+            requireServingPaimon(context.deployment());
+        }
         return context.paimon().isPresent()
-                ? observePaimon(selector.name(), selector.snapshot(), strategy,
-                        context.paimon().orElseThrow(), selected)
+                ? observePaimon(selector.name(), selector.snapshot(), context.paimon().orElseThrow(), selected)
                 : observe(selector.name(), selector.snapshot(), context.connector(), strategy, selected,
                         context.deployment().fingerprint());
     }
 
-    private Source observePaimon(QualifiedTableName name, String snapshot, TrainingDatasetReadStrategy strategy,
-            ObservedMetadata observation,
+    private Source observePaimon(QualifiedTableName name, String snapshot, ObservedMetadata observation,
             ConnectorReadSelection selected) {
         var publication = observation.publication();
         var root = publication.root();
         var observed = observation.selection();
-        if (strategy != TrainingDatasetReadStrategy.SNAPSHOT
-                || !observed.handle().tableIdentity().equals(selected.handle().tableIdentity())
+        if (!observed.handle().tableIdentity().equals(selected.handle().tableIdentity())
                 || !observed.withHandle(selected.handle()).equals(selected)
                 || !name.catalog().equals(root.deployment().catalog()) || !name.schema().equals(root.schema())
                 || !name.table().equals(root.table()) || !snapshot.equals(Long.toString(publication.snapshot()))) {
@@ -227,7 +248,6 @@ final class TrainingDatasetSourceRetention {
         var observation = observed.orElseThrow();
         var publication = observation.publication();
         var actual = observePaimon(context.selector().name(), context.selector().snapshot(),
-                TrainingDatasetReadStrategy.SNAPSHOT,
                 observation, observation.selection());
         if (!hold.source().equals(actual) || !hold.readIdentity().equals(publication.reference().readIdentity())) {
             throw new IllegalStateException("Paimon retained owner differs from the compiled Dataset member");
@@ -244,7 +264,8 @@ final class TrainingDatasetSourceRetention {
     Consumer<DatasetSourceHold> ownerValidator(Version version, java.util.List<SourceHoldStatus> members) {
         var statuses = new java.util.HashMap<DatasetSourceHold, SourceHoldStatus>();
         members.forEach(member -> statuses.put(member.hold(), member));
-        return hold -> validate(version, Objects.requireNonNull(statuses.get(hold), "enrolled Dataset owner"));
+        return hold -> validate(version, Objects.requireNonNull(statuses.get(hold), "enrolled Dataset owner"),
+                members.size());
     }
 
     /** Select the existing retained-publication authority for this enrolled owner. */
@@ -253,9 +274,14 @@ final class TrainingDatasetSourceRetention {
     }
 
     void validate(Version version, SourceHoldStatus member) {
+        validate(version, member, 1);
+    }
+
+    void validate(Version version, SourceHoldStatus member, int memberCount) {
         var hold = member.hold();
         if (usesAuthoritativePublication(hold)) {
-            PaimonDatasetRetainedSource.restore(version, member, catalogs, requirePaimonAuthority()::restore);
+            PaimonDatasetRetainedSource.restore(version, member, catalogs, requirePaimonAuthority()::restore,
+                    memberCount);
         } else {
             validate(hold.source(), hold.owner(), retainedSession(version, hold.source()), hold.catalogSha256());
         }
@@ -288,9 +314,15 @@ final class TrainingDatasetSourceRetention {
     /** Preserve the accepted membership proof for the caller's explicit descriptor use. */
     ConnectorReadSelection inspectPaimon(Version version, SourceHoldStatus member, Runnable checkpoint,
             Consumer<org.pangrova.protocol.catalog.PaimonRetainedFileRead> visitor) {
+        return inspectPaimon(version, member, 1, checkpoint, visitor);
+    }
+
+    private ConnectorReadSelection inspectPaimon(Version version, SourceHoldStatus member, int memberCount,
+            Runnable checkpoint, Consumer<org.pangrova.protocol.catalog.PaimonRetainedFileRead> visitor) {
         checkpoint.run();
         var authority = requirePaimonAuthority();
-        var publication = PaimonDatasetRetainedSource.restore(version, member, catalogs, authority::restore);
+        var publication = PaimonDatasetRetainedSource.restore(version, member, catalogs, authority::restore,
+                memberCount);
         var owner = SnapshotPinOwner.fromId(member.hold().owner());
         checkpoint.run();
         try {
@@ -301,7 +333,7 @@ final class TrainingDatasetSourceRetention {
                 visitor.accept(file);
             });
             checkpoint.run();
-            validate(version, member);
+            validate(version, member, memberCount);
             checkpoint.run();
             return selection;
         } catch (RuntimeException failure) {
@@ -309,6 +341,25 @@ final class TrainingDatasetSourceRetention {
         } catch (Exception failure) {
             throw new IllegalStateException("Paimon retained Dataset metadata inspection failed", failure);
         }
+    }
+
+    /** Only an enrolled, confirmed vector supplies the authoritative export reader. */
+    RetainedTrainingExportSources.Member exportMember(Version version, SourceHoldStatus member,
+            int memberCount, SourceContext context, Runnable checkOwner) {
+        if (!usesAuthoritativePublication(member.hold())) {
+            return new RetainedTrainingExportSources.Member(member.hold(), context.connector(), context.deployment());
+        }
+        if (!version.definition().retainedMaterializedVector(memberCount) || !context.materializedVector()
+                || context.paimon().isEmpty()) {
+            throw new IllegalStateException("Paimon export requires its confirmed materialized source vector");
+        }
+        requireServingPaimon(context.deployment());
+        return new RetainedTrainingExportSources.Member(member.hold(), context.connector(), context.deployment(),
+                Optional.of((checkpoint, visitor) -> inspectPaimon(version, member, memberCount, () -> {
+                    checkOwner.run();
+                    checkpoint.run();
+                    context.deployment().verifyCurrent();
+                }, visitor)));
     }
 
     boolean release(Version version, SourceReleaseClaim claim) {
