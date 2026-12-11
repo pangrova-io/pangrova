@@ -31,6 +31,13 @@ final class OrdinaryFileDeployment {
     static CoordinatorHttpServer.FileControl load(Path file, ShuffleTlsConfig tls, WorkerRegistry workers,
             CoordinatorBootstrapConfig.WorkerHealthConfig health, OrdinaryFileCustodyExchange exchange,
             java.util.Optional<org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange> paimonReads) {
+        return load(file, tls, workers, health, exchange, paimonReads, java.util.Optional.empty());
+    }
+
+    static CoordinatorHttpServer.FileControl load(Path file, ShuffleTlsConfig tls, WorkerRegistry workers,
+            CoordinatorBootstrapConfig.WorkerHealthConfig health, OrdinaryFileCustodyExchange exchange,
+            java.util.Optional<org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange> paimonReads,
+            java.util.Optional<org.pangrova.coordinator.query.task.write.IcebergOriginalReadExchange> icebergReads) {
         try (var in = Files.newInputStream(file)) {
             byte[] bytes = in.readNBytes(MAX_BYTES + 1);
             if (bytes.length == 0 || bytes.length > MAX_BYTES) {
@@ -43,7 +50,7 @@ final class OrdinaryFileDeployment {
             return new CoordinatorHttpServer.FileControl(roster.port(),
                     PemMutualTls.context(tls.certificateChain(), tls.privateKey(), tls.rootCa()),
                     CoordinatorTaskResource.FileCustody.registered(roster.peers(), workers,
-                            Duration.ofMillis(health.suspectThresholdMs()), exchange, paimonReads));
+                            Duration.ofMillis(health.suspectThresholdMs()), exchange, paimonReads, icebergReads));
         } catch (IOException failure) {
             throw new IllegalArgumentException("Cannot load configured task certificate enrollment", failure);
         }

@@ -104,9 +104,9 @@ public final class IcebergIssuedPageSink implements ColumnarPageSink {
             IcebergOutputTableHandle handle) {
         var serialized = connector.getOutputHandle();
         var codec = new IcebergOutputHandleCodec();
-        byte[] payload = codec.serialize(handle);
+        byte[] payload = codec.serializeVersion(handle, serialized.getCodecVersion());
         if (!codec.typeUrl().equals(serialized.getTypeUrl())
-                || codec.codecVersion() != serialized.getCodecVersion()
+                || !codec.supportsDecodeVersion(serialized.getCodecVersion())
                 || !Arrays.equals(payload, serialized.getPayload().toByteArray())
                 || !ProtocolChecksums.sha256(payload).equals(serialized.getPayloadChecksum())
                 || !codec.writeColumnNames(handle).equals(serialized.getWriteColumnNamesList())) {
@@ -167,8 +167,12 @@ public final class IcebergIssuedPageSink implements ColumnarPageSink {
 
     private static void requireBase(IcebergIssuedWrite a, IcebergOutputTableHandle h, TableMetadata base) {
         long snapshot = base.currentSnapshot() == null ? -1 : base.currentSnapshot().snapshotId();
-        String handleSha = Sha256Digests.sha256Hex(new IcebergOutputHandleCodec().serialize(h));
-        if (!Sha256Digests.equalSha256(a.outputHandleSha256(), handleSha)) {
+        var codec = new IcebergOutputHandleCodec();
+        String handleSha = Sha256Digests.sha256Hex(codec.serialize(h));
+        if (!Sha256Digests.equalSha256(a.outputHandleSha256(), handleSha)
+                && (h.requiresOriginalSdkPublication() || !Sha256Digests.equalSha256(a.outputHandleSha256(),
+                        Sha256Digests.sha256Hex(codec.serializeVersion(
+                                h, IcebergOutputHandleCodec.ISSUED_ORDINARY_VERSION))))) {
             throw new IllegalArgumentException("Issued Iceberg Worker handle differs from its original allocation");
         }
         if (base.formatVersion() != 2 || base.spec().isPartitioned() || !base.encryptionKeys().isEmpty()

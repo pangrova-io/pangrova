@@ -12,7 +12,8 @@ import org.apache.iceberg.Table;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.connector.iceberg.handle.IcebergOutputTableHandle;
-import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
+import org.pangrova.connector.iceberg.handle.IcebergTableHandleFactory;
+import org.pangrova.protocol.catalog.IcebergOriginalWriteIntent;
 import org.pangrova.persistence.query.api.commit.WriteCommitFingerprint;
 import org.pangrova.protocol.catalog.IcebergCatalogPublication;
 import org.pangrova.protocol.catalog.enums.IcebergPublicationOperation;
@@ -35,7 +36,7 @@ final class IcebergWriteFiles {
 
     private IcebergWriteFiles() {}
 
-    static List<DataFile> original(WriteCommitEntry intent, IcebergOutputTableHandle handle, Table base,
+    static List<DataFile> original(IcebergOriginalWriteIntent intent, IcebergOutputTableHandle handle, Table base,
             IcebergPublicationOperation operation) {
         var fragments = intent.fragments();
         verifyOriginal(intent, handle, fragments, operation);
@@ -59,6 +60,30 @@ final class IcebergWriteFiles {
         return files;
     }
 
+    static org.pangrova.connector.api.write.CommittedWrite committed(
+            IcebergOriginalWriteIntent intent, IcebergOutputTableHandle handle) {
+        var operation = IcebergReservedWritePlan.requireExactOperation(handle);
+        var fragments = intent.fragments();
+        verifyOriginal(intent, handle, fragments, operation);
+        var spec = org.apache.iceberg.PartitionSpecParser.fromJson(
+                IcebergTableHandleFactory.parseSchema(handle), handle.partitionSpecJson());
+        var files = new ArrayList<DataFile>();
+        for (var raw : fragments) {
+            var receipt = IcebergWorkerWriteReceipt.decode(raw);
+            receipt.requireOperation(operation);
+            var one = IcebergFragmentParser.committedOriginalDataFiles(spec, handle, receipt.sdkFragment(), operation);
+            if (one.size() != 1 || !receipt.object().uri().equals(one.get(0).location())
+                    || receipt.object().revision().sizeBytes() != one.get(0).fileSizeInBytes()) {
+                throw new IllegalStateException("Accepted original Iceberg winner differs from its SDK descriptor");
+            }
+            files.add(one.get(0));
+        }
+        validateFiles(files, spec);
+        long rows = files.stream().mapToLong(DataFile::recordCount).reduce(0L, Math::addExact);
+        return org.pangrova.connector.api.write.CommittedWrite.of(
+                operation == IcebergPublicationOperation.APPEND, rows);
+    }
+
     private static List<DataFile> collect(Table base, IcebergOutputTableHandle handle, List<byte[]> fragments,
             IcebergPublicationOperation operation) {
         var collected = IcebergFragmentParser.collectOriginalOrdinary(base, handle, fragments, operation);
@@ -71,7 +96,7 @@ final class IcebergWriteFiles {
         return files;
     }
 
-    private static void verifyOriginal(WriteCommitEntry intent, IcebergOutputTableHandle handle,
+    private static void verifyOriginal(IcebergOriginalWriteIntent intent, IcebergOutputTableHandle handle,
             List<byte[]> fragments, IcebergPublicationOperation operation) {
         if (IcebergPublicationOperation.require(intent.writeMode(), intent.baseSnapshotId()) != operation
                 || !handle.writeMode().equals(intent.writeMode()) || intent.copyFile() != null

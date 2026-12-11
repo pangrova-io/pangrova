@@ -69,6 +69,16 @@ final class IcebergFragmentParser {
                 resolvedOperation, List.copyOf(allDataFiles), List.copyOf(allDeleteFiles));
     }
 
+    /** Reopen the original ordinary descriptor after its accepted CAS, not a task-level row counter. */
+    static List<DataFile> committedOriginalDataFiles(PartitionSpec spec, IcebergOutputTableHandle handle,
+            byte[] fragment, IcebergPublicationOperation operation) {
+        var root = parseFragment(fragment, handle);
+        requireOriginalOrdinary(root, handle, operation);
+        var files = new ArrayList<DataFile>();
+        collectDataFiles(spec, operation == IcebergPublicationOperation.APPEND ? root : root.path("dataFiles"), files);
+        return List.copyOf(files);
+    }
+
     private static void requireOriginalOrdinary(JsonNode root, IcebergOutputTableHandle handle,
             IcebergPublicationOperation operation) {
         boolean matches = switch (operation) {

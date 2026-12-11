@@ -120,7 +120,8 @@ final class HttpBootstrap {
                                 new org.pangrova.persistence.coordination.postgresql.membership.JdbcWorkerRegistry(
                                         coordinatorBootstrap.metadataDataSource()), config.workerHealth(),
                                 coordinatorBootstrap.ordinaryFileExchange(),
-                                coordinatorBootstrap.originalPaimonReadExchange());
+                                coordinatorBootstrap.originalPaimonReadExchange(),
+                                coordinatorBootstrap.originalIcebergReadExchange());
                     }));
             httpServer.bind();
             return httpServer.getPort();

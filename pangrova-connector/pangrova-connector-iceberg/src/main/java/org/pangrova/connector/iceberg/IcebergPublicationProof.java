@@ -21,6 +21,7 @@ import org.pangrova.connector.iceberg.handle.IcebergOutputTableHandle;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
+import org.pangrova.protocol.catalog.IcebergOriginalWriteIntent;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.Receipt;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.Required;
@@ -49,6 +50,13 @@ public final class IcebergPublicationProof {
      * (including inherited members of an already accepted parent).
      */
     public static IcebergCatalogPublication.Evidence verify(WriteCommitEntry intent,
+            SourceCatalogDeclaration declaration, CatalogWriteObjectReservation.Plan plan,
+            IcebergCatalogPublication.Request request, Map<String, Receipt> admitted,
+            ObjectStoreAccessorProvider owner) throws IOException {
+        return verify(IcebergReservedWritePlan.original(intent), declaration, plan, request, admitted, owner);
+    }
+
+    static IcebergCatalogPublication.Evidence verify(IcebergOriginalWriteIntent intent,
             SourceCatalogDeclaration declaration, CatalogWriteObjectReservation.Plan plan,
             IcebergCatalogPublication.Request request, Map<String, Receipt> admitted,
             ObjectStoreAccessorProvider owner) throws IOException {
@@ -92,7 +100,7 @@ public final class IcebergPublicationProof {
         return revisions;
     }
 
-    private static IcebergCatalogPublication.Evidence inspect(WriteCommitEntry intent,
+    private static IcebergCatalogPublication.Evidence inspect(IcebergOriginalWriteIntent intent,
             IcebergOutputTableHandle handle, CatalogWriteObjectReservation.Plan plan,
             IcebergCatalogPublication.Request request, Map<String, Receipt> admitted, IcebergRetainedFileIO io,
             IcebergPublicationOperation operation) throws IOException {
@@ -132,7 +140,7 @@ public final class IcebergPublicationProof {
                 next.currentSnapshot().sequenceNumber(), membership.digest(plan.scope()), required);
     }
 
-    private static void requireMarker(WriteCommitEntry intent, IcebergOutputTableHandle handle,
+    private static void requireMarker(IcebergOriginalWriteIntent intent, IcebergOutputTableHandle handle,
             CatalogWriteObjectReservation.Plan plan, TableMetadata next, IcebergRetainedFileIO io) {
         var candidate = new BaseTable(new StaticTableOperations(next, io), plan.qualifiedTable());
         var marker = IcebergDistributedCommitMarker.publishedSnapshot(candidate, intent.commitContext());

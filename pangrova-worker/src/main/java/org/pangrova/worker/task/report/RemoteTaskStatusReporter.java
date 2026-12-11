@@ -439,6 +439,17 @@ public class RemoteTaskStatusReporter implements TaskStatusReporter, AutoCloseab
         });
     }
 
+    /** The same registered transport, independent Iceberg original metadata port. */
+    public java.util.Optional<org.pangrova.protocol.catalog.IcebergTaskReadAccess> icebergOriginalReadAccess() {
+        var file = fileTransport;
+        if (progressClosed || file == null || internalAuthSecret == null || internalAuthSecret.isBlank()) {
+            return java.util.Optional.empty();
+        }
+        return java.util.Optional.of(new IcebergOriginalReadClient(file.client().httpClient(),
+                () -> !progressClosed && fileTransport == file,
+                (path, body) -> postRequest(file.origin() + path, body)));
+    }
+
     /** Separate read-only Paimon port on the established registered private task transport. */
     public java.util.Optional<org.pangrova.protocol.catalog.PaimonTaskReadAccess> paimonOriginalReadAccess() {
         var file = fileTransport;

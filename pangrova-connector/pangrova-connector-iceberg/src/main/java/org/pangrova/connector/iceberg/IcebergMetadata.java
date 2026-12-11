@@ -151,9 +151,40 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
     }
 
     @Override
+    public boolean supportsOriginalSdkInsert(ConnectorSession session, ConnectorTableHandle table) {
+        return originalOutput(session, (IcebergTableHandle) table, false).isPresent();
+    }
+
+    @Override
     public ConnectorOutputTableHandle beginInsert(ConnectorSession session, ConnectorTableHandle table) {
         IcebergTableHandle handle = (IcebergTableHandle) table;
-        return IcebergOutputHandles.forInsert(handle, writeTable(session, handle));
+        return originalOutput(session, handle, false).orElseGet(
+                () -> (IcebergOutputTableHandle) IcebergOutputHandles.forInsert(handle, writeTable(session, handle)));
+    }
+
+    private Optional<IcebergOutputTableHandle> originalOutput(
+            ConnectorSession session, IcebergTableHandle handle, boolean overwrite) {
+        var selected = acceptedPublications.lookup(session,
+                new SchemaTableName(handle.schemaName(), handle.tableName()), java.util.OptionalLong.empty());
+        if (selected.isEmpty()) return Optional.empty();
+        var parent = selected.orElseThrow();
+        if (!handle.snapshotId().equals(Optional.of(parent.snapshot()))
+                || !parent.tableRoot().equals(handle.tableLocation())
+                || !parent.metadataUri().equals(handle.metadataFileLocation())
+                || !IcebergTableHandle.READ_MODE_FULL.equals(handle.readMode())) {
+            throw new IllegalArgumentException(
+                    "Original Iceberg write must target its exact current accepted snapshot");
+        }
+        return acceptedPublications.withTable(parent, table -> {
+            var metadata = table.operations().current();
+            if (metadata.formatVersion() != 2 || metadata.spec().isPartitioned()
+                    || !metadata.encryptionKeys().isEmpty()) return Optional.empty();
+            IcebergReadBinder.validateSelected(table, handle);
+            IcebergManifestCompatibility.requireWrite(table, parent.snapshot());
+            var result = (IcebergOutputTableHandle) (overwrite ? IcebergOutputHandles.forOverwrite(handle, table)
+                    : IcebergOutputHandles.forInsert(handle, table));
+            return Optional.of(result.asOriginalPublication());
+        });
     }
 
     @Override
@@ -177,9 +208,16 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
     }
 
     @Override
+    public boolean supportsOriginalSdkOverwrite(ConnectorSession session, ConnectorTableHandle table) {
+        return originalOutput(session, (IcebergTableHandle) table, true).isPresent();
+    }
+
+    @Override
     public ConnectorOutputTableHandle beginOverwrite(ConnectorSession session, ConnectorTableHandle table) {
         IcebergTableHandle handle = (IcebergTableHandle) table;
-        return IcebergOutputHandles.forOverwrite(handle, writeTable(session, handle));
+        return originalOutput(session, handle, true).orElseGet(
+                () -> (IcebergOutputTableHandle) IcebergOutputHandles.forOverwrite(
+                        handle, writeTable(session, handle)));
     }
 
     @Override

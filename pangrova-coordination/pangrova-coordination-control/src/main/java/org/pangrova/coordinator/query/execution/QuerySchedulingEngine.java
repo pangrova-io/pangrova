@@ -314,6 +314,7 @@ final class QuerySchedulingEngine {
         }
         return switch (context.writeMode()) {
             case "INSERT" -> metadata.supportsOriginalSdkInsert(connectorSession, table);
+            case "OVERWRITE" -> metadata.supportsOriginalSdkOverwrite(connectorSession, table);
             case "DELETE" -> context.deleteMutationMode() == ConnectorTableHandle.DeleteMutationMode.MATCHED_ROWS
                     && table.plannedDeleteMode() == context.deleteMutationMode()
                     && metadata.supportsOriginalSdkDelete(connectorSession, table);

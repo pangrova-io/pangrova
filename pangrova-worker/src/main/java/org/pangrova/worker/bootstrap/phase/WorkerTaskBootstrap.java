@@ -73,6 +73,7 @@ public final class WorkerTaskBootstrap {
         refs.retainStatusReporter(reporter);
         if (refs.catalogResourceResolver() instanceof org.pangrova.worker.catalog.WorkerCatalogRuntime catalogs) {
             catalogs.installOriginalPaimonRead(reporter.paimonOriginalReadAccess());
+            catalogs.installOriginalIcebergRead(reporter.icebergOriginalReadAccess());
         }
         if (config.transportSecurityConfig().fileCustodyTlsPort() != 0) {
             if (ordinaryFileOwner == null) throw new IllegalStateException("No Native original-file catalog owner");

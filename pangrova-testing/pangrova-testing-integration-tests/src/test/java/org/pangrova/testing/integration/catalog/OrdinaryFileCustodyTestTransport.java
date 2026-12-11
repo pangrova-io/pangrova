@@ -39,6 +39,14 @@ final class OrdinaryFileCustodyTestTransport implements AutoCloseable {
             WorkerRegistrationIdentity assignment, OrdinaryFileCustodyExchange exchange,
             java.util.Optional<org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange> paimonReads)
             throws Exception {
+        this(ca, registry, assignment, exchange, paimonReads, java.util.Optional.empty());
+    }
+
+    OrdinaryFileCustodyTestTransport(TestTlsAuthority ca, WorkerRegistry registry,
+            WorkerRegistrationIdentity assignment, OrdinaryFileCustodyExchange exchange,
+            java.util.Optional<org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange> paimonReads,
+            java.util.Optional<org.pangrova.coordinator.query.task.write.IcebergOriginalReadExchange> icebergReads)
+            throws Exception {
         var coordinator = ca.issue("custody-coordinator", "localhost", false);
         var client = ca.issue("custody-worker", "localhost", false);
         clientIdentity = client;
@@ -51,7 +59,7 @@ final class OrdinaryFileCustodyTestTransport implements AutoCloseable {
         }
         var receiver = CoordinatorTaskResource.FileCustody.registered(
                 Map.of(Sha256Digests.sha256Hex(expected.getEncoded()), assignment), registry,
-                Duration.ofMinutes(5), exchange, paimonReads);
+                Duration.ofMinutes(5), exchange, paimonReads, icebergReads);
         server = HttpsServer.create(new InetSocketAddress("localhost", 0), 8);
         server.setHttpsConfigurator(new HttpsConfigurator(coordinatorTls) {
             @Override public void configure(HttpsParameters parameters) {
@@ -88,6 +96,10 @@ final class OrdinaryFileCustodyTestTransport implements AutoCloseable {
         if (paimonReads.isPresent()) {
             server.createContext("/v1/task/paimon-original-read", message ->
                     publication(message, receiver::readPaimon));
+        }
+        if (icebergReads.isPresent()) {
+            server.createContext("/v1/task/iceberg-original-read", message ->
+                    publication(message, receiver::readIceberg));
         }
         origin = "https://localhost:" + server.getAddress().getPort();
         worker = new RemoteTaskStatusReporter(origin, new NoOpTracingProvider(), new NoOpMetricsProvider(),

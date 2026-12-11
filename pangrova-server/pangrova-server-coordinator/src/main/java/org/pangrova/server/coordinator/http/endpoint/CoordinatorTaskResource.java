@@ -55,16 +55,24 @@ public final class CoordinatorTaskResource {
      */
     public record FileCustody(Function<X509Certificate, Optional<WorkerExecutionIdentity>> verifiedPeers,
             OrdinaryFileCustodyExchange exchange,
-            Optional<org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange> paimonReads) {
+            Optional<org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange> paimonReads,
+            Optional<org.pangrova.coordinator.query.task.write.IcebergOriginalReadExchange> icebergReads) {
         public FileCustody(Function<X509Certificate, Optional<WorkerExecutionIdentity>> verifiedPeers,
                 OrdinaryFileCustodyExchange exchange) {
-            this(verifiedPeers, exchange, Optional.empty());
+            this(verifiedPeers, exchange, Optional.empty(), Optional.empty());
+        }
+
+        public FileCustody(Function<X509Certificate, Optional<WorkerExecutionIdentity>> verifiedPeers,
+                OrdinaryFileCustodyExchange exchange,
+                Optional<org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange> paimonReads) {
+            this(verifiedPeers, exchange, paimonReads, Optional.empty());
         }
 
         public FileCustody {
             Objects.requireNonNull(verifiedPeers);
             Objects.requireNonNull(exchange);
             Objects.requireNonNull(paimonReads);
+            Objects.requireNonNull(icebergReads);
         }
 
         /** Require both a trusted deployment certificate binding and the same live registered process. */
@@ -80,8 +88,38 @@ public final class CoordinatorTaskResource {
                 org.pangrova.persistence.coordination.api.membership.WorkerRegistry registry,
                 java.time.Duration maxHeartbeatAge, OrdinaryFileCustodyExchange exchange,
                 Optional<org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange> paimonReads) {
+            return registered(enrollment, registry, maxHeartbeatAge, exchange, paimonReads, Optional.empty());
+        }
+
+        public static FileCustody registered(java.util.Map<String,
+                org.pangrova.coordination.api.membership.WorkerRegistrationIdentity> enrollment,
+                org.pangrova.persistence.coordination.api.membership.WorkerRegistry registry,
+                java.time.Duration maxHeartbeatAge, OrdinaryFileCustodyExchange exchange,
+                Optional<org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange> paimonReads,
+                Optional<org.pangrova.coordinator.query.task.write.IcebergOriginalReadExchange> icebergReads) {
             return new FileCustody(new RegisteredWorkerCertificates(enrollment, registry, maxHeartbeatAge),
-                    exchange, paimonReads);
+                    exchange, paimonReads, icebergReads);
+        }
+
+        /** Only the already authenticated registered Worker may reopen its original metadata member. */
+        public org.pangrova.protocol.http.IcebergOriginalReadReply readIceberg(X509Certificate peer, InputStream body)
+                throws IOException {
+            if (!(verifiedPeers instanceof RegisteredWorkerCertificates registered)) {
+                throw new jakarta.ws.rs.ForbiddenException();
+            }
+            var identity = registered.registration(Objects.requireNonNull(peer))
+                    .orElseThrow(jakarta.ws.rs.ForbiddenException::new);
+            var reads = icebergReads.orElseThrow(() -> new IllegalStateException("No original Iceberg read role"));
+            int maximum = org.pangrova.protocol.rest.task.IcebergOriginalReadWire.MAX_REQUEST_BYTES;
+            var payload = body.readNBytes(maximum + 1);
+            if (payload.length > maximum) {
+                throw new jakarta.ws.rs.WebApplicationException(Response.Status.REQUEST_ENTITY_TOO_LARGE);
+            }
+            var request = org.pangrova.protocol.http.IcebergOriginalReadRequest.parseFrom(payload);
+            if (!java.security.MessageDigest.isEqual(payload, request.toByteArray())) {
+                throw new IllegalArgumentException("Original Iceberg read requires canonical request bytes");
+            }
+            return reads.apply(identity, request);
         }
 
         /** No request field is used to choose the Worker registration or source authority. */
@@ -250,6 +288,29 @@ public final class CoordinatorTaskResource {
         }
         try {
             var reply = custody.orElseThrow().readPaimon(chain[0], body);
+            return Response.ok(reply.toByteArray(), TaskStatusWire.MEDIA_TYPE).build();
+        } catch (InvalidProtocolBufferException | IllegalArgumentException malformed) {
+            return Response.status(Response.Status.BAD_REQUEST).build();
+        } catch (IllegalStateException unavailable) {
+            return Response.status(Response.Status.CONFLICT).build();
+        }
+    }
+
+    /** Same private registered mTLS listener, independent original Iceberg format read owner. */
+    @POST
+    @Path("/iceberg-original-read")
+    public Response originalIcebergRead(InputStream body, @Context ContainerRequestContext context,
+            @Context HttpServletRequest transport) throws IOException {
+        AuthenticationFilter.requireInternalServiceIdentity(context);
+        if (custody.isEmpty() || custody.orElseThrow().icebergReads().isEmpty()) {
+            return Response.status(Response.Status.SERVICE_UNAVAILABLE).build();
+        }
+        if (!transport.isSecure() || !(transport.getAttribute("jakarta.servlet.request.X509Certificate")
+                instanceof X509Certificate[] chain) || chain.length == 0) {
+            return Response.status(Response.Status.FORBIDDEN).build();
+        }
+        try {
+            var reply = custody.orElseThrow().readIceberg(chain[0], body);
             return Response.ok(reply.toByteArray(), TaskStatusWire.MEDIA_TYPE).build();
         } catch (InvalidProtocolBufferException | IllegalArgumentException malformed) {
             return Response.status(Response.Status.BAD_REQUEST).build();

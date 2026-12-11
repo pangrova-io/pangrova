@@ -32,6 +32,7 @@
 #include "lance/LanceOrdinaryVectorProjection.h"
 #include "engine/write/WriteArrowExport.h"
 #include "engine/columnar/ArrowCData.h"
+#include "engine/memory/ColumnarMemoryPool.h"
 #include "lance/LanceBatchWriter.h"
 #include "lance/LanceTestDataset.h"
 #include "lance_c_ffi.h"
@@ -361,26 +362,50 @@ TEST_F(NativeDatasetControlTest, DeclaredOrdinaryVectorSchemaAndActualBatchShare
   arrow::Int64Builder ids;
   auto values = std::make_shared<arrow::FloatBuilder>();
   arrow::ListBuilder vectors(arrow::default_memory_pool(), values, (*schema)->field(1)->type());
-  for (int row : {17, 31}) {
+  for (int row : {17, 24, 31}) {
     ASSERT_TRUE(ids.Append(row).ok());
-    ASSERT_TRUE(vectors.Append().ok());
-    for (int i = 0; i < 4; ++i) ASSERT_TRUE(values->Append(static_cast<float>(row + i)).ok());
+    if (row == 24) {
+      // A nullable Velox parent can have no physical child slots.
+      ASSERT_TRUE(vectors.AppendNull().ok());
+    } else {
+      ASSERT_TRUE(vectors.Append().ok());
+      for (int i = 0; i < 4; ++i) ASSERT_TRUE(values->Append(static_cast<float>(row + i)).ok());
+    }
   }
   auto rawIds = ids.Finish(); auto rawVectors = vectors.Finish();
   ASSERT_TRUE(rawIds.ok()); ASSERT_TRUE(rawVectors.ok());
-  auto batch = arrow::RecordBatch::Make(*schema, 2, {*rawIds, *rawVectors});
-  const auto bound = projection.bind(batch, arrow::default_memory_pool(), 1024 * 1024);
-  ASSERT_TRUE(bound.ok()) << bound.status().ToString();
-  ASSERT_TRUE((*bound)->schema()->Equals(*projection.schema(), true));
-  const auto& array = static_cast<const arrow::FixedSizeListArray&>(*(*bound)->column(1));
-  const auto& components = static_cast<const arrow::FloatArray&>(*array.values());
-  EXPECT_EQ(components.Value(0), 17.0f);
-  EXPECT_EQ(components.Value(7), 34.0f);
+  auto batch = arrow::RecordBatch::Make(*schema, 3, {*rawIds, *rawVectors});
+  ASSERT_EQ(static_cast<const arrow::ListArray&>(*batch->column(1)).value_length(1), 0);
   columnar::ArrowCData output;
-  ASSERT_TRUE(arrow::ExportRecordBatch(**bound, &output.array, &output.schema).ok());
-  const auto digest = lance::LanceDatasetPublication::schemaFingerprint(output.schema);
-  EXPECT_EQ(observed.physical_schema_sha256().digest(),
-      std::string(reinterpret_cast<const char*>(digest.data()), digest.size()));
+  std::weak_ptr<pangrova::memory::ColumnarMemoryPool> allocatorOwner;
+  {
+    auto vectorPool = std::make_shared<pangrova::memory::ColumnarMemoryPool>(pool_);
+    allocatorOwner = vectorPool;
+    const auto bound = projection.bind(batch, vectorPool.get(), 1024 * 1024);
+    ASSERT_TRUE(bound.ok()) << bound.status().ToString();
+    ASSERT_TRUE((*bound)->schema()->Equals(*projection.schema(), true));
+    ASSERT_GT(vectorPool->bytes_allocated(), 0);
+    const auto retained = pangrova::memory::retainColumnarBatch(*bound, vectorPool);
+    ASSERT_TRUE(arrow::ExportRecordBatch(*retained, &output.array, &output.schema).ok());
+    const auto digest = lance::LanceDatasetPublication::schemaFingerprint(output.schema);
+    EXPECT_EQ(observed.physical_schema_sha256().digest(),
+        std::string(reinterpret_cast<const char*>(digest.data()), digest.size()));
+  }
+  // The writer callback has returned, but the actual exported data is live.
+  ASSERT_FALSE(allocatorOwner.expired());
+  {
+    const auto imported = arrow::ImportRecordBatch(&output.array, &output.schema);
+    ASSERT_TRUE(imported.ok()) << imported.status().ToString();
+    const auto& array = static_cast<const arrow::FixedSizeListArray&>(*(*imported)->column(1));
+    const auto& components = static_cast<const arrow::FloatArray&>(*array.values());
+    EXPECT_FALSE(array.IsNull(0));
+    EXPECT_TRUE(array.IsNull(1));
+    EXPECT_FALSE(array.IsNull(2));
+    EXPECT_EQ(components.Value(0), 17.0f);
+    EXPECT_EQ(components.Value(11), 34.0f);
+    EXPECT_FALSE(allocatorOwner.expired());
+  }
+  EXPECT_TRUE(allocatorOwner.expired());
 }
 
 TEST_F(NativeDatasetControlTest, SchemaCommandUsesExecutionTypesAndRealPhysicalArrowFingerprint) {

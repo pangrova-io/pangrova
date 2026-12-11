@@ -246,3 +246,15 @@ message PaimonOriginalReadReply {
     PaimonOriginalReadMembers members = 4;
   }
 }
+
+// Iceberg may only request the one metadata member belonging to this exact original SDK task.
+// It uses the same already registered private task channel, with no caller-selected object URI.
+message IcebergOriginalReadRequest {
+  string task_id = 1;
+  bytes original_seal_sha256 = 2;
+}
+
+message IcebergOriginalReadReply {
+  bytes request_sha256 = 1;
+  bytes parent = 2;
+}

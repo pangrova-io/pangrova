@@ -242,7 +242,7 @@ public final class DefaultWriteCommitReconciler implements WriteCommitReconciler
         ConnectorOutputHandleCodec codec = catalog.getOutputHandleCodec();
         byte[] payload = outputBinding.getPayload().toByteArray();
         if (!codec.typeUrl().equals(outputBinding.getTypeUrl())
-                || codec.codecVersion() != outputBinding.getCodecVersion()
+                || !codec.supportsDecodeVersion(outputBinding.getCodecVersion())
                 || !ProtocolChecksums.sha256(payload)
                         .equals(outputBinding.getPayloadChecksum())) {
             throw new IllegalArgumentException("Connector output handle codec or checksum differs");

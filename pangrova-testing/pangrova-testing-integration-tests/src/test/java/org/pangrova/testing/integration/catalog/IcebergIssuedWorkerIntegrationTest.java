@@ -132,6 +132,134 @@ public class IcebergIssuedWorkerIntegrationTest {
         assertThat(store.puts()).isEqualTo(6);
     }
 
+    @Test
+    @Timeout(120)
+    void originalOfficialS3WorkerRole() throws Exception {
+        exerciseOriginalOfficialS3(MigratedPostgres.create(), directory);
+    }
+
+    public static void exerciseOriginalOfficialS3(DataSource db, Path directory) throws Exception {
+        S3SdkWireFixture.exercise(directory, "fixture-bucket", fixture ->
+                exerciseOriginalRole(db, StorageType.S3, fixture.wire().endpoint(), fixture::provider,
+                        Files.createDirectory(directory.resolve("spool"))));
+    }
+
+    @Test
+    @Timeout(120)
+    void originalOfficialOssWorkerRole() throws Exception {
+        exerciseOriginalOfficialOss(MigratedPostgres.create(), directory);
+    }
+
+    public static void exerciseOriginalOfficialOss(DataSource db, Path directory) throws Exception {
+        OssSdkWireFixture.exerciseDefaultTrust(directory, "original-iceberg-role", fixture ->
+                exerciseOriginalRole(db, StorageType.OSS, fixture.wire().endpoint(), fixture::provider,
+                        Files.createDirectory(directory.resolve("spool"))));
+    }
+
+    private static void exerciseOriginalRole(DataSource db, StorageType provider, String endpoint,
+            Supplier<ObjectStoreAccessorProvider> stores, Path spool) throws Exception {
+        var parent = appendParent(db, provider, endpoint, stores, spool, null);
+        var append = IcebergWriteObjectAuthorityIntegrationTest.planAppend(
+                db, parent.fixture(), parent.metadata(), stores);
+        var appended = originalRoleWrite(db, append, parent, stores, spool, 9L, 7L, 9L);
+        var overwrite = IcebergWriteObjectAuthorityIntegrationTest.planOverwrite(
+                db, appended.fixture(), appended.metadata(), stores);
+        var replaced = originalRoleWrite(db, overwrite, appended, stores, spool, 77L, 77L);
+        assertThat(replaced.metadata().currentSnapshot().operation()).isEqualTo(DataOperations.OVERWRITE);
+        assertRowsUnordered(replaced.fixture(), stores, spool, replaced.members(),
+                parent.metadata().currentSnapshot().snapshotId(), 7L);
+        assertRowsUnordered(replaced.fixture(), stores, spool, replaced.members(),
+                appended.metadata().currentSnapshot().snapshotId(), 7L, 9L);
+    }
+
+    private static Accepted originalRoleWrite(DataSource db, IcebergWriteObjectAuthorityIntegrationTest.Planned draft,
+            Accepted previous, Supplier<ObjectStoreAccessorProvider> stores, Path spool, long value,
+            Long... expected) throws Exception {
+        var binding = WriteOutputBinding.parseFrom(draft.binding());
+        var serialized = binding.getConnector().getOutputHandle();
+        var codec = new IcebergOutputHandleCodec();
+        var handle = ((IcebergOutputTableHandle) codec.deserialize(serialized.getCodecVersion(),
+                serialized.getPayload().toByteArray())).asOriginalPublication();
+        byte[] payload = codec.serialize(handle);
+        binding = binding.toBuilder().setConnector(binding.getConnector().toBuilder().setOutputHandle(
+                serialized.toBuilder().setPayload(com.google.protobuf.ByteString.copyFrom(payload))
+                        .setPayloadChecksum(org.pangrova.protocol.checksum.ProtocolChecksums.sha256(payload))))
+                .build();
+        var planned = new IcebergWriteObjectAuthorityIntegrationTest.Planned(draft.owner(), draft.metadata(),
+                draft.location(), draft.tableId(), draft.declaration(), draft.writeMode(), binding.toByteArray(),
+                draft.auth(), draft.authority());
+        var authority = new org.pangrova.persistence.catalog.postgresql.source.JdbcIcebergOriginalWriteReads(db);
+        var format = new org.pangrova.connector.iceberg.IcebergSdkOriginalWriteFormat();
+        var resolved = new HashMap<>(draft.declaration().properties());
+        String prefix = "native.storage." + draft.location().profile().type().name()
+                .toLowerCase(java.util.Locale.ROOT) + ".";
+        resolved.put(prefix + "access-key", "fixture");
+        resolved.put(prefix + "secret-key", "fixture");
+        byte[] winner;
+        try (var taskJournal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 100, 16, 24, 1024))) {
+            var original = issue(taskJournal, planned, binding, handle, 0);
+            var selected = authority.parent(draft.declaration().deployment(),
+                    new org.pangrova.connector.api.metadata.SourceTableKey("tenant",
+                            new org.pangrova.connector.api.metadata.table.SchemaTableName("db", "docs")),
+                    java.util.OptionalLong.empty());
+            assertThat(selected.parent().identity().metadataUri()).isEqualTo(previous.metadata().metadataFileLocation());
+            assertThat(format.allocateWorker(original.request(), draft.declaration(), selected.parent()).allocation())
+                    .isEqualTo(original.allocation());
+            var session = org.pangrova.worker.connector.session.TaskConnectorSession.from(
+                    original.request().getSecurity(), original.request().getAttempt(), "lake", Map.of());
+            var registry = new org.pangrova.persistence.coordination.postgresql.membership.JdbcWorkerRegistry(db);
+            var worker = registerOriginalWorker(registry);
+            var exchange = new org.pangrova.coordinator.query.task.write.IcebergOriginalReadExchange(
+                    id -> original.allocation().taskId().equals(id)
+                            ? org.pangrova.protocol.rest.task.SubmitTaskRequest.from(original.request()) : null,
+                    id -> WORKER, task -> format.reopenWorker(task, draft.declaration()), authority);
+            var unrelated = new org.pangrova.coordinator.query.task.write.OrdinaryFileCustodyExchange(
+                    id -> null, new org.pangrova.coordinator.query.task.write.NativeWriteCommitTracker(), ignored -> {
+                        throw new AssertionError("Original Iceberg cannot borrow another format write owner");
+                    });
+            try (var ca = new org.pangrova.testing.testkit.security.TestTlsAuthority(
+                        Files.createTempDirectory(spool, "original-iceberg-tls-"));
+                    var control = new OrdinaryFileCustodyTestTransport(ca, registry, worker, unrelated,
+                            java.util.Optional.empty(), java.util.Optional.of(exchange))) {
+                var resources = format.workerResources(original.request(), draft.declaration(), resolved, session,
+                        control.reporter().icebergOriginalReadAccess().orElseThrow(), spool, 16L * 1024 * 1024);
+                winner = IssuedSdkWorkerTestDriver.produce(original.request(), handle,
+                        () -> "INSERT".equals(handle.writeMode())
+                                ? resources.pageSinkProvider().createPageSink(null, session, resources.handle())
+                                : resources.pageSinkProvider().createOverwritePageSink(null, session, resources.handle()),
+                        value);
+                finish(taskJournal, planned, original, "FINISHED");
+            }
+        }
+        var fixture = planned.record(db, List.of(winner));
+        String base = previous.metadata().metadataFileLocation();
+        var result = write(fixture, base, stores, spool);
+        var members = new HashMap<>(previous.members());
+        members.putAll(inventory(fixture));
+        var metadata = assertRowsUnordered(fixture, stores, spool, members, null, expected);
+        assertThat(write(fixture, base, stores, spool)).isEqualTo(result);
+        var intent = fixture.intent();
+        var counts = format.committedWrite(org.pangrova.protocol.catalog.IcebergOriginalWriteIntent.of(
+                intent.catalogName(), intent.tableName(), intent.writeMode(), intent.commitContext(),
+                intent.fragments()));
+        assertThat(counts.rowsWritten()).isEqualTo(1L);
+        assertThat(counts.affectedRows()).isEqualTo("INSERT".equals(intent.writeMode()) ? 1L : null);
+        return new Accepted(fixture, metadata, Map.copyOf(members), result, base);
+    }
+
+    private static org.pangrova.coordination.api.membership.WorkerRegistrationIdentity registerOriginalWorker(
+            org.pangrova.persistence.coordination.postgresql.membership.JdbcWorkerRegistry registry) {
+        var worker = new org.pangrova.coordination.api.membership.WorkerRegistrationIdentity(
+                WORKER, WORKER_DOMAIN, WORKER_INCARNATION);
+        long now = System.currentTimeMillis();
+        registry.register(new org.pangrova.coordination.api.membership.WorkerSnapshot(WORKER, "localhost",
+                8081, 8082, 2, null, List.of(), "NONE", 0, 0, 1024L * 1024 * 1024,
+                now, now, 8083, null, java.util.Base64.getEncoder().encodeToString(
+                        org.pangrova.testing.testkit.function.ActualNativeCatalogue.bytes()),
+                worker.admissionDomainId(), worker.incarnationId()));
+        return worker;
+    }
+
     /** Drives actual production PageSink and SDK JDBC pointer without a public scheduler route. */
     public static void exercise(DataSource db, StorageType provider, String endpoint,
             Supplier<ObjectStoreAccessorProvider> stores, Path spool) throws Exception {
@@ -468,6 +596,13 @@ public class IcebergIssuedWorkerIntegrationTest {
         builder.setExecutionOptions(TaskExecutionOptions.newBuilder().setWrite(WriteTaskOptions.newBuilder()
                 .setTargetTable("lake.db.docs").setWriteMode(handle.writeMode()).setFileFormat(FileFormat.FILE_FORMAT_PARQUET)
                 .setOutputBinding(binding)));
+        if (handle.requiresOriginalSdkPublication()) {
+            builder.setResourceGrant(org.pangrova.protocol.v2.StageResourceGrant.newBuilder()
+                    .setGrantId("iceberg-original-fixture-" + taskId).setCpuSlots(1)
+                    .setNativeMemoryBytes(64L * 1024 * 1024).setJvmHeapBytes(128L * 1024 * 1024)
+                    .setSpillBytes(16L * 1024 * 1024).setObjectStoreWriteBytes(16L * 1024 * 1024)
+                    .setObjectStoreReadBytes(32L * 1024 * 1024));
+        }
         var request = builder.build();
         var allocation = IcebergIssuedPageSink.allocate(request, p.declaration(), handle);
         var physical = new PhysicalWriteIssuance(allocation.tenant(), "iceberg", allocation.deployment().catalog(),
@@ -566,6 +701,19 @@ public class IcebergIssuedWorkerIntegrationTest {
     private static TableMetadata assertRows(IcebergWriteObjectAuthorityIntegrationTest.Fixture fixture,
             Supplier<ObjectStoreAccessorProvider> stores, Path spool,
             Map<String, CatalogObjectMembership.Receipt> members, Long snapshot, Long... expected) throws IOException {
+        return assertRows(fixture, stores, spool, members, snapshot, true, expected);
+    }
+
+    private static TableMetadata assertRowsUnordered(IcebergWriteObjectAuthorityIntegrationTest.Fixture fixture,
+            Supplier<ObjectStoreAccessorProvider> stores, Path spool,
+            Map<String, CatalogObjectMembership.Receipt> members, Long snapshot, Long... expected) throws IOException {
+        return assertRows(fixture, stores, spool, members, snapshot, false, expected);
+    }
+
+    private static TableMetadata assertRows(IcebergWriteObjectAuthorityIntegrationTest.Fixture fixture,
+            Supplier<ObjectStoreAccessorProvider> stores, Path spool,
+            Map<String, CatalogObjectMembership.Receipt> members, Long snapshot, boolean ordered,
+            Long... expected) throws IOException {
         try (var io = fileIo(fixture, stores, spool, members); var catalog = catalog(fixture, io)) {
             var table = catalog.loadTable(TABLE);
             var found = new ArrayList<Long>();
@@ -581,7 +729,8 @@ public class IcebergIssuedWorkerIntegrationTest {
                     }
                 }
             }
-            assertThat(found).containsExactly(expected);
+            if (ordered) assertThat(found).containsExactly(expected);
+            else assertThat(found).containsExactlyInAnyOrder(expected);
             return ((HasTableOperations) table).operations().current();
         }
     }

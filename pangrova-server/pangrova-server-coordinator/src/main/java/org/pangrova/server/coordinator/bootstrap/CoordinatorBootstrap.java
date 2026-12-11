@@ -60,6 +60,8 @@ public final class CoordinatorBootstrap {
     private final CoordinatorCompactionDeployment compactionDeployment;
     private final PaimonOriginalSdkWriteDeployment originalSdkWriteDeployment;
     private PaimonOriginalSdkWriteRuntime originalPaimonRuntime;
+    private final IcebergOriginalSdkWriteDeployment originalIcebergWriteDeployment;
+    private IcebergOriginalSdkWriteRuntime originalIcebergRuntime;
     private final CurrentModelAuthority modelAuthority = new JdbcCurrentModelAuthority();
     private final PostgresGenerationStores artifactStores = new PostgresGenerationStores(modelAuthority,
             CoordinatorTableWriteAuthority.create());
@@ -118,6 +120,13 @@ public final class CoordinatorBootstrap {
     /** Trusted query host with an independent, explicitly qualified original SDK deployment role. */
     public CoordinatorBootstrap(CoordinatorBootstrapConfig config, Path admissionStateDirectory,
             CoordinatorCompactionDeployment compactionDeployment, PaimonOriginalSdkWriteDeployment ordinaryWrites) {
+        this(config, admissionStateDirectory, compactionDeployment, ordinaryWrites, null);
+    }
+
+    /** The separately qualified original write roles coexist on the same installed query host. */
+    public CoordinatorBootstrap(CoordinatorBootstrapConfig config, Path admissionStateDirectory,
+            CoordinatorCompactionDeployment compactionDeployment, PaimonOriginalSdkWriteDeployment ordinaryWrites,
+            IcebergOriginalSdkWriteDeployment icebergWrites) {
         this.config = checkNotNull(config, "config must not be null");
         if (admissionStateDirectory != null && admissionStateDirectory.toString().isBlank()) {
             throw new IllegalArgumentException("Coordinator admission state directory must not be blank");
@@ -128,7 +137,8 @@ public final class CoordinatorBootstrap {
         this.admissionStateDirectory = admissionStateDirectory;
         this.compactionDeployment = compactionDeployment;
         this.originalSdkWriteDeployment = ordinaryWrites;
-        if (ordinaryWrites != null && !config.role().isQuery()) {
+        this.originalIcebergWriteDeployment = icebergWrites;
+        if ((ordinaryWrites != null || icebergWrites != null) && !config.role().isQuery()) {
             throw new IllegalArgumentException("Original SDK writes require the Coordinator query owner");
         }
     }
@@ -262,6 +272,8 @@ public final class CoordinatorBootstrap {
                 metadataBootstrap, moduleBootstrap, metadataDataSource, streamingBootstrap,
                 ha.haService(),
                 secretResolver, dataCatalog.stores(), modelAuthority, paimonSourceAuthority);
+        var originalRoles = new java.util.ArrayList<
+                org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime>();
         if (originalSdkWriteDeployment != null) {
             config.requireAuthenticatedTenancy();
             if (metadataDataSource == null || ha.haService() == null || paimonCatalogFactory.isEmpty()
@@ -270,7 +282,22 @@ public final class CoordinatorBootstrap {
             }
             originalPaimonRuntime = originalSdkWriteDeployment.openRuntime(
                     paimonCatalogFactory.orElseThrow(), metadataDataSource);
-            result.setOriginalSdkWrites(java.util.Optional.of(originalPaimonRuntime));
+            originalRoles.add(originalPaimonRuntime);
+        }
+        if (originalIcebergWriteDeployment != null) {
+            config.requireAuthenticatedTenancy();
+            if (metadataDataSource == null || ha.haService() == null || config.core().pluginDirectory().isEmpty()
+                    || config.transport().fileCustodyPeerRoster().isEmpty() || connectorHandleFactory == null) {
+                throw new IllegalStateException("Original Iceberg requires its durable private query host");
+            }
+            originalIcebergRuntime = originalIcebergWriteDeployment.openRuntime(
+                    connectorHandleFactory, secretResolver, modelAuthority, metadataDataSource,
+                    metadataBootstrap.catalogRegistry()::getCatalogDescriptor);
+            originalRoles.add(originalIcebergRuntime);
+        }
+        if (!originalRoles.isEmpty()) {
+            result.setOriginalSdkWrites(java.util.Optional.of(
+                    new org.pangrova.coordinator.query.task.write.CompositeOriginalSdkWriteRuntime(originalRoles)));
         }
         return result;
     }
@@ -721,6 +748,14 @@ public final class CoordinatorBootstrap {
         if (originalPaimonRuntime == null) return java.util.Optional.empty();
         var tracker = query.taskTracker();
         return java.util.Optional.of(originalSdkWriteDeployment.readExchange(originalPaimonRuntime,
+                tracker::getTaskRequest, tracker::getWorkerForTask));
+    }
+
+    java.util.Optional<org.pangrova.coordinator.query.task.write.IcebergOriginalReadExchange>
+            originalIcebergReadExchange() {
+        if (originalIcebergRuntime == null) return java.util.Optional.empty();
+        var tracker = query.taskTracker();
+        return java.util.Optional.of(originalIcebergRuntime.readExchange(
                 tracker::getTaskRequest, tracker::getWorkerForTask));
     }
 

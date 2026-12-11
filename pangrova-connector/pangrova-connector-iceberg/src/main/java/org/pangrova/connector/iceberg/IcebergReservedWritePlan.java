@@ -11,6 +11,7 @@ import org.pangrova.connector.iceberg.handle.IcebergOutputTableHandle;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
+import org.pangrova.protocol.catalog.IcebergOriginalWriteIntent;
 import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.protocol.catalog.CatalogWriteObjectReservation;
@@ -68,6 +69,17 @@ public final class IcebergReservedWritePlan {
     /** Revalidate the actual original handle, exact storage route and each qualified immutable SDK output. */
     public static void verify(WriteCommitEntry intent, SourceCatalogDeclaration declaration,
             CatalogWriteObjectReservation.Plan plan, String objectUri) {
+        verify(IcebergOriginalWriteIntent.of(intent.catalogName(), intent.tableName(), intent.writeMode(),
+                intent.commitContext(), java.util.List.of()), declaration, plan, objectUri);
+    }
+
+    static IcebergOriginalWriteIntent original(WriteCommitEntry intent) {
+        return IcebergOriginalWriteIntent.of(intent.catalogName(), intent.tableName(), intent.writeMode(),
+                intent.commitContext(), intent.fragments());
+    }
+
+    static void verify(IcebergOriginalWriteIntent intent, SourceCatalogDeclaration declaration,
+            CatalogWriteObjectReservation.Plan plan, String objectUri) {
         var handle = verifiedHandle(intent, declaration, plan);
         requireTable(intent, plan, handle);
         var location = location(declaration, handle.tableLocation());
@@ -78,7 +90,7 @@ public final class IcebergReservedWritePlan {
         if (objectUri != null) requireOutput(location, handle.tableLocation(), objectUri);
     }
 
-    static IcebergOutputTableHandle verifiedHandle(WriteCommitEntry intent,
+    static IcebergOutputTableHandle verifiedHandle(IcebergOriginalWriteIntent intent,
             SourceCatalogDeclaration declaration, CatalogWriteObjectReservation.Plan plan) {
         var binding = parse(intent.writeOutputBinding());
         var connector = binding.getConnector();
@@ -92,7 +104,8 @@ public final class IcebergReservedWritePlan {
                 || !deployment.incarnation().equals(catalog.getCatalogIncarnationId())
                 || deployment.revision() != catalog.getCatalogRevision()
                 || !CatalogDeploymentFingerprint.matches(catalog.getConfigurationFingerprint(), declaration)
-                || !codec.typeUrl().equals(output.getTypeUrl()) || codec.codecVersion() != output.getCodecVersion()
+                || !codec.typeUrl().equals(output.getTypeUrl())
+                || !codec.supportsDecodeVersion(output.getCodecVersion())
                 || !ProtocolChecksums.sha256(output.getPayload()).equals(output.getPayloadChecksum())) {
             throw new IllegalArgumentException("Reserved Iceberg write differs from its original catalog binding");
         }
@@ -100,7 +113,7 @@ public final class IcebergReservedWritePlan {
                 output.getPayload().toByteArray());
     }
 
-    private static void requireTable(WriteCommitEntry intent, CatalogWriteObjectReservation.Plan plan,
+    private static void requireTable(IcebergOriginalWriteIntent intent, CatalogWriteObjectReservation.Plan plan,
             IcebergOutputTableHandle handle) {
         if (handle.formatVersion() != 2 || !plan.tableUuid().toString().equals(handle.tableUuid())
                 || !plan.scope().tableRoot().equals(handle.tableLocation())

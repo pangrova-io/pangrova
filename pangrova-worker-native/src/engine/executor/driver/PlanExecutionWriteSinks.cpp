@@ -476,8 +476,11 @@ void drainOutputToOrdinaryLance(OutputQueue* queue, const TaskExecutorConfig& ta
             if (!raw.ok()) throw std::invalid_argument(raw.status().ToString());
             auto bound = vectorProjection->bind(*raw, vectorPool.get(), options.native_memory_bytes);
             if (!bound.ok()) throw std::invalid_argument(bound.status().ToString());
+            // The SDK can retain the exported Arrow buffers after this callback.
+            // Retain the actual task allocator until the last buffer is released.
+            auto retained = memory::retainColumnarBatch(*bound, vectorPool);
             columnar::ArrowCData transformed;
-            auto exported = arrow::ExportRecordBatch(**bound, &transformed.array, &transformed.schema);
+            auto exported = arrow::ExportRecordBatch(*retained, &transformed.array, &transformed.schema);
             if (!exported.ok()) throw std::invalid_argument(exported.ToString());
             stageOwner->write(transformed.array, transformed.schema);
           } else {

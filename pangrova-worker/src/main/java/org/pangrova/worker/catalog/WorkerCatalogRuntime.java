@@ -44,6 +44,8 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
     private final ConnectorPluginInventory plugins;
     private volatile Optional<PaimonIssuedTaskRuntime> issuedPaimon;
     private final Optional<ConfiguredPaimonRole> configuredPaimon;
+    private final Optional<ConfiguredIcebergRole> configuredIceberg;
+    private volatile Optional<IcebergIssuedTaskRuntime> issuedIceberg = Optional.empty();
     private final boolean trainingArtifactQualification;
     private final boolean ordinaryFileTransport;
     private volatile RealtimeStageFactory realtimeStageFactory;
@@ -56,8 +58,9 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
             ConnectorPluginInventory plugins,
             SecretResolver secrets, Optional<PaimonIssuedTaskRuntime> issuedPaimon,
             boolean trainingArtifactQualification, boolean ordinaryFileTransport,
-            Optional<ConfiguredPaimonRole> configuredPaimon) {
+            Optional<ConfiguredPaimonRole> configuredPaimon, Optional<ConfiguredIcebergRole> configuredIceberg) {
         this.configuredPaimon = java.util.Objects.requireNonNull(configuredPaimon);
+        this.configuredIceberg = java.util.Objects.requireNonNull(configuredIceberg);
         this.plugins = plugins;
         this.issuedPaimon = issuedPaimon;
         this.trainingArtifactQualification = trainingArtifactQualification;
@@ -95,6 +98,47 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
     }
 
     private record ConfiguredPaimonRole(ClassLoader host, OriginalPaimonRole role) {}
+
+    @Internal
+    public record OriginalIcebergRole(Path drafts, long spoolLimit) {
+        public OriginalIcebergRole {
+            if (drafts == null || !drafts.isAbsolute() || spoolLimit <= 0) {
+                throw new IllegalArgumentException("Expected owned original Iceberg draft bounds");
+            }
+        }
+    }
+
+    private record ConfiguredIcebergRole(ClassLoader host, OriginalIcebergRole role) {}
+
+    /** Independently qualified roles coexist without sharing format authority. */
+    @Internal
+    public static WorkerCatalogRuntime discoverQualifiedSdkRoles(String coordinatorUrl, String internalAuthSecret,
+            ClassLoader loader, Path pluginDirectory, Optional<OriginalPaimonRole> paimon,
+            Optional<OriginalIcebergRole> iceberg) {
+        if (paimon.isEmpty() && iceberg.isEmpty()) {
+            throw new IllegalArgumentException("No declared original SDK Worker roles");
+        }
+        return open(coordinatorUrl, internalAuthSecret, loader, Optional.of(pluginDirectory),
+                plugins -> Optional.empty(), false, true,
+                paimon.map(role -> new ConfiguredPaimonRole(loader, role)),
+                iceberg.map(role -> new ConfiguredIcebergRole(loader, role)));
+    }
+
+    /** Install the independent original Iceberg role before any task admission. */
+    @Internal
+    public synchronized void installOriginalIcebergRead(
+            Optional<org.pangrova.protocol.catalog.IcebergTaskReadAccess> authority) {
+        if (configuredIceberg.isEmpty()) return;
+        if (issuedIceberg.isPresent() || !taskBindings.isEmpty()) {
+            throw new IllegalStateException("Original Iceberg role must precede task admission");
+        }
+        var configured = configuredIceberg.orElseThrow();
+        var access = authority.orElseThrow(() -> new IllegalStateException("No registered original Iceberg transport"));
+        issuedIceberg = Optional.of(IcebergIssuedTaskRuntime.qualifyScoped(plugins, configured.host(), access,
+                configured.role().drafts(), configured.role().spoolLimit()));
+    }
+
+
 
     /** Only this explicit independent deployment expects the existing registered mTLS task read owner. */
     @Internal
@@ -161,6 +205,15 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
             Function<ConnectorPluginInventory, Optional<PaimonIssuedTaskRuntime>> issuedPaimon,
             boolean trainingArtifactQualification, boolean ordinaryFileTransport,
             Optional<ConfiguredPaimonRole> configuredPaimon) {
+        return open(coordinatorUrl, internalAuthSecret, classLoader, pluginDirectory, issuedPaimon,
+                trainingArtifactQualification, ordinaryFileTransport, configuredPaimon, Optional.empty());
+    }
+
+    private static WorkerCatalogRuntime open(String coordinatorUrl, String internalAuthSecret,
+            ClassLoader classLoader, Optional<Path> pluginDirectory,
+            Function<ConnectorPluginInventory, Optional<PaimonIssuedTaskRuntime>> issuedPaimon,
+            boolean trainingArtifactQualification, boolean ordinaryFileTransport,
+            Optional<ConfiguredPaimonRole> configuredPaimon, Optional<ConfiguredIcebergRole> configuredIceberg) {
         var client = new CatalogDeploymentClient(coordinatorUrl, internalAuthSecret);
         var secrets = SecretResolverRegistry.discover(classLoader);
         var plugins = ConnectorPluginInventory.open(classLoader, ConnectorRole.WORKER, pluginDirectory);
@@ -168,7 +221,7 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
         try {
             issued = issuedPaimon.apply(plugins);
             return new WorkerCatalogRuntime(client, plugins, secrets, issued, trainingArtifactQualification,
-                    ordinaryFileTransport, configuredPaimon);
+                    ordinaryFileTransport, configuredPaimon, configuredIceberg);
         } catch (RuntimeException | Error failure) {
             var admitted = issued;
             org.pangrova.common.lifecycle.ResourceCloser.closeAll(failure,
@@ -211,6 +264,9 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
         if (configuredPaimon.isPresent() && issuedPaimon.isEmpty()) {
             throw new IllegalStateException("Original Paimon role is not initialized for task admission");
         }
+        if (configuredIceberg.isPresent() && issuedIceberg.isEmpty()) {
+            throw new IllegalStateException("Original Iceberg role is not initialized for task admission");
+        }
         boolean cdc = request.getTaskKind() == TaskKind.TASK_KIND_CDC_INGEST;
         WriteOutputBinding output = cdc
                 ? request.getCdcIngest().getWrite()
@@ -228,6 +284,10 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
         if (!cdc && !nativeSink && issuedPaimon.isPresent()
                 && issuedPaimon.orElseThrow().recognizes(request)) {
             bindIssuedPaimon(taskId, request, catalogBinding, tenantId);
+            return;
+        }
+        if (!cdc && !nativeSink && issuedIceberg.isPresent() && issuedIceberg.orElseThrow().recognizes(request)) {
+            bindIssuedIceberg(taskId, request, catalogBinding, tenantId);
             return;
         }
         if (output.hasLance() && output.getLance().hasOrdinaryFile()) {
@@ -319,6 +379,20 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
         var task = taskBindings.get(original.getAttempt().getTaskId());
         if (task == null || task.ordinaryFile() == null) throw new IllegalStateException("No bound original CREATE");
         return task.ordinaryFile().prepare(original);
+    }
+
+    private void bindIssuedIceberg(String taskId, TaskRequest request, CatalogExecutionBinding catalog, String tenant) {
+        var lease = catalogs.acquirePrivateDeclaration(catalog, tenant);
+        boolean bound = false;
+        try {
+            var session = TaskConnectorSession.from(request.getSecurity(), request.getAttempt(),
+                    catalog.getCatalogName(), request.getExecutionOptions().getSessionPropertiesMap());
+            var resources = issuedIceberg.orElseThrow().resources(request, lease.declaration(), session);
+            publish(taskId, resources, lease::close);
+            bound = true;
+        } finally {
+            if (!bound) lease.close();
+        }
     }
 
     private void bindIssuedPaimon(String taskId, TaskRequest request, CatalogExecutionBinding catalog, String tenant) {
@@ -417,8 +491,9 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
         // A failed drain remains retryable. Active leases still need their plugin classes.
         catalogs.close();
         if (realtimeStores != null) realtimeStores.close();
-        issuedPaimon.ifPresent(PaimonIssuedTaskRuntime::close);
-        plugins.close();
+        org.pangrova.common.lifecycle.ResourceCloser.closeAll(null,
+                () -> issuedPaimon.ifPresent(PaimonIssuedTaskRuntime::close),
+                () -> issuedIceberg.ifPresent(IcebergIssuedTaskRuntime::close), plugins::close);
     }
 
     /** Compose only an explicitly qualified host's stage factory; ordinary discovery never grants write access. */
@@ -602,7 +677,7 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
     private static ConnectorOutputTableHandle decodeHandle(
             ConnectorOutputHandleCodec codec, SerializedConnectorOutputHandle serialized) {
         if (!codec.typeUrl().equals(serialized.getTypeUrl())
-                || codec.codecVersion() != serialized.getCodecVersion()
+                || !codec.supportsDecodeVersion(serialized.getCodecVersion())
                 || !checksumMatches(serialized)) {
             throw new IllegalArgumentException("Connector output handle envelope mismatch");
         }

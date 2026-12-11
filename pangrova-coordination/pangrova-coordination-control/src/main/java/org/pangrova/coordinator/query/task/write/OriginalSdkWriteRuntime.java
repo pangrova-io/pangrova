@@ -17,6 +17,11 @@ public interface OriginalSdkWriteRuntime {
     /** Deployment qualification alone never authorizes an INSERT or CREATE. */
     boolean qualifies(CatalogDescriptor catalog, String tenant);
 
+    /** Some qualified original SDK roles cover accepted writes but do not replace ordinary CREATE. */
+    default boolean supportsCreate(CatalogDescriptor catalog, String tenant) {
+        return qualifies(catalog, tenant);
+    }
+
     /** After the ordinary SQL admission and exact handle, bind the existing original task contract. */
     OriginalSdkWritePlan prepare(ExecutionAnchor owner, String tenant, CatalogDescriptor catalog,
             ConnectorOutputTableHandle handle, WriteOutputBinding output);

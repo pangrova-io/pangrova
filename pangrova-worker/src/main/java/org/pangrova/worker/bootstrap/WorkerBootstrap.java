@@ -49,30 +49,37 @@ public final class WorkerBootstrap {
 
     /** Installs the production Worker-local connector plugin runtime. */
     public void installProductionCatalogRuntime() {
-        installProductionCatalogRuntime(java.util.Optional.empty());
+        installProductionCatalogRuntime(java.util.Optional.empty(), java.util.Optional.empty());
     }
 
     /** Explicit independent Paimon role for the same registered private task channel. */
     public void installQualifiedPaimonCatalogRuntime(
             WorkerCatalogRuntime.OriginalPaimonRole role) {
-        installProductionCatalogRuntime(java.util.Optional.of(role));
+        installProductionCatalogRuntime(java.util.Optional.of(role), java.util.Optional.empty());
     }
 
-    private void installProductionCatalogRuntime(java.util.Optional<
-            WorkerCatalogRuntime.OriginalPaimonRole> role) {
+    /** Both independent roles use the existing registered private task channel. */
+    public void installQualifiedOriginalSdkCatalogRuntime(
+            java.util.Optional<WorkerCatalogRuntime.OriginalPaimonRole> paimon,
+            java.util.Optional<WorkerCatalogRuntime.OriginalIcebergRole> iceberg) {
+        installProductionCatalogRuntime(paimon, iceberg);
+    }
+
+    private void installProductionCatalogRuntime(java.util.Optional<WorkerCatalogRuntime.OriginalPaimonRole> paimon,
+            java.util.Optional<WorkerCatalogRuntime.OriginalIcebergRole> iceberg) {
         lifecycle.beginConfiguration();
         try {
             requireUninstalledCatalog();
             var loader = Thread.currentThread().getContextClassLoader();
             boolean tls = config.transportSecurityConfig().fileCustodyTlsPort() != 0;
-            if (role.isPresent()) {
+            if (paimon.isPresent() || iceberg.isPresent()) {
                 if (!tls || config.pluginDirectory().isEmpty()) {
                     throw new IllegalStateException(
-                            "Original Paimon role requires registered mTLS and private plugins");
+                            "Original SDK roles require registered mTLS and private plugins");
                 }
-                refs.setCatalogResourceResolver(WorkerCatalogRuntime.discoverQualifiedPaimon(
+                refs.setCatalogResourceResolver(WorkerCatalogRuntime.discoverQualifiedSdkRoles(
                         config.coordinatorUrl(), config.internalAuthSecret(), loader,
-                        config.pluginDirectory().orElseThrow(), role.orElseThrow()));
+                        config.pluginDirectory().orElseThrow(), paimon, iceberg));
             } else {
                 refs.setCatalogResourceResolver(WorkerCatalogRuntime.discover(
                         config.coordinatorUrl(), config.internalAuthSecret(), loader, config.pluginDirectory(), tls));

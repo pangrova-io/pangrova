@@ -480,6 +480,11 @@ public interface ConnectorMetadata
         return false;
     }
 
+    /** Only an explicitly qualified original SDK role can allocate a complete replacement. */
+    default boolean supportsOriginalSdkOverwrite(ConnectorSession session, ConnectorTableHandle table) {
+        return false;
+    }
+
     /**
      * True if this selected table is a candidate for the independent Worker route.
      * The exact deployment must still qualify the table, resources and original publication owner.

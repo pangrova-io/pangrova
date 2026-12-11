@@ -52,6 +52,30 @@ public final class JdbcIcebergRetainedSnapshots {
         return Optional.of(new Selection(original.declaration(), materialize(c, original)));
     }
 
+    /**
+     * The exact current or original historical accepted parent for an already admitted SDK write.
+     * Only its one verified metadata member is projected; no complete table inventory is returned.
+     */
+    static Optional<JdbcIcebergOriginalWriteReads.Prepared> originalWriteParent(
+            Connection c, SourceCatalogDeployment deployment, SourceTableKey key, OptionalLong snapshot)
+            throws SQLException {
+        var selected = selectParent(c, deployment, key, snapshot);
+        if (selected.isEmpty()) return Optional.empty();
+        var reference = selected.orElseThrow();
+        var parent = reference.parent();
+        var plan = parent.plan();
+        var metadata = JdbcIcebergCatalogPublication.projectRetained(c, plan, reference.accepted(),
+                List.of(new CatalogObjectMembership.Required(parent.metadataUri(), -1))).get(parent.metadataUri());
+        var revision = new org.pangrova.common.file.ExactObjectRevision(plan.provider(),
+                metadata.namespaceId(), java.net.URI.create(metadata.uri()).getRawPath().substring(1),
+                metadata.version(), metadata.bytes());
+        var identity = new RetainedIcebergSnapshot.Identity(plan.tableUuid(), plan.scope().tableRoot(),
+                parent.metadataUri(), parent.snapshot(), parent.sequence(), parent.digest());
+        var exact = new CatalogObjectMembership.ExactReceipt(metadata.uri(), revision, metadata.sha256());
+        return Optional.of(new JdbcIcebergOriginalWriteReads.Prepared(reference.declaration(), plan.controlTableId(),
+                new org.pangrova.protocol.catalog.IcebergOriginalWriteParent(identity, exact)));
+    }
+
     /** Header-only existing accepted owner path; independently checks the original metadata member. */
     static Optional<ReferenceSelection> selectReference(Connection c, SourceCatalogDeployment deployment,
             SourceTableKey key) throws SQLException {

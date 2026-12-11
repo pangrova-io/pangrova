@@ -4,6 +4,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.protocol.catalog.OriginalSdkWriteIssuance;
 import org.pangrova.protocol.catalog.PaimonIssuedWrite;
+import org.pangrova.protocol.catalog.IcebergIssuedWrite;
 import org.pangrova.protocol.catalog.PaimonFixedIssuedOutputs;
 import org.pangrova.protocol.catalog.LanceOriginalInputCohort.NativeWinnerIssuance;
 import org.pangrova.execution.api.ownership.PhysicalWriteIssuance;
@@ -73,6 +74,10 @@ final class JdbcOriginalWorkerIssuance {
     }
 
     /** Current live original issuance is distinct from the historical finished receipt adoption inventory. */
+    static UUID requireActive(Connection c, IcebergIssuedWrite original) throws SQLException {
+        return requireActive(c, original, original.seal().getDeadlineEpochMs());
+    }
+
     static UUID requireActive(Connection c, PaimonIssuedWrite a) throws SQLException {
         return requireActive(c, a, a.deadlineEpochMs());
     }
@@ -125,7 +130,7 @@ final class JdbcOriginalWorkerIssuance {
             read.setLong(3, deadline);
             try (var row = read.executeQuery()) {
                 if (!row.next() || !matchesOriginal(row, a)) {
-                    throw new IllegalStateException("Paimon source has no exact active original task issuance");
+                    throw new IllegalStateException("SDK source has no exact active original task issuance");
                 }
                 UUID event = row.getObject("event_id", UUID.class);
                 if (row.next()) throw new IllegalStateException("Ambiguous active SDK Worker issuance");
