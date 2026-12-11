@@ -28,6 +28,8 @@ import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAncho
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
 import org.pangrova.protocol.catalog.AcceptedSourceClosure;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.protocol.catalog.LanceScalarIndexEvidence;
+import org.pangrova.protocol.catalog.LanceScalarIndexProposal;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.NativeDatasetMutationCodec;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptCodec;
@@ -298,6 +300,70 @@ class JdbcSourceMutationIssuanceIntegrationTest {
                 assertThat(row.next()).isFalse();
             }
         }
+    }
+
+    @Test
+    void scalarIndexRetainsOriginalTypedIssuanceWithoutInventingSdkResult() throws Exception {
+        verifyIndexIssuance(MigratedPostgres.create());
+    }
+
+    /** Real PG original authority; the previously accepted source uses the existing wire fixture.
+     * No Native producer result, provider acknowledgement, observation or visible index is fabricated here. */
+    static void verifyIndexIssuance(DataSource source) throws Exception {
+        var fixture = fixture("scalar-index", source);
+        var catalog = fixture.catalog();
+        var base = catalog.snapshot(catalog.load(KEY).orElseThrow());
+        var table = base.table();
+        var target = new SourceTableState(KEY, table.tableId(), ROOT, table.generation(), table.revision() + 1,
+                table.version() + 1, table.rows(), table.schemaSha256(), new byte[]{2});
+        var closure = catalog.acceptedExactClosure(base.reference()).orElseThrow();
+        var proposal = new LanceScalarIndexProposal(fixture.owner().get().executionId(), "writer", base, target,
+                closure, members(catalog, base.reference()), 7, "label", "by_label",
+                new LanceScalarIndexProposal.Budget(1024, 1024 * 1024, 8, 1024 * 1024));
+        var owner = fixture.owner().get();
+        var lease = new LanceScalarIndexEvidence.Lease(owner.ownerId(), owner.ownerIncarnation(),
+                owner.fencingToken(), 1, owner.expiresAt().toEpochMilli());
+        var worker = new LanceScalarIndexEvidence.Worker("worker", UUID.randomUUID().toString(),
+                UUID.randomUUID().toString());
+        var request = LanceScalarIndexEvidence.request(proposal, CATALOG, SECURITY, lease, worker,
+                1_000_000);
+        byte[] scope = DeferredAuthorizationScopeCodec.encode(DeferredAuthorizationScope.raw(
+                TABLE, Set.of("label"), TABLE));
+        var issued = catalog.issueIndex(request, "https://worker.fixture", scope);
+        assertThat(issued.firstDispatch()).isTrue();
+        assertThat(issued.joined()).isEmpty();
+        fixture.moveOwner();
+        var recovered = newCatalog(source, fixture.owner()).reopenIndex(proposal).orElseThrow();
+        assertThat(recovered.firstDispatch()).isFalse();
+        assertThat(recovered.joined()).isEmpty();
+        assertThat(recovered.request().bytes()).containsExactly(request.bytes());
+        assertThat(recovered.invocation().invocationId()).isEqualTo(issued.invocation().invocationId());
+        try (var connection = source.getConnection(); var query = connection.prepareStatement("""
+                SELECT i.operation,i.field_id,i.source_name,i.target_name,p.state,m.request_bytes,
+                       m.response_bytes,m.index_observation_request,m.index_observation_response,
+                       (SELECT count(*) FROM write_commit_reserved_objects w WHERE w.fingerprint=p.fingerprint) slots
+                FROM managed_source_mutation_intents i
+                JOIN managed_source_mutation_preparations m USING(execution_id)
+                JOIN managed_source_publications p USING(fingerprint)
+                WHERE i.execution_id=?
+                """)) {
+            query.setString(1, proposal.executionId());
+            try (var row = query.executeQuery()) {
+                assertThat(row.next()).isTrue();
+                assertThat(row.getString("operation")).isEqualTo("CREATE_SCALAR_INDEX");
+                assertThat(row.getInt("field_id")).isEqualTo(7);
+                assertThat(row.getString("source_name")).isEqualTo("label");
+                assertThat(row.getString("target_name")).isEqualTo("by_label");
+                assertThat(row.getString("state")).isEqualTo("PREPARING");
+                assertThat(row.getBytes("request_bytes")).containsExactly(request.bytes());
+                assertThat(row.getBytes("response_bytes")).isNull();
+                assertThat(row.getBytes("index_observation_request")).isNull();
+                assertThat(row.getBytes("index_observation_response")).isNull();
+                assertThat(row.getLong("slots")).isZero();
+                assertThat(row.next()).isFalse();
+            }
+        }
+        assertThat(catalog.load(KEY).orElseThrow().version()).isOne();
     }
 
     @Test

@@ -17,6 +17,7 @@ import org.pangrova.protocol.catalog.AcceptedSourceClosure;
 import org.pangrova.protocol.catalog.NativeRowDeletionObservationCodec.QualifiedObservation;
 import org.pangrova.protocol.catalog.SourceExactClosureAck;
 import org.pangrova.protocol.catalog.SourceExactClosureAuthority;
+import org.pangrova.protocol.catalog.LanceScalarIndexAuthority;
 
 import java.security.MessageDigest;
 import java.sql.Connection;
@@ -369,6 +370,58 @@ final class JdbcSourceExactClosures {
                 receipts.manifest());
         for (var member : members) registerMember(connection, reservation, inheritance, member);
         insertSeal(connection, reservation, invocation, retirementDigest, count, digest, observationDigest);
+    }
+
+    /** Retain the complete original DATA plus newly independently observed INDEX exact membership. */
+    static void adoptIndexClosure(Connection connection, LanceScalarIndexAuthority.Issued issued,
+            LanceScalarIndexAuthority.ObservationIssued observation, PreparedSourcePublication prepared)
+            throws SQLException {
+        requireTransaction(connection);
+        var reservation = issued.request().reservation();
+        var proposal = issued.request().proposal();
+        var actual = observation.joined().orElseThrow();
+        var joined = issued.joined().orElseThrow();
+        String inheritance = requireReservation(connection, prepared.candidate().deployment(), reservation);
+        if (!inheritance.equals(proposal.source().reference().membershipId()) || !enrolled(connection, reservation)) {
+            throw new IllegalStateException("Index closure requires the enrolled original exact accepted base");
+        }
+        JdbcSourceObjectRegistrar.requireHeader(connection, reservation, prepared, true);
+        JdbcSourcePreparationInvocations.requireJoinedResponse(connection, issued.invocation(), joined.digest());
+        JdbcSourcePreparationInvocations.requireJoinedResponse(connection, observation.invocation(), actual.digest());
+        var verified = observation.request().verified();
+        var scope = scope(reservation);
+        var members = actual.members();
+        var required = members.stream().map(member -> new Required(member.uri(), member.revision().sizeBytes()))
+                .toList();
+        verifyClosure(reservation, required.iterator(), members.iterator(), members.size(), actual.membershipSha256());
+        // The original closure is resolved independently. Every DATA version is inherited, never rewritten.
+        var selected = proposal.sourceData().stream()
+                .map(value -> new Required(value.uri(), value.revision().sizeBytes())).toList();
+        var original = selectAcceptedMembers(connection, proposal.source().reference(), selected);
+        if (!original.closure().equals(proposal.closure()) || !original.receipts().equals(proposal.sourceData())) {
+            throw new IllegalStateException("Index source differs from its original accepted exact DATA closure");
+        }
+        if (alreadySealed(connection, reservation.fingerprint(), issued.invocation(), joined.digest())) {
+            throw new IllegalStateException("Original index adoption already sealed outside its atomic accept");
+        }
+        insertOwnedReceipt(connection, reservation.fingerprint(), reservation.manifestRelativePath(),
+                verified.manifest());
+        for (var data : proposal.sourceData()) {
+            String path = relativePath(scope.tableRoot(), data);
+            String owner = inheritedOwner(connection, reservation, inheritance, path, data);
+            if (owner == null) throw new IllegalStateException("Original index DATA cannot create a new receipt");
+            insertMember(connection, reservation.fingerprint(), path, owner);
+        }
+        for (var index : verified.indexMembers()) {
+            String path = relativePath(scope.tableRoot(), index);
+            if (inheritedOwner(connection, reservation, inheritance, path, index) != null) {
+                throw new IllegalStateException("Original newly built index cannot reuse an existing member");
+            }
+            insertOwnedReceipt(connection, reservation.fingerprint(), path, index);
+            insertMember(connection, reservation.fingerprint(), path, reservation.fingerprint());
+        }
+        insertSeal(connection, reservation, issued.invocation(), joined.digest(), members.size(),
+                actual.membershipSha256(), actual.digest());
     }
 
     private static void verifyClosure(SourcePublicationReservation reservation, Iterator<Required> selected,

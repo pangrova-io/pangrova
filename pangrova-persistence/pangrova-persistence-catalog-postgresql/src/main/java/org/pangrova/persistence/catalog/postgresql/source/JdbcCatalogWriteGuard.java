@@ -159,6 +159,29 @@ final class JdbcCatalogWriteGuard {
                 && permission.observedPolicy().columnMasks().values().stream().noneMatch(java.util.Optional::isPresent);
     }
 
+    /** Preserve the original CREATE INDEX contract: SELECT and ALTER on the same untransformed table. */
+    void requireScalarIndexAuthority(Connection connection, String principal,
+            org.pangrova.connector.api.metadata.SourceTableKey key, byte[] encoded) throws SQLException {
+        var scope = DeferredAuthorizationScopeCodec.decode(encoded);
+        var table = new org.pangrova.connector.api.metadata.table.QualifiedTableName(
+                deployment.catalog(), key.table().schema(), key.table().table());
+        var privileges = java.util.Set.of(org.pangrova.security.api.enums.Privilege.SELECT,
+                org.pangrova.security.api.enums.Privilege.ALTER);
+        var permissions = scope.permissions();
+        if (!java.util.Arrays.equals(encoded, DeferredAuthorizationScopeCodec.encode(scope))
+                || scope.definitionSnapshot().isPresent()
+                || !permissions.stream().map(DeferredAuthorizationScope.TablePermission::privilege)
+                        .collect(java.util.stream.Collectors.toSet()).equals(privileges)
+                || permissions.stream().anyMatch(permission -> !permission.table().equals(table)
+                        || permission.observedPolicy().rowFilter().isPresent()
+                        || permission.observedPolicy().columnMasks().values().stream()
+                                .anyMatch(java.util.Optional::isPresent))) {
+            throw new IllegalArgumentException("Scalar index requires exact untransformed SELECT and ALTER authority");
+        }
+        JdbcTenantStore.requireDeferredTenant(connection, principal, key.tenant(), scope);
+        writeAuthority.requireCurrent(connection, principal, scope);
+    }
+
     /** Reuse current deferred authority for private metadata-only schema preparation and adoption. */
     void requireSchemaMutationAuthority(Connection connection, String principal,
             org.pangrova.connector.api.metadata.SourceTableKey key, byte[] encoded) throws SQLException {

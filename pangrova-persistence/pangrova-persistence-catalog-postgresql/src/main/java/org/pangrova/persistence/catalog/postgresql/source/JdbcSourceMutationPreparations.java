@@ -1,6 +1,9 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
 import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
+import org.pangrova.protocol.catalog.LanceScalarIndexAuthority;
+import org.pangrova.protocol.catalog.LanceScalarIndexEvidence;
+import org.pangrova.protocol.catalog.LanceScalarIndexProposal;
 import org.pangrova.connector.api.metadata.SourceRowDeletionIntent;
 import org.pangrova.connector.api.metadata.SourceSchemaEvolutionIntent;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
@@ -38,6 +41,19 @@ final class JdbcSourceMutationPreparations {
 
     static void insert(Connection connection, SourcePublicationReservation reservation,
             SourcePrepareInvocation invocation, Request request, byte[] scope) throws SQLException {
+        insert(connection, reservation, invocation, request.principal(), scope, request.bytes(),
+                request.transactionUuid(), request.timestampEpochNanos());
+    }
+
+    static void insertIndex(Connection connection, LanceScalarIndexEvidence.Request request,
+            SourcePrepareInvocation invocation, byte[] scope) throws SQLException {
+        insert(connection, request.reservation(), invocation, request.proposal().principal(), scope, request.bytes(),
+                request.proposal().transactionId().toString(), request.timestampNanos());
+    }
+
+    private static void insert(Connection connection, SourcePublicationReservation reservation,
+            SourcePrepareInvocation invocation, String principal, byte[] scope, byte[] request,
+            String transactionUuid, long timestamp) throws SQLException {
         try (var statement = connection.prepareStatement("""
                 INSERT INTO managed_source_mutation_preparations(
                     execution_id,fingerprint,invocation_id,principal,authorization_scope,request_bytes,request_sha256,
@@ -47,12 +63,12 @@ final class JdbcSourceMutationPreparations {
             statement.setString(1, reservation.executionId());
             statement.setString(2, reservation.fingerprint());
             statement.setString(3, invocation.invocationId());
-            statement.setString(4, request.principal());
+            statement.setString(4, principal);
             statement.setBytes(5, scope);
-            statement.setBytes(6, request.bytes());
+            statement.setBytes(6, request);
             statement.setBytes(7, invocation.requestSha256());
-            statement.setString(8, request.transactionUuid());
-            statement.setLong(9, request.timestampEpochNanos());
+            statement.setString(8, transactionUuid);
+            statement.setLong(9, timestamp);
             statement.executeUpdate();
         }
     }
@@ -62,7 +78,9 @@ final class JdbcSourceMutationPreparations {
         var wire = readWire(connection, reservation);
         if (wire.isEmpty()) return Optional.empty();
         var original = wire.orElseThrow();
-        if ("DELETE_ROWS".equals(original.operation())) throw new IllegalArgumentException("Expected schema mutation");
+        if (!java.util.Set.of("RENAME_COLUMN", "DROP_COLUMN", "ADD_NULL_COLUMN").contains(original.operation())) {
+            throw new IllegalArgumentException("Expected schema mutation");
+        }
         var request = Request.reopenSchema(intent, original.request());
         var issued = new Issuance(reservation, original.invocation(), request,
                 joined(original, request), false);
@@ -78,6 +96,34 @@ final class JdbcSourceMutationPreparations {
         var request = Request.reopenRow(intent, original.request());
         var issued = new Issuance(reservation, original.invocation(), request, joined(original, request), false);
         return Optional.of(new RowDeletionStored(issued, original.principal(), original.authorizationScope()));
+    }
+
+    record IndexStored(LanceScalarIndexAuthority.Issued issued, byte[] authorizationScope) {
+        IndexStored {
+            authorizationScope = authorizationScope.clone();
+        }
+
+        @Override public byte[] authorizationScope() { return authorizationScope.clone(); }
+    }
+
+    static Optional<IndexStored> readIndex(Connection connection, LanceScalarIndexProposal proposal)
+            throws SQLException {
+        var wire = readWire(connection, proposal.reservation());
+        if (wire.isEmpty()) return Optional.empty();
+        var original = wire.orElseThrow();
+        if (!"CREATE_SCALAR_INDEX".equals(original.operation())
+                || !proposal.principal().equals(original.principal())) {
+            throw new IllegalArgumentException("Expected original scalar index mutation");
+        }
+        var request = LanceScalarIndexEvidence.reopenRequest(proposal, original.request());
+        var joined = Optional.ofNullable(original.response())
+                .map(bytes -> LanceScalarIndexEvidence.reopenPrepared(request, bytes));
+        if (joined.isPresent()) {
+            JdbcSourcePreparationInvocations.requireJoinedResponse(connection, original.invocation(),
+                    joined.orElseThrow().digest());
+        }
+        return Optional.of(new IndexStored(new LanceScalarIndexAuthority.Issued(
+                request, original.invocation(), joined, false), original.authorizationScope()));
     }
 
     private static Optional<Response> joined(Wire wire, Request request) {
@@ -120,10 +166,16 @@ final class JdbcSourceMutationPreparations {
     }
 
     static void join(Connection connection, Issuance original, Response result) throws SQLException {
-        var reservation = original.reservation();
-        var invocation = original.invocation();
-        var response = result.bytes();
-        byte[] digest = result.digest();
+        join(connection, original.reservation(), original.invocation(), result.bytes(), result.digest());
+    }
+
+    static void joinIndex(Connection connection, LanceScalarIndexAuthority.Issued original,
+            LanceScalarIndexEvidence.Prepared actual) throws SQLException {
+        join(connection, original.request().reservation(), original.invocation(), actual.bytes(), actual.digest());
+    }
+
+    private static void join(Connection connection, SourcePublicationReservation reservation,
+            SourcePrepareInvocation invocation, byte[] response, byte[] digest) throws SQLException {
         JdbcSourcePreparationInvocations.acknowledge(connection, reservation, invocation, digest);
         try (var statement = connection.prepareStatement("""
                 UPDATE managed_source_mutation_preparations SET response_bytes=?,response_sha256=?
@@ -136,6 +188,79 @@ final class JdbcSourceMutationPreparations {
             statement.setBytes(5, response);
             if (statement.executeUpdate() != 1) {
                 throw new IllegalArgumentException("Mutation response differs from its original joined SDK result");
+            }
+        }
+    }
+
+    static Optional<LanceScalarIndexAuthority.ObservationIssued> readIndexObservation(Connection connection,
+            LanceScalarIndexAuthority.Issued issued, LanceScalarIndexEvidence.Verified verified) throws SQLException {
+        var reservation = issued.request().reservation();
+        try (var query = connection.prepareStatement("""
+                SELECT m.index_observation_invocation_id, m.index_observation_request,
+                    m.index_observation_response,i.worker_endpoint,i.request_sha256
+                FROM managed_source_mutation_preparations m
+                JOIN managed_source_prepare_invocations i ON i.invocation_id=m.index_observation_invocation_id
+                WHERE m.execution_id=? AND m.fingerprint=? AND m.invocation_id=? FOR UPDATE OF m
+                """)) {
+            query.setString(1, reservation.executionId());
+            query.setString(2, reservation.fingerprint());
+            query.setString(3, issued.invocation().invocationId());
+            try (var row = query.executeQuery()) {
+                if (!row.next()) return Optional.empty();
+                var request = LanceScalarIndexEvidence.reopenObserve(issued.joined().orElseThrow(), verified,
+                        row.getBytes("index_observation_request"));
+                var invocation = new SourcePrepareInvocation(reservation.executionId(), reservation.fingerprint(),
+                        row.getString("index_observation_invocation_id"), 1, reservation.manifestRelativePath(),
+                        row.getString("worker_endpoint"), row.getBytes("request_sha256"));
+                var response = Optional.ofNullable(row.getBytes("index_observation_response"))
+                        .map(bytes -> LanceScalarIndexEvidence.reopenObserved(request, bytes));
+                if (response.isPresent()) {
+                    JdbcSourcePreparationInvocations.requireJoinedResponse(connection, invocation,
+                            response.orElseThrow().digest());
+                }
+                return Optional.of(new LanceScalarIndexAuthority.ObservationIssued(request, invocation, response,
+                        false));
+            }
+        }
+    }
+
+    static void issueIndexObservation(Connection connection, LanceScalarIndexAuthority.Issued issued,
+            LanceScalarIndexAuthority.ObservationIssued observation) throws SQLException {
+        var reservation = issued.request().reservation();
+        try (var update = connection.prepareStatement("""
+                UPDATE managed_source_mutation_preparations
+                SET index_observation_invocation_id=?,index_observation_request=?
+                WHERE execution_id=? AND fingerprint=? AND invocation_id=? AND index_observation_invocation_id IS NULL
+                """)) {
+            update.setString(1, observation.invocation().invocationId());
+            update.setBytes(2, observation.request().bytes());
+            update.setString(3, reservation.executionId());
+            update.setString(4, reservation.fingerprint());
+            update.setString(5, issued.invocation().invocationId());
+            if (update.executeUpdate() != 1) {
+                throw new IllegalStateException("Original scalar index observation was not issued");
+            }
+        }
+    }
+
+    static void joinIndexObservation(Connection connection, LanceScalarIndexAuthority.Issued issued,
+            LanceScalarIndexAuthority.ObservationIssued observation, LanceScalarIndexEvidence.Observed actual)
+            throws SQLException {
+        var reservation = issued.request().reservation();
+        JdbcSourcePreparationInvocations.acknowledge(connection, reservation, observation.invocation(),
+                actual.digest());
+        try (var update = connection.prepareStatement("""
+                UPDATE managed_source_mutation_preparations SET index_observation_response=?
+                WHERE execution_id=? AND fingerprint=? AND invocation_id=? AND index_observation_invocation_id=?
+                    AND index_observation_response IS NULL
+                """)) {
+            update.setBytes(1, actual.bytes());
+            update.setString(2, reservation.executionId());
+            update.setString(3, reservation.fingerprint());
+            update.setString(4, issued.invocation().invocationId());
+            update.setString(5, observation.invocation().invocationId());
+            if (update.executeUpdate() != 1) {
+                throw new IllegalStateException("Original scalar index observation was not joined");
             }
         }
     }
@@ -184,6 +309,17 @@ final class JdbcSourceMutationPreparations {
 
     static void retainTransaction(Connection connection, Issuance issued, String path, ExactReceipt receipt)
             throws SQLException {
+        retainTransaction(connection, issued.reservation(), issued.invocation(), path, receipt);
+    }
+
+    static void retainIndexTransaction(Connection connection, LanceScalarIndexAuthority.Issued issued,
+            ExactReceipt receipt) throws SQLException {
+        retainTransaction(connection, issued.request().reservation(), issued.invocation(),
+                issued.request().proposal().transactionRelativePath(), receipt);
+    }
+
+    private static void retainTransaction(Connection connection, SourcePublicationReservation reservation,
+            SourcePrepareInvocation invocation, String path, ExactReceipt receipt) throws SQLException {
         var revision = receipt.revision();
         try (var statement = connection.prepareStatement("""
                 UPDATE managed_source_mutation_preparations
@@ -199,8 +335,8 @@ final class JdbcSourceMutationPreparations {
             statement.setString(p++, revision.versionId());
             statement.setLong(p++, revision.sizeBytes());
             statement.setString(p++, receipt.sha256());
-            statement.setString(p++, issued.reservation().executionId());
-            statement.setString(p, issued.invocation().invocationId());
+            statement.setString(p++, reservation.executionId());
+            statement.setString(p, invocation.invocationId());
             if (statement.executeUpdate() != 1) {
                 throw new IllegalStateException("Schema mutation transaction lacks its original joined evidence");
             }

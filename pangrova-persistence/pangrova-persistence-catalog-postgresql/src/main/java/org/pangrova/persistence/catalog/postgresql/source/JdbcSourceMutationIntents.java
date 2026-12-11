@@ -6,6 +6,7 @@ import org.pangrova.connector.api.metadata.SourceRowDeletionIntent;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.connector.api.metadata.SourceTableState;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.protocol.catalog.LanceScalarIndexProposal;
 
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -59,6 +60,11 @@ final class JdbcSourceMutationIntents {
             throw new IllegalArgumentException("Unsupported schema evolution intent");
         }
 
+        static Intent index(LanceScalarIndexProposal index) {
+            return new Intent(index.executionId(), index.source(), index.target(), "CREATE_SCALAR_INDEX",
+                    index.fieldId(), index.fieldName(), index.indexName(), List.of(), null, null);
+        }
+
         static Intent rows(SourceRowDeletionIntent deletion) {
             return new Intent(deletion.executionId(), deletion.base(), deletion.target(), "DELETE_ROWS",
                     null, null, null, deletion.stableRowIds(), null, null);
@@ -75,6 +81,16 @@ final class JdbcSourceMutationIntents {
     static void record(Connection connection, SourceRowDeletionIntent intent, ExecutionAnchor owner)
             throws SQLException {
         record(connection, Intent.rows(intent), owner);
+    }
+
+    static void record(Connection connection, LanceScalarIndexProposal index, ExecutionAnchor owner)
+            throws SQLException {
+        record(connection, Intent.index(index), owner);
+    }
+
+    static void requireRecorded(Connection connection, LanceScalarIndexProposal index, ExecutionAnchor owner)
+            throws SQLException {
+        requireRecorded(connection, Intent.index(index), owner);
     }
 
     /** Reopen the exact immutable proposal, with no need to reconstruct the target from client state. */
