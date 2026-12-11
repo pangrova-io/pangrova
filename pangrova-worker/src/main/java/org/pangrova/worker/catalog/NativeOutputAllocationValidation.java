@@ -101,6 +101,14 @@ final class NativeOutputAllocationValidation {
             throw mismatch();
         }
         validateSchemaAndStaging(binding, allocation);
+        var expectedProfile = org.pangrova.protocol.catalog.NativeDatasetSchemaProfiles.encode(
+                handle.nativeDatasetSchemaProfile());
+        if (binding.hasOrdinaryFile() && (!binding.getSchemaProfile().equals(expectedProfile)
+                || !binding.getOrdinaryFileVectorsList().equals(
+                    org.pangrova.protocol.write.OrdinaryDatasetVectorColumns.encode(handle)))) {
+            throw mismatch();
+        }
+        if (!binding.hasOrdinaryFile() && binding.getOrdinaryFileVectorsCount() != 0) throw mismatch();
     }
 
     private static void requireQualifiedInput(LanceWriteBinding binding, ConnectorOutputTableHandle handle) {

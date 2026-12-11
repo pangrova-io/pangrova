@@ -27,6 +27,9 @@
 #include "engine/resource/ExactObjectRoute.h"
 #include "lance/LanceBlobStageAdmission.h"
 #include "lance/LanceDatasetPublication.h"
+#include "lance/LanceOrdinaryVectorProjection.h"
+#include "engine/write/WriteArrowExport.h"
+#include "engine/columnar/ArrowCData.h"
 #include "pangrova/protocol/v2/runtime.pb.h"
 #include "engine/velox/memory/VeloxMemoryGovernor.h"
 #include "velox/vector/BaseVector.h"
@@ -104,16 +107,34 @@ proto::RuntimeCommandResponse NativeDatasetControl::schemaFingerprint(
     SchemaGuard schema;
     facebook::velox::exportToArrow(empty, schema.schema);
     SchemaGuard realtime;
+    SchemaGuard vectorSchema;
     const auto eventProfile = request.schema_profile() == proto::LANCE_DATASET_SCHEMA_PROFILE_REALTIME_EVENT;
+    const auto vectorProfile = request.schema_profile() == proto::LANCE_DATASET_SCHEMA_PROFILE_ORDINARY_VECTOR;
+    if (vectorProfile) {
+      columnar::ArrowCData physical;
+      write::exportWriteArrowCData(std::dynamic_pointer_cast<facebook::velox::RowVector>(empty), pool.get(), physical);
+      auto imported = arrow::ImportSchema(&physical.schema);
+      if (!imported.ok()) throw std::invalid_argument(imported.status().ToString());
+      lance::LanceOrdinaryVectorProjection::Declarations declarations;
+      for (int ordinal = 0; ordinal < request.column_types_size(); ++ordinal) {
+        if (!request.column_types(ordinal).canonical_sql().starts_with("VECTOR(")) continue;
+        auto& column = declarations.emplace_back();
+        column.set_column_ordinal(ordinal);
+        *column.mutable_type() = request.column_types(ordinal);
+      }
+      lance::LanceOrdinaryVectorProjection projection(*imported, std::move(declarations));
+      auto exported = arrow::ExportSchema(*projection.schema(), &vectorSchema.schema);
+      if (!exported.ok()) throw std::invalid_argument(exported.ToString());
+    }
     const auto fingerprint = eventProfile
         ? lance::LanceDatasetPublication::realtimeEventTableSchema(schema.schema, realtime.schema)
-        : lance::LanceDatasetPublication::schemaFingerprint(schema.schema);
+        : lance::LanceDatasetPublication::schemaFingerprint(vectorProfile ? vectorSchema.schema : schema.schema);
     proto::DatasetSchemaFingerprintResult result;
     result.mutable_physical_schema_sha256()->set_algorithm(proto::Checksum::ALGORITHM_SHA256);
     result.mutable_physical_schema_sha256()->set_digest(fingerprint.data(), fingerprint.size());
     if (request.include_input_arrow_schema()) {
       SchemaGuard logical;
-      ArrowSchema* selected = eventProfile ? &realtime.schema : &schema.schema;
+      ArrowSchema* selected = eventProfile ? &realtime.schema : vectorProfile ? &vectorSchema.schema : &schema.schema;
       if (!request.managed_blob_columns().empty()) {
         std::vector<const char*> columns;
         columns.reserve(request.managed_blob_columns_size());

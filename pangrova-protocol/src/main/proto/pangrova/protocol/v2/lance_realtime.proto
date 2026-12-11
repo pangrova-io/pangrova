@@ -11,6 +11,7 @@ import "pangrova/protocol/v2/connector.proto";
 enum LanceDatasetSchemaProfile {
   LANCE_DATASET_SCHEMA_PROFILE_STANDARD = 0;
   LANCE_DATASET_SCHEMA_PROFILE_REALTIME_EVENT = 1;
+  LANCE_DATASET_SCHEMA_PROFILE_ORDINARY_VECTOR = 2;
 }
 
 // Original connector-owned event allocation projected into the existing CDC task before its seal.

@@ -82,6 +82,9 @@ final class OrdinaryFileCustodyTestTransport implements AutoCloseable {
         server.createContext("/v1/task/scalar-index/proof", message -> publication(message,
                 (peer, body) -> org.pangrova.protocol.v2.RuntimeCommand.parseFrom(
                         receiver.proveScalarIndex(peer, body))));
+        server.createContext("/v1/task/official-index/proof", message -> publication(message,
+                (peer, body) -> org.pangrova.protocol.v2.RuntimeCommand.parseFrom(
+                        receiver.proveOfficialIndex(peer, body))));
         if (paimonReads.isPresent()) {
             server.createContext("/v1/task/paimon-original-read", message ->
                     publication(message, receiver::readPaimon));

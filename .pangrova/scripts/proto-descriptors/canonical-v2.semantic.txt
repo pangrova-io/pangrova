@@ -3107,6 +3107,7 @@ file {
     name: "LanceDatasetSchemaProfile"
     value { name: "LANCE_DATASET_SCHEMA_PROFILE_STANDARD" number: 0 }
     value { name: "LANCE_DATASET_SCHEMA_PROFILE_REALTIME_EVENT" number: 1 }
+    value { name: "LANCE_DATASET_SCHEMA_PROFILE_ORDINARY_VECTOR" number: 2 }
   }
   options { java_package: "org.pangrova.protocol.v2" java_multiple_files: true }
   syntax: "proto3"
@@ -3382,6 +3383,12 @@ file {
     field { name: "original_input_task" number: 14 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.OriginalArrowInputTaskIssuance" json_name: "originalInputTask" }
     field { name: "ordinary_file" number: 15 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.OrdinaryDatasetFileIssuance" json_name: "ordinaryFile" }
     field { name: "schema_profile" number: 16 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.LanceDatasetSchemaProfile" json_name: "schemaProfile" }
+    field { name: "ordinary_file_vectors" number: 17 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.OrdinaryDatasetVectorColumn" json_name: "ordinaryFileVectors" }
+  }
+  message_type {
+    name: "OrdinaryDatasetVectorColumn"
+    field { name: "column_ordinal" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "columnOrdinal" }
+    field { name: "type" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LogicalType" json_name: "type" }
   }
   message_type {
     name: "OrdinaryDatasetFileIssuance"

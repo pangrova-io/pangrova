@@ -41,6 +41,7 @@ import org.pangrova.connector.api.plugin.Connector;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.lance.LanceColumn;
 import org.pangrova.connector.lance.LanceOutputHandle;
+import org.pangrova.connector.lance.OrdinaryPublicationAcceptanceProbe;
 import org.pangrova.connector.lance.LanceOutputHandleCodec;
 import org.pangrova.connector.lance.LanceTableHandle;
 import org.pangrova.coordinator.metadata.ConnectorWriteBindingFactory;
@@ -109,7 +110,6 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.OptionalInt;
 import java.util.Set;
 import java.util.UUID;
 
@@ -471,6 +471,7 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
             case TRANSACTION -> nativeReceipts.acknowledgeTransaction(output.bytes(), sha, encoded.toByteArray());
             case EMPTY_TRANSACTION -> nativeReceipts.acknowledgeEmptyTransaction(
                     output.bytes(), sha, encoded.toByteArray());
+            default -> throw new IllegalArgumentException("Unknown ordinary receipt role");
         }
         var reopened = original.catalog().openOrdinaryFile(original.task());
         var acknowledgement = start(nativeReceipts, role, ordinal, output.bytes(), sha);
@@ -486,6 +487,7 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
                         output.bytes(), sha, encoded.toByteArray(), observed);
                 case EMPTY_TRANSACTION -> nativeReceipts.confirmEmptyTransaction(
                         output.bytes(), sha, encoded.toByteArray(), observed);
+                default -> throw new IllegalArgumentException("Unknown ordinary receipt role");
             }
         }
         var verified = start(nativeReceipts, role, ordinal, output.bytes(), sha);
@@ -850,11 +852,8 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
         String root = output.table().datasetUri();
         var logical = ConnectorWriteBindingFactory.create(new ConnectorCatalogHandle(descriptor, codecConnector()),
                 output);
-        var columns = output.table().columns().stream().map(column -> {
-            var type = org.pangrova.types.mapping.PangrovaTypeConverter.toType(column.type());
-            assertThat(type.getTypeSignature()).isEqualTo(column.signature());
-            return new ConnectorTableMetadata.Column(column.name(), column.type(), OptionalInt.empty(), type);
-        }).toList();
+        var columns = output.table().columns().stream()
+                .map(OrdinaryPublicationAcceptanceProbe::exactColumn).toList();
         var declaration = WriteDeclarationSnapshot.capture(TARGET, new ConnectorTableMetadata(TABLE,
                 columns.stream().map(ConnectorTableMetadata.Column::name).toList(), columns, Map.of()),
                 new byte[0], false);

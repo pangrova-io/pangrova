@@ -55,7 +55,7 @@ final class OrdinaryAcceptedReadQualification {
         assertThat(readOfficialTextRows(root, accepted.version())).containsExactlyInAnyOrderElementsOf(expectedRows);
     }
 
-    private static Path reopen(SourceExactClosureAuthority authority, AcceptedSourceSnapshot accepted,
+    static Path reopen(SourceExactClosureAuthority authority, AcceptedSourceSnapshot accepted,
             List<ExactReceipt> originalWinners, ObjectLocation location, ObjectStoreAccessor objects,
             Path oracleDirectory) throws Exception {
         // The original accepted publication owns this complete seal. A latest HEAD or local copy

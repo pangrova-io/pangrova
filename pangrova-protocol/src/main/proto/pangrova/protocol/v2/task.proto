@@ -366,6 +366,13 @@ message LanceWriteBinding {
   // The task attempt and data URI are assigned by the original dispatch owner.
   OrdinaryDatasetFileIssuance ordinary_file = 15;
   LanceDatasetSchemaProfile schema_profile = 16;
+  // Exact ordered top-level VECTOR declarations from the original ordinary output handle.
+  repeated OrdinaryDatasetVectorColumn ordinary_file_vectors = 17;
+}
+
+message OrdinaryDatasetVectorColumn {
+  uint32 column_ordinal = 1;
+  LogicalType type = 2;
 }
 
 // One ordinary V2.0 data-file allocation. Bounds are present in the original

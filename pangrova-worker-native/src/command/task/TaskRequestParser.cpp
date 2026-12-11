@@ -1968,9 +1968,15 @@ executor::WriteConfigInfo parseWriteOptions(
   }
 
   const auto eventProfile = lance.schema_profile() == proto::LANCE_DATASET_SCHEMA_PROFILE_REALTIME_EVENT;
+  const auto vectorProfile = lance.schema_profile() == proto::LANCE_DATASET_SCHEMA_PROFILE_ORDINARY_VECTOR;
   if (lance.schema_profile() != proto::LANCE_DATASET_SCHEMA_PROFILE_STANDARD &&
-      (!eventProfile || !create || originalInput || config.write_mode != "INSERT")) {
-    throw std::invalid_argument("Realtime event schema is reserved for the original empty CREATE");
+      !(eventProfile && create && !originalInput && config.write_mode == "INSERT") &&
+      !(vectorProfile && lance.has_ordinary_file() && !originalInput && config.write_mode == "INSERT")) {
+    throw std::invalid_argument("Native schema profile differs from its original write allocation");
+  }
+  if (vectorProfile != !lance.ordinary_file_vectors().empty() ||
+      lance.ordinary_file_vectors_size() > lance.write_column_names_size()) {
+    throw std::invalid_argument("Ordinary VECTOR columns differ from their original schema profile");
   }
   executor::WriteConfigInfo::LanceWriteTarget binding;
   binding.realtime_event_schema = eventProfile;

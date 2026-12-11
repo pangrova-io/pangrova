@@ -123,8 +123,18 @@ public record LanceOutputHandle(LanceTableHandle table, NativeWriteAllocation al
         return nativeDatasetFileLimits().map(ignored -> LanceCatalogStore.state(table));
     }
 
+    @Override public java.util.List<org.pangrova.connector.api.metadata.table.ConnectorTableMetadata.Column>
+            nativeDatasetFileColumns() {
+        return nativeDatasetFileLimits().isPresent() ? table.columns().stream().map(LanceColumn::metadata).toList()
+                : java.util.List.of();
+    }
+
     @Override public NativeDatasetSchemaProfile nativeDatasetSchemaProfile() {
-        return LanceRealtimeTableDeclaration.profile(table.properties(), table.columns());
+        var profile = LanceRealtimeTableDeclaration.profile(table.properties(), table.columns());
+        return profile == NativeDatasetSchemaProfile.STANDARD && nativeDatasetFileLimits().isPresent()
+                && table.columns().stream().anyMatch(column ->
+                        column.type() == org.pangrova.types.enums.PangrovaType.VECTOR)
+                ? NativeDatasetSchemaProfile.ORDINARY_VECTOR : profile;
     }
 
     @Override public Optional<SchemaTableName> targetTable() { return Optional.of(table.table()); }

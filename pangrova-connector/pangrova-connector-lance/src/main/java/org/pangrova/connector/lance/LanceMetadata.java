@@ -244,10 +244,31 @@ public final class LanceMetadata implements ConnectorMetadata,
     }
 
     @Override public ConnectorOutputTableHandle createTable(ConnectorSession session, ConnectorTableMetadata metadata) {
+        return createManagedDefinition(session, metadata, false);
+    }
+
+    /** The existing private exact ordinary role must observe its declared physical VECTOR schema before CREATE. */
+    LanceOutputHandle createQualifiedS3OrdinaryDefinition(ConnectorSession session, ConnectorTableMetadata metadata) {
+        if (!warehouse.startsWith("s3://")) {
+            throw new IllegalArgumentException("Qualified ordinary CREATE requires its original S3 warehouse");
+        }
+        var owner = session.getQueryAuthority().orElseThrow();
+        try (var ignored = owner.enterOperation()) {
+            return createManagedDefinition(session, metadata, true);
+        }
+    }
+
+    private LanceOutputHandle createManagedDefinition(ConnectorSession session, ConnectorTableMetadata metadata,
+            boolean qualifiedS3Ordinary) {
         String tenant = LanceSessionIdentity.tenant(session);
         requireManagedDeclaration(metadata);
         List<LanceColumn> columns = createColumns(metadata);
-        var profile = LanceRealtimeTableDeclaration.profile(metadata.properties(), columns);
+        var declaredProfile = LanceRealtimeTableDeclaration.profile(metadata.properties(), columns);
+        var profile = declaredProfile == org.pangrova.connector.api.metadata.NativeDatasetSchemaProfile.STANDARD
+                && (qualifiedS3Ordinary || warehouse.startsWith("oss://"))
+                && columns.stream().anyMatch(column ->
+                        column.type() == org.pangrova.types.enums.PangrovaType.VECTOR)
+                ? org.pangrova.connector.api.metadata.NativeDatasetSchemaProfile.ORDINARY_VECTOR : declaredProfile;
         if (profile == org.pangrova.connector.api.metadata.NativeDatasetSchemaProfile.REALTIME_EVENT
                 && !nativeControl().supportsRealtimeEventTableCreate()) {
             throw new UnsupportedOperationException("Formal realtime event CREATE is not qualified");
@@ -259,8 +280,9 @@ public final class LanceMetadata implements ConnectorMetadata,
         store.get().create(table);
         // Event v1 must retain its actual EMPTY_TRANSACTION and the two
         // exact final metadata receipts before the independent v2 operation.
-        if (profile == org.pangrova.connector.api.metadata.NativeDatasetSchemaProfile.REALTIME_EVENT
-                && table.datasetUri().startsWith("s3://")) {
+        if (qualifiedS3Ordinary || (profile
+                == org.pangrova.connector.api.metadata.NativeDatasetSchemaProfile.REALTIME_EVENT
+                && table.datasetUri().startsWith("s3://"))) {
             return allocateQualifiedS3Ordinary(session, table);
         }
         return allocate(table, NativeWriteOperation.CREATE, "INSERT");
@@ -559,8 +581,14 @@ public final class LanceMetadata implements ConnectorMetadata,
     private void replaceUnpublishedColumns(ConnectorSession session, LanceTableHandle current,
             List<LanceColumn> columns, Map<String, String> properties) {
         LanceFileDeclaration.requireExact(columns, properties);
+        var profile = LanceRealtimeTableDeclaration.profile(properties, columns);
+        if (profile == org.pangrova.connector.api.metadata.NativeDatasetSchemaProfile.STANDARD
+                && current.datasetUri().startsWith("oss://") && columns.stream().anyMatch(column ->
+                        column.type() == org.pangrova.types.enums.PangrovaType.VECTOR)) {
+            profile = org.pangrova.connector.api.metadata.NativeDatasetSchemaProfile.ORDINARY_VECTOR;
+        }
         byte[] schema = nativeControl().schemaFingerprint(session,
-                columns.stream().map(LanceColumn::metadata).toList());
+                columns.stream().map(LanceColumn::metadata).toList(), profile);
         var next = new LanceTableHandle(catalog, current.tenantId(), current.table(), current.tableId(),
                 current.datasetUri(), columns, properties, schema, 0, Math.addExact(current.revision(), 1), 0);
         store.get().replaceUnpublishedDefinition(current, next);

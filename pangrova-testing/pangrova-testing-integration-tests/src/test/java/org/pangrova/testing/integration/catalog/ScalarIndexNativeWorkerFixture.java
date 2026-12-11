@@ -65,6 +65,22 @@ public final class ScalarIndexNativeWorkerFixture implements AutoCloseable {
                 reporter.scalarIndexProof().orElseThrow());
         var read = qualifiedRead ? new NativeScalarIndexReadControl(workerId, tasks, catalogs, memory) : null;
         service = new NativeDatasetControlService(tasks, catalogs, memory, null, scalar, read);
+        serve(secret);
+    }
+
+    /** Installs the independently qualified actual official profile on this isolated registered process. */
+    void startOfficial(String workerId, TaskManager tasks, WorkerCatalogRuntime catalogs,
+            RemoteTaskStatusReporter reporter, String secret, org.pangrova.protocol.v2.LanceOfficialIndexSpec spec) {
+        var memory = NativeRuntime.activeAllocationListener();
+        var official = new org.pangrova.worker.dataset.NativeOfficialIndexControl(workerId, tasks, catalogs, memory,
+                reporter.officialIndexProof().orElseThrow());
+        var read = new org.pangrova.worker.dataset.NativeOfficialIndexReadControl(workerId, tasks, catalogs, memory,
+                spec::equals);
+        service = new NativeDatasetControlService(tasks, catalogs, memory, null, null, null, null, official, read);
+        serve(secret);
+    }
+
+    private void serve(String secret) {
         server.createContext("/v1/native-dataset/control", exchange -> {
             try (exchange) {
                 if (!"POST".equals(exchange.getRequestMethod())
@@ -155,7 +171,12 @@ public final class ScalarIndexNativeWorkerFixture implements AutoCloseable {
                         nativeWorker.admissionIncarnation(), TaskLifecycleMetrics.disabled())) {
                     manager.requireControlEpochHandshake();
                     manager.observeControlEpoch(1);
-                    worker.start(workerId, manager, catalogs, reporter, args[4]);
+                    if (args.length == 6) {
+                        worker.startOfficial(workerId, manager, catalogs, reporter, args[4],
+                                OfficialIndexTestSource.spec(Boolean.parseBoolean(args[5])));
+                    } else {
+                        worker.start(workerId, manager, catalogs, reporter, args[4]);
+                    }
                     Files.createFile(directory.resolve("running"));
                     await(directory.resolve("stop"), Duration.ofMinutes(8), null);
                     worker.close();

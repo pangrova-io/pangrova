@@ -6,5 +6,6 @@ import org.pangrova.common.api.annotation.Experimental;
 @Experimental
 public enum NativeDatasetSchemaProfile {
     STANDARD,
-    REALTIME_EVENT
+    REALTIME_EVENT,
+    ORDINARY_VECTOR
 }

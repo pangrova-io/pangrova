@@ -27,7 +27,11 @@
 #include "google/protobuf/unknown_field_set.h"
 #include "command/NativeCommandDispatcher.h"
 #include "lance/LanceBatchReader.h"
+#include "lance/LanceDatasetPublication.h"
 #include "lance/LanceBlobInputSchema.h"
+#include "lance/LanceOrdinaryVectorProjection.h"
+#include "engine/write/WriteArrowExport.h"
+#include "engine/columnar/ArrowCData.h"
 #include "lance/LanceBatchWriter.h"
 #include "lance/LanceTestDataset.h"
 #include "lance_c_ffi.h"
@@ -308,6 +312,75 @@ TEST_F(NativeDatasetControlTest, ManagedBlobInputObservationSeparatesOfficialTar
   auto unselected = schema.schema()->GetFieldByName("ordinary");
   ASSERT_TRUE(unselected);
   EXPECT_EQ(unselected->type()->field(0)->type()->id(), arrow::Type::BINARY);
+}
+
+TEST_F(NativeDatasetControlTest, DeclaredOrdinaryVectorSchemaAndActualBatchShareTheSamePhysicalFence) {
+  auto request = schemaRequest();
+  request.mutable_schema()->add_names("embedding");
+  auto* vector = request.add_column_types();
+  vector->set_canonical_sql("VECTOR(4)");
+  auto* list = vector->mutable_substrait_type()->mutable_list();
+  list->set_nullability(substrait::Type_Nullability_NULLABILITY_NULLABLE);
+  list->mutable_type()->mutable_fp32()->set_nullability(substrait::Type_Nullability_NULLABILITY_REQUIRED);
+  vector->add_constraints()->set_name("dimension");
+  vector->mutable_constraints(0)->set_integer_value(4);
+  vector->add_constraints()->set_name("element_type");
+  vector->mutable_constraints(1)->set_string_value("FLOAT32");
+  *request.mutable_schema()->mutable_struct_()->add_types() = vector->substrait_type();
+  const auto standard = dispatch(proto::RUNTIME_COMMAND_TYPE_DATASET_SCHEMA_FINGERPRINT, request);
+  ASSERT_TRUE(standard.success()) << standard.error().message();
+  proto::DatasetSchemaFingerprintResult legacy;
+  ASSERT_TRUE(standard.payload().UnpackTo(&legacy));
+  request.set_schema_profile(proto::LANCE_DATASET_SCHEMA_PROFILE_ORDINARY_VECTOR);
+  request.set_include_input_arrow_schema(true);
+  const auto response = dispatch(proto::RUNTIME_COMMAND_TYPE_DATASET_SCHEMA_FINGERPRINT, request);
+  ASSERT_TRUE(response.success()) << response.error().message();
+  proto::DatasetSchemaFingerprintResult observed;
+  ASSERT_TRUE(response.payload().UnpackTo(&observed));
+  EXPECT_NE(observed.physical_schema_sha256().digest(), legacy.physical_schema_sha256().digest());
+  const auto exact = pangrova::lance::LanceBlobInputSchema::fromAllocation(observed.input_arrow_schema_ipc(),
+      observed.input_arrow_schema_sha256().digest(), arrow::default_memory_pool());
+  ASSERT_EQ(exact.schema()->field(1)->type()->id(), arrow::Type::FIXED_SIZE_LIST);
+  const auto& fixed = static_cast<const arrow::FixedSizeListType&>(*exact.schema()->field(1)->type());
+  EXPECT_EQ(fixed.list_size(), 4);
+  EXPECT_EQ(fixed.value_type()->id(), arrow::Type::FLOAT);
+  EXPECT_FALSE(fixed.value_field()->nullable());
+
+  const auto type = ROW({"id", "embedding"}, {BIGINT(), ARRAY(REAL())});
+  auto empty = std::dynamic_pointer_cast<RowVector>(BaseVector::create(type, 0, pool_.get()));
+  columnar::ArrowCData physical;
+  write::exportWriteArrowCData(empty, pool_.get(), physical);
+  const auto schema = arrow::ImportSchema(&physical.schema);
+  ASSERT_TRUE(schema.ok()) << schema.status().ToString();
+  proto::OrdinaryDatasetVectorColumn column;
+  column.set_column_ordinal(1);
+  *column.mutable_type() = request.column_types(1);
+  pangrova::lance::LanceOrdinaryVectorProjection projection(*schema, {column});
+  EXPECT_TRUE(projection.schema()->Equals(*exact.schema(), true));
+
+  arrow::Int64Builder ids;
+  auto values = std::make_shared<arrow::FloatBuilder>();
+  arrow::ListBuilder vectors(arrow::default_memory_pool(), values, (*schema)->field(1)->type());
+  for (int row : {17, 31}) {
+    ASSERT_TRUE(ids.Append(row).ok());
+    ASSERT_TRUE(vectors.Append().ok());
+    for (int i = 0; i < 4; ++i) ASSERT_TRUE(values->Append(static_cast<float>(row + i)).ok());
+  }
+  auto rawIds = ids.Finish(); auto rawVectors = vectors.Finish();
+  ASSERT_TRUE(rawIds.ok()); ASSERT_TRUE(rawVectors.ok());
+  auto batch = arrow::RecordBatch::Make(*schema, 2, {*rawIds, *rawVectors});
+  const auto bound = projection.bind(batch, arrow::default_memory_pool(), 1024 * 1024);
+  ASSERT_TRUE(bound.ok()) << bound.status().ToString();
+  ASSERT_TRUE((*bound)->schema()->Equals(*projection.schema(), true));
+  const auto& array = static_cast<const arrow::FixedSizeListArray&>(*(*bound)->column(1));
+  const auto& components = static_cast<const arrow::FloatArray&>(*array.values());
+  EXPECT_EQ(components.Value(0), 17.0f);
+  EXPECT_EQ(components.Value(7), 34.0f);
+  columnar::ArrowCData output;
+  ASSERT_TRUE(arrow::ExportRecordBatch(**bound, &output.array, &output.schema).ok());
+  const auto digest = lance::LanceDatasetPublication::schemaFingerprint(output.schema);
+  EXPECT_EQ(observed.physical_schema_sha256().digest(),
+      std::string(reinterpret_cast<const char*>(digest.data()), digest.size()));
 }
 
 TEST_F(NativeDatasetControlTest, SchemaCommandUsesExecutionTypesAndRealPhysicalArrowFingerprint) {

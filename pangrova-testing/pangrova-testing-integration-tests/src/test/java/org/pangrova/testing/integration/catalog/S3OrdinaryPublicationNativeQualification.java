@@ -84,7 +84,11 @@ public final class S3OrdinaryPublicationNativeQualification {
             try (var trust = wire.trustInIsolatedJvm();
                     var nativeWorker = new ActualNativeTaskFixture(NativeFunctionConfig.DISABLED,
                         directory.resolve("native-admission"), Files.createDirectory(directory.resolve("native-spill")))) {
-                verifyGenerations(db, wire, nativeWorker, directory, "s3-index".equals(args[2]));
+                if (args[2].startsWith("s3-official-")) {
+                    verifyOfficialGenerations(db, wire, nativeWorker, directory, args[2].equals("s3-official-vector"));
+                } else {
+                    verifyGenerations(db, wire, nativeWorker, directory, "s3-index".equals(args[2]));
+                }
             }
         }
     }
@@ -146,6 +150,61 @@ public final class S3OrdinaryPublicationNativeQualification {
         }
     }
 
+    private static void verifyOfficialGenerations(DataSource db, S3VersionedMultipartFixture wire,
+            ActualNativeTaskFixture nativeWorker, Path directory, boolean vector) throws Exception {
+        var process = nativeWorker.admissionIncarnation().identity();
+        var worker = new LanceOrdinaryFileOwnerIntegrationTest.Worker("ordinary-s3-worker",
+                WorkerExecutionIdentity.newBuilder().setAdmissionDomainId(process.ownershipDomainId())
+                        .setIncarnationId(process.incarnationId()).build());
+        var enrollment = new WorkerRegistrationIdentity(worker.id(), process.ownershipDomainId(),
+                process.incarnationId());
+        var credentials = StaticCredentialsProvider.create(AwsBasicCredentials.create("fixture", "fixture"));
+        var storage = new OrdinaryPublicationStorage(
+                secret -> { throw new IllegalArgumentException("Unknown original S3 qualification secret"); },
+                () -> new S3ObjectStoreAccessorProvider(credentials, Set.of(), Set.of(wire.endpoint())));
+        var firstInput = OfficialIndexTestSource.rows(0, OfficialIndexTestSource.MIDPOINT);
+        var secondInput = OfficialIndexTestSource.rows(OfficialIndexTestSource.MIDPOINT, OfficialIndexTestSource.ROWS);
+        var firstPlan = OfficialIndexTestSource.plan(firstInput, vector);
+        var secondPlan = OfficialIndexTestSource.plan(secondInput, vector);
+        var original = LanceOrdinaryFileOwnerIntegrationTest.original(db, wire.endpoint(), worker,
+                descriptor -> OfficialIndexTestSource.physicalFence(descriptor, vector), firstPlan,
+                NATIVE_MEMORY, storage, Duration.ofMinutes(10),
+                new NativeDatasetFileLimits(MIB, MIB, 32 * 1024, 2),
+                OfficialIndexTestSource.columns(vector), StorageType.S3);
+        try (var ca = new TestTlsAuthority(directory);
+                var control = new OrdinaryFileCustodyTestTransport(ca, new JdbcWorkerRegistry(db), enrollment,
+                        original.exchange());
+                var deployment = new OrdinaryPublicationNativeQualification.Deployment(original.descriptor())) {
+            NativeRuntime.nativeRegisterWriter(deployment.writer());
+            var resources = new ResourceManager(nativeWorker.arbitrator(),
+                    new ThreadBudgetTracker(4, 2, 1), new SpillManager());
+            try (var manager = new TaskManager(new TaskManagerContext(control.reporter(), nativeWorker.executor(),
+                    new MemoryRefs(resources, nativeWorker.nodePool(), null), nativeWorker.transports(),
+                    Executors.newSingleThreadExecutor()), worker.id(), 0.0, nativeWorker.admissionIncarnation(),
+                    TaskLifecycleMetrics.disabled())) {
+                manager.requireControlEpochHandshake();
+                var cohort = new Cohort(db, wire, nativeWorker, deployment, manager, true);
+                var first = publish(cohort, original, control, firstInput, Optional.empty(), firstPlan);
+                assertThat(first.snapshot().version()).isOne();
+                var append = LanceOrdinaryFileOwnerIntegrationTest.appendOriginal(db, original, first.snapshot(),
+                        worker, secondPlan, NATIVE_MEMORY, storage);
+                try (var nextCa = new TestTlsAuthority(directory);
+                        var nextControl = new OrdinaryFileCustodyTestTransport(nextCa, new JdbcWorkerRegistry(db),
+                                enrollment, append.exchange());
+                        var provider = new S3ObjectStoreAccessorProvider(credentials)) {
+                    var second = publish(cohort, append, nextControl, secondInput, Optional.of(first), secondPlan);
+                    assertThat(second.snapshot().version()).isEqualTo(2);
+                    assertThat(second.members()).containsAll(first.members()).hasSize(2);
+                    var objects = provider.accessor(original.location().profile());
+                    OfficialIndexTestSource.verifyOriginal(original.catalog(), first.snapshot(), first.members(),
+                            original.location(), objects, directory.resolve("official-first"), first.rows(), vector);
+                    OfficialIndexSameRunnerQualification.verify(db, wire, deployment, nativeWorker, manager, append,
+                            second.snapshot(), second.members(), second.rows(), credentials, directory, vector);
+                }
+            }
+        }
+    }
+
     private static io.substrait.proto.Plan inputPlan(List<Integer> rows, boolean scalar) {
         return scalar ? OrdinaryPublicationNativeProducer.i64InputPlan(rows)
                 : OrdinaryPublicationNativeProducer.inputPlan(rows);
@@ -160,13 +219,19 @@ public final class S3OrdinaryPublicationNativeQualification {
     private static Accepted publish(Cohort cohort, LanceOrdinaryFileOwnerIntegrationTest.Original original,
             OrdinaryFileCustodyTestTransport control, List<Integer> input, Optional<Accepted> base)
             throws Exception {
+        return publish(cohort, original, control, input, base, inputPlan(input, cohort.scalar()));
+    }
+
+    private static Accepted publish(Cohort cohort, LanceOrdinaryFileOwnerIntegrationTest.Original original,
+            OrdinaryFileCustodyTestTransport control, List<Integer> input, Optional<Accepted> base,
+            io.substrait.proto.Plan actualPlan) throws Exception {
         int firstCall = cohort.wire().requests().size();
         var task = TaskRequest.parseFrom(original.task().task());
         var priorManifest = base.map(value -> original.catalog().acceptedExactClosure(value.snapshot())
                 .orElseThrow().manifest());
         var fragment = OrdinaryPublicationNativeProducer.run(cohort.nativeWorker(), cohort.deployment().catalogs(),
                 control.reporter(), cohort.deployment().writer(), task,
-                inputPlan(input, cohort.scalar()), input.size());
+                actualPlan, input.size());
         priorManifest.ifPresent(manifest -> exactRead(cohort, manifest, firstCall));
         var prepared = LanceOrdinaryFileOwnerIntegrationTest.prepareOriginal(cohort.db(), original, task,
                 fragment, control);

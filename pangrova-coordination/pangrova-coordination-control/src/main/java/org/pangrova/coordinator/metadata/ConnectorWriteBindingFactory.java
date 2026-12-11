@@ -62,7 +62,8 @@ public final class ConnectorWriteBindingFactory {
             if (ordinaryFile.isPresent()) {
                 return output.toBuilder().setLance(output.getLance().toBuilder().setOrdinaryFile(
                         LanceOrdinaryFilePlan.template(ordinaryFile.orElseThrow(), output.getLance(),
-                                outputHandle.nativeDatasetFileBaseRevision()))).build();
+                                outputHandle.nativeDatasetFileBaseRevision())).addAllOrdinaryFileVectors(
+                                org.pangrova.protocol.write.OrdinaryDatasetVectorColumns.encode(outputHandle))).build();
             }
             return output;
         }

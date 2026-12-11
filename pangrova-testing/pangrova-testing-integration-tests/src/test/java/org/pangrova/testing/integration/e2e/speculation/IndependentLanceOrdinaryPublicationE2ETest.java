@@ -47,6 +47,16 @@ class IndependentLanceOrdinaryPublicationE2ETest {
         run(directory, "s3-index");
     }
 
+    @Test void actualIndependentNativeWorkersBuildAndReadOriginalOfficialVectorIndex(@TempDir Path directory)
+            throws Exception {
+        run(directory, "s3-official-vector");
+    }
+
+    @Test void actualIndependentNativeWorkersBuildAndReadOriginalOfficialFullTextIndex(@TempDir Path directory)
+            throws Exception {
+        run(directory, "s3-official-text");
+    }
+
     private static void run(Path directory, String scenario) throws Exception {
         var roles = LocalRuntimeArtifacts.fromRequiredProperties();
         String test = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
@@ -75,8 +85,9 @@ class IndependentLanceOrdinaryPublicationE2ETest {
                     input.seek(input.length() - size);
                     input.readFully(tail);
                     return new String(tail, StandardCharsets.UTF_8);
+                } catch (java.io.IOException failure) {
+                    return "Worker diagnostics unavailable: " + failure;
                 }
-                catch (java.io.IOException failure) { return "Worker diagnostics unavailable: " + failure; }
             }).isZero();
         } finally {
             if (process.isAlive()) {

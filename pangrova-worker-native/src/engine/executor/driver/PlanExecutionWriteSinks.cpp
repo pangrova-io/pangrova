@@ -24,6 +24,8 @@
 #include "lance/LanceBatchWriter.h"
 #include "lance/LanceDatasetPublication.h"
 #include "lance/LanceOrdinaryFileStage.h"
+#include "lance/LanceOrdinaryVectorProjection.h"
+#include "engine/memory/ColumnarMemoryPool.h"
 #include "lance/LanceOrdinaryAcceptedManifest.h"
 #include "lance/LanceOrdinaryFileDelivery.h"
 #include "engine/resource/TaskObjectReadBudget.h"
@@ -417,7 +419,22 @@ void drainOutputToOrdinaryLance(OutputQueue* queue, const TaskExecutorConfig& ta
   }
   columnar::ArrowCData exact;
   ArrowSchema* selected = &schema.schema;
-  if (output.realtime_event_schema) {
+  std::unique_ptr<lance::LanceOrdinaryVectorProjection> vectorProjection;
+  std::shared_ptr<memory::ColumnarMemoryPool> vectorPool;
+  if (original.schema_profile() == pb::LANCE_DATASET_SCHEMA_PROFILE_ORDINARY_VECTOR) {
+    auto physical = arrow::ImportSchema(&schema.schema);
+    if (!physical.ok()) throw std::invalid_argument(physical.status().ToString());
+    vectorProjection = std::make_unique<lance::LanceOrdinaryVectorProjection>(*physical,
+        lance::LanceOrdinaryVectorProjection::Declarations(original.ordinary_file_vectors().begin(),
+            original.ordinary_file_vectors().end()));
+    auto exported = arrow::ExportSchema(*vectorProjection->schema(), &exact.schema);
+    if (!exported.ok() || lance::LanceDatasetPublication::schemaFingerprint(exact.schema)
+            != output.schema_fence_sha256) {
+      throw std::invalid_argument("Original ordinary VECTOR physical schema differs from its exact fence");
+    }
+    vectorPool = std::make_shared<memory::ColumnarMemoryPool>(pool);
+    selected = &exact.schema;
+  } else if (output.realtime_event_schema) {
     if (original.operation() != pb::LANCE_WRITE_OPERATION_CREATE ||
         lance::LanceDatasetPublication::realtimeEventTableSchema(schema.schema, exact.schema)
             != output.schema_fence_sha256) {
@@ -454,7 +471,18 @@ void drainOutputToOrdinaryLance(OutputQueue* queue, const TaskExecutorConfig& ta
               || inputBytes > std::numeric_limits<uint64_t>::max() - bytes) {
             throw std::overflow_error("Ordinary writer observations exceed their bounds");
           }
-          stageOwner->write(data.array, data.schema);
+          if (vectorProjection) {
+            auto raw = arrow::ImportRecordBatch(&data.array, &data.schema);
+            if (!raw.ok()) throw std::invalid_argument(raw.status().ToString());
+            auto bound = vectorProjection->bind(*raw, vectorPool.get(), options.native_memory_bytes);
+            if (!bound.ok()) throw std::invalid_argument(bound.status().ToString());
+            columnar::ArrowCData transformed;
+            auto exported = arrow::ExportRecordBatch(**bound, &transformed.array, &transformed.schema);
+            if (!exported.ok()) throw std::invalid_argument(exported.ToString());
+            stageOwner->write(transformed.array, transformed.schema);
+          } else {
+            stageOwner->write(data.array, data.schema);
+          }
           rows += renamed->size();
           inputBytes += bytes;
         }, [&] {

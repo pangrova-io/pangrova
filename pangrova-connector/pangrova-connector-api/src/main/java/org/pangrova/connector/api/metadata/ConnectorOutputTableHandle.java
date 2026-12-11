@@ -79,6 +79,12 @@ public interface ConnectorOutputTableHandle {
         return Optional.empty();
     }
 
+    /** Exact ordered declared columns retained by the original ordinary Dataset handle. */
+    default java.util.List<org.pangrova.connector.api.metadata.table.ConnectorTableMetadata.Column>
+            nativeDatasetFileColumns() {
+        return java.util.List.of();
+    }
+
     /** Exact accepted manifest version for an original ordinary APPEND, never a new storage authority. */
     default Optional<ExactObjectRevision> nativeDatasetFileBaseRevision() {
         return Optional.empty();

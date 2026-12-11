@@ -12,6 +12,7 @@ public final class NativeDatasetSchemaProfiles {
         return switch (profile) {
             case STANDARD -> LanceDatasetSchemaProfile.LANCE_DATASET_SCHEMA_PROFILE_STANDARD;
             case REALTIME_EVENT -> LanceDatasetSchemaProfile.LANCE_DATASET_SCHEMA_PROFILE_REALTIME_EVENT;
+            case ORDINARY_VECTOR -> LanceDatasetSchemaProfile.LANCE_DATASET_SCHEMA_PROFILE_ORDINARY_VECTOR;
         };
     }
 }

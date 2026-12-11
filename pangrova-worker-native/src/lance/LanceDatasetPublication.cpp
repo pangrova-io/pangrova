@@ -400,10 +400,15 @@ void LanceDatasetPublication::validateSchemaRequest(const proto::DatasetSchemaFi
       schema.struct_().types_size() > 0 && schema.struct_().types_size() <= 4096 &&
       schema.names_size() <= 65536 && request.column_types_size() == schema.struct_().types_size(),
       "Dataset schema requires bounded physical and logical column types");
+  const bool vectorProfile = request.schema_profile() == proto::LANCE_DATASET_SCHEMA_PROFILE_ORDINARY_VECTOR;
   require(request.schema_profile() == proto::LANCE_DATASET_SCHEMA_PROFILE_STANDARD ||
-      (request.schema_profile() == proto::LANCE_DATASET_SCHEMA_PROFILE_REALTIME_EVENT &&
-       request.managed_blob_columns().empty()),
-      "Invalid Native dataset schema profile");
+      ((request.schema_profile() == proto::LANCE_DATASET_SCHEMA_PROFILE_REALTIME_EVENT || vectorProfile) &&
+       request.managed_blob_columns().empty()), "Invalid Native dataset schema profile");
+  if (vectorProfile) {
+    require(std::any_of(request.column_types().begin(), request.column_types().end(), [](const auto& column) {
+      return column.canonical_sql().starts_with("VECTOR(");
+    }), "Original ordinary VECTOR schema lacks its exact declaration");
+  }
   if (!request.managed_blob_columns().empty()) {
     require(request.include_input_arrow_schema() && request.managed_blob_columns_size() <= request.column_types_size(),
         "Managed Blob fields require a bounded logical input observation");
