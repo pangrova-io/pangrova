@@ -125,7 +125,7 @@ class PaimonDynamicHashIndexSlotSdkTest {
         assertThat(old.dvRanges()).isNull();
         assertThat(old.externalPath()).isNull();
         assertThat(old.globalIndexMeta()).isNull();
-        var relocated = new IndexFileMeta(old.indexType(), slot, old.fileSize(), old.rowCount(), null, null);
+        var relocated = new IndexFileMeta(old.indexType(), slot, old.fileSize(), old.rowCount(), null, null, null);
         var paths = table.store().pathFactory().indexFileFactory(message.partition(), message.bucket());
         var before = Path.of(paths.toPath(old).toUri());
         var after = Path.of(paths.toPath(relocated).toUri());
