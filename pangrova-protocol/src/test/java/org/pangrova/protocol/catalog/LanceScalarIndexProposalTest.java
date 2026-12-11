@@ -1,0 +1,86 @@
+package org.pangrova.protocol.catalog;
+
+import com.google.protobuf.ByteString;
+import org.junit.jupiter.api.Test;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
+import org.pangrova.connector.api.metadata.SourceSnapshot;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.SourceTableState;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+
+import java.util.HexFormat;
+import java.util.List;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+class LanceScalarIndexProposalTest {
+    private static final String ROOT = "s3://bucket/warehouse/table.lance";
+    private static final String SCOPE = "a".repeat(64);
+
+    @Test
+    void retainedExactSourceAndOriginalTypedMemberFactsShareOneDeterministicProposal() {
+        var key = new SourceTableKey("tenant", new SchemaTableName("db", "docs"));
+        byte[] schema = Sha256Digests.sha256().digest(new byte[] {17});
+        var base = new SourceTableState(key, "table-id", ROOT, 1, 5, 4, 32, schema, new byte[] {4, 5, 32});
+        var target = new SourceTableState(key, "table-id", ROOT, 1, 6, 5, 32, schema, new byte[] {5, 6, 32});
+        var memberId = "b".repeat(64);
+        var manifest = receipt("_pangrova/prepared/" + memberId + ".manifest", 17, "version-manifest");
+        var reference = new AcceptedSourceSnapshot(new SourceCatalogDeployment("lake", "deployment", 1),
+                "tenant", base.tableId(), base.generation(), ROOT, base.version(),
+                "_pangrova/prepared/" + memberId + ".manifest", HexFormat.of().parseHex(manifest.sha256()),
+                schema, manifest.revision().sizeBytes(), "V2", memberId, 1, SCOPE);
+        var source = new SourceSnapshot(base, reference);
+        var first = receipt("data/first.lance", 71, "version-first");
+        var second = receipt("data/second.lance", 89, "version-second");
+        var data = List.of(first, second);
+        var scope = new CatalogObjectMembership.Scope(SCOPE, ROOT);
+        var required = data.stream().map(value ->
+                new CatalogObjectMembership.Required(value.uri(), value.revision().sizeBytes())).iterator();
+        var membership = CatalogObjectMembership.verifyExact(scope, required, data.iterator());
+        var closure = new AcceptedSourceClosure(SourceRetentionIdentity.from(reference), manifest, 2,
+                membership.digest(scope));
+        var budget = new LanceScalarIndexProposal.Budget(256, 512, 4, 4096);
+        var proposal = new LanceScalarIndexProposal("query", "alice", source, target, closure, data,
+                17, "id", "id_idx", budget);
+        var reopened = new LanceScalarIndexProposal("query", "alice", source, target, closure, List.of(second, first),
+                17, "id", "id_idx", budget);
+
+        assertThat(reopened.fingerprint()).isEqualTo(proposal.fingerprint());
+        assertThat(reopened.indexId()).isEqualTo(proposal.indexId());
+        assertThat(reopened.transactionId()).isEqualTo(proposal.transactionId()).isNotEqualTo(proposal.indexId());
+        assertThat(proposal.reservation().baseSnapshot()).contains(reference);
+        assertThat(proposal.reservation().fingerprint()).isEqualTo(proposal.fingerprint());
+
+        // Pure DTO verification only; actual SDK stage, V192 provider receipts and CAS are separate authority.
+        var members = List.of(new LanceScalarIndexCandidate.IndexMember(proposal.indexDirectory() + "/pages.lance",
+                        61, "c".repeat(64)),
+                new LanceScalarIndexCandidate.IndexMember(proposal.indexDirectory() + "/lookup.lance",
+                        29, "d".repeat(64)));
+        var candidate = new LanceScalarIndexCandidate(proposal, proposal.indexId(), proposal.transactionId(),
+                17, base.rows(), ByteString.copyFromUtf8("official manifest fixture"),
+                ByteString.copyFromUtf8("official transaction fixture"), members);
+        var outputs = candidate.outputs();
+        assertThat(outputs).extracting(LanceScalarIndexCandidate.Output::role).containsExactly(
+                LanceScalarIndexCandidate.Role.INDEX, LanceScalarIndexCandidate.Role.INDEX,
+                LanceScalarIndexCandidate.Role.TRANSACTION, LanceScalarIndexCandidate.Role.MANIFEST);
+        assertThat(outputs.get(0).relativePath()).endsWith("lookup.lance");
+        assertThat(outputs.get(1).relativePath()).endsWith("pages.lance");
+        assertThat(outputs.get(2).relativePath()).isEqualTo(proposal.transactionRelativePath());
+        assertThat(outputs.get(3).relativePath()).isEqualTo(proposal.reservation().manifestRelativePath());
+        assertThat(candidate.metadataBytes(outputs.get(0))).isEmpty();
+        assertThat(candidate.metadataBytes(outputs.get(2))).contains(candidate.transaction());
+        assertThat(candidate.metadataBytes(outputs.get(3))).contains(candidate.manifest());
+        assertThat(outputs.get(1).target().objectKey()).endsWith("/pages.lance");
+    }
+
+    private static CatalogObjectMembership.ExactReceipt receipt(String path, long size, String version) {
+        return new CatalogObjectMembership.ExactReceipt(ROOT + "/" + path,
+                new ExactObjectRevision(StorageType.S3, SCOPE, "warehouse/table.lance/" + path, version, size),
+                Sha256Digests.sha256Hex(path.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+    }
+}
