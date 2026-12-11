@@ -430,6 +430,12 @@ public interface ConnectorMetadata
         return getIndexSupport().flatMap(support -> support.getSnapshotPinProvider());
     }
 
+    /** Independent generated-value retention; the existing Dataset/index provider contract is unchanged. */
+    default java.util.Optional<org.pangrova.connector.api.index.SnapshotPinProvider>
+            getGeneratedValueSnapshotPinProvider(ConnectorSession session) {
+        return getRetainedSnapshotPinProvider(session);
+    }
+
     /**
      * Trusted metadata-only Dataset qualification may require a different retained owner authority.
      * This SPI does not admit a public read, publication, dispatch or physical reclamation.

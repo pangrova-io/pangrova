@@ -333,6 +333,12 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
         return table.capabilities();
     }
 
+    @Override public Optional<org.pangrova.connector.api.index.SnapshotPinProvider>
+            getGeneratedValueSnapshotPinProvider(ConnectorSession session) {
+        return Optional.of(new PaimonGeneratedSnapshotPinProvider(catalog, tenant(session), session,
+                host, format, config));
+    }
+
     @Override public Optional<RetainedGenerationOutput> generationOutputRetention(ConnectorSession session) {
         return Optional.of(new PaimonGenerationOutputRetention(host, tenant(session)));
     }

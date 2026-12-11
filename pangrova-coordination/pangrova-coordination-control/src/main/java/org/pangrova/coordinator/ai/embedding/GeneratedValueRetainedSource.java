@@ -65,7 +65,7 @@ public final class GeneratedValueRetainedSource {
 
     static void acquire(QualifiedTableName table, ConnectorSession session, ConnectorMetadata metadata,
             GeneratedValueSnapshotPin.Reservation request, RetainedCatalogDeployment deployment) {
-        var provider = metadata.getRetainedSnapshotPinProvider(session).orElseThrow(() ->
+        var provider = metadata.getGeneratedValueSnapshotPinProvider(session).orElseThrow(() ->
                 new IllegalStateException("Generated source lacks its original retained snapshot provider"));
         var owner = SnapshotPinOwner.forGeneratedValueGeneration(request.ownerDigest());
         provider.pinRetainedSnapshot(table.catalog(), table.schema(), table.table(),
@@ -77,7 +77,7 @@ public final class GeneratedValueRetainedSource {
     /** Independently validates the exact retained provider owner and selected physical read. */
     public static void validate(QualifiedTableName table, ConnectorSession session, ConnectorMetadata metadata,
             GeneratedValueSnapshotPin.Reservation request, RetainedCatalogDeployment deployment) {
-        var provider = metadata.getRetainedSnapshotPinProvider(session).orElseThrow(() ->
+        var provider = metadata.getGeneratedValueSnapshotPinProvider(session).orElseThrow(() ->
                 new IllegalStateException("Generated source lacks its original retained snapshot provider"));
         var owner = SnapshotPinOwner.forGeneratedValueGeneration(request.ownerDigest());
         provider.validateRetainedSnapshot(table.catalog(), table.schema(), table.table(),
@@ -105,7 +105,7 @@ public final class GeneratedValueRetainedSource {
                 var deployment = RetainedCatalogDeployment.open(catalogs, table.catalog(), request.tenantId())
                         .requireExpected(request.source().catalogDeploymentSha256());
                 var metadata = deployment.queryCatalog(scoped).metadata();
-                var provider = metadata.getRetainedSnapshotPinProvider(scoped).orElseThrow(() ->
+                var provider = metadata.getGeneratedValueSnapshotPinProvider(scoped).orElseThrow(() ->
                         new IllegalStateException("Generated retained owner has no physical release provider"));
                 provider.unpinRetainedSnapshot(table.catalog(), table.schema(), table.table(),
                         request.sourceSnapshot(), SnapshotPinOwner.forGeneratedValueGeneration(request.ownerDigest()),

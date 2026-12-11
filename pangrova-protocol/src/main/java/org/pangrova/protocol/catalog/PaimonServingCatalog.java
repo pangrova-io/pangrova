@@ -49,6 +49,15 @@ public interface PaimonServingCatalog {
         throw new UnsupportedOperationException("Paimon generation retention is unsupported");
     }
 
+    /**
+     * Existing immutable publication of this independently retained generated owner, including its
+     * terminal tombstone for idempotent release. This is never permission to acquire another root.
+     */
+    default Optional<PaimonRetainedPublication> retainedGeneratedValuePublication(SourceTableKey key, long snapshot,
+            SnapshotPinOwner owner, org.pangrova.connector.api.metadata.table.TableIdentity identity) {
+        throw new UnsupportedOperationException("Paimon generated snapshot retention is unsupported");
+    }
+
     /** Paimon journal publication records the original SDK request digest, not the membership digest. */
     static PaimonRetainedPublication requireGenerationReceipt(SourceTableKey key,
             RetainedGenerationOutput.Receipt receipt, PaimonRetainedPublication publication) {

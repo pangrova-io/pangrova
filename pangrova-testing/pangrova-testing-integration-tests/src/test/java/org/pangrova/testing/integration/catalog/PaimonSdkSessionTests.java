@@ -497,6 +497,7 @@ final class PaimonSdkSessionTests {
             assertThat(serving.select(key, OptionalLong.of(publishedCompact.snapshot())).orElseThrow().publication())
                     .isEqualTo(publishedCompact);
             assertThat(authority.published(originalStage)).contains(publishedCompact);
+            verifyGeneratedRetention(db, declaration, publishedCompact);
             // The exact no-rewrite receipt remains observable after its original lease and
             // source head no longer exist as the current generation.
             assertThat(new JdbcPaimonCompactionAuthority(db, root.deployment())
@@ -526,6 +527,75 @@ final class PaimonSdkSessionTests {
             }
         } finally {
             leaseStore.release(leaseKey, stageLease.holderId(), stageLease.epoch());
+        }
+    }
+
+    /** Actual private serving connector -> independent generated owner -> official version-aware SDK reopen. */
+    private static void verifyGeneratedRetention(DataSource db, SourceCatalogDeclaration declaration,
+            PaimonRetainedPublication publication) {
+        var root = publication.root();
+        var source = new org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog(db,
+                root.deployment(), ignored -> {
+                    throw new AssertionError("Generated retention must not dispatch writes");
+                }, new JdbcExecutionTransactionFence(), new JdbcCurrentModelAuthority(),
+                new PostgresTableControlWriteAuthority(new MetadataTableControlPolicyProjections()));
+        var connector = new org.pangrova.connector.paimon.PaimonConnectorFactory().create(
+                root.deployment().catalog(), declaration.properties(),
+                new org.pangrova.connector.api.plugin.ConnectorContext() {
+                    @Override
+                    public Optional<org.pangrova.connector.api.metadata.NativeDatasetControlPlane>
+                            nativeDatasetControlPlane() {
+                        return Optional.empty();
+                    }
+
+                    @Override
+                    public Optional<org.pangrova.connector.api.metadata.ManagedSourceCatalog>
+                            managedSourceCatalog() {
+                        return Optional.of(source);
+                    }
+                });
+        var session = new org.pangrova.connector.api.session.ConnectorSession() {
+            @Override public Optional<org.pangrova.connector.api.query.ConnectorQueryAuthority> getQueryAuthority() {
+                return Optional.empty();
+            }
+            @Override public String getUser() { return "alice"; }
+            @Override public Optional<String> getCatalog() { return Optional.of(root.deployment().catalog()); }
+            @Override public Optional<String> getSchema() { return Optional.of(root.schema()); }
+            @Override public Map<String, String> getProperties() { return Map.of("tenant_id", root.tenant()); }
+        };
+        var key = new SourceTableKey(root.tenant(), new SchemaTableName(root.schema(), root.table()));
+        var owner = SnapshotPinOwner.forGeneratedValueGeneration(Sha256Digests.sha256Hex(
+                "generated:" + publication.fingerprint() + ":" + root.tenant()));
+        try (var compilation = new org.pangrova.coordinator.task.ConnectorMetadataCompilation()) {
+            compilation.execute(session, scoped -> {
+                var metadata = connector.getMetadata(scoped);
+                var current = metadata.getTableHandle(scoped, key.table());
+                var selected = metadata.bindRead(scoped,
+                        current.withTimeTravelSnapshot(Long.toString(publication.snapshot())));
+                assertThat(selected.sourceIdentity()).isEqualTo(publication.reference().readIdentity());
+                assertThat(selected.physicalOwner()).isPresent().isEqualTo(metadata.bindRead(scoped, current)
+                        .physicalOwner());
+                var expected = selected.schemaIdentity().orElseThrow().tableIdentity();
+                assertThat(metadata.getRetainedSnapshotPinProvider(scoped)).isEmpty();
+                var pins = metadata.getGeneratedValueSnapshotPinProvider(scoped).orElseThrow();
+                String token = Long.toString(publication.snapshot());
+                pins.pinRetainedSnapshot(root.deployment().catalog(), root.schema(), root.table(), token,
+                        owner, expected);
+                pins.validateRetainedSnapshot(root.deployment().catalog(), root.schema(), root.table(), token,
+                        owner, expected);
+                var actual = new JdbcPaimonServingCatalog(db, root.deployment());
+                assertThat(actual.retainedGeneratedValuePublication(key, publication.snapshot(), owner, expected))
+                        .contains(publication);
+                pins.unpinRetainedSnapshot(root.deployment().catalog(), root.schema(), root.table(), token,
+                        owner, expected);
+                pins.unpinRetainedSnapshot(root.deployment().catalog(), root.schema(), root.table(), token,
+                        owner, expected);
+                assertThat(actual.retainedGeneratedValuePublication(key, publication.snapshot(), owner, expected))
+                        .contains(publication); // Original immutable release tombstone survives the retry.
+                return Boolean.TRUE;
+            });
+        } finally {
+            connector.shutdown();
         }
     }
 

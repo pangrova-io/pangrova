@@ -59,6 +59,38 @@ public final class JdbcPaimonServingCatalog implements PaimonServingCatalog {
         });
     }
 
+    @Override public Optional<PaimonRetainedPublication> retainedGeneratedValuePublication(SourceTableKey key,
+            long snapshot, SnapshotPinOwner owner, org.pangrova.connector.api.metadata.table.TableIdentity identity) {
+        owner.requireGeneratedValueGeneration();
+        return selection.read(key.tenant(), (c, catalog) -> {
+            try (var query = c.prepareStatement("""
+                    SELECT p.table_uuid,p.branch,p.snapshot_id,o.fingerprint
+                    FROM paimon_retained_publication_owners o
+                    JOIN paimon_catalog_publications p ON p.fingerprint=o.fingerprint
+                    WHERE o.tenant_id=? AND o.owner_id=? FOR SHARE OF o
+                    """)) {
+                query.setString(1, key.tenant());
+                query.setString(2, owner.id());
+                try (var rows = query.executeQuery()) {
+                    if (!rows.next()) return Optional.empty();
+                    var accepted = scoped(JdbcPaimonAcceptedRequests.requireSnapshot(
+                            c, rows.getObject(1, UUID.class), rows.getString(2), rows.getLong(3)));
+                    var root = accepted.root();
+                    var actual = new org.pangrova.connector.api.metadata.table.TableIdentity(
+                            "PAIMON", root.tableUuid().toString(), root.scope().tableRoot(), root.schemaFingerprint());
+                    if (snapshot != accepted.snapshot() || !identity.equals(actual)
+                            || !root.tenant().equals(key.tenant()) || !root.schema().equals(key.table().schema())
+                            || !root.table().equals(key.table().table())
+                            || !org.pangrova.common.crypto.Sha256Digests.equalSha256(
+                                    accepted.fingerprint(), rows.getString(4))) {
+                        throw new IllegalStateException("Paimon generated owner differs from its original publication");
+                    }
+                    return Optional.of(accepted);
+                }
+            }
+        });
+    }
+
     @Override public Optional<Initial> initial(SourceTableKey key) {
         return selection.read(key.tenant(), (c, declaration) -> selection.initial(c, key, declaration));
     }
