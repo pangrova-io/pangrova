@@ -63,27 +63,40 @@ final class OrdinaryFileCustodyTestTransport implements AutoCloseable {
                 message.getResponseBody().write(response);
             }
         });
-        server.createContext("/v1/task/ordinary-publication/proof", message -> {
-            try (message) {
-                var tls = ((HttpsExchange) message).getSSLSession();
-                var cert = (X509Certificate) tls.getPeerCertificates()[0];
-                if (!"POST".equals(message.getRequestMethod()) || !"Bearer fixture-task-service".equals(
-                        message.getRequestHeaders().getFirst("Authorization"))) {
-                    message.sendResponseHeaders(403, -1);
-                    return;
-                }
-                var response = receiver.reopenPublication(cert, message.getRequestBody()).toByteArray();
-                message.getResponseHeaders().set("Content-Type", "application/x-protobuf");
-                message.sendResponseHeaders(200, response.length);
-                message.getResponseBody().write(response);
-            }
-        });
+        server.createContext("/v1/task/ordinary-publication/proof", message ->
+                publication(message, receiver::reopenPublication));
+        server.createContext("/v1/task/ordinary-publication/complete", message ->
+                publication(message, receiver::completePublication));
         String origin = "https://localhost:" + server.getAddress().getPort();
         worker = new RemoteTaskStatusReporter(origin, new NoOpTracingProvider(), new NoOpMetricsProvider(),
                 "fixture-task-service", workerTls);
         worker.installFileTransport(origin, workerTls);
         server.start();
     }
+
+    @FunctionalInterface
+    private interface PublicationCall {
+        com.google.protobuf.Message call(X509Certificate peer, java.io.InputStream body) throws java.io.IOException;
+    }
+
+    private static void publication(com.sun.net.httpserver.HttpExchange message, PublicationCall call)
+            throws java.io.IOException {
+        try (message) {
+            var tls = ((HttpsExchange) message).getSSLSession();
+            var cert = (X509Certificate) tls.getPeerCertificates()[0];
+            if (!"POST".equals(message.getRequestMethod()) || !"Bearer fixture-task-service".equals(
+                    message.getRequestHeaders().getFirst("Authorization"))) {
+                message.sendResponseHeaders(403, -1);
+                return;
+            }
+            byte[] response = call.call(cert, message.getRequestBody()).toByteArray();
+            message.getResponseHeaders().set("Content-Type", "application/x-protobuf");
+            message.sendResponseHeaders(200, response.length);
+            message.getResponseBody().write(response);
+        }
+    }
+
+    RemoteTaskStatusReporter reporter() { return worker; }
 
     org.pangrova.worker.jni.NativeOrdinaryFileCallbacks callbacks(
             org.pangrova.protocol.v2.TaskRequest original, com.google.protobuf.ByteString scope) {

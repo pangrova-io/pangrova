@@ -35,6 +35,7 @@ public final class OssVersionedObjectFixture implements AutoCloseable {
     private final ToLongFunction<byte[]> checksum;
     private final boolean discovery;
     private final boolean retirement;
+    private final boolean requireExplicitSse;
     private final Optional<Function<byte[], String>> nativeContentMd5;
     private final AtomicInteger sequence = new AtomicInteger();
     private final Map<Version, byte[]> historical = new ConcurrentHashMap<>();
@@ -72,6 +73,19 @@ public final class OssVersionedObjectFixture implements AutoCloseable {
 
     private OssVersionedObjectFixture(SSLContext tls, ToLongFunction<byte[]> checksum, boolean discovery,
             boolean retirement, Optional<Function<byte[], String>> nativeContentMd5) throws IOException {
+        this(tls, checksum, discovery, retirement, nativeContentMd5, false);
+    }
+
+    /** An ordinary original CREATE must send its declared AES256 policy on each actual PUT. */
+    public static OssVersionedObjectFixture nativeOrdinary(SSLContext tls, ToLongFunction<byte[]> checksum,
+            Function<byte[], String> contentMd5) throws IOException {
+        return new OssVersionedObjectFixture(tls, checksum, false, true, Optional.of(contentMd5), true);
+    }
+
+    private OssVersionedObjectFixture(SSLContext tls, ToLongFunction<byte[]> checksum, boolean discovery,
+            boolean retirement, Optional<Function<byte[], String>> nativeContentMd5, boolean requireExplicitSse)
+            throws IOException {
+        this.requireExplicitSse = requireExplicitSse;
         this.discovery = discovery;
         this.retirement = retirement;
         this.nativeContentMd5 = nativeContentMd5;
@@ -214,7 +228,7 @@ public final class OssVersionedObjectFixture implements AutoCloseable {
         byte[] bytes = exchange.getRequestBody().readNBytes(MAX_FIXTURE_OBJECT_BYTES + 1);
         var request = exchange.getRequestHeaders();
         boolean ordinaryEncrypted = "AES256".equals(request.getFirst("x-oss-server-side-encryption"));
-        if (bytes.length > MAX_FIXTURE_OBJECT_BYTES
+        if (bytes.length > MAX_FIXTURE_OBJECT_BYTES || (requireExplicitSse && !ordinaryEncrypted)
                 || (signedNative ? !validNativePayload(exchange, bytes) : !ordinaryEncrypted)) {
             throw new IOException("Unexpected fixture upload");
         }

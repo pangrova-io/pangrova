@@ -80,12 +80,23 @@ public final class ActualNativeTaskFixture implements AutoCloseable {
     }
 
     public ActualNativeTaskFixture(NativeFunctionConfig functionConfig, java.nio.file.Path admissionDirectory) {
+        this(functionConfig, admissionDirectory, null);
+    }
+
+    /** A normal deployment-owned absolute staging directory, independent of shuffle spill. */
+    public ActualNativeTaskFixture(NativeFunctionConfig functionConfig, java.nio.file.Path admissionDirectory,
+            java.nio.file.Path engineSpill) {
         java.util.Objects.requireNonNull(functionConfig, "functionConfig");
+        if (engineSpill != null && (!engineSpill.isAbsolute() || !java.nio.file.Files.isDirectory(engineSpill))) {
+            throw new IllegalArgumentException("Existing absolute engine spill directory is required");
+        }
         if (NativeRuntime.isInitialized()) {
             throw new IllegalStateException("A different fixture still owns the Native runtime");
         }
         admissionIncarnation = org.pangrova.common.lifecycle.ProcessIncarnationStore.open(admissionDirectory);
-        var config = TestShuffleServiceConfig.config(WorkerBootstrapConfig.withDefaults("actual-jni-fixture"));
+        var defaults = WorkerBootstrapConfig.withDefaults("actual-jni-fixture");
+        var config = engineSpill == null ? TestShuffleServiceConfig.config(defaults)
+                : TestShuffleServiceConfig.config(defaults, engineSpill.toString());
         var endpoints = initializeRuntime(config, functionConfig);
         executor = endpoints.executor();
         results = endpoints.results();

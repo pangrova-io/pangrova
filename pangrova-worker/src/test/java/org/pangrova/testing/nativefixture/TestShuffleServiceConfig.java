@@ -20,6 +20,11 @@ public final class TestShuffleServiceConfig {
 
     public static WorkerBootstrapConfig.ResourceConfig resources(
             WorkerBootstrapConfig.ResourceConfig original) {
+        return resources(original, original.spillDirectory());
+    }
+
+    private static WorkerBootstrapConfig.ResourceConfig resources(
+            WorkerBootstrapConfig.ResourceConfig original, String engineSpill) {
         final String spillDirectory;
         try {
             var path = Files.createTempDirectory("pangrova-test-native-shuffle-");
@@ -31,7 +36,7 @@ public final class TestShuffleServiceConfig {
         return new WorkerBootstrapConfig.ResourceConfig(
                 original.memoryBudgetBytes(), original.systemReservedBytes(),
                 original.queryThreads(), original.ioThreads(), original.schedulerThreads(),
-                original.spillDirectory(), original.nodeMemoryBytes(),
+                engineSpill, original.nodeMemoryBytes(),
                 original.pressureThresholdLow(), original.pressureThresholdMedium(),
                 original.pressureThresholdHigh(), original.pressureThresholdCritical(),
                 original.shuffleRetentionBytes(), original.shuffleTransitBytes(),
@@ -39,11 +44,15 @@ public final class TestShuffleServiceConfig {
     }
 
     public static WorkerBootstrapConfig config(WorkerBootstrapConfig original) {
+        return config(original, original.resourceConfig().spillDirectory());
+    }
+
+    static WorkerBootstrapConfig config(WorkerBootstrapConfig original, String engineSpill) {
         return new WorkerBootstrapConfig(
                 original.workerId(), original.httpPort(), original.transportPort(),
                 original.coordinatorUrl(), original.heartbeatIntervalMs(),
                 original.observabilityEnabled(), original.observabilityBootstrapConfig(),
-                resources(original.resourceConfig()), original.resultRetentionSeconds(),
+                resources(original.resourceConfig(), engineSpill), original.resultRetentionSeconds(),
                 original.cdcEnabled(), original.registrationRetryConfig(), original.httpHost(),
                 original.internalAuthSecret(), original.shuffleMode(), original.cacheConfig(),
                 original.advertisedHost(), original.shuffleAdvertisedHost(),

@@ -45,12 +45,15 @@ done < <(find "$stage/lib" -name "$name" -type f -print0)
 )
 # The test itself checks the actual linked native bytes against every staged
 # JNI resource. No image-provenance property is supplied to this local cohort.
-mvn -B -Pnative-runtime,full-regression \
-  -pl pangrova-testing/pangrova-testing-integration-tests \
-  -Dpangrova.e2e.excludedGroups=none \
-  -Dtest=IndependentOssMaterializedDatasetE2ETest -DfailIfNoTests=true \
-  -Dpangrova.e2e.local.lib-dir="$stage/lib" \
-  -Dpangrova.e2e.local.native-lib="$linked/libpangrova_native.so" \
-  -Dpangrova.e2e.local.jar-manifest="$stage/runtime.sha256" test
+# Select each named acceptance explicitly; an existing green test cannot stand in for a missing second one.
+for suite in IndependentOssMaterializedDatasetE2ETest IndependentLanceOrdinaryPublicationE2ETest; do
+  mvn -B -Pnative-runtime,full-regression \
+    -pl pangrova-testing/pangrova-testing-integration-tests \
+    -Dpangrova.e2e.excludedGroups=none \
+    -Dtest="$suite" -DfailIfNoTests=true -Dsurefire.failIfNoSpecifiedTests=true \
+    -Dpangrova.e2e.local.lib-dir="$stage/lib" \
+    -Dpangrova.e2e.local.native-lib="$linked/libpangrova_native.so" \
+    -Dpangrova.e2e.local.jar-manifest="$stage/runtime.sha256" test
+done
 # Recheck the untouched canonical role byte inventory after linked execution.
 (cd "$canonical" && sha256sum -c runtime.sha256)
