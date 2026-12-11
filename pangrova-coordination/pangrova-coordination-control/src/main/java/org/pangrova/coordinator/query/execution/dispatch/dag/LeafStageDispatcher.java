@@ -14,6 +14,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.UnaryOperator;
 import org.pangrova.coordinator.query.execution.dispatch.dag.control.DurableStageRuntime;
@@ -94,7 +95,8 @@ final class LeafStageDispatcher {
             List<StageDispatchRecord> dispatched,
             org.pangrova.protocol.rest.config.WriteConfig writeConfig,
             boolean distributedRetrieval,
-            long planEpoch, DurableStageRuntime durable, List<Integer> buildKeyOrdinals) {
+            long planEpoch, DurableStageRuntime durable, List<Integer> buildKeyOrdinals,
+            Optional<SynchronousInsertStage> synchronousInsert) {
         org.pangrova.query.api.session.QuerySession session() {
             return execution.requireLiveSession();
         }
@@ -423,12 +425,14 @@ final class LeafStageDispatcher {
         var sources = prepared.exchangeInputs().bind(partition, localShuffle ? selectedWorker : null);
         List<DataSplit> taskSplits = prepared.partitionedSplits().get(partition);
         if (input.writeConfig() != null) {
-            return stampMaterialization(input.execution(), TaskRequestFactory.buildDmlWriteRequest(
+            var request = stampMaterialization(input.execution(), TaskRequestFactory.buildDmlWriteRequest(
                     new TaskRequestFactory.DmlWriteTask(
                             input.session(), prepared.stagePlan(),
                             dmlResourceGrant(limit), sources, taskBindings,
                             taskSplits, input.writeConfig(),
                             taskTimeoutSeconds, attempt)));
+            input.synchronousInsert().ifPresent(proof -> proof.requireTask(request.taskRequest()));
+            return request;
         }
         return stampMaterialization(input.execution(), TaskRequestFactory.buildLeafTaskRequest(
                 new TaskRequestFactory.LeafTask(

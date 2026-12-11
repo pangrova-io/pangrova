@@ -514,8 +514,18 @@ final class QuerySchedulingEngine {
                 artifactIntents,
                 merge, rerank);
 
+        var synchronousInsert = ctx.dmlWriteContext().flatMap(DmlWriteContext::policyObservation)
+                .flatMap(WritePolicyObservation::synchronousInsert)
+                .map(proof -> {
+                    var state = writeCommitTracker.peekWriteState(session.queryId());
+                    if (state == null) {
+                        throw new IllegalStateException("Synchronous INSERT lost its original write allocation");
+                    }
+                    return SynchronousInsertObservation.fromReceipt(proof, state.authorizationReceipt());
+                });
         return deps.dagEngine().start(session, dag, ctx.compiler(), deps.workerSelector(),
-                deps.dagDispatchTimeoutMs(), dagQueryContext, ready -> onTaskReady(sm, ctx, ready.resultEndpoint()))
+                deps.dagDispatchTimeoutMs(), dagQueryContext, synchronousInsert,
+                ready -> onTaskReady(sm, ctx, ready.resultEndpoint()))
                 .thenApply(result -> {
                     sm.tryTransition(QueryState.RUNNING);
                     return result;

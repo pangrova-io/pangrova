@@ -62,6 +62,15 @@ class GeneratedColumnMutationRewriteTest {
             assertThat(proof.declaration()).isEqualTo(planned.dmlWriteTarget().orElseThrow().declaration().orElseThrow());
             assertThat(proof.planSha256()).isEqualTo(org.pangrova.common.crypto.Sha256Digests.sha256Hex(
                     serialized.planBytes()));
+            var fragmented = compiler.fragmentQueryForCluster(planned, 8, ignored -> 4, true);
+            assertThat(fragmented.transfers()).isEmpty();
+            assertThat(fragmented.stages()).singleElement().satisfies(stage -> {
+                assertThat(stage.stageId()).isZero();
+                assertThat(stage.parallelism()).isEqualTo(1);
+                var actualStage = stage.fragment().compileStagePlan(compiler, planned.columnNames());
+                assertThat(actualStage.plan().toByteArray()).isEqualTo(serialized.planBytes());
+                assertThat(actualStage.aiInvocationHints()).isEqualTo(serialized.aiInvocationHints());
+            });
             assertThat(proof.targets()).singleElement().satisfies(target -> {
                 assertThat(target.column()).isEqualTo("vector");
                 assertThat(target.ordinal()).isEqualTo(4);

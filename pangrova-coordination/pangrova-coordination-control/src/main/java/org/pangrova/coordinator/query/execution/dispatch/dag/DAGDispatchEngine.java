@@ -11,6 +11,7 @@ import org.pangrova.connector.api.enums.FileGranularity;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
@@ -50,6 +51,7 @@ import org.pangrova.coordinator.query.task.QueryOperatorStatsRegistry;
 import org.pangrova.coordinator.query.task.QueryStageObservations;
 import org.pangrova.query.profiling.enums.DispatchPhase;
 import org.pangrova.planner.analysis.SqlCompiler;
+import org.pangrova.coordinator.query.execution.SynchronousInsertObservation;
 import org.pangrova.protocol.execution.BoundExecutionPlan;
 import org.pangrova.query.api.error.QueryFailure;
 import org.slf4j.Logger;
@@ -168,6 +170,16 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
             long timeoutMs,
             QueryExecutionScope queryContext,
             Consumer<DispatchResult> resultReadySink) {
+        return start(session, dag, compiler, workerSelector, timeoutMs, queryContext, Optional.empty(),
+                resultReadySink);
+    }
+
+    /** Schedules the original protected compile, with an optional live synchronous write-input observation. */
+    public CompletionStage<DispatchResult> start(
+            QuerySession session, StageDAG dag, SqlCompiler compiler, WorkerSelector workerSelector,
+            long timeoutMs, QueryExecutionScope queryContext,
+            Optional<SynchronousInsertObservation> synchronousInsert, Consumer<DispatchResult> resultReadySink) {
+        synchronousInsert.ifPresent(proof -> SynchronousInsertStage.requireTopology(proof, dag, queryContext));
         lifecycle.registerQuery(session.queryId(), dag, queryContext);
         var scope = lifecycle.queryContext(session.queryId());
         var filters = scope == null || scope.writeConfig() != null ? List.<BuildFilterGate>of()
@@ -180,7 +192,7 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
         DAGExecutionState state = DAGExecutionState.create(live, dag,
                 compiler, pipelineConfig.localShuffle() && !dag.stageEdges().isEmpty()
                         ? new org.pangrova.coordinator.scheduler.placement.LocalShufflePlacement(workerSelector)
-                        : workerSelector, null, resultReadySink, filters);
+                        : workerSelector, null, resultReadySink, filters, synchronousInsert);
         lifecycle.registerLiveExecution(state);
         try {
             scheduleRootStages(state, registerListeners(state));
@@ -552,7 +564,7 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
             return new PreparedStage(stage.plan(), new LeafStageDispatcher.LeafDispatch(
                     state.execution(), stage.plan(), null, List.of(), null,
                     state.dag(), state.dispatched(), null, false,
-                    state.durable().control().planEpoch(stage.stageId()), state.durable(), List.of()),
+                    state.durable().control().planEpoch(stage.stageId()), state.durable(), List.of(), Optional.empty()),
                     durablePlan);
         }
         StageNode plan = stage.plan();
@@ -602,6 +614,8 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
         var writeConfig = queryContext == null
                 || state.dag().findDownstreamEdge(plan.stageId()) != null
                 ? null : queryContext.writeConfig();
+        var synchronousStage = state.synchronousInsert().map(proof ->
+                SynchronousInsertStage.capture(proof, state.queryId(), compiled, boundPlan));
         // Exact Native receipts are planned once per stage scheduling, against the
         // final bound plan, and never inside the bounded split-enumeration budget.
         List<QuerySplit> plannedSplits = writeConfig == null
@@ -627,7 +641,7 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
                 state.dag(), state.dispatched(), writeConfig,
                 !compiled.retrievalTopKHints().isEmpty(),
                 planEpoch, null,
-                buildFilter == null ? List.of() : buildFilter.buildOrdinals());
+                buildFilter == null ? List.of() : buildFilter.buildOrdinals(), synchronousStage);
         return new PreparedStage(plan, dispatch, null);
     }
 
