@@ -5315,6 +5315,11 @@ file {
     value { name: "RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_VERIFY" number: 37 }
     value { name: "RUNTIME_COMMAND_TYPE_LANCE_BLOB_CANDIDATE_OBSERVE" number: 38 }
     value { name: "RUNTIME_COMMAND_TYPE_OBSERVE_ROW_DELETION" number: 39 }
+    value { name: "RUNTIME_COMMAND_TYPE_PREPARE_LANCE_SCALAR_INDEX" number: 40 }
+    value { name: "RUNTIME_COMMAND_TYPE_OBSERVE_LANCE_SCALAR_INDEX" number: 41 }
+    value { name: "RUNTIME_COMMAND_TYPE_PUT_LANCE_SCALAR_INDEX_MEMBER" number: 42 }
+    value { name: "RUNTIME_COMMAND_TYPE_RETIRE_LANCE_SCALAR_INDEX" number: 43 }
+    value { name: "RUNTIME_COMMAND_TYPE_DRAIN_LANCE_SCALAR_INDEX_LOCAL" number: 46 }
   }
   enum_type {
     name: "ExecutorCreationState"

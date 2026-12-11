@@ -16,6 +16,7 @@
 
 #include "jni/RuntimeInitializer.h"
 #include "lance/LanceBlobStageOwner.h"
+#include "lance/NativeScalarIndexControl.h"
 #include "engine/resource/ImmutableArtifactCache.h"
 #include "capabilities/capability/BuiltinFunctionRegistration.h"
 #include "capabilities/capability/FunctionCatalogPublication.h"
@@ -175,6 +176,7 @@ void NativeEngineLifecycle::initialize(const NativeRuntimeConfig& config,
   }
   initialized_.store(true, std::memory_order_release);
   lance::LanceBlobStageOwner::instance().activate();
+  lance::NativeScalarIndexControl::activate();
   lock.unlock();
   retirement.retire();
 
@@ -205,6 +207,7 @@ void NativeEngineLifecycle::initialize(const NativeRuntimeConfig& config, Execut
   }
   initialized_.store(true, std::memory_order_release);
   lance::LanceBlobStageOwner::instance().activate();
+  lance::NativeScalarIndexControl::activate();
   lock.unlock();
   retirement.retire();
 
@@ -588,6 +591,7 @@ void NativeEngineLifecycle::shutdownInternal(FunctionRetirement& retirement, Exe
   // The stage owner must stop admitting local transfers before its executor
   // handles and the memory bridge that backs them disappear.
   lance::LanceBlobStageOwner::instance().drain();
+  lance::NativeScalarIndexControl::drain();
   drain();
 
   // Handle destruction closes exchange sources and cancels their Flight RPCs.
