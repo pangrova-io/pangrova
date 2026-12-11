@@ -3,6 +3,9 @@ package org.pangrova.streaming.cdc;
 import org.pangrova.common.cdc.CdcSourceInventory;
 import org.pangrova.common.cdc.CdcSourceIncarnation;
 import org.pangrova.streaming.api.cdc.CdcDecodedRecord;
+import org.pangrova.streaming.api.cdc.CdcDeclaredSourceEvidence;
+import org.pangrova.streaming.api.enums.CdcSourceScalarType;
+import org.pangrova.common.crypto.Sha256Digests;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.exception.SourceUnavailableException;
@@ -120,6 +123,50 @@ class CdcRangeIngestorTest {
                         "13-first", "13-second", "21-first", "21-second");
         assertThat(result.consumedRecordCount()).isEqualTo(4);
         assertThat(result.decodedEnvelopeCount()).isEqualTo(8);
+        assertThat(reader.commits).isZero();
+    }
+
+    @Test
+    void singleRangePreservesDeclaredWireKeysAcrossTheExistingScopedStaging() {
+        var reader = new BatchReader(List.of(List.of(new SourceRecord("orders", 0, 10,
+                new byte[]{7}, new byte[]{'a'}, 0)), List.of(new SourceRecord("orders", 0, 11,
+                    new byte[]{8}, new byte[]{'b'}, 0))));
+        List<CdcPositionedRecord> received = new ArrayList<>();
+        var converter = new CdcRecordConverter() {
+            @Override public String formatId() { return CONVERTER.formatId(); }
+            @Override public CdcDecodedRecord decode(SourceRecord source) { return CONVERTER.decode(source); }
+            @Override public CdcDeclaredSourceEvidence observeDeclaredSourceEvidence(SourceRecord source) {
+                String digest = Sha256Digests.sha256Hex(source.key());
+                var transport = new CdcDeclaredSourceEvidence.TransportKey(Optional.empty(), digest, digest,
+                        List.of(new CdcDeclaredSourceEvidence.KeyField("id", CdcSourceScalarType.INT8, false,
+                                source.key()[0])));
+                return new CdcDeclaredSourceEvidence(Optional.of(transport), Optional.empty());
+            }
+        };
+        var writer = new CdcRangeBatchWriter() {
+            @Override public boolean requiresSingleRange() { return true; }
+            @Override public List<byte[]> writeBatch(List<CdcEnvelope> ignored) {
+                throw new AssertionError("Expected original ordered range");
+            }
+            @Override public Optional<OrderedRange> openOrderedRange() {
+                return Optional.of(new PositionedCdcRangeWriter.PositionedOrderedRange() {
+                    @Override public boolean observesDeclaredKeys() { return true; }
+                    @Override public boolean observesImageSchemas() { return false; }
+                    @Override public void appendPositioned(List<CdcPositionedRecord> records) {
+                        received.addAll(records);
+                    }
+                    @Override public List<byte[]> finish() { return List.of(new byte[]{1}); }
+                    @Override public void close() { }
+                });
+            }
+        };
+        var admitted = ScopedCdcRangeWriter.restrict(writer, operation -> operation == CdcOperation.INSERT);
+        var result = new CdcRangeIngestor(orderedSpec(), reader, converter, admitted, () -> false).ingest();
+        assertThat(received).extracting(CdcPositionedRecord::offset).containsExactly(10L, 11L);
+        assertThat(received).extracting(record -> record.declaredSource().transportKey().orElseThrow()
+                .fields().get(0).value()).containsExactly((byte) 7, (byte) 8);
+        assertThat(received).extracting(CdcPositionedRecord::imageSchema).containsOnly(Optional.empty());
+        assertThat(result.commitFragments()).containsExactly(new byte[]{1});
         assertThat(reader.commits).isZero();
     }
 

@@ -22,9 +22,11 @@ import org.apache.iceberg.types.Types.NestedField;
 import org.pangrova.batch.api.page.Page;
 import org.pangrova.connector.api.data.ConnectorCdcPageSink;
 import org.pangrova.connector.api.enums.CdcRowKind;
+import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata.Column;
 import org.pangrova.connector.api.write.ExactValueCoercion;
 import org.pangrova.connector.iceberg.handle.IcebergOutputTableHandle;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandleFactory;
+import org.pangrova.connector.iceberg.type.IcebergTypeMapper;
 import org.pangrova.types.value.TypedRow;
 
 import java.io.IOException;
@@ -99,6 +101,25 @@ public final class IcebergCdcPageSink implements ConnectorCdcPageSink {
         // qualification. Only one stable, exact source partition tuple is admitted.
         return table.specs().size() == 1
                 && table.spec().fields().stream().allMatch(field -> field.transform().isIdentity());
+    }
+
+    @Override
+    public List<Column> targetKeyColumns() {
+        var identifiers = schema.identifierFieldIds();
+        if (identifiers.isEmpty()) {
+            return List.of();
+        }
+        // The original output schema has already been compared with the actual SDK table.
+        // Identifiers describe values, not a guarantee of row uniqueness in Iceberg.
+        var fields = schema.columns().stream().filter(field -> identifiers.contains(field.fieldId())).toList();
+        if (fields.size() != identifiers.size()) {
+            return List.of();
+        }
+        try {
+            return IcebergTypeMapper.toPangrovaColumns(new Schema(fields), table.properties());
+        } catch (IllegalArgumentException unsupportedKeyType) {
+            return List.of();
+        }
     }
 
     @Override

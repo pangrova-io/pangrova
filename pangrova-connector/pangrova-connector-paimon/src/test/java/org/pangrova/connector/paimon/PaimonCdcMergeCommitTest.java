@@ -55,6 +55,11 @@ class PaimonCdcMergeCommitTest extends PaimonDeleteFixture {
                 ConnectorTransactionHandle.empty(), SESSION, output);
         byte[] fragment;
         try {
+            assertThat(sink.targetKeyColumns()).singleElement().satisfies(key -> {
+                assertThat(key.name()).isEqualTo("id");
+                assertThat(key.type()).isEqualTo(org.pangrova.types.enums.PangrovaType.BIGINT);
+                assertThat(key.fieldId()).isPresent();
+            });
             sink.appendRow(row(original), CdcRowKind.UPDATE_BEFORE);
             sink.appendRow(row(updated), CdcRowKind.UPDATE_AFTER);
             fragment = sink.finishWithMetadata();

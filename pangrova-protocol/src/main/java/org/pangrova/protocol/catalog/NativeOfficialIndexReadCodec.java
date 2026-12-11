@@ -23,6 +23,8 @@ import org.pangrova.protocol.v2.LanceOfficialIndexReadPlanRequest;
 import org.pangrova.protocol.v2.LanceOfficialIndexReadPlanResult;
 import org.pangrova.protocol.v2.LanceOfficialIndexReadSelection;
 import org.pangrova.protocol.v2.LanceOfficialIndexSpec;
+import org.pangrova.protocol.v2.ResultColumnLogicalType;
+import org.pangrova.protocol.type.VectorLogicalType;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -82,6 +84,42 @@ public final class NativeOfficialIndexReadCodec {
         } catch (InvalidProtocolBufferException malformed) {
             throw new IllegalArgumentException("Malformed original official semantic read", malformed);
         }
+    }
+
+    /**
+     * Preserve the original ranked VECTOR declaration in the existing result-column metadata.
+     * The dimension belongs to the admitted semantic search, never an arbitrary physical LIST.
+     */
+    public static List<ResultColumnLogicalType> resultColumnTypes(
+            Plan original, List<ResultColumnLogicalType> supplied) {
+        var intent = inspect(original);
+        List<ResultColumnLogicalType> expected = intent.getSpec().hasVector()
+                ? List.of(vectorResultColumn(original, intent)) : List.of();
+        if (!supplied.isEmpty() && !supplied.equals(expected)) {
+            throw invalid("Official ranked result columns differ from their original typed projection");
+        }
+        return expected;
+    }
+
+    private static ResultColumnLogicalType vectorResultColumn(Plan original, LanceOfficialIndexReadIntent intent) {
+        int ordinal = intent.getPhysicalProjectionList().indexOf(intent.getFieldName());
+        var field = original.getRelations(0).getRoot().getInput().getRead().getBaseSchema().getStruct()
+                .getTypes(ordinal);
+        var list = field.getList();
+        var logical = VectorLogicalType.create(intent.getSpec().getVector().getDimensions(), VectorLogicalType.FLOAT32,
+                nullable(list.getNullability()), nullable(list.getType().getFp32().getNullability()));
+        if (!logical.getSubstraitType().equals(field)) {
+            throw invalid("Official ranked VECTOR result differs from its canonical declared list");
+        }
+        return ResultColumnLogicalType.newBuilder().setColumnIndex(ordinal).setLogicalType(logical).build();
+    }
+
+    private static boolean nullable(Type.Nullability value) {
+        return switch (value) {
+            case NULLABILITY_NULLABLE -> true;
+            case NULLABILITY_REQUIRED -> false;
+            default -> throw invalid("Official ranked VECTOR result requires explicit nullability");
+        };
     }
 
     private static void requireIntent(LanceOfficialIndexReadIntent intent) {

@@ -9,6 +9,13 @@ import org.pangrova.connector.api.data.ConnectorPageSink;
 import org.pangrova.connector.api.data.ConnectorPageSinkProvider;
 import org.pangrova.connector.api.enums.CdcRowKind;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
+import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata.Column;
+import org.pangrova.common.cdc.CdcSourceIncarnation;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.streaming.api.cdc.CdcDeclaredSourceEvidence;
+import org.pangrova.streaming.api.enums.CdcSourceScalarType;
+import org.pangrova.streaming.api.source.SourceRecord;
+import org.pangrova.types.enums.PangrovaType;
 import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.transaction.ConnectorTransactionHandle;
@@ -133,6 +140,43 @@ class BoundCdcPageSinkWriterTest {
     }
 
     @Test
+    void orderedTypedTransportUsesTheExactDestinationKeyWithoutChangingOtherImages() {
+        var provider = new FakeProvider("MERGE");
+        provider.cdcSink = new RecordingCdcSink();
+        provider.cdcSink.targetKey = List.of(new Column("id", PangrovaType.BIGINT));
+        var writer = ScopedCdcRangeWriter.restrict(
+                new BoundCdcPageSinkWriter(provider, new Session(), provider.handle), operation -> true);
+        try (var ordered = writer.openOrderedRange().orElseThrow()) {
+            var positioned = (PositionedCdcRangeWriter.PositionedOrderedRange) ordered;
+            assertThat(positioned.observesDeclaredKeys()).isTrue();
+            assertThat(positioned.observesImageSchemas()).isFalse();
+            positioned.appendPositioned(List.of(positioned(10, 7,
+                    envelope(CdcOperation.INSERT, null, row(7))),
+                    positioned(11, 7, envelope(CdcOperation.UPDATE, row(7), row(7))),
+                    positioned(12, 7, envelope(CdcOperation.DELETE, row(7), null))));
+            // A normal key-changing record still uses both original ordered images.
+            positioned.appendPositioned(List.of(positioned(13, 7,
+                    envelope(CdcOperation.UPDATE, row(7), row(8)))));
+            assertThat(ordered.finish()).containsExactly(new byte[]{6});
+        }
+        assertThat(provider.cdcHandles).containsExactly(provider.handle);
+        assertThat(provider.cdcSink.rows).containsExactly(new Mutation(CdcRowKind.INSERT, 7L),
+                new Mutation(CdcRowKind.UPDATE_BEFORE, 7L), new Mutation(CdcRowKind.UPDATE_AFTER, 7L),
+                new Mutation(CdcRowKind.DELETE, 7L), new Mutation(CdcRowKind.UPDATE_BEFORE, 7),
+                new Mutation(CdcRowKind.UPDATE_AFTER, 8));
+    }
+
+    private static CdcPositionedRecord positioned(long offset, int key, CdcEnvelope envelope) {
+        byte[] encoded = {(byte) key};
+        String sha256 = Sha256Digests.sha256Hex(encoded);
+        var transport = new CdcDeclaredSourceEvidence.TransportKey(Optional.empty(), sha256, sha256,
+                List.of(new CdcDeclaredSourceEvidence.KeyField("id", CdcSourceScalarType.INT32, false, key)));
+        return CdcPositionedRecord.observed(new CdcSourceIncarnation("fixture", "source"),
+                new SourceRecord("orders", 0, offset, encoded, new byte[]{1}, 0), List.of(envelope),
+                Optional.empty(), new CdcDeclaredSourceEvidence(Optional.of(transport), Optional.empty()));
+    }
+
+    @Test
     void orderedSessionAbortsAndClosesOnNormalCancellation() {
         var provider = new FakeProvider("MERGE");
         provider.cdcSink = new RecordingCdcSink();
@@ -211,9 +255,15 @@ class BoundCdcPageSinkWriterTest {
 
     private static final class RecordingCdcSink implements ConnectorCdcPageSink {
         private final List<Mutation> rows = new ArrayList<>();
+        private List<Column> targetKey = List.of();
         private boolean finished;
         private boolean aborted;
         private boolean closed;
+
+        @Override
+        public List<Column> targetKeyColumns() {
+            return targetKey;
+        }
 
         @Override
         public void appendRow(TypedRow row, CdcRowKind kind) {

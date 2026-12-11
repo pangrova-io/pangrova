@@ -375,6 +375,35 @@ class IcebergCdcPartitionMutationTest {
     }
 
     @Test
+    void identifierDeclarationFollowsTheOriginalSdkSchemaAndRetainsExactBeforeImages() throws IOException {
+        var schema = new Schema(SCHEMA.columns(), Set.of(1));
+        var table = coordinatorCatalog.createTable(IDENTIFIER, schema,
+                PartitionSpec.builderFor(schema).identity("region").build(), Map.of("format-version", "2"));
+        Row old = new Row(1, "x", 4);
+        Row next = new Row(1, "y", 5);
+        append(List.of(old));
+        table.refresh();
+        long prior = table.currentSnapshot().snapshotId();
+        var output = beginMerge();
+        byte[] fragment;
+        try (var sink = worker.getPageSinkProvider().createCdcPageSink(TX, SESSION, output)) {
+            assertThat(sink.targetKeyColumns()).singleElement().satisfies(key -> {
+                assertThat(key.name()).isEqualTo("id");
+                assertThat(key.type()).isEqualTo(org.pangrova.types.enums.PangrovaType.BIGINT);
+                assertThat(key.fieldId()).hasValue(1);
+            });
+            sink.appendRow(old.typed(), CdcRowKind.UPDATE_BEFORE);
+            sink.appendRow(next.typed(), CdcRowKind.UPDATE_AFTER);
+            fragment = sink.finishWithMetadata();
+        }
+        metadata.finishDistributedWrite(SESSION, output, List.of(fragment),
+                context(output, List.of(fragment), "identifier-domain", 0, 1));
+        table.refresh();
+        assertThat(read(table, prior)).containsExactly(old);
+        assertThat(read(table, table.currentSnapshot().snapshotId())).containsExactly(next);
+    }
+
+    @Test
     void rejectedRowDoesNotAdvanceTheOrderedUpdatePair() throws IOException {
         var table = create(PartitionSpec.builderFor(SCHEMA).identity("region").build());
         Row original = new Row(1, "x", 4);

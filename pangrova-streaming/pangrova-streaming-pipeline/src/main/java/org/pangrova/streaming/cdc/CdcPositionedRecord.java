@@ -2,6 +2,7 @@ package org.pangrova.streaming.cdc;
 
 import org.pangrova.common.cdc.CdcEventIdentity;
 import org.pangrova.common.cdc.CdcSourceIncarnation;
+import org.pangrova.streaming.api.cdc.CdcDeclaredSourceEvidence;
 import org.pangrova.streaming.api.cdc.CdcEnvelope;
 import org.pangrova.streaming.api.cdc.CdcSourceImageSchema;
 import org.pangrova.streaming.api.source.SourceRecord;
@@ -18,7 +19,8 @@ import java.util.UUID;
  * not an additional per-record or publication authorization.
  */
 record CdcPositionedRecord(CdcSourceIncarnation source, String topic, int partition,
-        long offset, List<CdcEnvelope> envelopes, Optional<CdcSourceImageSchema> imageSchema) {
+        long offset, List<CdcEnvelope> envelopes, Optional<CdcSourceImageSchema> imageSchema,
+        CdcDeclaredSourceEvidence declaredSource) {
 
     CdcPositionedRecord {
         Objects.requireNonNull(source, "source");
@@ -27,6 +29,7 @@ record CdcPositionedRecord(CdcSourceIncarnation source, String topic, int partit
         }
         envelopes = List.copyOf(envelopes);
         Objects.requireNonNull(imageSchema, "source image schema observation");
+        Objects.requireNonNull(declaredSource, "source declaration observation");
         if (envelopes.isEmpty()) {
             throw new IllegalArgumentException("CDC positioned record requires decoded data changes");
         }
@@ -45,8 +48,14 @@ record CdcPositionedRecord(CdcSourceIncarnation source, String topic, int partit
 
     static CdcPositionedRecord observed(CdcSourceIncarnation source, SourceRecord record,
             List<CdcEnvelope> envelopes, Optional<CdcSourceImageSchema> imageSchema) {
+        return observed(source, record, envelopes, imageSchema, CdcDeclaredSourceEvidence.empty());
+    }
+
+    static CdcPositionedRecord observed(CdcSourceIncarnation source, SourceRecord record,
+            List<CdcEnvelope> envelopes, Optional<CdcSourceImageSchema> imageSchema,
+            CdcDeclaredSourceEvidence declaredSource) {
         imageSchema.ifPresent(schema -> schema.requireRecord(record, envelopes.size()));
         return new CdcPositionedRecord(source, record.topic(), record.partition(), record.offset(), envelopes,
-                imageSchema);
+                imageSchema, declaredSource);
     }
 }

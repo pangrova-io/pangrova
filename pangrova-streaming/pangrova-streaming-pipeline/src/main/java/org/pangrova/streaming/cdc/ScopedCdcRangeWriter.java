@@ -127,6 +127,16 @@ public final class ScopedCdcRangeWriter {
         }
 
         @Override
+        public boolean observesDeclaredKeys() {
+            return delegate.observesDeclaredKeys();
+        }
+
+        @Override
+        public boolean observesImageSchemas() {
+            return delegate.observesImageSchemas();
+        }
+
+        @Override
         public void appendPositioned(List<CdcPositionedRecord> records) {
             records.forEach(record -> record.envelopes().forEach(envelope -> requireAllowed(envelope, allowed)));
             delegate.appendPositioned(records);

@@ -139,6 +139,8 @@ final class OfficialIndexSelectedReadQualification {
                 .setSecurity(SecurityContext.newBuilder().setTenantId("tenant").setPrincipal("alice"))
                 .setSubstraitPlan(plan.toByteString()).setSubstraitPlanChecksum(ProtocolChecksums.sha256(plan.toByteArray()))
                 .addSplits(split)
+                .addAllResultColumnTypes(org.pangrova.protocol.catalog.NativeOfficialIndexReadCodec.resultColumnTypes(
+                        plan, List.of()))
                 .setResourceGrant(StageResourceGrant.newBuilder().setGrantId(id + ":grant")
                         .setCpuSlots(1).setNativeMemoryBytes(128 * MIB).setShuffleBufferBytes(8 * MIB)
                         .setObjectStoreReadBytes(32 * MIB))
@@ -169,6 +171,11 @@ final class OfficialIndexSelectedReadQualification {
             while (stream.next()) {
                 var root = stream.getRoot();
                 assertThat(root.getFieldVectors()).hasSize(3);
+                if (vector) {
+                    assertThat(root.getVector(1).getField().getMetadata())
+                            .containsEntry("ARROW:extension:name", "pangrova.vector")
+                            .containsEntry("ARROW:extension:metadata", Integer.toString(OfficialIndexTestSource.DIMENSIONS));
+                }
                 assertThat(root.getVector(2).getField().getName()).isEqualTo(vector ? "_distance" : "_score");
                 for (int row = 0; row < root.getRowCount(); row++) {
                     long rowId = (Long) root.getVector(0).getObject(row);

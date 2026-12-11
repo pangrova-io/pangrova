@@ -101,6 +101,17 @@ class NativeOfficialIndexReadCodecTest {
         var query = query(declared, true);
         assertThat(NativeOfficialIndexReadCodec.declares(query)).isTrue();
         assertThat(NativeOfficialIndexReadCodec.inspect(query)).isEqualTo(declared);
+        var resultColumns = NativeOfficialIndexReadCodec.resultColumnTypes(query, List.of());
+        if (vector) {
+            assertThat(resultColumns).singleElement().satisfies(column -> {
+                assertThat(column.getColumnIndex()).isOne();
+                assertThat(column.getLogicalType()).isEqualTo(org.pangrova.protocol.type.VectorLogicalType.create(
+                        declared.getSpec().getVector().getDimensions(), "FLOAT32", false, false));
+            });
+            assertThat(NativeOfficialIndexReadCodec.resultColumnTypes(query, resultColumns)).isEqualTo(resultColumns);
+        } else {
+            assertThat(resultColumns).isEmpty();
+        }
         assertThat(NativeOfficialIndexReadCodec.declares(query(declared, false))).isFalse();
         var request = NativeOfficialIndexReadCodec.plan(snapshot, catalog, declared,
                 new NativeDatasetReadReceiptPort.ReadPlanningLimits(System.currentTimeMillis() + 30_000, 65_536),

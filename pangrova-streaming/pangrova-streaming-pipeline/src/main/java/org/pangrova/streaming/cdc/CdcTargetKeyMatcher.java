@@ -18,7 +18,7 @@ import java.util.Optional;
 /**
  * Private source-to-target key observation for a caller's actual ordered target key declaration.
  * It does not infer target identity, producer affinity, target physical ownership or eligibility.
- * It is not used by the existing publication path.
+ * The existing single-range writer may use the exact value tuple without changing publication.
  */
 @Internal
 public final class CdcTargetKeyMatcher {

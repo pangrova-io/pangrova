@@ -6,6 +6,7 @@ import org.pangrova.connector.api.data.ConnectorCdcPageSink;
 import org.pangrova.connector.api.data.ConnectorPageSink;
 import org.pangrova.connector.api.data.ConnectorPageSinkProvider;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
+import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata.Column;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.transaction.ConnectorTransactionHandle;
 import org.pangrova.streaming.api.cdc.CdcEnvelope;
@@ -54,7 +55,7 @@ public final class BoundCdcPageSinkWriter implements CdcRangeBatchWriter {
             throw new UnsupportedOperationException(
                     "Unsupported CDC output allocation mode: " + outputHandle.writeMode());
         }
-        try (var range = openMergeRange()) {
+        try (var range = openMergeRange(false)) {
             range.append(envelopes);
             return range.finish();
         }
@@ -63,10 +64,10 @@ public final class BoundCdcPageSinkWriter implements CdcRangeBatchWriter {
     @Override
     public Optional<OrderedRange> openOrderedRange() {
         return requiresSingleRange() && "MERGE".equals(outputHandle.writeMode())
-                ? Optional.of(openMergeRange()) : Optional.empty();
+                ? Optional.of(openMergeRange(true)) : Optional.empty();
     }
 
-    private OrderedRange openMergeRange() {
+    private OrderedRange openMergeRange(boolean observeDeclaredKey) {
         ConnectorCdcPageSink sink;
         try {
             sink = sinkProvider.createCdcPageSink(
@@ -75,10 +76,23 @@ public final class BoundCdcPageSinkWriter implements CdcRangeBatchWriter {
             throw new UnsupportedOperationException(
                     "Connector does not support atomic CDC MERGE row-kind staging", noRowKindSink);
         }
-        return new MergeRange(sink);
+        if (!observeDeclaredKey) {
+            return new MergeRange(sink);
+        }
+        try {
+            var key = List.copyOf(sink.targetKeyColumns());
+            return key.isEmpty() ? new MergeRange(sink) : new DeclaredKeyMergeRange(sink, key);
+        } catch (RuntimeException | Error failure) {
+            try (sink) {
+                sink.abort();
+            } catch (RuntimeException cleanup) {
+                failure.addSuppressed(cleanup);
+            }
+            throw failure;
+        }
     }
 
-    private static final class MergeRange implements OrderedRange {
+    private static class MergeRange implements OrderedRange {
         private final ConnectorCdcPageSink sink;
         private boolean finished;
         private boolean closed;
@@ -91,20 +105,25 @@ public final class BoundCdcPageSinkWriter implements CdcRangeBatchWriter {
         public void append(List<CdcEnvelope> envelopes) {
             requireOpen();
             for (CdcEnvelope envelope : envelopes) {
-                switch (envelope.operation()) {
-                    case INSERT -> sink.appendRow(toTypedRow(requireRow(envelope.after(), "after")),
-                            CdcRowKind.INSERT);
-                    case DELETE -> sink.appendRow(toTypedRow(requireRow(envelope.before(), "before")),
-                            CdcRowKind.DELETE);
-                    case UPDATE -> {
-                        sink.appendRow(toTypedRow(requireRow(envelope.before(), "before")),
-                                CdcRowKind.UPDATE_BEFORE);
-                        sink.appendRow(toTypedRow(requireRow(envelope.after(), "after")),
-                                CdcRowKind.UPDATE_AFTER);
-                    }
-                    default -> throw new IllegalStateException(
-                            "Unhandled CDC operation: " + envelope.operation());
+                appendEnvelope(envelope, Optional.empty());
+            }
+        }
+
+        final void appendEnvelope(CdcEnvelope envelope, Optional<CdcRow> stableKey) {
+            requireOpen();
+            switch (envelope.operation()) {
+                case INSERT -> sink.appendRow(toTypedRow(requireRow(envelope.after(), "after"), stableKey),
+                        CdcRowKind.INSERT);
+                case DELETE -> sink.appendRow(toTypedRow(requireRow(envelope.before(), "before"), stableKey),
+                        CdcRowKind.DELETE);
+                case UPDATE -> {
+                    sink.appendRow(toTypedRow(requireRow(envelope.before(), "before"), stableKey),
+                            CdcRowKind.UPDATE_BEFORE);
+                    sink.appendRow(toTypedRow(requireRow(envelope.after(), "after"), stableKey),
+                            CdcRowKind.UPDATE_AFTER);
                 }
+                default -> throw new IllegalStateException(
+                        "Unhandled CDC operation: " + envelope.operation());
             }
         }
 
@@ -132,6 +151,41 @@ public final class BoundCdcPageSinkWriter implements CdcRangeBatchWriter {
         private void requireOpen() {
             if (finished || closed) {
                 throw new IllegalStateException("CDC ordered writer has stopped accepting rows");
+            }
+        }
+    }
+
+    private static final class DeclaredKeyMergeRange extends MergeRange
+            implements PositionedCdcRangeWriter.PositionedOrderedRange {
+        private final List<Column> key;
+
+        private DeclaredKeyMergeRange(ConnectorCdcPageSink sink, List<Column> key) {
+            super(sink);
+            this.key = key;
+        }
+
+        @Override
+        public boolean observesDeclaredKeys() {
+            return true;
+        }
+
+        @Override
+        public boolean observesImageSchemas() {
+            return false;
+        }
+
+        @Override
+        public void appendPositioned(List<CdcPositionedRecord> records) {
+            for (var record : records) {
+                for (var envelope : record.envelopes()) {
+                    // Only a single-row source declaration whose complete images agree can
+                    // supply an exact destination-domain key. Ordinary source order and every
+                    // before/after image remain authoritative even without an observation.
+                    var stable = record.envelopes().size() == 1 ? record.declaredSource().transportKey()
+                            .flatMap(transport -> CdcTargetKeyMatcher.matchStableKey(transport, envelope, key))
+                            : Optional.<CdcRow>empty();
+                    appendEnvelope(envelope, stable);
+                }
             }
         }
     }
@@ -171,10 +225,12 @@ public final class BoundCdcPageSinkWriter implements CdcRangeBatchWriter {
         return row;
     }
 
-    private static TypedRow toTypedRow(CdcRow row) {
+    private static TypedRow toTypedRow(CdcRow row, Optional<CdcRow> stableKey) {
         TypedRow.Builder builder = TypedRow.builder();
         for (String column : row.columnNames()) {
-            builder.putRaw(column, row.get(column));
+            Object value = stableKey.filter(key -> key.containsColumn(column)).map(key -> key.get(column))
+                    .orElseGet(() -> row.get(column));
+            builder.putRaw(column, value);
         }
         return builder.build();
     }

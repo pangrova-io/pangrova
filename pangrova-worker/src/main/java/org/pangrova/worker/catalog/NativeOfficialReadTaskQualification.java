@@ -100,7 +100,11 @@ public final class NativeOfficialReadTaskQualification {
         try {
             var query = Plan.parseFrom(original.getSubstraitPlan());
             var expected = NativeOfficialIndexReadCodec.split(split.getSourceId(), selectedQuery, query);
-            if (!expected.equals(split) || !accepted.getTenantId().equals(original.getSecurity().getTenantId())) {
+            var columns = NativeOfficialIndexReadCodec.resultColumnTypes(query, original.getResultColumnTypesList());
+            if (!columns.equals(original.getResultColumnTypesList())
+                    || (!columns.isEmpty() && !original.getExecutionOptions().getDirectResultOutput())
+                    || !expected.equals(split)
+                    || !accepted.getTenantId().equals(original.getSecurity().getTenantId())) {
                 throw new IllegalArgumentException(
                         "Official ranked selection differs from the original admitted query split");
             }

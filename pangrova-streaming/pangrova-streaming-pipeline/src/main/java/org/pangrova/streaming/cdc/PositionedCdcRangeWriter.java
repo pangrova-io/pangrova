@@ -20,6 +20,14 @@ interface PositionedCdcRangeWriter extends CdcRangeBatchWriter {
     interface PositionedOrderedRange extends OrderedRange {
         void appendPositioned(List<CdcPositionedRecord> records);
 
+        default boolean observesDeclaredKeys() {
+            return false;
+        }
+
+        default boolean observesImageSchemas() {
+            return true;
+        }
+
         @Override
         default void append(List<CdcEnvelope> envelopes) {
             throw new IllegalStateException("Positioned CDC staging requires the admitted source record");

@@ -18,6 +18,9 @@ import java.util.Optional;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.QualifiedIndexReadTarget;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.ScalarReadTarget;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.OfficialReadTarget;
+import org.pangrova.protocol.catalog.NativeOfficialIndexReadCodec;
+import org.pangrova.protocol.substrait.SubstraitPlanCodec;
+import org.pangrova.protocol.v2.ResultColumnLogicalType;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.UnaryOperator;
 import org.pangrova.coordinator.query.execution.dispatch.dag.control.DurableStageRuntime;
@@ -495,7 +498,21 @@ final class LeafStageDispatcher {
                                 java.time.Duration.ofSeconds(taskTimeoutSeconds), java.time.Instant.now()),
                         attempt, taskBindings,
                         shuffleHandle(input.dag(), input.plan().stageId()),
-                        input.boundPlan().resultColumnTypes()), input.buildKeyOrdinals()));
+                        resultColumnTypes(input, taskSplits)), input.buildKeyOrdinals()));
+    }
+
+    private static List<ResultColumnLogicalType> resultColumnTypes(LeafDispatch input, List<DataSplit> taskSplits) {
+        var original = input.boundPlan().resultColumnTypes();
+        if (!(input.indexReadWorker().orElse(null) instanceof OfficialReadTarget)) return original;
+        if (taskSplits.size() != 1 || !taskSplits.get(0).getFileDetail().hasLanceOfficialIndex()) {
+            throw new IllegalArgumentException("Original ranked result requires its exact selected task");
+        }
+        try {
+            return NativeOfficialIndexReadCodec.resultColumnTypes(
+                    SubstraitPlanCodec.parse(input.boundPlan().planBytes()), original);
+        } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
+            throw new IllegalArgumentException("Invalid original ranked result plan", malformed);
+        }
     }
 
     private static SubmitTaskRequest stampMaterialization(StageExecutionContext execution, SubmitTaskRequest request) {

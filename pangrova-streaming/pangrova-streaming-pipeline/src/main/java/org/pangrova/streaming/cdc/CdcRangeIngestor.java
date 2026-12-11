@@ -10,6 +10,7 @@ import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.SourceUnavailableException;
 import org.pangrova.streaming.api.cdc.CdcEnvelope;
 import org.pangrova.streaming.api.cdc.CdcDecodedRecord;
+import org.pangrova.streaming.api.cdc.CdcDeclaredSourceEvidence;
 import org.pangrova.streaming.api.cdc.CdcRecordConverter;
 import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
 import org.pangrova.streaming.api.source.CdcSourceReader;
@@ -304,6 +305,8 @@ public final class CdcRangeIngestor {
         private final boolean coalesce;
         private final Optional<CdcRangeBatchWriter.OrderedRange> orderedWriter;
         private final boolean positioned;
+        private final boolean observeDeclaredKeys;
+        private final boolean observeImageSchemas;
         private final List<CdcPositionedRecord> pendingRecordsWithPositions = new ArrayList<>();
         private final List<CdcEnvelope> pendingEnvelopes = new ArrayList<>();
         private int pendingRows;
@@ -321,6 +324,13 @@ public final class CdcRangeIngestor {
             this.positioned = orderedWriter.isPresent()
                     ? orderedWriter.orElseThrow() instanceof PositionedCdcRangeWriter.PositionedOrderedRange
                     : writer instanceof PositionedCdcRangeWriter;
+            var positionedRange = orderedWriter
+                    .filter(PositionedCdcRangeWriter.PositionedOrderedRange.class::isInstance)
+                    .map(PositionedCdcRangeWriter.PositionedOrderedRange.class::cast);
+            this.observeDeclaredKeys = positionedRange.map(
+                    PositionedCdcRangeWriter.PositionedOrderedRange::observesDeclaredKeys).orElse(false);
+            this.observeImageSchemas = positionedRange.map(
+                    PositionedCdcRangeWriter.PositionedOrderedRange::observesImageSchemas).orElse(true);
         }
 
         private void accept(SourceRecord record, Cursor cursor) {
@@ -352,9 +362,7 @@ public final class CdcRangeIngestor {
             }
             if (!changes.isEmpty()) {
                 if (positioned) {
-                    pendingRecordsWithPositions.add(
-                            CdcPositionedRecord.observed(spec.physicalSource(), record, changes,
-                                    converter.observeImageSchema(record)));
+                    pendingRecordsWithPositions.add(observePositionedRecord(record, changes));
                 } else {
                     pendingEnvelopes.addAll(changes);
                 }
@@ -369,6 +377,13 @@ public final class CdcRangeIngestor {
                 orderedRows += changes.size();
             }
             cursor.observe(result);
+        }
+
+        private CdcPositionedRecord observePositionedRecord(SourceRecord record, List<CdcEnvelope> changes) {
+            return CdcPositionedRecord.observed(spec.physicalSource(), record, changes,
+                    observeImageSchemas ? converter.observeImageSchema(record) : Optional.empty(),
+                    observeDeclaredKeys ? converter.observeDeclaredSourceEvidence(record)
+                            : CdcDeclaredSourceEvidence.empty());
         }
 
         private void finishPoll() {
