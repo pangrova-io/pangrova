@@ -55,9 +55,14 @@ public final class DatasetClient {
         long export() throws IOException;
     }
 
+    @FunctionalInterface
+    interface DatasetStatusAccess {
+        QueryObservation.StatusReader open(String readId, EndpointSelector.Selection origin, ResultEndpoint endpoint);
+    }
+
     /** The REST owner owns result transport and exact admitting-origin query observation. */
     record ReadAccess(BiFunction<ResultEndpoint, Long, DetachableResultCursor> open,
-            BiFunction<String, EndpointSelector.Selection, QueryObservation.StatusReader> status,
+            DatasetStatusAccess status,
             IpcExporter ipc, IpcSequenceFactory sequences) {}
 
     private record Admission(String readId, ResultEndpoint endpoint, Instant expires, QueryObservation observation,
@@ -451,7 +456,7 @@ public final class DatasetClient {
             }
             var admitted = observation.capped(Duration.ofMillis(remaining));
             return new Admission(readId, opened.endpoint(), expires, admitted,
-                    reads.status().apply(readId, origin), release);
+                    reads.status().open(readId, origin, opened.endpoint()), release);
         } catch (RuntimeException | Error failure) {
             // A known canonical read ID is enough for exact close intent even if its other receipt fields fail.
             ResourceCloser.closeAll(failure, release);

@@ -455,6 +455,30 @@ class DatasetReadClientFlightTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"different-stream", "resultless"})
+    void terminalStatusForAnotherResultCannotConfirmPhysicalCheckpoint(String mode) throws Exception {
+        try (var fixture = new Fixture(3); var rest = fixture.client(false)) {
+            fixture.physicalPages = true;
+            fixture.interimStatus = true;
+            fixture.terminalStreamMode = mode;
+            var selected = physicalStatus();
+            var datasets = rest.trainingDatasets();
+            var start = datasets.physicalMembers(selected, null, 8, TIMEOUT).members().get(0);
+            var draft = new PhysicalDraft();
+            assertThatThrownBy(() -> datasets.readPhysicalPage(selected, start, COLUMNS, 2, draft, TIMEOUT))
+                    .isInstanceOf(PangrovaProtocolException.class)
+                    .hasMessageContaining("completion differs from its admitted Flight result");
+            // Real rows reached the caller-owned draft, but no candidate was returned for that draft.
+            assertThat(draft.ids).containsExactly(41L, 42L);
+            assertThat(start.confirmedPosition()).isEqualTo(-1);
+            assertThat(fixture.flightCalls).hasValue(1);
+            assertThat(fixture.statusCalls).hasValue(2);
+            assertThat(fixture.closeCalls).hasValue(1);
+            assertThat(fixture.active.get()).isNull();
+        }
+    }
+
     private static final class PhysicalDraft implements DatasetClient.PhysicalPageDraft {
         private final List<Long> ids = new ArrayList<>();
 
@@ -676,6 +700,7 @@ class DatasetReadClientFlightTest {
         private volatile boolean closeFailure;
         private volatile boolean nonAcknowledgingClose;
         private volatile String receiptMode = "exact";
+        private volatile String terminalStreamMode = "exact";
 
         Fixture(int rows) throws Exception {
             this.rows = rows;
@@ -848,9 +873,17 @@ class DatasetReadClientFlightTest {
                 send(exchange, 200, Map.of("query_id", queryId, "state", "FAILED",
                         "result_disposition", "NONE", "version", count, "drained", false));
             } else {
-                send(exchange, 200, Map.of("query_id", queryId,
-                        "state", interimStatus && count == 1 ? "FINISHING" : "FINISHED",
-                        "result_disposition", "STREAM", "result_endpoint", endpoint(read),
+                boolean finishing = interimStatus && count == 1;
+                if (!finishing && "resultless".equals(terminalStreamMode)) {
+                    send(exchange, 200, Map.of("query_id", queryId, "state", "FINISHED",
+                            "result_disposition", "NONE", "version", count, "drained", false));
+                    return;
+                }
+                var result = !finishing && "different-stream".equals(terminalStreamMode)
+                        ? new ResultEndpoint("localhost", flight.getPort(), "fixture-other-attempt", "grpc+tls")
+                        : endpoint(read);
+                send(exchange, 200, Map.of("query_id", queryId, "state", finishing ? "FINISHING" : "FINISHED",
+                        "result_disposition", "STREAM", "result_endpoint", result,
                         "version", count, "drained", false));
             }
         }
