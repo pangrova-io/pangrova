@@ -112,11 +112,10 @@
             <groupId>software.amazon.awssdk</groupId>
             <artifactId>netty-nio-client</artifactId>
         </dependency>
-        <!-- JDBC catalogs need the driver at runtime; assemblies own deployment wiring. -->
+        <!-- The existing optional official driver owns the private JDBC registration lifecycle. -->
         <dependency>
             <groupId>org.postgresql</groupId>
             <artifactId>postgresql</artifactId>
-            <scope>runtime</scope>
             <optional>true</optional>
         </dependency>
         <dependency>
