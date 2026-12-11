@@ -368,6 +368,11 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
             long originalSnapshot = nativePublication.finalization().publishedVersion();
             baseTable.newAppend().appendFile(aggregateFile(baseTable, "second", 1, 8)).commit();
             assertThat(baseTable.currentSnapshot().snapshotId()).isNotEqualTo(originalSnapshot);
+            // The transacted schema belongs to the published snapshot, not the later live table.
+            baseTable.updateSchema().addColumn("later_note", org.apache.iceberg.types.Types.StringType.get()).commit();
+            assertThat(baseTable.schema().findField("later_note")).isNotNull();
+            assertThat(baseTable.schemas().get(baseTable.snapshot(originalSnapshot).schemaId()).findField("later_note"))
+                    .isNull();
             var original = MaterializationAdmissionEvidence.reopenPublishedBase(
                     new JdbcNativeMaterializationCommits(fixture.db()), fixture.registry(), fixture.actor(), published.generation());
             assertThat(original.publishedSnapshot()).isEqualTo(originalSnapshot);

@@ -281,9 +281,13 @@ final class MaterializationAdmissionEvidence {
         var handle = connector.getPhysicalTableHandle(session, name)
                 .withTimeTravelSnapshot(Long.toString(origin.publishedSnapshot()));
         var selected = connector.bindRead(session, handle);
-        var actual = connector.getTableIdentity(session, selected.handle()).orElseThrow();
-        if (selected.snapshotId().orElseThrow() != origin.publishedSnapshot()
-                || !origin.identity().equals(physical(deployment.fingerprint(), actual))) {
+        var live = connector.getTableIdentity(session, selected.handle()).orElseThrow();
+        var exact = selected.schemaIdentity().orElseThrow().tableIdentity();
+        // Catalog/UUID/location prove it is still the same table. Only the selected snapshot owns its schema.
+        if (!live.format().equals(exact.format()) || !live.formatTableUuid().equals(exact.formatTableUuid())
+                || !live.location().equals(exact.location()) || selected.snapshotId().orElseThrow()
+                        != origin.publishedSnapshot()
+                || !origin.identity().equals(physical(deployment.fingerprint(), exact))) {
             throw new IllegalArgumentException("Held physical base differs from its original admitted publication");
         }
         deployment.verifyCurrent();
