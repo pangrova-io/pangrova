@@ -19,6 +19,7 @@ import org.pangrova.protocol.v2.ExecutionMode;
 import org.pangrova.protocol.v2.FunctionKind;
 import org.pangrova.protocol.v2.GeneratedColumnDefinition;
 import org.pangrova.protocol.type.VectorLogicalType;
+import org.pangrova.security.api.authorization.SynchronousGeneratedWrite;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -35,6 +36,14 @@ public record GeneratedSynchronousInsertProof(WriteDeclarationSnapshot declarati
         if (!Sha256Digests.isSha256Hex(planSha256) || targets.isEmpty()) {
             throw invalid("Missing generated write-input observations");
         }
+    }
+
+    /** Converts only the original protected compiler observation into the write receipt's neutral plan. */
+    public SynchronousGeneratedWrite.Plan forExecution(String executionId) {
+        return new SynchronousGeneratedWrite.Plan(executionId, planSha256, targets.stream()
+                .map(target -> new SynchronousGeneratedWrite.Target(target.column(), target.ordinal(),
+                        target.vectorDimension(), target.logicalModelName(), target.invocationId(),
+                        target.sourceOrdinals())).toList());
     }
 
     /** The exact managed target, ordered NEW source fields and governed wire invocation. */
@@ -57,6 +66,9 @@ public record GeneratedSynchronousInsertProof(WriteDeclarationSnapshot declarati
         var synchronous = definitions.getDefinitionsList().stream()
                 .filter(definition -> definition.getExecutionMode() == ExecutionMode.EXECUTION_MODE_SYNC).toList();
         if (synchronous.isEmpty()) return Optional.empty();
+        if (synchronous.size() != definitions.getDefinitionsCount()) {
+            throw invalid("Mixed synchronous and deferred generated INSERT requires a separate completion contract");
+        }
         requireDeclaration(declaration, metadata, definitions.toByteArray());
         byte[] wire = fragment.planBytes();
         try {

@@ -3191,6 +3191,7 @@ artifacts:
       pangrova-execution-api: compile
       pangrova-persistence-query-api: compile
       pangrova-query: compile
+      pangrova-security-codec: compile
     imports:
       main:
         - pangrova-common
@@ -3198,6 +3199,7 @@ artifacts:
         - pangrova-execution-api
         - pangrova-persistence-query-api
         - pangrova-query
+        - pangrova-security-codec
       test:
         - pangrova-connector-api
         - pangrova-execution-api

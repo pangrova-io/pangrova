@@ -152,6 +152,12 @@ public final class GeneratedValueMaterializationCoordinator implements CommitLis
             writeJournal.acknowledgeNoDeferredWork(entry.commitFingerprint());
             return;
         }
+        if (org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec
+                .requireCompletedSynchronousWriteIfPresent(entry.authorizationReceipt(), entry.queryId(),
+                        entry.fragments())) {
+            writeJournal.acknowledgeSynchronousGeneratedWrite(entry.commitFingerprint());
+            return;
+        }
         ConnectorSession session = new MaterializationSession(table, entry.principal(), entry.tenantId());
         CatalogHandle catalog = catalogRegistry.getCatalog(event.catalogName());
         ConnectorMetadata metadata = catalog.getMetadata(session);

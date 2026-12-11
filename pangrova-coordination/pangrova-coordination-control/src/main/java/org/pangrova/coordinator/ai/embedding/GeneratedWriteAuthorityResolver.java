@@ -10,6 +10,7 @@ import org.pangrova.persistence.security.api.tenant.DeferredTenantAuthority;
 import org.pangrova.generation.codec.column.GeneratedColumnMetadataCodec;
 import org.pangrova.security.api.exception.AuthorizationDeniedException;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
+import org.pangrova.security.api.authorization.SynchronousGeneratedWrite;
 import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
@@ -126,7 +127,9 @@ final class GeneratedWriteAuthorityResolver {
                 request.table(), Set.of(), privilege, AuthorizedReadMode.NONE,
                 DeferredAuthorizationScope.PolicySnapshot.empty())));
         var scope = new DeferredAuthorizationScope(permissions,
-                Optional.of(new DeferredAuthorizationScope.DefinitionSnapshot(declaration, models)));
+                Optional.of(new DeferredAuthorizationScope.DefinitionSnapshot(declaration, models,
+                        request.synchronousWritePlan().map(plan -> new SynchronousGeneratedWrite(plan,
+                                Optional.empty())))));
         tenantAuthority.requireCurrent(connection, principal, tenant, scope,
                 request.internalMaterializationExecution()
                         ? org.pangrova.coordinator.query.security.AccessControlEnforcer

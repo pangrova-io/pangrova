@@ -52,6 +52,11 @@ final class NativeTaskWriteCompletion {
     void setWriteQualityGate(WriteQualityGate gate) { writeQualityGate = gate; }
 
     void collectWriteCommitMetadata(String queryId, TaskStatusReport report) {
+        collectWriteCommitMetadata(queryId, report, null);
+    }
+
+    void collectWriteCommitMetadata(String queryId, TaskStatusReport report,
+            org.pangrova.protocol.rest.task.SubmitTaskRequest expected) {
         if (writeCommitTracker == null) {
             return;
         }
@@ -62,6 +67,11 @@ final class NativeTaskWriteCompletion {
             return;
         }
         List<byte[]> fragments = writeResult.commitFragments();
+        if (writeCommitTracker.addSynchronousCommitFragment(queryId,
+                expected == null ? null : expected.taskRequest(), report,
+                fragments.isEmpty() ? writeResult.commitMetadata() : null)) {
+            return;
+        }
         if (!fragments.isEmpty()) {
             if (!writeCommitTracker.hasWriteContext(queryId)) {
                 LOG.debug("event=write_commit_metadata_skipped queryId={} taskId={} reason=no_write_context",
@@ -295,6 +305,10 @@ final class NativeTaskWriteCompletion {
     private void retireCommittedWrite(WriteCommitEntry entry) {
         if (!entry.authorizationReceipt().declaration().hasGeneratedColumns()) {
             writeCommitJournal.acknowledgeNoDeferredWork(entry.commitFingerprint());
+        } else if (org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec
+                .requireCompletedSynchronousWriteIfPresent(entry.authorizationReceipt(), entry.queryId(),
+                        entry.fragments())) {
+            writeCommitJournal.acknowledgeSynchronousGeneratedWrite(entry.commitFingerprint());
         }
         writeCommitTracker.removeWriteState(entry.queryId());
         writeCommitJournal.purge(entry.queryId());
@@ -317,6 +331,7 @@ final class NativeTaskWriteCompletion {
         }
         long baseSnapshotId = outputHandle.writeBaseSnapshotId().orElse(-1L);
         byte[] writeOutputBinding = writeState.writeOutputBinding();
+        var commitAuthority = writeState.commitAuthorizationReceipt();
         String fingerprint = WriteCommitFingerprint.compute(
                 new org.pangrova.persistence.query.api.commit.WriteCommitFingerprint.Intent(
                         queryId,
@@ -327,7 +342,7 @@ final class NativeTaskWriteCompletion {
                         baseSnapshotId,
                         writeOutputBinding,
                         writeState.session().getUser(),
-                        writeState.authorizationReceipt(), writeState.copyFile(),
+                        commitAuthority, writeState.copyFile(),
                         writeState.cdcSource()),
                 fragments);
         return new WriteCommitEntry(
@@ -341,7 +356,7 @@ final class NativeTaskWriteCompletion {
                 fingerprint,
                 tenantId,
                 writeState.session().getUser(),
-                writeState.authorizationReceipt(),
+                commitAuthority,
                 baseSnapshotId,
                 writeOutputBinding,
                 fingerprint,

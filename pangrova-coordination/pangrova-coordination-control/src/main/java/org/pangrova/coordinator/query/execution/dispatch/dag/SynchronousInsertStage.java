@@ -6,18 +6,12 @@ import org.pangrova.coordinator.query.execution.SynchronousInsertObservation;
 import org.pangrova.execution.stage.QueryExecutionScope;
 import org.pangrova.planner.analysis.CompiledStagePlan;
 import org.pangrova.planner.analysis.GeneratedSynchronousInsertProof;
-import org.pangrova.protocol.capability.BuiltInCapabilityCatalog;
-import org.pangrova.protocol.capability.CapabilityIdentities;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.execution.BoundExecutionPlan;
-import org.pangrova.protocol.type.VectorLogicalType;
-import org.pangrova.protocol.v2.CoveragePolicy;
-import org.pangrova.protocol.v2.FallbackPolicy;
 import org.pangrova.protocol.v2.OperatorBinding;
 import org.pangrova.protocol.v2.RetryClass;
 import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.v2.TaskRequest;
-import org.pangrova.security.api.authorization.DeferredAuthorizationScope.ModelSnapshot;
 
 import java.util.List;
 
@@ -56,36 +50,19 @@ final class SynchronousInsertStage {
                 || !proof.planSha256().equals(Sha256Digests.sha256Hex(bound.planBytes()))) {
             throw invalid("Synchronous generated INSERT stage differs from its original protected write input");
         }
-        for (var target : proof.targets()) {
+        for (var target : observation.definition().synchronousWrite().orElseThrow().plan().targets()) {
             var matches = bound.operatorBindings().stream()
                     .filter(binding -> binding.getPlanNodeId().equals(target.invocationId())).toList();
             if (matches.size() != 1) {
                 throw invalid("Synchronous generated INSERT requires its exact governed model binding");
             }
-            var model = observation.definition().models().stream()
-                    .filter(value -> value.logicalName().equals(target.logicalModelName())).findFirst().orElseThrow();
-            requireModel(target, model, matches.get(0));
+            var binding = matches.get(0);
+            SynchronousInsertObservation.requireModel(target, observation.definition(), binding);
+            if (!binding.getExecutionPolicy().getIdempotencyKey().equals(target.invocationId())) {
+                throw invalid("Synchronous generated INSERT requires its original model invocation key");
+            }
         }
         return new SynchronousInsertStage(proof, queryId, bound.operatorBindings());
-    }
-
-    private static void requireModel(GeneratedSynchronousInsertProof.Target target,
-            ModelSnapshot original, OperatorBinding binding) {
-        var model = binding.getModel();
-        var policy = binding.getExecutionPolicy();
-        if (!binding.hasModel() || !CapabilityIdentities.matches(binding.getCapability(),
-                BuiltInCapabilityCatalog.aiEmbeddingPlanRef())
-                || !model.getModel().getId().equals(target.logicalModelName())
-                || !model.getModel().getVersion().equals(original.deploymentVersion())
-                || !java.util.HexFormat.of().formatHex(model.getModel().getSignatureSha256().toByteArray())
-                        .equals(original.signature()) || model.getBindingContractSha256().size() != 32
-                || VectorLogicalType.requireDimension(model.getOutputType()) != target.vectorDimension()
-                || policy.getCoveragePolicy() != CoveragePolicy.COVERAGE_POLICY_REQUIRE_COMPLETE
-                || policy.getFallbackPolicy() != FallbackPolicy.FALLBACK_POLICY_FORBID
-                || policy.getRetryClass() != RetryClass.RETRY_CLASS_PROVIDER_IDEMPOTENCY_KEY
-                || !policy.getIdempotencyKey().equals(target.invocationId())) {
-            throw invalid("Synchronous generated INSERT model differs from its exact declared output");
-        }
     }
 
     /** Observes the actual write task before the normal issuance path; never establishes successful execution. */

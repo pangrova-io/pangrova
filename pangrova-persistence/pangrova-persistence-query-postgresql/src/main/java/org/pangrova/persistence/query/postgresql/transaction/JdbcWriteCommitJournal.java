@@ -235,6 +235,7 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
 
     @Override
     public WriteCommitState recordIntent(WriteCommitEntry entry) {
+        requireSynchronousWrite(entry);
         Objects.requireNonNull(entry, "entry must not be null");
         if (entry.state() != WriteCommitState.PENDING) {
             throw new IllegalArgumentException("Only PENDING write intents may be recorded");
@@ -723,6 +724,38 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
             }
         } catch (SQLException failure) {
             throw new JournalWriteException("Cannot read deferred work acknowledgement", failure,
+                    JournalAdmissionOutcome.ACCEPTED_UNESTABLISHED);
+        }
+    }
+
+    private static boolean requireSynchronousWrite(WriteCommitEntry entry) {
+        boolean synchronous = org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec
+                .requireCompletedSynchronousWriteIfPresent(entry.authorizationReceipt(), entry.queryId(),
+                        entry.fragments());
+        if (synchronous && (!"INSERT".equals(entry.writeMode()) || entry.copyFile() != null
+                || entry.cdcSource() != null)) {
+            throw new IllegalArgumentException("Synchronous generated write requires its original ordinary INSERT");
+        }
+        return synchronous;
+    }
+
+    @Override
+    public void acknowledgeSynchronousGeneratedWrite(String fingerprint) {
+        var entry = findByFingerprint(fingerprint).orElseThrow(() ->
+                new IllegalStateException("Synchronous acknowledgement needs its original committed intent"));
+        if (entry.state() != WriteCommitState.COMMITTED || !requireSynchronousWrite(entry)) {
+            throw new IllegalStateException("Synchronous acknowledgement needs a COMMITTED Native output proof");
+        }
+        try (var connection = dataSource.getConnection(); var statement = connection.prepareStatement(
+                "UPDATE write_commit_journal SET deferred_work_acknowledged=TRUE "
+                        + "WHERE commit_fingerprint=? AND state='COMMITTED' AND deferred_authorization_scope=?")) {
+            statement.setString(1, fingerprint);
+            statement.setBytes(2, entry.authorizationReceipt().authorizationScope());
+            if (statement.executeUpdate() != 1) {
+                throw new IllegalStateException("Synchronous write receipt changed before its acknowledgement");
+            }
+        } catch (SQLException failure) {
+            throw new JournalWriteException("Cannot acknowledge synchronous generated write", failure,
                     JournalAdmissionOutcome.ACCEPTED_UNESTABLISHED);
         }
     }

@@ -258,7 +258,7 @@ final class QuerySchedulingEngine {
                     qualifiedName);
             var deferredAuthority = resolveGeneratedWriteAuthority(
                     qualifiedName, metadata, tableHandle, connectorSession, dmlCtx.writeMode(), observation,
-                    session.internalMaterializationExecution());
+                    session.internalMaterializationExecution(), queryId);
             var reservation = writeCommitTracker.reserveWriteContext(queryId);
             if (!reservation.owner()) {
                 if (materialization.isPresent()) {
@@ -400,7 +400,7 @@ final class QuerySchedulingEngine {
             org.pangrova.connector.api.metadata.table.QualifiedTableName table,
             ConnectorMetadata metadata, ConnectorTableHandle handle,
             ConnectorSession session, String writeMode, WritePolicyObservation observation,
-            boolean internalMaterializationExecution) {
+            boolean internalMaterializationExecution, String queryId) {
         var currentMetadata = metadata.getTableMetadata(session, handle);
         var definitions = org.pangrova.generation.codec.column.GeneratedColumnMetadataCodec.decode(
                 currentMetadata.properties());
@@ -413,7 +413,8 @@ final class QuerySchedulingEngine {
         return WriteAuthorityAdmission.resolve(
                 new WriteAuthorityRequest(table, session, writeMode,
                         observation.reads(), observation.writePrivileges(), observation.declaration(),
-                        internalMaterializationExecution),
+                        internalMaterializationExecution,
+                        observation.synchronousInsert().map(proof -> proof.forExecution(queryId))),
                 definitions, writeAuthorityResolver);
     }
 
@@ -521,7 +522,8 @@ final class QuerySchedulingEngine {
                     if (state == null) {
                         throw new IllegalStateException("Synchronous INSERT lost its original write allocation");
                     }
-                    return SynchronousInsertObservation.fromReceipt(proof, state.authorizationReceipt());
+                    return SynchronousInsertObservation.fromReceipt(proof, session.queryId(),
+                            state.authorizationReceipt());
                 });
         return deps.dagEngine().start(session, dag, ctx.compiler(), deps.workerSelector(),
                 deps.dagDispatchTimeoutMs(), dagQueryContext, synchronousInsert,

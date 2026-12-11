@@ -35,6 +35,15 @@ public final class WriteAuthorityAdmission {
                                 definitions.toByteArray()))) {
             throw new AccessDeniedException("Write authority differs from the current table declaration");
         }
+        if (request.synchronousWritePlan().isPresent()) {
+            var observed = org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec
+                    .synchronousWrite(receipt).orElseThrow(() -> new AccessDeniedException(
+                            "Write authority lacks the original synchronous generated plan"));
+            if (!request.synchronousWritePlan().orElseThrow().equals(observed.plan())
+                    || observed.completion().isPresent()) {
+                throw new AccessDeniedException("Write authority differs from the original synchronous generated plan");
+            }
+        }
         return receipt;
     }
 }

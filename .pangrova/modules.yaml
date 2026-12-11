@@ -1223,7 +1223,7 @@ artifacts:
     moduleName: org.pangrova.persistence.query.memory
     packageRoots: [org.pangrova.persistence.query.memory]
     exports: [org.pangrova.persistence.query.memory]
-    allowedImports: [pangrova-execution-api, pangrova-common, pangrova-query, pangrova-persistence-query-api, pangrova-connector-api]
+    allowedImports: [pangrova-execution-api, pangrova-common, pangrova-query, pangrova-persistence-query-api, pangrova-connector-api, pangrova-security-codec]
     forbiddenImports: [pangrova-coordination-control, pangrova-worker, pangrova-server-coordinator, pangrova-metadata-catalog, pangrova-persistence-generation-postgresql, pangrova-persistence-table-postgresql, pangrova-persistence-table-memory]
     friendExports:
       pangrova-query: [org.pangrova.query.api]
