@@ -38,6 +38,11 @@ public interface PaimonServingCatalog {
 
     /** Metadata-only empty observation; the same host must revalidate it before planning the first write. */
     default Optional<Initial> initial(SourceTableKey key) { return Optional.empty(); }
+
+    /** Reopen only the already observed original empty declaration, never a first-write permission. */
+    default Optional<Initial> initialForRead(SourceTableKey key, Initial observed) {
+        return initial(key).filter(observed::equals);
+    }
     /** Look up only an existing active generation hold, never acquire a new owner or use the current head. */
     default Optional<PaimonRetainedPublication> retainedGenerationOutput(SourceTableKey key,
             RetainedGenerationOutput.Receipt receipt) {

@@ -633,7 +633,8 @@ public class PaimonIssuedWorkerIntegrationTest {
                 var endpoint = new OriginalCatalogEndpoint(db);
                 var ca = new TestTlsAuthority(scratch);
                 var control = new OrdinaryFileCustodyTestTransport(ca, registry, worker, uninstalledLance,
-                        Optional.of(reads))) {
+                        Optional.of(reads));
+                var emptyRead = PaimonOriginalEmptyReadFixture.capture(db, descriptor)) {
             for (int round = -1; round <= 6; round++) {
                 boolean emptyAppend = round == -1 || round == 6;
                 boolean delete = round == 2 || round == 3;
@@ -723,6 +724,7 @@ public class PaimonIssuedWorkerIntegrationTest {
                 }
                 var published = catalog.replay(owner, table);
                 assertThat(published.snapshot()).isEqualTo(merge ? 4L : round + 1L);
+                if (round == 0) emptyRead.verifyAfterFirstAppend();
                 publications.add(published);
                 catalog = discover(db).open(deployment);
                 assertThat(catalog.replay(owner, table)).isEqualTo(published);

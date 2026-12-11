@@ -63,6 +63,28 @@ final class JdbcPaimonCatalogSelection {
         return Optional.of(new PaimonServingCatalog.Initial(head.root(), head.revision(), head.seed(), catalog));
     }
 
+    Optional<PaimonServingCatalog.Initial> initialForRead(Connection c, SourceTableKey key,
+            SourceCatalogDeclaration catalog, PaimonServingCatalog.Initial observed) throws SQLException {
+        var id = tableId(c, key, SOURCE_BASE);
+        if (id.isEmpty() || !id.orElseThrow().equals(observed.root().tableUuid())) return Optional.empty();
+        var head = JdbcPaimonInitialSchemas.head(c, deployment, key.tenant(), id.orElseThrow(), false);
+        if (!head.root().equals(observed.root()) || !head.seed().equals(observed.seed())
+                || !catalog.equals(observed.declaration())) return Optional.empty();
+        if (head.snapshot() == 0) {
+            return head.revision().equals(observed.revision()) ? Optional.of(observed) : Optional.empty();
+        }
+        // The immutable accepted first SDK publication preserves the original
+        // snapshot-zero parent revision even after the live pointer has advanced.
+        // It does not grant another write, a new snapshot or an object owner.
+        var first = JdbcPaimonAcceptedRequests.requireSnapshot(c, head.root(), 1);
+        JdbcPaimonInitialSchemas.requireAcceptedSeed(c, first, head.seed());
+        var accepted = JdbcPaimonAcceptedRequests.accepted(c, first);
+        if (accepted.kind() != org.pangrova.protocol.catalog.enums.PaimonAcceptedRequestKind.APPEND
+                || accepted.original().parentSnapshot() != 0
+                || !accepted.original().parentRevision().equals(observed.revision())) return Optional.empty();
+        return Optional.of(observed);
+    }
+
     Optional<UUID> activeTable(Connection c, SourceTableKey key) throws SQLException {
         return tableId(c, key, SOURCES);
     }
