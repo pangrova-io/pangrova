@@ -199,6 +199,24 @@ public final class CatalogStorageRoutingContract {
         return mode;
     }
 
+    /** Canonical non-secret options for an ordinary file PUT, shared by Catalog and Worker. */
+    public static Map<String, String> ordinaryOssWriteOptions(Map<String, String> raw) {
+        requireOssRouting(raw);
+        var mode = ossAddressing(raw);
+        String algorithm = raw.get(OSS_PREFIX + "sse-type");
+        String key = raw.getOrDefault(OSS_PREFIX + "sse-kms-key-id", "");
+        if ("KMS".equals(algorithm)) {
+            requireLiteral(key, "sse-kms-key-id");
+            if (key.chars().anyMatch(c -> Character.isWhitespace(c) || Character.isISOControl(c))) {
+                throw new IllegalArgumentException("Invalid ordinary OSS KMS key identifier");
+            }
+        } else if (!"AES256".equals(algorithm) || !key.isEmpty()) {
+            throw new IllegalArgumentException("Ordinary OSS write requires the explicit original encryption policy");
+        }
+        return Map.of("path-style-access", Boolean.toString(mode.pathStyle()), StorageAddressingMode.OPTION,
+                mode.literal(), "sse-type", algorithm, "sse-kms-key-id", key);
+    }
+
     /** Decode both old and explicit-mode authorities; inconsistent fields fail closed. */
     public static StorageAddressingMode ossAddressing(OssExecutionSettings settings) {
         if (!settings.getUnknownFields().asMap().isEmpty()) {

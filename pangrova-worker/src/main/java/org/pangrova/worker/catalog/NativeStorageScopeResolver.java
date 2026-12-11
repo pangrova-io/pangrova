@@ -69,6 +69,29 @@ final class NativeStorageScopeResolver {
                 .setWarehouseUri(warehouse).setOss(oss).build();
     }
 
+    /** Only an authenticated original CREATE may project this scoped lease from its sealed catalog revision. */
+    static ObjectStoreExecutionBinding ordinaryOssWrite(CatalogExecutionBinding catalog, String tenant,
+            String datasetUri, Map<String, String> raw, Map<String, String> resolved) {
+        var options = CatalogStorageRoutingContract.ordinaryOssWriteOptions(raw);
+        CatalogStorageRoutingContract.validateResolved(catalog.getConnectorProvider(), raw, resolved);
+        if (!options.equals(CatalogStorageRoutingContract.ordinaryOssWriteOptions(resolved))) {
+            throw new IllegalArgumentException("Resolved OSS encryption differs from its sealed catalog");
+        }
+        var storage = createOssCandidate(catalog, tenant, resolved);
+        requireLocation(storage, datasetUri);
+        var oss = storage.getOss();
+        var route = org.pangrova.filesystem.api.object.ObjectLocation.forRoot(
+                org.pangrova.connector.api.metadata.AcceptedSourceSnapshot.REVISION_PROFILE,
+                org.pangrova.common.enums.StorageType.OSS, datasetUri, oss.getEndpoint(), oss.getRegion(),
+                Map.of(), options);
+        var mode = org.pangrova.protocol.v2.OrdinaryOssWritePolicy.ServerSideEncryption.valueOf(
+                options.get("sse-type"));
+        return storage.toBuilder().setOrdinaryOssWritePolicy(org.pangrova.protocol.v2.OrdinaryOssWritePolicy
+                .newBuilder().setServerSideEncryption(mode).setKmsKeyId(options.get("sse-kms-key-id"))
+                .setScopeSha256(com.google.protobuf.ByteString.copyFrom(
+                        java.util.HexFormat.of().parseHex(route.revisionScopeSha256())))).build();
+    }
+
     private static S3ExecutionSettings s3(Map<String, String> values) {
         String endpoint = required(values, "native.storage.s3.endpoint");
         URI uri = URI.create(endpoint);

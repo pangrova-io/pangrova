@@ -248,6 +248,20 @@ message ObjectStoreExecutionBinding {
   // may be selected; local storage has neither remote settings field.
   S3ExecutionSettings s3 = 4;
   OssExecutionSettings oss = 5;
+  // Worker-local only. Present solely on the exact issued ordinary OSS CREATE.
+  OrdinaryOssWritePolicy ordinary_oss_write_policy = 6;
+}
+
+// Projected from the immutable original Catalog revision, never a write grant.
+message OrdinaryOssWritePolicy {
+  enum ServerSideEncryption {
+    UNSPECIFIED = 0;
+    AES256 = 1;
+    KMS = 2;
+  }
+  ServerSideEncryption server_side_encryption = 1;
+  string kms_key_id = 2;
+  bytes scope_sha256 = 3;
 }
 
 message S3ExecutionSettings {

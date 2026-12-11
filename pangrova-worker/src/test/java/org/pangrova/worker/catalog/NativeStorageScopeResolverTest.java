@@ -77,14 +77,7 @@ class NativeStorageScopeResolverTest {
     }
 
     @Test void ossCandidateRetainsProviderIdentityAndCannotEnterUnqualifiedDispatch() throws Exception {
-        var properties = new HashMap<>(Map.of("warehouse", "oss://bucket/warehouse",
-                "native.storage.oss.endpoint", "https://oss-cn-hangzhou.aliyuncs.com",
-                "native.storage.oss.region", "cn-hangzhou",
-                "native.storage.oss.path-style-access", "false",
-                "native.storage.oss.tls-enabled", "true",
-                "native.storage.oss.access-key", "oss-access",
-                "native.storage.oss.secret-key", "oss-secret",
-                "native.storage.oss.security-token", "oss-token"));
+        var properties = ossProperties();
         var candidate = NativeStorageScopeResolver.createOssCandidate(CATALOG, "tenant-a", properties);
         var roundTrip = ObjectStoreExecutionBinding.parseFrom(candidate.toByteArray());
         assertEquals(candidate, roundTrip);
@@ -105,6 +98,40 @@ class NativeStorageScopeResolverTest {
         properties.remove("native.storage.oss.secret-key");
         assertThrows(IllegalArgumentException.class, () -> NativeStorageScopeResolver.createOssCandidate(
                 CATALOG, "tenant-a", properties));
+    }
+
+    private static HashMap<String, String> ossProperties() {
+        return new HashMap<>(Map.of("warehouse", "oss://bucket/warehouse",
+                "native.storage.oss.endpoint", "https://oss-cn-hangzhou.aliyuncs.com",
+                "native.storage.oss.region", "cn-hangzhou",
+                "native.storage.oss.path-style-access", "false",
+                "native.storage.oss.tls-enabled", "true",
+                "native.storage.oss.access-key", "oss-access",
+                "native.storage.oss.secret-key", "oss-secret",
+                "native.storage.oss.security-token", "oss-token"));
+    }
+
+    @Test void pinnedOriginalCreateUsesCatalogSseAndScopeOnTheWire() throws Exception {
+        var raw = ossProperties();
+        String dataset = "oss://bucket/warehouse/db/table";
+        for (String encryption : java.util.List.of("AES256", "KMS")) {
+            raw.put("native.storage.oss.sse-type", encryption);
+            String key = "KMS".equals(encryption) ? "tenant-key-42" : "";
+            if (!key.isEmpty()) raw.put("native.storage.oss.sse-kms-key-id", key);
+            var resolved = new HashMap<>(raw);
+            resolved.put("native.storage.oss.security-token", "fresh");
+            var storage = NativeStorageScopeResolver.ordinaryOssWrite(CATALOG, "tenant-a", dataset, raw, resolved);
+            var policy = ObjectStoreExecutionBinding.parseFrom(storage.toByteArray()).getOrdinaryOssWritePolicy();
+            assertEquals(encryption, policy.getServerSideEncryption().name());
+            assertEquals(key, policy.getKmsKeyId());
+            var original = org.pangrova.filesystem.api.object.ObjectLocation.forRoot(
+                    org.pangrova.connector.api.metadata.AcceptedSourceSnapshot.REVISION_PROFILE,
+                    org.pangrova.common.enums.StorageType.OSS, dataset, raw.get("native.storage.oss.endpoint"),
+                    "cn-hangzhou", Map.of(), Map.of("path-style-access", "false", "sse-type", encryption,
+                            "sse-kms-key-id", key));
+            assertEquals(original.revisionScopeSha256(),
+                    java.util.HexFormat.of().formatHex(policy.getScopeSha256().toByteArray()));
+        }
     }
 
     @Test void networkTaskCannotSupplyWorkerLocalSecrets() {

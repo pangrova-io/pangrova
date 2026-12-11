@@ -84,19 +84,10 @@ final class JdbcSourceNamespace {
         }
         var properties = declaration.properties();
         StorageObjectScope.object("oss", properties.get("warehouse"), datasetUri);
-        CatalogStorageRoutingContract.requireOssRouting(properties);
-        var mode = CatalogStorageRoutingContract.ossAddressing(properties);
-        var algorithm = literal(properties.get(NATIVE_OSS_PREFIX + "sse-type"));
-        var key = properties.getOrDefault(NATIVE_OSS_PREFIX + "sse-kms-key-id", "");
-        if (!java.util.Set.of("AES256", "KMS").contains(algorithm)
-                || ("KMS".equals(algorithm) && (key.isBlank() || !key.equals(literal(key))))
-                || ("AES256".equals(algorithm) && !key.isEmpty())) {
-            throw new SecurityException("Ordinary OSS data write requires the explicit immutable encryption policy");
-        }
+        var options = CatalogStorageRoutingContract.ordinaryOssWriteOptions(properties);
         return ObjectLocation.forRoot(AcceptedSourceSnapshot.REVISION_PROFILE, StorageType.OSS, datasetUri,
                 properties.get(NATIVE_OSS_PREFIX + "endpoint"), properties.get(NATIVE_OSS_PREFIX + "region"),
-                Map.of(), Map.of("path-style-access", Boolean.toString(mode.pathStyle()),
-                        StorageAddressingMode.OPTION, mode.literal(), "sse-type", algorithm, "sse-kms-key-id", key));
+                Map.of(), options);
     }
 
     static String externalRevisionScope(Connection connection, SourceCatalogDeployment deployment, String datasetUri)
