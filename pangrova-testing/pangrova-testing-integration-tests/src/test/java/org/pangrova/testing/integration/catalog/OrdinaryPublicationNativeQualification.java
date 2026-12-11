@@ -2,6 +2,16 @@ package org.pangrova.testing.integration.catalog;
 
 import com.sun.net.httpserver.HttpServer;
 import org.pangrova.common.json.JsonMapperFactory;
+import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.coordinator.metadata.OrdinaryPublicationStorage;
+import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
+import org.pangrova.protocol.catalog.LanceOrdinaryPublication;
+import org.pangrova.protocol.catalog.LanceOrdinaryFinalObjects;
+import org.pangrova.protocol.http.OrdinaryInitialCandidate;
+import org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider;
+import com.aliyun.sdk.service.oss2.credentials.StaticCredentialsProvider;
+import javax.net.ssl.SSLContext;
+import javax.sql.DataSource;
 import org.pangrova.coordination.api.membership.WorkerRegistrationIdentity;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.persistence.coordination.postgresql.membership.JdbcWorkerRegistry;
@@ -18,6 +28,7 @@ import org.pangrova.worker.catalog.WorkerCatalogRuntime;
 import org.pangrova.worker.dataset.OrdinaryPublicationControl;
 import org.pangrova.worker.dataset.NativeDatasetControlService;
 import org.pangrova.worker.jni.NativeRuntime;
+import org.pangrova.worker.write.NativeWriteExecutor;
 import org.pangrova.worker.resource.ResourceManager;
 import org.pangrova.worker.resource.spill.SpillManager;
 import org.pangrova.worker.resource.thread.ThreadBudgetTracker;
@@ -73,112 +84,186 @@ public final class OrdinaryPublicationNativeQualification {
                         WorkerExecutionIdentity.newBuilder().setAdmissionDomainId(process.ownershipDomainId())
                                 .setIncarnationId(process.incarnationId()).build());
                 var trust = TestHttpsEndpoint.trustContext(ca.root());
-                var physical = new org.pangrova.coordinator.metadata.OrdinaryPublicationStorage(
+                var physical = new OrdinaryPublicationStorage(
                         secret -> { throw new IllegalArgumentException("Unknown qualification secret"); },
-                        () -> new org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider(
-                                new com.aliyun.sdk.service.oss2.credentials.StaticCredentialsProvider("fixture", "fixture"), trust));
+                        () -> new OssObjectStoreAccessorProvider(
+                                new StaticCredentialsProvider("fixture", "fixture"), trust));
                 var original = LanceOrdinaryFileOwnerIntegrationTest.original(db, wire.endpoint(), worker,
                         OrdinaryPublicationNativeProducer::physicalFence, OrdinaryPublicationNativeProducer.inputPlan(),
                         192L * 1024 * 1024, physical);
                 var enrollment = new WorkerRegistrationIdentity(worker.id(), process.ownershipDomainId(), process.incarnationId());
                 try (var control = new OrdinaryFileCustodyTestTransport(ca, new JdbcWorkerRegistry(db), enrollment,
                         original.exchange()); var deployment = new Deployment(original.descriptor())) {
-                    var task = TaskRequest.parseFrom(original.task().task());
-                    var fragment = OrdinaryPublicationNativeProducer.run(nativeWorker, deployment.catalogs, control.reporter(), task);
-                    var prepared = LanceOrdinaryFileOwnerIntegrationTest.prepareOriginal(db, original, task, fragment, control);
-                    var proof = prepared.proof();
-                    for (var winner : proof.publication().winners()) {
-                        for (var receipt : List.of(winner.data(), winner.transaction())) {
-                            String path = "/bucket/" + receipt.revision().objectKey();
-                            var stored = wire.historicalObject(path, receipt.revision().versionId()).orElseThrow();
-                            assertThat(stored.bytes()).isEqualTo(receipt.revision().sizeBytes());
-                            assertThat(stored.sha256()).isEqualTo(receipt.sha256());
-                        }
-                    }
-                    assertThat(wire.requests().stream().filter(r -> r.method().equals("PUT"))).hasSize(2);
-                    wire.clearRequests();
-                    var candidateRef = new java.util.concurrent.atomic.AtomicReference<org.pangrova.protocol.http.OrdinaryInitialCandidate>();
+                    NativeRuntime.nativeRegisterWriter(deployment.writer);
                     var resources = new ResourceManager(nativeWorker.arbitrator(),
                             new ThreadBudgetTracker(4, 2, 1), new SpillManager());
-                    var memory = NativeRuntime.activeAllocationListener();
                     try (var manager = new TaskManager(new TaskManagerContext(control.reporter(), nativeWorker.executor(),
                             new MemoryRefs(resources, nativeWorker.nodePool(), null), nativeWorker.transports(),
                             java.util.concurrent.Executors.newSingleThreadExecutor()), worker.id(), 0.0,
-                            nativeWorker.admissionIncarnation(), TaskLifecycleMetrics.disabled());
-                            var publication = new OrdinaryPublicationControl(worker.id(), manager.workerExecutionIdentity().toProto(),
-                                    () -> URI.create("http://worker:8081/v1/native-dataset/control"),
-                                    control.reporter().ordinaryPublicationTransport().orElseThrow(), (request, envelope, local) -> {
-                                        var actual = OrdinaryPublicationControl.nativeCandidate(request, envelope, local);
-                                        assertThat(OrdinaryPublicationWire.requireCandidate(actual).getRows()).isEqualTo(fragment.getRowsWritten());
-                                        assertThat(actual.getManifest().isEmpty()).isFalse();
-                                        assertThat(actual.getTransaction().isEmpty()).isFalse();
-                                        candidateRef.set(actual);
-                                        var reads = wire.requests().stream().filter(r -> r.method().equals("GET")).toList();
-                                        for (var winner : proof.publication().winners()) {
-                                            for (var file : List.of(winner.data(), winner.transaction())) {
-                                                assertThat(reads).anyMatch(r -> r.path().equals("/bucket/" + file.revision().objectKey())
-                                                        && r.query().equals("versionId=" + file.revision().versionId()));
-                                            }
-                                        }
-                                        assertThat(wire.requests().stream().filter(r -> r.method().equals("PUT"))).isEmpty();
-                                        return actual;
-                                    }, memory)) {
+                            nativeWorker.admissionIncarnation(), TaskLifecycleMetrics.disabled())) {
                         manager.requireControlEpochHandshake();
-                        manager.observeControlEpoch(task.getAttempt().getControlEpoch());
-                        manager.verifyExecutionOwnerForControl(task.getAttempt().getQueryOrJobId(), task.getAttempt().getExecutionOwner());
-                        var service = new NativeDatasetControlService(manager, deployment.catalogs, memory, publication);
-                        var command = org.pangrova.protocol.v2.RuntimeCommand.newBuilder()
-                                .setProtocol(org.pangrova.protocol.descriptor.CanonicalProtocolIdentity.current())
-                                .setCommandType(org.pangrova.protocol.v2.RuntimeCommandType.RUNTIME_COMMAND_TYPE_PREPARE_DISTRIBUTED_WRITE)
-                                .setPayload(com.google.protobuf.Any.pack(prepared.request())).build();
-                        var response = org.pangrova.protocol.v2.RuntimeCommandResponse.parseFrom(
-                                service.execute(command.toByteString().newInput()));
-                        assertThat(response.getSuccess()).isTrue();
-                        var receipt = response.getPayload().unpack(PrepareDistributedWriteResult.class);
-                        assertThat(receipt.getSdkJoined()).isTrue();
-                        assertThat(receipt.getInvocationId()).isEqualTo(prepared.request().getInvocationId());
-                        assertThat(receipt.getOutcome()).isEqualTo(
-                                org.pangrova.protocol.v2.WritePreparationOutcome.WRITE_PREPARATION_OUTCOME_PREPARED);
+                        var cohort = new Cohort(db, wire, deployment, nativeWorker, manager, trust);
+                        var first = publish(cohort, original, control, OrdinaryPublicationNativeProducer.INITIAL_ROWS,
+                                Optional.empty());
+                        verifyRows(cohort, original, first, directory.resolve("first-accepted-oracle"), 2);
+
+                        // New original query/intent/attempt and independently enrolled control transport;
+                        // the original format/Catalog and Worker process remain the same.
+                        var append = LanceOrdinaryFileOwnerIntegrationTest.appendOriginal(db, original, first.accepted(),
+                                worker, OrdinaryPublicationNativeProducer.inputPlan(OrdinaryPublicationNativeProducer.APPENDED_ROWS),
+                                192L * 1024 * 1024, physical);
+                        assertThat(append.task().task()).isNotEqualTo(original.task().task());
+                        try (var nextCa = new TestTlsAuthority(directory);
+                                var appendControl = new OrdinaryFileCustodyTestTransport(nextCa,
+                                        new JdbcWorkerRegistry(db), enrollment, append.exchange())) {
+                            var second = publish(cohort, append, appendControl, OrdinaryPublicationNativeProducer.APPENDED_ROWS,
+                                    Optional.of(first));
+                            assertThat(second.accepted().version()).isEqualTo(2L);
+                            assertThat(second.members()).containsAll(first.members());
+                            verifyRows(cohort, append, second, directory.resolve("second-accepted-oracle"), 2);
+                            // Old immutable accepted membership is still reopenable after the later append.
+                            verifyRows(cohort, append, first, directory.resolve("historical-first-oracle"), 2);
+                        }
                     }
-                    var candidate = java.util.Objects.requireNonNull(candidateRef.get());
-                    var reservation = proof.publication().reservation();
-                    var sealed = original.catalog().preparedOrdinaryPublication(reservation).orElseThrow();
-                    assertThat(sealed.rows()).isEqualTo(fragment.getRowsWritten());
-                    assertThat(wire.requests().stream().filter(r -> r.method().equals("PUT"))).hasSize(2);
-                    var accepted = org.pangrova.connector.lance.OrdinaryPublicationAcceptanceProbe.acceptAndReopen(
-                            original.catalog(), original.output(), reservation, sealed, fragment.getRowsWritten());
-                    assertThat(accepted.version()).isEqualTo(1L);
-                    var finals = org.pangrova.protocol.catalog.LanceOrdinaryFinalObjects.Candidate.from(candidate)
-                            .outputs(proof.publication());
-                    for (var output : finals) {
-                        String objectPath = URI.create(reservation.base().datasetUri() + "/" + output.relativePath()).getPath();
-                        var observed = wire.currentObjects().stream().filter(value -> value.path().equals("/bucket" + objectPath))
-                                .findFirst().orElseThrow();
-                        var stored = wire.historicalObject(observed.path(), observed.version()).orElseThrow();
-                        assertThat(stored.bytes()).isEqualTo(output.bytes());
-                        assertThat(stored.sha256()).isEqualTo(output.sha256());
-                    }
-                    assertThat(accepted.manifestSha256()).containsExactly(candidate.getManifestSha256().toByteArray());
-                    assertThat(wire.requests().stream().filter(r -> r.method().equals("PUT"))).hasSize(2);
-                    try (var provider = new org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider(
-                            new com.aliyun.sdk.service.oss2.credentials.StaticCredentialsProvider("fixture", "fixture"), trust)) {
-                        var members = proof.publication().winners().stream()
-                                .map(org.pangrova.protocol.catalog.LanceOrdinaryPublication.Winner::data).toList();
-                        OrdinaryAcceptedReadQualification.verify(original.catalog(), accepted, members,
-                                original.location(), provider.accessor(original.location().profile()),
-                                directory.resolve("accepted-read-oracle"));
-                    }
-                    // Private SDK observation only; no new provider object or publication is issued.
-                    assertThat(wire.requests().stream().filter(r -> r.method().equals("PUT"))).hasSize(2);
                 }
             }
         }
+    }
+
+    private record Cohort(DataSource db, OssVersionedObjectFixture wire, Deployment deployment,
+            ActualNativeTaskFixture nativeWorker, TaskManager manager, SSLContext trust) {}
+
+    private record Accepted(AcceptedSourceSnapshot accepted, List<ExactReceipt> members, List<Integer> rows) {}
+
+    private static Accepted publish(Cohort cohort, LanceOrdinaryFileOwnerIntegrationTest.Original original,
+            OrdinaryFileCustodyTestTransport control, List<Integer> input, Optional<Accepted> base) throws Exception {
+        var wire = cohort.wire();
+        wire.clearRequests();
+        var task = TaskRequest.parseFrom(original.task().task());
+        var output = task.getExecutionOptions().getWrite().getOutputBinding().getLance();
+        assertThat(output.getExpectedReadVersion()).isEqualTo(base.map(value -> value.accepted().version()).orElse(0L));
+        var priorManifest = base.map(value -> original.catalog().acceptedExactClosure(value.accepted())
+                .orElseThrow().manifest());
+        var fragment = OrdinaryPublicationNativeProducer.run(cohort.nativeWorker(), cohort.deployment().catalogs,
+                control.reporter(), cohort.deployment().writer, task, input);
+        priorManifest.ifPresent(manifest -> assertExactRead(wire, manifest));
+        var prepared = LanceOrdinaryFileOwnerIntegrationTest.prepareOriginal(cohort.db(), original, task, fragment, control);
+        var proof = prepared.proof();
+        var publication = proof.publication();
+        assertThat(publication.appendedRows()).isEqualTo(input.size());
+        assertThat(publication.baseManifest()).isEqualTo(priorManifest);
+        for (var winner : publication.winners()) {
+            verifyStored(wire, winner.data());
+            verifyStored(wire, winner.transaction());
+        }
+        assertThat(puts(wire)).isEqualTo(2);
+        wire.clearRequests();
+        var candidate = prepare(cohort, control, prepared, task, publication);
+        var reservation = publication.reservation();
+        var sealed = original.catalog().preparedOrdinaryPublication(reservation).orElseThrow();
+        assertThat(sealed.rows()).isEqualTo(publication.rows());
+        assertThat(puts(wire)).isEqualTo(2);
+        var accepted = org.pangrova.connector.lance.OrdinaryPublicationAcceptanceProbe.acceptAndReopen(
+                original.catalog(), original.output(), reservation, sealed, fragment.getRowsWritten());
+        assertThat(accepted.version()).isEqualTo(output.getExpectedReadVersion() + 1);
+        for (var result : LanceOrdinaryFinalObjects.Candidate.from(candidate).outputs(publication)) {
+            String objectPath = URI.create(reservation.base().datasetUri() + "/" + result.relativePath()).getPath();
+            var observed = wire.currentObjects().stream().filter(value -> value.path().equals("/bucket" + objectPath))
+                    .findFirst().orElseThrow();
+            var stored = wire.historicalObject(observed.path(), observed.version()).orElseThrow();
+            assertThat(stored.bytes()).isEqualTo(result.bytes());
+            assertThat(stored.sha256()).isEqualTo(result.sha256());
+        }
+        assertThat(accepted.manifestSha256()).containsExactly(candidate.getManifestSha256().toByteArray());
+        assertThat(puts(wire)).isEqualTo(2);
+        var members = new java.util.ArrayList<ExactReceipt>();
+        var rows = new java.util.ArrayList<Integer>();
+        base.ifPresent(value -> {
+            members.addAll(value.members());
+            rows.addAll(value.rows());
+        });
+        members.addAll(publication.winners().stream().map(LanceOrdinaryPublication.Winner::data).toList());
+        rows.addAll(input);
+        assertThat(publication.rows()).isEqualTo(rows.size());
+        return new Accepted(accepted, List.copyOf(members), List.copyOf(rows));
+    }
+
+    private static OrdinaryInitialCandidate prepare(Cohort cohort, OrdinaryFileCustodyTestTransport control,
+            LanceOrdinaryFileOwnerIntegrationTest.Prepared prepared, TaskRequest task, LanceOrdinaryPublication original)
+            throws Exception {
+        var candidateRef = new java.util.concurrent.atomic.AtomicReference<OrdinaryInitialCandidate>();
+        var manager = cohort.manager();
+        var memory = NativeRuntime.activeAllocationListener();
+        try (var publication = new OrdinaryPublicationControl(prepared.request().getOrdinaryTargetWorkerId(),
+                manager.workerExecutionIdentity().toProto(),
+                () -> URI.create("http://worker:8081/v1/native-dataset/control"),
+                control.reporter().ordinaryPublicationTransport().orElseThrow(),
+                (request, envelope, local) -> {
+                    var actual = OrdinaryPublicationControl.nativeCandidate(request, envelope, local);
+                    assertThat(OrdinaryPublicationWire.requireCandidate(actual).getRows()).isEqualTo(original.rows());
+                    assertThat(actual.getManifest().isEmpty()).isFalse();
+                    assertThat(actual.getTransaction().isEmpty()).isFalse();
+                    candidateRef.set(actual);
+                    for (var winner : original.winners()) {
+                        assertExactRead(cohort.wire(), winner.data());
+                        assertExactRead(cohort.wire(), winner.transaction());
+                    }
+                    original.baseManifest().ifPresent(manifest -> assertExactRead(cohort.wire(), manifest));
+                    assertThat(puts(cohort.wire())).isZero();
+                    return actual;
+                }, memory)) {
+            manager.observeControlEpoch(task.getAttempt().getControlEpoch());
+            manager.verifyExecutionOwnerForControl(task.getAttempt().getQueryOrJobId(), task.getAttempt().getExecutionOwner());
+            var service = new NativeDatasetControlService(manager, cohort.deployment().catalogs, memory, publication);
+            var command = org.pangrova.protocol.v2.RuntimeCommand.newBuilder()
+                    .setProtocol(org.pangrova.protocol.descriptor.CanonicalProtocolIdentity.current())
+                    .setCommandType(org.pangrova.protocol.v2.RuntimeCommandType.RUNTIME_COMMAND_TYPE_PREPARE_DISTRIBUTED_WRITE)
+                    .setPayload(com.google.protobuf.Any.pack(prepared.request())).build();
+            var response = org.pangrova.protocol.v2.RuntimeCommandResponse.parseFrom(
+                    service.execute(command.toByteString().newInput()));
+            assertThat(response.getSuccess()).isTrue();
+            var receipt = response.getPayload().unpack(PrepareDistributedWriteResult.class);
+            assertThat(receipt.getSdkJoined()).isTrue();
+            assertThat(receipt.getInvocationId()).isEqualTo(prepared.request().getInvocationId());
+            assertThat(receipt.getOutcome()).isEqualTo(
+                    org.pangrova.protocol.v2.WritePreparationOutcome.WRITE_PREPARATION_OUTCOME_PREPARED);
+        }
+        return java.util.Objects.requireNonNull(candidateRef.get());
+    }
+
+    private static void verifyRows(Cohort cohort, LanceOrdinaryFileOwnerIntegrationTest.Original original,
+            Accepted accepted, Path directory, long expectedPuts) throws Exception {
+        try (var provider = new OssObjectStoreAccessorProvider(new StaticCredentialsProvider("fixture", "fixture"),
+                cohort.trust())) {
+            OrdinaryAcceptedReadQualification.verify(original.catalog(), accepted.accepted(), accepted.members(),
+                    original.location(), provider.accessor(original.location().profile()), directory, accepted.rows());
+        }
+        // Independent read is not a new provider object or publication.
+        assertThat(puts(cohort.wire())).isEqualTo(expectedPuts);
+    }
+
+    private static long puts(OssVersionedObjectFixture wire) {
+        return wire.requests().stream().filter(r -> r.method().equals("PUT")).count();
+    }
+
+    private static void verifyStored(OssVersionedObjectFixture wire, ExactReceipt receipt) {
+        var stored = wire.historicalObject("/bucket/" + receipt.revision().objectKey(),
+                receipt.revision().versionId()).orElseThrow();
+        assertThat(stored.bytes()).isEqualTo(receipt.revision().sizeBytes());
+        assertThat(stored.sha256()).isEqualTo(receipt.sha256());
+    }
+
+    private static void assertExactRead(OssVersionedObjectFixture wire, ExactReceipt receipt) {
+        assertThat(wire.requests()).anyMatch(request -> request.method().equals("GET")
+                && request.path().equals("/bucket/" + receipt.revision().objectKey())
+                && request.query().equals("versionId=" + receipt.revision().versionId()));
     }
 
     /** Trusted catalog deployment transport fixture; the Worker loads its actual registered connector and local lease. */
     private static final class Deployment implements AutoCloseable {
         private final HttpServer server;
         private final WorkerCatalogRuntime catalogs;
+        private final NativeWriteExecutor writer;
 
         Deployment(CatalogDescriptor descriptor) throws Exception {
             String token = UUID.randomUUID().toString();
@@ -205,11 +290,22 @@ public final class OrdinaryPublicationNativeQualification {
                 server.stop(0);
                 throw failure;
             }
+            try {
+                writer = new NativeWriteExecutor(catalogs);
+            } catch (RuntimeException | Error failure) {
+                try {
+                    catalogs.close();
+                } finally {
+                    server.stop(0);
+                }
+                throw failure;
+            }
         }
 
         @Override public void close() {
             try {
-                catalogs.close();
+                // Writer owns its original Catalog runtime exactly once for this Worker lifecycle.
+                writer.close();
             } finally {
                 server.stop(0);
             }

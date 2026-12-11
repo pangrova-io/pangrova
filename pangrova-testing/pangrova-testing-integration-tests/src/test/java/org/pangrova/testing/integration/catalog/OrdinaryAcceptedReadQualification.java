@@ -33,7 +33,7 @@ final class OrdinaryAcceptedReadQualification {
 
     static void verify(SourceExactClosureAuthority authority, AcceptedSourceSnapshot accepted,
             List<ExactReceipt> originalWinners, ObjectLocation location, ObjectStoreAccessor objects,
-            Path oracleDirectory) throws Exception {
+            Path oracleDirectory, List<Integer> expectedRows) throws Exception {
         // The original accepted publication owns this complete seal. A latest HEAD or local copy
         // cannot produce new membership or select a different generation.
         var originalClosure = authority.acceptedExactClosure(accepted).orElseThrow();
@@ -65,7 +65,7 @@ final class OrdinaryAcceptedReadQualification {
             AcceptedSourceSnapshot.requireRelativePath(path);
             copyExact(location, objects, file, root.resolve(path), 64 * MIB);
         }
-        assertThat(readOfficialRows(root, accepted.version())).containsExactlyInAnyOrder(17, 31, 89, 131);
+        assertThat(readOfficialRows(root, accepted.version())).containsExactlyInAnyOrderElementsOf(expectedRows);
     }
 
     private static void copyExact(ObjectLocation location, ObjectStoreAccessor objects, ExactReceipt receipt,
@@ -98,12 +98,12 @@ final class OrdinaryAcceptedReadQualification {
                         .setVersion(Math.toIntExact(version)).build());
                 var scan = sdk.newScan(new ScanOptions.Builder().columns(List.of("id")).batchSize(2).build());
                 var batches = scan.scanBatches()) {
-            assertThat(sdk.countRows()).isEqualTo(4);
             while (batches.loadNextBatch()) {
                 var batch = batches.getVectorSchemaRoot();
                 var values = (IntVector) batch.getVector("id");
                 for (int row = 0; row < batch.getRowCount(); row++) rows.add(values.get(row));
             }
+            assertThat(sdk.countRows()).isEqualTo(rows.size());
         }
         return rows;
     }
