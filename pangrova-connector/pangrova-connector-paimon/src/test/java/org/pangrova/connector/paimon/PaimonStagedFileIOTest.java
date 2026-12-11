@@ -25,6 +25,9 @@ import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
 import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
+import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
+import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonAcceptedRequest;
 import org.pangrova.protocol.catalog.PaimonCatalogProposal;
@@ -348,7 +351,7 @@ class PaimonStagedFileIOTest {
 
     private static void assertPartialOpenRetainsProvider(OriginalCompactionOwner authority,
             PaimonCompactionAuthority.Recorded recorded, ObjectLocation location, StorageType provider,
-            PaimonSharedObjectFileIOTest.Store store, PaimonCompactionGroupBudget groupBudget) {
+            PaimonSharedObjectFileIOTest.Store store, PaimonCompactionGroupBudget groupBudget) throws Exception {
         var closes = new java.util.concurrent.atomic.AtomicInteger();
         var partial = new PaimonRetainedCompactionPlanning.Opening();
         // A deliberately small, valid decoding budget stops ordinary schema
@@ -369,6 +372,50 @@ class PaimonStagedFileIOTest {
         assertThatThrownBy(partial::close).hasMessageContaining("provider retirement failed");
         assertThatThrownBy(partial::close).hasMessageContaining("provider retirement failed");
         assertThat(closes).hasValue(1);
+        assertFailedFileOpenKeepsOneOwner(authority, recorded, location, provider, groupBudget);
+    }
+
+    private static void assertFailedFileOpenKeepsOneOwner(OriginalCompactionOwner authority,
+            PaimonCompactionAuthority.Recorded recorded, ObjectLocation location, StorageType provider,
+            PaimonCompactionGroupBudget groupBudget) throws Exception {
+        var setup = new UnavailableProvider(provider, true);
+        var opening = new PaimonRetainedCompactionPlanning.Opening();
+        var schemaBudget = PaimonManifestClosure.Budget.maximum();
+        assertThatThrownBy(() -> opening.open(authority, recorded, location, () -> setup,
+                groupBudget, schemaBudget, () -> {})).isSameAs(setup.unavailable);
+        assertThat(setup.closeCalls).isZero(); // FileIO never received ownership.
+        assertThatThrownBy(opening::close).isSameAs(setup.closePending);
+        opening.close();
+        opening.close();
+        assertThat(setup.closeCalls).isEqualTo(2); // Retry only the unconfirmed close.
+        var coordinatorSetup = new UnavailableProvider(provider, false);
+        assertThatThrownBy(() -> PaimonRetainedCompactionPlanning.open(authority, recorded, location,
+                () -> coordinatorSetup, groupBudget, schemaBudget, () -> {})).isSameAs(coordinatorSetup.unavailable);
+        assertThat(coordinatorSetup.closeCalls).isOne();
+        var ordinary = new UnavailableProvider(provider, true);
+        assertThatThrownBy(() -> PaimonCatalogAppendSession.openAccepted(recorded.admission().source(),
+                authority.members.iterator(), location, () -> ordinary)).isSameAs(ordinary.unavailable);
+        assertThat(ordinary.unavailable.getSuppressed()).containsExactly(ordinary.closePending);
+        assertThat(ordinary.closeCalls).isOne();
+    }
+
+    private static final class UnavailableProvider implements ObjectStoreAccessorProvider {
+        private final StorageType provider;
+        private final boolean retryClose;
+        private final IllegalStateException unavailable = new IllegalStateException("SDK storage setup is unavailable");
+        private final IllegalStateException closePending = new IllegalStateException("Storage owner close pending");
+        private int closeCalls;
+
+        UnavailableProvider(StorageType provider, boolean retryClose) {
+            this.provider = provider;
+            this.retryClose = retryClose;
+        }
+
+        @Override public StorageType storageType() { return provider; }
+        @Override public ObjectStoreAccessor accessor(StorageProfile ignored) { throw unavailable; }
+        @Override public void close() {
+            if (++closeCalls == 1 && retryClose) throw closePending;
+        }
     }
 
     private static List<Long> readAcceptedRows(PaimonAcceptedRequest request,

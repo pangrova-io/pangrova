@@ -364,33 +364,36 @@ public final class PaimonCatalogAppendSession {
                 () -> retained(accepted.accepted().root().scope(), location, checkpointed(members, checkpoint)));
     }
 
-    /** Only the durable original COMPACT ordinal cursor guarantees canonical ordering. */
+    /**
+     * Only the durable original COMPACT ordinal cursor guarantees canonical ordering.
+     * Its explicit opening retains the provider until the accepted FileIO is successfully constructed.
+     */
     static AcceptedInput openOriginalCompact(PaimonAcceptedRequest accepted,
             Iterator<CatalogObjectMembership.Receipt> originalOrdinals,
-            ObjectLocation location, Supplier<ObjectStoreAccessorProvider> stores, Runnable checkpoint)
-            throws IOException {
-        return openOriginalCompact(accepted, originalOrdinals, location, stores, ignored -> {}, checkpoint);
-    }
-
-    static AcceptedInput openOriginalCompact(PaimonAcceptedRequest accepted,
-            Iterator<CatalogObjectMembership.Receipt> originalOrdinals,
-            ObjectLocation location, Supplier<ObjectStoreAccessorProvider> stores, LongConsumer reserveRead,
+            ObjectLocation location, Supplier<ObjectStoreAccessorProvider> openingOwner, LongConsumer reserveRead,
             Runnable checkpoint) throws IOException {
         var proof = accepted.accepted();
-        return openAccepted(accepted, location, stores, reserveRead, checkpoint,
+        return openAccepted(accepted, location, reserveRead, checkpoint,
                 () -> PaimonRetainedObjects.captureOrdered(proof.root().scope(), proof.memberCount(),
-                        proof.membershipSha256(), location, checkpointed(originalOrdinals, checkpoint)));
+                        proof.membershipSha256(), location, checkpointed(originalOrdinals, checkpoint)),
+                factory -> factory.create(Objects.requireNonNull(openingOwner.get())));
     }
 
     private static AcceptedInput openAccepted(PaimonAcceptedRequest accepted, ObjectLocation location,
             Supplier<ObjectStoreAccessorProvider> stores, Runnable checkpoint,
             Supplier<PaimonRetainedObjects> capture) throws IOException {
-        return openAccepted(accepted, location, stores, ignored -> {}, checkpoint, capture);
+        return openAccepted(accepted, location, ignored -> {}, checkpoint, capture,
+                factory -> owned(stores, factory));
+    }
+
+    @FunctionalInterface
+    private interface AcceptedFileOpen {
+        PaimonSharedObjectFileIO open(Open factory) throws IOException;
     }
 
     private static AcceptedInput openAccepted(PaimonAcceptedRequest accepted, ObjectLocation location,
-            Supplier<ObjectStoreAccessorProvider> stores, LongConsumer reserveRead, Runnable checkpoint,
-            Supplier<PaimonRetainedObjects> capture) throws IOException {
+            LongConsumer reserveRead, Runnable checkpoint, Supplier<PaimonRetainedObjects> capture,
+            AcceptedFileOpen input) throws IOException {
         checkpoint.run();
         var proof = accepted.accepted();
         var root = proof.root();
@@ -399,7 +402,7 @@ public final class PaimonCatalogAppendSession {
         var loader = PaimonOriginalAppendParent.from(head, root, root.schemaFingerprint(), Optional.of(accepted));
         var inventory = capture.get();
         checkpoint.run();
-        var io = owned(stores, owner -> PaimonSharedObjectFileIO.published(root.scope().tableRoot(), location,
+        var io = input.open(owner -> PaimonSharedObjectFileIO.published(root.scope().tableRoot(), location,
                 owner, inventory, loader, reserveRead, checkpoint));
         return new AcceptedInput(head, loader, io);
     }
