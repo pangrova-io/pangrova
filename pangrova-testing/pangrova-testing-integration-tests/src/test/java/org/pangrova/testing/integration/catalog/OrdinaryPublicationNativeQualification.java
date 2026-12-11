@@ -160,6 +160,16 @@ public final class OrdinaryPublicationNativeQualification {
                     }
                     assertThat(accepted.manifestSha256()).containsExactly(candidate.getManifestSha256().toByteArray());
                     assertThat(wire.requests().stream().filter(r -> r.method().equals("PUT"))).hasSize(2);
+                    try (var provider = new org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider(
+                            new com.aliyun.sdk.service.oss2.credentials.StaticCredentialsProvider("fixture", "fixture"), trust)) {
+                        var members = proof.publication().winners().stream()
+                                .map(org.pangrova.protocol.catalog.LanceOrdinaryPublication.Winner::data).toList();
+                        OrdinaryAcceptedReadQualification.verify(original.catalog(), accepted, members,
+                                original.location(), provider.accessor(original.location().profile()),
+                                directory.resolve("accepted-read-oracle"));
+                    }
+                    // Private SDK observation only; no new provider object or publication is issued.
+                    assertThat(wire.requests().stream().filter(r -> r.method().equals("PUT"))).hasSize(2);
                 }
             }
         }
