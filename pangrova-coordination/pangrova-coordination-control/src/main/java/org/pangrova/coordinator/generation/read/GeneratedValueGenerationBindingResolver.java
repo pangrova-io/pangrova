@@ -1,5 +1,9 @@
 package org.pangrova.coordinator.generation.read;
 
+import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.generation.codec.column.GeneratedColumnMetadataCodec;
+
 import org.pangrova.generation.publication.enums.GenerationSourceCoverage;
 import org.pangrova.generation.publication.read.PublishedGenerationBindingResolver;
 import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
@@ -65,27 +69,42 @@ public final class GeneratedValueGenerationBindingResolver {
         var reference = metadataStore.findGeneration(requireText(tenantId, "tenantId"),
                 sourceId, targetColumn, sourceSnapshot).orElse(null);
         return reference == null ? Optional.empty() : resolve(reference, tenantId, sourceId, targetColumn,
-                sourceSnapshot, splits, Optional.empty(), null, null);
+                sourceSnapshot, splits, Optional.empty(), null, null, Optional.empty());
     }
 
     /** Actual query read route: exact selected physical source and its live durable execution reference. */
     public Optional<ResolvedRead> resolveRetainedTemplate(String tenantId, String sourceId, String targetColumn,
             String sourceSnapshot, List<DataSplit> splits,
             org.pangrova.connector.api.metadata.table.ConnectorReadSelection selected, String executionId) {
+        if (splits.isEmpty() || !splits.get(0).hasCatalog()) {
+            throw new IllegalStateException("Generated retained read has no exact source catalog deployment");
+        }
+        var actual = selected.declaration().requireExactDeclaration();
+        var table = new QualifiedTableName(splits.get(0).getCatalog().getCatalogName(),
+                actual.table().schema(), actual.table().table());
+        var definitions = GeneratedColumnMetadataCodec.decode(actual.properties());
+        var declaration = WriteDeclarationSnapshot.capture(table, actual, definitions.toByteArray(),
+                definitions.getDefinitionsCount() != 0);
         return resolveRetainedTemplate(tenantId, sourceId, targetColumn, sourceSnapshot, splits, () -> {
             var physicalOwner = selected.physicalOwner().orElseThrow(() ->
                     new IllegalStateException("Generated read has no selected physical source owner"));
             return new NativeSourceIdentity(
                     selected.sourceIdentity(), physicalOwner.identity());
-        }, executionId);
+        }, executionId, declaration);
     }
 
     /** A format's extra proof is observed only for an existing immutable generated publication. */
     Optional<ResolvedRead> resolveRetainedTemplate(String tenantId, String sourceId, String targetColumn,
             String sourceSnapshot, List<DataSplit> splits,
-            Supplier<NativeSourceIdentity> sourceEvidence, String executionId) {
-        var reference = metadataStore.findGeneration(requireText(tenantId, "tenantId"),
-                sourceId, targetColumn, sourceSnapshot).orElse(null);
+            Supplier<NativeSourceIdentity> sourceEvidence, String executionId, WriteDeclarationSnapshot declaration) {
+        var table = declaration.table();
+        if (!declaration.hasGeneratedColumns() || !table.toString().equals(sourceId)) {
+            throw new IllegalStateException("Generated read differs from its exact selected declaration");
+        }
+        var requested = new GeneratedValueBuildMetadataStore.Declaration(table.catalog(), table.schema(), table.table(),
+                declaration.schemaSha256(), declaration.generatedColumnsSha256());
+        var reference = metadataStore.findGenerationForDeclaration(requireText(tenantId, "tenantId"),
+                sourceId, targetColumn, sourceSnapshot, requested).orElse(null);
         if (reference == null) return Optional.empty();
         if (splits.isEmpty() || splits.stream().anyMatch(split -> !split.hasCatalog())) {
             throw new IllegalStateException("Generated retained read has no exact source catalog deployment");
@@ -98,13 +117,13 @@ public final class GeneratedValueGenerationBindingResolver {
                 sourceId, sourceSnapshot, sourceEvidence.get());
         String deploymentSha256 = org.pangrova.common.crypto.Sha256Digests.sha256Hex(catalog.toByteArray());
         return resolve(reference, tenantId, sourceId, targetColumn, sourceSnapshot, splits, Optional.of(expected),
-                deploymentSha256, executionId);
+                deploymentSha256, executionId, Optional.of(declaration));
     }
 
     private Optional<ResolvedRead> resolve(GeneratedValueGenerationReference reference,
             String tenantId, String sourceId, String targetColumn, String sourceSnapshot, List<DataSplit> splits,
             Optional<org.pangrova.generation.api.dependency.GenerationDependencySet> expected,
-            String deploymentSha256, String executionId) {
+            String deploymentSha256, String executionId, Optional<WriteDeclarationSnapshot> declaration) {
         if (!reference.tenantId().equals(tenantId) || !reference.sourceId().equals(sourceId)
                 || !reference.sourceSnapshot().equals(sourceSnapshot)
                 || !reference.targetColumn().equalsIgnoreCase(targetColumn)) {
@@ -123,6 +142,11 @@ public final class GeneratedValueGenerationBindingResolver {
                         "Published generated values do not exactly cover the query source objects"));
         if (resolved.rowCount() <= 0 || resolved.totalBytes() <= 0) {
             throw new IllegalStateException("Generated publication has invalid source-row resource totals");
+        }
+        if (declaration.isPresent()
+                && resolved.definitionSnapshot().filter(definition ->
+                        definition.declaration().equals(declaration.orElseThrow())).isEmpty()) {
+            throw new IllegalStateException("Generated query definition differs from the exact published declaration");
         }
         if (expected.isPresent()) {
             var manifest = buildStore.findPublishedGeneration(reference.tenantId(), reference.artifactId(),

@@ -229,7 +229,7 @@ class GeneratedValueReadResolverIntegrationTest {
         try (var connection = dataSource.getConnection(); var statement = connection.prepareStatement("""
                 SELECT COALESCE(SUM(calls), 0) FROM public.pg_stat_statements
                 WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
-                  AND query LIKE 'SELECT tenant_id,artifact_id,generation,source_id,source_snapshot,target_column%'
+                  AND query LIKE 'WITH scoped AS%'
                   AND query LIKE '%FROM generated_value_generation_manifests%'
                 """); var rows = statement.executeQuery()) {
             assertThat(rows.next()).isTrue();
@@ -272,6 +272,13 @@ class GeneratedValueReadResolverIntegrationTest {
                     findGeneration(String tenant, String source, String target, String snapshot) {
                 lookups.incrementAndGet();
                 return store.findGeneration(tenant, source, target, snapshot);
+            }
+
+            @Override
+            public java.util.Optional<GeneratedValueGenerationReference> findGenerationForDeclaration(
+                    String tenant, String source, String target, String snapshot, Declaration declaration) {
+                lookups.incrementAndGet();
+                return store.findGenerationForDeclaration(tenant, source, target, snapshot, declaration);
             }
         };
         var resolver = new GeneratedValueReadResolver(ModelAuthorityFixtures.artifacts().builds(dataSource), measured);

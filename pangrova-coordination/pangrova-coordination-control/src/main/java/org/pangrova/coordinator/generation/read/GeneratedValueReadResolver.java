@@ -130,18 +130,15 @@ public final class GeneratedValueReadResolver {
         // A synchronous target is a physically stored value from its own table commit.
         // Only the explicitly deferred definitions may consult the separate generation publication.
         if (deferred.isEmpty()) return;
-        source.captureGeneratedDeclaration();
+        var declaration = source.captureGeneratedDeclaration();
         for (var definition : deferred) {
             if (!site.usesColumn(definition.getTargetColumn())) continue;
             String node = actor.queryId() + ":generated-read:" + ordinal + ":" + definition.getTargetColumn();
             var publication = new PublicationRead(source.table, definition.getTargetColumn(), source.snapshot);
-            var template = publications.computeIfAbsent(publication, key -> {
-                var resolved = artifacts.resolveRetainedTemplate(actor.tenantId(), key.table().toString(),
-                        key.column(), key.snapshot(), source.splits, () -> sourceProof(actor, source),
-                        actor.queryId());
-                resolved.ifPresent(source::requirePublishedDeclaration);
-                return resolved;
-            });
+            var template = publications.computeIfAbsent(publication, key ->
+                    artifacts.resolveRetainedTemplate(actor.tenantId(), key.table().toString(),
+                            key.column(), key.snapshot(), source.splits, () -> sourceProof(actor, source),
+                            actor.queryId(), declaration));
             template.ifPresent(resolved -> overlays.add(new GeneratedValuesOverlayPlanBinder.ReadOverlay(
                     ordinal, site.read().getNamedTable().getNamesList(),
                     definition.getTargetColumn(), resolved.bind(node))));
@@ -196,20 +193,12 @@ public final class GeneratedValueReadResolver {
             this.schema = NativeDatasetSchemaCompiler.compile(declaration.typedColumns()).schema();
         }
 
-        private void captureGeneratedDeclaration() {
+        private WriteDeclarationSnapshot captureGeneratedDeclaration() {
             if (digest == null) {
                 parseSnapshot(snapshot);
                 digest = WriteDeclarationSnapshot.capture(table, declaration, definitions.toByteArray(), true);
             }
-        }
-
-        private void requirePublishedDeclaration(ResolvedRead resolved) {
-            var published = resolved.definitionSnapshot().orElseThrow(() ->
-                    new IllegalStateException("Generated query publication has no declared generated definition"));
-            if (!published.declaration().equals(digest)) {
-                throw new IllegalStateException(
-                        "Generated query definition differs from the exact published declaration");
-            }
+            return digest;
         }
     }
 
