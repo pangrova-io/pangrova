@@ -4,6 +4,7 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
+import org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
 import org.pangrova.protocol.catalog.CompactionStageLocator;
@@ -45,15 +46,19 @@ public final class PaimonStageControlClient implements AutoCloseable {
     /** The unresolved exact catalog has already passed the role's tenant/deployment/installed-capability checks. */
     public PaimonCompactionAuthority.WorkerAccess access(SourceCatalogDeclaration declaration) {
         Objects.requireNonNull(declaration);
-        return request -> new RemoteStage(declaration, request);
+        var host = ConnectorServiceLease.captureHostContext();
+        return request -> host.call(() -> new RemoteStage(declaration, request, host));
     }
 
     private final class RemoteStage implements PaimonCompactionAuthority.StageReservations {
         private final CompactionStageCodec.Work work;
         private final CompactionStageLocator ref;
         private final PaimonCompactionAuthority.Recorded original;
+        private final ConnectorServiceLease.HostContext host;
 
-        private RemoteStage(SourceCatalogDeclaration declaration, TaskRequest request) {
+        private RemoteStage(SourceCatalogDeclaration declaration, TaskRequest request,
+                ConnectorServiceLease.HostContext host) {
+            this.host = host;
             work = CompactionStageCodec.decodeTask(request);
             ref = CompactionStageLocator.of(request);
             original = exchange(PaimonStageOperation.OPEN, null, PaimonStageExchange.Source.class)
@@ -95,8 +100,10 @@ public final class PaimonStageControlClient implements AutoCloseable {
             if (!exchange(operation, input, Boolean.class)) throw new IllegalStateException("Stage operation rejected");
         }
         private <T> T exchange(PaimonStageOperation op, Object input, Class<T> type) {
-            var call = new PaimonStageMessages.Call(ref, op, CompactionStageFrames.value(input));
-            return channel.exchange(PaimonStageExchange.PATH, call, type);
+            return host.call(() -> {
+                var call = new PaimonStageMessages.Call(ref, op, CompactionStageFrames.value(input));
+                return channel.exchange(PaimonStageExchange.PATH, call, type);
+            });
         }
     }
 }

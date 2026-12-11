@@ -3,6 +3,7 @@ package org.pangrova.worker.catalog;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
+import org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CompactionStageFrames;
 import org.pangrova.protocol.catalog.CompactionStageLocator;
@@ -31,20 +32,24 @@ public final class IcebergStageControlClient {
     /** Opens only the already qualified original catalog, never inferring storage grants from the reply. */
     public IcebergCompactionAdmission.WorkerAccess access(SourceCatalogDeclaration declaration) {
         Objects.requireNonNull(declaration);
-        return original -> {
+        var host = ConnectorServiceLease.captureHostContext();
+        return original -> host.call(() -> {
             original.requireDeployment(declaration);
-            var session = new RemoteObjects(original.locator());
+            var session = new RemoteObjects(original.locator(), host);
             var source = session.call(Operation.OPEN, null, IcebergStageExchange.Source.class);
             return new IcebergCompactionAdmission.StageSource(source.original(), declaration, original,
-                    source.metadata(), session::requireActive, group -> session.open(source.metadata(), group));
-        };
+                    source.metadata(), session::requireActive,
+                    group -> host.call(() -> session.open(source.metadata(), group)));
+        });
     }
 
     private final class RemoteObjects implements MaintenanceStageObjectAuthority.Session {
         private final CompactionStageLocator original;
+        private final ConnectorServiceLease.HostContext host;
 
-        private RemoteObjects(CompactionStageLocator original) {
+        private RemoteObjects(CompactionStageLocator original, ConnectorServiceLease.HostContext host) {
             this.original = original;
+            this.host = host;
         }
 
         private IcebergCompactionAdmission.StageObjects open(CatalogObjectMembership.Receipt metadata,
@@ -107,8 +112,8 @@ public final class IcebergStageControlClient {
         }
 
         private <T> T call(Operation op, Object value, Class<T> type) {
-            return channel.exchange(IcebergStageExchange.PATH,
-                    new IcebergStageExchange.Call(original, op, CompactionStageFrames.value(value)), type);
+            return host.call(() -> channel.exchange(IcebergStageExchange.PATH,
+                    new IcebergStageExchange.Call(original, op, CompactionStageFrames.value(value)), type));
         }
     }
 }

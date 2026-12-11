@@ -163,16 +163,38 @@ class PaimonCompactionDeploymentFactoryTest {
     private static void verifyControlRoundTrip(CoordinatorCompactionDeployment deployment,
             PaimonWorkerStageOperations operations, OriginalWire original, int port,
             String peerCredential, Path trustRoot) throws Exception {
+        List<Thread> workers;
         try (var transport = deployment.stageControl().start(services(operations));
                 var client = new PaimonStageControlClient(URI.create("https://localhost:" + port),
                         peerCredential, 1, PemTlsTrust.context(trustRoot))) {
             assertThat(transport).isInstanceOf(CompactionStageControlTransport.class);
             assertThat(((CompactionStageControlTransport) transport).address().getPort()).isEqualTo(port);
-            var stage = client.access(original.declaration()).openIssuedStage(original.request());
-            assertThat(stage.recorded()).isEqualTo(original.recorded());
-            stage.requireActive();
+            var before = Thread.getAllStackTraces().keySet();
+            var thread = Thread.currentThread();
+            var host = thread.getContextClassLoader();
+            var access = client.access(original.declaration());
+            // A distinct caller models entry from the independently installed format's SDK.
+            // Use the actual registered HTTPS role/channel, not a mocked exchange.
+            var sdk = new ClassLoader(host) {};
+            try {
+                thread.setContextClassLoader(sdk);
+                var stage = access.openIssuedStage(original.request());
+                assertThat(thread.getContextClassLoader()).isSameAs(sdk);
+                assertThat(stage.recorded()).isEqualTo(original.recorded());
+                stage.requireActive();
+                assertThat(thread.getContextClassLoader()).isSameAs(sdk);
+            } finally {
+                thread.setContextClassLoader(host);
+            }
             assertThat(original.checkpoints()).hasValue(2);
+            workers = Thread.getAllStackTraces().keySet().stream()
+                    .filter(worker -> !before.contains(worker))
+                    .filter(worker -> worker.getName().startsWith("compaction-stage-control-http-client-"))
+                    .toList();
+            assertThat(workers).isNotEmpty().allSatisfy(worker ->
+                    assertThat(worker.getContextClassLoader()).isSameAs(host));
         }
+        assertThat(workers).allSatisfy(worker -> assertThat(worker.isAlive()).isFalse());
     }
 
     @Test
