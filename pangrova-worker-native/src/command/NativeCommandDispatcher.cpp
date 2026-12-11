@@ -29,6 +29,7 @@
 #include "lance/NativeScalarIndexControl.h"
 #include "lance/NativeOfficialIndexControl.h"
 #include "lance/NativeRealtimeEventControl.h"
+#include "lance/NativeRealtimeHistoryControl.h"
 #include "command/flight/FlightServerRegistry.h"
 #include "command/resource/NativeResourceDrainControl.h"
 #include "command/resource/NativeCreationControl.h"
@@ -1127,6 +1128,13 @@ std::vector<uint8_t> dispatchParsedCommand(const proto::RuntimeCommand& cmd,
       resp = cmd.command_type() == proto::RUNTIME_COMMAND_TYPE_PREPARE_REALTIME_EVENT_INITIALIZATION
           ? NativeRealtimeEventControl::prepareInitialization(cmd, globalVeloxMemoryGovernor())
           : NativeRealtimeEventControl::observeInitialization(cmd);
+      break;
+    case proto::RUNTIME_COMMAND_TYPE_LANCE_REALTIME_HISTORY_OBSERVE:
+      if (executor_handle != 0) {
+        resp = errorResponse("Retained event history is not a generic task executor command");
+        break;
+      }
+      resp = NativeRealtimeHistoryControl::observe(cmd);
       break;
     case proto::RUNTIME_COMMAND_TYPE_REALTIME_EVENT_STORE_OBSERVE:
     case proto::RUNTIME_COMMAND_TYPE_REALTIME_EVENT_PUBLISH:

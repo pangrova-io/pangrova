@@ -4,6 +4,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <type_traits>
 #include <variant>
 
 #include "engine/resource/FileContentIdentity.h"
@@ -20,7 +21,8 @@ struct SelectedLanceReadUnit final {
   using Partition = protocol::v2::ScanPartitionDetail;
   using Scalar = protocol::v2::LanceScalarIndexReadSelection;
   using Official = protocol::v2::LanceOfficialIndexReadSelection;
-  using Selection = std::variant<Partition, Scalar, Official>;
+  using History = protocol::v2::LanceRealtimeHistoryReadSelection;
+  using Selection = std::variant<Partition, Scalar, Official, History>;
 
   const Selection selection;
   const std::shared_ptr<const protocol::v2::ObjectStoreExecutionBinding> storage;
@@ -29,19 +31,16 @@ struct SelectedLanceReadUnit final {
   bool isScalar() const noexcept { return std::holds_alternative<Scalar>(selection); }
   bool isOfficial() const noexcept { return std::holds_alternative<Official>(selection); }
   bool isIndexedRead() const noexcept { return isScalar() || isOfficial(); }
-  bool hasOriginalReceipts() const {
-    return std::visit([](const auto& value) {
-      return value.has_accepted_snapshot() && value.has_exact_read_receipts();
-    }, selection);
-  }
-  const protocol::v2::AcceptedSourceSnapshotRef& accepted() const {
-    return std::visit([](const auto& value) -> const protocol::v2::AcceptedSourceSnapshotRef& {
-      return value.accepted_snapshot();
-    }, selection);
-  }
+  bool isRetainedHistory() const noexcept { return std::holds_alternative<History>(selection); }
+  bool hasOriginalReceipts() const { return originalReceipts(selection); }
+  const protocol::v2::AcceptedSourceSnapshotRef& accepted() const { return originalSnapshot(selection); }
   const protocol::v2::LancePartitionReadReceipts& receipts() const {
     return std::visit([](const auto& value) -> const protocol::v2::LancePartitionReadReceipts& {
-      return value.exact_read_receipts();
+      if constexpr (std::is_same_v<std::decay_t<decltype(value)>, History>) {
+        throw std::logic_error("Retained event history owns its independent physical receipt roster");
+      } else {
+        return value.exact_read_receipts();
+      }
     }, selection);
   }
 
@@ -63,7 +62,7 @@ struct SelectedLanceReadUnit final {
       hex.push_back(digits[value >> 4]);
       hex.push_back(digits[value & 0x0f]);
     }
-    return prefix + (isOfficial() ? "official:" : "scalar:") + hex;
+    return prefix + (isRetainedHistory() ? "realtime-history:" : isOfficial() ? "official:" : "scalar:") + hex;
   }
 
   bool matches(const protocol::v2::FileSplitDetail& original) const {
@@ -74,6 +73,10 @@ struct SelectedLanceReadUnit final {
     if (const auto* scalar = std::get_if<Scalar>(&selection)) {
       return original.has_lance_scalar_index() &&
           original.lance_scalar_index().SerializeAsString() == scalar->SerializeAsString();
+    }
+    if (const auto* history = std::get_if<History>(&selection)) {
+      return original.has_lance_realtime_history() &&
+          original.lance_realtime_history().SerializeAsString() == history->SerializeAsString();
     }
     return original.has_lance_official_index() &&
         original.lance_official_index().SerializeAsString() == std::get<Official>(selection).SerializeAsString();
@@ -102,16 +105,45 @@ struct SelectedLanceReadUnit final {
     return fromRetainedS3(std::move(official), std::move(storage), std::move(authority));
   }
 
+  static std::shared_ptr<const SelectedLanceReadUnit> fromOriginalS3History(
+      History history, std::shared_ptr<const protocol::v2::ObjectStoreExecutionBinding> storage,
+      std::shared_ptr<const LanceStorageContext> authority) {
+    if (!storage || !storage->has_qualified_lance_realtime_history_read()) {
+      throw std::invalid_argument("Retained event history requires its original Dataset read owner");
+    }
+    return fromRetainedS3(std::move(history), std::move(storage), std::move(authority));
+  }
+
  private:
+  static bool originalReceipts(const Selection& selected) {
+    return std::visit([](const auto& value) {
+      if constexpr (std::is_same_v<std::decay_t<decltype(value)>, History>) {
+        return value.has_stage() && value.stage().has_accepted_base()
+            && value.stage().has_staged_fragment() && value.has_manifest()
+            && value.has_physical_cohort_sha256() && value.members_size() > 0;
+      } else {
+        return value.has_accepted_snapshot() && value.has_exact_read_receipts();
+      }
+    }, selected);
+  }
+
+  static const protocol::v2::AcceptedSourceSnapshotRef& originalSnapshot(const Selection& selected) {
+    return std::visit([](const auto& value) -> const protocol::v2::AcceptedSourceSnapshotRef& {
+      if constexpr (std::is_same_v<std::decay_t<decltype(value)>, History>) {
+        return value.stage().accepted_base();
+      } else {
+        return value.accepted_snapshot();
+      }
+    }, selected);
+  }
+
   static std::shared_ptr<const SelectedLanceReadUnit> fromRetainedS3(
       Selection selection, std::shared_ptr<const protocol::v2::ObjectStoreExecutionBinding> storage,
       std::shared_ptr<const LanceStorageContext> authority) {
-    if (!storage || !authority || !storage->has_s3() || !std::visit([](const auto& value) {
-          return value.has_accepted_snapshot() && value.has_exact_read_receipts();
-        }, selection)) {
+    if (!storage || !authority || !storage->has_s3() || !originalReceipts(selection)) {
       throw std::invalid_argument("Selected source requires its original resolved Worker-local S3 authority");
     }
-    auto accepted = std::visit([](const auto& value) { return value.accepted_snapshot(); }, selection);
+    auto accepted = originalSnapshot(selection);
     auto factory = [storage, authority, accepted = std::move(accepted)](const auto& original) {
       return resource::openScopedS3RetainedReader(authority->get(), accepted, original,
           *storage, storage->tenant_id());

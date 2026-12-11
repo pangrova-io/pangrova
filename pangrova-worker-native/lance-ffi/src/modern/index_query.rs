@@ -836,12 +836,11 @@ impl SnapshotReadSession {
         // metadata alone. This first exact IVF_FLAT contract searches every
         // row of one partition (no ANN omission or implicit fallback).
         if matches!(kind, OfficialSearchKind::IvfFlatL2 { .. }) {
-            use lance::index::DatasetIndexExt;
             let logical = scope.dataset.open_logical_vector_index(
                 &scope.field_name, &scope.segment_name,
             ).await?;
             if logical.num_rows_per_segment() != vec![(scope.segment_uuid, scope.rows)]
-                || logical.as_ivf().is_none_or(|ivf|
+                || logical.as_ivf().map_or(true, |ivf|
                     ivf.num_partitions_per_segment() != vec![(scope.segment_uuid, 1)])
                 || scope.dataset.vector_index_types(&scope.field_name, &[scope.segment_uuid]).await?
                     != vec![IndexType::IvfFlat] {
@@ -860,7 +859,7 @@ impl SnapshotReadSession {
                 let vector = arrow_array::Float32Array::from(values.clone());
                 scanner.nearest(&scope.field_name, &vector, *k)?
                     .with_index_segments(vec![scope.segment_uuid])?
-                    .nprobs(1).distance_metric("l2".try_into()
+                    .nprobes(1).distance_metric("l2".try_into()
                         .map_err(|error| invalid(format!("Official L2 metric unavailable: {error}")))?);
                 lance_index::vector::DIST_COL
             }

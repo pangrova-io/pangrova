@@ -57,3 +57,46 @@ message LanceRealtimeEventPublishResult {
   uint64 matched_rows = 6;
   uint64 inserted_rows = 7;
 }
+
+// Private read-only observation under the same original retained read owner.
+// The external authenticated Coordinator request starts with no observed members.
+// Worker-local repeated Native planning steps carry only actually observed fixed
+// provider receipts; the original held shard version is never changed.
+message LanceRealtimeHistoryObserveRequest {
+  LanceRealtimeHistoryStageSelection stage = 1;
+  LanceReadObjectReceipt manifest = 2;
+  SecurityContext security = 3;
+  string execution_id = 4;
+  ExecutionOwnerIdentity execution_owner = 5;
+  uint64 control_epoch = 6;
+  string target_worker_id = 7;
+  WorkerExecutionIdentity target_worker = 8;
+  uint64 deadline_epoch_ms = 9;
+  uint64 metadata_bytes = 10;
+  uint64 physical_read_bytes = 11;
+  uint64 native_memory_bytes = 12;
+  repeated LanceRealtimeHistoryPhysicalMember observed_members = 13;
+}
+
+// Derived solely from an exact official parent/shard/generation metadata
+// read. The second candidate (if present) is only the other official naming
+// scheme for the same fixed version; never a newer version or directory scan.
+message LanceRealtimeHistoryRequirement {
+  string relative_path = 1;
+  optional string alternate_relative_path = 2;
+  optional uint64 expected_bytes = 3;
+  bool format_metadata = 4;
+}
+
+message LanceRealtimeHistoryObserveResult {
+  bytes request_sha256 = 1;
+  repeated LanceRealtimeHistoryRequirement requirements = 2;
+  // True only after the complete fixed dependency inventory is independently
+  // reopened and actual SDK rows match the entire original staged fragment.
+  bool complete = 3;
+  repeated LanceRealtimeHistoryPhysicalMember members = 4;
+  Checksum physical_cohort_sha256 = 5;
+  // Actual joined host requested read bytes, accumulated by the existing owner.
+  // No successful request may report more than its remaining admitted grant.
+  uint64 requested_physical_read_bytes = 6;
+}

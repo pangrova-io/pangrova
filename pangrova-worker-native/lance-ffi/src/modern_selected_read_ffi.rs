@@ -64,6 +64,7 @@ enum SelectedReader {
     Partition(JoinedPartitionReader),
     Scalar(ScalarCursor),
     Official(OfficialCursor),
+    RealtimeHistory(realtime_history_read::HistoryCursor),
 }
 
 impl SelectedReader {
@@ -74,6 +75,8 @@ impl SelectedReader {
                 .map_err(|error| error.to_string()),
             Self::Official(cursor) => FFI_ArrowSchema::try_from(cursor.batch.schema().as_ref())
                 .map_err(|error| error.to_string()),
+            Self::RealtimeHistory(cursor) => FFI_ArrowSchema::try_from(cursor.schema().as_ref())
+                .map_err(|error| error.to_string()),
         }
     }
 
@@ -82,6 +85,7 @@ impl SelectedReader {
             Self::Partition(reader) => reader.next(max_rows).await.map_err(|error| error.to_string()),
             Self::Scalar(cursor) => cursor.next(max_rows).await,
             Self::Official(cursor) => cursor.next(max_rows),
+            Self::RealtimeHistory(cursor) => cursor.next(max_rows).await,
         }
     }
 }
@@ -704,3 +708,6 @@ pub(crate) unsafe extern "C" fn lance_ffi_selected_partition_close(reader: *mut 
 #[cfg(all(test, feature = "schema-fixtures"))]
 #[path = "../sdk-tests/modern-catalog/src/selected_partition_ffi_tests.rs"]
 pub(crate) mod tests;
+
+#[path = "modern/realtime_history_read_ffi.rs"]
+mod realtime_history_read;

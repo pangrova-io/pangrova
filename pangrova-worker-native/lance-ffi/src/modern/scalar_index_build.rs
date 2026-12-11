@@ -7,7 +7,7 @@ use super::index_query::OfficialSearchKind;
 use async_trait::async_trait;
 use futures::{stream, StreamExt};
 use lance::{
-    dataset::builder::DatasetBuilder, index::{DatasetIndexExt, vector::VectorIndexParams}, session::Session, Dataset,
+    dataset::builder::DatasetBuilder, index::{DatasetIndexExt, vector::VectorIndexParams}, session::Session,
 };
 use lance_file::reader::FileReaderOptions;
 use lance_index::{IndexType, scalar::{BuiltinIndexType, ScalarIndexParams}};

@@ -32,24 +32,34 @@ public final class EmbeddedWorker implements AutoCloseable {
      * listening on {@code coordinatorHttpPort} when no explicit URL is configured.
      */
     public static EmbeddedWorker start(PangrovaConfiguration configuration, int coordinatorHttpPort) {
-        return start(configuration, coordinatorHttpPort, java.util.Optional.empty());
+        return start(configuration, coordinatorHttpPort, java.util.Optional.empty(), java.util.Optional.empty());
     }
 
     /** Existing startup flow, with the separately verified Paimon role supplied only by its trusted host. */
     @org.pangrova.common.api.annotation.Internal
     public static EmbeddedWorker startQualifiedPaimonWrites(PangrovaConfiguration configuration,
             int coordinatorHttpPort, org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalPaimonRole role) {
-        return start(configuration, coordinatorHttpPort, java.util.Optional.of(role));
+        return start(configuration, coordinatorHttpPort, java.util.Optional.of(role), java.util.Optional.empty());
+    }
+
+    /** Starts the existing Worker with independent SDK roles supplied by its trusted host. */
+    @org.pangrova.common.api.annotation.Internal
+    public static EmbeddedWorker startQualifiedOriginalSdkWrites(PangrovaConfiguration configuration,
+            int coordinatorHttpPort,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalPaimonRole> originalPaimon,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalIcebergRole> originalIceberg) {
+        return start(configuration, coordinatorHttpPort, originalPaimon, originalIceberg);
     }
 
     private static EmbeddedWorker start(PangrovaConfiguration configuration, int coordinatorHttpPort,
-            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalPaimonRole> originalPaimon) {
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalPaimonRole> originalPaimon,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalIcebergRole> originalIceberg) {
         validator().validate(configuration);
         WorkerBootstrapConfig config = buildConfig(configuration, coordinatorHttpPort);
         WorkerBootstrap bootstrap = new WorkerBootstrap(config, new LoggingAuditEventWriter());
         try {
             org.pangrova.server.worker.bootstrap.PangrovaWorkerMain.installConfiguredRoles(
-                    configuration, bootstrap, originalPaimon);
+                    configuration, bootstrap, originalPaimon, originalIceberg);
             bootstrap.start();
         } catch (RuntimeException | Error failure) {
             org.pangrova.common.lifecycle.ResourceCloser.closeAll(failure, bootstrap::shutdown);

@@ -135,7 +135,7 @@ impl SnapshotReadSession {
             .ok_or_else(|| invalid("Realtime CREATE has no original transaction sidecar"))?;
         let original_root = self.objects.base_roots.get(&None)
             .ok_or_else(|| invalid("Realtime CREATE has no original dataset root"))?;
-        let expected_transaction = original_root.clone().join("_transactions").join(base_path);
+        let expected_transaction = original_root.clone().join("_transactions").join(base_path.as_str());
         if base_transaction.location() != &expected_transaction {
             return Err(invalid("Realtime CREATE transaction differs from the accepted original"));
         }
@@ -162,7 +162,7 @@ impl SnapshotReadSession {
             let naming = ManifestNamingScheme::V2;
             let original_path = naming.manifest_path(&root, 1);
             stage.put(&original_path, PutPayload::from(bytes::Bytes::from(manifest_bytes))).await?;
-            let original_transaction_path = root.clone().join("_transactions").join(base_path);
+            let original_transaction_path = root.clone().join("_transactions").join(base_path.as_str());
             stage.put(&original_transaction_path, PutPayload::from(bytes::Bytes::from(transaction_bytes))).await?;
             let sdk = Arc::new(scoped_lance_store(stage.clone()));
             let session = Arc::new(Session::new(0, grant.metadata_bytes as usize,
@@ -187,7 +187,7 @@ impl SnapshotReadSession {
             let index = official_index(&original_transaction)?.clone();
             let writer_flags = dataset.manifest().writer_feature_flags;
             let new_transaction_path = root.clone().join("_transactions").join(
-                dataset.manifest().transaction_file.as_ref()
+                dataset.manifest().transaction_file.as_deref()
                     .ok_or_else(|| invalid("Official MemWAL initialization lacks its joined transaction"))?);
             drop(dataset);
             drop(sdk);
@@ -239,7 +239,7 @@ pub(crate) async fn observe_initialization(original: &SnapshotReadSession,
         || candidate.timestamp_nanos != grant.timestamp_nanos
         || candidate.transaction_file.as_ref() != Some(&transaction_name)
         || original_transaction.uuid != transaction_uuid || original_transaction.read_version != 1
-        || transaction.location() != &root.clone().join("_transactions").join(&transaction_name) {
+        || transaction.location() != &root.clone().join("_transactions").join(transaction_name.as_str()) {
         return Err(invalid("Independent event initialization differs from its original intent"));
     }
     let index = official_index(&original_transaction)?;
@@ -349,7 +349,7 @@ mod tests {
             let path = root.clone().join("_pangrova").join("prepared")
                 .join(format!("{original_id}.manifest"));
             let sidecar = root.clone().join("_transactions")
-                .join(manifest.transaction_file.as_ref().unwrap());
+                .join(manifest.transaction_file.as_deref().unwrap());
             store.put(&sidecar, PutPayload::from(bytes::Bytes::from(transaction_bytes.clone()))).await.unwrap();
             write_manifest_file_to_path(&sdk, &mut manifest, None, &path,
                 Some(lance_table::format::Transaction::try_from(&transaction).unwrap())).await.unwrap();
@@ -370,7 +370,7 @@ mod tests {
             assert_eq!(candidate.frozen.version, 2);
             let output_manifest = root.clone().join("_pangrova").join("prepared")
                 .join(format!("{}.manifest", grant.intent));
-            let output_transaction = root.clone().join("_transactions").join(&candidate.frozen.transaction_file);
+            let output_transaction = root.clone().join("_transactions").join(candidate.frozen.transaction_file.as_str());
             store.put(&output_transaction, PutPayload::from(bytes::Bytes::from(
                 candidate.frozen.transaction_bytes.clone()))).await.unwrap();
             store.put(&output_manifest, PutPayload::from(bytes::Bytes::from(

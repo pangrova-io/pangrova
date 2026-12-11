@@ -2,7 +2,7 @@
 //! existing COMMITTING intent, exact dataset/partition lease and source range.
 //! This component neither issues tasks nor acknowledges source offsets.
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     future::Future,
     sync::Arc,
     time::Duration,
@@ -13,7 +13,7 @@ use arrow_schema::{DataType, Field, Schema};
 use arrow_select::take::take;
 use futures::TryStreamExt;
 use lance::{
-    dataset::mem_wal::{DatasetMemWalExt, LsmScanner, ShardManifestStore, ShardSnapshot,
+    dataset::mem_wal::{scanner::DatasetCache, DatasetMemWalExt, LsmScanner, ShardManifestStore, ShardSnapshot,
         ShardWriterConfig},
     Dataset,
 };
@@ -314,21 +314,7 @@ pub(crate) async fn observe_admitted_event_version(storage: &StorageContext,
     reference: &AcceptedSourceSnapshotRef, original_dir: &str, shard: Uuid,
     expected: RecordBatch, extent: OriginalFragmentExtent, memory_bytes: usize,
     retained_version: u64, retained_epoch: u64) -> std::result::Result<EventPublication, String> {
-    stream_admitted_event_version(storage, reference, original_dir, shard, expected, extent,
-        memory_bytes, retained_version, retained_epoch, None).await
-}
-
-/// Streams only rows actually read from the exact retained SDK shard version.
-/// The caller supplies the immutable original stage roster, holds its original
-/// accepted publication, and must not checkpoint the stage until this returns
-/// a complete observation. The sink consumes each borrowed Arrow batch before
-/// returning; one bounded key group, not the whole shard, is retained here.
-pub(crate) async fn stream_admitted_event_version(storage: &StorageContext,
-    reference: &AcceptedSourceSnapshotRef, original_dir: &str, shard: Uuid,
-    expected: RecordBatch, extent: OriginalFragmentExtent, memory_bytes: usize,
-    retained_version: u64, retained_epoch: u64,
-    output: Option<&mut (dyn FnMut(&RecordBatch) -> Result<()> + Send)>)
-        -> std::result::Result<EventPublication, String> {
+    // Recovery observation only. The write owner never supplies query output.
     if memory_bytes == 0 || memory_bytes > MAX_EVENT_BYTES || retained_version == 0 || retained_epoch == 0 {
         return Err("Invalid original historical MemWAL observation grant".into());
     }
@@ -337,12 +323,13 @@ pub(crate) async fn stream_admitted_event_version(storage: &StorageContext,
     let (_, base) = LanceStore::from_uri_and_params(Arc::new(ObjectStoreRegistry::default()),
         &reference.dataset_uri, &storage.static_params()).await.map_err(|error| error.to_string())?;
     observe_retained_events(&original, reader, &base, original_dir, shard, expected, extent,
-        memory_bytes, retained_version, retained_epoch, output).await.map_err(|error| error.to_string())
+        memory_bytes, retained_version, retained_epoch, None, None).await.map_err(|error| error.to_string())
 }
 
 async fn observe_retained_events(original: &Dataset, reader: Arc<Dataset>, base: &Path,
     original_dir: &str, shard: Uuid, expected: RecordBatch, extent: OriginalFragmentExtent,
     memory_bytes: usize, retained_version: u64, retained_epoch: u64,
+    cache: Option<Arc<dyn DatasetCache>>,
     output: Option<&mut (dyn FnMut(&RecordBatch) -> Result<()> + Send)>) -> Result<EventPublication> {
     if event_store_incarnation(original).await? != original_dir {
         return Err(invalid("Historical event store differs from its original Native observation"));
@@ -355,7 +342,7 @@ async fn observe_retained_events(original: &Dataset, reader: Arc<Dataset>, base:
         epoch: retained_epoch, expected: &expected, expected_keys: &keys, memory_bytes,
     };
     let store = lookup.open_store(reader.as_ref()).await?;
-    let (_, observation) = lookup.visit_version(reader, &store, retained_version, None, output).await?;
+    let (_, observation) = lookup.visit_version(reader, &store, retained_version, None, cache, output).await?;
     if observation.found.len() != keys.len() {
         return Err(invalid("Original retained shard version lacks its complete historical stage"));
     }
@@ -366,6 +353,103 @@ async fn observe_retained_events(original: &Dataset, reader: Arc<Dataset>, base:
         matched_rows: observation.found.len(),
         inserted_rows: 0,
     })
+}
+
+/// The independent history owner has already opened the exact immutable base,
+/// exact shard manifest and all member generations through the same read-only
+/// receipt inventory. No writable StorageContext or provider is accepted here.
+pub(crate) async fn stream_retained_event_sdk(reader: Arc<Dataset>, base: &Path,
+    directory: &str, shard: Uuid, expected: RecordBatch, extent: OriginalFragmentExtent,
+    memory_bytes: usize, retained_version: u64, retained_epoch: u64,
+    cache: Arc<dyn DatasetCache>, output: &mut (dyn FnMut(&RecordBatch) -> Result<()> + Send))
+        -> Result<EventPublication> {
+    if memory_bytes == 0 || memory_bytes > MAX_EVENT_BYTES
+        || retained_version == 0 || retained_epoch == 0 {
+        return Err(invalid("Invalid original historical MemWAL read grant"));
+    }
+    observe_retained_events(reader.as_ref(), reader.clone(), base, directory, shard, expected,
+        extent, memory_bytes, retained_version, retained_epoch, Some(cache), Some(output)).await
+}
+
+/// Pull cursor over the same exact SDK source and one original event fragment.
+/// At most one point-lookup group is retained by this cursor. The original
+/// task still owns each exported Arrow page and its actual resource lifetime.
+pub(crate) struct RetainedEventCursor {
+    reader: Arc<Dataset>,
+    base: Path,
+    directory: String,
+    shard: Uuid,
+    expected: RecordBatch,
+    memory_bytes: usize,
+    version: u64,
+    epoch: u64,
+    cache: Arc<dyn DatasetCache>,
+    next_row: usize,
+    pending: VecDeque<RecordBatch>,
+}
+
+impl RetainedEventCursor {
+    pub(crate) async fn open(reader: Arc<Dataset>, base: Path, directory: String, shard: Uuid,
+        expected: RecordBatch, extent: OriginalFragmentExtent, memory_bytes: usize,
+        version: u64, epoch: u64, cache: Arc<dyn DatasetCache>) -> Result<Self> {
+        if memory_bytes == 0 || memory_bytes > MAX_EVENT_BYTES || version == 0 || epoch == 0
+            || event_store_incarnation(reader.as_ref()).await? != directory {
+            return Err(invalid("Retained event cursor differs from its fixed original grant"));
+        }
+        require_table(reader.as_ref(), &expected)?;
+        extent.require_batch(&expected)?;
+        event_positions(&expected, memory_bytes, shard)?;
+        Ok(Self { reader, base, directory, shard, expected, memory_bytes, version, epoch,
+            cache, next_row: 0, pending: VecDeque::new() })
+    }
+
+    pub(crate) fn schema(&self) -> arrow_schema::SchemaRef {
+        self.expected.schema()
+    }
+
+    pub(crate) async fn next(&mut self, maximum: usize) -> Result<Option<RecordBatch>> {
+        if maximum == 0 {
+            return Err(invalid("Retained event read requires a positive original page bound"));
+        }
+        if self.pending.is_empty() {
+            if self.next_row == self.expected.num_rows() {
+                return Ok(None);
+            }
+            let end = self.next_row.saturating_add(POINT_LOOKUP_KEYS).min(self.expected.num_rows());
+            let all_keys = column::<StringArray>(&self.expected, EVENT_KEY)?;
+            let expected_keys = (self.next_row..end).map(|row| (all_keys.value(row), row))
+                .collect::<BTreeMap<_, _>>();
+            let lookup = EventLookup {
+                original: self.reader.as_ref(), base_path: &self.base, shard: self.shard,
+                dir_id: &self.directory, epoch: self.epoch, expected: &self.expected,
+                expected_keys: &expected_keys, memory_bytes: self.memory_bytes,
+            };
+            let store = lookup.open_store(self.reader.as_ref()).await?;
+            let mut pending = VecDeque::new();
+            let mut sink = |batch: &RecordBatch| {
+                // Arc-backed slices carry real SDK arrays. The point group
+                // memory bound includes the arrays shared by these slices.
+                pending.push_back(batch.clone());
+                Ok(())
+            };
+            let (_, observed) = lookup.visit_version(self.reader.clone(), &store, self.version,
+                None, Some(self.cache.clone()), Some(&mut sink)).await?;
+            if observed.found.len() != end - self.next_row
+                || pending.iter().map(RecordBatch::num_rows).sum::<usize>() != end - self.next_row {
+                return Err(invalid("Retained event cursor lacks its full original key group"));
+            }
+            self.pending = pending;
+            self.next_row = end;
+        }
+        let batch = self.pending.pop_front()
+            .ok_or_else(|| invalid("Retained event cursor made no page progress"))?;
+        if batch.num_rows() <= maximum {
+            Ok(Some(batch))
+        } else {
+            self.pending.push_front(batch.slice(maximum, batch.num_rows() - maximum));
+            Ok(Some(batch.slice(0, maximum)))
+        }
+    }
 }
 
 fn column<'a, T: Array + 'static>(batch: &'a RecordBatch, name: &str) -> Result<&'a T> {
@@ -531,11 +615,11 @@ impl EventLookup<'_> {
     /// This does not infer active visibility or acquire a retention hold for the version.
     async fn observe_version(&self, reader: Arc<Dataset>, store: &ShardManifestStore, version: u64,
         required_manifest: Option<&ShardManifest>) -> Result<(ShardManifest, Observation)> {
-        self.visit_version(reader, store, version, required_manifest, None).await
+        self.visit_version(reader, store, version, required_manifest, None, None).await
     }
 
     async fn visit_version(&self, reader: Arc<Dataset>, store: &ShardManifestStore, version: u64,
-        required_manifest: Option<&ShardManifest>,
+        required_manifest: Option<&ShardManifest>, cache: Option<Arc<dyn DatasetCache>>,
         mut output: Option<&mut (dyn FnMut(&RecordBatch) -> Result<()> + Send)>)
         -> Result<(ShardManifest, Observation)> {
         let Self { shard, dir_id, epoch, expected, expected_keys, memory_bytes, .. } = self;
@@ -565,6 +649,10 @@ impl EventLookup<'_> {
             let scanner = LsmScanner::new(reader.clone(), vec![snapshot.clone()],
                 vec![EVENT_KEY.to_owned()]).with_mem_wal_dir_id(dir_id)
                 .project(&columns)?.filter(&filter)?;
+            let scanner = match &cache {
+                Some(cache) => scanner.with_sstable_cache(cache.clone()),
+                None => scanner,
+            };
             let mut stream = scanner.try_into_stream().await?;
             while let Some(batch) = stream.try_next().await? {
                 if batch.get_array_memory_size() > memory_bytes || batch.num_rows() > group.len() {
@@ -796,7 +884,7 @@ mod tests {
             };
             let retained = observe_retained_events(&dataset, reader.clone(), &root, &details.dir_id,
                 shard, events.clone(), extent, 4 << 20, first.shard_version, first.writer_epoch,
-                Some(&mut sink)).await.unwrap();
+                None, Some(&mut sink)).await.unwrap();
             let actual = arrow_select::concat::concat_batches(&schema, returned.iter()).unwrap();
             assert_eq!(actual.num_rows(), events.num_rows());
             for row in 0..events.num_rows() {
@@ -812,10 +900,17 @@ mod tests {
             assert!(current_observation.found.contains(&later_key));
             std::fs::remove_dir_all(directory).unwrap();
         });
+        // The same official retained publication now also exercises its
+        // fixed-version independent physical planner and pull reader.
+        verify_multi_group_history();
     }
 
     #[test]
     fn exact_retained_stream_crosses_key_groups_and_consumes_borrowed_rows_in_source_order() {
+        verify_multi_group_history();
+    }
+
+    fn verify_multi_group_history() {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         runtime.block_on(async {
             let directory = std::env::temp_dir().join(format!("pangrova-event-groups-{}", Uuid::new_v4()));
@@ -825,7 +920,8 @@ mod tests {
             let schema = Arc::new(event_table_schema(&ordinary).unwrap());
             let empty = RecordBatch::new_empty(schema.clone());
             let mut dataset = Dataset::write(RecordBatchIterator::new([Ok(empty)], schema.clone()),
-                uri.as_str(), Some(WriteParams::default())).await.unwrap();
+                uri.as_str(), Some(WriteParams { enable_stable_row_ids: true,
+                    ..Default::default() })).await.unwrap();
             dataset.initialize_mem_wal().execute().await.unwrap();
             let rows = POINT_LOOKUP_KEYS + 2;
             let start = 20_i64;
@@ -892,12 +988,41 @@ mod tests {
             };
             let retained = observe_retained_events(&dataset, reader, &root, &details.dir_id,
                 shard, expected.clone(), extent, 4 << 20, first.shard_version, first.writer_epoch,
-                Some(&mut sink)).await.unwrap();
+                None, Some(&mut sink)).await.unwrap();
             assert_eq!(seen, rows);
             assert!(batches > 1);
             assert_eq!(retained.shard_version, first.shard_version);
             assert_eq!(retained.writer_epoch, first.writer_epoch);
             assert_eq!((retained.matched_rows, retained.inserted_rows), (rows, 0));
+
+            // Test the independent read-only task SDK path using the actual
+            // historical v1 SSTable carrier receipts instead of writer access.
+            use crate::modern_read::realtime_event_history::{
+                fixture_stream_history, RetainedEventReadGrant,
+            };
+            let grant = RetainedEventReadGrant {
+                directory: details.dir_id.clone(), shard, shard_version: first.shard_version,
+                writer_epoch: first.writer_epoch, extent, read_bytes: 64 << 20,
+                decoded_bytes: 4 << 20,
+            };
+            let mut exact_seen = 0usize;
+            let mut exact_groups = 0usize;
+            let mut exact_sink = |batch: &RecordBatch| {
+                assert!(batch.num_rows() > 0 && batch.num_rows() <= POINT_LOOKUP_KEYS);
+                for row in 0..batch.num_rows() {
+                    compare_row(&expected, exact_seen, batch, row)?;
+                    exact_seen += 1;
+                }
+                exact_groups += 1;
+                Ok(())
+            };
+            let exact = fixture_stream_history(&dataset, &root, &grant, expected.clone(),
+                &mut exact_sink).await.unwrap();
+            assert_eq!(exact_seen, rows);
+            assert!(exact_groups > 1);
+            assert_eq!(exact.shard_version, first.shard_version);
+            assert_eq!(exact.writer_epoch, first.writer_epoch);
+            assert_eq!((exact.matched_rows, exact.inserted_rows), (rows, 0));
             std::fs::remove_dir_all(directory).unwrap();
         });
     }

@@ -75,6 +75,7 @@ class LanceEmptyDefinitionAuthorityTest extends ContainerTestBase {
         assertThat(metadata.getTableMetadata(session, handle).columns()).containsExactlyElementsOf(names);
         assertThat(metadata.getColumnHandles(session, handle).keySet()).containsExactlyInAnyOrderElementsOf(names);
         assertThat(metadata.realtimeEventBaseVersion(session, handle)).isZero();
+        assertThat(metadata.retainedRealtimeHistoryBase(session, handle)).isEmpty();
         assertThatThrownBy(() -> metadata.bindRead(session, handle))
                 .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("retained shard selection");
         assertThatThrownBy(() -> metadata.getTableStatistics(session, handle))

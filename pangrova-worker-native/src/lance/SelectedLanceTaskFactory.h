@@ -6,6 +6,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 #include "lance/LanceSelectedPartitionReader.h"
 #include "lance/SelectedLanceMemoryPlan.h"
@@ -56,8 +57,13 @@ class SelectedLanceTaskFactory final {
       task = task_;
     }
     return std::visit([&](const auto& selection) {
-      return std::make_unique<LanceSelectedPartitionReader>(std::move(task), selection, *unit.storage,
-          tenant_, unit.retainedFactory, std::move(charge));
+      if constexpr (std::is_same_v<std::decay_t<decltype(selection)>, SelectedLanceReadUnit::History>) {
+        return std::make_unique<LanceSelectedPartitionReader>(std::move(task), selection, *unit.storage,
+            tenant_, unit.retainedFactory, budget_->admittedReadBytes(), std::move(charge));
+      } else {
+        return std::make_unique<LanceSelectedPartitionReader>(std::move(task), selection, *unit.storage,
+            tenant_, unit.retainedFactory, std::move(charge));
+      }
     }, unit.selection);
   }
 

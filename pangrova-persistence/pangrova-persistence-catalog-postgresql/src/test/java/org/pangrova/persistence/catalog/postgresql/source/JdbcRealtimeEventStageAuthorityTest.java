@@ -226,13 +226,15 @@ class JdbcRealtimeEventStageAuthorityTest {
                 .isEqualTo(org.pangrova.persistence.query.api.enums.WriteCommitState.PENDING);
 
         verifyTerminalReceipt(db, request, claim, authority, verified, journal, intent);
-        verifyRetainedHistory(db, base, anchor, models, fingerprint, ranges);
+        verifyRetainedHistory(db, base, anchor, models, fingerprint, ranges,
+                request.getCdcIngest().getWrite().getConnector().getCatalog());
     }
 
     private static void verifyRetainedHistory(DataSource db, AcceptedSourceSnapshot base,
             org.pangrova.execution.api.ownership.ExecutionAnchor anchor,
             org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority models, String fingerprint,
-            List<org.pangrova.connector.api.commit.CdcSourceCommitIdentity.OffsetRange> ranges) throws Exception {
+            List<org.pangrova.connector.api.commit.CdcSourceCommitIdentity.OffsetRange> ranges,
+            CatalogExecutionBinding originalCatalog) throws Exception {
         var key = new org.pangrova.connector.api.metadata.SourceTableKey("tenant",
                 new org.pangrova.connector.api.metadata.table.SchemaTableName("db", "records"));
         var owner = org.pangrova.connector.api.index.SnapshotPinOwner.forTrainingDataset("b".repeat(64));
@@ -275,6 +277,17 @@ class JdbcRealtimeEventStageAuthorityTest {
                 org.pangrova.protocol.catalog.RealtimeEventHistoryAuthority.Stage::writerEpoch)
                 .containsExactlyInAnyOrder(1L, 2L);
         assertThat(page.nextStageSha256()).isEmpty();
+        for (var originalStage : page.stages()) {
+            var wire = org.pangrova.protocol.catalog.NativeRealtimeHistoryReadCodec.stage(
+                    retained, originalStage, originalCatalog);
+            var observed = org.pangrova.protocol.catalog.NativeRealtimeHistoryReadCodec.requireStage(
+                    wire, originalCatalog);
+            assertThat(observed.membershipId()).isEqualTo(base.membershipId());
+            assertThat(wire.getShardVersion()).isEqualTo(originalStage.shardVersion());
+            assertThat(wire.getWriterEpoch()).isEqualTo(originalStage.writerEpoch());
+            assertThat(wire.getStagedFragment().getRevision().getVersionId())
+                    .isEqualTo(originalStage.original().versionId());
+        }
         catalog.unpinRetainedSnapshot(key, identity, owner);
     }
 

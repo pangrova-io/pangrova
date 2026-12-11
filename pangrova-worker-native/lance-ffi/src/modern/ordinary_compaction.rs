@@ -6,7 +6,7 @@ use super::*;
 use super::ordinary_compaction_descriptor::{hash_frame, DescriptorBuilder, OriginalGroupFacts};
 pub(crate) use super::ordinary_compaction_descriptor::OrdinaryCompactionDescriptor;
 use std::path::Path as FsPath;
-use futures::{stream::BoxStream, StreamExt};
+use futures::stream::BoxStream;
 use lance::{
     dataset::{builder::DatasetBuilder, optimize::{
         plan_compaction, CompactionMode, CompactionOptions, CompactionPlan, CompactionScope,

@@ -4,7 +4,7 @@
 use std::{collections::BTreeSet, ptr, slice, sync::Arc};
 
 use lance_table::io::manifest::read_manifest;
-use object_store::{memory::InMemory, path::Path, ObjectStore, ObjectStoreExt};
+use object_store::{memory::InMemory, path::Path, ObjectStoreExt};
 use prost::Message;
 use sha2::{Digest, Sha256};
 

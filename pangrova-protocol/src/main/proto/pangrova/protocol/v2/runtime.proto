@@ -137,6 +137,7 @@ enum RuntimeCommandType {
   RUNTIME_COMMAND_TYPE_LANCE_OFFICIAL_INDEX_READ_PLAN = 55;
   // Process-local drain only; never an externally admitted control command.
   RUNTIME_COMMAND_TYPE_DRAIN_LANCE_OFFICIAL_INDEX_LOCAL = 56;
+  RUNTIME_COMMAND_TYPE_LANCE_REALTIME_HISTORY_OBSERVE = 57;
 }
 
 // Read-only format observation of an already selected immutable external manifest.

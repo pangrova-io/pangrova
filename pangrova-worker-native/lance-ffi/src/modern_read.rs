@@ -230,6 +230,9 @@ mod row_deletion_observe;
 #[cfg(feature = "official-candidate")]
 #[path = "modern/realtime_event_initialization.rs"]
 pub(crate) mod realtime_event_initialization;
+#[cfg(feature = "official-candidate")]
+#[path = "modern/realtime_event_history.rs"]
+pub(crate) mod realtime_event_history;
 
 #[cfg(feature = "managed-dataset-abi")]
 #[path = "modern/index_query.rs"]

@@ -61,8 +61,19 @@ public final class PangrovaWorkerMain {
     @org.pangrova.common.api.annotation.Internal
     public static void installConfiguredRoles(PangrovaConfiguration configuration, WorkerBootstrap bootstrap,
             java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalPaimonRole> originalPaimon) {
-        if (originalPaimon.isPresent()) bootstrap.installQualifiedPaimonCatalogRuntime(originalPaimon.orElseThrow());
-        else bootstrap.installProductionCatalogRuntime();
+        installConfiguredRoles(configuration, bootstrap, originalPaimon, java.util.Optional.empty());
+    }
+
+    /** Trusted composition supplies each original SDK role independently; ordinary startup supplies neither. */
+    @org.pangrova.common.api.annotation.Internal
+    public static void installConfiguredRoles(PangrovaConfiguration configuration, WorkerBootstrap bootstrap,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalPaimonRole> originalPaimon,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalIcebergRole> originalIceberg) {
+        if (originalPaimon.isPresent() || originalIceberg.isPresent()) {
+            bootstrap.installQualifiedOriginalSdkCatalogRuntime(originalPaimon, originalIceberg);
+        } else {
+            bootstrap.installProductionCatalogRuntime();
+        }
         WorkerCompactionRuntimeBootstrap.install(configuration, bootstrap);
         CdcWorkerRuntimeBootstrap.install(configuration, bootstrap);
     }

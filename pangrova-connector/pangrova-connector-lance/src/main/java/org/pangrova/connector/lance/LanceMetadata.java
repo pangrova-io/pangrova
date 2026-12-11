@@ -180,6 +180,32 @@ public final class LanceMetadata implements ConnectorMetadata,
     }
 
     @Override
+    public Optional<RealtimeHistoryBase> retainedRealtimeHistoryBase(
+            ConnectorSession session, ConnectorTableHandle table) {
+        var selector = requireTable(session, table);
+        if (selector.version() != 2 || !selector.datasetUri().startsWith("s3://")
+                || !LanceRealtimeTableDeclaration.declared(selector.properties()) || controlPlane.isEmpty()) {
+            return Optional.empty();
+        }
+        var observed = snapshots.select(session, selector);
+        var original = observed.table();
+        if (original.version() != 2 || original.rowCount() != 0
+                || !LanceRealtimeTableDeclaration.declared(original.properties())
+                || !LanceRealtimeCdcOutputHandle.exactColumns(original)) {
+            throw new IllegalStateException("Selected event table differs from its exact initialized base");
+        }
+        var publication = observed.publication().orElseThrow();
+        if (!org.pangrova.common.crypto.Sha256Digests.isSha256Hex(publication.exactRevisionScopeSha256())) {
+            return Optional.empty();
+        }
+        var captured = LanceReadSelection.capture(observed);
+        var selection = new ConnectorReadSelection(captured.handle(), captured.declaration(), TableStatistics.UNKNOWN,
+                captured.state(), captured.snapshotId(), captured.sourceIdentity(), captured.schemaIdentity(),
+                Optional.empty(), Optional.empty());
+        return Optional.of(new RealtimeHistoryBase(selection, publication));
+    }
+
+    @Override
     public Optional<org.pangrova.connector.api.metadata.ExternalSourceRegistrationService> externalSourceRegistration(
             ConnectorSession session) {
         return controlPlane.flatMap(control -> control.externalSourceRegistration(session));

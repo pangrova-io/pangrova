@@ -252,6 +252,8 @@ message FileSplitDetail {
     // or a Pangrova independent index-artifact hint.
     LanceScalarIndexReadSelection lance_scalar_index = 9;
     LanceOfficialIndexReadSelection lance_official_index = 13;
+    // A frozen event stage, not an empty logical base partition or writer route.
+    LanceRealtimeHistoryReadSelection lance_realtime_history = 14;
   }
   oneof connector {
     IcebergSplitDetail iceberg = 10;
@@ -327,6 +329,44 @@ message LanceOfficialIndexReadSelection {
   string field_name = 7;
   LanceOfficialIndexSpec spec = 8;
   bytes index_details_sha256 = 9;
+}
+
+// Original committed event stage from the existing immutable receipt/hold.
+// The staged fragment is a complete exact Arrow input proof, not query output.
+message LanceRealtimeHistoryStageSelection {
+  AcceptedSourceSnapshotRef accepted_base = 1;
+  bytes commit_fingerprint = 2;
+  bytes stage_sha256 = 3;
+  string event_store_incarnation = 4;
+  bytes shard_id = 5;
+  uint64 shard_version = 6;
+  uint64 writer_epoch = 7;
+  string source_provider = 8;
+  string source_incarnation = 9;
+  string topic = 10;
+  int32 partition = 11;
+  int64 first_offset = 12;
+  int64 last_offset_exclusive = 13;
+  uint64 rows = 14;
+  LanceReadObjectReceipt staged_fragment = 15;
+}
+
+// Same original immutable provider receipt and actual content digest for each
+// dependency in the official frozen generation. Read-time metadata is rehashed;
+// ordinary data and sidecars remain exact-version range-readable.
+message LanceRealtimeHistoryPhysicalMember {
+  LanceReadObjectReceipt receipt = 1;
+  bool format_metadata = 2;
+}
+
+// Stored in the existing immutable Dataset source manifest. No self-digest is
+// embedded here: its owning manifest digest binds this selection externally.
+message LanceRealtimeHistoryReadSelection {
+  LanceRealtimeHistoryStageSelection stage = 1;
+  LanceReadObjectReceipt manifest = 2;
+  repeated LanceRealtimeHistoryPhysicalMember members = 3;
+  Checksum physical_cohort_sha256 = 4;
+  repeated string physical_projection = 5;
 }
 
 message PhysicalFileScanDetail {

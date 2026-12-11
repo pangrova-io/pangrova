@@ -146,7 +146,7 @@ int32_t lance_ffi_blob_stage_retire(LanceCBlobStage* stage);
 void lance_ffi_blob_stage_close(LanceCBlobStage* stage);
 
 /** ABI implemented by the pinned Rust crate and required by Native. */
-#define PANGROVA_LANCE_C_FFI_ABI_VERSION 38u
+#define PANGROVA_LANCE_C_FFI_ABI_VERSION 39u
 #define PANGROVA_LANCE_C_FFI_MAX_BLOB_FACTS 4096u
 #define PANGROVA_LANCE_C_FFI_MAX_BATCH_ROWS 1048576u
 
@@ -512,6 +512,17 @@ LanceCSelectedPartition* lance_ffi_selected_official_index_open(LanceCSelectedRe
 int32_t lance_ffi_plan_official_index_read(const uint8_t* canonical_request,
     size_t request_len, LanceCJoinedReadOwner* manifest_owner, LanceCBuffer* out_plan);
 
+// Private original immutable event stage. Same joined task/owner slots:
+// accepted manifest, original staged fragment, then sorted exact physical
+// history receipts. The ordinary selected cursor consumes bounded SDK rows.
+LanceCSelectedPartition* lance_ffi_selected_realtime_history_open(LanceCSelectedReadTask* task,
+    const uint8_t* canonical_selection, size_t selection_len,
+    LanceCJoinedReadOwner* owners, size_t owner_count, uint64_t original_read_bytes);
+// Return the next fixed official dependencies, or the complete original SDK
+// history proof; only the existing read owner can freeze the returned roster.
+int32_t lance_ffi_realtime_history_observe(LanceCSelectedReadTask* task,
+    const uint8_t* canonical_request, size_t request_len,
+    LanceCJoinedReadOwner* owners, size_t owner_count, LanceCBuffer* out_result);
 // Original full accepted base schema. Each next batch contains exactly
 // the frozen physical projection in its original order. Before and after
 // each schema/next, host checks its original lease active; cached Arrow

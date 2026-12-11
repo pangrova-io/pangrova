@@ -36,7 +36,8 @@ public final class CanonicalTaskRequests {
      * Generic task cloning must not substitute another process without the original stage planner. */
     public static boolean requiresOriginalWorkerPlacement(TaskRequest task) {
         return task.getSplitsList().stream().anyMatch(split -> split.hasFileDetail()
-                && (split.getFileDetail().hasLanceScalarIndex() || split.getFileDetail().hasLanceOfficialIndex()));
+                && (split.getFileDetail().hasLanceScalarIndex() || split.getFileDetail().hasLanceOfficialIndex()
+                        || split.getFileDetail().hasLanceRealtimeHistory()));
     }
 
     /** Validates Native adapter observations in the signed accounting domain. */
@@ -178,6 +179,7 @@ public final class CanonicalTaskRequests {
         CanonicalProtocolIdentity.validate(request.getProtocol());
         validateAttempt(request.getAttempt());
         requireTaskKind(request);
+        validateHistorySourceManifest(request);
         validateCopySourceStagingCommand(request);
         requireSecurityContext(request.getSecurity());
         org.pangrova.protocol.source.ExactSourceReadContract.requireTaskReadersSupported(request);
@@ -210,6 +212,20 @@ public final class CanonicalTaskRequests {
         validateExchangeInputs(request);
         validateRuntimeFilters(request);
         validateBuildKeyOrdinals(request);
+    }
+
+    private static void validateHistorySourceManifest(TaskRequest request) {
+        boolean history = request.getSplitsList().stream().anyMatch(split -> split.hasFileDetail()
+                && split.getFileDetail().hasLanceRealtimeHistory());
+        if (history) {
+            if (request.getTaskKind() != org.pangrova.protocol.v2.TaskKind.TASK_KIND_READ
+                    || request.getSplitsCount() != 1
+                    || request.getSourceManifestSha256().size() != SHA256_BYTES) {
+                throw new IllegalArgumentException("Retained event READ requires its immutable source manifest");
+            }
+        } else if (!request.getSourceManifestSha256().isEmpty()) {
+            throw new IllegalArgumentException("Ordinary tasks do not carry a realtime history source manifest");
+        }
     }
 
     private static void validateBuildKeyOrdinals(TaskRequest request) {

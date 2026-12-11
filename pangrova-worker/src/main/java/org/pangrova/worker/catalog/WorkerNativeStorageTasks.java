@@ -69,8 +69,9 @@ public final class WorkerNativeStorageTasks {
 
     private static void requireOrdinaryReaders(TaskRequest request) {
         if (NativeScalarReadTaskQualification.containsScalar(request)
-                || NativeOfficialReadTaskQualification.containsOfficial(request)) {
-            throw new IllegalArgumentException("Indexed read requires its separately qualified original task owner");
+                || NativeOfficialReadTaskQualification.containsOfficial(request)
+                || NativeRealtimeHistoryReadTaskQualification.containsHistory(request)) {
+            throw new IllegalArgumentException("Selected read requires its separately qualified original task owner");
         }
     }
 

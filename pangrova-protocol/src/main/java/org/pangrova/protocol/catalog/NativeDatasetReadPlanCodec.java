@@ -143,6 +143,15 @@ public final class NativeDatasetReadPlanCodec {
             }
         }
 
+        /** Private retained event stage under the same exact final named ReadRel. */
+        public List<String> requireHistorySplit(DataSplit split) {
+            requireBoundSource(split);
+            if (!split.hasFileDetail() || !split.getFileDetail().hasLanceRealtimeHistory()) {
+                throw new IllegalArgumentException("Expected original retained event history read unit");
+            }
+            return sources.get(split.getSourceId()).requireColumns();
+        }
+
         /** Verifies the split against its own original final ReadRel, not another scan's output. */
         public List<String> requireSplit(DataSplit split) {
             var source = sources.get(split.getSourceId());

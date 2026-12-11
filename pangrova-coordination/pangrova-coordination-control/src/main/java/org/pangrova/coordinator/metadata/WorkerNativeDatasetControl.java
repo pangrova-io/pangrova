@@ -32,6 +32,7 @@ import org.pangrova.protocol.catalog.SourceSchemaMutationAuthority;
 import org.pangrova.protocol.catalog.SourceRowDeletionAuthority;
 import org.pangrova.protocol.catalog.SourceRealtimeEventInitializationAuthority;
 import org.pangrova.protocol.catalog.RealtimeEventHistoryAuthority;
+import org.pangrova.protocol.catalog.NativeRealtimeHistoryReadCodec;
 import org.pangrova.connector.api.metadata.SourceRowDeletionIntent;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.LanceScalarIndexProposal;
@@ -1217,6 +1218,86 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             bounded.requireCurrent();
             return page;
         }
+    }
+
+    /** Actual qualified read-only Worker observation of one fixed original event fragment. */
+    @Override
+    public Optional<RealtimeEventHistoryAuthority.FrozenStage> observeRetainedRealtimeEventStage(
+            ConnectorSession session, RealtimeEventHistoryAuthority.Selection selection, String afterStageSha256,
+            List<String> physicalProjection, ReadPlanningLimits limits,
+            RealtimeEventHistoryAuthority.HistoryReadGrant grant,
+            RealtimeEventHistoryAuthority.HistoryReadTarget target) {
+        NativeDatasetReadPlanCodec.requireProjection(physicalProjection);
+        if (limits.metadataBytes() > NativeRealtimeHistoryReadCodec.MAX_METADATA_BYTES) {
+            throw new IllegalArgumentException("Original retained event metadata allocation exceeds its read grant");
+        }
+        limits.requireCurrent();
+        var query = session.getQueryAuthority().orElseThrow();
+        try (var ignored = query.enterOperation()) {
+            var context = retainedReadOwner(session, selection.key(), selection.owner(), selection.base());
+            var bounded = new ReadPlanningLimits(Math.min(context.deadline(), limits.deadlineEpochMs()),
+                    limits.metadataBytes());
+            var authority = requireRealtimeHistoryAuthority();
+            var page = authority.readRetainedEventStagePage(selection, afterStageSha256, 1);
+            page.requireSelection(selection, afterStageSha256, 1, bounded);
+            if (page.stages().isEmpty()) return Optional.empty();
+            var stage = page.stages().get(0);
+            var original = readReceiptAuthority.orElseThrow().selectAcceptedExactMembers(selection.base(), List.of());
+            var worker = currentRealtimeHistoryWorker(target);
+            var request = org.pangrova.protocol.v2.LanceRealtimeHistoryObserveRequest.newBuilder()
+                    .setStage(NativeRealtimeHistoryReadCodec.stage(selection, stage, catalogBinding()))
+                    .setManifest(NativeRealtimeHistoryReadCodec.manifest(
+                            selection.base(), original.closure().manifest()))
+                    .setSecurity(context.security()).setExecutionId(query.queryId()).setExecutionOwner(context.owner())
+                    .setControlEpoch(context.epoch()).setTargetWorkerId(worker.workerId())
+                    .setTargetWorker(worker.workerExecutionIdentity().toProto())
+                    .setDeadlineEpochMs(bounded.deadlineEpochMs())
+                    .setMetadataBytes(bounded.metadataBytes()).setPhysicalReadBytes(grant.physicalReadBytes())
+                    .setNativeMemoryBytes(grant.nativeMemoryBytes()).build();
+            NativeRealtimeHistoryReadCodec.requireObservation(request, false);
+            requireOwner(context.fencer(), context.anchor(), query.queryId());
+            var response = client.call(workerEndpoint(worker), command(
+                    RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_REALTIME_HISTORY_OBSERVE, request),
+                    bounded.deadlineEpochMs());
+            var result = response.getPayload().unpack(org.pangrova.protocol.v2.LanceRealtimeHistoryObserveResult.class);
+            var frozen = NativeRealtimeHistoryReadCodec.freeze(request, result, physicalProjection);
+            requireRealtimeHistoryCurrent(session, selection, afterStageSha256, page, bounded, context, target, worker);
+            return Optional.of(new RealtimeEventHistoryAuthority.FrozenStage(stage, frozen, page.nextStageSha256()));
+        } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
+            throw new NativeDatasetControlRpcException("Original event history observation is unconfirmed", malformed);
+        }
+    }
+
+    private RealtimeEventHistoryAuthority requireRealtimeHistoryAuthority() {
+        if (!(sourceCatalog instanceof RealtimeEventHistoryAuthority authority)) {
+            throw new UnsupportedOperationException("Original retained event history metadata is unavailable");
+        }
+        return authority;
+    }
+
+    private WorkerInfo currentRealtimeHistoryWorker(RealtimeEventHistoryAuthority.HistoryReadTarget target) {
+        return dependencies.workers().get().stream().filter(candidate ->
+                candidate.workerId().equals(target.workerId()) && candidate.healthState() == HealthState.ACTIVE
+                        && candidate.workerExecutionIdentity() != null
+                        && candidate.workerExecutionIdentity().toProto().equals(target.identity())
+                        && candidate.capabilityInventory().equals(target.inventory()))
+                .findFirst().orElseThrow(NativeDatasetWorkerUnavailableException::new);
+    }
+
+    private void requireRealtimeHistoryCurrent(ConnectorSession session,
+            RealtimeEventHistoryAuthority.Selection selection, String after,
+            RealtimeEventHistoryAuthority.Page original, ReadPlanningLimits bounded, RetainedReadOwner context,
+            RealtimeEventHistoryAuthority.HistoryReadTarget target, WorkerInfo worker) {
+        var query = session.getQueryAuthority().orElseThrow();
+        requireOwner(context.fencer(), context.anchor(), query.queryId());
+        retainedReadOwner(session, selection.key(), selection.owner(), selection.base());
+        var current = requireRealtimeHistoryAuthority().readRetainedEventStagePage(selection, after, 1);
+        current.requireSelection(selection, after, 1, bounded);
+        if (!original.equals(current)
+                || !workerEndpoint(worker).equals(workerEndpoint(currentRealtimeHistoryWorker(target)))) {
+            throw new IllegalStateException("Original retained history changed before its immutable freeze");
+        }
+        bounded.requireCurrent();
     }
 
     private record RetainedReadOwner(SecurityContext security, ExecutionOwnerIdentity owner, WriteCommitFencer fencer,

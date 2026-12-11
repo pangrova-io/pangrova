@@ -197,6 +197,53 @@ class LanceSelectedPartitionReader final {
     projection_.push_back(selection.spec().has_vector() ? "_distance" : "_score");
   }
 
+  // Original immutable Dataset event stage; data arrives through the same
+  // SDK task/cursor and synchronous Arrow C Data as every selected read.
+  LanceSelectedPartitionReader(std::shared_ptr<const LanceSelectedReadTask> task,
+      const protocol::v2::LanceRealtimeHistoryReadSelection& selection,
+      const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& originalTenant,
+      LanceSelectedReadOwners::Factory originalFactory, uint64_t originalReadBytes,
+      std::shared_ptr<const void> cursorWindow = {})
+      : cursor_window_(std::move(cursorWindow)), task_(std::move(task)) {
+    if (!task_ || !selection.has_stage() || !selection.stage().has_accepted_base() ||
+        !selection.stage().has_staged_fragment() || !selection.has_manifest() ||
+        !selection.has_physical_cohort_sha256() || selection.members_size() <= 0 ||
+        selection.members_size() + 2 > 256 || selection.physical_projection_size() == 0 ||
+        !storage.has_qualified_lance_realtime_history_read() || originalReadBytes == 0) {
+      throw std::invalid_argument("Retained event history lacks its original Dataset read owner");
+    }
+    task_->requireActive();
+    const auto size = selection.ByteSizeLong();
+    if (!size || size > 2 * 1024 * 1024) {
+      throw std::invalid_argument("Selected event stage exceeds its original wire bound");
+    }
+    std::string canonical(size, '\0');
+    {
+      google::protobuf::io::ArrayOutputStream output(canonical.data(), static_cast<int>(size));
+      google::protobuf::io::CodedOutputStream coded(&output);
+      coded.SetSerializationDeterministic(true);
+      if (!selection.SerializeToCodedStream(&coded) || coded.HadError()) {
+        throw std::runtime_error("Cannot encode original retained event selection");
+      }
+    }
+    std::vector<const protocol::v2::LanceReadObjectReceipt*> members{
+        &selection.manifest(), &selection.stage().staged_fragment()};
+    members.reserve(static_cast<size_t>(selection.members_size()) + 2);
+    for (const auto& member : selection.members()) {
+      if (!member.has_receipt()) throw std::invalid_argument("Missing retained event physical receipt");
+      members.push_back(&member.receipt());
+    }
+    LanceOriginalReadOwners owners(selection.stage().accepted_base(), members, storage,
+        originalTenant, task_->lease_, task_->epoch_, task_->until_, std::move(originalFactory));
+    auto slots = owners.slots();
+    handle_.reset(lance_ffi_selected_realtime_history_open(task_->handle_.get(),
+        reinterpret_cast<const uint8_t*>(canonical.data()), canonical.size(),
+        slots.data(), slots.size(), originalReadBytes));
+    if (!handle_) throw LanceSelectedReadTask::failure("Cannot open original retained event cursor");
+    task_->requireActive();
+    projection_.assign(selection.physical_projection().begin(), selection.physical_projection().end());
+  }
+
   LanceSelectedPartitionReader(const LanceSelectedPartitionReader&) = delete;
   LanceSelectedPartitionReader& operator=(const LanceSelectedPartitionReader&) = delete;
 

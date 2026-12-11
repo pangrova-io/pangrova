@@ -193,6 +193,7 @@ struct SplitConfig {
   // Only the admitted JNI parser sets this after the original task and selection seal are both checked.
   bool selected_scalar_qualified = false;
   bool selected_official_index_qualified = false;
+  bool selected_realtime_history_qualified = false;
   // Derived from the exact locally qualified selected split; not client authorization.
   std::string official_read_intent;
   std::shared_ptr<const std::vector<protocol::v2::IndexEvalHintDetail>> index_hints;

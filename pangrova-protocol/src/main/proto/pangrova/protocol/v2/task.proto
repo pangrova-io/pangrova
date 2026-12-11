@@ -131,6 +131,9 @@ message TaskRequest {
   repeated uint32 build_key_ordinals = 24;
   // One isolated maintenance group, never a publication or GC command.
   CompactionStageAdmission compaction_stage = 25;
+  // Server-authored immutable Dataset source manifest identity for one retained
+  // realtime history READ. Independently checked against its held original read.
+  bytes source_manifest_sha256 = 26;
 }
 
 // The exact, immutable metadata-only admission for one Worker compaction stage.
@@ -265,6 +268,16 @@ message ObjectStoreExecutionBinding {
   // Worker-local original private initial managed Blob CREATE output.
   // This is neither an ordinary file writer nor an independent read lease.
   QualifiedLanceOssBlobWrite qualified_lance_oss_blob_write = 10;
+  // Worker-local proof of the existing exact admitted Dataset source/read task.
+  // Its immutable source manifest and selection already passed original read
+  // owner checks. This adds neither a stored grant nor a credential.
+  QualifiedLanceRealtimeHistoryRead qualified_lance_realtime_history_read = 11;
+}
+
+message QualifiedLanceRealtimeHistoryRead {
+  bytes task_sha256 = 1;
+  bytes selection_sha256 = 2;
+  bytes source_manifest_sha256 = 3;
 }
 
 message QualifiedLanceOssBlobWrite {

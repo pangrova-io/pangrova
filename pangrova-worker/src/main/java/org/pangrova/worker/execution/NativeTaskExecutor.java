@@ -55,6 +55,7 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
 
     private volatile org.pangrova.worker.catalog.NativeScalarReadTaskQualification scalarReadQualification;
     private volatile org.pangrova.worker.catalog.NativeOfficialReadTaskQualification officialReadQualification;
+    private volatile org.pangrova.worker.catalog.NativeRealtimeHistoryReadTaskQualification historyReadQualification;
 
     /** Explicit private qualification only; ordinary bootstrap never installs this owner. */
     @org.pangrova.common.api.annotation.Internal
@@ -71,6 +72,16 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
             throw new IllegalStateException("Official ranked read already qualified");
         }
         officialReadQualification = java.util.Objects.requireNonNull(qualification);
+    }
+
+    /** Independent original immutable Dataset read qualification; no ordinary default. */
+    @org.pangrova.common.api.annotation.Internal
+    public synchronized void installHistoryReadQualification(
+            org.pangrova.worker.catalog.NativeRealtimeHistoryReadTaskQualification qualification) {
+        if (historyReadQualification != null) {
+            throw new IllegalStateException("Original retained event read already qualified");
+        }
+        historyReadQualification = java.util.Objects.requireNonNull(qualification);
     }
 
     /** Serializes only in-memory admission with close; never held during JNI. */
@@ -164,7 +175,11 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
         }
         var owner = prepareCreation(request);
         try {
-            var local = org.pangrova.worker.catalog.NativeOfficialReadTaskQualification.containsOfficial(request)
+            var local = org.pangrova.worker.catalog.NativeRealtimeHistoryReadTaskQualification.containsHistory(request)
+                    ? java.util.Optional.ofNullable(historyReadQualification).orElseThrow(() ->
+                            new IllegalStateException("No qualified original retained event READ task owner"))
+                            .prepare(request, catalogRuntime)
+                    : org.pangrova.worker.catalog.NativeOfficialReadTaskQualification.containsOfficial(request)
                     ? java.util.Optional.ofNullable(officialReadQualification).orElseThrow(() ->
                             new IllegalStateException("No qualified original official ranked READ task owner"))
                             .prepare(request, catalogRuntime)

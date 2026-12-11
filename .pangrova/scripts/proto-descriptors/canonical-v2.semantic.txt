@@ -2354,6 +2354,7 @@ file {
     field { name: "physical_file_scan" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.PhysicalFileScanDetail" oneof_index: 0 json_name: "physicalFileScan" }
     field { name: "lance_scalar_index" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceScalarIndexReadSelection" oneof_index: 0 json_name: "lanceScalarIndex" }
     field { name: "lance_official_index" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceOfficialIndexReadSelection" oneof_index: 0 json_name: "lanceOfficialIndex" }
+    field { name: "lance_realtime_history" number: 14 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceRealtimeHistoryReadSelection" oneof_index: 0 json_name: "lanceRealtimeHistory" }
     field { name: "iceberg" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.IcebergSplitDetail" oneof_index: 1 json_name: "iceberg" }
     field { name: "paimon" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.PaimonSplitDetail" oneof_index: 1 json_name: "paimon" }
     field { name: "system_table" number: 12 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.SystemTableSplitDetail" oneof_index: 1 json_name: "systemTable" }
@@ -2418,6 +2419,37 @@ file {
     field { name: "spec" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceOfficialIndexSpec" json_name: "spec" }
     field { name: "index_details_sha256" number: 9 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "indexDetailsSha256" }
     oneof_decl { name: "_field_id" }
+  }
+  message_type {
+    name: "LanceRealtimeHistoryStageSelection"
+    field { name: "accepted_base" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.AcceptedSourceSnapshotRef" json_name: "acceptedBase" }
+    field { name: "commit_fingerprint" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "commitFingerprint" }
+    field { name: "stage_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "stageSha256" }
+    field { name: "event_store_incarnation" number: 4 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "eventStoreIncarnation" }
+    field { name: "shard_id" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "shardId" }
+    field { name: "shard_version" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "shardVersion" }
+    field { name: "writer_epoch" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "writerEpoch" }
+    field { name: "source_provider" number: 8 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "sourceProvider" }
+    field { name: "source_incarnation" number: 9 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "sourceIncarnation" }
+    field { name: "topic" number: 10 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "topic" }
+    field { name: "partition" number: 11 label: LABEL_OPTIONAL type: TYPE_INT32 json_name: "partition" }
+    field { name: "first_offset" number: 12 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "firstOffset" }
+    field { name: "last_offset_exclusive" number: 13 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "lastOffsetExclusive" }
+    field { name: "rows" number: 14 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "rows" }
+    field { name: "staged_fragment" number: 15 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "stagedFragment" }
+  }
+  message_type {
+    name: "LanceRealtimeHistoryPhysicalMember"
+    field { name: "receipt" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "receipt" }
+    field { name: "format_metadata" number: 2 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "formatMetadata" }
+  }
+  message_type {
+    name: "LanceRealtimeHistoryReadSelection"
+    field { name: "stage" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceRealtimeHistoryStageSelection" json_name: "stage" }
+    field { name: "manifest" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "manifest" }
+    field { name: "members" number: 3 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceRealtimeHistoryPhysicalMember" json_name: "members" }
+    field { name: "physical_cohort_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "physicalCohortSha256" }
+    field { name: "physical_projection" number: 5 label: LABEL_REPEATED type: TYPE_STRING json_name: "physicalProjection" }
   }
   message_type {
     name: "PhysicalFileScanDetail"
@@ -3197,6 +3229,7 @@ file {
     field { name: "cdc_ingest" number: 22 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CdcIngestBinding" json_name: "cdcIngest" }
     field { name: "build_key_ordinals" number: 24 label: LABEL_REPEATED type: TYPE_UINT32 json_name: "buildKeyOrdinals" }
     field { name: "compaction_stage" number: 25 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CompactionStageAdmission" json_name: "compactionStage" }
+    field { name: "source_manifest_sha256" number: 26 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "sourceManifestSha256" }
     reserved_range { start: 23 end: 24 }
     reserved_name: "build_key_ordinal"
   }
@@ -3302,6 +3335,13 @@ file {
     field { name: "qualified_lance_official_index_read" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.QualifiedLanceOfficialIndexRead" json_name: "qualifiedLanceOfficialIndexRead" }
     field { name: "qualified_lance_oss_blob_read" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.QualifiedLanceOssBlobRead" json_name: "qualifiedLanceOssBlobRead" }
     field { name: "qualified_lance_oss_blob_write" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.QualifiedLanceOssBlobWrite" json_name: "qualifiedLanceOssBlobWrite" }
+    field { name: "qualified_lance_realtime_history_read" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.QualifiedLanceRealtimeHistoryRead" json_name: "qualifiedLanceRealtimeHistoryRead" }
+  }
+  message_type {
+    name: "QualifiedLanceRealtimeHistoryRead"
+    field { name: "task_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "taskSha256" }
+    field { name: "selection_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "selectionSha256" }
+    field { name: "source_manifest_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "sourceManifestSha256" }
   }
   message_type {
     name: "QualifiedLanceOssBlobWrite"
@@ -3916,6 +3956,40 @@ file {
     field { name: "writer_epoch" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "writerEpoch" }
     field { name: "matched_rows" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "matchedRows" }
     field { name: "inserted_rows" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "insertedRows" }
+  }
+  message_type {
+    name: "LanceRealtimeHistoryObserveRequest"
+    field { name: "stage" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceRealtimeHistoryStageSelection" json_name: "stage" }
+    field { name: "manifest" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "manifest" }
+    field { name: "security" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.SecurityContext" json_name: "security" }
+    field { name: "execution_id" number: 4 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "executionId" }
+    field { name: "execution_owner" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExecutionOwnerIdentity" json_name: "executionOwner" }
+    field { name: "control_epoch" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "controlEpoch" }
+    field { name: "target_worker_id" number: 7 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "targetWorkerId" }
+    field { name: "target_worker" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.WorkerExecutionIdentity" json_name: "targetWorker" }
+    field { name: "deadline_epoch_ms" number: 9 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "deadlineEpochMs" }
+    field { name: "metadata_bytes" number: 10 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "metadataBytes" }
+    field { name: "physical_read_bytes" number: 11 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "physicalReadBytes" }
+    field { name: "native_memory_bytes" number: 12 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "nativeMemoryBytes" }
+    field { name: "observed_members" number: 13 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceRealtimeHistoryPhysicalMember" json_name: "observedMembers" }
+  }
+  message_type {
+    name: "LanceRealtimeHistoryRequirement"
+    field { name: "relative_path" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "relativePath" }
+    field { name: "alternate_relative_path" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 0 json_name: "alternateRelativePath" proto3_optional: true }
+    field { name: "expected_bytes" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "expectedBytes" proto3_optional: true }
+    field { name: "format_metadata" number: 4 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "formatMetadata" }
+    oneof_decl { name: "_alternate_relative_path" }
+    oneof_decl { name: "_expected_bytes" }
+  }
+  message_type {
+    name: "LanceRealtimeHistoryObserveResult"
+    field { name: "request_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "requestSha256" }
+    field { name: "requirements" number: 2 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceRealtimeHistoryRequirement" json_name: "requirements" }
+    field { name: "complete" number: 3 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "complete" }
+    field { name: "members" number: 4 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceRealtimeHistoryPhysicalMember" json_name: "members" }
+    field { name: "physical_cohort_sha256" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "physicalCohortSha256" }
+    field { name: "requested_physical_read_bytes" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "requestedPhysicalReadBytes" }
   }
   options { java_package: "org.pangrova.protocol.v2" java_multiple_files: true }
   syntax: "proto3"
@@ -5857,6 +5931,7 @@ file {
     value { name: "RUNTIME_COMMAND_TYPE_RETIRE_LANCE_OFFICIAL_INDEX" number: 54 }
     value { name: "RUNTIME_COMMAND_TYPE_LANCE_OFFICIAL_INDEX_READ_PLAN" number: 55 }
     value { name: "RUNTIME_COMMAND_TYPE_DRAIN_LANCE_OFFICIAL_INDEX_LOCAL" number: 56 }
+    value { name: "RUNTIME_COMMAND_TYPE_LANCE_REALTIME_HISTORY_OBSERVE" number: 57 }
   }
   enum_type {
     name: "ExecutorCreationState"

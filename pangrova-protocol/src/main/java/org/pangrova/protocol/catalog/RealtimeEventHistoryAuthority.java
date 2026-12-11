@@ -15,6 +15,7 @@ import org.pangrova.connector.api.session.ConnectorSession;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 
 /**
  * Internal exact committed event metadata. A fixed receipt selection, accepted
@@ -140,10 +141,57 @@ public interface RealtimeEventHistoryAuthority {
     /** Original catalog and retained snapshot transaction; no Native task is issued. */
     Page readRetainedEventStagePage(Selection selection, String afterStageSha256, int limit);
 
+    /** Exact independently qualified read-only Worker; no ordinary read fallback. */
+    record HistoryReadTarget(String workerId, org.pangrova.protocol.v2.WorkerExecutionIdentity identity,
+            org.pangrova.protocol.v2.CapabilityInventory inventory) {
+        public HistoryReadTarget {
+            if (workerId == null || workerId.isBlank() || identity == null || inventory == null
+                    || identity.getAdmissionDomainId().isBlank() || identity.getIncarnationId().isBlank()
+                    || !org.pangrova.protocol.descriptor.CanonicalProtocolIdentity.current()
+                            .equals(inventory.getProtocol())) {
+                throw new IllegalArgumentException("Original retained event Worker identity/protocol differs");
+            }
+        }
+    }
+
+    /** The original explicit per-stage read grant, shared by all physical observation steps. */
+    record HistoryReadGrant(long physicalReadBytes, long nativeMemoryBytes) {
+        public HistoryReadGrant {
+            if (physicalReadBytes <= 0 || physicalReadBytes > NativeRealtimeHistoryReadCodec.MAX_READ_BYTES
+                    || nativeMemoryBytes <= 0 || nativeMemoryBytes > NativeRealtimeHistoryReadCodec.MAX_DECODED_BYTES) {
+                throw new IllegalArgumentException("Invalid original retained event read grant");
+            }
+        }
+    }
+
+    /** Completed independent source observation, to be frozen under the original Dataset manifest owner. */
+    record FrozenStage(Stage original, org.pangrova.protocol.v2.LanceRealtimeHistoryReadSelection selection,
+            String nextStageSha256) {
+        public FrozenStage {
+            Objects.requireNonNull(original);
+            Objects.requireNonNull(selection);
+            Objects.requireNonNull(nextStageSha256);
+            if (!Sha256Digests.equalSha256(
+                    java.util.HexFormat.of().formatHex(selection.getStage().getStageSha256().toByteArray()),
+                    original.stageSha256()) || (!nextStageSha256.isEmpty()
+                            && !Sha256Digests.equalSha256(nextStageSha256, original.stageSha256()))) {
+                throw new IllegalArgumentException("Retained event freeze differs from its original page stage");
+            }
+        }
+    }
+
     /** Existing original Coordinator read owner supplies the authorized frozen selection and budget. */
     @Internal
     interface ReadPlanner {
         Page planRetainedRealtimeEventPage(ConnectorSession session, Selection selection,
                 String afterStageSha256, int limit, NativeDatasetReadReceiptPort.ReadPlanningLimits limits);
+
+        /** Read only the next exact original committed stage and its official physical dependencies. */
+        default Optional<FrozenStage> observeRetainedRealtimeEventStage(ConnectorSession session,
+                Selection selection, String afterStageSha256, List<String> physicalProjection,
+                NativeDatasetReadReceiptPort.ReadPlanningLimits limits, HistoryReadGrant grant,
+                HistoryReadTarget target) {
+            throw new UnsupportedOperationException("No qualified original retained event data planner");
+        }
     }
 }

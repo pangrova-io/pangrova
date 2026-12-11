@@ -1182,6 +1182,43 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
       *intent.mutable_physical_projection() = official.exact_read_receipts().physical_projection();
       config.official_read_intent = intent.SerializeAsString();
       config.selected_official_index_qualified = true;
+    } else if (detail.has_lance_realtime_history()) {
+      const auto& events = detail.lance_realtime_history();
+      const auto& stage = events.stage();
+      const auto& accepted = stage.accepted_base();
+      if (originalAdmissionDigest.size() != 32 || request.task_kind() != proto::TASK_KIND_READ ||
+          request.splits_size() != 1 || request.operator_bindings_size() != 0 ||
+          request.exchange_inputs_size() != 0 || request.execution_options().has_write() ||
+          request.has_worker_local_copy_input() || split.length() != 0 ||
+          !events.has_stage() || !stage.has_accepted_base() || !stage.has_staged_fragment() ||
+          !events.has_manifest() || !events.has_physical_cohort_sha256() ||
+          events.members_size() <= 0 || events.members_size() + 2 > 256 ||
+          events.physical_projection_size() == 0 || stage.shard_id().size() != 16 ||
+          stage.shard_version() == 0 || stage.writer_epoch() == 0 || stage.rows() == 0 ||
+          stage.rows() > 10'000 || accepted.version() != 2 || !accepted.has_catalog() ||
+          accepted.catalog().SerializeAsString() != split.catalog().SerializeAsString() ||
+          accepted.tenant_id() != request.security().tenant_id() ||
+          accepted.dataset_uri() != split.opaque_location() ||
+          std::to_string(accepted.version()) != split.source_snapshot()) {
+        throw std::runtime_error("Private event history requires its independently held Dataset source");
+      }
+      const auto& local = pangrova::resource::requireWorkerLocalStorage(request.worker_local_storage_bindings(),
+          split.catalog(), request.security().tenant_id(), accepted.dataset_uri());
+      const auto& marker = local.qualified_lance_realtime_history_read();
+      const auto wire = events.SerializeAsString();
+      const auto selectionDigest = sha256(wire.data(), wire.size());
+      const auto expected = accepted.table_id() + ":" + std::to_string(accepted.version()) +
+          ":realtime-history:" + hex(selectionDigest);
+      if (!local.has_s3() || local.has_oss() || !local.has_qualified_lance_realtime_history_read() ||
+          !marker.GetReflection()->GetUnknownFields(marker).empty() ||
+          !constantTimeEqual(marker.task_sha256(), std::string(originalAdmissionDigest)) ||
+          !constantTimeEqual(marker.selection_sha256(), selectionDigest) ||
+          marker.source_manifest_sha256().size() != 32 ||
+          !constantTimeEqual(marker.source_manifest_sha256(), request.source_manifest_sha256()) ||
+          split.data_object_id() != expected) {
+        throw std::runtime_error("Private event history differs from its exact local Dataset read admission");
+      }
+      config.selected_realtime_history_qualified = true;
     } else if (!detail.has_scan_partition() || split.length() != 0
         || detail.scan_partition().manifest_sha256().algorithm() != proto::Checksum::ALGORITHM_SHA256
         || detail.scan_partition().manifest_sha256().digest().size() != 32

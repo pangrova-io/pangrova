@@ -43,6 +43,36 @@ public interface ConnectorSnapshotMetadata {
         return Optional.empty();
     }
 
+    /**
+     * The metadata-only accepted base for an explicitly selected retained event history.
+     * Its declaration is not a physical event scan or a proof of shard retention.
+     */
+    default Optional<RealtimeHistoryBase> retainedRealtimeHistoryBase(
+            ConnectorSession session, ConnectorTableHandle table) {
+        return Optional.empty();
+    }
+
+    /**
+     * Original immutable declaration and publication; event rows and physical work units remain unknown
+     * until the separately retained history is frozen.
+     *
+     * @param selection original metadata-only immutable snapshot selection
+     * @param publication original accepted base publication
+     */
+    @Experimental
+    record RealtimeHistoryBase(ConnectorReadSelection selection, AcceptedSourceSnapshot publication) {
+        public RealtimeHistoryBase {
+            java.util.Objects.requireNonNull(selection, "selection");
+            java.util.Objects.requireNonNull(publication, "publication");
+            if (selection.state() != org.pangrova.connector.api.enums.ReadSnapshotState.SNAPSHOT
+                    || selection.snapshotId().orElseThrow() != publication.version()
+                    || !selection.statistics().equals(org.pangrova.connector.api.metadata.table.TableStatistics.UNKNOWN)
+                    || selection.statisticsVersion().isPresent()) {
+                throw new IllegalArgumentException("Original history base is metadata-only, not event cardinality");
+            }
+        }
+    }
+
     /** Qualified metadata-only external source registration; default is not available. */
     default Optional<ExternalSourceRegistrationService> externalSourceRegistration(ConnectorSession session) {
         return Optional.empty();
