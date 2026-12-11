@@ -54,7 +54,7 @@ final class PaimonMowPlacement {
         }
         if (worker.workerExecutionIdentity() == null) return false;
         var peer = new PaimonMowCompactionQualification.Peer(worker.workerId(), worker.workerExecutionIdentity());
-        return qualified.stream().anyMatch(role -> role.catalog().equals(work.catalog())
+        return qualified.stream().anyMatch(role -> role.matchesCatalog(work.catalog())
                 && role.tenant().equals(security.getTenantId()) && role.workers().contains(peer));
     }
 }

@@ -199,12 +199,13 @@ final class QueryBootstrap {
         var roles = new java.util.HashMap<Class<?>, java.util.function.Supplier<?>>();
         factory.ifPresent(paimon -> roles.put(PaimonWorkerStageOperations.class,
                 () -> paimonStageOperations(paimon)));
-        iceberg.ifPresent(catalogs -> {
-            icebergStageOperations = catalogs.operations(new IssuedCompactionStages(
+        if (iceberg.isPresent()) {
+            var operations = iceberg.orElseThrow().operations(new IssuedCompactionStages(
                     new org.pangrova.persistence.workflow.postgresql.maintenance.JdbcCompactionWorkerAuthority(
                             metadataDataSource)));
-            roles.put(IcebergWorkerStageOperations.class, () -> icebergStageOperations);
-        });
+            icebergStageOperations = operations;
+            roles.put(IcebergWorkerStageOperations.class, () -> operations);
+        }
         compactionStageTransport = java.util.Objects.requireNonNull(
                 deployment.stageControl().start(new CoordinatorStageServices(roles)), "qualified stage transport");
         // Retain the opened owner if host installation fails. Bootstrap rollback joins

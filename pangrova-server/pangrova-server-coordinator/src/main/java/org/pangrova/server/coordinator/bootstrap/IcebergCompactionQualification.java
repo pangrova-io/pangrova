@@ -49,5 +49,15 @@ public record IcebergCompactionQualification(CatalogExecutionBinding catalog, St
             throw new IllegalArgumentException(
                     "An exact independently qualified Iceberg catalog and tenant are required");
         }
+        catalog = catalog.toBuilder().build();
+    }
+
+    @Override
+    public CatalogExecutionBinding catalog() {
+        return catalog.toBuilder().build();
+    }
+
+    boolean matchesCatalog(CatalogExecutionBinding binding) {
+        return catalog.equals(binding);
     }
 }

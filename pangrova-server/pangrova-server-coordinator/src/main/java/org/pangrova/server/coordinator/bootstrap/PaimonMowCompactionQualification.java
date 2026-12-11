@@ -23,6 +23,16 @@ public record PaimonMowCompactionQualification(CatalogExecutionBinding catalog, 
                 || tenant == null || tenant.isBlank() || !tenant.equals(tenant.strip()) || workers.isEmpty()) {
             throw new IllegalArgumentException("Expected one independently qualified Paimon MOW original");
         }
+        catalog = catalog.toBuilder().build();
+    }
+
+    @Override
+    public CatalogExecutionBinding catalog() {
+        return catalog.toBuilder().build();
+    }
+
+    boolean matchesCatalog(CatalogExecutionBinding binding) {
+        return catalog.equals(binding);
     }
 
     public record Peer(String workerId, WorkerExecutionIdentity identity) {

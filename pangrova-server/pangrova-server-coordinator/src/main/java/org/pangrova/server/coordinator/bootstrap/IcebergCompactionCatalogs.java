@@ -69,7 +69,7 @@ public final class IcebergCompactionCatalogs {
 
     private boolean admits(CatalogExecutionBinding binding, String tenant) {
         var qualified = scopes.get(key(binding, tenant));
-        return qualified != null && qualified.catalog().equals(binding);
+        return qualified != null && qualified.matchesCatalog(binding);
     }
 
     private Current current(CatalogExecutionBinding binding, String tenant) {
