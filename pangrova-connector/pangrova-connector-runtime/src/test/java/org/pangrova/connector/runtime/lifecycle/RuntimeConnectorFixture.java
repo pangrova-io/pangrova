@@ -3,6 +3,11 @@ package org.pangrova.connector.runtime.lifecycle;
 import org.pangrova.batch.api.page.Page;
 import org.pangrova.common.file.CopyFilePublication;
 import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
+import org.pangrova.connector.api.compaction.CompactionMaintenance;
+import org.pangrova.connector.api.compaction.CompactionMaintenanceProvider;
+import org.pangrova.connector.api.compaction.CompactionPlan;
+import org.pangrova.connector.api.compaction.CompactionPlanPage;
+import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.connector.api.data.ConnectorPageSink;
 import org.pangrova.connector.api.data.ConnectorPageSinkProvider;
 import org.pangrova.connector.api.data.ConnectorPageSource;
@@ -16,6 +21,7 @@ import org.pangrova.connector.api.index.CommitEvent;
 import org.pangrova.connector.api.index.CommitListener;
 import org.pangrova.connector.api.enums.CommitEventType;
 import org.pangrova.connector.api.index.FileSystemAccessor;
+import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.metadata.ConnectorSplit;
@@ -31,7 +37,9 @@ import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.metadata.table.TableStatistics;
+import org.pangrova.connector.api.metadata.table.TableVersionToken;
 import org.pangrova.connector.api.plugin.Connector;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.transaction.ConnectorTransactionHandle;
@@ -45,6 +53,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.OptionalInt;
 
 /** Connector service calls are executed from the packaged test plugin, not the host classpath. */
 final class RuntimeConnectorFixture implements Connector {
@@ -123,11 +132,93 @@ final class RuntimeConnectorFixture implements Connector {
         }
     }
 
+    private static final class MetadataCompaction implements CompactionMaintenance {
+        @Override
+        public CompactionPlan plan(ConnectorMaintenanceRun run, TableIdentity table, CompactionPlan.Budget budget,
+                Runnable checkpoint) {
+            requireOwner();
+            checkpoint.run();
+            requireOwner();
+            return new CompactionPlan(run, table, new TableVersionToken(table.format(), run.versionBefore()),
+                    "1".repeat(64), budget);
+        }
+
+        @Override
+        public CompactionPlanPage nextPage(CompactionPlanPage.Cursor cursor, Runnable checkpoint) {
+            requireOwner();
+            checkpoint.run();
+            requireOwner();
+            var scope = new CompactionPlan.Scope("2".repeat(64), "3".repeat(64), OptionalInt.empty());
+            var group = new CompactionPlan.Group(cursor.ordinal(), scope,
+                    cursor.ordinal() == 0 ? "4".repeat(64) : "5".repeat(64), "file-" + cursor.ordinal(),
+                    2, 12, 24);
+            Optional<CompactionPlanPage.Cursor> next = cursor.ordinal() == 0
+                    ? Optional.of(new CompactionPlanPage.Cursor(cursor.plan(), 1, Optional.of("next")))
+                    : Optional.empty();
+            return new CompactionPlanPage(cursor, List.of(group), next);
+        }
+
+        @Override
+        public Optional<PlanPageSource> planPages(CompactionPlan plan, Runnable checkpoint) {
+            requireOwner();
+            return Optional.of(visitor -> {
+                requireOwner();
+                var first = nextPage(CompactionPlanPage.Cursor.start(plan), checkpoint);
+                visitor.accept(first);
+                requireOwner();
+                visitor.accept(nextPage(first.next().orElseThrow(), checkpoint));
+                requireOwner();
+            });
+        }
+
+        @Override
+        public Optional<PlanPageCursor> openPlanCursor(CompactionPlan plan, Runnable checkpoint) {
+            requireOwner();
+            checkpoint.run();
+            requireOwner();
+            return Optional.of(new MetadataPlanCursor(this, CompactionPlanPage.Cursor.start(plan)));
+        }
+
+        @Override public CompactionStage.Receipt stage(CompactionStage.Attempt attempt, Runnable requireActive) {
+            throw new UnsupportedOperationException("Metadata-only test fixture");
+        }
+    }
+
+    private static final class MetadataPlanCursor implements CompactionMaintenance.PlanPageCursor {
+        private final MetadataCompaction maintenance;
+        private CompactionPlanPage.Cursor cursor;
+
+        private MetadataPlanCursor(MetadataCompaction maintenance, CompactionPlanPage.Cursor cursor) {
+            this.maintenance = maintenance;
+            this.cursor = cursor;
+        }
+
+        @Override public CompactionPlanPage next(Runnable checkpoint) {
+            requireOwner();
+            var page = maintenance.nextPage(cursor, checkpoint);
+            cursor = page.next().orElse(null);
+            return page;
+        }
+
+        @Override public void close() {
+            requireOwner();
+            cursor = null;
+        }
+    }
+
     private record Handle() implements ConnectorTableHandle {
     }
 
     private static final class Metadata implements ConnectorMetadata, ConnectorSplitManager,
-            CopyFilePublicationMetadata {
+            CopyFilePublicationMetadata, CompactionMaintenanceProvider {
+        @Override
+        public Optional<CompactionMaintenance> compactionMaintenance(ConnectorSession session,
+                ConnectorTableHandle table, ConnectorMaintenanceRun run) {
+            requireOwner();
+            if (!(table instanceof Handle)) throw new IllegalArgumentException("Unexpected compaction table");
+            return Optional.of(new MetadataCompaction());
+        }
+
         @Override
         public ConnectorTableHandle getTableHandle(ConnectorSession session, SchemaTableName table) {
             requireOwner();

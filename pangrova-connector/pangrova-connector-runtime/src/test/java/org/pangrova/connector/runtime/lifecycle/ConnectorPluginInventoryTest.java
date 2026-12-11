@@ -3,10 +3,16 @@ package org.pangrova.connector.runtime.lifecycle;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.exception.ConfigurationException;
+import org.pangrova.connector.api.compaction.CompactionMaintenance;
+import org.pangrova.connector.api.compaction.CompactionMaintenanceProvider;
+import org.pangrova.connector.api.compaction.CompactionPlan;
+import org.pangrova.connector.api.compaction.CompactionPlanPage;
 import org.pangrova.connector.api.enums.ConnectorRole;
 import org.pangrova.connector.api.enums.IndexEvalResult;
+import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.CopyFilePublicationMetadata;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.plugin.ConnectorFactory;
 import org.pangrova.connector.api.metadata.ConnectorStorageContract;
 
@@ -17,6 +23,9 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.ArrayList;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -99,6 +108,60 @@ class ConnectorPluginInventoryTest {
                 connector.shutdown();
             }
             assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(caller);
+        }
+    }
+
+    @Test
+    void externalCompactionMetadataSupportsBothDeferredTraversalsUnderItsOriginalOwner() throws Exception {
+        writePluginJar("runtime", true);
+        ClassLoader caller = Thread.currentThread().getContextClassLoader();
+        try (var plugins = open(ConnectorRole.COORDINATOR)) {
+            var connector = plugins.registry().require("test-plugin").create("runtime", Map.of(), null);
+            try {
+                var metadata = connector.getMetadata(null);
+                var handle = metadata.getTableHandle(null, new SchemaTableName("schema", "table"));
+                var run = new ConnectorMaintenanceRun(UUID.randomUUID(), UUID.randomUUID(), "fixture", 1, "v1");
+                var table = new TableIdentity("test-plugin", "physical-table", "file:/warehouse/table", "");
+                var budget = new CompactionPlan.Budget(1, 4096, 2, 4096, 4096, 1, 4096);
+                var checkpoints = new AtomicInteger();
+                Runnable checkpoint = () -> {
+                    assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(caller);
+                    checkpoints.incrementAndGet();
+                };
+                var maintenance = CompactionMaintenanceProvider.resolve(metadata, null, handle, run).orElseThrow();
+                var plan = maintenance.plan(run, table, budget, checkpoint);
+                var first = maintenance.nextPage(CompactionPlanPage.Cursor.start(plan), checkpoint);
+                var second = maintenance.nextPage(first.next().orElseThrow(), checkpoint);
+                var visited = new ArrayList<CompactionPlanPage>();
+                var source = maintenance.planPages(plan, checkpoint).orElseThrow();
+                source.visit(page -> {
+                    assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(caller);
+                    visited.add(page);
+                });
+                assertThat(visited).containsExactly(first, second);
+                var cursor = maintenance.openPlanCursor(plan, checkpoint).orElseThrow();
+                assertThatThrownBy(connector::shutdown).isInstanceOf(IllegalStateException.class)
+                        .hasMessageContaining("undrained invocations or resources");
+                verifyDeferredCompactionCursor(cursor, checkpoint, first, second);
+                assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(caller);
+                assertThat(checkpoints).hasValue(8);
+            } finally {
+                connector.shutdown();
+            }
+        }
+        assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(caller);
+    }
+
+    private static void verifyDeferredCompactionCursor(CompactionMaintenance.PlanPageCursor cursor,
+            Runnable checkpoint, CompactionPlanPage first, CompactionPlanPage second) throws Exception {
+        try (cursor) {
+            var executor = Executors.newSingleThreadExecutor();
+            try {
+                assertThat(executor.submit(() -> cursor.next(checkpoint)).get(5, TimeUnit.SECONDS)).isEqualTo(first);
+                assertThat(executor.submit(() -> cursor.next(checkpoint)).get(5, TimeUnit.SECONDS)).isEqualTo(second);
+            } finally {
+                executor.shutdownNow();
+            }
         }
     }
 

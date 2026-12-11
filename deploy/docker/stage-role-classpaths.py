@@ -451,6 +451,10 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import org.pangrova.common.lifecycle.ResourceCloser;
+import org.pangrova.connector.api.compaction.CompactionMaintenanceProvider;
+import org.pangrova.connector.api.compaction.CompactionPlan;
+import org.pangrova.connector.api.compaction.CompactionPlanPage;
+import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.enums.ConnectorRole;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
@@ -574,11 +578,17 @@ public class ReleaseIsolatedCatalogProbe {
             if (candidate.format() == Format.ICEBERG) {
                 var rows = List.of(TypedRow.builder().putRaw("id", 1L).putString("value", "alpha").build(),
                                    TypedRow.builder().putRaw("id", 2L).putString("value", "beta").build());
-                try (var sink = connector.getPageSinkProvider().createPageSink(
-                        ConnectorTransactionHandle.empty(), session, output)) {
-                    sink.appendPage(new Page(DEFINITION.columns(), rows));
-                    metadata.finishDistributedWrite(session, output, List.of(sink.finishWithMetadata()));
+                // Two independently written original SDK files retain the same two rows,
+                // allowing the private role probe to enumerate a real metadata rewrite group.
+                var fragments = new ArrayList<byte[]>();
+                for (var row : rows) {
+                    try (var sink = connector.getPageSinkProvider().createPageSink(
+                            ConnectorTransactionHandle.empty(), session, output)) {
+                        sink.appendPage(new Page(DEFINITION.columns(), List.of(row)));
+                        fragments.add(sink.finishWithMetadata());
+                    }
                 }
+                metadata.finishDistributedWrite(session, output, fragments);
             }
         }
 
@@ -595,6 +605,7 @@ public class ReleaseIsolatedCatalogProbe {
                     candidate.format() + " did not reopen the actual shared typed declaration");
             if (candidate.format() == Format.ICEBERG) {
                 verifyIcebergRows(metadata, handle);
+                verifyIcebergCompactionPages(metadata, handle);
             }
             // Format-owned handles identify the genuine serving loader without private reflection.
             return handle.getClass().getClassLoader();
@@ -636,6 +647,58 @@ public class ReleaseIsolatedCatalogProbe {
             }
             require(observed.equals(Map.of(1L, "alpha", 2L, "beta")), "Data roundtrip mismatch " + observed);
             System.out.println("Private Iceberg data roundtrip rows=" + observed.size());
+        }
+
+        private void verifyIcebergCompactionPages(org.pangrova.connector.api.metadata.ConnectorMetadata metadata,
+                org.pangrova.connector.api.metadata.table.ConnectorTableHandle handle) {
+            // This metadata-only proof does not admit, stage or publish a maintenance run.
+            var caller = Thread.currentThread().getContextClassLoader();
+            int[] checkpoints = {0};
+            Runnable checkpoint = () -> {
+                require(Thread.currentThread().getContextClassLoader() == caller,
+                        "Iceberg metadata planner did not restore caller context");
+                checkpoints[0]++;
+            };
+            var table = metadata.getTableIdentity(session, handle).orElseThrow();
+            var version = metadata.observeVersion(session, handle).orElseThrow();
+            var run = new ConnectorMaintenanceRun(java.util.UUID.randomUUID(), java.util.UUID.randomUUID(),
+                    "release-probe", 1, version.token());
+            var bytes = 1024L * 1024 * 1024;
+            var budget = new CompactionPlan.Budget(1, 1024 * 1024, 64, bytes, bytes, 8, bytes);
+            var maintenance = CompactionMaintenanceProvider.resolve(metadata, session, handle, run).orElseThrow();
+            var plan = maintenance.plan(run, table, budget, checkpoint);
+            var exact = new ArrayList<CompactionPlanPage>();
+            var position = CompactionPlanPage.Cursor.start(plan);
+            while (true) {
+                var page = maintenance.nextPage(position, checkpoint);
+                exact.add(page);
+                if (page.next().isEmpty()) break;
+                position = page.next().orElseThrow();
+            }
+            var visited = new ArrayList<CompactionPlanPage>();
+            maintenance.planPages(plan, checkpoint).orElseThrow().visit(page -> {
+                require(Thread.currentThread().getContextClassLoader() == caller,
+                        "Iceberg deferred page visitor did not restore caller context");
+                visited.add(page);
+            });
+            require(visited.equals(exact), "Iceberg synchronous and repeated planning pages differ");
+            var cursored = new ArrayList<CompactionPlanPage>();
+            try (var cursor = maintenance.openPlanCursor(plan, checkpoint).orElseThrow()) {
+                while (true) {
+                    var page = cursor.next(checkpoint);
+                    cursored.add(page);
+                    if (page.next().isEmpty()) break;
+                }
+            }
+            require(cursored.equals(exact) && checkpoints[0] > 0,
+                    "Iceberg deferred cursor differs from the original metadata pages");
+            int files = exact.stream().flatMap(page -> page.groups().stream())
+                    .mapToInt(CompactionPlan.Group::inputFiles).sum();
+            require(files == 2, "Expected two actual original Iceberg input files, observed " + files);
+            require(Thread.currentThread().getContextClassLoader() == caller,
+                    "Iceberg metadata cursor did not restore caller context");
+            System.out.println("Private Iceberg metadata pages=" + exact.size() + " inputFiles=" + files
+                    + " checkpoints=" + checkpoints[0] + ", both deferred traversals verified");
         }
 
         @Override public void close() {

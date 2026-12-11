@@ -3,6 +3,7 @@ package org.pangrova.connector.runtime.lifecycle;
 import org.pangrova.connector.api.clustering.ClusteringCapability;
 import org.pangrova.connector.api.clustering.ClusteringMaintenance;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
+import org.pangrova.connector.api.compaction.CompactionMaintenanceProvider;
 import org.pangrova.connector.api.data.ColumnarPageSink;
 import org.pangrova.connector.api.data.ConnectorCdcPageSink;
 import org.pangrova.connector.api.data.ConnectorPageSink;
@@ -80,7 +81,8 @@ final class ConnectorInvocationScope {
             SourceProvider.class, ConnectorIndexCapabilities.class, FileSystemAccessor.class, ColumnValueReader.class,
             ColumnValueReader.RowCursor.class, SnapshotAwareMetadata.class, SnapshotPinProvider.class,
             NativeIndexEvaluator.class, ClusteringCapability.class, ClusteringMaintenance.class,
-            CompactionMaintenance.class);
+            CompactionMaintenanceProvider.class, CompactionMaintenance.class,
+            CompactionMaintenance.PlanPageSource.class, CompactionMaintenance.PlanPageCursor.class);
     private static final Set<Class<?>> SERVICE_TYPES = Set.copyOf(SERVICES);
 
     private final ClassLoader loader;
@@ -163,7 +165,8 @@ final class ConnectorInvocationScope {
     private static boolean ownsResource(Object value) {
         return value instanceof ConnectorPageSink || value instanceof ConnectorPageSource
                 || value instanceof ConnectorSplitSource || value instanceof FileSystemAccessor
-                || value instanceof ColumnValueReader || value instanceof ColumnValueReader.RowCursor;
+                || value instanceof ColumnValueReader || value instanceof ColumnValueReader.RowCursor
+                || value instanceof CompactionMaintenance.PlanPageCursor;
     }
 
     private Object result(Method method, Object value) {
@@ -223,6 +226,38 @@ final class ConnectorInvocationScope {
 
     private CommitListener commitListener(CommitListener listener, ClassLoader caller) {
         return event -> invokeHostCallback(caller, () -> listener.onCommit(event));
+    }
+
+    private <T> Consumer<T> hostVisitor(Consumer<T> visitor, ClassLoader caller) {
+        return page -> invokeHostCallback(caller, () -> visitor.accept(page));
+    }
+
+    private Object scopedArgument(Method method, Object value, ClassLoader caller) {
+        Object delegate = argument(value);
+        if (delegate instanceof CommitListener listener && method.getName().equals("registerCommitListener")) {
+            return commitListener(listener, caller);
+        }
+        if (delegate instanceof Runnable checkpoint && usesPlanningCheckpoint(method)) {
+            return (Runnable) () -> invokeHostCallback(caller, checkpoint);
+        }
+        if (delegate instanceof Consumer<?> visitor
+                && method.getDeclaringClass() == CompactionMaintenance.PlanPageSource.class
+                && method.getName().equals("visit")) {
+            return hostVisitor(visitor, caller);
+        }
+        return delegate;
+    }
+
+    private static boolean usesPlanningCheckpoint(Method method) {
+        Class<?> owner = method.getDeclaringClass();
+        if (owner == CompactionMaintenance.PlanPageCursor.class) {
+            return method.getName().equals("next");
+        }
+        if (owner != CompactionMaintenance.class) return false;
+        return switch (method.getName()) {
+            case "plan", "nextPage", "planPages", "openPlanCursor" -> true;
+            default -> false;
+        };
     }
 
     private void invokeHostCallback(ClassLoader caller, Runnable call) {
@@ -320,10 +355,7 @@ final class ConnectorInvocationScope {
                         Object[] unwrapped = arguments == null ? null : arguments.clone();
                         if (unwrapped != null) {
                             for (int index = 0; index < unwrapped.length; index++) {
-                                Object value = argument(unwrapped[index]);
-                                unwrapped[index] = value instanceof CommitListener listener
-                                        && method.getName().equals("registerCommitListener")
-                                        ? commitListener(listener, caller) : value;
+                                unwrapped[index] = scopedArgument(method, unwrapped[index], caller);
                             }
                         }
                         Object value = method.invoke(delegate, unwrapped);
