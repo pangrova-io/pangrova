@@ -13,6 +13,8 @@ import org.pangrova.protocol.v2.FileSplitDetail;
 import org.pangrova.protocol.v2.IcebergSplitDetail;
 import org.pangrova.protocol.v2.IcebergReadMode;
 import org.pangrova.protocol.v2.TaskKind;
+import org.pangrova.protocol.v2.TaskRequest;
+import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec;
 
 import java.net.URI;
 import java.nio.ByteBuffer;
@@ -196,6 +198,32 @@ public final class ExactSourceReadContract {
             if (require(split).provider() == StorageType.S3) return;
         }
         requireOrdinaryReaderSupported(split);
+    }
+
+    public static boolean requiresExactFileReader(DataSplit split) {
+        return publicationRoot(split).isPresent() || split.hasExactSourceRevision()
+                || split.getSplitId().startsWith(ID_PREFIX);
+    }
+
+    /** The full original task contract is required for retained terminal exports, never the task kind alone. */
+    public static void requireTaskReadersSupported(TaskRequest request) {
+        boolean terminal = request.getTaskKind() == TaskKind.TASK_KIND_BACKGROUND_EXPORT
+                && request.getSplitsList().stream().anyMatch(ExactSourceReadContract::requiresExactFileReader);
+        if (!terminal) {
+            request.getSplitsList().forEach(split -> requireTaskReaderSupported(split, request.getTaskKind()));
+            return;
+        }
+        var projection = NativeDatasetReadPlanCodec.terminalExportProjection(request);
+        NativeDatasetReadPlanCodec.requireTerminalReadBudget(request, projection);
+        for (var split : request.getSplitsList()) {
+            if (!requiresExactFileReader(split)) continue;
+            var source = publicationScope(split).orElseThrow(() ->
+                    new IllegalArgumentException("Terminal exact file requires its original retained table root"));
+            if (locatorKind(source.format().name()) != ExactSourceLocatorKind.OBJECT_REVISION
+                    || require(split).provider() != StorageType.S3) {
+                throw new IllegalArgumentException("Terminal exact file must use its qualified original S3 reader");
+            }
+        }
     }
 
     /** Path-only readers, including prefetch, must never open an exact split. */

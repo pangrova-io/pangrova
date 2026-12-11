@@ -23,6 +23,19 @@ import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.v2.TaskRequest;
 import java.time.Clock;
 import java.time.ZoneOffset;
+import io.substrait.proto.SetRel;
+import org.pangrova.protocol.source.ExactSourceReadContract;
+import org.pangrova.protocol.v2.IcebergReadMode;
+import org.pangrova.protocol.v2.IcebergSplitDetail;
+import org.pangrova.protocol.v2.LsmLevelDetail;
+import org.pangrova.protocol.v2.PaimonChangelogProducer;
+import org.pangrova.protocol.v2.PaimonMergeEngine;
+import org.pangrova.protocol.v2.PaimonMergePolicy;
+import org.pangrova.protocol.v2.PaimonReadMode;
+import org.pangrova.protocol.v2.PaimonSplitDetail;
+import org.pangrova.protocol.v2.PhysicalFileReference;
+import org.pangrova.protocol.v2.PhysicalFileScanDetail;
+import org.pangrova.protocol.v2.SchemaEvolution;
 import io.substrait.proto.NamedStruct;
 import io.substrait.proto.Plan;
 import io.substrait.proto.PlanRel;
@@ -200,14 +213,17 @@ class DatasetNativePartitionPlanTest {
     @Test
     void qualifiedTerminalExportHydratesOnlyOriginalReceiptsWithinItsCommittedGrant() throws Exception {
         var original = split(7);
-        var exported = TabularExportPlanBuilder.build(protectedPlan());
+        var iceberg = icebergFile();
+        var paimon = paimonFile();
+        byte[] relational = mixedPlan(iceberg.getSourceId(), paimon.getSourceId());
+        var exported = TabularExportPlanBuilder.build(relational);
         var binding = OperatorBinding.newBuilder().setPlanNodeId(exported.planNodeId())
                 .setCapability(exported.capability()).setOutputArtifact(ArtifactWriteBinding.newBuilder()
                         .setArtifactType(GenerationOutputTypeIds.TABULAR_EXPORT).setFormat(exported.format())
                         .setExecutionKind(ArtifactExecutionKind.ARTIFACT_EXECUTION_KIND_EXPORT)
                         .setWorkKind(ArtifactWorkKind.ARTIFACT_WORK_KIND_RELATIONAL_PARTITION)
                         .setTabularOutputSchema(SubstraitRelationLayout.rootSchema(
-                                Plan.parseFrom(protectedPlan()).getRelations(0).getRoot()))).build();
+                                Plan.parseFrom(relational).getRelations(0).getRoot()))).build();
         Instant now = Instant.now();
         var task = TaskRequest.newBuilder().setTaskKind(TaskKind.TASK_KIND_BACKGROUND_EXPORT)
                 .setDeadlineEpochMs(now.plusSeconds(60).toEpochMilli())
@@ -218,11 +234,11 @@ class DatasetNativePartitionPlanTest {
                 .setSubstraitPlan(ByteString.copyFrom(exported.planBytes())).addOperatorBindings(binding)
                 .setResourceGrant(StageResourceGrant.newBuilder().setCpuSlots(1)
                         .setNativeMemoryBytes(1024L * 1024 * 1024).setObjectStoreReadBytes(1024L * 1024 * 1024))
-                .addSplits(original).build();
+                .addSplits(original).addSplits(iceberg).addSplits(paimon).build();
         var job = new GenerationJob("tenant", "original-job", "training-dataset/test",
                 GenerationOutputTypeIds.TABULAR_EXPORT, "generation", SOURCE, "3", GenerationExecutionKind.EXPORT,
                 GenerationDependencySet.sourceSnapshotsWithOutputSchema(
-                        Map.of(SOURCE, "3", "lake.db.other", "5"), "a".repeat(64)),
+                        Map.of(SOURCE, "3", iceberg.getSourceId(), "1", paimon.getSourceId(), "1"), "a".repeat(64)),
                 GenerationEmptyPartitionPolicy.ALLOW_ZERO_ROWS, "s3://bucket/exports", "format", 1, 0,
                 "b".repeat(64), "writer", "", "original-job", 1, 0, GenerationJobState.RUNNING, 0, now, now, now);
         var inventory = CapabilityInventory.newBuilder().setNativeEngineVersion("protocol-fixture").build();
@@ -242,8 +258,60 @@ class DatasetNativePartitionPlanTest {
         assertThat(actual.getSplits(0).getFileDetail().getScanPartition().getExactReadReceipts()
                 .getPhysicalProjectionList()).containsExactly("key");
         assertThat(actual.toBuilder().setSplits(0, original).build()).isEqualTo(task);
+        assertThat(actual.getSplits(1)).isEqualTo(iceberg);
+        assertThat(actual.getSplits(2)).isEqualTo(paimon);
+        ExactSourceReadContract.requireTaskReadersSupported(actual);
         assertThat(preparation.workerSupport(job, restored).test(inventory)).isTrue();
         assertThat(actual.getResourceGrant()).isEqualTo(task.getResourceGrant());
+    }
+
+    private static byte[] mixedPlan(String iceberg, String paimon) throws Exception {
+        var plan = Plan.parseFrom(protectedPlan());
+        var read = plan.getRelations(0).getRoot().getInput().getRead();
+        var set = SetRel.newBuilder().setOp(SetRel.SetOp.SET_OP_UNION_ALL)
+                .addInputs(Rel.newBuilder().setRead(read));
+        for (String source : List.of(iceberg, paimon)) {
+            set.addInputs(Rel.newBuilder().setRead(read.toBuilder().setNamedTable(ReadRel.NamedTable.newBuilder()
+                    .addAllNames(List.of(source.split("\\."))))));
+        }
+        var root = plan.getRelations(0).getRoot().toBuilder().setInput(Rel.newBuilder().setSet(set));
+        return plan.toBuilder().setRelations(0, PlanRel.newBuilder().setRoot(root)).build().toByteArray();
+    }
+
+    private DataSplit icebergFile() {
+        String root = "s3://bucket/warehouse/iceberg";
+        String path = root + "/data.parquet";
+        var revision = ObjectLocation.forRoot(ExactSourceReadContract.ICEBERG_REVISION_PROFILE, StorageType.S3,
+                root, "", "us-east-1", Map.of(), Map.of()).exactRevision("data.parquet", "iceberg-v1", 200);
+        var detail = FileSplitDetail.newBuilder().setFileFormat(FileFormat.FILE_FORMAT_PARQUET)
+                .setIceberg(IcebergSplitDetail.newBuilder().setReadMode(IcebergReadMode.ICEBERG_READ_MODE_SNAPSHOT)
+                        .setSnapshotId(1).setDataFileSizeBytes(200)).build();
+        var raw = DataSplitProtoCodec.buildFileSplit(new DataSplitProtoCodec.FileSplitInput(
+                "iceberg", "ice.db.records", "1", path, path, 0, 200, Map.of(), detail)).toBuilder()
+                .setCatalog(catalog.toBuilder().setCatalogName("ice").setConnectorProvider("iceberg")).build();
+        return ExactSourceReadContract.attachIceberg(raw, revision, root);
+    }
+
+    private DataSplit paimonFile() {
+        String root = "s3://bucket/warehouse/paimon";
+        String path = root + "/data.parquet";
+        var revision = ObjectLocation.forRoot(ExactSourceReadContract.PAIMON_REVISION_PROFILE, StorageType.S3,
+                root, "", "us-east-1", Map.of(), Map.of()).exactRevision("data.parquet", "paimon-v1", 200);
+        var scan = PhysicalFileScanDetail.newBuilder().setPhysicalRows(1).setRowEnd(1).setFileSchemaId(2)
+                .setSchemaEvolution(SchemaEvolution.getDefaultInstance()).build();
+        var file = PhysicalFileReference.newBuilder().setOpaqueLocation(path).setFileSize(200)
+                .setFileFormat(FileFormat.FILE_FORMAT_PARQUET).setScan(scan).setMaxSequenceNumber(1);
+        var paimon = PaimonSplitDetail.newBuilder().setReadMode(PaimonReadMode.PAIMON_READ_MODE_APPEND)
+                .setSnapshotId(1).setMergeEngine(PaimonMergeEngine.PAIMON_MERGE_ENGINE_DEDUPLICATE)
+                .setChangelogProducer(PaimonChangelogProducer.PAIMON_CHANGELOG_PRODUCER_NONE)
+                .setMergePolicy(PaimonMergePolicy.getDefaultInstance()).addLsmLevels(
+                        LsmLevelDetail.newBuilder().setLevel(0).setTotalRecordCount(1).addFiles(file));
+        var detail = FileSplitDetail.newBuilder().setFileFormat(FileFormat.FILE_FORMAT_PARQUET)
+                .setPaimon(paimon).setPhysicalFileScan(scan).build();
+        var raw = DataSplitProtoCodec.buildFileSplit(new DataSplitProtoCodec.FileSplitInput(
+                "paimon", "paimon.db.records", "1", path, path, 0, 200, Map.of(), detail)).toBuilder()
+                .setCatalog(catalog.toBuilder().setCatalogName("paimon").setConnectorProvider("paimon")).build();
+        return ExactSourceReadContract.attachPaimon(raw, revision, root);
     }
 
     private DataSplit split(long id) {

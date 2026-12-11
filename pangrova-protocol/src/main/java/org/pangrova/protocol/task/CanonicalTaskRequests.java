@@ -173,8 +173,7 @@ public final class CanonicalTaskRequests {
         requireTaskKind(request);
         validateCopySourceStagingCommand(request);
         requireSecurityContext(request.getSecurity());
-        request.getSplitsList().forEach(split -> org.pangrova.protocol.source.ExactSourceReadContract
-                .requireTaskReaderSupported(split, request.getTaskKind()));
+        org.pangrova.protocol.source.ExactSourceReadContract.requireTaskReadersSupported(request);
         boolean compact = request.getTaskKind() == org.pangrova.protocol.v2.TaskKind.TASK_KIND_COMPACT_STAGE;
         if (compact) {
             org.pangrova.protocol.maintenance.CompactionStageCodec.decodeTask(request);

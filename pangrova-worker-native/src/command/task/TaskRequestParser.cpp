@@ -679,11 +679,70 @@ void parseSchemaEvolution(
   }
 }
 
+// This is an additional exact terminal task cohort, not a change to the
+// ordinary READ contract. The existing artifact binding validation still
+// verifies the terminal sink, original dependency vector and task authority.
+bool retainedTerminalExport(const proto::TaskRequest& request) {
+  if (request.task_kind() != proto::TASK_KIND_BACKGROUND_EXPORT || request.operator_bindings_size() != 1 ||
+      request.execution_options().direct_result_output() || request.deadline_epoch_ms() == 0 ||
+      request.resource_grant().object_store_read_bytes() == 0 || request.resource_grant().native_memory_bytes() == 0 ||
+      request.attempt().control_epoch() == 0 || request.attempt().attempt_id() == 0 ||
+      request.attempt().fencing_token() == 0 || !request.attempt().has_execution_owner()) return false;
+  const auto& owner = request.attempt().execution_owner();
+  const auto& binding = request.operator_bindings(0);
+  const auto& output = binding.output_artifact();
+  return !owner.owner_id().empty() && !owner.owner_incarnation().empty() && owner.fencing_token() != 0 &&
+      binding.has_output_artifact() && output.has_tabular_output_schema() &&
+      output.execution_kind() == proto::ARTIFACT_EXECUTION_KIND_EXPORT &&
+      output.work_kind() == proto::ARTIFACT_WORK_KIND_RELATIONAL_PARTITION;
+}
+
+void requireRetainedTerminalReadBudget(const proto::TaskRequest& request) {
+  if (request.task_kind() != proto::TASK_KIND_BACKGROUND_EXPORT) return;
+  uint64_t bytes = 0;
+  bool retained = false;
+  bool ordinary = false;
+  const uint64_t grant = request.resource_grant().object_store_read_bytes();
+  auto charge = [&](const proto::ExactObjectRevisionRef& revision) {
+    if (!retainedTerminalExport(request) || !revision.has_size_bytes() ||
+        revision.provider() != proto::ExactObjectRevisionRef::PROVIDER_S3 || revision.size_bytes() > grant - bytes) {
+      throw std::runtime_error("Retained terminal read requires its original bounded exact object grant");
+    }
+    bytes += revision.size_bytes();
+    retained = true;
+  };
+  for (const auto& selected : request.splits()) {
+    if (pangrova::split::requiresExactSourceReader(selected)) {
+      charge(selected.exact_source_revision());
+      continue;
+    }
+    if (!selected.has_file_detail() || !selected.file_detail().has_scan_partition()) {
+      ordinary = true;
+      continue;
+    }
+    const auto& partition = selected.file_detail().scan_partition();
+    if (!partition.has_accepted_snapshot() || partition.accepted_snapshot().exact_revision_scope_sha256().empty()) {
+      ordinary = true;
+      continue;
+    }
+    if (!partition.has_exact_read_receipts() || !partition.exact_read_receipts().has_manifest()) {
+      throw std::runtime_error("Retained terminal read lacks its original selected object receipts");
+    }
+    const auto& receipts = partition.exact_read_receipts();
+    charge(receipts.manifest().revision());
+    for (const auto& object : receipts.objects()) charge(object.revision());
+  }
+  if (retained && (ordinary || bytes == 0)) {
+    throw std::runtime_error("Retained terminal read requires every original exact object receipt");
+  }
+}
+
 SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& request) {
   // The ordinary DWIO path opens current keys and caches by path. It cannot
   // honor an exact provider revision, even if the file length still matches.
   if (pangrova::split::requiresExactSourceReader(split) &&
-      (request.task_kind() != proto::TASK_KIND_READ || !(split.has_iceberg_exact_table_root() || split.has_paimon_exact_table_root()) ||
+      ((request.task_kind() != proto::TASK_KIND_READ && !retainedTerminalExport(request)) ||
+       !(split.has_iceberg_exact_table_root() || split.has_paimon_exact_table_root()) ||
        split.exact_source_revision().provider() != proto::ExactObjectRevisionRef::PROVIDER_S3)) {
     throw std::runtime_error("Exact source-file revision requires a qualified version-aware Native reader");
   }
@@ -2085,6 +2144,7 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request) {
   config.substrait_plan.assign(
       request.substrait_plan().begin(), request.substrait_plan().end());
 
+  requireRetainedTerminalReadBudget(request);
   config.splits.reserve(request.splits_size());
   std::unordered_set<std::string> split_ids;
   std::unordered_set<std::string> manifest_partitions;

@@ -7,6 +7,7 @@ import org.pangrova.generation.api.exception.GenerationSourceUnqualifiedExceptio
 import org.pangrova.generation.api.exception.GenerationSourceUnsupportedException;
 import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptCodec;
+import org.pangrova.protocol.source.ExactSourceReadContract;
 import org.pangrova.protocol.substrait.SubstraitPlanCodec;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.v2.TaskKind;
@@ -77,8 +78,8 @@ public final class DurableSourceReadPreparation {
         requireCurrentDeadlines(requests);
         var candidates = new ArrayList<ReadCandidate>();
         for (var request : requests) collectReceiptCandidates(request, candidates);
-        if (candidates.isEmpty()) return requests;
-        var selected = receiptPlanner.plan(job, List.copyOf(candidates));
+        if (candidates.isEmpty() && requests.stream().noneMatch(this::requiresTerminalReader)) return requests;
+        var selected = candidates.isEmpty() ? List.<DataSplit>of() : receiptPlanner.plan(job, List.copyOf(candidates));
         requireOriginalSelections(candidates, selected);
         requireCurrentDeadlines(requests);
         var qualified = terminalInventory(job);
@@ -86,11 +87,6 @@ public final class DurableSourceReadPreparation {
             // Preserve the original private metadata-only qualification until the independent release is admitted.
             throw new GenerationSourceUnsupportedException("Durable export of exact retained receipts has no"
                     + " qualified Native materialized reader; the job cannot dispatch until one is admitted");
-        }
-        for (var request : requests) {
-            if (requiresTerminalReader(request)) {
-                NativeDatasetReadPlanCodec.terminalExportProjection(request.taskRequest());
-            }
         }
         var updated = new ArrayList<SubmitTaskRequest>(requests.size());
         int cursor = 0;
@@ -106,6 +102,7 @@ public final class DurableSourceReadPreparation {
             }
             var hydrated = task.build();
             NativeDatasetReadPlanCodec.requireTerminalReadBudget(hydrated, projection);
+            ExactSourceReadContract.requireTaskReadersSupported(hydrated);
             updated.add(request.withBoundTask(hydrated));
         }
         if (cursor != selected.size() || !qualified.equals(terminalInventory(job))) {
@@ -128,8 +125,8 @@ public final class DurableSourceReadPreparation {
     }
 
     public boolean requiresTerminalReader(SubmitTaskRequest request) {
-        return request.taskRequest().getSplitsList().stream()
-                .anyMatch(DurableSourceReadPreparation::needsExactManifest);
+        return request.taskRequest().getSplitsList().stream().anyMatch(split -> needsExactManifest(split)
+                || ExactSourceReadContract.requiresExactFileReader(split));
     }
 
     private Optional<String> terminalInventory(GenerationJob job) {

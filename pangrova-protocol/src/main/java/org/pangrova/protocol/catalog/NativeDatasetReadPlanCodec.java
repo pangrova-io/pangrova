@@ -10,6 +10,7 @@ import org.pangrova.protocol.v2.OperatorBinding;
 import org.pangrova.protocol.v2.RelationDetailEnvelope;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.Requirements;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
+import org.pangrova.protocol.source.ExactSourceReadContract;
 import org.pangrova.protocol.v2.DatasetPlanPartitionReadRequest;
 import org.pangrova.protocol.v2.DatasetPlanPartitionReadResult;
 import org.pangrova.protocol.v2.RuntimeCommandResponse;
@@ -78,6 +79,15 @@ public final class NativeDatasetReadPlanCodec {
 
         private PhysicalProjection(Map<String, ScanProjection> sources) {
             this.sources = Map.copyOf(sources);
+        }
+
+        /** Exact file readers and selected partitions share the same original named source allocation. */
+        public void requireBoundSource(DataSplit split) {
+            var source = sources.get(split.getSourceId());
+            if (source == null || !split.hasCatalog()
+                    || !source.catalog().equals(split.getCatalog().getCatalogName())) {
+                throw new IllegalArgumentException("Retained source differs from its original bound physical scan");
+            }
         }
 
         /** Verifies the split against its own original final ReadRel, not another scan's output. */
@@ -201,14 +211,18 @@ public final class NativeDatasetReadPlanCodec {
     public static void requireTerminalReadBudget(TaskRequest request, PhysicalProjection projection) {
         long bytes = 0;
         for (var split : request.getSplitsList()) {
-            if (!split.hasFileDetail() || !split.getFileDetail().hasScanPartition()) continue;
+            if (ExactSourceReadContract.requiresExactFileReader(split)) {
+                projection.requireBoundSource(split);
+                bytes = Math.addExact(bytes, ExactSourceReadContract.require(split).sizeBytes());
+                continue;
+            }
+            if (!split.hasFileDetail() || !split.getFileDetail().hasScanPartition()) {
+                throw new IllegalArgumentException(
+                        "Retained terminal source lacks its exact original physical receipt");
+            }
             var partition = split.getFileDetail().getScanPartition();
             if (!partition.hasExactReadReceipts()) {
-                if (partition.hasAcceptedSnapshot()
-                        && !partition.getAcceptedSnapshot().getExactRevisionScopeSha256().isEmpty()) {
-                    throw new IllegalArgumentException("Retained export lacks its complete original receipt cohort");
-                }
-                continue;
+                throw new IllegalArgumentException("Retained export lacks its complete original receipt cohort");
             }
             var selection = NativeDatasetReadReceiptCodec.decodeOriginalSelection(partition);
             if (!projection.requireSplit(split).equals(partition.getExactReadReceipts().getPhysicalProjectionList())) {

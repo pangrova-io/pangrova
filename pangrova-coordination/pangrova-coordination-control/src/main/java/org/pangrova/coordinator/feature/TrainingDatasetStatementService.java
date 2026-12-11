@@ -760,11 +760,8 @@ public final class TrainingDatasetStatementService {
             return Optional.empty();
         }
         var sources = members.stream().map(member -> member.hold().source()).toList();
-        // Current terminal exact receipts serve the managed partition owner only. The distinct
-        // whole-file export reader keeps its separate existing readiness gate.
-        if (sources.stream().anyMatch(source -> org.pangrova.protocol.source.ExactSourceReadContract
-                .locatorKind(source.format()) != org.pangrova.protocol.source.enums.ExactSourceLocatorKind
-                        .MANIFEST_PARTITION || !"s3".equals(java.net.URI.create(source.location()).getScheme()))) {
+        // Only independently qualified S3 source cohorts use the existing exact file/partition owners.
+        if (sources.stream().anyMatch(source -> !"s3".equals(java.net.URI.create(source.location()).getScheme()))) {
             return Optional.empty();
         }
         return servingPolicy.terminalExportInventory(sources.stream().map(SourceVersion::from).toList());

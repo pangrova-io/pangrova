@@ -34,8 +34,7 @@ public final class WorkerNativeStorageTasks {
             if (catalogs == null) throw new IllegalStateException("No original CREATE admission");
             return catalogs.prepareOrdinaryFile(request);
         }
-        request.getSplitsList().forEach(split ->
-                ExactSourceReadContract.requireTaskReaderSupported(split, request.getTaskKind()));
+        ExactSourceReadContract.requireTaskReadersSupported(request);
         boolean qualification = catalogs != null && catalogs.trainingArtifactQualification();
         var trainingRead = directTrainingRead(request, qualification);
         var candidates = qualifiedArtifactBindings(request, trainingRead, qualification);
