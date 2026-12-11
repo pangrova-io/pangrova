@@ -100,7 +100,11 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
     private record ConfiguredPaimonRole(ClassLoader host, OriginalPaimonRole role) {}
 
     @Internal
-    public record OriginalIcebergRole(Path drafts, long spoolLimit) {
+    public record OriginalIcebergRole(Path drafts, long spoolLimit, boolean cdcQualified) {
+        public OriginalIcebergRole(Path drafts, long spoolLimit) {
+            this(drafts, spoolLimit, false);
+        }
+
         public OriginalIcebergRole {
             if (drafts == null || !drafts.isAbsolute() || spoolLimit <= 0) {
                 throw new IllegalArgumentException("Expected owned original Iceberg draft bounds");
@@ -135,7 +139,7 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
         var configured = configuredIceberg.orElseThrow();
         var access = authority.orElseThrow(() -> new IllegalStateException("No registered original Iceberg transport"));
         issuedIceberg = Optional.of(IcebergIssuedTaskRuntime.qualifyScoped(plugins, configured.host(), access,
-                configured.role().drafts(), configured.role().spoolLimit()));
+                configured.role().drafts(), configured.role().spoolLimit(), configured.role().cdcQualified()));
     }
 
 
@@ -286,7 +290,7 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
             bindIssuedPaimon(taskId, request, catalogBinding, tenantId);
             return;
         }
-        if (!cdc && !nativeSink && issuedIceberg.isPresent() && issuedIceberg.orElseThrow().recognizes(request)) {
+        if (!nativeSink && issuedIceberg.isPresent() && issuedIceberg.orElseThrow().recognizes(request)) {
             bindIssuedIceberg(taskId, request, catalogBinding, tenantId);
             return;
         }

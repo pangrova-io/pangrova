@@ -914,10 +914,15 @@ final class QueryBootstrap {
     }
 
     JournaledCdcRuntime.WorkerDispatch cdcWorkerDispatch(HighAvailabilityCoordinationService service) {
+        return cdcWorkerDispatch(service, java.util.Optional.empty());
+    }
+
+    JournaledCdcRuntime.WorkerDispatch cdcWorkerDispatch(HighAvailabilityCoordinationService service,
+            java.util.Optional<IcebergOriginalSdkWriteRuntime> originalIceberg) {
         return new JournaledCdcRuntime.WorkerDispatch(service, queryDispatcher.taskDispatcher(),
                 queryDispatcher.workerSelector(), taskTracker, taskStatusReceiver, stateJournal,
                 new org.pangrova.persistence.query.postgresql.transaction.JdbcCdcPreparedExecutionStore(
-                        metadataDataSource)::record);
+                        metadataDataSource)::record, originalIceberg);
     }
 
     private boolean releaseDrainedRecovery(org.pangrova.execution.api.ownership.ExecutionAnchor claim) {

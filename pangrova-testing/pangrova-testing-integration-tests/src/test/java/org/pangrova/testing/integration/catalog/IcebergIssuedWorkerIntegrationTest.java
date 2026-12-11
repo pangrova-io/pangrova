@@ -165,7 +165,7 @@ public class IcebergIssuedWorkerIntegrationTest {
     public static void exerciseOriginalCdcS3(DataSource db, Path directory) throws Exception {
         S3SdkWireFixture.exercise(directory, "fixture-bucket", fixture ->
                 exerciseOriginalCdcRole(db, StorageType.S3, fixture.wire().endpoint(), fixture::provider,
-                        Files.createDirectory(directory.resolve("spool"))));
+                        Files.createDirectory(directory.resolve("spool")), false));
     }
 
     @Test
@@ -177,12 +177,36 @@ public class IcebergIssuedWorkerIntegrationTest {
     public static void exerciseOriginalCdcOss(DataSource db, Path directory) throws Exception {
         OssSdkWireFixture.exerciseDefaultTrust(directory, "original-iceberg-cdc-role", fixture ->
                 exerciseOriginalCdcRole(db, StorageType.OSS, fixture.wire().endpoint(), fixture::provider,
-                        Files.createDirectory(directory.resolve("spool"))));
+                        Files.createDirectory(directory.resolve("spool")), false));
+    }
+
+    @Test
+    @Timeout(120)
+    void originalEmptyCdcOfficialS3WorkerRole() throws Exception {
+        exerciseOriginalEmptyCdcS3(MigratedPostgres.create(), directory);
+    }
+
+    public static void exerciseOriginalEmptyCdcS3(DataSource db, Path directory) throws Exception {
+        S3SdkWireFixture.exercise(directory, "fixture-bucket", fixture ->
+                exerciseOriginalCdcRole(db, StorageType.S3, fixture.wire().endpoint(), fixture::provider,
+                        Files.createDirectory(directory.resolve("spool")), true));
+    }
+
+    @Test
+    @Timeout(120)
+    void originalEmptyCdcOfficialOssWorkerRole() throws Exception {
+        exerciseOriginalEmptyCdcOss(MigratedPostgres.create(), directory);
+    }
+
+    public static void exerciseOriginalEmptyCdcOss(DataSource db, Path directory) throws Exception {
+        OssSdkWireFixture.exerciseDefaultTrust(directory, "original-iceberg-empty-cdc-role", fixture ->
+                exerciseOriginalCdcRole(db, StorageType.OSS, fixture.wire().endpoint(), fixture::provider,
+                        Files.createDirectory(directory.resolve("spool")), true));
     }
 
     /** Exercise the same original task tracker, real registered TLS and immutable accepted SDK parent. */
     private static void exerciseOriginalCdcRole(DataSource db, StorageType provider, String endpoint,
-            Supplier<ObjectStoreAccessorProvider> stores, Path spool) throws Exception {
+            Supplier<ObjectStoreAccessorProvider> stores, Path spool, boolean empty) throws Exception {
         var parent = appendParent(db, provider, endpoint, stores, spool, null);
         var planned = IcebergWriteObjectAuthorityIntegrationTest.planAppend(
                 db, parent.fixture(), parent.metadata(), stores);
@@ -205,6 +229,14 @@ public class IcebergIssuedWorkerIntegrationTest {
         var format = new org.pangrova.connector.iceberg.IcebergSdkOriginalWriteFormat();
         var authority = new org.pangrova.persistence.catalog.postgresql.source.JdbcIcebergOriginalWriteReads(db);
         var owner = planned.owner();
+        var stream = originalCdcStream(db, owner);
+        var physicalSource = new org.pangrova.common.cdc.CdcSourceIncarnation("kafka", "original-cdc-source");
+        var source = new org.pangrova.connector.api.commit.CdcSourceCommitIdentity(
+                stream.streamName(), stream.checkpointId(),
+                List.of(new org.pangrova.connector.api.commit.CdcSourceCommitIdentity.OffsetRange("events", 0, 10, 11)),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.of(physicalSource));
+        var offsets = new org.pangrova.persistence.streaming.postgresql.JdbcStreamOffsetStore(db);
+        var partition = new org.pangrova.streaming.api.checkpoint.TopicPartitionOffset("events", 0);
         String taskId = "original-cdc";
         var builder = CanonicalTaskRequestTestFixture.builder(taskId, owner.executionId(), 1, 0,
                 TaskKind.TASK_KIND_CDC_INGEST, new byte[0]).clearSubstraitPlanChecksum();
@@ -219,7 +251,8 @@ public class IcebergIssuedWorkerIntegrationTest {
                 .setSpillBytes(16L * 1024 * 1024).setObjectStoreWriteBytes(16L * 1024 * 1024)
                 .setObjectStoreReadBytes(32L * 1024 * 1024));
         builder.setCdcIngest(org.pangrova.protocol.v2.CdcIngestBinding.newBuilder()
-                .setStreamId("original-cdc").setTenantId("tenant").setSourceOwnershipEpoch("1")
+                .setStreamId(stream.streamName()).setTenantId("tenant")
+                .setSourceOwnershipEpoch(Long.toString(stream.epoch()))
                 .setSourceProvider("kafka").setSourceIncarnation("original-cdc-source").setFormatId("debezium-json")
                 .setCommitIntentId("original-cdc-range").setTargetTableUuid(meta.uuid())
                 .setBaseSnapshotId(handle.baseSnapshotId())
@@ -234,6 +267,7 @@ public class IcebergIssuedWorkerIntegrationTest {
         var context = JournalEventContext.create(System.currentTimeMillis(), owner.ownerId());
         var issuance = new TaskIssuance("localhost", 8081, owner.ownerIncarnation(), owner.fencingToken(),
                 original.allocation().original().seal().toByteArray(), physical);
+        byte[] elected;
         try (var taskJournal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 100, 16, 24, 1024))) {
             taskJournal.appendTaskIssuancesSync(List.of(new TaskStateEvent(context, owner.executionId(), taskId,
                     WORKER, "SCHEDULED", 1, 0, issuance)));
@@ -263,15 +297,17 @@ public class IcebergIssuedWorkerIntegrationTest {
                 var real = format.cdcWorkerResources(request, planned.declaration(), resolved, session,
                         access, spool, 16L * 1024 * 1024);
                 try (var sink = real.pageSinkProvider().createCdcPageSink(null, session, real.handle())) {
-                    sink.appendRow(TypedRow.builder().putLong("id", 7L).build(),
-                            org.pangrova.connector.api.enums.CdcRowKind.UPDATE_BEFORE);
-                    sink.appendRow(TypedRow.builder().putLong("id", 9L).build(),
-                            org.pangrova.connector.api.enums.CdcRowKind.UPDATE_AFTER);
-                    var receipt = org.pangrova.protocol.catalog.IcebergCdcWorkerWriteReceipt.decode(
-                            sink.finishWithMetadata());
+                    if (!empty) {
+                        sink.appendRow(TypedRow.builder().putLong("id", 7L).build(),
+                                org.pangrova.connector.api.enums.CdcRowKind.UPDATE_BEFORE);
+                        sink.appendRow(TypedRow.builder().putLong("id", 9L).build(),
+                                org.pangrova.connector.api.enums.CdcRowKind.UPDATE_AFTER);
+                    }
+                    elected = sink.finishWithMetadata();
+                    var receipt = org.pangrova.protocol.catalog.IcebergCdcWorkerWriteReceipt.decode(elected);
                     receipt.requireAllocation(original.allocation());
                     assertThat(receipt.outputs()).extracting(row -> row.object().uri())
-                            .containsExactlyElementsOf(original.allocation().uris());
+                            .containsExactlyElementsOf(empty ? List.of() : original.allocation().uris());
                     assertThat(receipt.task()).isEqualTo(request);
                 }
                 taskJournal.appendTaskEventSync(new TaskStateEvent(JournalEventContext.create(
@@ -284,6 +320,129 @@ public class IcebergIssuedWorkerIntegrationTest {
                 new org.pangrova.connector.api.metadata.SourceTableKey("tenant",
                         new org.pangrova.connector.api.metadata.table.SchemaTableName("db", "docs")),
                 java.util.OptionalLong.empty()).parent().identity().snapshot()).isEqualTo(handle.baseSnapshotId());
+        var auth = originalCdcAuthorization(planned);
+        var fragments = List.of(elected);
+        String fingerprint = org.pangrova.persistence.query.api.commit.WriteCommitFingerprint.compute(
+                new org.pangrova.persistence.query.api.commit.WriteCommitFingerprint.Intent(owner.executionId(),
+                        "tenant", "lake", "db.docs", "MERGE", handle.baseSnapshotId(), binding.toByteArray(),
+                        "alice", auth, null, source), fragments);
+        var intent = new org.pangrova.persistence.query.api.commit.WriteCommitEntry(owner.executionId(),
+                "lake", "db.docs", org.pangrova.persistence.query.api.enums.WriteCommitState.PENDING,
+                System.currentTimeMillis(), fragments, "MERGE", fingerprint, "tenant", "alice", auth,
+                handle.baseSnapshotId(), binding.toByteArray(), fingerprint, owner.ownerId(),
+                owner.ownerIncarnation(), owner.fencingToken(), null, null, source);
+        var plan = new CatalogWriteObjectReservation.Plan(owner.executionId(), fingerprint, planned.declaration().deployment(),
+                "tenant", "db", "docs", planned.tableId(), UUID.fromString(meta.uuid()), handle.baseSnapshotId(),
+                provider, original.allocation().scope());
+        var fixture = new IcebergWriteObjectAuthorityIntegrationTest.Fixture(owner, intent, meta, planned.location(),
+                plan, planned.authority(), planned.declaration());
+        var journal = new JdbcWriteCommitJournal(db);
+        var published = new java.util.concurrent.atomic.AtomicReference<
+                org.pangrova.connector.api.commit.NativeWriteFinalization>();
+        assertThat(offsets.loadOffsets(stream.streamName())).isEqualTo(Map.of(partition, 10L));
+        var commit = new org.pangrova.coordinator.streaming.CdcWriteCommitCoordinator(journal, entry -> {
+            try {
+                if (empty) {
+                    fixture.authority().commitEmptyIssuedIcebergCdc(fixture.owner(), fixture.plan(),
+                            meta.metadataFileLocation(), (originalIntent, declaration, reservation, ignored) ->
+                                    format.verifyEmptyCdc(org.pangrova.protocol.catalog.IcebergOriginalWriteIntent.of(
+                                            originalIntent.catalogName(), originalIntent.tableName(),
+                                            originalIntent.writeMode(), originalIntent.commitContext(),
+                                            originalIntent.fragments()), declaration, reservation));
+                } else {
+                    published.set(write(fixture, meta.metadataFileLocation(), stores, spool));
+                }
+            } catch (IOException failure) {
+                throw new java.io.UncheckedIOException(failure);
+            }
+        }, (actual, key) -> {
+            assertThat(journal.isCommitted(intent.queryId())).isTrue();
+            assertThat(offsets.acknowledgeCommitted(stream, key)).isEqualTo(Map.of(partition, 11L));
+        });
+        commit.commit(intent);
+        assertThat(adoptedCount(db, owner.executionId())).isEqualTo(empty ? 0 : 2);
+        var members = new HashMap<>(parent.members());
+        if (!empty) members.putAll(inventory(fixture));
+        try (var io = fileIo(fixture, stores, spool, members); var catalog = catalog(fixture, io)) {
+            var table = catalog.loadTable(TABLE);
+            assertCdcRows(table, handle.baseSnapshotId(), 7L);
+            if (empty) {
+                assertThat(published.get()).isNull();
+                assertThat(table.currentSnapshot().snapshotId()).isEqualTo(handle.baseSnapshotId());
+                assertCdcRows(table, table.currentSnapshot().snapshotId(), 7L);
+            } else {
+                assertThat(published.get()).isNotNull();
+                assertThat(table.currentSnapshot().parentId()).isEqualTo(handle.baseSnapshotId());
+                assertThat(table.currentSnapshot().operation()).isEqualTo(DataOperations.OVERWRITE);
+                assertCdcRows(table, table.currentSnapshot().snapshotId(), 9L);
+            }
+        }
+        if (empty) {
+            try (var c = db.getConnection(); var q = c.prepareStatement("""
+                    SELECT publication_started,published_version,manifest_sha256 FROM write_commit_journal
+                     WHERE query_id=? AND state='COMMITTED'
+                    """)) {
+                q.setString(1, intent.queryId());
+                try (var r = q.executeQuery()) {
+                    assertThat(r.next()).isTrue();
+                    assertThat(r.getBoolean(1)).isFalse();
+                    assertThat(r.getObject(2)).isNull();
+                    assertThat(r.getObject(3)).isNull();
+                }
+            }
+        } else {
+            assertThat(write(fixture, meta.metadataFileLocation(), stores, spool)).isEqualTo(published.get());
+        }
+        commit.commit(intent);
+        assertThat(offsets.loadOffsets(stream.streamName())).isEqualTo(Map.of(partition, 11L));
+    }
+
+    private static org.pangrova.streaming.api.checkpoint.StreamState originalCdcStream(DataSource db,
+            org.pangrova.execution.api.ownership.ExecutionAnchor owner) throws Exception {
+        try (var c = db.getConnection(); var sql = c.createStatement()) {
+            sql.execute("INSERT INTO security_grants(role_name,privilege,object_type,catalog_name,schema_name,table_name)"
+                    + " VALUES('writer','UPDATE','TABLE','lake','db','docs')");
+        }
+        var stream = new org.pangrova.streaming.api.checkpoint.StreamState("original-cdc", "tenant",
+                "original-cdc-checkpoint", org.pangrova.streaming.api.enums.StreamLifecycleState.RUNNING,
+                "lake.db.docs", "kafka", Map.of("topic", "events"), "debezium-json",
+                Map.of(org.pangrova.coordinator.streaming.CdcWriteAuthority.PRIVILEGES_PROPERTY, "UPDATE"),
+                "alice", owner.ownerId(), 1L, 1, null, 0L, 0L, 0L, null,
+                java.time.Instant.EPOCH, java.time.Instant.EPOCH);
+        assertThat(new org.pangrova.persistence.streaming.postgresql.JdbcStreamStateStore(db).createState(stream))
+                .isTrue();
+        var extent = new org.pangrova.common.cdc.CdcSourceInventory("kafka", "original-cdc-source",
+                List.of(new org.pangrova.common.cdc.CdcSourceInventory.PartitionExtent("events", 0, 10, 11)));
+        var offsets = new org.pangrova.persistence.streaming.postgresql.JdbcStreamOffsetStore(db);
+        var partition = new org.pangrova.streaming.api.checkpoint.TopicPartitionOffset("events", 0);
+        assertThat(offsets.freezeObservedPositions(stream, extent, Map.of(partition,
+                new org.pangrova.streaming.api.source.CdcInitialPosition(
+                        org.pangrova.streaming.api.enums.CdcInitialPositionOrigin.EARLIEST, 10, 11, 10))))
+                .isEqualTo(Map.of(partition, 10L));
+        return stream;
+    }
+
+    private static org.pangrova.connector.api.commit.WriteAuthorizationReceipt originalCdcAuthorization(
+            IcebergWriteObjectAuthorityIntegrationTest.Planned planned) {
+        var target = new org.pangrova.connector.api.metadata.table.QualifiedTableName("lake", "db", "docs");
+        var permission = new org.pangrova.security.api.authorization.DeferredAuthorizationScope.TablePermission(
+                target, java.util.Set.of(), org.pangrova.security.api.enums.Privilege.UPDATE,
+                org.pangrova.security.api.enums.AuthorizedReadMode.NONE,
+                org.pangrova.security.api.authorization.DeferredAuthorizationScope.PolicySnapshot.empty());
+        return org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec.encodeWriteReceipt(
+                new org.pangrova.security.api.authorization.DeferredAuthorizationScope(List.of(permission),
+                        java.util.Optional.of(
+                                new org.pangrova.security.api.authorization.DeferredAuthorizationScope.DefinitionSnapshot(
+                                        planned.auth().declaration(), List.of()))));
+    }
+
+    private static void assertCdcRows(org.apache.iceberg.Table table, long snapshot, Long... expected)
+            throws IOException {
+        var actual = new ArrayList<Long>();
+        try (var rows = org.apache.iceberg.data.IcebergGenerics.read(table).useSnapshot(snapshot).build()) {
+            for (var row : rows) actual.add((Long) row.getField("id"));
+        }
+        assertThat(actual).containsExactlyInAnyOrder(expected);
     }
 
     private static void exerciseOriginalRole(DataSource db, StorageType provider, String endpoint,

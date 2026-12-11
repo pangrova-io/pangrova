@@ -131,6 +131,12 @@ public final class IcebergSdkOriginalWriteFormat implements IcebergOriginalSdkWr
         return new WorkerResources(handle, new IcebergOutputHandleCodec().writeColumnNames(handle), resources);
     }
 
+    @Override public void verifyEmptyCdc(IcebergOriginalWriteIntent intent, SourceCatalogDeclaration declaration,
+            CatalogWriteObjectReservation.Plan plan) {
+        IcebergReservedWritePlan.verify(intent, declaration, plan, null);
+        IcebergCdcWriteFiles.requireEmpty(intent, IcebergReservedWritePlan.verifiedHandle(intent, declaration, plan));
+    }
+
     @Override
     public void verifyPlan(IcebergOriginalWriteIntent intent, SourceCatalogDeclaration declaration,
             CatalogWriteObjectReservation.Plan plan, String objectUri) {
@@ -180,7 +186,8 @@ public final class IcebergSdkOriginalWriteFormat implements IcebergOriginalSdkWr
             if (!handle.requiresOriginalSdkPublication()) {
                 throw new IllegalArgumentException("Expected accepted original Iceberg output");
             }
-            return IcebergWriteFiles.committed(intent, handle);
+            return intent.cdcSource() == null ? IcebergWriteFiles.committed(intent, handle)
+                    : IcebergCdcWriteFiles.committed(intent, handle);
         } catch (com.google.protobuf.InvalidProtocolBufferException invalid) {
             throw new IllegalArgumentException("Malformed original Iceberg output", invalid);
         }

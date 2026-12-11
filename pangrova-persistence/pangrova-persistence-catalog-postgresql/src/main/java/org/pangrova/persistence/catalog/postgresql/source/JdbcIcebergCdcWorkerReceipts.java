@@ -40,6 +40,22 @@ final class JdbcIcebergCdcWorkerReceipts {
         }
     }
 
+    static void requireEmpty(Connection c, WriteCommitEntry intent, CatalogWriteObjectReservation.Plan plan)
+            throws SQLException {
+        if (!original(c, intent, plan).receipt().outputs().isEmpty()) {
+            throw new IllegalArgumentException("Original CDC completion contains actual physical outputs");
+        }
+        try (var read = c.prepareStatement(
+                "SELECT 1 FROM write_commit_reserved_objects WHERE fingerprint=? LIMIT 1")) {
+            read.setString(1, plan.fingerprint());
+            try (var rows = read.executeQuery()) {
+                if (rows.next()) {
+                    throw new IllegalStateException("Empty original CDC has retained physical output slots");
+                }
+            }
+        }
+    }
+
     private record Worker(UUID event, IcebergCdcWorkerWriteReceipt receipt) {}
 
     private static Worker original(Connection c, WriteCommitEntry intent, CatalogWriteObjectReservation.Plan plan)

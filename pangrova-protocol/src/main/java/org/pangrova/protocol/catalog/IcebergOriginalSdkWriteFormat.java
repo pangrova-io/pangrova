@@ -53,6 +53,12 @@ public interface IcebergOriginalSdkWriteFormat {
         throw new UnsupportedOperationException("Original Iceberg CDC SDK role is not installed");
     }
 
+    /** Independently confirm the original explicit empty SDK result before the existing no-change journal decision. */
+    default void verifyEmptyCdc(IcebergOriginalWriteIntent intent, SourceCatalogDeclaration declaration,
+            CatalogWriteObjectReservation.Plan plan) {
+        throw new UnsupportedOperationException("Original Iceberg empty CDC role is not installed");
+    }
+
     void verifyPlan(IcebergOriginalWriteIntent intent, SourceCatalogDeclaration declaration,
             CatalogWriteObjectReservation.Plan plan, String objectUri);
 

@@ -30,6 +30,12 @@ public interface OriginalSdkWriteRuntime {
     CommittedWrite commit(ExecutionAnchor owner, CatalogDescriptor catalog, ConnectorOutputTableHandle handle,
             WriteCommitEntry intent);
 
+    /** An explicit original format role may recover its exact CDC journal. No role is admitted by default. */
+    default boolean supportsCdcRecovery(CatalogDescriptor catalog, ConnectorOutputTableHandle handle,
+            WriteCommitEntry intent) {
+        return false;
+    }
+
     /** No new recovery ownership is inferred from a durable write fragment. */
     WriteRecoveryOutcome recover(CatalogDescriptor catalog, ConnectorOutputTableHandle handle,
             WriteCommitEntry intent, long claimedToken);

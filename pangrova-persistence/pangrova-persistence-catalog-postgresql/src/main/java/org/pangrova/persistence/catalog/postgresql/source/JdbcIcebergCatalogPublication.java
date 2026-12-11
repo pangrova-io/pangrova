@@ -136,6 +136,30 @@ final class JdbcIcebergCatalogPublication {
         return new CompactionInput(parent, seal, inventory.rows, results, outputs);
     }
 
+    /** An explicit empty original CDC range is retired on the same owner transaction without moving the SDK pointer. */
+    static void commitEmptyCdc(Connection c, WriteCommitEntry intent, SourceCatalogDeclaration declaration,
+            CatalogWriteObjectReservation.Plan p, String baseUri) throws SQLException {
+        sameCatalog(c, declaration);
+        JdbcIcebergCdcWorkerReceipts.requireEmpty(c, intent, p);
+        if (intent.publication() != null || accepted(c, p.fingerprint()) != null) {
+            throw new IllegalStateException("Empty original CDC cannot own a physical snapshot publication");
+        }
+        if (intent.state() == WriteCommitState.COMMITTED) return;
+        if (intent.state() != WriteCommitState.PENDING) {
+            throw new IllegalStateException("Original empty CDC requires its pending journal");
+        }
+        var key = new org.pangrova.connector.api.metadata.SourceTableKey(p.tenant(),
+                new org.pangrova.connector.api.metadata.table.SchemaTableName(p.schema(), p.table()));
+        var selected = JdbcIcebergRetainedSnapshots.selectReference(c, p.deployment(), key).orElseThrow();
+        var original = selected.parent();
+        if (!original.metadataUri().equals(baseUri) || original.snapshot() != p.baseSnapshot()
+                || !original.plan().tableUuid().equals(p.tableUuid()) || !original.plan().scope().equals(p.scope())) {
+            throw new IllegalStateException("Empty original CDC differs from the current accepted parent");
+        }
+        requirePointer(c, p, baseUri);
+        JdbcWriteCommitJournal.commitOriginalCdcNoChange(c, intent);
+    }
+
     /** Original input acquisition before any candidate SDK write; no sealing or visible catalog mutation. */
     static WriteInput originalWrite(Connection c, WriteCommitEntry intent, SourceCatalogDeclaration declaration,
             CatalogWriteObjectReservation.Plan p, String baseUri) throws SQLException {

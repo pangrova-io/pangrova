@@ -121,10 +121,23 @@ public final class IcebergReservedWritePlan {
                 || !plan.table().equals(handle.tableName()) || plan.baseSnapshot() != handle.baseSnapshotId()
                 || !intent.writeMode().equals(handle.writeMode())
                 || (!"INSERT".equals(handle.writeMode()) && !"DELETE".equals(handle.writeMode())
-                    && !"OVERWRITE".equals(handle.writeMode()))) {
+                    && !"OVERWRITE".equals(handle.writeMode()) && !"MERGE".equals(handle.writeMode()))) {
             throw new IllegalArgumentException("Reserved Iceberg write differs from its original v2 table handle");
         }
-        if (!"DELETE".equals(handle.writeMode())) requireExactOperation(handle);
+        if ("MERGE".equals(handle.writeMode())) {
+            requireCdc(intent, handle);
+        } else if (!"DELETE".equals(handle.writeMode())) {
+            requireExactOperation(handle);
+        }
+    }
+
+    private static void requireCdc(IcebergOriginalWriteIntent intent, IcebergOutputTableHandle handle) {
+        if (intent.cdcSource() == null || intent.cdcSource().ranges().size() != 1
+                || !handle.requiresOriginalSdkPublication() || handle.baseSnapshotId() <= 0
+                || org.apache.iceberg.PartitionSpecParser.fromJson(IcebergTableHandleFactory.parseSchema(handle),
+                        handle.partitionSpecJson()).isPartitioned()) {
+            throw new IllegalArgumentException("Reserved Iceberg RowDelta requires its original qualified CDC range");
+        }
     }
 
     static IcebergPublicationOperation requireExactOperation(IcebergOutputTableHandle handle) {

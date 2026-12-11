@@ -128,15 +128,33 @@ final class JournaledCdcRuntime implements AutoCloseable {
     record WorkerDispatch(HighAvailabilityCoordinationService coordination,
                           WorkerCdcTaskDispatcher dispatcher, CdcTaskCompletionRegistry completions,
                           Predicate<ExecutionAnchor> durableRetirement,
-                          Consumer<CdcPreparedExecution> preparedRecorder) {
+                          Consumer<CdcPreparedExecution> preparedRecorder,
+                          Optional<IcebergOriginalSdkWriteRuntime> originalIceberg) {
+        WorkerDispatch(HighAvailabilityCoordinationService coordination, WorkerCdcTaskDispatcher dispatcher,
+                CdcTaskCompletionRegistry completions, Predicate<ExecutionAnchor> durableRetirement,
+                Consumer<CdcPreparedExecution> preparedRecorder) {
+            this(coordination, dispatcher, completions, durableRetirement, preparedRecorder, Optional.empty());
+        }
+
         WorkerDispatch(HighAvailabilityCoordinationService coordination, TaskDispatcher dispatcher,
                 WorkerSelector selector, CoordinatorTaskTracker tracker, TaskStatusReceiver receiver,
                 QueryStateJournal taskJournal, Consumer<CdcPreparedExecution> preparedRecorder) {
+            this(coordination, dispatcher, selector, tracker, receiver, taskJournal, preparedRecorder,
+                    Optional.empty());
+        }
+
+        WorkerDispatch(HighAvailabilityCoordinationService coordination, TaskDispatcher dispatcher,
+                WorkerSelector selector, CoordinatorTaskTracker tracker, TaskStatusReceiver receiver,
+                QueryStateJournal taskJournal, Consumer<CdcPreparedExecution> preparedRecorder,
+                Optional<IcebergOriginalSdkWriteRuntime> originalIceberg) {
             this(coordination, new WorkerCdcTaskDispatcher(
-                    dispatcher, selector, tracker, taskJournal::appendTaskIssuancesSync),
+                    dispatcher, selector, tracker, taskJournal::appendTaskIssuancesSync,
+                    request -> originalIceberg.flatMap(runtime -> runtime.originalCdc(request)),
+                    request -> originalIceberg.filter(runtime -> runtime.qualifiedCdcTask(request)).isPresent(),
+                    originalIceberg.map(IcebergOriginalSdkWriteRuntime::cdcSpoolLimit).orElse(0L)),
                     new CdcTaskCompletionRegistry(tracker), taskJournal.durableRetirement().orElseThrow(() ->
                             new IllegalStateException("Distributed CDC requires durable execution retirement")),
-                    java.util.Objects.requireNonNull(preparedRecorder, "preparedRecorder"));
+                    java.util.Objects.requireNonNull(preparedRecorder, "preparedRecorder"), originalIceberg);
             receiver.setCdcCompletions(completions);
         }
     }
@@ -398,6 +416,7 @@ final class JournaledCdcRuntime implements AutoCloseable {
         }
         CdcWriteAuthority.CdcWritePlan writePlan = CdcWriteAuthority.allocate(
                 state, catalog, session, authorityResolver);
+        var originalCdc = originalCdcRole(state, writePlan);
         String targetTableUuid = writePlan.outputHandle().tableIdentity()
                 .filter(identity -> identity.hasFormatUuid())
                 .map(org.pangrova.connector.api.metadata.table.TableIdentity::formatTableUuid)
@@ -430,14 +449,18 @@ final class JournaledCdcRuntime implements AutoCloseable {
         var startAfter = observed.startAfterOldestPending(starts, offsetStore.partitionAdvanceOrder(state));
         CdcTaskPlanner.CdcTaskPlan plan = CdcTaskPlanner.plan(
                 state, observed, writePlan, starts, StreamState.MAX_BATCH_OFFSETS_PER_PARTITION,
-                StreamState.MAX_BATCH_OFFSETS_PER_PARTITION, RANGES_PER_TASK,
-                CdcTaskPlanner.BatchWindow.startingAfter(startAfter), baseAttempt, security, grant,
+                StreamState.MAX_BATCH_OFFSETS_PER_PARTITION, originalCdc.isPresent() ? 1 : RANGES_PER_TASK,
+                originalCdc.isPresent() ? new CdcTaskPlanner.BatchWindow(1, startAfter)
+                        : CdcTaskPlanner.BatchWindow.startingAfter(startAfter), baseAttempt, security, grant,
                 System.currentTimeMillis() + TASK_TIMEOUT.toMillis(),
                 targetTableUuid, baseSnapshotId);
         if (plan.tasks().isEmpty()) return false;
         var publisher = (CdcWriteCommitCoordinator.Publisher) intent -> {
             requireCurrentOwner(state, owner);
-            if (writePlan.outputHandle() instanceof org.pangrova.connector.api.metadata.RealtimeCdcOutputHandle) {
+            if (originalCdc.isPresent()) {
+                originalCdc.orElseThrow().commitCdc(anchor, writePlan.outputHandle(), intent);
+            } else if (writePlan.outputHandle()
+                    instanceof org.pangrova.connector.api.metadata.RealtimeCdcOutputHandle) {
                 org.pangrova.coordinator.streaming.RealtimeCdcPublication.publish(
                         journal, metadata, session, writePlan.outputHandle(), intent, anchor.fencingToken());
             } else {
@@ -478,6 +501,20 @@ final class JournaledCdcRuntime implements AutoCloseable {
                 });
         LOG.info("event=cdc_worker_stream_committed stream={} tasks={}", state.streamName(), plan.tasks().size());
         return true;
+    }
+
+    private Optional<IcebergOriginalSdkWriteRuntime> originalCdcRole(StreamState state,
+            CdcWriteAuthority.CdcWritePlan plan) {
+        if (!plan.outputHandle().requiresOriginalSdkPublication()) return Optional.empty();
+        var qualified = QualifiedTableName.resolve(List.of(state.targetTable().split("\\.")));
+        var installed = workers == null ? Optional.<IcebergOriginalSdkWriteRuntime>empty()
+                : workers.originalIceberg();
+        var runtime = installed.filter(role -> role.canPublishCdc(
+                qualified.catalog(), state.tenantId(), plan.outputHandle()));
+        if (runtime.isEmpty()) {
+            throw new UnsupportedOperationException("Original CDC requires its explicitly qualified SDK Worker role");
+        }
+        return runtime;
     }
 
     private void recoverCommittedCheckpoint(

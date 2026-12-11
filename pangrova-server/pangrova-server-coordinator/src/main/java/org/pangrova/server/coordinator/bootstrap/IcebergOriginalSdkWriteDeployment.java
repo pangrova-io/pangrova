@@ -18,7 +18,12 @@ import java.util.function.BiPredicate;
 /** Independently qualified private Iceberg original write role; ordinary startup does not install it. */
 @Internal
 public record IcebergOriginalSdkWriteDeployment(BiPredicate<CatalogExecutionBinding, String> qualification,
-        Path drafts, long spoolLimit) {
+        Path drafts, long spoolLimit, boolean cdcQualified) {
+    public IcebergOriginalSdkWriteDeployment(BiPredicate<CatalogExecutionBinding, String> qualification,
+            Path drafts, long spoolLimit) {
+        this(qualification, drafts, spoolLimit, false);
+    }
+
     public IcebergOriginalSdkWriteDeployment {
         Objects.requireNonNull(qualification);
         Objects.requireNonNull(drafts);

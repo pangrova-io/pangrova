@@ -201,6 +201,17 @@ public final class JdbcWriteCommitObjectAuthority {
         return writeIceberg(owner, plan, baseUri, sdk);
     }
 
+    /** Exact empty CDC result, using the original catalog/authorization/fence transaction and no provider mutation. */
+    public void commitEmptyIssuedIcebergCdc(ExecutionAnchor owner, CatalogWriteObjectReservation.Plan plan,
+            String baseUri, SdkPlan verifyEmpty) {
+        Objects.requireNonNull(verifyEmpty);
+        authorizedContext(owner, plan, null, false, (c, intent, declaration) -> {
+            verifyEmpty.verify(intent, declaration, plan, null);
+            JdbcIcebergCatalogPublication.commitEmptyCdc(c, intent, declaration, plan, baseUri);
+            return null;
+        });
+    }
+
     private static void recoverOriginalAcknowledgements(CatalogWriteObjectReservation.Authority authority,
             SdkRecover recover) throws IOException {
         UUID after = null;

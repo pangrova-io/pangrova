@@ -248,7 +248,8 @@ public final class CoordinatorBootstrap {
         if (streamingBootstrap == null) {
             return;
         }
-        var workers = query.cdcWorkerDispatch(ha.haService());
+        var workers = query.cdcWorkerDispatch(ha.haService(),
+                java.util.Optional.ofNullable(originalIcebergRuntime));
         cdcRuntime = new JournaledCdcRuntime(streamingBootstrap, metadataBootstrap.catalogRegistry(),
                 query.writeCommitJournal(),
                 query.queryDispatcher().writeAuthorityResolver(),

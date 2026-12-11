@@ -658,6 +658,26 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
         }
     }
 
+    /** Complete an already proved original empty CDC range on the same fenced catalog transaction. */
+    public static void commitOriginalCdcNoChange(Connection connection, WriteCommitEntry intent) throws SQLException {
+        if (connection.getAutoCommit() || intent.cdcSource() == null || intent.cdcSource().ranges().size() != 1
+                || intent.cdcSource().physicalSource().isEmpty() || intent.copyFile() != null
+                || !"MERGE".equals(intent.writeMode()) || intent.baseSnapshotId() <= 0) {
+            throw new IllegalArgumentException("Original empty CDC completion requires its exact fenced range");
+        }
+        try (var statement = connection.prepareStatement("""
+                UPDATE write_commit_journal SET state='COMMITTED'
+                WHERE query_id=? AND commit_fingerprint=? AND state IN ('PENDING','COMMITTED')
+                  AND NOT publication_started AND published_version IS NULL AND manifest_sha256 IS NULL
+                """)) {
+            statement.setString(1, intent.queryId());
+            statement.setString(2, intent.commitFingerprint());
+            if (statement.executeUpdate() != 1) {
+                throw new IllegalStateException("Original empty CDC completion conflicts with its journal");
+            }
+        }
+    }
+
     /** Retains an exact unpublished abort barrier on the caller's already fenced transaction. */
     public static void abortIntent(Connection connection, WriteCommitEntry intent) throws SQLException {
         if (connection.getAutoCommit()) throw new IllegalArgumentException("Source abort requires a transaction");

@@ -91,13 +91,15 @@ class WorkerCdcTaskDispatcherTest {
                     int parallelism, int concurrentStages, WorkerInfo selectedWorker) {
                 return org.pangrova.protocol.v2.StageResourceGrant.newBuilder()
                         .setGrantId("grant").setCpuSlots(1)
-                        .setNativeMemoryBytes(1_048_576).build();
+                        .setNativeMemoryBytes(1_048_576).setSpillBytes(32_768)
+                        .setObjectStoreReadBytes(131_072).setObjectStoreWriteBytes(16_384).build();
             }
         };
         var adapter = new WorkerCdcTaskDispatcher(transport, selector, tracker, facts -> {
             journal.appendTaskIssuancesSync(facts);
             committed.set(facts);
-        }, request -> originalSdk ? Optional.of(original(request)) : Optional.empty());
+        }, request -> originalSdk ? Optional.of(original(request)) : Optional.empty(),
+                request -> originalSdk, originalSdk ? 24_576 : 0);
         var builder = CanonicalTaskRequestTestFixture.builder(
                 "task-1", "query-1", 0, 0, TaskKind.TASK_KIND_CDC_INGEST,
                 new byte[0])
@@ -105,7 +107,8 @@ class WorkerCdcTaskDispatcherTest {
                 .setSecurity(org.pangrova.protocol.v2.SecurityContext.newBuilder()
                         .setTenantId("tenant-a").setPrincipal("test-user"))
                 .setResourceGrant(org.pangrova.protocol.v2.StageResourceGrant.newBuilder()
-                        .setGrantId("task-1:grant").setCpuSlots(1).setNativeMemoryBytes(1_048_576))
+                        .setGrantId("task-1:grant").setCpuSlots(1).setNativeMemoryBytes(1_048_576)
+                        .setJvmHeapBytes(1_048_576))
                 .setCdcIngest(originalSdk ? CdcTaskRequestsTest.binding().toBuilder().setWrite(output()).build()
                         : CdcTaskRequestsTest.binding());
         builder.setAttempt(builder.getAttempt().toBuilder().clearWorkerExecutionIdentity());
@@ -116,6 +119,17 @@ class WorkerCdcTaskDispatcherTest {
         assertThat(dispatched.get().taskRequest().getAttempt().getControlEpoch()).isEqualTo(19);
         assertThat(dispatched.get().taskRequest().getAttempt().getWorkerExecutionIdentity())
                 .isEqualTo(worker().workerExecutionIdentity().toProto());
+        var actual = dispatched.get().taskRequest().getResourceGrant();
+        if (originalSdk) {
+            assertThat(actual.getNativeMemoryBytes()).isEqualTo(524_288);
+            assertThat(actual.getJvmHeapBytes()).isEqualTo(524_288);
+            assertThat(actual.getSpillBytes()).isEqualTo(24_576);
+            assertThat(actual.getObjectStoreReadBytes()).isEqualTo(131_072);
+            assertThat(actual.getObjectStoreWriteBytes()).isEqualTo(16_384);
+            assertThat(actual.getGrantId()).isEqualTo("task-1:grant");
+        } else {
+            assertThat(actual).isEqualTo(builder.getResourceGrant());
+        }
         assertThat(tracker.getTaskRequest("task-1")).isSameAs(dispatched.get());
         assertThat(tracker.getTaskState("query-1", "task-1").name()).isEqualTo("SCHEDULED");
 

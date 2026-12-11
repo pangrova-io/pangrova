@@ -79,6 +79,20 @@ final class IcebergFragmentParser {
         return List.copyOf(files);
     }
 
+    /** Reopen the exact original RowDelta fragment without borrowing ordinary MERGE semantics. */
+    static IcebergCollectedFragments committedOriginalCdcFiles(PartitionSpec spec,
+            IcebergOutputTableHandle handle, byte[] fragment) {
+        var root = parseFragment(fragment, handle);
+        if (!root.isObject() || root.size() != 3 || !CDC_MERGE.equals(root.path("operation").asText())
+                || !root.path("dataFiles").isArray() || !root.path("deleteFiles").isArray()) {
+            throw new IllegalArgumentException("Original Iceberg CDC requires its exact two lists");
+        }
+        var data = new ArrayList<DataFile>();
+        var deletes = new ArrayList<DeleteFile>();
+        collectCdcFiles(spec, root, data, deletes);
+        return new IcebergCollectedFragments(CDC_MERGE, List.copyOf(data), List.copyOf(deletes));
+    }
+
     private static void requireOriginalOrdinary(JsonNode root, IcebergOutputTableHandle handle,
             IcebergPublicationOperation operation) {
         boolean matches = switch (operation) {

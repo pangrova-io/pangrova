@@ -129,9 +129,13 @@ public final class DefaultWriteCommitReconciler implements WriteCommitReconciler
             }
             handle = decodeExactHandle(entry, table, catalog);
             if (handle.requiresOriginalSdkPublication()) {
-                if (entry.copyFile() != null || entry.cdcSource() != null) return WriteRecoveryOutcome.QUARANTINED;
+                if (entry.copyFile() != null) return WriteRecoveryOutcome.QUARANTINED;
                 var runtime = originalSdkWrites.filter(value -> value.qualifies(catalog.getDescriptor(),
                         entry.tenantId()));
+                if (entry.cdcSource() != null && (runtime.isEmpty()
+                        || !runtime.orElseThrow().supportsCdcRecovery(catalog.getDescriptor(), handle, entry))) {
+                    return WriteRecoveryOutcome.QUARANTINED;
+                }
                 return runtime.isEmpty() ? WriteRecoveryOutcome.DEFERRED
                         : runtime.orElseThrow().recover(catalog.getDescriptor(), handle, entry, claimedToken);
             }

@@ -54,9 +54,19 @@ public final class CompositeOriginalSdkWriteRuntime implements OriginalSdkWriteR
         return write(catalog, intent.tenantId()).commit(owner, catalog, handle, intent);
     }
 
+    @Override public boolean supportsCdcRecovery(CatalogDescriptor catalog, ConnectorOutputTableHandle handle,
+            WriteCommitEntry intent) {
+        return matching(role -> role.qualifies(catalog, intent.tenantId())
+                && role.supportsCdcRecovery(catalog, handle, intent)).isPresent();
+    }
+
     @Override public WriteRecoveryOutcome recover(CatalogDescriptor catalog, ConnectorOutputTableHandle handle,
             WriteCommitEntry intent, long claimedToken) {
-        return write(catalog, intent.tenantId()).recover(catalog, handle, intent, claimedToken);
+        var role = intent.cdcSource() == null ? write(catalog, intent.tenantId())
+                : matching(value -> value.qualifies(catalog, intent.tenantId())
+                        && value.supportsCdcRecovery(catalog, handle, intent)).orElseThrow(
+                                () -> new IllegalStateException("No independently qualified original CDC role"));
+        return role.recover(catalog, handle, intent, claimedToken);
     }
 
     @Override public void create(CatalogDescriptor catalog, StatementExecutionContext context) {

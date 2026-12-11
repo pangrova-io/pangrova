@@ -87,7 +87,8 @@ final class IcebergOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
 
     IcebergOriginalReadExchange readExchange(Function<String, SubmitTaskRequest> requests,
             Function<String, String> workers) {
-        return new IcebergOriginalReadExchange(requests, workers, this::reopenTask, reads);
+        return new IcebergOriginalReadExchange(requests, workers, this::reopenTask, reads,
+                deployment.cdcQualified() ? Optional.of(this::reopenCdcTask) : Optional.empty());
     }
 
     private OriginalSdkWriteAdmission.Iceberg reopenTask(TaskRequest task) {
@@ -101,6 +102,53 @@ final class IcebergOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
             throw new IllegalArgumentException("Original Iceberg task differs from its exact catalog revision");
         }
         return unchecked(format -> format.reopenWorker(task, declaration(current)));
+    }
+
+    long cdcSpoolLimit() { return deployment.cdcQualified() ? deployment.spoolLimit() : 0L; }
+
+    boolean canPublishCdc(String catalog, String tenant, ConnectorOutputTableHandle handle) {
+        return deployment.cdcQualified() && handle.requiresOriginalSdkPublication()
+                && "MERGE".equals(handle.writeMode())
+                && catalogs.apply(catalog).filter(descriptor -> qualifies(descriptor, tenant)).isPresent();
+    }
+
+    boolean qualifiedCdcTask(TaskRequest request) {
+        if (!deployment.cdcQualified()
+                || request.getTaskKind() != org.pangrova.protocol.v2.TaskKind.TASK_KIND_CDC_INGEST
+                || !request.getCdcIngest().getWrite().hasConnector()) return false;
+        var binding = request.getCdcIngest().getWrite().getConnector().getCatalog();
+        return catalogs.apply(binding.getCatalogName()).filter(descriptor ->
+                qualifies(descriptor, request.getSecurity().getTenantId())
+                        && CatalogExecutionBindingFactory.from(descriptor).equals(binding)).isPresent()
+                && unchecked(format -> format.recognizesCdc(request));
+    }
+
+    void commitCdc(ExecutionAnchor owner, ConnectorOutputTableHandle output, WriteCommitEntry intent) {
+        var descriptor = catalogs.apply(intent.catalogName()).orElseThrow();
+        if (!canPublishCdc(intent.catalogName(), intent.tenantId(), output)
+                || intent.cdcSource() == null || !sameOwner(owner, intent)) {
+            throw new IllegalStateException("Original Iceberg CDC publication role or owner differs");
+        }
+        publish(owner, descriptor, output, intent);
+    }
+
+    Optional<OriginalSdkWriteAdmission> originalCdc(TaskRequest request) {
+        if (!deployment.cdcQualified() || !request.getCdcIngest().getWrite().hasConnector()) return Optional.empty();
+        var binding = request.getCdcIngest().getWrite().getConnector().getCatalog();
+        var tenant = request.getSecurity().getTenantId();
+        var descriptor = catalogs.apply(binding.getCatalogName()).orElse(null);
+        if (descriptor == null || !qualifies(descriptor, tenant)) return Optional.empty();
+        var selected = current(descriptor, tenant);
+        if (!CatalogExecutionBindingFactory.from(selected).equals(binding)) {
+            throw new IllegalArgumentException("Original Iceberg CDC task differs from its exact catalog revision");
+        }
+        return unchecked(format -> format.recognizesCdc(request)
+                ? Optional.of(format.reopenCdcWorker(request, declaration(selected))) : Optional.empty());
+    }
+
+    private OriginalSdkWriteAdmission.IcebergCdc reopenCdcTask(TaskRequest task) {
+        return (OriginalSdkWriteAdmission.IcebergCdc) originalCdc(task).orElseThrow(
+                () -> new IllegalArgumentException("Original Iceberg CDC Coordinator role not qualified"));
     }
 
     @Override public void create(CatalogDescriptor catalog, StatementExecutionContext context) {
@@ -117,8 +165,24 @@ final class IcebergOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
     }
 
     @Override
+    public boolean supportsCdcRecovery(CatalogDescriptor descriptor, ConnectorOutputTableHandle handle,
+            WriteCommitEntry intent) {
+        if (!qualifies(descriptor, intent.tenantId()) || !canPublishCdc(descriptor.name(), intent.tenantId(), handle)
+                || intent.copyFile() != null || intent.cdcSource() == null || intent.fragments().size() != 1
+                || intent.cdcSource().ranges().size() != 1 || intent.cdcSource().physicalSource().isEmpty()) {
+            return false;
+        }
+        org.pangrova.protocol.catalog.IcebergCdcWorkerWriteReceipt.decode(intent.fragments().get(0))
+                .requireSource(intent.cdcSource(), intent.writeOutputBinding());
+        return true;
+    }
+
+    @Override
     public WriteRecoveryOutcome recover(CatalogDescriptor descriptor, ConnectorOutputTableHandle handle,
             WriteCommitEntry intent, long claimedToken) {
+        if (intent.cdcSource() != null && !supportsCdcRecovery(descriptor, handle, intent)) {
+            return WriteRecoveryOutcome.QUARANTINED;
+        }
         var owner = owners.current(intent.queryId()).orElse(null);
         if (owner == null || claimedToken != owner.fencingToken()
                 || owner.fencingToken() < intent.executionFencingToken()
@@ -132,7 +196,9 @@ final class IcebergOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
     private CommittedWrite publish(ExecutionAnchor owner, CatalogDescriptor descriptor,
             ConnectorOutputTableHandle handle, WriteCommitEntry intent) {
         var current = current(descriptor, intent.tenantId());
-        if (!handle.writeMode().equals(intent.writeMode()) || intent.copyFile() != null || intent.cdcSource() != null
+        boolean cdc = intent.cdcSource() != null;
+        if (!handle.writeMode().equals(intent.writeMode()) || intent.copyFile() != null
+                || cdc && !canPublishCdc(intent.catalogName(), intent.tenantId(), handle)
                 || !current.name().equals(intent.catalogName())) {
             throw new IllegalArgumentException("Original Iceberg intent differs from its bound ordinary operation");
         }
@@ -163,7 +229,15 @@ final class IcebergOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
                                 return format.verifyPublication(
                                         original, declaration, bound, request, members, resolved);
                             })));
-            authority.writeIssuedIceberg(owner, plan, identity.metadataUri(),
+            if (cdc && emptyCdc(original)) {
+                authority.commitEmptyIssuedIcebergCdc(owner, plan, identity.metadataUri(),
+                        (entry, declaration, bound, uri) -> unchecked(sdk, format -> {
+                            requireIntent(entry, original);
+                            format.verifyEmptyCdc(original, declaration, bound);
+                            return null;
+                        }));
+            } else {
+                authority.writeIssuedIceberg(owner, plan, identity.metadataUri(),
                     (bound, slot) -> call(sdk, format -> {
                         format.recoverAcknowledged(selected.declaration(), resolved,
                                 new IcebergOriginalSlotPort(host, bound), slot);
@@ -174,11 +248,20 @@ final class IcebergOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
                         return format.prepare(original, declaration, new IcebergOriginalSlotPort(host, bound),
                                 base, admitted, resolved, deployment.drafts(), deployment.spoolLimit());
                     }));
+            }
             // Only after the actual accepted CAS, count the same proved official SDK winners.
             return unchecked(sdk, format -> format.committedWrite(original));
         } catch (IOException failure) {
             throw new IllegalStateException("Original Iceberg durable publication is unconfirmed", failure);
         }
+    }
+
+    private static boolean emptyCdc(IcebergOriginalWriteIntent original) {
+        if (original.fragments().size() != 1) {
+            throw new IllegalArgumentException("Original Iceberg CDC requires one exact range");
+        }
+        return org.pangrova.protocol.catalog.IcebergCdcWorkerWriteReceipt.decode(
+                original.fragments().get(0)).outputs().isEmpty();
     }
 
     private static void requireIntent(WriteCommitEntry entry, IcebergOriginalWriteIntent expected) {
@@ -189,6 +272,8 @@ final class IcebergOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
                 || !entry.writeMode().equals(expected.writeMode())
                 || entry.baseSnapshotId() != expected.baseSnapshotId()
                 || !entry.authorizationReceipt().equals(expected.authorizationReceipt())
+                || !Objects.equals(entry.cdcSource(), expected.cdcSource())
+                || !Objects.equals(entry.copyFile(), expected.copyFile())
                 || !java.util.Arrays.equals(entry.writeOutputBinding(), expected.writeOutputBinding())) {
             throw new IllegalStateException("Original Iceberg publication journal changed");
         }
