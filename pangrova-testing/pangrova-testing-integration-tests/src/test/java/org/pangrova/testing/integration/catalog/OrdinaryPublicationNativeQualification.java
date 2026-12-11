@@ -123,6 +123,24 @@ public final class OrdinaryPublicationNativeQualification {
                             verifyRows(cohort, append, second, directory.resolve("second-accepted-oracle"), 2);
                             // Old immutable accepted membership is still reopenable after the later append.
                             verifyRows(cohort, append, first, directory.resolve("historical-first-oracle"), 2);
+                            // A third independently issued original task loses its Coordinator only after the
+                            // genuine final manifest ACK, before exact verification or visibility.
+                            var recovery = new OrdinaryPublicationRecoveryQualification(db, physical);
+                            var thirdTask = LanceOrdinaryFileOwnerIntegrationTest.appendOriginalWithTransfer(db, append,
+                                    second.accepted(), worker, OrdinaryPublicationNativeProducer.inputPlan(
+                                            OrdinaryPublicationNativeProducer.APPENDED_ROWS), 192L * 1024 * 1024,
+                                    recovery::transfer);
+                            try (var recoveryCa = new TestTlsAuthority(directory);
+                                    var recoveryControl = new OrdinaryFileCustodyTestTransport(recoveryCa,
+                                            new JdbcWorkerRegistry(db), enrollment, thirdTask.exchange())) {
+                                var third = publish(cohort, thirdTask, recoveryControl,
+                                        OrdinaryPublicationNativeProducer.APPENDED_ROWS, Optional.of(second),
+                                        Optional.of(recovery));
+                                assertThat(third.accepted().version()).isEqualTo(3L);
+                                assertThat(third.members()).containsAll(second.members());
+                                verifyRows(cohort, thirdTask, third, directory.resolve("recovered-third-oracle"), 0);
+                                verifyRows(cohort, thirdTask, second, directory.resolve("historical-second-oracle"), 0);
+                            }
                         }
                     }
                 }
@@ -137,6 +155,12 @@ public final class OrdinaryPublicationNativeQualification {
 
     private static Accepted publish(Cohort cohort, LanceOrdinaryFileOwnerIntegrationTest.Original original,
             OrdinaryFileCustodyTestTransport control, List<Integer> input, Optional<Accepted> base) throws Exception {
+        return publish(cohort, original, control, input, base, Optional.empty());
+    }
+
+    private static Accepted publish(Cohort cohort, LanceOrdinaryFileOwnerIntegrationTest.Original original,
+            OrdinaryFileCustodyTestTransport control, List<Integer> input, Optional<Accepted> base,
+            Optional<OrdinaryPublicationRecoveryQualification> recovery) throws Exception {
         var wire = cohort.wire();
         wire.clearRequests();
         var task = TaskRequest.parseFrom(original.task().task());
@@ -158,13 +182,22 @@ public final class OrdinaryPublicationNativeQualification {
         }
         assertThat(puts(wire)).isEqualTo(2);
         wire.clearRequests();
-        var candidate = prepare(cohort, control, prepared, task, publication);
+        var candidate = prepare(cohort, control, prepared, task, publication, recovery);
         var reservation = publication.reservation();
-        var sealed = original.catalog().preparedOrdinaryPublication(reservation).orElseThrow();
-        assertThat(sealed.rows()).isEqualTo(publication.rows());
+        var catalog = original.catalog();
+        org.pangrova.connector.api.metadata.PreparedSourcePublication sealed;
         assertThat(puts(wire)).isEqualTo(2);
+        if (recovery.isPresent()) {
+            var actual = recovery.orElseThrow().recover(original, reservation, candidate, wire);
+            catalog = actual.catalog();
+            sealed = actual.prepared();
+            assertThat(puts(wire)).isZero();
+        } else {
+            sealed = catalog.preparedOrdinaryPublication(reservation).orElseThrow();
+        }
+        assertThat(sealed.rows()).isEqualTo(publication.rows());
         var accepted = org.pangrova.connector.lance.OrdinaryPublicationAcceptanceProbe.acceptAndReopen(
-                original.catalog(), original.output(), reservation, sealed, fragment.getRowsWritten());
+                catalog, original.output(), reservation, sealed, fragment.getRowsWritten());
         assertThat(accepted.version()).isEqualTo(output.getExpectedReadVersion() + 1);
         for (var result : LanceOrdinaryFinalObjects.Candidate.from(candidate).outputs(publication)) {
             String objectPath = URI.create(reservation.base().datasetUri() + "/" + result.relativePath()).getPath();
@@ -175,7 +208,7 @@ public final class OrdinaryPublicationNativeQualification {
             assertThat(stored.sha256()).isEqualTo(result.sha256());
         }
         assertThat(accepted.manifestSha256()).containsExactly(candidate.getManifestSha256().toByteArray());
-        assertThat(puts(wire)).isEqualTo(2);
+        assertThat(puts(wire)).isEqualTo(recovery.isPresent() ? 0 : 2);
         var members = new java.util.ArrayList<ExactReceipt>();
         var rows = new java.util.ArrayList<Integer>();
         base.ifPresent(value -> {
@@ -189,8 +222,8 @@ public final class OrdinaryPublicationNativeQualification {
     }
 
     private static OrdinaryInitialCandidate prepare(Cohort cohort, OrdinaryFileCustodyTestTransport control,
-            LanceOrdinaryFileOwnerIntegrationTest.Prepared prepared, TaskRequest task, LanceOrdinaryPublication original)
-            throws Exception {
+            LanceOrdinaryFileOwnerIntegrationTest.Prepared prepared, TaskRequest task, LanceOrdinaryPublication original,
+            Optional<OrdinaryPublicationRecoveryQualification> recovery) throws Exception {
         var candidateRef = new java.util.concurrent.atomic.AtomicReference<OrdinaryInitialCandidate>();
         var manager = cohort.manager();
         var memory = NativeRuntime.activeAllocationListener();
@@ -219,14 +252,23 @@ public final class OrdinaryPublicationNativeQualification {
                     .setProtocol(org.pangrova.protocol.descriptor.CanonicalProtocolIdentity.current())
                     .setCommandType(org.pangrova.protocol.v2.RuntimeCommandType.RUNTIME_COMMAND_TYPE_PREPARE_DISTRIBUTED_WRITE)
                     .setPayload(com.google.protobuf.Any.pack(prepared.request())).build();
-            var response = org.pangrova.protocol.v2.RuntimeCommandResponse.parseFrom(
-                    service.execute(command.toByteString().newInput()));
-            assertThat(response.getSuccess()).isTrue();
-            var receipt = response.getPayload().unpack(PrepareDistributedWriteResult.class);
-            assertThat(receipt.getSdkJoined()).isTrue();
-            assertThat(receipt.getInvocationId()).isEqualTo(prepared.request().getInvocationId());
-            assertThat(receipt.getOutcome()).isEqualTo(
-                    org.pangrova.protocol.v2.WritePreparationOutcome.WRITE_PREPARATION_OUTCOME_PREPARED);
+            if (recovery.isPresent()) {
+                try {
+                    service.execute(command.toByteString().newInput());
+                    throw new AssertionError("Old Coordinator accepted a result after its genuine lease yield");
+                } catch (java.io.IOException | RuntimeException interrupted) {
+                    assertThat(recovery.orElseThrow().interrupted()).isTrue();
+                }
+            } else {
+                var response = org.pangrova.protocol.v2.RuntimeCommandResponse.parseFrom(
+                        service.execute(command.toByteString().newInput()));
+                assertThat(response.getSuccess()).isTrue();
+                var receipt = response.getPayload().unpack(PrepareDistributedWriteResult.class);
+                assertThat(receipt.getSdkJoined()).isTrue();
+                assertThat(receipt.getInvocationId()).isEqualTo(prepared.request().getInvocationId());
+                assertThat(receipt.getOutcome()).isEqualTo(
+                        org.pangrova.protocol.v2.WritePreparationOutcome.WRITE_PREPARATION_OUTCOME_PREPARED);
+            }
         }
         return java.util.Objects.requireNonNull(candidateRef.get());
     }

@@ -529,7 +529,13 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
         registerTable(db, deployment, tableId, root);
         registerWorker(db, worker);
         return issueOriginal(db, descriptor, deployment, catalog, output, owner, worker, plan, nativeMemory, endpoint,
-                finalStorage);
+                finalStorage == null ? null : finalStorage::transfer);
+    }
+
+    @FunctionalInterface
+    interface FinalMetadataTransfer {
+        void transfer(CatalogDescriptor catalog, org.pangrova.protocol.catalog.LanceOrdinaryFinalObjects.Session owner,
+                org.pangrova.protocol.catalog.LanceOrdinaryFinalObjects.Candidate candidate) throws java.io.IOException;
     }
 
     /** A new genuine issue/owner over the same durable accepted ordinary table. */
@@ -537,6 +543,12 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
             org.pangrova.connector.api.metadata.AcceptedSourceSnapshot accepted, Worker worker,
             io.substrait.proto.Plan plan, long nativeMemory,
             org.pangrova.coordinator.metadata.OrdinaryPublicationStorage finalStorage) throws Exception {
+        return appendOriginalWithTransfer(db, prior, accepted, worker, plan, nativeMemory, finalStorage::transfer);
+    }
+
+    static Original appendOriginalWithTransfer(DataSource db, Original prior,
+            org.pangrova.connector.api.metadata.AcceptedSourceSnapshot accepted, Worker worker,
+            io.substrait.proto.Plan plan, long nativeMemory, FinalMetadataTransfer finalTransfer) throws Exception {
         if (!prior.worker().equals(worker)) throw new IllegalArgumentException("Original Worker process differs");
         var descriptor = prior.descriptor();
         var deployment = prior.catalog().deployment();
@@ -562,13 +574,13 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
                 reopened.manifest().revision());
         assertThat(output.nativeDatasetFileSource().orElseThrow().payload()).containsExactly(current.payload());
         return issueOriginal(db, descriptor, deployment, catalog, output, owner, worker, plan, nativeMemory,
-                descriptor.properties().get("native.storage.oss.endpoint"), finalStorage);
+                descriptor.properties().get("native.storage.oss.endpoint"), finalTransfer);
     }
 
     private static Original issueOriginal(DataSource db, CatalogDescriptor descriptor,
             SourceCatalogDeployment deployment, JdbcManagedSourceCatalog catalog, LanceOutputHandle output,
             ExecutionAnchor owner, Worker worker, io.substrait.proto.Plan plan, long nativeMemory, String endpoint,
-            org.pangrova.coordinator.metadata.OrdinaryPublicationStorage finalStorage) throws Exception {
+            FinalMetadataTransfer finalTransfer) throws Exception {
         String execution = owner.executionId();
         String root = output.table().datasetUri();
         var logical = ConnectorWriteBindingFactory.create(new ConnectorCatalogHandle(descriptor, codecConnector()),
@@ -599,8 +611,8 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
             return catalog;
         };
         var exchange = new OrdinaryFileCustodyExchange(tasks, tracker, sources, (attempt, candidate) -> {
-            if (finalStorage == null) throw new IllegalStateException("No original final fixture owner");
-            finalStorage.transfer(descriptor, attempt, candidate);
+            if (finalTransfer == null) throw new IllegalStateException("No original final fixture owner");
+            finalTransfer.transfer(descriptor, attempt, candidate);
         }, new org.pangrova.persistence.catalog.postgresql.source.JdbcLanceOrdinaryAcknowledgements(db)::retain);
         return new Original(descriptor, output, catalog, original, location, exchange, worker);
     }
