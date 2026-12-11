@@ -510,27 +510,6 @@
             <plugin><groupId>org.apache.maven.plugins</groupId><artifactId>maven-jar-plugin</artifactId>
                 <executions>
                     <execution><id>domain-test-fixtures</id><goals><goal>test-jar</goal></goals></execution>
-                    <execution>
-                        <id>query-test-fixtures</id>
-                        <phase>test-compile</phase>
-                        <goals><goal>test-jar</goal></goals>
-                        <configuration>
-                            <classifier>query-fixtures</classifier>
-                            <includes>
-                                <include>org/pangrova/coordinator/metadata/TestMetadataBootstrap.class</include>
-                                <include>org/pangrova/coordinator/metadata/ScalarIndexNativeAcceptanceProbe.class</include>
-                                <include>org/pangrova/coordinator/metadata/ManagedBlobRetainedQualification*.class</include>
-                                <include>org/pangrova/coordinator/testinfra/QueryManagerTestContexts.class</include>
-                                <include>org/pangrova/coordinator/feature/DatasetSnapshotReadAssertions.class</include>
-                                <include>org/pangrova/coordinator/query/statement/CompactionAdmissionTestRequests.class</include>
-                            </includes>
-                            <archive>
-                                <manifestEntries>
-                                    <Automatic-Module-Name>org.pangrova.testing.queryfixture</Automatic-Module-Name>
-                                </manifestEntries>
-                            </archive>
-                        </configuration>
-                    </execution>
                 </executions>
             </plugin>
             <plugin>

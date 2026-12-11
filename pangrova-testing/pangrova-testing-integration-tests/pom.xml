@@ -264,7 +264,7 @@
             <artifactId>pangrova-coordination-control</artifactId>
             <version>${project.version}</version>
             <type>test-jar</type>
-            <classifier>query-fixtures</classifier>
+            <classifier>tests</classifier>
             <scope>test</scope>
         </dependency>
         <dependency>

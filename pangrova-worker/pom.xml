@@ -284,10 +284,10 @@
                             <classifier>native-fixtures</classifier>
                             <includes>
                                 <include>org/pangrova/testing/nativefixture/**</include>
-                                <include>org/pangrova/worker/task/WorkerIncarnationControlFixture.class</include>
-                                <include>org/pangrova/worker/catalog/PaimonRetainedWorkerReadFixture.class</include>
-                                <include>org/pangrova/worker/catalog/PaimonIssuedWorkerFixture.class</include>
-                                <include>org/pangrova/worker/catalog/ExactSourceFileReader.class</include>
+                                <include>org/pangrova/worker/task/WorkerIncarnationControlFixture*.class</include>
+                                <include>org/pangrova/worker/catalog/PaimonRetainedWorkerReadFixture*.class</include>
+                                <include>org/pangrova/worker/catalog/PaimonIssuedWorkerFixture*.class</include>
+                                <include>org/pangrova/worker/catalog/ExactSourceFileReader*.class</include>
                             </includes>
                             <archive>
                                 <manifestEntries>
