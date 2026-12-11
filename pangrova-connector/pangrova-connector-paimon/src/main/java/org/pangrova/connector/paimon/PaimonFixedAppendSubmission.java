@@ -52,7 +52,7 @@ final class PaimonFixedAppendSubmission {
                 || !storage.supportsExactVersionReads() || !storage.supportsReservedPut(location)) {
             throw new IOException("Paimon fixed output requires original exact provider route");
         }
-        if (buckets.isEmpty()) return new byte[0];
+        if (buckets.isEmpty()) throw new IOException("Nonempty original fixed writer produced no SDK output");
         var result = new ArrayList<PaimonFixedWorkerWriteReceipt.Bucket>();
         for (var bucket : buckets) {
             var outputs = new ArrayList<PaimonFixedWorkerWriteReceipt.Output>();

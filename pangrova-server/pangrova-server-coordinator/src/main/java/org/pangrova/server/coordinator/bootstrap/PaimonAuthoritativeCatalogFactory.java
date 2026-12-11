@@ -556,6 +556,9 @@ public final class PaimonAuthoritativeCatalogFactory {
         /** Commit the original elected SDK Worker receipts through the same journal and parent CAS. */
         public void finishEmptyMutation(ExecutionAnchor owner, UUID table) { jdbc.finishEmptyMutation(owner, table); }
 
+        /** Exact original zero-row APPEND completes without any SDK data or metadata publication. */
+        public void finishEmptyAppend(ExecutionAnchor owner, UUID table) { jdbc.finishEmptyAppend(owner, table); }
+
         /** Publishes the exact original SDK-authored physical cohort. */
         public PaimonRetainedPublication appendIssued(ExecutionAnchor owner, UUID table, Path drafts) throws Exception {
             var input = jdbc.appendInput(owner, table);

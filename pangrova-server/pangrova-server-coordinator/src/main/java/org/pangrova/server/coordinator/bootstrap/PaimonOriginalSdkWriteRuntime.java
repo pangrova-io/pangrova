@@ -77,6 +77,35 @@ final class PaimonOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
         catalog(descriptor, context.session().tenantId()).create(context);
     }
 
+    @Override public void verifySelectedWriteReceipt(CatalogDescriptor descriptor, String tenant,
+            ConnectorOutputTableHandle handle, org.pangrova.protocol.v2.TaskRequest original,
+            org.pangrova.protocol.rest.data.WriteResultDescriptor result) {
+        if (!"INSERT".equals(handle.writeMode())) return;
+        if (!qualifies(descriptor, tenant) || !handle.requiresOriginalSdkPublication() || original == null
+                || original.getTaskKind() != org.pangrova.protocol.v2.TaskKind.TASK_KIND_WRITE
+                || !"INSERT".equals(original.getExecutionOptions().getWrite().getWriteMode())
+                || result == null || !result.commitFragments().isEmpty()) {
+            throw new IllegalArgumentException("Selected original Paimon APPEND requires its exact task receipt");
+        }
+        byte[] metadata = result.commitMetadata();
+        org.pangrova.protocol.v2.TaskAdmissionSealRequest seal;
+        if (org.pangrova.protocol.catalog.PaimonEmptyAppendReceipt.isEnvelope(metadata)) {
+            seal = org.pangrova.protocol.catalog.PaimonEmptyAppendReceipt.decode(metadata).seal();
+        } else if (PaimonFixedWorkerWriteReceipt.isEnvelope(metadata)) {
+            var receipt = PaimonFixedWorkerWriteReceipt.decode(metadata);
+            if (receipt.mode() != PaimonFixedIssuedOutputs.Mode.APPEND
+                    && receipt.mode() != PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_INSERT) {
+                throw new IllegalArgumentException("Selected Paimon receipt differs from original APPEND mode");
+            }
+            seal = receipt.seal();
+        } else {
+            seal = org.pangrova.protocol.catalog.PaimonWorkerWriteReceipt.decode(metadata).seal();
+        }
+        if (!org.pangrova.protocol.task.CanonicalTaskAdmissionSeals.create(original).equals(seal)) {
+            throw new IllegalArgumentException("Selected Paimon APPEND receipt differs from its original task");
+        }
+    }
+
     @Override public CommittedWrite commit(ExecutionAnchor owner, CatalogDescriptor descriptor,
             ConnectorOutputTableHandle handle, WriteCommitEntry intent) {
         if (!sameOwner(owner, intent) || !handle.writeMode().equals(intent.writeMode())
@@ -87,6 +116,10 @@ final class PaimonOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
         }
         try {
             var catalog = catalog(descriptor, intent.tenantId());
+            if ("INSERT".equals(intent.writeMode()) && hasEmptyAppend(intent)) {
+                catalog.finishEmptyAppend(owner, table(handle));
+                return new CommittedWrite(0L, 0L);
+            }
             if (!"INSERT".equals(intent.writeMode()) && hasEmptyMutation(intent)) {
                 catalog.finishEmptyMutation(owner, table(handle));
                 return new CommittedWrite(0L, 0L);
@@ -132,6 +165,12 @@ final class PaimonOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
         return owner.executionId().equals(intent.queryId()) && owner.ownerId().equals(intent.ownerId())
                 && owner.ownerIncarnation().equals(intent.ownerIncarnation())
                 && owner.fencingToken() == intent.executionFencingToken();
+    }
+
+    private static boolean hasEmptyAppend(WriteCommitEntry intent) {
+        var fragments = intent.fragments();
+        return !fragments.isEmpty() && fragments.stream().allMatch(
+                org.pangrova.protocol.catalog.PaimonEmptyAppendReceipt::isEnvelope);
     }
 
     private static boolean hasEmptyMutation(WriteCommitEntry intent) {

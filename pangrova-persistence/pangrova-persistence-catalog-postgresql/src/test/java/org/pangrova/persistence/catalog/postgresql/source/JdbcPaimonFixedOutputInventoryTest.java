@@ -16,9 +16,11 @@ import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.persistence.query.api.state.StateJournalConfig;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.persistence.query.postgresql.state.JdbcQueryStateJournal;
+import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.OriginalSdkWriteAdmission;
 import org.pangrova.protocol.catalog.PaimonAppendSelection;
+import org.pangrova.protocol.catalog.PaimonEmptyAppendReceipt;
 import org.pangrova.protocol.catalog.PaimonFixedIssuedOutputs;
 import org.pangrova.protocol.catalog.PaimonFixedWorkerWriteReceipt;
 import org.pangrova.protocol.catalog.PaimonInitialSchema;
@@ -106,6 +108,77 @@ class JdbcPaimonFixedOutputInventoryTest {
         }
     }
 
+    @Test
+    void emptyOriginalFixedAppendPreservesInitialHeadAndDurableReceipt() throws Exception {
+        exerciseEmptyAppend(MigratedPostgres.create());
+    }
+
+    static void exerciseEmptyAppend(DataSource db) throws Exception {
+        for (var provider : List.of("s3", "oss")) {
+            for (var mode : List.of(PaimonFixedIssuedOutputs.Mode.APPEND,
+                    PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_INSERT)) {
+                verifyEmptyAppend(db, provider, mode);
+            }
+        }
+    }
+
+    private static void verifyEmptyAppend(DataSource db, String provider, PaimonFixedIssuedOutputs.Mode mode)
+            throws Exception {
+        String name = "empty_" + provider + "_" + mode.name().toLowerCase(java.util.Locale.ROOT);
+        var definition = new CatalogDescriptor(name, CatalogType.CONNECTOR, "paimon", CatalogState.ACTIVE,
+                Map.of("warehouse", provider + "://fixture-bucket/warehouse"), "", Set.of("tenant"));
+        new PostgresCatalogDeploymentRepository(db).saveCatalogDescriptor(definition);
+        var deployment = new SourceCatalogDeployment(definition.name(), definition.incarnationId(), 1);
+        var root = new PaimonRetainedPublication.Root(deployment, "tenant", UUID.randomUUID(), "main", "db", "events",
+                new CatalogObjectMembership.Scope("a".repeat(64), provider + "://fixture-bucket/warehouse/" + name),
+                0, "b".repeat(64));
+        UUID revision = UUID.randomUUID();
+        String schema = "{}"; // Opaque schema seed; the full official SDK fixture separately runs actual writes.
+        var seed = new PaimonInitialSchema(root.schemaFingerprint(), root.scope().tableRoot() + "/schema/schema-0",
+                schema, Sha256Digests.sha256Hex(schema));
+        try (var c = db.getConnection()) {
+            c.setAutoCommit(false);
+            JdbcPaimonInitialSchemas.create(c, root, revision, seed);
+            c.commit();
+        }
+        var owner = new JdbcExecutionAnchorStore(db).tryAcquire(UUID.randomUUID().toString(),
+                "node", "process", Duration.ofMinutes(10)).orElseThrow();
+        var handle = new byte[]{7, 8, 9};
+        var allocation = new PaimonFixedIssuedOutputs(new PaimonIssuedWrite(seal(owner), root, revision,
+                -1, Sha256Digests.sha256Hex(handle), "data-pg-00000000-0000-0000-0000-000000000006-"),
+                seed.sha256(), 2, 2, mode);
+        var selection = new PaimonAppendSelection(root, revision, 0, seed, Optional.empty());
+        var admission = new OriginalSdkWriteAdmission.PaimonFixed(allocation, selection);
+        var physical = new PhysicalWriteIssuance(allocation.tenant(), allocation.format(), deployment.catalog(),
+                deployment.incarnation(), deployment.revision(), allocation.qualifiedTable(),
+                allocation.outputHandleSha256(), allocation.baseSnapshot(), allocation.executionId(),
+                allocation.generation(), allocation.uri(), allocation.allocationSha256(), allocation.uris());
+        var context = JournalEventContext.create(System.currentTimeMillis(), owner.ownerId());
+        try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 100, 16, 24, 1024))) {
+            enroll(journal, context, owner, allocation, physical);
+            new JdbcPaimonRetainedPublications(db).requireOriginal(admission);
+            verifyInventory(db, context.eventId(), allocation);
+            finish(journal, owner, allocation);
+            var fragments = List.of(PaimonEmptyAppendReceipt.issued(allocation).encode());
+            var intent = recordIntent(db, owner, root, handle, fragments);
+            var plan = new PaimonStagedObject.Plan(root, revision, 0, intent.commitFingerprint());
+            try (var c = db.getConnection()) {
+                c.setAutoCommit(false);
+                JdbcPaimonWorkerReceipts.requireEmptyAppend(c, intent, plan);
+                JdbcWriteCommitJournal.commitOriginalAppendNoChange(c, intent);
+                c.commit();
+            }
+            var terminal = new JdbcWriteCommitJournal(db).getEntry(owner.executionId()).orElseThrow();
+            assertThat(terminal.state()).isEqualTo(WriteCommitState.COMMITTED);
+            assertThat(terminal.publication()).isNull();
+            try (var c = db.getConnection()) {
+                var head = JdbcPaimonInitialSchemas.head(c, deployment, root.tenant(), root.tableUuid(), false);
+                assertThat(head.revision()).isEqualTo(revision);
+                assertThat(head.snapshot()).isZero();
+            }
+        }
+    }
+
     private static void enroll(JdbcQueryStateJournal journal, JournalEventContext context, ExecutionAnchor owner,
             PaimonFixedIssuedOutputs allocation, PhysicalWriteIssuance physical) {
         var issuance = new TaskIssuance("localhost", 8081, owner.ownerIncarnation(), owner.fencingToken(),
@@ -144,31 +217,8 @@ class JdbcPaimonFixedOutputInventoryTest {
 
     private static void adopt(DataSource db, ExecutionAnchor owner, PaimonRetainedPublication.Root root,
             UUID revision, byte[] handle, PaimonFixedWorkerWriteReceipt receipt, UUID event) throws Exception {
-        var table = new org.pangrova.connector.api.metadata.table.QualifiedTableName(root.deployment().catalog(),
-                root.schema(), root.table());
-        var auth = DeferredAuthorizationScopeCodec.encodeWriteReceipt(new DeferredAuthorizationScope(
-                List.of(new DeferredAuthorizationScope.TablePermission(table, Set.of(), Privilege.INSERT,
-                        AuthorizedReadMode.NONE, DeferredAuthorizationScope.PolicySnapshot.empty())),
-                Optional.of(new DeferredAuthorizationScope.DefinitionSnapshot(
-                        new org.pangrova.connector.api.commit.WriteDeclarationSnapshot(table, "a".repeat(64),
-                                "b".repeat(64), false), List.of()))));
-        var output = WriteOutputBinding.newBuilder().setConnector(ConnectorWriteBinding.newBuilder()
-                .setCatalog(CatalogExecutionBinding.newBuilder().setCatalogName(root.deployment().catalog())
-                        .setCatalogIncarnationId(root.deployment().incarnation())
-                        .setCatalogRevision(root.deployment().revision()).setConnectorProvider("paimon"))
-                .setOutputHandle(SerializedConnectorOutputHandle.newBuilder().setPayload(
-                        com.google.protobuf.ByteString.copyFrom(handle)).setPayloadChecksum(ProtocolChecksums.sha256(handle))))
-                .build().toByteArray();
-        var fragments = List.of(receipt.encode());
-        String logical = root.schema() + "." + root.table();
-        String fingerprint = WriteCommitFingerprint.compute(new WriteCommitFingerprint.Intent(owner.executionId(),
-                root.tenant(), root.deployment().catalog(), logical, "INSERT", -1, output, "alice", auth, null),
-                fragments);
-        var intent = new WriteCommitEntry(owner.executionId(), root.deployment().catalog(), logical,
-                WriteCommitState.PENDING, System.currentTimeMillis(), fragments, "INSERT", fingerprint, root.tenant(),
-                "alice", auth, -1, output, fingerprint, owner.ownerId(), owner.ownerIncarnation(),
-                owner.fencingToken(), null, null, null);
-        new org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal(db).recordIntent(intent);
+        var intent = recordIntent(db, owner, root, handle, List.of(receipt.encode()));
+        String fingerprint = intent.commitFingerprint();
         var plan = new PaimonStagedObject.Plan(root, revision, 0, fingerprint);
         try (var c = db.getConnection()) {
             c.setAutoCommit(false);
@@ -191,6 +241,35 @@ class JdbcPaimonFixedOutputInventoryTest {
                 assertThat(row.next()).isFalse();
             }
         }
+    }
+
+    private static WriteCommitEntry recordIntent(DataSource db, ExecutionAnchor owner,
+            PaimonRetainedPublication.Root root, byte[] handle, List<byte[]> fragments) {
+        var table = new org.pangrova.connector.api.metadata.table.QualifiedTableName(root.deployment().catalog(),
+                root.schema(), root.table());
+        var auth = DeferredAuthorizationScopeCodec.encodeWriteReceipt(new DeferredAuthorizationScope(
+                List.of(new DeferredAuthorizationScope.TablePermission(table, Set.of(), Privilege.INSERT,
+                        AuthorizedReadMode.NONE, DeferredAuthorizationScope.PolicySnapshot.empty())),
+                Optional.of(new DeferredAuthorizationScope.DefinitionSnapshot(
+                        new org.pangrova.connector.api.commit.WriteDeclarationSnapshot(table, "a".repeat(64),
+                                "b".repeat(64), false), List.of()))));
+        var output = WriteOutputBinding.newBuilder().setConnector(ConnectorWriteBinding.newBuilder()
+                .setCatalog(CatalogExecutionBinding.newBuilder().setCatalogName(root.deployment().catalog())
+                        .setCatalogIncarnationId(root.deployment().incarnation())
+                        .setCatalogRevision(root.deployment().revision()).setConnectorProvider("paimon"))
+                .setOutputHandle(SerializedConnectorOutputHandle.newBuilder().setPayload(
+                        com.google.protobuf.ByteString.copyFrom(handle)).setPayloadChecksum(ProtocolChecksums.sha256(handle))))
+                .build().toByteArray();
+        String logical = root.schema() + "." + root.table();
+        String fingerprint = WriteCommitFingerprint.compute(new WriteCommitFingerprint.Intent(owner.executionId(),
+                root.tenant(), root.deployment().catalog(), logical, "INSERT", -1, output, "alice", auth, null),
+                fragments);
+        var intent = new WriteCommitEntry(owner.executionId(), root.deployment().catalog(), logical,
+                WriteCommitState.PENDING, System.currentTimeMillis(), fragments, "INSERT", fingerprint, root.tenant(),
+                "alice", auth, -1, output, fingerprint, owner.ownerId(), owner.ownerIncarnation(),
+                owner.fencingToken(), null, null, null);
+        new JdbcWriteCommitJournal(db).recordIntent(intent);
+        return intent;
     }
 
     private static TaskAdmissionSealRequest seal(ExecutionAnchor owner) {

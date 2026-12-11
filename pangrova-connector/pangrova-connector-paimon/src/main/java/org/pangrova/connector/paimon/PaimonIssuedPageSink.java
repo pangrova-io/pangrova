@@ -414,17 +414,21 @@ public final class PaimonIssuedPageSink implements ColumnarPageSink,
         try {
             if (rows == 0) {
                 closeWriter();
-                if (fixed != null && (fixed.output().slots().primaryKeyDelete()
-                        || fixed.output().slots().primaryKeyMerge())) {
+                if (!draft.completedSlots().isEmpty()) {
+                    throw new IOException("Zero-row original Paimon write authored unexpected physical output");
+                }
+                if (fixed != null) {
                     var output = fixed.output();
                     output.admission().requireOriginal(output.authority());
-                    if (!draft.completedSlots().isEmpty()) {
-                        throw new IOException("Empty original DELETE authored unexpected physical output");
+                    if (output.slots().primaryKeyDelete() || output.slots().primaryKeyMerge()) {
+                        finished = PaimonFixedWorkerWriteReceipt.issued(output.admission().allocation(),
+                                List.of()).encode();
+                    } else {
+                        finished = org.pangrova.protocol.catalog.PaimonEmptyAppendReceipt.issued(
+                                output.admission().allocation()).encode();
                     }
-                    finished = PaimonFixedWorkerWriteReceipt.issued(output.admission().allocation(),
-                            List.of()).encode();
                 } else {
-                    finished = new byte[0];
+                    finished = org.pangrova.protocol.catalog.PaimonEmptyAppendReceipt.issued(allocation).encode();
                 }
                 return finished.clone();
             }

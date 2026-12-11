@@ -325,6 +325,8 @@ public class PaimonIssuedWorkerIntegrationTest {
         var retained = new JdbcPaimonRetainedPublications(db);
         try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 100, 16, 24, 1024));
              var endpoint = new OriginalCatalogEndpoint(db)) {
+            verifyEmptyAppendCohort(db, catalog, table, journal, endpoint, drafts,
+                    () -> wire.requests().size(), dispatch);
             var firstPlan = catalog.planAppend("tenant", table);
             var firstOwner = owner(db);
             var issuer = new Issuer(db, journal, catalog, dispatch);
@@ -343,6 +345,9 @@ public class PaimonIssuedWorkerIntegrationTest {
                     .hasMessageContaining("active original task issuance");
             var ignored = verifyNoReceiptAttempts(db, journal, issuer, firstPlan, firstOwner, endpoint,
                     location, drafts, wire);
+            var electedEmpty = issuer.issue(firstPlan, firstOwner, 7);
+            byte[] zero = emptyAppendReceipt(electedEmpty, endpoint, retained, drafts);
+            finish(journal, firstOwner, electedEmpty, "FINISHED");
             int before = wire.requests().size();
             // A distinct legitimate pending owner cannot adopt the original receipt of another task execution.
             var staleOwner = owner(db);
@@ -354,7 +359,7 @@ public class PaimonIssuedWorkerIntegrationTest {
             // Bootstrap has no retained parent, so terminal original V156 receipts can archive normally.
             journal.purgeQuery(firstOwner.executionId());
             assertArchived(db, winner);
-            record(db, firstPlan, firstOwner, List.of(selected));
+            record(db, firstPlan, firstOwner, List.of(selected, zero));
             assertThatThrownBy(() -> catalog.append(firstOwner, table,
                     List.of(TypedRow.builder().putRaw("id", 777L).build()).iterator(), drafts))
                     .hasMessageContaining("must be adopted");
@@ -364,6 +369,7 @@ public class PaimonIssuedWorkerIntegrationTest {
             assertAdopted(db, winner, PaimonWorkerWriteReceipt.decode(selected));
             assertNotAdopted(db, loser);
             assertNotAdopted(db, ignored.toArray(Issued[]::new));
+            assertNotAdopted(db, electedEmpty);
             var pin = new SnapshotPinOwner(UUID.randomUUID().toString(), 0, "first-worker-retained");
             catalog.pin(first, pin);
             var firstRequest = retained.acceptedRequest(first, pin);
@@ -373,11 +379,51 @@ public class PaimonIssuedWorkerIntegrationTest {
             verifySecondGeneration(db, declaration, location, drafts, journal, endpoint,
                     new SelectedFirst(first, pin, firstRequest, firstMembers,
                             PaimonWorkerWriteReceipt.decode(selected).object()), wire, dispatch);
+            verifyEmptyAppendCohort(db, catalog, table, journal, endpoint, drafts,
+                    () -> wire.requests().size(), dispatch);
             assertThat(wire.requests()).noneMatch(req -> "DELETE".equals(req.method()));
             try (var remaining = Files.list(drafts)) {
                 assertThat(remaining).isEmpty();
             }
         }
+    }
+
+    private static byte[] emptyAppendReceipt(Issued issued, OriginalCatalogEndpoint endpoint,
+            JdbcPaimonRetainedPublications retained, Path drafts) throws Exception {
+        try (var runtime = endpoint.runtime(retained, drafts)) {
+            byte[] wire = IssuedSdkWorkerTestDriver.produceBatches(issued.request(), issued.handle(), runtime, () -> {});
+            var receipt = org.pangrova.protocol.catalog.PaimonEmptyAppendReceipt.decode(wire);
+            assertThat(receipt.seal()).isEqualTo(issued.allocation().seal());
+            assertThat(receipt.parentRevision()).isEqualTo(issued.allocation().parentRevision());
+            assertThat(receipt.fixed()).isEqualTo(issued.accepted() instanceof OriginalSdkWriteAdmission.PaimonFixed);
+            return wire;
+        }
+    }
+
+    private static void verifyEmptyAppendCohort(DataSource db, Catalog catalog, UUID table,
+            JdbcQueryStateJournal journal, OriginalCatalogEndpoint endpoint, Path drafts,
+            java.util.function.IntSupplier providerRequests, boolean dispatch) throws Exception {
+        var plan = catalog.planAppend("tenant", table);
+        var owner = owner(db);
+        var retained = new JdbcPaimonRetainedPublications(db);
+        var issuer = new Issuer(db, journal, catalog, dispatch);
+        var workers = dispatch ? issuer.issueCohort(plan, owner, 2)
+                : List.of(issuer.issue(plan, owner, 0), issuer.issue(plan, owner, 1));
+        var fragments = new ArrayList<byte[]>();
+        for (var issued : workers) {
+            fragments.add(emptyAppendReceipt(issued, endpoint, retained, drafts));
+            finish(journal, owner, issued, "FINISHED");
+        }
+        record(db, plan, owner, fragments);
+        int before = providerRequests.getAsInt();
+        catalog.finishEmptyAppend(owner, table);
+        assertThat(providerRequests.getAsInt()).isEqualTo(before);
+        var terminal = new JdbcWriteCommitJournal(db).getEntry(owner.executionId()).orElseThrow();
+        assertThat(terminal.state()).isEqualTo(WriteCommitState.COMMITTED);
+        assertThat(terminal.publication()).isNull();
+        var current = catalog.planAppend("tenant", table);
+        assertThat(current.snapshot()).isEqualTo(plan.snapshot());
+        assertNotAdopted(db, workers.toArray(Issued[]::new));
     }
 
     private static List<Issued> verifyNoReceiptAttempts(DataSource db, JdbcQueryStateJournal journal,
@@ -393,7 +439,8 @@ public class PaimonIssuedWorkerIntegrationTest {
         }
         finish(journal, owner, cancelled, "CANCELLED");
         try (var sink = open(empty, plan, Optional.empty(), List.of(), location, drafts)) {
-            assertThat(sink.finishWithMetadata()).isEmpty();
+            var receipt = org.pangrova.protocol.catalog.PaimonEmptyAppendReceipt.decode(sink.finishWithMetadata());
+            assertThat(receipt.seal()).isEqualTo(empty.allocation().seal());
         }
         finish(journal, owner, empty, "FINISHED");
         assertThatThrownBy(() -> {
@@ -587,10 +634,11 @@ public class PaimonIssuedWorkerIntegrationTest {
                 var ca = new TestTlsAuthority(scratch);
                 var control = new OrdinaryFileCustodyTestTransport(ca, registry, worker, uninstalledLance,
                         Optional.of(reads))) {
-            for (int round = 0; round < 6; round++) {
+            for (int round = -1; round <= 6; round++) {
+                boolean emptyAppend = round == -1 || round == 6;
                 boolean delete = round == 2 || round == 3;
-                boolean merge = round >= 4;
-                boolean empty = round == 3 || round == 5;
+                boolean merge = round >= 4 && !emptyAppend;
+                boolean empty = emptyAppend || round == 3 || round == 5;
                 String mode = merge ? "MERGE" : delete ? "DELETE" : "INSERT";
                 var plan = servingMutation(db, descriptor, catalog, table, mode);
                 var owner = owner(db);
@@ -622,19 +670,28 @@ public class PaimonIssuedWorkerIntegrationTest {
                                 issued.handle(), runtime, rows, rows);
                     }
                 }
-                var receipt = org.pangrova.protocol.catalog.PaimonFixedWorkerWriteReceipt.decode(wire);
-                receipt.requireAllocation(fixed.allocation());
-                assertThat(receipt.mode()).isEqualTo(merge
+                var receipt = emptyAppend ? null
+                        : org.pangrova.protocol.catalog.PaimonFixedWorkerWriteReceipt.decode(wire);
+                if (emptyAppend) {
+                    var zero = org.pangrova.protocol.catalog.PaimonEmptyAppendReceipt.decode(wire);
+                    assertThat(zero.fixed()).isTrue();
+                    assertThat(zero.seal()).isEqualTo(issued.allocation().seal());
+                    original.verifySelectedWriteReceipt(descriptor, "tenant", issued.handle(), issued.request(),
+                            new org.pangrova.protocol.rest.data.WriteResultDescriptor(wire, List.of()));
+                } else {
+                    receipt.requireAllocation(fixed.allocation());
+                    assertThat(receipt.mode()).isEqualTo(merge
                         ? org.pangrova.protocol.catalog.PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_MERGE
                         : delete ? org.pangrova.protocol.catalog.PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_DELETE
                         : org.pangrova.protocol.catalog.PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_INSERT);
-                assertThat(receipt.results().stream().mapToLong(b -> b.primaryKeyEffect().inputRows()).sum())
-                        .isEqualTo(empty ? 0L : merge ? 5L : delete ? 8L : 32L);
-                assertThat(receipt.results().stream().mapToLong(b -> b.primaryKeyEffect().logicalRows()).sum())
-                        .isEqualTo(empty ? 0L : merge ? 5L : delete ? 8L : 16L);
-                final int generation = round;
-                assertThat(receipt.results()).allMatch(b -> generation == 0 ? b.primaryKeyEffect().priorMaxSequence() == -1
-                        : b.primaryKeyEffect().priorMaxSequence() >= 0);
+                    assertThat(receipt.results().stream().mapToLong(b -> b.primaryKeyEffect().inputRows()).sum())
+                            .isEqualTo(empty ? 0L : merge ? 5L : delete ? 8L : 32L);
+                    assertThat(receipt.results().stream().mapToLong(b -> b.primaryKeyEffect().logicalRows()).sum())
+                            .isEqualTo(empty ? 0L : merge ? 5L : delete ? 8L : 16L);
+                    final int generation = round;
+                    assertThat(receipt.results()).allMatch(b -> generation == 0
+                            ? b.primaryKeyEffect().priorMaxSequence() == -1 : b.primaryKeyEffect().priorMaxSequence() >= 0);
+                }
                 finish(journal, owner, issued, "FINISHED");
                 record(db, plan, owner, List.of(wire), issued.handle().writeMode());
                 var intent = new JdbcWriteCommitJournal(db).getEntry(owner.executionId()).orElseThrow();
@@ -651,12 +708,13 @@ public class PaimonIssuedWorkerIntegrationTest {
                 assertThat(original.recover(descriptor, issued.handle(), intent, owner.fencingToken()))
                         .isEqualTo(org.pangrova.coordinator.enums.WriteRecoveryOutcome.COMMITTED);
                 if (empty) {
-                    assertThat(receipt.emptyMutation()).isTrue();
+                    if (!emptyAppend) assertThat(receipt.emptyMutation()).isTrue();
                     assertThat(providerRequests.getAsInt()).isEqualTo(beforeCommit);
                     var terminal = new JdbcWriteCommitJournal(db).getEntry(owner.executionId()).orElseThrow();
                     assertThat(terminal.state()).isEqualTo(WriteCommitState.COMMITTED);
                     assertThat(terminal.publication()).isNull();
-                    assertThat(catalog.planAppend("tenant", table).snapshot()).isEqualTo(merge ? 4L : 3L);
+                    long expectedSnapshot = emptyAppend ? (round < 0 ? 0L : 4L) : (merge ? 4L : 3L);
+                    assertThat(catalog.planAppend("tenant", table).snapshot()).isEqualTo(expectedSnapshot);
                     continue;
                 }
                 var published = catalog.replay(owner, table);
@@ -751,6 +809,7 @@ public class PaimonIssuedWorkerIntegrationTest {
         var owners = new ArrayList<ExecutionAnchor>();
         var versions = new ArrayList<PaimonRetainedPublication>();
         var pins = new ArrayList<SnapshotPinOwner>();
+        verifyEmptyAppendCohort(db, catalog, table, journal, endpoint, drafts, providerRequests, dispatch);
         for (int round = 0; round < 2; round++) {
             // The first empty head has no serving table. Once published, ordinary connector planning
             // must supply the very same handle through journaling, issuance, SDK writes and retained reopen.
@@ -761,7 +820,7 @@ public class PaimonIssuedWorkerIntegrationTest {
             var issuer = new Issuer(db, journal, catalog, dispatch);
             int partitions = round == 0 ? 1 : successorTasks;
             var fragments = new ArrayList<byte[]>();
-            var cohort = dispatch ? issuer.issueCohort(plan, owner, partitions) : List.<Issued>of();
+            var cohort = dispatch ? issuer.issueCohort(plan, owner, partitions + 1) : List.<Issued>of();
             for (int part = 0; part < partitions; part++) {
                 var issued = dispatch ? cohort.get(part) : issuer.issue(plan, owner, part);
                 // Multiple successor tasks deliberately repeat IDs: APPEND must preserve duplicates.
@@ -769,8 +828,12 @@ public class PaimonIssuedWorkerIntegrationTest {
                 fragments.add(fixedReceipt(issued, endpoint, retained, drafts, round * 16L, 16));
                 finish(journal, owner, issued, "FINISHED");
             }
+            var empty = dispatch ? cohort.get(partitions) : issuer.issue(plan, owner, partitions);
+            fragments.add(emptyAppendReceipt(empty, endpoint, retained, drafts));
+            finish(journal, owner, empty, "FINISHED");
             record(db, plan, owner, fragments);
             var published = catalog.appendIssued(owner, table, drafts);
+            assertNotAdopted(db, empty);
             assertThat(published.snapshot()).isEqualTo(round + 1L);
             owners.add(owner);
             assertThat(catalog.replay(owner, table)).isEqualTo(published);
@@ -780,6 +843,7 @@ public class PaimonIssuedWorkerIntegrationTest {
             pins.add(pin);
             catalog = discover(db).open(plan.root().deployment());
         }
+        verifyEmptyAppendCohort(db, catalog, table, journal, endpoint, drafts, providerRequests, dispatch);
         // Re-enter after a coordinator restart and a later publication. Do not create SDK drafts
         // or ask storage what is current: the original durable decision is the only result.
         int requestsBeforeReplay = providerRequests.getAsInt();

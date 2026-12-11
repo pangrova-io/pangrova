@@ -321,6 +321,34 @@ public final class JdbcPaimonCatalogAuthority {
         });
     }
 
+    /** Complete every elected zero-row APPEND receipt under the existing exact original Paimon owner. */
+    public void finishEmptyAppend(ExecutionAnchor owner, UUID table) {
+        authorized(owner, (c, intent) -> {
+            var fragments = intent.fragments();
+            if (!"INSERT".equals(intent.writeMode()) || !sameOwner(owner, intent)
+                    || owner.fencingToken() != intent.executionFencingToken() || intent.baseSnapshotId() < -1
+                    || intent.publication() != null || intent.state() == WriteCommitState.ABORTED
+                    || fragments.isEmpty() || !fragments.stream().allMatch(
+                            org.pangrova.protocol.catalog.PaimonEmptyAppendReceipt::isEnvelope)) {
+                throw new IllegalStateException("No exact original fenced empty Paimon APPEND");
+            }
+            var head = JdbcPaimonInitialSchemas.head(c, deployment, intent.tenantId(), table, true);
+            var root = head.root();
+            var receipt = org.pangrova.protocol.catalog.PaimonEmptyAppendReceipt.decode(fragments.get(0));
+            var revision = receipt.parentRevision();
+            long snapshot = intent.baseSnapshotId() < 0 ? 0 : intent.baseSnapshotId();
+            var plan = new PaimonStagedObject.Plan(root, revision, snapshot, intent.commitFingerprint());
+            requireOriginalPlan(owner, root, snapshot, intent);
+            security.plan().verify(project(intent), guard.currentDeclaration(c), root, revision, snapshot);
+            if (snapshot > 0) JdbcPaimonAcceptedRequests.requirePublication(c, root, revision, snapshot);
+            JdbcPaimonWorkerReceipts.requireEmptyAppend(c, intent, plan);
+            if (intent.state() == WriteCommitState.COMMITTED) return null;
+            requireOriginalParent(c, owner, root, revision, snapshot, intent);
+            JdbcWriteCommitJournal.commitOriginalAppendNoChange(c, intent);
+            return null;
+        });
+    }
+
     /** Completes a zero-effect original DELETE in its existing journal without publishing any new snapshot. */
     public void finishEmptyMutation(ExecutionAnchor owner, UUID table) {
         authorized(owner, (c, intent) -> {

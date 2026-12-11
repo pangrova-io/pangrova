@@ -11,12 +11,14 @@ import org.pangrova.protocol.catalog.PaimonIssuedWrite;
 import org.pangrova.protocol.catalog.PaimonFixedIssuedOutputs;
 import org.pangrova.protocol.catalog.PaimonFixedWorkerWriteReceipt;
 import org.pangrova.protocol.catalog.PaimonWorkerWriteReceipt;
+import org.pangrova.protocol.catalog.PaimonEmptyAppendReceipt;
 
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 
 /** The elected original SDK Worker envelope is adopted into the existing V183 physical authority. */
@@ -36,9 +38,15 @@ final class JdbcPaimonWorkerReceipts {
             PaimonStagedObject.Plan plan) throws SQLException {
         var result = new ArrayList<PaimonAppendAuthority.IssuedObject>();
         for (var worker : originalWorkers(c, intent, plan)) {
-            var slot = JdbcPaimonStagedObjects.adopt(c, plan, worker.event(), worker.receipt().object());
-            result.add(new PaimonAppendAuthority.IssuedObject(slot, worker.receipt()));
+            if (worker.receipt().isEmpty()) {
+                requireNoOutput(c, worker.event());
+                continue;
+            }
+            var receipt = worker.receipt().orElseThrow();
+            var slot = JdbcPaimonStagedObjects.adopt(c, plan, worker.event(), receipt.object());
+            result.add(new PaimonAppendAuthority.IssuedObject(slot, receipt));
         }
+        if (result.isEmpty()) throw new IllegalStateException("Empty original APPEND cannot prepare a snapshot");
         return List.copyOf(result);
     }
 
@@ -46,6 +54,9 @@ final class JdbcPaimonWorkerReceipts {
     static void requireVerified(Connection c, WriteCommitEntry intent, PaimonCatalogProposal proposal)
             throws SQLException {
         if (intent.fragments().stream().noneMatch(JdbcPaimonWorkerReceipts::issuedEnvelope)) return;
+        if (intent.fragments().stream().allMatch(PaimonEmptyAppendReceipt::isEnvelope)) {
+            throw new IllegalStateException("Empty original APPEND cannot publish a snapshot");
+        }
         PaimonStagedObject.Plan plan;
         try (var read = c.prepareStatement("SELECT * FROM paimon_catalog_heads WHERE table_uuid=? AND branch=?")) {
             read.setObject(1, proposal.tableUuid());
@@ -56,9 +67,13 @@ final class JdbcPaimonWorkerReceipts {
                         proposal.parentSnapshot(), proposal.fingerprint());
             }
         }
-        if (intent.fragments().stream().anyMatch(PaimonFixedWorkerWriteReceipt::isEnvelope)) {
+        if (intent.fragments().stream().anyMatch(JdbcPaimonWorkerReceipts::fixedEnvelope)) {
             for (var worker : originalFixedWorkers(c, intent, plan)) {
-                for (var bucket : worker.receipt().results()) {
+                if (worker.receipt().isEmpty()) {
+                    requireNoOutput(c, worker.event());
+                    continue;
+                }
+                for (var bucket : worker.receipt().orElseThrow().results()) {
                     for (var output : bucket.outputs()) {
                         int slot = bucket.bucket() * worker.allocation().slotsPerBucket() + output.ordinal();
                         JdbcPaimonStagedObjects.requireVerifiedFixed(c, plan, worker.event(), slot, output.object());
@@ -68,12 +83,53 @@ final class JdbcPaimonWorkerReceipts {
             return;
         }
         for (var worker : originalWorkers(c, intent, plan)) {
-            JdbcPaimonStagedObjects.requireVerifiedAdopted(c, plan, worker.event(), worker.receipt().object());
+            if (worker.receipt().isEmpty()) requireNoOutput(c, worker.event());
+            else JdbcPaimonStagedObjects.requireVerifiedAdopted(c, plan, worker.event(),
+                    worker.receipt().orElseThrow().object());
         }
     }
 
     private static boolean issuedEnvelope(byte[] bytes) {
-        return PaimonWorkerWriteReceipt.isEnvelope(bytes) || PaimonFixedWorkerWriteReceipt.isEnvelope(bytes);
+        return PaimonWorkerWriteReceipt.isEnvelope(bytes) || PaimonFixedWorkerWriteReceipt.isEnvelope(bytes)
+                || PaimonEmptyAppendReceipt.isEnvelope(bytes);
+    }
+
+    private static boolean fixedEnvelope(byte[] bytes) {
+        return PaimonFixedWorkerWriteReceipt.isEnvelope(bytes)
+                || PaimonEmptyAppendReceipt.isEnvelope(bytes) && PaimonEmptyAppendReceipt.decode(bytes).fixed();
+    }
+
+    private static boolean singleEnvelope(byte[] bytes) {
+        return PaimonWorkerWriteReceipt.isEnvelope(bytes)
+                || PaimonEmptyAppendReceipt.isEnvelope(bytes) && !PaimonEmptyAppendReceipt.decode(bytes).fixed();
+    }
+
+    /** Same exact FINISHED original APPEND winners and parent, with no actual provider outputs. */
+    static void requireEmptyAppend(Connection c, WriteCommitEntry intent, PaimonStagedObject.Plan plan)
+            throws SQLException {
+        var fragments = intent.fragments();
+        if (!"INSERT".equals(intent.writeMode()) || fragments.isEmpty()
+                || !fragments.stream().allMatch(PaimonEmptyAppendReceipt::isEnvelope)) {
+            throw new IllegalArgumentException("Original empty APPEND requires every elected zero-row receipt");
+        }
+        if (PaimonEmptyAppendReceipt.decode(fragments.get(0)).fixed()) {
+            for (var worker : originalFixedWorkers(c, intent, plan)) requireNoOutput(c, worker.event());
+        } else {
+            for (var worker : originalWorkers(c, intent, plan)) requireNoOutput(c, worker.event());
+        }
+        requireNoPublication(c, intent);
+    }
+
+    private static void requireNoOutput(Connection c, UUID event) throws SQLException {
+        try (var query = c.prepareStatement(
+                "SELECT 1 FROM paimon_reserved_append_objects WHERE issued_event=? LIMIT 1")) {
+            query.setObject(1, event);
+            try (var rows = query.executeQuery()) {
+                if (rows.next()) {
+                    throw new IllegalStateException("Zero-row Paimon writer has a retained physical output");
+                }
+            }
+        }
     }
 
     /** Same exact FINISHED original winner and retained parent, but no physical output is admissible. */
@@ -81,13 +137,13 @@ final class JdbcPaimonWorkerReceipts {
             throws SQLException {
         var workers = originalFixedWorkers(c, intent, plan);
         if (!java.util.List.of("DELETE", "MERGE").contains(intent.writeMode()) || workers.size() != 1
-                || !workers.get(0).receipt().emptyMutation()) {
+                || workers.get(0).receipt().isEmpty() || !workers.get(0).receipt().orElseThrow().emptyMutation()) {
             throw new IllegalArgumentException("No exact original zero-row Paimon DELETE receipt");
         }
-        requireNoDeletePublication(c, intent);
+        requireNoPublication(c, intent);
     }
 
-    private static void requireNoDeletePublication(Connection c, WriteCommitEntry intent) throws SQLException {
+    private static void requireNoPublication(Connection c, WriteCommitEntry intent) throws SQLException {
         try (var query = c.prepareStatement("SELECT EXISTS "
                 + "(SELECT 1 FROM paimon_catalog_preparations WHERE fingerprint=?)"
                 + " OR EXISTS (SELECT 1 FROM paimon_reserved_append_objects WHERE fingerprint=?)")) {
@@ -95,7 +151,8 @@ final class JdbcPaimonWorkerReceipts {
             query.setString(2, intent.commitFingerprint());
             try (var row = query.executeQuery()) {
                 if (!row.next() || row.getBoolean(1)) {
-                    throw new IllegalStateException("Zero-effect original DELETE already has physical preparation");
+                    throw new IllegalStateException(
+                            "Zero-effect original Paimon write already has physical preparation");
                 }
             }
         }
@@ -105,24 +162,30 @@ final class JdbcPaimonWorkerReceipts {
             PaimonStagedObject.Plan plan) throws SQLException {
         var batches = new ArrayList<PaimonAppendAuthority.IssuedFixedBatch>();
         for (var worker : originalFixedWorkers(c, intent, plan)) {
+            if (worker.receipt().isEmpty()) {
+                requireNoOutput(c, worker.event());
+                continue;
+            }
+            var receipt = worker.receipt().orElseThrow();
             var objects = new ArrayList<PaimonStagedObject>();
-            for (var bucket : worker.receipt().results()) {
+            for (var bucket : receipt.results()) {
                 for (var output : bucket.outputs()) {
                     int slot = bucket.bucket() * worker.allocation().slotsPerBucket() + output.ordinal();
                     objects.add(JdbcPaimonStagedObjects.adoptFixed(c, plan, worker.event(), slot, output.object()));
                 }
             }
-            batches.add(new PaimonAppendAuthority.IssuedFixedBatch(worker.receipt(), objects));
+            batches.add(new PaimonAppendAuthority.IssuedFixedBatch(receipt, objects));
         }
+        if (batches.isEmpty()) throw new IllegalStateException("Empty original fixed APPEND cannot prepare a snapshot");
         return List.copyOf(batches);
     }
 
     private record FixedWorker(UUID event, PaimonFixedIssuedOutputs allocation,
-            PaimonFixedWorkerWriteReceipt receipt) {}
+            Optional<PaimonFixedWorkerWriteReceipt> receipt) {}
 
     private static List<FixedWorker> originalFixedWorkers(Connection c, WriteCommitEntry intent,
             PaimonStagedObject.Plan plan) throws SQLException {
-        var fragments = recognizedOriginal(intent, PaimonFixedWorkerWriteReceipt::isEnvelope);
+        var fragments = recognizedOriginal(intent, JdbcPaimonWorkerReceipts::fixedEnvelope);
         String handle = OriginalSdkWriteIssuance.originalOutputHandleSha256(intent.writeOutputBinding());
         var root = plan.root();
         var seed = JdbcPaimonInitialSchemas.head(c, root.deployment(), root.tenant(), root.tableUuid(), false).seed();
@@ -131,16 +194,30 @@ final class JdbcPaimonWorkerReceipts {
         var workers = new ArrayList<FixedWorker>();
         var tasks = new HashSet<String>();
         var uris = new HashSet<String>();
+        var partitions = new HashSet<String>();
         for (byte[] wire : fragments) {
-            var receipt = PaimonFixedWorkerWriteReceipt.decode(wire);
-            var allocation = receipt.restoreAllocation(plan, handle);
+            var receipt = Optional.<PaimonFixedWorkerWriteReceipt>empty();
+            PaimonFixedIssuedOutputs allocation;
+            if (PaimonEmptyAppendReceipt.isEnvelope(wire)) {
+                allocation = PaimonEmptyAppendReceipt.decode(wire).restoreFixed(plan, handle);
+            } else {
+                var data = PaimonFixedWorkerWriteReceipt.decode(wire);
+                allocation = data.restoreAllocation(plan, handle);
+                receipt = Optional.of(data);
+            }
             if (!matchesMode(intent.writeMode(), allocation.mode())
+                    || (allocation.requiresExclusiveWriter() && fragments.size() != 1)
                     || !allocation.seedSha256().equals(seed.sha256())
                     || !intent.queryId().equals(allocation.executionId())
                     || !allocation.matchesOriginalOwner(intent.ownerId(), intent.ownerIncarnation(),
                             intent.executionFencingToken()) || !tasks.add(allocation.taskId())
                     || !allocation.uris().stream().allMatch(uris::add)) {
                 throw new IllegalArgumentException("Fixed Paimon Worker winners differ from their original owners");
+            }
+            var attempt = allocation.original().seal().getAttempt();
+            if ("INSERT".equals(intent.writeMode())
+                    && !partitions.add(attempt.getStageId() + ":" + attempt.getPartitionId())) {
+                throw new IllegalArgumentException("Original Paimon APPEND repeats an elected partition");
             }
             UUID event = JdbcOriginalWorkerIssuance.requireEvent(c, allocation);
             if (parent != null) requireParentRoot(c, event, allocation.original(), parent);
@@ -157,25 +234,38 @@ final class JdbcPaimonWorkerReceipts {
         };
     }
 
-    private record Worker(UUID event, PaimonWorkerWriteReceipt receipt) {}
+    private record Worker(UUID event, Optional<PaimonWorkerWriteReceipt> receipt) {}
 
     private static List<Worker> originalWorkers(Connection c, WriteCommitEntry intent, PaimonStagedObject.Plan plan)
             throws SQLException {
-        var fragments = recognizedOriginal(intent, PaimonWorkerWriteReceipt::isEnvelope);
+        var fragments = recognizedOriginal(intent, JdbcPaimonWorkerReceipts::singleEnvelope);
         String originalHandle = OriginalSdkWriteIssuance.originalOutputHandleSha256(intent.writeOutputBinding());
         String parent = plan.parentSnapshot() == 0 ? null : JdbcPaimonAcceptedRequests.requirePublication(
                 c, plan.root(), plan.parentRevision(), plan.parentSnapshot()).fingerprint();
         var result = new ArrayList<Worker>(fragments.size());
         var tasks = new HashSet<String>();
         var uris = new HashSet<String>();
+        var partitions = new HashSet<String>();
         for (byte[] bytes : fragments) {
-            var receipt = PaimonWorkerWriteReceipt.decode(bytes);
-            var allocation = receipt.restoreAllocation(plan, originalHandle);
+            var receipt = Optional.<PaimonWorkerWriteReceipt>empty();
+            PaimonIssuedWrite allocation;
+            if (PaimonEmptyAppendReceipt.isEnvelope(bytes)) {
+                allocation = PaimonEmptyAppendReceipt.decode(bytes).restoreSingle(plan, originalHandle);
+            } else {
+                var data = PaimonWorkerWriteReceipt.decode(bytes);
+                allocation = data.restoreAllocation(plan, originalHandle);
+                receipt = Optional.of(data);
+            }
             if (!intent.queryId().equals(allocation.executionId())
                     || !allocation.matchesOriginalOwner(intent.ownerId(), intent.ownerIncarnation(),
                             intent.executionFencingToken())
                     || !tasks.add(allocation.taskId()) || !uris.add(allocation.uri())) {
                 throw new IllegalArgumentException("Paimon original Worker winners differ from their elected owners");
+            }
+            var attempt = allocation.seal().getAttempt();
+            if ("INSERT".equals(intent.writeMode())
+                    && !partitions.add(attempt.getStageId() + ":" + attempt.getPartitionId())) {
+                throw new IllegalArgumentException("Original Paimon APPEND repeats an elected partition");
             }
             UUID event = JdbcOriginalWorkerIssuance.requireEvent(c, allocation);
             if (parent != null) requireParentRoot(c, event, allocation, parent);
