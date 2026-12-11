@@ -118,7 +118,6 @@ import org.pangrova.materialization.api.port.PublishCommand;
 import org.pangrova.materialization.strategy.FullRefreshStrategyFactory;
 import org.pangrova.persistence.ai.postgresql.embedding.JdbcCurrentModelAuthority;
 import org.pangrova.persistence.coordination.postgresql.lease.JdbcDistributedLease;
-import org.pangrova.persistence.materialization.api.lifecycle.MaterializationPlanAdmissionStore;
 import org.pangrova.persistence.materialization.postgresql.JdbcMaterializationPlanAdmissions;
 import org.pangrova.persistence.materialization.postgresql.JdbcMaterializationRepository;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
@@ -377,6 +376,7 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
                     new JdbcNativeMaterializationCommits(fixture.db()), fixture.registry(), fixture.actor(), published.generation());
             assertThat(original.publishedSnapshot()).isEqualTo(originalSnapshot);
             assertThat(original.identity()).isEqualTo(allocated.admission().output().identity());
+            PinnedPublishedOutputFixture.verify(fixture, repository, published.generation(), original);
             provider.unpin(initial);
             return;
         }

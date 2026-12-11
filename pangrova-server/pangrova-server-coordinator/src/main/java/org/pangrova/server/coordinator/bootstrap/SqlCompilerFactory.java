@@ -32,6 +32,7 @@ final class SqlCompilerFactory {
     private final MetadataBootstrap metadataBootstrap;
     private final org.pangrova.materialization.usecase.ReaderPinLeases readerPins;
     private final AccessControl accessControl;
+    private final org.pangrova.persistence.materialization.api.publication.NativeMaterializationCommits commits;
     private final org.pangrova.coordinator.indexing.IndexSkipRatioAccumulator skipRatios;
     private final org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore indexMetadataStore;
 
@@ -40,7 +41,16 @@ final class SqlCompilerFactory {
             AccessControl accessControl,
             org.pangrova.coordinator.indexing.IndexSkipRatioAccumulator skipRatios,
             org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore indexMetadataStore) {
+        this(config, metadataBootstrap, readerPins, accessControl, skipRatios, indexMetadataStore, null);
+    }
+
+    SqlCompilerFactory(CoordinatorBootstrapConfig config, MetadataBootstrap metadataBootstrap,
+            org.pangrova.materialization.usecase.ReaderPinLeases readerPins, AccessControl accessControl,
+            org.pangrova.coordinator.indexing.IndexSkipRatioAccumulator skipRatios,
+            org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore indexMetadataStore,
+            org.pangrova.persistence.materialization.api.publication.NativeMaterializationCommits commits) {
         this.config = config;
+        this.commits = commits;
         this.metadataBootstrap = metadataBootstrap;
         this.readerPins = readerPins;
         this.accessControl = accessControl;
@@ -65,8 +75,12 @@ final class SqlCompilerFactory {
 
     private PangrovaPlanner buildMetadataAwarePlanner(
             org.pangrova.connector.api.session.ConnectorSession session, java.util.OptionalLong publicationRevision) {
+        var pinner = new org.pangrova.coordinator.materialization.MaterializationReadPin(
+                java.util.Optional.ofNullable(readerPins), session, java.util.Optional.ofNullable(commits),
+                metadataBootstrap.catalogRegistry());
         var readBindings = new org.pangrova.planner.metadata.catalog.PlanningReadBindingResolver(
-                metadataBootstrap.catalogRegistry(), session, metadataBootstrap.catalogRegistry().tableStatistics());
+                metadataBootstrap.catalogRegistry(), session, metadataBootstrap.catalogRegistry().tableStatistics(),
+                pinner::pinnedPublication);
         var rootSchema = new MetadataSchemaBuilder(
                 metadataBootstrap.metadataService(), metadataBootstrap.catalogRegistry())
                 .buildRootSchema(session, readBindings);
@@ -98,7 +112,6 @@ final class SqlCompilerFactory {
         var catalog = metadataBootstrap.materializationCatalog();
         var publications = catalog == null ? null
                 : PlanningMaterializations.forSession(catalog, session, "default", publicationRevision);
-        var pinner = readerPin(session);
         if (publications != null) {
             dynamicTableRewriter = new DynamicTableRewriter(new DurableDynamicTableResolver(
                     publications, session.getCatalog().orElse(null), session.getSchema().orElse(null), pinner),
@@ -132,14 +145,6 @@ final class SqlCompilerFactory {
         } catch (RuntimeException unavailable) {
             return java.util.Optional.empty();
         }
-    }
-
-    /** Leases every published generation this admitted query resolves for execution. */
-    private java.util.function.Consumer<
-            org.pangrova.materialization.api.port.PublishedMaterialization> readerPin(
-                    org.pangrova.connector.api.session.ConnectorSession session) {
-        return new org.pangrova.coordinator.materialization.MaterializationReadPin(
-                java.util.Optional.ofNullable(readerPins), session);
     }
 
 }

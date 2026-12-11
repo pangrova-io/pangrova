@@ -5,6 +5,8 @@ import org.pangrova.connector.api.materialization.CommitEvidence;
 import org.pangrova.materialization.api.domain.Generation;
 import org.pangrova.materialization.api.domain.MaterializationPlanAdmission.BaseEvidence;
 import org.pangrova.materialization.api.domain.RefreshAttempt;
+import org.pangrova.materialization.api.port.PublishedMaterialization;
+import org.pangrova.materialization.api.domain.ReaderId;
 
 import java.time.Instant;
 import java.util.Optional;
@@ -40,6 +42,11 @@ public interface NativeMaterializationCommits {
 
     /** Reopens the published head's original allocation and capture. Unproven bases stay absent. */
     Optional<BaseEvidence> publishedBase(Generation base);
+
+    /** The original exact output of a published or retired generation held by this active query.
+     * Unqualified ordinary publications remain outside this original plan-admission contract.
+     */
+    Optional<BaseEvidence> pinnedPublication(PublishedMaterialization publication, ReaderId reader, String owner);
 
     /** Only a positive abort or independent evidence of absence may settle an uncaptured write. */
     Optional<String> journalState(String anchor);

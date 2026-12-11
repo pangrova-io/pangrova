@@ -411,7 +411,7 @@ final class QueryBootstrap {
                 createReaderPinLeases();
         var skipRatios = new org.pangrova.coordinator.indexing.IndexSkipRatioAccumulator();
         SqlCompiler compiler = new SqlCompilerFactory(config, metadataBootstrap, readerPinLeases,
-                accessControl, skipRatios, indexMetadataStore(moduleBootstrap))
+                accessControl, skipRatios, indexMetadataStore(moduleBootstrap), createNativeMaterializationCommits())
                 .buildSqlCompiler();
         taskScheduler = QueryPlacementFactory.create(
                 moduleBootstrap != null ? moduleBootstrap.getTenantStore() : null, config.query().placementProvider());
@@ -819,6 +819,13 @@ final class QueryBootstrap {
         return repository == null ? null
                 : org.pangrova.materialization.usecase.ReaderPinLeases.forActiveQueries(
                         repository, java.time.Instant::now);
+    }
+
+    private org.pangrova.persistence.materialization.api.publication.NativeMaterializationCommits
+            createNativeMaterializationCommits() {
+        return metadataDataSource == null ? null
+                : new org.pangrova.persistence.materialization.postgresql.JdbcNativeMaterializationCommits(
+                        metadataDataSource);
     }
 
     private void startTimeoutScheduler() {
