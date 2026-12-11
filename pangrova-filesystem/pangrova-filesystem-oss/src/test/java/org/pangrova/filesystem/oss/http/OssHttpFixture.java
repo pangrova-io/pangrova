@@ -88,6 +88,10 @@ final class OssHttpFixture implements AutoCloseable {
     final AtomicInteger puts = new AtomicInteger();
     final AtomicInteger gets = new AtomicInteger();
     final AtomicInteger heads = new AtomicInteger();
+    final Map<String, String> fixedRetention = new ConcurrentHashMap<>();
+    final AtomicInteger retentionReads = new AtomicInteger();
+    volatile String lastRetentionVersion;
+
     final AtomicInteger versions = new AtomicInteger();
     final URI endpoint;
     volatile String versioning;
@@ -185,6 +189,9 @@ final class OssHttpFixture implements AutoCloseable {
         puts.set(0);
         gets.set(0);
         heads.set(0);
+        fixedRetention.clear();
+        retentionReads.set(0);
+        lastRetentionVersion = null;
         versions.set(0);
         versioning = null;
         errorStatus = 0;
@@ -422,6 +429,10 @@ final class OssHttpFixture implements AutoCloseable {
             String[] pair = component.split("=", 2);
             params.put(pair[0], pair.length == 2 ? java.net.URLDecoder.decode(pair[1], StandardCharsets.UTF_8) : "");
         }
+        if (params.containsKey("retention") && "GET".equals(method)) {
+            serveRetention(exchange, key, params.get("versionId"));
+            return true;
+        }
         if (params.containsKey("uploads") && "POST".equals(method)) {
             initiateMultipart(exchange, key);
             return true;
@@ -459,6 +470,23 @@ final class OssHttpFixture implements AutoCloseable {
             return true;
         }
         return false;
+    }
+
+    private void serveRetention(HttpExchange exchange, String key, String version) throws IOException {
+        retentionReads.incrementAndGet();
+        lastRetentionVersion = version;
+        String identity = key + "#" + version;
+        if (!immutableVersions.containsKey(identity)) {
+            error(exchange, 404, "NoSuchVersion");
+            return;
+        }
+        String retained = fixedRetention.get(identity);
+        if (retained == null) {
+            send(exchange, 200, "<Retention><Mode/><RetainUntilDate/></Retention>");
+            return;
+        }
+        send(exchange, 200, "<Retention><Mode>COMPLIANCE</Mode><RetainUntilDate>"
+                + retained + "</RetainUntilDate></Retention>");
     }
 
     private void listObjects(HttpExchange exchange, Map<String, String> params) throws IOException {

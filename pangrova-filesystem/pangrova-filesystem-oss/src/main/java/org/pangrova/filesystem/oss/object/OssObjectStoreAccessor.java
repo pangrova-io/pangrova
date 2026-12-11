@@ -20,6 +20,7 @@ import com.aliyun.sdk.service.oss2.models.CompleteMultipartUploadResult;
 import com.aliyun.sdk.service.oss2.models.DeleteObjectRequest;
 import com.aliyun.sdk.service.oss2.models.GetBucketVersioningRequest;
 import com.aliyun.sdk.service.oss2.models.GetObjectRequest;
+import com.aliyun.sdk.service.oss2.models.GetObjectRetentionRequest;
 import com.aliyun.sdk.service.oss2.models.GetObjectResult;
 import com.aliyun.sdk.service.oss2.models.HeadObjectRequest;
 import com.aliyun.sdk.service.oss2.models.HeadObjectResult;
@@ -150,6 +151,40 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
             throw precondition("Exact OSS revision size changed");
         }
         return observed;
+    }
+
+    @Override
+    public Instant requireImmutableRetentionThrough(ObjectLocation location, ExactObjectRevision receipt,
+            Instant through) {
+        Objects.requireNonNull(through, "Original immutable retention horizon");
+        statRevision(location, receipt);
+        String path = location.requireRevisionPath(storageType(), receipt);
+        try {
+            var result = client.getObjectRetention(GetObjectRetentionRequest.newBuilder()
+                    .bucket(profile.bucket()).key(objectKey(location, path)).versionId(receipt.versionId()).build(),
+                    ONCE);
+            var retention = result.retention();
+            if (result.statusCode() != SUCCESS || retention == null || !"COMPLIANCE".equals(retention.mode())
+                    || retention.retainUntilDate() == null || retention.retainUntilDate().isBlank()) {
+                throw precondition("Exact OSS revision has no fixed compliance retention");
+            }
+            // The official response body describes the version selected by the signed request.
+            // If the provider also acknowledges a version header, it must match that receipt.
+            if (result.headers() != null && result.headers().entrySet().stream().anyMatch(header ->
+                    "x-oss-version-id".equalsIgnoreCase(header.getKey())
+                            && !receipt.versionId().equals(header.getValue()))) {
+                throw precondition("OSS retention acknowledgement differs from the exact revision");
+            }
+            var retained = Instant.parse(retention.retainUntilDate());
+            if (retained.isBefore(through)) {
+                throw precondition("Exact OSS revision does not cover the original retention horizon");
+            }
+            return retained;
+        } catch (PangrovaException failure) {
+            throw failure;
+        } catch (RuntimeException failure) {
+            throw translate("OSS exact retention evidence is unavailable", failure);
+        }
     }
 
     @Override
