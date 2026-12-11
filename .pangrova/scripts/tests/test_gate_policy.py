@@ -395,14 +395,18 @@ class StructuralPolicyTest(unittest.TestCase):
                 'source ~/.pangrova/env.sh\ncmake --preset dev-release -DPANGROVA_LINK_OSS_READER=ON\n'
                 'cmake --build build --target pangrova_native'),
         }
+        # The same-run preparation action retains the original diagnostic
+        # commands. Normalize its step indentation for one exact inventory.
+        macos = (ROOT / '.github/actions/prepare-macos-native-sdk/action.yml').read_text()
+        platform_steps = platform + '\n' + textwrap.indent(macos, '  ')
         diagnostics = {}
-        for step in re.split(r'(?m)^      - name: ', platform)[1:]:
+        for step in re.split(r'(?m)^      - name: ', platform_steps)[1:]:
             name, body = step.split('\n', 1)
             if 'uses: ./.github/actions/run-native-step' in body:
                 self.assertNotIn(name, diagnostics)
                 diagnostics[name] = body
         self.assertEqual(set(diagnostics), set(expected))
-        self.assertEqual(platform.count('uses: ./.github/actions/run-native-step'), len(expected))
+        self.assertEqual(platform_steps.count('uses: ./.github/actions/run-native-step'), len(expected))
         for name, (log, title, command) in expected.items():
             with self.subTest(step=name):
                 body = diagnostics[name]
@@ -863,44 +867,66 @@ class RuntimeScopeTest(unittest.TestCase):
         workflow = (ROOT / '.github/workflows/ci.yml').read_text()
         platform_workflow = (ROOT / '.github/workflows/native-platform.yml').read_text()
         self.assertIn('name: Native Build (${{ matrix.platform.name }})', workflow)
-        for job, name in (('macos-native-core', 'macOS Native prerequisites'),
-                          ('macos-native-sdk', 'macOS Native SDK'),
-                          ('native-build', 'Build and test')):
+        for job, name in (('macos-native-sdk', 'macOS Native SDK'),
+                          ('native-build', 'Build and test'),
+                          ('native-validation', 'Require Native build and tests')):
             with self.subTest(job=job):
-                # The caller already names the platform. Skipped child jobs can
-                # be displayed before their input expressions are evaluated.
                 self.assertIn(f'  {job}:\n    name: {name}\n', platform_workflow)
 
-    def test_macos_cold_build_stages_preserve_native_test_and_report_gates(self):
+    def test_macos_same_runner_stages_preserve_native_test_and_report_gates(self):
         workflow = (ROOT / '.github/workflows/ci.yml').read_text()
         platform_workflow = (ROOT / '.github/workflows/native-platform.yml').read_text()
-        core = platform_workflow.split('  macos-native-core:\n', 1)[1].split('  macos-native-sdk:', 1)[0]
-        sdk = platform_workflow.split('  macos-native-sdk:\n', 1)[1].split('  native-build:', 1)[0]
-        native = (ROOT / '.github/workflows/native-platform.yml').read_text().split('  native-build:\n', 1)[1]
+        warm, native = platform_workflow.split('  native-build:\n', 1)
+        action = (ROOT / '.github/actions/prepare-macos-native-sdk/action.yml').read_text()
+        script = (SCRIPTS / 'macos-native-stage.sh').read_text()
         self.assertIn('uses: ./.github/workflows/native-platform.yml', workflow)
         self.assertIn('platform: ${{ toJSON(matrix.platform) }}', workflow)
         self.assertIn('fail-fast: false', workflow)
-        for stage in (core, sdk):
-            self.assertIn("fromJSON(inputs.platform).os == 'osx'", stage)
-            self.assertIn('runs-on: ${{ fromJSON(inputs.platform).runner }}', stage)
-            self.assertIn('if-no-files-found: error', stage)
-            self.assertIn('./.github/actions/setup-native-build', stage)
-            self.assertIn('./.github/actions/setup-macos-native-cache', stage)
-        self.assertIn('PANGROVA_NATIVE_BUILD_PHASE=dependencies bash pangrova-worker-native/bin/setup-native-build-env.sh', core)
-        self.assertIn('macos-native-stage.sh pack core', core)
-        self.assertLess(core.index('Build canonical prerequisite packages'),
-                        core.index('actions/cache/save@'))
-        self.assertLess(sdk.index('Build Velox and Arrow Flight from verified prerequisites'),
-                        sdk.index('actions/cache/save@'))
+        self.assertIn("if: inputs.sdk-only && fromJSON(inputs.platform).os == 'osx'", warm)
+        self.assertIn("sdk-only: 'true'", warm)
+        self.assertIn('if: ${{ !cancelled() && !inputs.sdk-only }}', native)
+        for job in (warm, native):
+            self.assertIn('runs-on: ${{ fromJSON(inputs.platform).runner }}', job)
+            self.assertIn('./.github/actions/setup-native-build', job)
+            self.assertIn('./.github/actions/setup-macos-native-cache', job)
+            self.assertIn('./.github/actions/prepare-macos-native-sdk', job)
+            self.assertLess(job.index('./.github/actions/setup-native-build'),
+                            job.index('./.github/actions/prepare-macos-native-sdk'))
+        self.assertIn("sdk-only: 'false'", native)
+        self.assertIn("if: runner.os == 'macOS'\n        uses: ./.github/actions/prepare-macos-native-sdk", native)
+        self.assertNotIn('needs: macos-native-core', platform_workflow)
+        self.assertNotIn('needs: [macos-native-core, macos-native-sdk]', native)
+        self.assertNotIn('Download same-run prerequisite outputs', platform_workflow)
+        self.assertNotIn('Download same-run prerequisite outputs', action)
+        self.assertIn('PANGROVA_NATIVE_BUILD_PHASE=dependencies bash pangrova-worker-native/bin/setup-native-build-env.sh', action)
+        self.assertLess(action.index('Build canonical prerequisite packages'),
+                        action.index('Save completed macOS prerequisite compiler results'))
+        self.assertLess(action.index('macos-native-stage.sh pack core'),
+                        action.index('macos-native-stage.sh verify-local core'))
+        self.assertLess(action.index('macos-native-stage.sh verify-local core'),
+                        action.index('Upload macOS prerequisite outputs'))
+        self.assertLess(action.index('Upload macOS prerequisite outputs'),
+                        action.index('SKIP_DEPS=1 PANGROVA_NATIVE_BUILD_PHASE=prepared-velox'))
+        self.assertLess(action.index('Build Velox and Arrow Flight from verified prerequisites'),
+                        action.index('Save completed macOS SDK compiler results'))
+        self.assertLess(action.index('macos-native-stage.sh pack sdk'),
+                        action.index('macos-native-stage.sh verify-local sdk'))
+        self.assertLess(action.index('macos-native-stage.sh verify-local sdk'),
+                        action.index('Upload macOS Native SDK outputs'))
+        self.assertLess(action.index('Upload macOS Native SDK outputs'),
+                        action.index('Index the retained SDK for compatible runs'))
+        self.assertIn('name: macos-core-${{ fromJSON(inputs.platform).name }}', action)
+        self.assertIn('name: macos-sdk-${{ fromJSON(inputs.platform).name }}', action)
+        self.assertEqual(action.count('if-no-files-found: error'), 4)
+        self.assertIn('same_run_identity | diff -u', script)
+        self.assertIn('shasum -a 256 -c prefix.sha256', script)
+        self.assertIn('local_prefix_identity | cmp -s', script)
+        self.assertIn('verify_outputs', script.split('if [[ "$operation" == verify-local ]]; then', 1)[1])
+        self.assertNotIn('continue-on-error', action)
+        self.assertLess(native.index('Prepare verified Native SDK on the test runner'),
+                        native.index('export SKIP_DEPS=1 SKIP_VELOX=1'))
         self.assertLess(native.index('Save completed macOS Native compiler results'),
                         native.index('Run native tests (GTest via CTest)'))
-        self.assertIn('needs: macos-native-core', sdk)
-        self.assertLess(sdk.index('restore core'), sdk.index('SKIP_DEPS=1 PANGROVA_NATIVE_BUILD_PHASE=prepared-velox'))
-        self.assertIn('macos-native-stage.sh pack sdk', sdk)
-        self.assertIn('needs: [macos-native-core, macos-native-sdk]', native)
-        self.assertIn("fromJSON(inputs.platform).os == 'linux'", native)
-        self.assertIn("needs.macos-native-sdk.result == 'success'", native)
-        self.assertLess(native.index('restore sdk'), native.index('export SKIP_DEPS=1 SKIP_VELOX=1'))
         self.assertLess(native.index('Prepare Docker for macOS Native tests'),
                         native.index('Run native tests (GTest via CTest)'))
         self.assertIn('id: native-tests', native)
@@ -912,21 +938,23 @@ class RuntimeScopeTest(unittest.TestCase):
 
     def test_macos_warm_sdk_requires_matching_inputs_and_a_trusted_artifact(self):
         workflow = (WORKFLOWS / 'native-platform.yml').read_text()
-        core, tail = workflow.split('  macos-native-sdk:\n', 1)
-        sdk, native = tail.split('  native-build:\n', 1)
-        self.assertIn('macos-native-stage.sh cache-key sdk', core)
-        self.assertIn('.workflow_run.repository_id == .workflow_run.head_repository_id', core)
-        self.assertIn('.workflow_run.head_branch == "main"', core)
-        self.assertIn('.github/workflows/ci.yml|.github/workflows/native-deps-baseline.yml', core)
-        self.assertIn("steps.cached-sdk.outputs.run == ''", core)
-        self.assertIn("needs.macos-native-core.outputs.cached-sdk-run == ''", sdk)
-        self.assertIn('name=macos-sdk-index-$PLATFORM-$key', sdk)
-        self.assertIn("if: github.ref == 'refs/heads/main'", sdk)
-        self.assertIn("needs.macos-native-core.result == 'success'", native)
-        self.assertIn('macos-native-stage.sh restore-cached sdk', native)
-        self.assertIn('digest-mismatch: error', native)
+        action = (ROOT / '.github/actions/prepare-macos-native-sdk/action.yml').read_text()
+        self.assertIn('macos-native-stage.sh cache-key sdk', action)
+        self.assertIn('.workflow_run.repository_id == .workflow_run.head_repository_id', action)
+        self.assertIn('.workflow_run.head_branch == "main"', action)
+        self.assertIn('.github/workflows/ci.yml|.github/workflows/native-deps-baseline.yml', action)
+        self.assertIn("steps.cached-sdk.outputs.run == ''", action)
+        self.assertIn("steps.cached-sdk.outputs.run != ''", action)
+        self.assertIn("name=macos-sdk-index-$PLATFORM-$key", action)
+        self.assertIn("github.ref == 'refs/heads/main'", action)
+        self.assertIn('macos-native-stage.sh restore-cached sdk', action)
+        self.assertIn('digest-mismatch: error', action)
+        self.assertLess(action.index('macos-native-stage.sh cache-key sdk'),
+                        action.index('macos-native-stage.sh restore-cached sdk'))
+        self.assertLess(action.index('macos-native-stage.sh restore-cached sdk'),
+                        action.index('Build canonical prerequisite packages'))
 
-        platform_gate = native.split('  native-validation:\n', 1)[1]
+        platform_gate = workflow.split('  native-validation:\n', 1)[1]
         self.assertIn('needs: native-build', platform_gate)
         self.assertIn('!cancelled() && !inputs.sdk-only', platform_gate)
         self.assertIn('[[ "$NATIVE_RESULT" != success ]]', platform_gate)
@@ -970,8 +998,11 @@ class RuntimeScopeTest(unittest.TestCase):
         self.assertIn('sdk-only: true', macos)
         platform = (WORKFLOWS / 'native-platform.yml').read_text()
         sdk, native = platform.split('  native-build:\n', 1)
-        self.assertIn('native-deps-${{ fromJSON(inputs.platform).name }}.tar.zst', sdk)
+        action = (ROOT / '.github/actions/prepare-macos-native-sdk/action.yml').read_text()
+        self.assertIn('native-deps-${{ fromJSON(inputs.platform).name }}.tar.zst', action)
+        self.assertIn("inputs.sdk-only == 'true'", action)
         self.assertIn('if: inputs.sdk-only', sdk)
+        self.assertIn("sdk-only: 'true'", sdk)
         self.assertIn('!cancelled() && !inputs.sdk-only', native)
 
     def test_dependency_baseline_consumers_are_opt_in(self):
@@ -980,8 +1011,10 @@ class RuntimeScopeTest(unittest.TestCase):
         # Linux keeps its opt-in prefix and macOS verifies the selected SDK.
         self.assertNotIn("vars.PANGROVA_NATIVE_DEPS_ARTIFACT == 'true'", native)
         self.assertIn("vars.PANGROVA_NATIVE_DEPS_IMAGE == 'ghcr'", native)
-        self.assertIn('name: macos-sdk-${{ fromJSON(inputs.platform).name }}', native)
-        self.assertIn('macos-native-stage.sh restore sdk', native)
+        action = (ROOT / '.github/actions/prepare-macos-native-sdk/action.yml').read_text()
+        self.assertIn('name: macos-sdk-${{ fromJSON(inputs.platform).name }}', action)
+        self.assertIn('macos-native-stage.sh restore-cached sdk', action)
+        self.assertIn('macos-native-stage.sh verify-local sdk', action)
         revision = ("tr -d '\\n' < pangrova-worker-native/dependency-versions.txt "
                     "| sha256sum | cut -c1-16")
         self.assertIn(revision, native)

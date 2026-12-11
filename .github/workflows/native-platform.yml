@@ -17,123 +17,15 @@ env:
   NATIVE_LIB_DIR: ${{ github.workspace }}/pangrova-worker-native/build
 
 jobs:
-  # Hosted jobs have a six-hour lifetime. Build macOS prerequisites in
-  # two bounded jobs, then transfer only this run's verified build outputs
-  # to the existing Native test matrix. A cold cache must not consume the
-  # same job's compile/test budget.
-  macos-native-core:
-    name: macOS Native prerequisites
-    runs-on: ${{ fromJSON(inputs.platform).runner }}
-    if: fromJSON(inputs.platform).os == 'osx'
-    permissions:
-      actions: read
-      contents: read
-    outputs:
-      cached-sdk-run: ${{ steps.cached-sdk.outputs.run }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
-      - uses: ./.github/actions/setup-native-build
-      - uses: ./.github/actions/setup-macos-native-cache
-      - name: Find a compatible SDK from the default branch
-        id: cached-sdk
-        if: '!inputs.sdk-only'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PLATFORM: ${{ fromJSON(inputs.platform).name }}
-        run: |
-          key=$(bash .pangrova/scripts/macos-native-stage.sh cache-key sdk)
-          index="macos-sdk-index-$PLATFORM-$key"
-          # This lookup only decides whether a previously retained SDK may be reused. Absent
-          # artifact and unreachable API both mean "no hint", so the job keeps its from-source
-          # build path instead of failing on a transient server error.
-          api() {
-            local out attempt
-            for attempt in 1 2 3; do
-              if out=$(gh api "$@" 2>/dev/null); then printf '%s' "$out"; return 0; fi
-              echo "gh api failed (attempt $attempt); retrying in $((attempt * 10))s" >&2
-              sleep "$((attempt * 10))"
-            done
-            return 1
-          }
-          runs=$(api --method GET "repos/$GITHUB_REPOSITORY/actions/artifacts" \
-            -f name="$index" -f per_page=30 \
-            --jq '.artifacts | sort_by(.created_at) | reverse | .[] |
-              select(.expired == false and .workflow_run.head_branch == "main" and
-                     .workflow_run.repository_id != null and
-                     .workflow_run.repository_id == .workflow_run.head_repository_id) |
-              .workflow_run.id') || runs=""
-          for run in $runs; do
-            path=$(api "repos/$GITHUB_REPOSITORY/actions/runs/$run" \
-              --jq 'select(.head_branch == "main" and (.event == "push" or .event == "schedule" or
-                     .event == "workflow_dispatch")) | .path') || continue
-            case "$path" in
-              .github/workflows/ci.yml|.github/workflows/native-deps-baseline.yml) ;;
-              *) continue ;;
-            esac
-            archive=$(api "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts" \
-              --jq ".artifacts[] | select(.expired == false and .name == \"macos-sdk-$PLATFORM\" and
-                       (.expires_at | fromdateiso8601) > (now + 86400)) | .id") || continue
-            if [[ "$archive" =~ ^[0-9]+$ ]]; then
-              echo "run=$run" >> "$GITHUB_OUTPUT"
-              echo "SDK inputs and toolchain match the retained artifact from run $run."
-              exit 0
-            fi
-          done
-          echo "No compatible SDK is retained. Build the pinned dependencies on this runner."
-
-      - name: Cache macOS prerequisite compiler results
-        if: steps.cached-sdk.outputs.run == ''
-        id: core-compiler-cache
-        uses: actions/cache/restore@v6
-        with:
-          path: ~/.cache/ccache
-          key: pangrova-macos-core-ccache-v1-${{ runner.arch }}-${{ github.sha }}
-          restore-keys: |
-            pangrova-macos-core-ccache-v1-${{ runner.arch }}-
-      - name: Cache macOS prerequisite source archives
-        if: steps.cached-sdk.outputs.run == ''
-        uses: actions/cache@v6
-        with:
-          path: ~/.pangrova/velox/archive-cache
-          key: pangrova-v1-archives-${{ fromJSON(inputs.platform).runner }}-${{ runner.arch }}-${{ hashFiles('pangrova-worker-native/dependency-versions.txt') }}
-      - name: Build canonical prerequisite packages
-        if: steps.cached-sdk.outputs.run == ''
-        uses: ./.github/actions/run-native-step
-        with:
-          log: macos-native-core
-          title: macOS Native prerequisite build failed
-          command: PANGROVA_NATIVE_BUILD_PHASE=dependencies bash pangrova-worker-native/bin/setup-native-build-env.sh
-      - name: Save completed macOS prerequisite compiler results
-        if: steps.cached-sdk.outputs.run == '' && steps.core-compiler-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
-        with:
-          path: ~/.cache/ccache
-          key: ${{ steps.core-compiler-cache.outputs.cache-primary-key }}
-      - name: Package same-run prerequisite outputs
-        if: steps.cached-sdk.outputs.run == ''
-        env:
-          PANGROVA_MACOS_STAGE_ARCHIVES: ${{ inputs.sdk-only && '1' || '0' }}
-        run: bash .pangrova/scripts/macos-native-stage.sh pack core "$RUNNER_TEMP/macos-core"
-      - name: Upload macOS prerequisite outputs
-        if: steps.cached-sdk.outputs.run == ''
-        uses: actions/upload-artifact@v7
-        with:
-          name: macos-core-${{ fromJSON(inputs.platform).name }}
-          path: ${{ runner.temp }}/macos-core/
-          overwrite: true
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 1
-
+  # A scheduled baseline builds the SDK on one runner; ordinary validation
+  # uses that same action inside the runner that actually compiles and tests.
   macos-native-sdk:
     name: macOS Native SDK
     runs-on: ${{ fromJSON(inputs.platform).runner }}
-    needs: macos-native-core
-    if: fromJSON(inputs.platform).os == 'osx' && needs.macos-native-core.outputs.cached-sdk-run == ''
+    if: inputs.sdk-only && fromJSON(inputs.platform).os == 'osx'
+    permissions:
+      actions: read
+      contents: read
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -141,102 +33,16 @@ jobs:
           python-version: '3.12'
       - uses: ./.github/actions/setup-native-build
       - uses: ./.github/actions/setup-macos-native-cache
-      - name: Download same-run prerequisite outputs
-        uses: actions/download-artifact@v4
+      - name: Prepare and retain the pinned Native SDK
+        uses: ./.github/actions/prepare-macos-native-sdk
         with:
-          name: macos-core-${{ fromJSON(inputs.platform).name }}
-          path: ${{ runner.temp }}/macos-core
-      - name: Verify and restore prerequisite outputs
-        run: bash .pangrova/scripts/macos-native-stage.sh restore core "$RUNNER_TEMP/macos-core"
-      - name: Cache macOS SDK compiler results
-        id: sdk-compiler-cache
-        uses: actions/cache/restore@v6
-        with:
-          path: ~/.cache/ccache
-          key: pangrova-macos-sdk-ccache-v1-${{ runner.arch }}-${{ github.sha }}
-          restore-keys: |
-            pangrova-macos-sdk-ccache-v1-${{ runner.arch }}-
-      - name: Cache macOS dependency archives
-        if: '!inputs.sdk-only'
-        uses: actions/cache@v6
-        with:
-          path: ~/.pangrova/velox/archive-cache
-          key: pangrova-v1-archives-${{ fromJSON(inputs.platform).runner }}-${{ runner.arch }}-${{ hashFiles('pangrova-worker-native/dependency-versions.txt') }}
-      - name: Build Velox and Arrow Flight from verified prerequisites
-        uses: ./.github/actions/run-native-step
-        with:
-          log: macos-native-sdk
-          title: macOS Native SDK build failed
-          command: SKIP_DEPS=1 PANGROVA_NATIVE_BUILD_PHASE=prepared-velox bash pangrova-worker-native/bin/setup-native-build-env.sh
-      - name: Save completed macOS SDK compiler results
-        if: steps.sdk-compiler-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
-        with:
-          path: ~/.cache/ccache
-          key: ${{ steps.sdk-compiler-cache.outputs.cache-primary-key }}
-      - name: Package the Native SDK
-        run: bash .pangrova/scripts/macos-native-stage.sh pack sdk "$RUNNER_TEMP/macos-sdk"
-      - name: Upload macOS Native SDK outputs
-        uses: actions/upload-artifact@v7
-        with:
-          name: macos-sdk-${{ fromJSON(inputs.platform).name }}
-          path: ${{ runner.temp }}/macos-sdk/
-          overwrite: true
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: ${{ github.ref == 'refs/heads/main' && 14 || 1 }}
-
-      - name: Record the reusable SDK input fingerprint
-        if: github.ref == 'refs/heads/main'
-        id: sdk-index
-        shell: bash
-        env:
-          PLATFORM: ${{ fromJSON(inputs.platform).name }}
-        run: |
-          key=$(shasum -a 256 "$RUNNER_TEMP/macos-sdk/cache-identity.txt" | cut -d' ' -f1)
-          echo "name=macos-sdk-index-$PLATFORM-$key" >> "$GITHUB_OUTPUT"
-
-      - name: Index the retained SDK for compatible runs
-        if: github.ref == 'refs/heads/main'
-        uses: actions/upload-artifact@v7
-        with:
-          name: ${{ steps.sdk-index.outputs.name }}
-          path: ${{ runner.temp }}/macos-sdk/cache-identity.txt
-          overwrite: true
-          if-no-files-found: error
-          retention-days: 14
-
-      - name: Package dependency baseline (macOS)
-        if: inputs.sdk-only
-        env:
-          PLATFORM: ${{ fromJSON(inputs.platform).name }}
-        run: |
-          if ! command -v zstd >/dev/null 2>&1; then
-            HOMEBREW_NO_AUTO_UPDATE=1 brew install zstd
-          fi
-          archive="$RUNNER_TEMP/native-deps-$PLATFORM.tar.zst"
-          tar --zstd -cf "$archive" -C "$HOME/.pangrova" \
-            native-deps velox/deps-install velox/archive-cache velox/_build/release/_deps
-          du -h "$archive"
-
-      - name: Upload dependency baseline artifact (macOS)
-        if: inputs.sdk-only
-        uses: actions/upload-artifact@v7
-        with:
-          name: native-deps-${{ fromJSON(inputs.platform).name }}
-          path: ${{ runner.temp }}/native-deps-${{ fromJSON(inputs.platform).name }}.tar.zst
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 14
+          platform: ${{ inputs.platform }}
+          sdk-only: 'true'
 
   native-build:
     name: Build and test
     runs-on: ${{ fromJSON(inputs.platform).runner }}
-    needs: [macos-native-core, macos-native-sdk]
-    if: >-
-      ${{ !cancelled() && !inputs.sdk-only && (fromJSON(inputs.platform).os == 'linux' ||
-      needs.macos-native-sdk.result == 'success' ||
-      (needs.macos-native-core.result == 'success' && needs.macos-native-core.outputs.cached-sdk-run != '')) }}
+    if: ${{ !cancelled() && !inputs.sdk-only }}
     steps:
       - uses: actions/checkout@v7
 
@@ -289,16 +95,6 @@ jobs:
           restore-keys: |
             pangrova-ccache-${{ runner.os }}-${{ runner.arch }}-native-
 
-      - name: Restore macOS Native compiler results
-        if: runner.os == 'macOS'
-        id: macos-native-compiler-cache
-        uses: actions/cache/restore@v6
-        with:
-          path: ~/.cache/ccache
-          key: pangrova-macos-native-ccache-v1-${{ runner.arch }}-${{ github.sha }}
-          restore-keys: |
-            pangrova-macos-native-ccache-v1-${{ runner.arch }}-
-
       - name: Restore Linux dependency baseline image
         # Opt-in: set repository variable PANGROVA_NATIVE_DEPS_IMAGE=ghcr.
         if: vars.PANGROVA_NATIVE_DEPS_IMAGE == 'ghcr' && fromJSON(inputs.platform).os == 'linux'
@@ -333,27 +129,22 @@ jobs:
         if: runner.os == 'macOS'
         uses: ./.github/actions/setup-macos-native-cache
 
-      - name: Download the selected Native SDK
+      - name: Prepare verified Native SDK on the test runner
         if: runner.os == 'macOS'
-        uses: actions/download-artifact@v8
+        uses: ./.github/actions/prepare-macos-native-sdk
         with:
-          name: macos-sdk-${{ fromJSON(inputs.platform).name }}
-          path: ${{ runner.temp }}/macos-sdk
-          github-token: ${{ needs.macos-native-core.outputs.cached-sdk-run != '' && github.token || '' }}
-          run-id: ${{ needs.macos-native-core.outputs.cached-sdk-run || github.run_id }}
-          digest-mismatch: error
+          platform: ${{ inputs.platform }}
+          sdk-only: 'false'
 
-      - name: Verify and restore the Native SDK
+      - name: Restore macOS Native compiler results
         if: runner.os == 'macOS'
-        shell: bash
-        env:
-          CACHED_SDK_RUN: ${{ needs.macos-native-core.outputs.cached-sdk-run }}
-        run: |
-          if [[ -n "$CACHED_SDK_RUN" ]]; then
-            bash .pangrova/scripts/macos-native-stage.sh restore-cached sdk "$RUNNER_TEMP/macos-sdk"
-          else
-            bash .pangrova/scripts/macos-native-stage.sh restore sdk "$RUNNER_TEMP/macos-sdk"
-          fi
+        id: macos-native-compiler-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/ccache
+          key: pangrova-macos-native-ccache-v1-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: |
+            pangrova-macos-native-ccache-v1-${{ runner.arch }}-
 
       - name: Setup native build environment
         run: |
@@ -379,7 +170,7 @@ jobs:
               | awk 'length {printf "%s%%0A", $0}')"
             printf '::error::%s\n' "${escaped:0:60000}"
           }
-          # The macOS SDK job built and verified these exact outputs.
+          # The same macOS runner built or restored and verified these exact outputs.
           # Linux retains its existing bootstrap. Do not skip any Native tests.
           if [[ "$RUNNER_OS" == macOS ]]; then
             export SKIP_DEPS=1 SKIP_VELOX=1

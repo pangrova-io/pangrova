@@ -1,5 +1,6 @@
 """Exercise the real stage archive and identity contract, not a Native build."""
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -100,6 +101,47 @@ echo "libevent ${TEST_LIBEVENT_VERSION:-2.1.12}"
     def fresh(self):
         shutil.rmtree(self.root)
 
+    def test_same_runner_seals_and_rechecks_actual_prefix_without_replacing_it(self):
+        self.prepare()
+        original = self.root / "native-deps/bin/protoc"
+        inode = original.stat().st_ino
+        self.assert_ok(self.run_stage("pack", "core", PANGROVA_MACOS_LOCAL_STAGE="1"))
+        self.assert_ok(self.run_stage("verify-local", "core"))
+        self.assertEqual(original.stat().st_ino, inode)
+        self.assertIn("local-prefix.identity", (self.bundle / "prefix.sha256").read_text())
+        local_identity = {entry[0]: entry for entry in map(
+            json.loads, (self.bundle / "local-prefix.identity").read_text().splitlines())}
+        self.assertEqual(local_identity["native-deps/bin/protoc"][-1],
+                         hashlib.sha256(original.read_bytes()).hexdigest())
+
+        self.prepare(sdk=True)
+        original = self.root / "velox/_build/release/lib/libvelox.a"
+        inode = original.stat().st_ino
+        self.assert_ok(self.run_stage("pack", "sdk", PANGROVA_MACOS_LOCAL_STAGE="1"))
+        self.assert_ok(self.run_stage("verify-local", "sdk"))
+        self.assertEqual(original.stat().st_ino, inode)
+        self.assertTrue((self.root / "native-deps/lib/libarrow_flight.dylib").is_symlink())
+        self.assertIn("libvelox.a", (self.bundle / "local-prefix.identity").read_text())
+
+    def test_same_runner_warm_baseline_preserves_actual_source_archive(self):
+        self.prepare()
+        archive = self.create("velox/archive-cache/source.tar.gz")
+        self.assert_ok(self.run_stage("pack", "core", PANGROVA_MACOS_LOCAL_STAGE="1",
+                                      PANGROVA_MACOS_STAGE_ARCHIVES="1"))
+        self.assert_ok(self.run_stage("verify-local", "core", PANGROVA_MACOS_STAGE_ARCHIVES="1"))
+        self.assertIn("velox/archive-cache/source.tar.gz",
+                      (self.bundle / "local-prefix.identity").read_text())
+        self.assertEqual(archive.read_text(), "fixture\n")
+
+    def test_same_runner_sealed_sdk_remains_compatible_with_exact_cached_restore(self):
+        self.prepare(sdk=True)
+        self.assert_ok(self.run_stage("pack", "sdk", PANGROVA_MACOS_LOCAL_STAGE="1"))
+        self.assert_ok(self.run_stage("verify-local", "sdk"))
+        self.fresh()
+        self.assert_ok(self.run_stage("restore-cached", "sdk", GITHUB_RUN_ID="42", GITHUB_SHA="b" * 40))
+        self.assertEqual((self.root / "velox/_build/release/lib/libvelox.a").read_text(), "fixture\n")
+        self.assertTrue((self.root / "native-deps/lib/libarrow_flight.dylib").is_symlink())
+
     def test_core_round_trip_preserves_executable_and_package_config(self):
         self.prepare()
         self.assert_ok(self.run_stage("pack", "core"))
@@ -163,8 +205,11 @@ echo "libevent ${TEST_LIBEVENT_VERSION:-2.1.12}"
         boost = workspace / "pangrova-worker-native/bin/prepare-boost-source.sh"
         boost.parent.mkdir()
         boost.write_text("original boost recipe\n")
+        prepare = workspace / ".github/actions/prepare-macos-native-sdk/action.yml"
+        prepare.parent.mkdir(parents=True)
+        prepare.write_text("original same-run recipe\n")
         subprocess.run(["git", "init", "-q", str(workspace)], check=True)
-        subprocess.run(["git", "-C", str(workspace), "add", str(dependency), str(boost)], check=True)
+        subprocess.run(["git", "-C", str(workspace), "add", str(dependency), str(boost), str(prepare)], check=True)
         command = ["bash", str(STAGE), "cache-key", "sdk"]
         env = dict(self.env, GITHUB_WORKSPACE=str(workspace))
         original = subprocess.check_output(command, env=env)
@@ -174,6 +219,9 @@ echo "libevent ${TEST_LIBEVENT_VERSION:-2.1.12}"
         self.assertNotEqual(original, subprocess.check_output(command, env=env))
         dependency.write_text("VELox=original\n")
         boost.write_text("updated boost recipe\n")
+        self.assertNotEqual(original, subprocess.check_output(command, env=env))
+        boost.write_text("original boost recipe\n")
+        prepare.write_text("updated same-run recipe\n")
         self.assertNotEqual(original, subprocess.check_output(command, env=env))
 
     def test_missing_output_refuses_to_package(self):

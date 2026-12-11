@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Carry only a completed same-run macOS dependency stage into a fresh runner.
+# Seal and verify a completed macOS dependency stage, locally or on a compatible runner.
 set -euo pipefail
 
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
@@ -8,7 +8,7 @@ stage="${2:-}"
 bundle="${3:-}"
 root="${PANGROVA_HOME:-$HOME/.pangrova}"
 case "$operation" in
-    pack|restore) [[ $# == 3 ]] || die "Usage: $0 $operation core|sdk BUNDLE_DIR" ;;
+    pack|restore|verify-local) [[ $# == 3 ]] || die "Usage: $0 $operation core|sdk BUNDLE_DIR" ;;
     restore-cached) [[ $# == 3 && "$stage" == sdk ]] || die "Usage: $0 restore-cached sdk BUNDLE_DIR" ;;
     cache-key) [[ $# == 2 && "$stage" == sdk ]] || die "Usage: $0 cache-key sdk" ;;
     *) die "Unknown operation: $operation" ;;
@@ -46,6 +46,7 @@ cache_identity() (
     cd "$GITHUB_WORKSPACE"
     git ls-files -z -- .pangrova/scripts/macos-native-stage.sh \
         .github/actions/setup-native-build .github/actions/setup-macos-native-cache \
+        .github/actions/prepare-macos-native-sdk \
         pangrova-worker-native/dependency-versions.txt pangrova-worker-native/arrow_unexported_symbols_macos.list \
         pangrova-worker-native/patch_flight_types.py pangrova-worker-native/patches \
         pangrova-worker-native/bin/setup-native-build-env.sh \
@@ -111,6 +112,45 @@ verify_outputs() {
     fi
 }
 
+local_prefix_identity() {
+    python3 - "$root" "$stage" "${PANGROVA_MACOS_STAGE_ARCHIVES:-0}" <<'PYTHON'
+import hashlib
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+
+root = Path(sys.argv[1])
+include_archives = sys.argv[2] == "core" and sys.argv[3] == "1"
+
+def emit(path):
+    relative = path.relative_to(root).as_posix()
+    if (path.name.endswith((".o", ".obj"))
+            or (relative == "velox/archive-cache" and not include_archives)):
+        return
+    info = path.lstat()
+    mode = stat.S_IMODE(info.st_mode)
+    if stat.S_ISLNK(info.st_mode):
+        record = (relative, "symlink", mode, os.readlink(path))
+    elif stat.S_ISDIR(info.st_mode):
+        record = (relative, "directory", mode)
+    elif stat.S_ISREG(info.st_mode):
+        with path.open("rb") as stream:
+            record = (relative, "file", mode, info.st_size,
+                      hashlib.file_digest(stream, "sha256").hexdigest())
+    else:
+        raise ValueError(f"Unsupported local stage member: {relative}")
+    print(json.dumps(record, ensure_ascii=True, separators=(",", ":")))
+    if record[1] == "directory":
+        for child in sorted(path.iterdir(), key=lambda entry: entry.name):
+            emit(child)
+
+for directory in ("native-deps", "velox"):
+    emit(root / directory)
+PYTHON
+}
+
 if [[ "$operation" == pack ]]; then
     verify_outputs
     mkdir -p "$bundle"
@@ -126,8 +166,15 @@ if [[ "$operation" == pack ]]; then
     else
         exclusions+=(--exclude='velox/archive-cache')
     fi
+    if [[ "${PANGROVA_MACOS_LOCAL_STAGE:-0}" == 1 ]]; then
+        local_prefix_identity > "$bundle/local-prefix.identity"
+    fi
     tar -czf "$bundle/prefix.tar.gz" "${exclusions[@]}" -C "$root" native-deps velox
-    (cd "$bundle" && shasum -a 256 prefix.tar.gz > prefix.sha256)
+    if [[ "${PANGROVA_MACOS_LOCAL_STAGE:-0}" == 1 ]]; then
+        (cd "$bundle" && shasum -a 256 prefix.tar.gz local-prefix.identity > prefix.sha256)
+    else
+        (cd "$bundle" && shasum -a 256 prefix.tar.gz > prefix.sha256)
+    fi
     du -h "$bundle/prefix.tar.gz"
 else
     [[ -f "$bundle/identity.txt" ]] || die "Stage $stage lacks its identity receipt"
@@ -140,6 +187,15 @@ else
         die "Stage $stage revision, run, architecture or toolchain does not match"
     fi
     (cd "$bundle" && shasum -a 256 -c prefix.sha256)
+    if [[ "$operation" == verify-local ]]; then
+        [[ -s "$bundle/local-prefix.identity" ]] || die "Local stage lacks its sealed prefix identity"
+        grep -Eq '^[0-9a-f]{64}  local-prefix\.identity$' "$bundle/prefix.sha256" \
+            || die "Local stage prefix identity is not included in the archive checksum receipt"
+        local_prefix_identity | cmp -s "$bundle/local-prefix.identity" - \
+            || die "Local stage members differ from the sealed prefix"
+        verify_outputs
+        exit 0
+    fi
     # Never merge a stage into another restored/partially built SDK tree.
     [[ ! -e "$root/native-deps" && ! -e "$root/velox" ]] \
         || die "Stage $stage requires a fresh dependency prefix"
