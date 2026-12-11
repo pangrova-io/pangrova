@@ -60,6 +60,13 @@ public final class IcebergCompactionWorkerResources implements CompactionWorkerR
     /** Recognition only; actual V249 recorded parent/metadata/group and V306 rechecks happen during open. */
     @Override
     public boolean supports(TaskRequest request, CompactionStageCodec.Work work) {
+        return supports(declaration, tenant, request, work, limits.spoolBytes(), limits.windowBytes(),
+                limits.readStreams(), nativeSort);
+    }
+
+    static boolean supports(SourceCatalogDeclaration declaration, String tenant, TaskRequest request,
+            CompactionStageCodec.Work work, long spoolBytes, int windowBytes, int readStreams,
+            Optional<NativeSortBudget> nativeSort) {
         try {
             CanonicalTaskRequests.validateForAdmission(request);
             if (!CompactionStageCodec.decodeTask(request).equals(work)
@@ -71,7 +78,9 @@ public final class IcebergCompactionWorkerResources implements CompactionWorkerR
             if (!"ICEBERG".equals(plan.table().format())
                     || !(nativeSort.isPresent() ? IcebergCompactionGroupCodec.isSortedReference(attempt.group())
                             : IcebergCompactionGroupCodec.isOrdinaryReference(attempt.group()))
-                    || !fitsGrant(request, attempt)) return false;
+                    || !fitsGrant(request, attempt, spoolBytes, windowBytes, readStreams, nativeSort)) {
+                return false;
+            }
             IcebergReservedWritePlan.location(declaration, plan.table().location());
             return declaration.allowedTenants().isEmpty() || declaration.allowedTenants().contains(tenant);
         } catch (IllegalArgumentException | IllegalStateException unsupported) {
@@ -79,18 +88,19 @@ public final class IcebergCompactionWorkerResources implements CompactionWorkerR
         }
     }
 
-    private boolean fitsGrant(TaskRequest request, CompactionStage.Attempt attempt) {
+    private static boolean fitsGrant(TaskRequest request, CompactionStage.Attempt attempt, long spoolBytes,
+            int windowBytes, int readStreams, Optional<NativeSortBudget> nativeSort) {
         var budget = attempt.plan().budget();
         var grant = request.getResourceGrant();
         nativeSort.ifPresent(resources -> resources.requireWithin(grant));
         long output = budget.maxOutputBytesPerGroup();
         long input = attempt.group().inputBytes();
         long read = grant.getObjectStoreReadBytes();
-        return budget.maxOutputFilesPerGroup() >= 2 && output <= limits.spoolBytes()
-                && limits.spoolBytes() <= grant.getSpillBytes() && output <= grant.getObjectStoreWriteBytes()
+        return budget.maxOutputFilesPerGroup() >= 2 && output <= spoolBytes
+                && spoolBytes <= grant.getSpillBytes() && output <= grant.getObjectStoreWriteBytes()
                 && input <= read && output <= read - input
                 && attempt.group().workingSetBytes() <= grant.getJvmHeapBytes()
-                && (long) limits.windowBytes() * limits.readStreams() <= grant.getJvmHeapBytes();
+                && (long) windowBytes * readStreams <= grant.getJvmHeapBytes();
     }
 
     @Override

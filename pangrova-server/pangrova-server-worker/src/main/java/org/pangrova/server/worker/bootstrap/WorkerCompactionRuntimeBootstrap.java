@@ -4,9 +4,9 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.config.PangrovaConfiguration;
 import org.pangrova.config.constants.WorkerOptions;
-import org.pangrova.protocol.catalog.PaimonCatalogFormat;
+import org.pangrova.worker.catalog.WorkerCompactionStageRole;
 import org.pangrova.worker.bootstrap.WorkerBootstrap;
-import org.pangrova.worker.catalog.PaimonStageControlClient;
+import org.pangrova.worker.catalog.CompactionStageChannel;
 import org.pangrova.worker.catalog.WorkerCatalogRuntime;
 import org.pangrova.worker.file.ObjectStoreAccessorFactory;
 
@@ -15,7 +15,6 @@ import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -38,7 +37,7 @@ public final class WorkerCompactionRuntimeBootstrap {
         if (credential.equals(config.getString(WorkerOptions.INTERNAL_AUTH_SECRET))) {
             throw new IllegalStateException("Compaction peer credential must be independently provisioned");
         }
-        var stageControl = new PaimonStageControlClient(settings.origin(), credential, settings.concurrent(),
+        var stageControl = new CompactionStageChannel(settings.origin(), credential, settings.concurrent(),
                 org.pangrova.transport.http.tls.PemTlsTrust.context(settings.rootCa()));
         // A Native rewrite role transfers its staged output through the Worker's own object-store
         // accessors, so this deployment owns one factory and retires it with the backend.
@@ -52,11 +51,11 @@ public final class WorkerCompactionRuntimeBootstrap {
         }
         Runnable closeDeployment = () -> ResourceCloser.closeAll(null, stageControl::close, accessors::close);
         try {
-            var resources = catalogs.compactionResources(PaimonCatalogFormat.class,
-                    (declaration, tenant) -> stageControl.access(declaration),
-                    settings.directory(), settings.fileLimit(), settings.spoolLimit());
+            var resources = WorkerCompactionStageRole.selected(config.getString(WorkerOptions.COMPACTION_STAGE_ROLES))
+                    .stream().map(role -> role.resources(catalogs, stageControl, settings.directory(),
+                            settings.fileLimit(), settings.spoolLimit())).toList();
             // The HTTP owner joins after stage leases and before the shared catalog inventory closes.
-            bootstrap.installCompactionResources(List.of(resources), settings.concurrent(), settings.queue(),
+            bootstrap.installCompactionResources(resources, settings.concurrent(), settings.queue(),
                     closeDeployment, () -> accessors);
         } catch (RuntimeException | Error failure) {
             ResourceCloser.closeAll(failure, closeDeployment);

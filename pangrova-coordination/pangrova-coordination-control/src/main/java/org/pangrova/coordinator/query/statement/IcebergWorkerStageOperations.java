@@ -63,7 +63,7 @@ public final class IcebergWorkerStageOperations implements AutoCloseable {
             Object result = switch (call.operation()) {
                 case OPEN -> new IcebergStageExchange.Source(source.original(), source.metadata());
                 case ACTIVE -> true;
-                default -> apply(group(new Key(worker, call.ref()), source), call);
+                default -> apply(group(new Key(worker, call.ref()), source, task.getSerializedSize()), call);
             };
             return CompactionStageFrames.encode(result, CompactionStageFrames.MAX_REPLY_BYTES);
         } finally {
@@ -71,13 +71,13 @@ public final class IcebergWorkerStageOperations implements AutoCloseable {
         }
     }
 
-    private IcebergCompactionAdmission.StageObjects group(Key key, IcebergCompactionAdmission.StageSource source)
-            throws IOException {
+    private IcebergCompactionAdmission.StageObjects group(Key key, IcebergCompactionAdmission.StageSource source,
+            int requestBytes) throws IOException {
         var found = cache.getIfPresent(key);
         if (found == null) {
             var fresh = Objects.requireNonNull(groups.apply(source));
             var weight = CompactionStageFrames.encode(fresh.members(), CompactionStageFrames.MAX_REPLY_BYTES).size();
-            found = new Opened(fresh, Math.addExact(ENTRY_OVERHEAD_BYTES, weight));
+            found = new Opened(fresh, Math.addExact(ENTRY_OVERHEAD_BYTES, Math.addExact(weight, requestBytes)));
             cache.put(key, found);
         }
         found.group().objects().requireActive();

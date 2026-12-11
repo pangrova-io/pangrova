@@ -1,0 +1,2 @@
+org.pangrova.worker.catalog.PaimonWorkerCompactionStageRole
+org.pangrova.worker.catalog.IcebergWorkerCompactionStageRole

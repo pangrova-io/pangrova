@@ -21,6 +21,19 @@ class WorkerCompactionRuntimeBootstrapTest {
     }
 
     @Test
+    void explicitWorkerRoleSelectionDoesNotGrantIcebergToExistingPaimonDeployment() {
+        var key = org.pangrova.config.constants.WorkerOptions.COMPACTION_STAGE_ROLES;
+        var original = PangrovaConfiguration.fromYaml(Map.of()).getString(key);
+        assertThat(org.pangrova.worker.catalog.WorkerCompactionStageRole.selected(original))
+                .extracting(org.pangrova.worker.catalog.WorkerCompactionStageRole::name).containsExactly("paimon");
+        var ordinary = PangrovaConfiguration.fromYaml(Map.of("worker.compaction.stage.roles", "iceberg-ordinary"));
+        assertThat(org.pangrova.worker.catalog.WorkerCompactionStageRole.selected(ordinary.getString(key)))
+                .extracting(org.pangrova.worker.catalog.WorkerCompactionStageRole::name)
+                .containsExactly("iceberg-ordinary");
+        assertThat(WorkerCompactionRuntimeBootstrap.read(ordinary)).isEmpty();
+    }
+
+    @Test
     void explicitStageRoleRequiresItsOwnTrustRoots(@TempDir Path root) throws Exception {
         var key = Files.writeString(root.resolve("worker-credential"), "fixture-specific-peer-credential");
         var directory = Files.createDirectory(root.resolve("drafts"));

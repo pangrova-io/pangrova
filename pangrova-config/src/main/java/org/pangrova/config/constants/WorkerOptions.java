@@ -388,6 +388,12 @@ public final class WorkerOptions {
                     .withDescription("Enable explicitly qualified Worker compaction stage resources")
                     .build();
 
+    public static final ConfigOption<String> COMPACTION_STAGE_ROLES =
+            ConfigOptions.key("worker.compaction.stage.roles")
+                    .stringType().defaultValue("paimon")
+                    .withDescription("Exact Worker compaction roles selected for this already qualified deployment")
+                    .build();
+
     public static final ConfigOption<String> COMPACTION_STAGE_ORIGIN =
             ConfigOptions.key("worker.compaction.stage.control-origin")
                     .stringType()

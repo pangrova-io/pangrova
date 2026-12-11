@@ -148,11 +148,11 @@ final class IcebergRetainedCompactionWorkerFixture {
         Path drafts = Files.createDirectory(directory.resolve("drafts"));
         boolean sorted = nativeRuntime.isPresent();
         var sortBudget = nativeRuntime.map(ignored -> NATIVE);
-        IcebergCompactionAdmission.WorkerAccess stages = remote.map(
-                transport -> transport.access(context.source().declaration()))
-                .orElse(context.host()::openIcebergCompactionStage);
-        var sdk = new IcebergCompactionWorkerResources(context.source().declaration(), original.tenant(), resolved,
-                stages, drafts, new IcebergReservedFileIO.Limits(2 * MIB, 4 * MIB, 4096, 4), sortBudget);
+        var sdk = remote.map(transport -> transport.resources(context.source().declaration(), original.tenant(),
+                resolved, drafts, 2 * MIB, 4 * MIB)).orElseGet(() -> new IcebergCompactionWorkerResources(
+                        context.source().declaration(), original.tenant(), resolved,
+                        context.host()::openIcebergCompactionStage,
+                        drafts, new IcebergReservedFileIO.Limits(2 * MIB, 4 * MIB, 4096, 4), sortBudget));
         var node = nativeRuntime.map(ActualNativeTaskFixture::nodePool)
                 .orElseGet(() -> new RootMemoryPool(WORKER, NODE_BYTES).createNodePool(WORKER, NODE_BYTES));
         var tenants = new TenantResourceTracker();
