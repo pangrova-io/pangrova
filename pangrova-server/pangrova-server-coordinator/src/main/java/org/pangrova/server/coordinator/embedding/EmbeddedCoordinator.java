@@ -5,6 +5,10 @@ import org.pangrova.config.PangrovaConfiguration;
 import org.pangrova.server.coordinator.bootstrap.CoordinatorBootstrap;
 import org.pangrova.server.coordinator.bootstrap.CoordinatorBootstrapConfig;
 import org.pangrova.server.coordinator.bootstrap.PangrovaCoordinatorMain;
+import org.pangrova.server.coordinator.bootstrap.PaimonOriginalSdkWriteDeployment;
+import org.pangrova.server.coordinator.bootstrap.IcebergOriginalSdkWriteDeployment;
+
+import java.util.Optional;
 
 /**
  * Public entry point for running a Coordinator inside another JVM process.
@@ -45,11 +49,17 @@ public final class EmbeddedCoordinator implements AutoCloseable {
     /** Trusted embedding supplies its already verified role object, not an implicit data-source setting. */
     @org.pangrova.common.api.annotation.Internal
     public static EmbeddedCoordinator startQualifiedPaimonWrites(PangrovaConfiguration configuration,
-            org.pangrova.server.coordinator.bootstrap.PaimonOriginalSdkWriteDeployment role) {
+            PaimonOriginalSdkWriteDeployment role) {
+        return startQualifiedOriginalSdkWrites(configuration, Optional.of(role), Optional.empty());
+    }
+
+    /** Independent original SDK role objects must already be verified by the trusted deployment. */
+    @org.pangrova.common.api.annotation.Internal
+    public static EmbeddedCoordinator startQualifiedOriginalSdkWrites(PangrovaConfiguration configuration,
+            Optional<PaimonOriginalSdkWriteDeployment> paimon, Optional<IcebergOriginalSdkWriteDeployment> iceberg) {
         validator().validate(configuration);
         var config = PangrovaCoordinatorMain.buildBootstrapConfig(configuration);
-        return start(config, PangrovaCoordinatorMain.configuredBootstrap(configuration, config,
-                java.util.Optional.of(role)));
+        return start(config, PangrovaCoordinatorMain.configuredBootstrap(configuration, config, paimon, iceberg));
     }
 
     /** Starts a coordinator from an already-built bootstrap configuration. */

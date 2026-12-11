@@ -1,10 +1,12 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.config.PangrovaConfiguration;
 import org.pangrova.config.constants.CoordinatorOptions;
 
 import java.time.Duration;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -52,6 +54,33 @@ class CoordinatorCompactionDeploymentsTest {
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("Missing configured");
         assertThatThrownBy(() -> PangrovaCoordinatorMain.qualifiedBootstrap(configuration, CONFIG, deployment()))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("cannot also configure");
+    }
+
+    @Test
+    void acceptsIndependentTrustedOriginalRolesOnlyOnTheExistingQueryOwner(@TempDir Path directory) {
+        var calls = new AtomicInteger();
+        var paimon = new PaimonOriginalSdkWriteDeployment((binding, tenant) -> {
+            calls.incrementAndGet();
+            return false;
+        }, directory.resolve("paimon"));
+        var iceberg = new IcebergOriginalSdkWriteDeployment((binding, tenant) -> {
+            calls.incrementAndGet();
+            return false;
+        }, directory.resolve("iceberg"), 1024);
+        var ordinary = PangrovaConfiguration.fromYaml(Map.of());
+        assertThat(PangrovaCoordinatorMain.configuredBootstrap(ordinary, CONFIG,
+                Optional.of(paimon), Optional.of(iceberg)).isStarted()).isFalse();
+        assertThat(PangrovaCoordinatorMain.configuredBootstrap(ordinary, CONFIG,
+                Optional.empty(), Optional.of(iceberg)).isStarted()).isFalse();
+        assertThat(PangrovaCoordinatorMain.configuredBootstrap(ordinary, CONFIG).isStarted()).isFalse();
+        assertThat(calls).hasValue(0);
+        var maintenance = PangrovaConfiguration.fromYaml(Map.of(CoordinatorOptions.COORDINATOR_ROLE.key(),
+                "maintenance"));
+        var config = PangrovaCoordinatorMain.buildBootstrapConfig(maintenance);
+        assertThatThrownBy(() -> PangrovaCoordinatorMain.configuredBootstrap(maintenance, config,
+                Optional.empty(), Optional.of(iceberg)))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("query owner");
+        assertThat(calls).hasValue(0);
     }
 
     @Test

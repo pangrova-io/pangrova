@@ -74,10 +74,18 @@ public final class PangrovaCoordinatorMain {
     @org.pangrova.common.api.annotation.Internal
     public static CoordinatorBootstrap configuredBootstrap(PangrovaConfiguration configuration,
             CoordinatorBootstrapConfig config, java.util.Optional<PaimonOriginalSdkWriteDeployment> ordinaryWrites) {
+        return configuredBootstrap(configuration, config, ordinaryWrites, java.util.Optional.empty());
+    }
+
+    /** Trusted composition carries the independently verified format roles; ordinary configuration is unchanged. */
+    @org.pangrova.common.api.annotation.Internal
+    public static CoordinatorBootstrap configuredBootstrap(PangrovaConfiguration configuration,
+            CoordinatorBootstrapConfig config, java.util.Optional<PaimonOriginalSdkWriteDeployment> ordinaryWrites,
+            java.util.Optional<IcebergOriginalSdkWriteDeployment> icebergWrites) {
         var deployment = CoordinatorCompactionDeployments.prepare(configuration, config);
         return new CoordinatorBootstrap(config,
                 Path.of(configuration.getString(CoordinatorOptions.ADMISSION_STATE_DIRECTORY)),
-                deployment.orElse(null), ordinaryWrites.orElse(null));
+                deployment.orElse(null), ordinaryWrites.orElse(null), icebergWrites.orElse(null));
     }
 
     /** Explicit trusted embedding is exclusive of a configured named deployment. */
