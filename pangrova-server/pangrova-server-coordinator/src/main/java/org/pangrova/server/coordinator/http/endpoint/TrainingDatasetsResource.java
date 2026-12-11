@@ -26,6 +26,7 @@ import org.pangrova.ai.control.enums.TrainingDatasetState;
 import org.pangrova.coordinator.feature.TrainingDatasetReadService;
 import org.pangrova.coordinator.feature.DatasetPhysicalSplitPlan;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.coordinator.feature.TrainingDatasetStatementService;
 import org.pangrova.observability.api.tracing.ExecutionTraceContextFactory;
 import org.pangrova.query.api.session.QuerySession;
@@ -168,14 +169,29 @@ public final class TrainingDatasetsResource {
         }
         reads.openSnapshot(key, manifestSha, session).whenComplete((result, failure) -> {
             if (failure == null) {
-                if (!response.resume(noStore(Response.ok(result)).build())) {
-                    reads.close(session.tenantId(), result.readId(), session.userIdentity().principal());
-                }
+                resumeSnapshot(response, result, clock,
+                        () -> reads.close(session.tenantId(), result.readId(), session.userIdentity().principal()));
             } else {
                 response.resume(failure instanceof CompletionException && failure.getCause() != null
                         ? failure.getCause() : failure);
             }
         });
+    }
+
+    static void resumeSnapshot(AsyncResponse response, TrainingDatasetReadService.OpenedSnapshot result,
+            Clock clock, Runnable close) {
+        // Activation checks the instant passed into its transaction. The immutable lease can expire
+        // while that transaction waits for its row locks or before this response is published.
+        if (result.admissionDeadlineEpochMs() <= clock.millis()) {
+            var expired = new WebApplicationException("Dataset snapshot version is not readable",
+                    noStore(Response.status(Response.Status.CONFLICT)).build());
+            ResourceCloser.closeAll(expired, close);
+            response.resume(expired);
+            return;
+        }
+        if (!response.resume(noStore(Response.ok(result)).build())) {
+            close.run();
+        }
     }
 
     /** Private deployment qualification, never advertised by ordinary Dataset capability metadata. */

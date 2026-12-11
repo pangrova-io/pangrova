@@ -1,5 +1,8 @@
 package org.pangrova.server.coordinator.http.endpoint;
 
+import jakarta.ws.rs.WebApplicationException;
+import jakarta.ws.rs.container.AsyncResponse;
+import jakarta.ws.rs.core.Response;
 import org.junit.jupiter.api.Test;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Definition;
@@ -9,17 +12,22 @@ import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source;
 import org.pangrova.ai.control.enums.TrainingDatasetState;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Version;
+import org.pangrova.common.client.result.ResultEndpoint;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.coordinator.feature.TrainingDatasetReadService;
 import org.pangrova.coordinator.feature.TrainingDatasetStatementService.SourceVersion;
 import org.pangrova.coordinator.feature.TrainingDatasetStatementService.VersionDescription;
 
+import java.lang.reflect.Proxy;
+import java.time.Clock;
 import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -52,6 +60,74 @@ class TrainingDatasetsResourceTest {
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new TrainingDatasetReadService.NextPage(range, 2, 4096, 257))
                 .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void ordinarySnapshotDeadlineAtDeliveryRejectsAndClosesItsAcceptedLeaseOnlyOnce() {
+        var deadline = Instant.parse("2026-01-01T01:00:00Z");
+        var opened = snapshotReceipt(deadline);
+        for (boolean accepted : List.of(true, false)) {
+            var deliveries = new ArrayList<Object>();
+            var closes = new AtomicInteger();
+            TrainingDatasetsResource.resumeSnapshot(recordingResponse(deliveries, accepted), opened,
+                    Clock.fixed(deadline, ZoneOffset.UTC), closes::incrementAndGet);
+            assertThat(deliveries).singleElement().isInstanceOfSatisfying(WebApplicationException.class, rejected -> {
+                assertThat(rejected.getResponse().getStatus()).isEqualTo(Response.Status.CONFLICT.getStatusCode());
+                assertThat(rejected.getResponse().getEntity()).isNull();
+                assertThat(rejected.getResponse().getHeaderString("Cache-Control")).isEqualTo("no-store");
+            });
+            assertThat(closes).hasValue(1);
+        }
+    }
+
+    @Test
+    void liveOrdinarySnapshotDeliversOriginalReceiptOrClosesOnceIfAlreadyResumed() {
+        var deadline = Instant.parse("2026-01-01T01:00:00Z");
+        var opened = snapshotReceipt(deadline);
+        var clock = Clock.fixed(deadline.minusMillis(1), ZoneOffset.UTC);
+        for (boolean accepted : List.of(true, false)) {
+            var deliveries = new ArrayList<Object>();
+            var closes = new AtomicInteger();
+            TrainingDatasetsResource.resumeSnapshot(recordingResponse(deliveries, accepted), opened,
+                    clock, closes::incrementAndGet);
+            assertThat(deliveries).singleElement().isInstanceOfSatisfying(Response.class, response -> {
+                assertThat(response.getStatus()).isEqualTo(Response.Status.OK.getStatusCode());
+                assertThat(response.getHeaderString("Cache-Control")).isEqualTo("no-store");
+                assertThat(response.getEntity()).isSameAs(opened);
+            });
+            assertThat(closes).hasValue(accepted ? 0 : 1);
+        }
+    }
+
+    @Test
+    void expiredOrdinarySnapshotStillRejectsIfOriginalCloseCannotBeRecorded() {
+        var deadline = Instant.parse("2026-01-01T01:00:00Z");
+        var deliveries = new ArrayList<Object>();
+        var closes = new AtomicInteger();
+        var closeFailure = new IllegalStateException("Original close temporarily unavailable");
+        TrainingDatasetsResource.resumeSnapshot(recordingResponse(deliveries, true), snapshotReceipt(deadline),
+                Clock.fixed(deadline, ZoneOffset.UTC), () -> {
+                    closes.incrementAndGet();
+                    throw closeFailure;
+                });
+        assertThat(deliveries).singleElement().isInstanceOfSatisfying(WebApplicationException.class, error ->
+                assertThat(error.getSuppressed()).containsExactly(closeFailure));
+        assertThat(closes).hasValue(1);
+    }
+
+    private static TrainingDatasetReadService.OpenedSnapshot snapshotReceipt(Instant deadline) {
+        return new TrainingDatasetReadService.OpenedSnapshot("a".repeat(64),
+                "3dfc4381-7e6b-4842-b637-47add7120d5e", new ResultEndpoint("localhost", 9090, "ticket", "grpc"),
+                deadline.toEpochMilli());
+    }
+
+    private static AsyncResponse recordingResponse(List<Object> deliveries, boolean accepted) {
+        return (AsyncResponse) Proxy.newProxyInstance(AsyncResponse.class.getClassLoader(),
+                new Class<?>[] {AsyncResponse.class}, (proxy, method, args) -> {
+                    if (!method.getName().equals("resume")) throw new AssertionError(method.getName());
+                    deliveries.add(args[0]);
+                    return accepted;
+                });
     }
 
     @Test
