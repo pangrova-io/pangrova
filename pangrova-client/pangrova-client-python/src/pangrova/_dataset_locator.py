@@ -164,7 +164,8 @@ def _output_projection(manifest: SnapshotDatasetManifest, schema: Schema) -> tup
 def consume_locator_page(
     client: Client, receipt: dict, manifest: SnapshotDatasetManifest,
     checkpoint: LocatorCheckpoint, expected_schema: Schema, max_rows: int, max_bytes: int,
-    commit: Callable[[tuple[RecordBatch, ...], LocatorCheckpoint], None],
+    commit: Callable[[tuple[RecordBatch, ...], LocatorCheckpoint], None], *,
+    deadline: float | None = None,
 ) -> LocatorCheckpoint:
     """Consume an actual internally admitted Flight page and confirm application progress.
 
@@ -177,7 +178,7 @@ def consume_locator_page(
     candidate automatically: application transaction recovery controls replay.
     """
     page = _consume_locator_receipt(
-        client, receipt, manifest, checkpoint, expected_schema, max_rows, deadline=None,
+        client, receipt, manifest, checkpoint, expected_schema, max_rows, deadline=deadline,
         read_page=lambda stream, read_id: verify_locator_page(
             stream, checkpoint, expected_schema, max_rows, max_bytes, read_id=read_id))
     # The existing bounded tuple consumer keeps its original atomic application callback.
@@ -310,7 +311,7 @@ class LocatorMemberPage:
 
 def discover_physical_members(
     client: Client, manifest: SnapshotDatasetManifest, after: LocatorMetadataCursor | None = None,
-    *, limit: int = MAX_METADATA_MEMBERS, public: bool = False,
+    *, limit: int = MAX_METADATA_MEMBERS, public: bool = False, deadline: float | None = None,
 ) -> LocatorMemberPage:
     """Private bounded metadata allocation for independently assigned Native readers.
 
@@ -325,11 +326,15 @@ def discover_physical_members(
     _check_expiry(manifest.retention_until)
     path = (_public_path(manifest, None if after is None else after.plan_sha256)
             if public else _qualification_path(manifest))
-    _, response = client._request_json("POST", path + "/physical-members", body={
-        "manifestSha256": manifest.manifest_sha256,
-        "after": None if after is None else {"planSha256": after.plan_sha256, "lastMemberId": after.last_member_id},
-        "limit": limit,
-    })
+    body = {"manifestSha256": manifest.manifest_sha256,
+            "after": None if after is None else {"planSha256": after.plan_sha256, "lastMemberId": after.last_member_id},
+            "limit": limit}
+    if deadline is None:
+        _, response = client._request_json("POST", path + "/physical-members", body=body)
+    else:
+        _, response = client._request_json("POST", path + "/physical-members", body=body,
+                                           timeout=_remaining_timeout(deadline))
+        _remaining_timeout(deadline)
     wire = object_value(response, "physical Dataset member page")
     plan = wire.get("planSha256")
     tokens = wire.get("checkpointTokens")
@@ -364,11 +369,13 @@ def read_and_confirm_physical_page(
     client: Client, manifest: SnapshotDatasetManifest, checkpoint: LocatorCheckpoint,
     expected_schema: Schema, max_rows: int, max_bytes: int,
     commit: Callable[[tuple[RecordBatch, ...], LocatorCheckpoint], None], *, public: bool = False,
+    deadline: float | None = None,
 ) -> LocatorCheckpoint:
     """Private route to the actual Native page owner; no retry or implicit checkpoint advancement."""
     receipt = _request_locator_page(client, manifest, checkpoint, expected_schema, max_rows, max_bytes,
-                                    public=public, deadline=None)
-    return consume_locator_page(client, receipt, manifest, checkpoint, expected_schema, max_rows, max_bytes, commit)
+                                    public=public, deadline=deadline)
+    return consume_locator_page(client, receipt, manifest, checkpoint, expected_schema, max_rows, max_bytes,
+                                commit, deadline=deadline)
 
 
 def read_physical_page_to_draft(
@@ -416,6 +423,7 @@ def _request_locator_page(
 def iter_physical_member_pages(
     client_factory: Callable[[], Client], manifest: SnapshotDatasetManifest,
     after: LocatorMetadataCursor | None = None, *, limit: int = MAX_METADATA_MEMBERS, public: bool = False,
+    timeout: float | None = None,
 ) -> Iterator[LocatorMemberPage]:
     """Enumerate immutable member assignments one metadata page at a time.
 
@@ -424,9 +432,12 @@ def iter_physical_member_pages(
     cursor. A member start is not evidence of consumption. Acquire a fresh
     authenticated Client per page and release it before yielding.
     """
+    deadline = _dataset_deadline(timeout)
     while True:
+        _remaining_timeout(deadline)
         with client_factory() as client:
-            page = discover_physical_members(client, manifest, after, limit=limit, public=public)
+            page = discover_physical_members(client, manifest, after, limit=limit, public=public, deadline=deadline)
+        _remaining_timeout(deadline)
         yield page
         if page.next is None:
             return
@@ -438,7 +449,7 @@ def consume_physical_member(
     checkpoint: LocatorCheckpoint, expected_schema: Schema, *,
     max_rows: int, max_bytes: int, max_pages: int,
     commit: Callable[[LocatorCheckpoint, tuple[RecordBatch, ...], LocatorCheckpoint], None],
-    public: bool = False,
+    public: bool = False, timeout: float | None = None,
 ) -> LocatorCheckpoint:
     """Consume a bounded number of pages within one externally assigned member.
 
@@ -461,15 +472,17 @@ def consume_physical_member(
     if type(max_bytes) is not int or not 0 < max_bytes <= MAX_PAGE_BYTES:
         raise ValueError("Locator page byte bound exceeds the qualified maximum")
 
+    deadline = _dataset_deadline(timeout)
     # A completed member consumes no new authorization or query. For incomplete
     # members the supplied start/checkpoint is reauthorized by each server read.
     for _ in range(max_pages):
         if checkpoint.exhausted:
             break
+        _remaining_timeout(deadline)
         with client_factory() as client:
             candidate = read_and_confirm_physical_page(
                 client, manifest, checkpoint, expected_schema, max_rows, max_bytes,
-                lambda batches, end: commit(checkpoint, batches, end), public=public,
+                lambda batches, end: commit(checkpoint, batches, end), public=public, deadline=deadline,
             )
         # Update in-memory progress only after the application callback returns.
         # Persisted progress is authoritative across process or connection loss.

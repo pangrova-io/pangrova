@@ -389,6 +389,29 @@ are determined by the current authorized server; the stable continuation is
 the immutable ordinal, not a page number. No equivalent global ordinal
 contract is advertised for a direct SNAPSHOT selection.
 
+## Qualified independent physical member reads
+
+If the published snapshot metadata advertises the server's optional
+`physical_read` capability for its exact release and source cohort, the
+`pangrova.dataset_physical` SDK can enumerate its sealed physical member
+assignments with `iter_physical_dataset_members(..., timeout=20)`. The
+optional timeout starts with iteration and is shared by successive metadata
+requests; it is not renewed for each page.
+
+Applications can use `read_physical_dataset_page` for a caller-owned bounded
+streaming draft, or `consume_physical_dataset_member` for the existing bounded
+whole-page callback. Both use the same authorized physical page, original
+source version, Flight EOF, terminal FINISHED observation and accepted close
+intent. For the multi-page consumer, an optional `timeout` is one elapsed-time
+read budget across all entered pages. Cleanup still runs even after expiry.
+It does not roll back earlier successful application commits; recover your
+durable checkpoint if a later page or callback fails.
+
+Physical member IDs and checkpoints never authorize a read or a deletion.
+If the server does not advertise this capability, use the ordinary published
+snapshot or materialized range reader. There is no automatic fallback from a
+physical checkpoint to a different row order or a current snapshot.
+
 ## External PyTorch consumption
 
 Pangrova does not run the trainer. Install PyTorch separately in your own

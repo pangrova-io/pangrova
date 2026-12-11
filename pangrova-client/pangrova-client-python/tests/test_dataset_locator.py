@@ -13,7 +13,11 @@ from pangrova._dataset_locator import (
     discover_physical_member, discover_physical_members, read_and_confirm_physical_page,
 )
 from pangrova.dataset import DatasetPhysicalRead, DatasetSourceVersion, SnapshotDatasetManifest
-from pangrova.dataset_physical import read_physical_dataset_page
+from pangrova.dataset_physical import (
+    read_physical_dataset_page, consume_physical_dataset_member, iter_physical_dataset_members,
+)
+from test_client import CoordinatorFixture, coordinator
+from pangrova import Client
 from test_dataset_client import FixtureRest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -447,6 +451,114 @@ class LocatorPageTest(unittest.TestCase):
             rest.close()
             server.shutdown()
             thread.join(5)
+
+    def test_public_metadata_and_multi_page_callback_each_use_one_actual_tls_deadline(self):
+        tls = Path(__file__).resolve().parents[3] / (
+            "pangrova-testing/pangrova-testing-integration-tests/src/test/resources/shuffle-fixture/tls")
+        cert, key = tls / "localhost-cert.pem", tls / "localhost-key.pem"
+
+        class PageFlight(flight.FlightServerBase):
+            def __init__(self):
+                super().__init__("grpc+tls://127.0.0.1:0",
+                                 tls_certificates=[(cert.read_bytes(), key.read_bytes())])
+                self.pages = {b"page-1": [2, 5], b"page-2": [9]}
+                self.calls = []
+
+            def do_get(self, context, ticket):
+                self.calls.append(ticket.ticket)
+                return flight.RecordBatchStream(pa.Table.from_batches(
+                    [_batch(self.pages[ticket.ticket])], schema=WIRE))
+
+        server = PageFlight()
+        thread = Thread(target=server.serve)
+        thread.start()
+        rest = FixtureRest(server, tls=(str(cert), str(key)))
+        try:
+            manifest = SnapshotDatasetManifest(
+                "lake", "training", "samples", 7, "a" * 64, "c" * 64, ("body",), rest.retention,
+                (DatasetSourceVersion("lake.raw.samples", "ICEBERG", "1"),
+                 DatasetSourceVersion("media.raw.frames", "LANCE", "7")),
+                DatasetPhysicalRead("source-occurrence-locator-v1", INITIAL.plan_sha256, 64))
+            other = LocatorCheckpoint(INITIAL.plan_sha256, "c" * 64)
+            fixture = CoordinatorFixture()
+            replies = [
+                {"manifestSha256": manifest.manifest_sha256, "planSha256": INITIAL.plan_sha256,
+                 "checkpointTokens": [INITIAL.to_token()], "nextMemberId": INITIAL.member_id},
+                {"manifestSha256": manifest.manifest_sha256, "planSha256": INITIAL.plan_sha256,
+                 "checkpointTokens": [other.to_token()], "nextMemberId": None},
+            ]
+            fixture.override = lambda method, path, body: (200, replies.pop(0))
+            deadlines = []
+            cleanup = []
+
+            def observe_client(client):
+                request = client._request_json_at
+                open_result = client.open_result
+
+                def observed_request(transport, method, path, **kwargs):
+                    if method == "POST" or (method == "GET" and path.startswith("/v1/query/")):
+                        self.assertIsNotNone(kwargs.get("timeout"))
+                        deadlines.append(monotonic() + kwargs["timeout"])
+                    if method == "DELETE":
+                        cleanup.append(kwargs.get("timeout"))
+                    return request(transport, method, path, **kwargs)
+
+                def observed_result(endpoint, *, timeout=None):
+                    self.assertIsNotNone(timeout)
+                    deadlines.append(monotonic() + timeout)
+                    return open_result(endpoint, timeout=timeout)
+
+                client._request_json_at = observed_request
+                client.open_result = observed_result
+                return client
+
+            with coordinator(fixture, (str(cert), str(key))) as url:
+                def metadata_client():
+                    return observe_client(Client(url, ca_file=str(cert), token="ordinary-token"))
+
+                figures = list(iter_physical_dataset_members(metadata_client, manifest, limit=1, timeout=15))
+                self.assertEqual([member for page in figures for member in page.starts], [INITIAL, other])
+                self.assertEqual(len(deadlines), 2)
+                self.assertLess(max(deadlines) - min(deadlines), .2)
+            deadlines.clear()
+
+            second = LocatorCheckpoint(INITIAL.plan_sha256, INITIAL.member_id, 5)
+            for index, (before, ticket) in enumerate(((INITIAL, "page-1"), (second, "page-2")), start=1):
+                read_id = f"fixture-read-{index}"
+                endpoint = {"host": "localhost", "port": server.port, "ticket": ticket, "protocol": "grpc+tls"}
+                rest.range_endpoints[read_id] = endpoint
+                rest.physical_pages.append({"read": {
+                    "manifestSha256": manifest.manifest_sha256, "readId": read_id,
+                    "admissionDeadlineEpochMs": rest.read_expiry, "resultEndpoint": endpoint},
+                    "scope": {"catalog": manifest.catalog, "schema": manifest.schema, "name": manifest.name,
+                              "version": manifest.version, "schemaSha256": manifest.schema_sha256,
+                              "columns": list(manifest.columns), "checkpointToken": before.to_token(),
+                              "maxRows": 2}})
+            observed = []
+            confirmed = []
+
+            def commit(before, batches, candidate):
+                # The ordinary application owner advances only after exact read close.
+                expected_read = "/v1/training-datasets/reads/fixture-read-" + str(len(confirmed) + 1)
+                self.assertIn(("DELETE", expected_read), rest.events)
+                self.assertEqual(before, confirmed[-1] if confirmed else INITIAL)
+                observed.extend(value for batch in batches for value in batch.column(0).to_pylist())
+                confirmed.append(candidate)
+
+            end = consume_physical_dataset_member(
+                lambda: observe_client(rest.client("ordinary-token")), manifest, INITIAL, SCHEMA,
+                max_rows=2, max_bytes=4096, max_pages=3, commit=commit, timeout=15)
+            self.assertEqual(observed, ["row-2", "row-5", "row-9"])
+            self.assertEqual(confirmed, [second, end])
+            self.assertEqual(end, LocatorCheckpoint(INITIAL.plan_sha256, INITIAL.member_id, 9, True))
+            self.assertEqual(server.calls, [b"page-1", b"page-2"])
+            self.assertEqual(len(deadlines), 6)
+            self.assertLess(max(deadlines) - min(deadlines), .2)
+            self.assertEqual(cleanup, [None, None])
+        finally:
+            rest.close()
+            server.shutdown()
+            thread.join()
 
     def test_public_physical_page_streams_large_draft_before_confirmed_eof_and_close(self):
         for stop_early in (False, True):

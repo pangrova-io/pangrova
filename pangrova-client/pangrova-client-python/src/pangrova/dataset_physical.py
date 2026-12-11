@@ -61,24 +61,30 @@ def read_physical_dataset_page(
 def iter_physical_dataset_members(
     client_factory: Callable[[], Client], manifest: SnapshotDatasetManifest,
     after: PhysicalDatasetMetadataCursor | None = None, *, limit: int = 256,
+    timeout: float | None = None,
 ) -> Iterator[PhysicalDatasetMemberPage]:
-    """Discover independent immutable member assignments, one bounded metadata page at a time."""
+    """Discover immutable member assignments under one optional elapsed-time budget."""
     if after is not None and not isinstance(after, PhysicalDatasetMetadataCursor):
         raise ValueError("Expected a physical Dataset metadata cursor")
     _public_path(manifest, None if after is None else after.plan_sha256)
-    return iter_physical_member_pages(client_factory, manifest, after, limit=limit, public=True)
+    return iter_physical_member_pages(client_factory, manifest, after, limit=limit, public=True, timeout=timeout)
 
 
 def consume_physical_dataset_member(
     client_factory: Callable[[], Client], manifest: SnapshotDatasetManifest,
     start: PhysicalDatasetCheckpoint, schema: Schema, *, max_rows: int, max_bytes: int, max_pages: int,
     commit: Callable[[PhysicalDatasetCheckpoint, tuple[RecordBatch, ...], PhysicalDatasetCheckpoint], None],
+    timeout: float | None = None,
 ) -> PhysicalDatasetCheckpoint:
-    """Commit only whole verified Flight pages and the application's own durable checkpoint."""
+    """Commit whole verified pages under one optional elapsed-time read budget.
+
+    A timeout blocks further reads, never undoes an application commit already
+    acknowledged by the caller. Resume from the application's durable checkpoint.
+    """
     if not isinstance(start, PhysicalDatasetCheckpoint):
         raise ValueError("Expected an application-confirmed physical Dataset checkpoint")
     _public_path(manifest, start.plan_sha256)
     if type(max_rows) is not int or not 0 < max_rows <= manifest.physical_read.max_page_rows:
         raise ValueError("Physical Dataset page exceeds its qualified budget")
     return consume_physical_member(client_factory, manifest, start, schema, max_rows=max_rows,
-                                   max_bytes=max_bytes, max_pages=max_pages, commit=commit, public=True)
+                                   max_bytes=max_bytes, max_pages=max_pages, commit=commit, public=True, timeout=timeout)
