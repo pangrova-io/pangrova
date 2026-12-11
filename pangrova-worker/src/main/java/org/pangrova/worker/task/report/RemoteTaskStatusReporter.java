@@ -32,6 +32,7 @@ import org.pangrova.protocol.http.TaskStatusAck;
 import org.pangrova.protocol.rest.task.TaskFileCustodyWire;
 import org.pangrova.protocol.rest.task.TaskStatusReport;
 import org.pangrova.protocol.rest.task.TaskStatusWire;
+import org.pangrova.worker.dataset.OrdinaryPublicationControl;
 import org.pangrova.observability.api.metrics.LongCounter;
 import org.pangrova.observability.api.metrics.MetricsProvider;
 import org.pangrova.observability.api.tracing.TracingProvider;
@@ -383,6 +384,17 @@ public class RemoteTaskStatusReporter implements TaskStatusReporter, AutoCloseab
                     e.getMessage());
             return null;
         }
+    }
+
+    /** Original-publication traffic must use the explicitly installed private origin and its existing mTLS client. */
+    public java.util.Optional<OrdinaryPublicationControl.Transport> ordinaryPublicationTransport() {
+        var file = fileTransport;
+        if (progressClosed || file == null || internalAuthSecret == null || internalAuthSecret.isBlank()) {
+            return java.util.Optional.empty();
+        }
+        return java.util.Optional.of(new OrdinaryPublicationClient(file.client().httpClient(),
+                () -> !progressClosed && fileTransport == file,
+                (path, body) -> postRequest(file.origin() + path, body)));
     }
 
     /**

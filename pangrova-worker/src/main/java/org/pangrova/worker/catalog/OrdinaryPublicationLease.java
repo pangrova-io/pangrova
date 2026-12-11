@@ -1,6 +1,6 @@
 package org.pangrova.worker.catalog;
 
-import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.protocol.rest.task.OrdinaryPublicationWire;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.connector.api.metadata.SourceTableState;
@@ -69,7 +69,7 @@ final class OrdinaryPublicationLease {
                 || !issued.invocationId().equals(call.getInvocationId())
                 || issued.pageIndex() != call.getObjectPageIndex()
                 || !issued.afterPath().equals(call.getAfterObjectPath())
-                || !MessageDigest.isEqual(issued.requestSha256(), issuedDigest(call))) {
+                || !MessageDigest.isEqual(issued.requestSha256(), OrdinaryPublicationWire.requestDigest(call))) {
             throw new IllegalArgumentException("Preparation does not match the original invocation at this Worker");
         }
         requireReservation(reserved, issued, call);
@@ -128,18 +128,6 @@ final class OrdinaryPublicationLease {
                 || txn.getSha256().getAlgorithm() != org.pangrova.protocol.v2.Checksum.Algorithm.ALGORITHM_SHA256
                 || !expected.sha256().equals(HexFormat.of().formatHex(txn.getSha256().getDigest().toByteArray()))) {
             throw new IllegalArgumentException("Preparation differs from the retained exact winner sidecar");
-        }
-    }
-
-    // SourcePrepareInvocation hashes the original command before its nonce is assigned. Stream the
-    // same protobuf bytes without retaining an additional full copy of the bounded winner list.
-    private static byte[] issuedDigest(PrepareDistributedWriteRequest call) {
-        var digest = Sha256Digests.sha256();
-        try (var stream = new java.security.DigestOutputStream(java.io.OutputStream.nullOutputStream(), digest)) {
-            call.toBuilder().clearInvocationId().build().writeTo(stream);
-            return digest.digest();
-        } catch (java.io.IOException failure) {
-            throw new java.io.UncheckedIOException(failure);
         }
     }
 

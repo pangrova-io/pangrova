@@ -67,7 +67,8 @@ class OrdinaryFileWorkerLeaseIntegrationTest {
     private static final long MIB = 1024L * 1024;
 
     @Test
-    void existingConnectorAndBoundTaskSupplyOnlyTheOriginalCreateLease() throws Exception {
+    void existingConnectorAndBoundTaskSupplyOnlyTheOriginalCreateLease(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path space) throws Exception {
         var properties = Map.of("warehouse", WAREHOUSE, "native.storage.oss.endpoint", "https://localhost:9443",
                 "native.storage.oss.region", "cn-hangzhou", "native.storage.oss.path-style-access", "true",
                 "native.storage.oss.tls-enabled", "true", "native.storage.oss.access-key", "test-access",
@@ -113,14 +114,14 @@ class OrdinaryFileWorkerLeaseIntegrationTest {
                 enrolled.releaseTask(id);
             }
             assertThatIllegalStateException().isThrownBy(() -> WorkerNativeStorageTasks.prepare(original, enrolled));
-            reopenIndependentMetadataPublication(enrolled, ordinary, original, scope);
+            reopenIndependentMetadataPublication(enrolled, ordinary, original, scope, space);
         } finally {
             server.stop(0);
         }
     }
 
     private static void reopenIndependentMetadataPublication(WorkerCatalogRuntime enrolled, WorkerCatalogRuntime normal,
-            TaskRequest original, ByteString scope) {
+            TaskRequest original, ByteString scope, java.nio.file.Path space) throws Exception {
         var attempt = original.getAttempt();
         var allocated = original.getExecutionOptions().getWrite().getOutputBinding().getLance();
         var logical = allocated.toBuilder().setTransactionStagingPrefix(allocated.getAllocationStagingPrefix())
@@ -156,6 +157,7 @@ class OrdinaryFileWorkerLeaseIntegrationTest {
                 .setSecurity(original.getSecurity()).setExecutionId(reservation.executionId()).setCommitFingerprint(fingerprint)
                 .setOutputBinding(WriteOutputBinding.newBuilder().setLance(logical))
                 .setExecutionOwner(attempt.getExecutionOwner()).setIntentExecutionOwner(attempt.getExecutionOwner())
+                .setOrdinaryTargetWorkerId("worker-a").setOrdinaryTargetWorker(attempt.getWorkerExecutionIdentity())
                 .setControlEpoch(attempt.getControlEpoch()).setObjectPageSize(512).setDeadlineEpochMs(original.getDeadlineEpochMs())
                 .setReservation(org.pangrova.protocol.v2.SourcePublicationReservation.newBuilder()
                         .setTenantId(source.key().tenant()).setTableId(source.tableId())
@@ -172,6 +174,7 @@ class OrdinaryFileWorkerLeaseIntegrationTest {
         }
         assertThatIllegalStateException().isThrownBy(
                 () -> normal.leaseConfirmedOrdinaryPublication(worker, invocation, proof, issued));
+        OrdinaryPublicationWorkerRoute.verify(space, enrolled, proof, issued);
     }
 
     private static ExactReceipt receipt(String uri,

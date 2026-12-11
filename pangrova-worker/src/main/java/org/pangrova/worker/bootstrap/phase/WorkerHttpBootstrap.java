@@ -23,6 +23,7 @@ import org.pangrova.worker.WorkerComponents;
 import org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig;
 import org.pangrova.worker.copy.CopyStageLeases;
 import org.pangrova.worker.dataset.NativeDatasetControlService;
+import org.pangrova.worker.dataset.OrdinaryPublicationControl;
 import org.pangrova.worker.file.FileSpaceFileResource;
 import org.pangrova.worker.bootstrap.ownership.WorkerComponentRefs;
 import org.pangrova.worker.bootstrap.lifecycle.WorkerShutdownSequence;
@@ -76,8 +77,9 @@ public final class WorkerHttpBootstrap {
             CopyStageLeases stageLeases = null;
             FileSpaceFileResource fileSpace = null;
             WorkerHttpServer server;
+            var controlPort = new java.util.concurrent.atomic.AtomicInteger();
             try {
-                control = datasetControl(refs);
+                control = datasetControl(config, workerHost, controlPort::get, refs);
                 stageLeases = copyStageLeases(config, ServiceLoader.load(BlobStorageFactory.class,
                         WorkerHttpBootstrap.class.getClassLoader()));
                 fileSpace = buildFileSpaceResource(config, fileAudit);
@@ -98,6 +100,7 @@ public final class WorkerHttpBootstrap {
             }
             // The server owns each endpoint once constructed, including failed starts.
             server.start();
+            controlPort.set(server.getPort());
             refs.setHttpServer(server);
             refs.setWorker(new PangrovaWorker(new WorkerComponents(refs.taskManager())));
             LOG.info(
@@ -210,14 +213,32 @@ public final class WorkerHttpBootstrap {
                 security.copyTaskTlsPort());
     }
 
-    private static NativeDatasetControlService datasetControl(
-            WorkerComponentRefs refs) {
-        if (refs.catalogResourceResolver()
-                instanceof org.pangrova.worker.catalog.WorkerCatalogRuntime catalogs) {
-            return new NativeDatasetControlService(
-                    refs.taskManager(), catalogs, refs.nativeAllocationListener());
+    private static NativeDatasetControlService datasetControl(WorkerBootstrapConfig config, String host,
+            java.util.function.IntSupplier boundPort, WorkerComponentRefs refs) {
+        if (!(refs.catalogResourceResolver() instanceof org.pangrova.worker.catalog.WorkerCatalogRuntime catalogs)) {
+            return null;
         }
-        return null;
+        var memory = refs.nativeAllocationListener();
+        var transport = refs.ordinaryPublicationTransport();
+        if (transport.isEmpty()) return new NativeDatasetControlService(refs.taskManager(), catalogs, memory);
+        if (!refs.nativeAvailable() || memory == null) {
+            throw new IllegalStateException("Enrolled ordinary publication requires its real Native memory owner");
+        }
+        var ordinary = new OrdinaryPublicationControl(config.workerId(),
+                refs.taskManager().workerExecutionIdentity().toProto(),
+                () -> registeredControlEndpoint(host, boundPort.getAsInt()),
+                transport.orElseThrow(), OrdinaryPublicationControl::nativeCandidate, memory);
+        return new NativeDatasetControlService(refs.taskManager(), catalogs, memory, ordinary);
+    }
+
+    /** Uses the actual started port and the same advertised host sent by the heartbeat registration. */
+    private static java.net.URI registeredControlEndpoint(String host, int port) {
+        if (port <= 0) throw new IllegalStateException("No live Worker HTTP endpoint");
+        try {
+            return new java.net.URI("http", null, host, port, "/v1/native-dataset/control", null, null);
+        } catch (java.net.URISyntaxException invalid) {
+            throw new IllegalStateException("Invalid registered Worker HTTP endpoint", invalid);
+        }
     }
 
     /**

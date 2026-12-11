@@ -2,6 +2,7 @@ package org.pangrova.worker.bootstrap.ownership;
 
 import org.pangrova.common.concurrency.NotThreadSafe;
 import org.pangrova.worker.resource.ResourceManager;
+import org.pangrova.worker.dataset.OrdinaryPublicationControl;
 import org.pangrova.worker.resource.memory.RootMemoryPool;
 import org.pangrova.worker.resource.memory.NodeMemoryPool;
 import org.pangrova.worker.resource.tenant.TenantResourceTracker;
@@ -54,6 +55,7 @@ public final class WorkerComponentRefs {
     private TaskManager taskManager;
     private WorkerTaskOwnership taskOwnership;
     private Runnable closeStatusReporter;
+    private java.util.Optional<OrdinaryPublicationControl.Transport> publicationTransport = java.util.Optional.empty();
     private WorkerHttpServer httpServer;
     private HeartbeatSender heartbeatSender;
     private ScheduledExecutorService heartbeatExecutor;
@@ -118,10 +120,17 @@ public final class WorkerComponentRefs {
 
     public void retainStatusReporter(RemoteTaskStatusReporter reporter) {
         closeStatusReporter = reporter::close;
+        publicationTransport = reporter.ordinaryPublicationTransport();
     }
 
+    public java.util.Optional<OrdinaryPublicationControl.Transport> ordinaryPublicationTransport() {
+        return publicationTransport;
+    }
+
+    /** Stops both original status reporting and its private publication transport. */
     public void closeStatusReporter() {
         if (closeStatusReporter == null) return;
+        publicationTransport = java.util.Optional.empty();
         closeStatusReporter.run();
         closeStatusReporter = null;
     }

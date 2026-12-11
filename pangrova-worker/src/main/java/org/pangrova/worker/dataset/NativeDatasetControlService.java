@@ -71,6 +71,7 @@ public final class NativeDatasetControlService implements AutoCloseable {
     private final AtomicBoolean nativeDrainUnconfirmed = new AtomicBoolean();
     private final NativeDatasetControlAdmission admission = new NativeDatasetControlAdmission();
     private final NativeLanceStageControl blobStages;
+    private final OrdinaryPublicationControl ordinaryPublication;
 
     /** Creates the synchronous control service with the production catalog authority. */
     public NativeDatasetControlService(TaskManager tasks, WorkerCatalogRuntime catalogs) {
@@ -80,6 +81,13 @@ public final class NativeDatasetControlService implements AutoCloseable {
     /** The existing runtime allocation owner funds private metadata planning. */
     public NativeDatasetControlService(TaskManager tasks, WorkerCatalogRuntime catalogs,
             AllocationListener nativeAllocationListener) {
+        this(tasks, catalogs, nativeAllocationListener, null);
+    }
+
+    /** Includes the private original-publication service only when explicitly assembled on this Worker. */
+    public NativeDatasetControlService(TaskManager tasks, WorkerCatalogRuntime catalogs,
+            AllocationListener nativeAllocationListener, OrdinaryPublicationControl ordinaryPublication) {
+        this.ordinaryPublication = ordinaryPublication;
         this.tasks = Objects.requireNonNull(tasks, "tasks");
         this.catalogs = Objects.requireNonNull(catalogs, "catalogs");
         this.nativeAllocationListener = nativeAllocationListener;
@@ -105,6 +113,20 @@ public final class NativeDatasetControlService implements AutoCloseable {
             }
             if (command.getCommandType() == RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_CANDIDATE_OBSERVE) {
                 return blobStages.observeCandidate(command);
+            }
+            if (command.getCommandType() == RuntimeCommandType.RUNTIME_COMMAND_TYPE_PREPARE_DISTRIBUTED_WRITE
+                    && intent.output().orElseThrow().getLance().hasOrdinaryFile()) {
+                if (ordinaryPublication == null) {
+                    throw new IllegalStateException("No confirmed ordinary publication service");
+                }
+                var request = command.getPayload().unpack(PrepareDistributedWriteRequest.class);
+                var settled = ordinaryPublication.prepare(catalogs, request, () -> {
+                    requireDeadline(intent.deadline());
+                    tasks.verifyControlEpochForAdmission(request.getControlEpoch());
+                    tasks.verifyExecutionOwnerForControl(request.getExecutionId(), request.getExecutionOwner());
+                });
+                return RuntimeCommandResponse.newBuilder().setSuccess(true)
+                        .setPayload(com.google.protobuf.Any.pack(settled)).build().toByteArray();
             }
             try (var catalog =
                     catalogs.leaseControl(intent.catalog(), intent.security(), intent.output())) {
@@ -836,7 +858,11 @@ public final class NativeDatasetControlService implements AutoCloseable {
     @Override
     public void close() {
         admission.close();
-        blobStages.close();
+        try {
+            if (ordinaryPublication != null) ordinaryPublication.close();
+        } finally {
+            blobStages.close();
+        }
     }
 
     private record Intent(
