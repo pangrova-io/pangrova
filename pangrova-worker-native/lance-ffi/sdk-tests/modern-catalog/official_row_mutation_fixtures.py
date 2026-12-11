@@ -17,7 +17,6 @@ import pyarrow as pa
 
 from fixture_receipt import receipt
 
-IMMUTABLE_ROOTS = ("data", "_deletions", "_transactions", "_versions")
 CREATED = "_row_created_at_version"
 UPDATED = "_row_last_updated_at_version"
 MAX_MEMBERS = 128
@@ -38,44 +37,83 @@ def rows(dataset) -> dict[int, dict]:
     return {row["id"]: row for row in actual}
 
 
-def immutable_members(directory: Path) -> dict[str, dict]:
-    # This enumerates only the small, test-owned local fixture. Production
-    # source membership is independently supplied by the frozen catalog.
+def exact_member(directory: Path, key: str) -> dict:
+    relative = Path(key)
+    assert not relative.is_absolute() and ".." not in relative.parts and relative.as_posix() == key
+    path = directory / relative
+    assert path.is_file() and not path.is_symlink(), key
+    actual = receipt(path)
+    assert 0 < actual["size"] <= MAX_BYTES, key
+    return actual
+
+
+def add_member(directory: Path, members: dict[str, dict], key: str) -> None:
+    actual = exact_member(directory, key)
+    if key in members:
+        assert members[key] == actual, key
+    else:
+        members[key] = actual
+    assert len(members) <= MAX_MEMBERS
+    assert sum(member["size"] for member in members.values()) <= MAX_BYTES
+
+
+def fragment_members(directory: Path, fragments) -> dict[str, dict]:
+    # Only authoritative SDK metadata supplies an immutable path. Directory
+    # entries used by the local commit handler can include mutable bookkeeping
+    # that is not a member of any accepted or prepared snapshot.
     members = {}
-    total = 0
-    for prefix in IMMUTABLE_ROOTS:
-        for path in sorted((directory / prefix).rglob("*")):
-            assert not path.is_symlink()
-            if path.is_dir():
-                continue
-            assert path.is_file() and len(members) < MAX_MEMBERS
-            physical = receipt(path)
-            total += physical["size"]
-            assert physical["size"] > 0 and total <= MAX_BYTES
-            members[path.relative_to(directory).as_posix()] = physical
-    assert members
+    for metadata in fragments:
+        assert not metadata.overlays
+        for file in metadata.files:
+            assert file.base_id is None
+            key = (Path("data") / file.path).as_posix()
+            add_member(directory, members, key)
+            assert file.file_size_bytes is None or members[key]["size"] == file.file_size_bytes, key
+        deletion = metadata.to_json()["deletion_file"]
+        if deletion is not None and deletion.get("inline") is None:
+            assert deletion.get("base_id") is None
+            suffix = {"array": "arrow", "bitmap": "bin"}[deletion["file_type"]]
+            key = f"_deletions/{metadata.id}-{deletion['read_version']}-{deletion['id']}.{suffix}"
+            add_member(directory, members, key)
     return members
 
 
-def require_unchanged(before: dict[str, dict], after: dict[str, dict]) -> None:
-    assert all(after.get(key) == value for key, value in before.items())
+def require_unchanged(directory: Path, before: dict[str, dict]) -> None:
+    # Reopen actual historical objects at their original immutable paths. A
+    # missing or changed referenced member must identify the concrete path.
+    changed = {}
+    for key, expected in before.items():
+        path = directory / key
+        actual = exact_member(directory, key) if path.is_file() and not path.is_symlink() else None
+        if actual != expected:
+            changed[key] = {"expected": expected, "actual": actual}
+    assert not changed, json.dumps(changed, sort_keys=True)
 
 
 def snapshot(directory: Path, dataset) -> dict:
     manifest = f"_versions/{(2**64 - 1 - dataset.version):020d}.manifest"
-    members = immutable_members(directory)
-    assert manifest in members
+    assert not dataset.base_paths()
+    members = fragment_members(directory, [fragment.metadata for fragment in dataset.get_fragments()])
+    add_member(directory, members, manifest)
     transaction = dataset.read_transaction(dataset.version)
     assert transaction is not None and transaction.read_version == dataset.version - 1
+    # SDK versions may embed the original transaction in the immutable manifest.
+    # When a separately stored canonical transaction exists, retain its exact bytes too.
+    txn_path = f"_transactions/{transaction.read_version}-{transaction.uuid}.txn"
+    if (directory / txn_path).exists():
+        add_member(directory, members, txn_path)
     return {"version": dataset.version, "manifest": {"path": manifest, **members[manifest]},
             "transaction_uuid": str(transaction.uuid), "operation": type(transaction.operation).__name__,
             "rows": rows(dataset), "objects": members}
 
 
-def require_history(directory: Path, old: dict, new: dict) -> None:
+def require_history(directory: Path, old: dict) -> None:
     historical = lance.dataset(directory, version=old["version"])
-    assert rows(historical) == old["rows"]
-    require_unchanged(old["objects"], new["objects"])
+    actual = snapshot(directory, historical)
+    assert actual["rows"] == old["rows"] and actual["transaction_uuid"] == old["transaction_uuid"]
+    require_unchanged(directory, old["objects"])
+    assert actual["objects"] == old["objects"], json.dumps({
+        "old": old["objects"], "reopened": actual["objects"]}, sort_keys=True)
 
 
 def require_stable_updates(before: dict, after: dict, changes: dict[int, int],
@@ -119,7 +157,7 @@ def generate(root: Path) -> None:
     updated = snapshot(directory, dataset)
     assert updated["version"] == base["version"] + 1
     require_stable_updates(base, updated, changes, {})
-    require_history(directory, base, updated)
+    require_history(directory, base)
 
     # The SDK MERGE API also exposes an actual uncommitted transaction.
     # Verify the base still opens unchanged after generation, then commit
@@ -133,17 +171,21 @@ def generate(root: Path) -> None:
     assert stats["num_inserted_rows"] == len(inserts) and stats["num_deleted_rows"] == 0
     still_current = lance.dataset(directory)
     assert still_current.version == updated["version"] and rows(still_current) == updated["rows"]
-    prepared_objects = immutable_members(directory)
-    require_unchanged(updated["objects"], prepared_objects)
+    assert isinstance(transaction.operation, lance.LanceOperation.Update)
+    prepared_objects = fragment_members(directory,
+        [*transaction.operation.new_fragments, *transaction.operation.updated_fragments])
+    require_unchanged(directory, updated["objects"])
     assert any(key.startswith("data/") for key in prepared_objects.keys() - updated["objects"].keys())
     dataset = lance.LanceDataset.commit(directory, transaction, max_retries=0)
     merged = snapshot(directory, dataset)
     assert merged["version"] == updated["version"] + 1
     assert merged["transaction_uuid"] == str(transaction.uuid)
     require_stable_updates(updated, merged, replacements, inserts)
-    require_history(directory, updated, merged)
-    require_history(directory, base, merged)
-    require_unchanged(prepared_objects, merged["objects"])
+    require_history(directory, updated)
+    require_history(directory, base)
+    require_unchanged(directory, prepared_objects)
+    assert all(merged["objects"].get(key) == value for key, value in prepared_objects.items()), (
+        "Official committed manifest does not retain the prepared physical dependencies")
 
     evidence = {"sdk": version("pylance"), "update": result, "merge": stats,
                 "uncommitted_created_objects": {key: prepared_objects[key]

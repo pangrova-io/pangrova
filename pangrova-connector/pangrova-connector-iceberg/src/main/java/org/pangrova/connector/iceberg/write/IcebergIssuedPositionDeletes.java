@@ -42,6 +42,12 @@ final class IcebergIssuedPositionDeletes {
 
     static DeleteFile write(Table table, long parentSnapshot, String allocatedUri,
             List<Removal> removals, int maximumPositions) {
+        return write(table, parentSnapshot, allocatedUri, removals, maximumPositions, () -> {});
+    }
+
+    static DeleteFile write(Table table, long parentSnapshot, String allocatedUri,
+            List<Removal> removals, int maximumPositions, Runnable discardUnsubmitted) {
+        Objects.requireNonNull(discardUnsubmitted);
         requireOriginalParent(table, parentSnapshot);
         if (removals.isEmpty() || maximumPositions <= 0 || allocatedUri == null || allocatedUri.isBlank()) {
             throw new IllegalArgumentException("Expected original CDC delete allocation");
@@ -59,11 +65,17 @@ final class IcebergIssuedPositionDeletes {
                     .withSpec(table.spec())
                     .buildPositionWriter();
             try (writer) {
-                var row = PositionDelete.<Record>create();
-                for (var removal : ordered) {
-                    for (long position : removal.positions()) {
-                        writer.write(row.set(removal.sourceUri(), position));
+                try {
+                    var row = PositionDelete.<Record>create();
+                    for (var removal : ordered) {
+                        for (long position : removal.positions()) {
+                            writer.write(row.set(removal.sourceUri(), position));
+                        }
                     }
+                } catch (RuntimeException | Error failure) {
+                    org.pangrova.common.lifecycle.ResourceCloser.closeOnFailure(
+                            failure, discardUnsubmitted::run);
+                    throw failure;
                 }
             }
             var expected = ordered.stream().map(Removal::sourceUri).toList();

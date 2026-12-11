@@ -438,24 +438,43 @@ struct EventLookup<'a> {
 }
 
 impl EventLookup<'_> {
-    async fn observe(&self, reader: Arc<Dataset>) -> Result<Observation> {
-        let Self { original, base_path, shard, dir_id, epoch, expected,
-            expected_keys, memory_bytes } = self;
-        let (shard, epoch, memory_bytes, dir_id) = (*shard, *epoch, *memory_bytes, *dir_id);
-        require_table(reader.as_ref(), expected)?;
+    async fn open_store(&self, reader: &Dataset) -> Result<ShardManifestStore> {
+        require_table(reader, self.expected)?;
         let details = reader.mem_wal_index_details().await?
             .ok_or_else(|| invalid("Reopened realtime event table has no MemWAL"))?;
-        if reader.uri() != original.uri() || details.dir_id != dir_id
+        if reader.uri() != self.original.uri() || details.dir_id != self.dir_id
             || !details.sharding_specs.is_empty()
-            || reader.version_id() != original.version_id() {
+            || reader.version_id() != self.original.version_id() {
             return Err(invalid("Reopened realtime event table differs from the admitted incarnation"));
         }
-        let store = ShardManifestStore::new(reader.object_store(None).await?,
-            base_path, dir_id, shard, 16);
+        Ok(ShardManifestStore::new(reader.object_store(None).await?,
+            self.base_path, self.dir_id, self.shard, 16))
+    }
+
+    async fn observe(&self, reader: Arc<Dataset>) -> Result<Observation> {
+        let store = self.open_store(reader.as_ref()).await?;
         let head = store.refresh_latest().await?
             .ok_or_else(|| invalid("Official MemWAL shard manifest is absent"))?;
-        let (manifest, snapshot) = reopen_original_shard(&store, shard, head.version, epoch).await?;
-        if head != manifest {
+        let (manifest, observation) = self.observe_version(reader.clone(), &store, head.version,
+            Some(&head)).await?;
+        // Current writer publication still requires the independent final head fence.
+        let final_manifest = store.refresh_latest().await?
+            .ok_or_else(|| invalid("MemWAL shard disappeared during independent observation"))?;
+        if final_manifest != manifest || reader.version_id() != self.original.version_id() {
+            return Err(invalid("MemWAL source changed during independent observation"));
+        }
+        Ok(observation)
+    }
+
+    /// Read only a caller-selected original version under an already checked base and
+    /// shard store. Every returned row is compared in its complete typed image domain.
+    /// This does not infer active visibility or acquire a retention hold for the version.
+    async fn observe_version(&self, reader: Arc<Dataset>, store: &ShardManifestStore, version: u64,
+        required_manifest: Option<&ShardManifest>) -> Result<(ShardManifest, Observation)> {
+        let Self { shard, dir_id, epoch, expected, expected_keys, memory_bytes, .. } = self;
+        let (shard, epoch, memory_bytes, dir_id) = (*shard, *epoch, *memory_bytes, *dir_id);
+        let (manifest, snapshot) = reopen_original_shard(store, shard, version, epoch).await?;
+        if required_manifest.is_some_and(|required| required != &manifest) {
             return Err(invalid("Realtime independent observation differs from its selected shard version"));
         }
         let expected_schema = expected.schema();
@@ -487,12 +506,8 @@ impl EventLookup<'_> {
                 }
             }
         }
-        let final_manifest = store.refresh_latest().await?
-            .ok_or_else(|| invalid("MemWAL shard disappeared during independent observation"))?;
-        if final_manifest != manifest || reader.version_id() != original.version_id() {
-            return Err(invalid("MemWAL source changed during independent observation"));
-        }
-        Ok(Observation { base_version: reader.version_id(), shard_version: manifest.version, found })
+        let observation = Observation { base_version: reader.version_id(), shard_version: manifest.version, found };
+        Ok((manifest, observation))
     }
 }
 
@@ -608,7 +623,7 @@ mod tests {
                 .await.unwrap();
             assert_eq!((first.matched_rows, first.inserted_rows), (2, 2));
             let reopened = Dataset::open(&uri).await.unwrap();
-            let replay = publish_events(&reopened, &root, shard, events, extent, 4 << 20,
+            let replay = publish_events(&reopened, &root, shard, events.clone(), extent, 4 << 20,
                 || {
                     let uri = uri.clone();
                     async move { Ok(Arc::new(Dataset::open(&uri).await?)) }
@@ -616,31 +631,47 @@ mod tests {
             assert_eq!((replay.matched_rows, replay.inserted_rows), (2, 0));
             assert!(replay.writer_epoch > first.writer_epoch);
             assert_eq!(replay.base_version, first.base_version);
-            // The next genuine writer advanced the official shard epoch.
-            // Historical reads must still resolve the first exact manifest,
-            // never the new head or the freshest directory contents.
+            // A second source interval physically adds a new event under a genuine
+            // later writer. Reopening the first version must still compare the
+            // complete old typed images without admitting the new event from head.
+            let later_key = event_id("fixture", "fixture-physical-source", "orders", 0, 11, 0);
+            let row = events.slice(0, 1);
+            let schema = row.schema();
+            let mut fields = row.columns().to_vec();
+            fields[schema.index_of(EVENT_KEY).unwrap()] = Arc::new(StringArray::from(vec![later_key.clone()]));
+            fields[schema.index_of("offset").unwrap()] = Arc::new(Int64Array::from(vec![11]));
+            fields[schema.index_of("source_record_sha256").unwrap()] = Arc::new(StringArray::from(vec![
+                format!("{:x}", Sha256::digest(b"record-11"))]));
+            let later_event = RecordBatch::try_new(schema.clone(), fields).unwrap();
+            let later = publish_events(&reopened, &root, shard, later_event.clone(),
+                OriginalFragmentExtent { rows: 1, first_offset: 11, last_offset_exclusive: 12 },
+                4 << 20, || {
+                    let uri = uri.clone();
+                    async move { Ok(Arc::new(Dataset::open(&uri).await?)) }
+                }).await.unwrap();
+            assert_eq!((later.matched_rows, later.inserted_rows), (1, 1));
+            assert!(later.shard_version > first.shard_version);
             let reader = Arc::new(Dataset::open(&uri).await.unwrap());
             let details = reader.mem_wal_index_details().await.unwrap().unwrap();
-            let store = ShardManifestStore::new(reader.object_store(None).await.unwrap(),
-                &root, &details.dir_id, shard, 16);
-            let current = store.refresh_latest().await.unwrap().unwrap();
-            assert!(current.version > first.shard_version);
-            let (original, selected) = reopen_original_shard(&store, shard,
-                first.shard_version, first.writer_epoch).await.unwrap();
+            let expected = arrow_select::concat::concat_batches(&schema, [&events, &later_event]).unwrap();
+            let expected_keys = event_positions(&expected, 4 << 20, shard).unwrap();
+            let historical = EventLookup {
+                original: &dataset, base_path: &root, shard, dir_id: &details.dir_id,
+                epoch: first.writer_epoch, expected: &expected, expected_keys: &expected_keys,
+                memory_bytes: 4 << 20,
+            };
+            let store = historical.open_store(reader.as_ref()).await.unwrap();
+            let (original, observation) = historical.observe_version(reader.clone(), &store,
+                first.shard_version, None).await.unwrap();
             assert_eq!(original.version, first.shard_version);
             assert_eq!(original.writer_epoch, first.writer_epoch);
-            let scanner = LsmScanner::new(reader, vec![selected], vec![EVENT_KEY.to_owned()])
-                .with_mem_wal_dir_id(details.dir_id.as_str()).project(&[EVENT_KEY]).unwrap();
-            let mut stream = scanner.try_into_stream().await.unwrap();
-            let mut observed = HashSet::new();
-            while let Some(batch) = stream.try_next().await.unwrap() {
-                let values = column::<StringArray>(&batch, EVENT_KEY).unwrap();
-                for value in values.iter() {
-                    observed.insert(value.unwrap().to_owned());
-                }
-            }
-            assert_eq!(observed, ids.into_iter().map(str::to_owned).collect::<HashSet<_>>());
-            drop(stream);
+            assert_eq!(observation.base_version, first.base_version);
+            assert_eq!(observation.shard_version, first.shard_version);
+            assert_eq!(observation.found, ids.into_iter().map(str::to_owned).collect::<HashSet<_>>());
+            let current = EventLookup { epoch: later.writer_epoch, ..historical };
+            let current_observation = current.observe(reader).await.unwrap();
+            assert_eq!(current_observation.found.len(), 3);
+            assert!(current_observation.found.contains(&later_key));
             std::fs::remove_dir_all(directory).unwrap();
         });
     }

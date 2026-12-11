@@ -20,6 +20,9 @@ import org.apache.iceberg.Table;
 import org.apache.iceberg.types.Type.TypeID;
 import org.apache.iceberg.types.Types.NestedField;
 import org.pangrova.batch.api.page.Page;
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.protocol.catalog.IcebergCdcIssuedWrite;
+import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.connector.api.data.ConnectorCdcPageSink;
 import org.pangrova.connector.api.enums.CdcRowKind;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata.Column;
@@ -64,6 +67,7 @@ public final class IcebergCdcPageSink implements ConnectorCdcPageSink {
     private final Table table;
     private final IcebergOutputTableHandle handle;
     private final Schema schema;
+    private final IssuedOutputs issued;
     private final List<Change> changes = new ArrayList<>();
     private final List<DeleteFile> deleteFiles = new ArrayList<>();
     private boolean awaitingAfter;
@@ -71,10 +75,46 @@ public final class IcebergCdcPageSink implements ConnectorCdcPageSink {
     private boolean staged;
 
     IcebergCdcPageSink(Table table, IcebergOutputTableHandle handle) {
+        this(table, handle, null);
+    }
+
+    IcebergCdcPageSink(Table table, IcebergOutputTableHandle handle, IssuedOutputs issued) {
         requireSupported(table, handle);
+        if (issued != null && (!table.spec().isUnpartitioned()
+                || table.currentSnapshot() == null
+                || table.currentSnapshot().snapshotId() != handle.baseSnapshotId())) {
+            throw new IllegalArgumentException("Original Iceberg CDC requires its exact unpartitioned v2 parent");
+        }
         this.table = table;
         this.handle = handle;
         this.schema = IcebergTableHandleFactory.parseSchema(handle);
+        this.issued = issued;
+    }
+
+    /** The trusted private SDK owner supplies this exact two-slot task, not an arbitrary output location. */
+    @Internal
+    public static IcebergCdcPageSink forIssued(Table table, IcebergOutputTableHandle handle,
+            IcebergCdcIssuedWrite allocation, Runnable discardUnsubmitted) {
+        var original = allocation.original();
+        if (!IcebergOutputTableHandle.MODE_MERGE.equals(handle.writeMode())
+                || !original.tableUuid().toString().equals(handle.tableUuid())
+                || !original.scope().tableRoot().equals(handle.tableLocation())
+                || !original.scope().tableRoot().equals(table.location())
+                || !original.schema().equals(handle.schemaName()) || !original.table().equals(handle.tableName())
+                || original.baseSnapshot() != handle.baseSnapshotId()) {
+            throw new IllegalArgumentException("Issued CDC sink differs from its original output");
+        }
+        return new IcebergCdcPageSink(table, handle, new IssuedOutputs(allocation.uri(),
+                allocation.uri(IcebergCdcIssuedWrite.Slot.POSITION_DELETE), discardUnsubmitted));
+    }
+
+    record IssuedOutputs(String data, String deletes, Runnable discardUnsubmitted) {
+        IssuedOutputs {
+            java.util.Objects.requireNonNull(data);
+            java.util.Objects.requireNonNull(deletes);
+            java.util.Objects.requireNonNull(discardUnsubmitted);
+            if (data.equals(deletes)) throw new IllegalArgumentException("Original CDC output roles must differ");
+        }
     }
 
     /** Checks the declaration supported by the mutation sink before source offsets are admitted. */
@@ -296,10 +336,7 @@ public final class IcebergCdcPageSink implements ConnectorCdcPageSink {
             loadMatches(matches, sourceFiles, removalKeys);
         }
         var deletions = applyChanges(matches);
-        for (var entry : deletions.entrySet()) {
-            deleteFiles.add(IcebergDeleteWriter.buildPositionDeleteFile(
-                    table, sourceFiles.get(entry.getKey()), entry.getValue().stream().sorted().toList()));
-        }
+        stageDeletes(sourceFiles, deletions);
         List<TypedRow> inserts = matches.values().stream().flatMap(List::stream)
                 .map(Match::after).filter(java.util.Objects::nonNull).toList();
         String deletes = deleteFiles.stream().map(file -> ContentFileParser.toJson(file, table.spec()))
@@ -308,6 +345,20 @@ public final class IcebergCdcPageSink implements ConnectorCdcPageSink {
         staged = true;
         return ("{\"operation\":\"CDC_MERGE\",\"dataFiles\":" + append + ",\"deleteFiles\":" + deletes + "}")
                 .getBytes(StandardCharsets.UTF_8);
+    }
+
+    private void stageDeletes(Map<String, DataFile> sources, Map<String, List<Long>> deletions) {
+        if (issued == null) {
+            for (var entry : deletions.entrySet()) {
+                deleteFiles.add(IcebergDeleteWriter.buildPositionDeleteFile(
+                        table, sources.get(entry.getKey()), entry.getValue().stream().sorted().toList()));
+            }
+        } else if (!deletions.isEmpty()) {
+            var removals = deletions.entrySet().stream().map(entry -> new IcebergIssuedPositionDeletes.Removal(
+                    sources.get(entry.getKey()), entry.getValue().stream().sorted().toList())).toList();
+            deleteFiles.add(IcebergIssuedPositionDeletes.write(table, handle.baseSnapshotId(), issued.deletes(),
+                    removals, MAX_IMAGES, issued.discardUnsubmitted()));
+        }
     }
 
     private Map<String, List<Long>> applyChanges(Map<List<Object>, List<Match>> matches) {
@@ -451,11 +502,13 @@ public final class IcebergCdcPageSink implements ConnectorCdcPageSink {
     private String stageInserts(List<TypedRow> inserts) {
         if (inserts.isEmpty()) return "[]";
         var context = new IcebergWriteContext(table, schema, handle.schemaName(), handle.tableName());
-        try (var sink = new IcebergPageSink(context)) {
+        try (var sink = issued == null ? new IcebergPageSink(context)
+                : new IcebergPageSink(context, issued.data())) {
             try {
                 sink.appendPage(new Page(schema.columns().stream().map(field -> field.name()).toList(), inserts));
                 return new String(sink.finishWithMetadata(), StandardCharsets.UTF_8);
             } catch (RuntimeException | Error failure) {
+                if (issued != null) ResourceCloser.closeOnFailure(failure, issued.discardUnsubmitted()::run);
                 try {
                     sink.abort();
                 } catch (RuntimeException cleanup) {
@@ -470,7 +523,11 @@ public final class IcebergCdcPageSink implements ConnectorCdcPageSink {
     public void abort() {
         stopped = true;
         if (!staged) {
-            deleteFiles.forEach(file -> table.io().deleteFile(file.path().toString()));
+            if (issued == null) {
+                deleteFiles.forEach(file -> table.io().deleteFile(file.path().toString()));
+            } else {
+                issued.discardUnsubmitted().run();
+            }
             deleteFiles.clear();
         }
     }
