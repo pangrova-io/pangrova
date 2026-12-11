@@ -6,6 +6,7 @@ from ._flight import FlightBatchStream
 from .errors import ConnectionError, PangrovaError, ProtocolError, QueryError, RequestError
 from .sql_session import SqlSessionSelection, SqlSessionRevision
 from .sql_types import SqlArray
+from .lineage import LineageColumn, LineageDataset, QueryLineage
 from .models import BranchSelection, QueryHistoryStatus, QueryStatus, ResultEndpoint
 
 __all__ = [
@@ -13,4 +14,5 @@ __all__ = [
     "ResultEndpoint", "BranchSelection", "ExtendedColumnDescription", "QueryHistoryStatus", "PangrovaError", "ProtocolError", "ConnectionError",
     "RequestError", "QueryError", "SqlSessionSelection", "SqlSessionRevision",
     "CatalogCollectionLimits", "CatalogMetadataCursor", "SqlArray",
+    "LineageColumn", "LineageDataset", "QueryLineage",
 ]

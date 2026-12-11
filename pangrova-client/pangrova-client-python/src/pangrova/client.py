@@ -21,6 +21,7 @@ from .catalog import (CatalogCollectionLimits, CatalogMetadataCursor, ExtendedCo
                       DEFAULT_COLLECTION_LIMITS, MAX_SCHEMA_NAMES, MAX_SCHEMA_BYTES,
                       collect, remaining, require_schema_bounds, sorted_unique)
 from ._http import RestTransport
+from .lineage import QueryLineage
 from ._sql import bind_parameters
 from .errors import ConnectionError, PangrovaError, ProtocolError, RequestError, QueryError, _close_preserving
 from .sql_session import SqlSessionSelection, SqlSessionRevision, canonical_id, session_key, session_properties as _sql_properties
@@ -288,6 +289,42 @@ class Client:
         if status.query_id != query_id:
             raise ProtocolError("Query history identity changed")
         return status
+
+    def lineage_by_query(self, query_id: str) -> QueryLineage:
+        """Read the own durable terminal lineage fact for an exact query ID."""
+        if not isinstance(query_id, str) or not query_id.strip():
+            raise ValueError("Lineage query ID must be nonempty text")
+        path = "/v1/lineage/query?" + urlencode({"query_id": query_id}, quote_via=quote)
+        _, payload = self._request_json("GET", path)
+        fact = QueryLineage.from_wire(payload)
+        if fact.query_id != query_id:
+            raise ProtocolError("Lineage query identity changed")
+        return fact
+
+    def lineage_by_source(self, dataset: str, *, limit: int = 20) -> tuple[QueryLineage, ...]:
+        """Read up to limit own terminal facts for an exact logical input dataset."""
+        return self._lineage_by_dataset(dataset, limit, "source")
+
+    def lineage_by_target(self, dataset: str, *, limit: int = 20) -> tuple[QueryLineage, ...]:
+        """Read up to limit own terminal facts for an exact logical output dataset."""
+        return self._lineage_by_dataset(dataset, limit, "target")
+
+    def _lineage_by_dataset(self, dataset: str, limit: int, role: str) -> tuple[QueryLineage, ...]:
+        if not isinstance(dataset, str) or not dataset.strip():
+            raise ValueError("Lineage dataset name must be nonempty text")
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("Lineage query limit must be within [1, 100]")
+        path = "/v1/lineage/" + role + "?" + urlencode({"dataset": dataset, "limit": limit}, quote_via=quote)
+        _, payload = self._request_json("GET", path)
+        results = _array(payload, "results")
+        if len(results) > limit:
+            raise ProtocolError("Lineage response exceeded requested row limit")
+        facts = tuple(QueryLineage.from_wire(result) for result in results)
+        for fact in facts:
+            members = fact.inputs if role == "source" else fact.outputs
+            if not any(member.name == dataset for member in members):
+                raise ProtocolError("Lineage dataset identity changed")
+        return facts
 
     def cancel_query(self, query_id: str) -> str:
         """Cancel an own query by ID on this ingress; not physical drain."""

@@ -468,6 +468,38 @@ cancellation intent is not a physical drain receipt. A complete traversal
 requires actual terminal success, and does not open another schema until
 physical drain is confirmed.
 
+## Query lineage
+
+The Coordinator's durable logical lineage can be read without reopening a query
+or issuing another SQL statement. For example, an application can inspect the
+source and output columns of an earlier training-data preparation query:
+
+```python
+fact = client.lineage_by_query(query_id)
+for source in fact.inputs:
+    print(source.namespace, source.name)
+for output in fact.outputs:
+    for column in output.columns:
+        print(output.name, column.name, column.derivation)
+
+recent = client.lineage_by_target("lake.training.samples", limit=20)
+consumers = client.lineage_by_source("lake.raw.observations", limit=20)
+```
+
+These methods use the existing authorized query/source/target lineage REST
+lookups. Source and target searches match the exact logical dataset name; the
+Coordinator restricts the returned facts to the caller's own query history in
+the active tenant. Each search returns at most the requested 1–100 facts
+(default 20), bounded by the Client's response byte limit. An empty list is
+not proof that a dataset has no lineage. A missing exact-query terminal fact
+is reported by the server; it is not interpreted as an empty successful query.
+
+The returned immutable facts carry the original query ID, terminal phase,
+timestamp, nullable SQL, and logical dataset/column names with derivation
+kind. They do not certify physical revisions, snapshot holds, read admission
+or complete dependency graphs. Obtain version-pinned training lineage from
+the Dataset version's `source_versions` and its published read contract.
+
 ## Supported capability parity
 
 | JDBC / REST / CLI capability | Python equivalent | Actual boundary |
@@ -477,6 +509,7 @@ physical drain is confirmed.
 | Default context, USE BRANCH, explicit durable sessions | Constructor/per-request properties, confirmed branch routes, session lifecycle and exact revision selection | Stateless SET and explicit transactions unsupported; selected Native execution requires qualification |
 | Query control, timeout, cancel, receipt | Query managed context, bounded version observation, wait/status/cancel/recover | No retries of uncertain submission or consumed tickets; owner-aware signed receipt |
 | Query diagnostics, health | Own query profile JSON/SVG, history, health/liveness | No global unscoped query/task management |
+| Durable logical query lineage | `lineage_by_query`, `lineage_by_source`, `lineage_by_target` | Own terminal lineage, not physical version authority |
 | JDBC catalog/schema/table/column discovery and patterns | Authorized SQL metadata helpers | No fabricated fields from incomplete legacy REST catalog adapter |
 | CLI SQL file, output, success receipt | Executable Arrow IPC file example | No terminal UI, Java-specific formatter, or multi-statement script parser |
 | Stage/Volume FILE data plane | `FileClient` metadata, bounded listing, conditional range, explicit byte checkpoint and seekable reads, single/content-bound multipart write, exact-version delete, URL grants | Signed Worker data-plane only, explicit TLS and allowed origins; bounded binary loader, no internal Worker RPC or historical provider access |
@@ -488,7 +521,7 @@ physical drain is confirmed.
 
 | Client surface | Required server contract | Python dependencies |
 | --- | --- | --- |
-| Submission, status, cancellation and profile | REST API v2 | Standard library |
+| Submission, status, cancellation, profile and query lineage | REST API v2 with the corresponding endpoint | Standard library |
 | Batch streams and SQL metadata | REST API v2 and Arrow Flight result endpoints | `pyarrow>=20,<21` (`arrow` extra) |
 | FILE conditional ranges and Stage jobs | Signed Worker FILE data plane; enabled public Stage import lifecycle | Standard library |
 
