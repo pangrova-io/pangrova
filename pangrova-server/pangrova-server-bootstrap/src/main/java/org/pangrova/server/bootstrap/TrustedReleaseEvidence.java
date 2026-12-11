@@ -1,0 +1,208 @@
+package org.pangrova.server.bootstrap;
+
+import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.DigestInputStream;
+import java.security.GeneralSecurityException;
+import java.security.MessageDigest;
+import java.security.PublicKey;
+import java.security.Signature;
+import java.util.HexFormat;
+import java.util.Objects;
+import java.util.Set;
+import java.util.TreeSet;
+
+/**
+ * Offline verification at the trusted deployment boundary. No ordinary runtime configuration or request
+ * selects a trust key or supplies qualification. The deployment owner supplies the independently observed
+ * installed release and the separately trusted acceptance authority's detached signature.
+ *
+ * <p>A verified role is only acceptance provenance; the original runtime still owns all qualification,
+ * per-task admission, exact inventory, resource, and authorization checks.</p>
+ */
+public final class TrustedReleaseEvidence {
+    private static final String SIGNATURE_DOMAIN = "pangrova-independent-role-acceptance-v1";
+    private static final int SHA256_HEX_LENGTH = 64;
+    private static final int MESSAGE_LIMIT = 256;
+    private static final int MAX_FORMATS = 3;
+
+    private TrustedReleaseEvidence() {}
+
+    /** Independently signed role; each additional role must have its own typed installation contract. */
+    public enum Role { SYNCHRONOUS_GENERATED_WRITE }
+
+    /** Release identity observed by the deployment owner, and included in independent acceptance. */
+    public record Release(String sourceCommit, String releaseTag, String classifier,
+            String ciRunId, String ciRunAttempt) {
+        public Release {
+            if (sourceCommit == null || !sourceCommit.matches("[0-9a-f]{40}")
+                    || !validToken(releaseTag)
+                    || classifier == null
+                    || !classifier.matches("(linux|osx)-(x86_64|aarch_64|aarch64|arm64)")
+                    || ciRunId == null || !ciRunId.matches("[1-9][0-9]*")
+                    || ciRunAttempt == null || !ciRunAttempt.matches("[1-9][0-9]*")
+                    || ciRunId.length() > MESSAGE_LIMIT || ciRunAttempt.length() > MESSAGE_LIMIT) {
+                throw new IllegalArgumentException("Expected exact release provenance");
+            }
+        }
+    }
+
+    /** Exact installed artifacts (including the independent, registered Worker inventory). */
+    public record Artifacts(String coordinatorSha256, String workerSha256, String nativeSha256,
+            String inventorySha256) {
+        public Artifacts {
+            requireDigest(coordinatorSha256);
+            requireDigest(workerSha256);
+            requireDigest(nativeSha256);
+            requireDigest(inventorySha256);
+        }
+    }
+
+    /**
+     * Positive acceptance statement by the external independent authority, for one role only.
+     * The owner attests the named evidence was a real successful, same-release qualification,
+     * not merely a capture of native capabilities. Cohort keys are canonical names in the role's
+     * existing typed contract; they never carry data-source or request permissions.
+     */
+    public record Acceptance(Role role, Release release, Artifacts artifacts,
+            String acceptanceName, String acceptanceSha256, Set<String> cohorts) {
+        public Acceptance {
+            Objects.requireNonNull(role);
+            Objects.requireNonNull(release);
+            Objects.requireNonNull(artifacts);
+            if (!validToken(acceptanceName)) {
+                throw new IllegalArgumentException("Expected independent named role acceptance");
+            }
+            requireDigest(acceptanceSha256);
+            cohorts = Set.copyOf(cohorts);
+            if (cohorts.isEmpty() || cohorts.size() > MAX_FORMATS || cohorts.stream().anyMatch(
+                    cohort -> !validToken(cohort))) {
+                throw new IllegalArgumentException("Expected explicit independent accepted cohort");
+            }
+        }
+
+        /**
+         * Canonical signed payload for the external acceptance authority. All tokens are restricted
+         * to ASCII; the fields are in declaration order, each prefixed by its unsigned 16-bit byte
+         * length; cohorts are sorted and preceded by a 32-bit count. The domain denotes a positive
+         * independent acceptance statement, not a generic artifact manifest or a request.
+         */
+        public byte[] canonicalPayload() {
+            var bytes = new ByteArrayOutputStream();
+            try (var output = new DataOutputStream(bytes)) {
+                output.writeUTF(SIGNATURE_DOMAIN);
+                output.writeUTF(role.name());
+                output.writeUTF(release.sourceCommit());
+                output.writeUTF(release.releaseTag());
+                output.writeUTF(release.classifier());
+                output.writeUTF(release.ciRunId());
+                output.writeUTF(release.ciRunAttempt());
+                output.writeUTF(artifacts.coordinatorSha256());
+                output.writeUTF(artifacts.workerSha256());
+                output.writeUTF(artifacts.nativeSha256());
+                output.writeUTF(artifacts.inventorySha256());
+                output.writeUTF(acceptanceName);
+                output.writeUTF(acceptanceSha256);
+                output.writeInt(cohorts.size());
+                for (String cohort : new TreeSet<>(cohorts)) {
+                    output.writeUTF(cohort);
+                }
+            } catch (IOException e) {
+                throw new IllegalStateException("Could not encode role acceptance", e);
+            }
+            return bytes.toByteArray();
+        }
+    }
+
+    /**
+     * The trusted deployment owner supplies the actual installed/validated role distribution artifacts,
+     * identified independently of the signed acceptance; inventory is the actual registered Worker
+     * advertisement, not the raw Native capability catalogue. Evidence is the separate acceptance report.
+     */
+    public record Observation(Release release, Path coordinatorArtifact, Path workerArtifact,
+            Path nativeLibrary, Path registeredWorkerInventory, Path acceptanceReport) {
+        public Observation {
+            Objects.requireNonNull(release);
+            Objects.requireNonNull(coordinatorArtifact);
+            Objects.requireNonNull(workerArtifact);
+            Objects.requireNonNull(nativeLibrary);
+            Objects.requireNonNull(registeredWorkerInventory);
+            Objects.requireNonNull(acceptanceReport);
+        }
+    }
+
+    /** A verified, immutable role statement; no public constructor or unchecked conversion. */
+    public static final class VerifiedRole {
+        private final Acceptance acceptance;
+        private final Artifacts observed;
+
+        private VerifiedRole(Acceptance acceptance, Artifacts observed) {
+            this.acceptance = acceptance;
+            this.observed = observed;
+        }
+
+        public Acceptance acceptance() { return acceptance; }
+        public Artifacts observedArtifacts() { return observed; }
+    }
+
+    /**
+     * The trusted deployment owner supplies a key it trusts independently; this component never loads
+     * a trust key from the signed report, creates a signer, or changes deployment credentials.
+     */
+    public static VerifiedRole verify(PublicKey trustedAcceptanceKey, Acceptance acceptance,
+            byte[] detachedSignature, Observation observation) throws IOException, GeneralSecurityException {
+        Objects.requireNonNull(acceptance);
+        Objects.requireNonNull(observation);
+        Signature verifier = Signature.getInstance("Ed25519");
+        verifier.initVerify(Objects.requireNonNull(trustedAcceptanceKey));
+        verifier.update(acceptance.canonicalPayload());
+        if (!verifier.verify(Objects.requireNonNull(detachedSignature))) {
+            throw new GeneralSecurityException("Independent role acceptance signature did not verify");
+        }
+        if (!acceptance.release().equals(observation.release())) {
+            throw new GeneralSecurityException("Independent role acceptance belongs to another release");
+        }
+        var observed = new Artifacts(digest(observation.coordinatorArtifact()), digest(observation.workerArtifact()),
+                digest(observation.nativeLibrary()), digest(observation.registeredWorkerInventory()));
+        var expected = acceptance.artifacts();
+        if (!equalDigest(observed.coordinatorSha256(), expected.coordinatorSha256())
+                || !equalDigest(observed.workerSha256(), expected.workerSha256())
+                || !equalDigest(observed.nativeSha256(), expected.nativeSha256())
+                || !equalDigest(observed.inventorySha256(), expected.inventorySha256())
+                || !equalDigest(digest(observation.acceptanceReport()), acceptance.acceptanceSha256())) {
+            throw new GeneralSecurityException("Independent role acceptance does not match observed evidence");
+        }
+        return new VerifiedRole(acceptance, observed);
+    }
+
+    private static String digest(Path artifact) throws IOException, GeneralSecurityException {
+        if (!Files.isRegularFile(artifact)) {
+            throw new IOException("Expected independently observed release evidence file");
+        }
+        var digest = MessageDigest.getInstance("SHA-256");
+        try (var input = new DigestInputStream(Files.newInputStream(artifact), digest)) {
+            if (input.transferTo(OutputStream.nullOutputStream()) == 0) {
+                throw new IOException("Expected nonempty independently observed release evidence");
+            }
+        }
+        return HexFormat.of().formatHex(digest.digest());
+    }
+
+    private static boolean equalDigest(String left, String right) {
+        return MessageDigest.isEqual(HexFormat.of().parseHex(left), HexFormat.of().parseHex(right));
+    }
+
+    private static void requireDigest(String value) {
+        if (value == null || value.length() != SHA256_HEX_LENGTH || !value.matches("[0-9a-f]+")) {
+            throw new IllegalArgumentException("Expected canonical SHA-256 identity");
+        }
+    }
+
+    private static boolean validToken(String value) {
+        return value != null && value.length() <= MESSAGE_LIMIT && value.matches("[A-Za-z0-9_.:-]+");
+    }
+}

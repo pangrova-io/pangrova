@@ -14,6 +14,9 @@ import org.pangrova.config.ConfigValidator;
 import org.pangrova.config.constants.CoordinatorOptions;
 import org.pangrova.scheduler.api.resource.SpillBudget;
 import org.pangrova.server.bootstrap.ServerConfigurationLoader;
+import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
+import org.pangrova.connector.api.enums.ConnectorFormat;
+import org.pangrova.coordinator.ai.embedding.SynchronousGeneratedWritePolicy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -82,10 +85,32 @@ public final class PangrovaCoordinatorMain {
     public static CoordinatorBootstrap configuredBootstrap(PangrovaConfiguration configuration,
             CoordinatorBootstrapConfig config, java.util.Optional<PaimonOriginalSdkWriteDeployment> ordinaryWrites,
             java.util.Optional<IcebergOriginalSdkWriteDeployment> icebergWrites) {
+        return configuredBootstrap(configuration, config, ordinaryWrites, icebergWrites, java.util.Optional.empty());
+    }
+
+    /** An independent trusted release may explicitly install the original SYNC role, not any other role. */
+    @org.pangrova.common.api.annotation.Internal
+    public static CoordinatorBootstrap configuredBootstrap(PangrovaConfiguration configuration,
+            CoordinatorBootstrapConfig config, java.util.Optional<PaimonOriginalSdkWriteDeployment> ordinaryWrites,
+            java.util.Optional<IcebergOriginalSdkWriteDeployment> icebergWrites,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> synchronousAcceptance) {
+        var synchronous = synchronousAcceptance.map(PangrovaCoordinatorMain::synchronousPolicy);
         var deployment = CoordinatorCompactionDeployments.prepare(configuration, config);
         return new CoordinatorBootstrap(config,
                 Path.of(configuration.getString(CoordinatorOptions.ADMISSION_STATE_DIRECTORY)),
-                deployment.orElse(null), ordinaryWrites.orElse(null), icebergWrites.orElse(null));
+                deployment.orElse(null), ordinaryWrites.orElse(null), icebergWrites.orElse(null), synchronous);
+    }
+
+    static SynchronousGeneratedWritePolicy synchronousPolicy(TrustedReleaseEvidence.VerifiedRole verified) {
+        var accepted = verified.acceptance();
+        if (accepted.role() != TrustedReleaseEvidence.Role.SYNCHRONOUS_GENERATED_WRITE) {
+            throw new IllegalArgumentException("Expected independent synchronous generated-write acceptance");
+        }
+        var formats = accepted.cohorts().stream().map(ConnectorFormat::fromFormatName)
+                .collect(java.util.stream.Collectors.toUnmodifiableSet());
+        return SynchronousGeneratedWritePolicy.forQualifiedRelease(
+                verified.observedArtifacts().coordinatorSha256(), accepted.artifacts().coordinatorSha256(),
+                accepted.acceptanceSha256(), accepted.artifacts().inventorySha256(), formats);
     }
 
     /** Explicit trusted embedding is exclusive of a configured named deployment. */
