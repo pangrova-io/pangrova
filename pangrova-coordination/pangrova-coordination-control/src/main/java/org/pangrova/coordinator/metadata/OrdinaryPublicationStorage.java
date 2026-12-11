@@ -151,12 +151,20 @@ public final class OrdinaryPublicationStorage {
             org.pangrova.connector.api.metadata.SourceCatalogDeployment deployment) {
         var reservation = publication.reservation();
         var base = reservation.base();
+        return exactManagedLocation(catalog, deployment, base.key().tenant(), base.datasetUri(),
+                reservation.exactRevisionScopeSha256(), secrets);
+    }
+
+    /** Resolve an already admitted original exact metadata route for the same provider authority. */
+    static ObjectLocation exactManagedLocation(CatalogDescriptor catalog,
+            org.pangrova.connector.api.metadata.SourceCatalogDeployment deployment, String tenant, String datasetUri,
+            String exactScope, SecretResolver secrets) {
         if (!catalog.name().equals(deployment.catalog()) || !catalog.incarnationId().equals(deployment.incarnation())
                 || catalog.revision() != deployment.revision()) {
             throw new IllegalArgumentException("Ordinary final metadata differs from its original Catalog");
         }
         Map<String, String> properties = catalog.properties();
-        var provider = StorageObjectScope.requireRemoteProvider(base.datasetUri());
+        var provider = StorageObjectScope.requireRemoteProvider(datasetUri);
         String scheme = provider.name().toLowerCase(java.util.Locale.ROOT);
         String prefix = "native.storage." + scheme + ".";
         Map<String, String> options;
@@ -166,23 +174,22 @@ public final class OrdinaryPublicationStorage {
         } else {
             options = CatalogStorageRoutingContract.ordinaryOssWriteOptions(properties);
         }
-        StorageObjectScope.object(scheme, properties.get("warehouse"), base.datasetUri());
-        String tenant = base.key().tenant();
+        StorageObjectScope.object(scheme, properties.get("warehouse"), datasetUri);
         var credentials = new HashMap<String, String>();
-        credentials.put("access-key-id", secret(properties, prefix + "access-key", tenant));
-        credentials.put("secret-access-key", secret(properties, prefix + "secret-key", tenant));
+        credentials.put("access-key-id", secret(secrets, properties, prefix + "access-key", tenant));
+        credentials.put("secret-access-key", secret(secrets, properties, prefix + "secret-key", tenant));
         String token = properties.getOrDefault(prefix + "security-token", "");
         if (!token.isEmpty()) credentials.put("session-token", SecretTemplates.resolve(secrets, token, tenant));
         var location = ObjectLocation.forRoot(AcceptedSourceSnapshot.REVISION_PROFILE, provider,
-                base.datasetUri(), properties.get(prefix + "endpoint"), properties.get(prefix + "region"),
+                datasetUri, properties.get(prefix + "endpoint"), properties.get(prefix + "region"),
                 credentials, options);
-        if (!reservation.exactRevisionScopeSha256().equals(location.revisionScopeSha256())) {
+        if (!exactScope.equals(location.revisionScopeSha256())) {
             throw new IllegalArgumentException("Ordinary final metadata differs from its original exact provider");
         }
         return location;
     }
 
-    private String secret(Map<String, String> properties, String key, String tenant) {
+    private static String secret(SecretResolver secrets, Map<String, String> properties, String key, String tenant) {
         String value = SecretTemplates.resolve(secrets, properties.get(key), tenant);
         if (value == null || value.isBlank()) {
             throw new IllegalArgumentException("Original ordinary write requires configured storage credentials");

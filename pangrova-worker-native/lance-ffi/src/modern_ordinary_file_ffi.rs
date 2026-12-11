@@ -19,6 +19,7 @@ use tokio::runtime::Runtime;
 use crate::{
     canonical::pangrova::protocol::v2::{checksum, exact_object_revision_ref::Provider,
         ExactObjectRevisionRef, LanceWriteBinding, LanceWriteOperation},
+    managed_reference::ordinary_provider,
     modern_read_ffi::{ffi, runtime},
     modern_staged_writer::{ModernStagedWriter, StagedFileFacts},
     physical_stage::FileStage,
@@ -210,22 +211,6 @@ impl LanceCOrdinaryFileStage {
         }
         Ok(())
     }
-}
-
-// Original ordinary stages accept only the exact normalized S3 or OSS dataset provider.
-pub(crate) fn ordinary_provider(uri: &str) -> Result<Provider> {
-    let url = url::Url::parse(uri).map_err(|_| "Invalid original ordinary Dataset root")?;
-    let provider = match url.scheme() {
-        "s3" => Provider::S3,
-        "oss" => Provider::Oss,
-        _ => return Err("Original ordinary Dataset requires its exact remote provider".into()),
-    };
-    if url.host_str().is_none() || url.port().is_some() || !url.username().is_empty()
-        || url.password().is_some() || url.query().is_some() || url.fragment().is_some()
-        || uri.ends_with('/') || url.path().trim_start_matches('/').is_empty() {
-        return Err("Invalid original ordinary Dataset root".into());
-    }
-    Ok(provider)
 }
 
 #[no_mangle]

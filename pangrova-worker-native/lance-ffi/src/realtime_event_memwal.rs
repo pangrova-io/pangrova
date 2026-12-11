@@ -19,6 +19,7 @@ use lance::{
 };
 use lance_core::{datatypes::LANCE_UNENFORCED_PRIMARY_KEY, Error, Result};
 use lance_io::object_store::{ObjectStore as LanceStore, ObjectStoreRegistry};
+use lance_table::system_index::mem_wal::ShardManifest;
 use object_store::path::Path;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -404,6 +405,27 @@ struct Observation {
     found: HashSet<String>,
 }
 
+/// Explicit original shard version/epoch. The official version is immutable
+/// only while its original lifecycle holds it; missing history is a failure,
+/// never a request to resolve a newer shard or scan the directory.
+async fn reopen_original_shard(store: &ShardManifestStore, shard: Uuid, version: u64, epoch: u64)
+        -> Result<(ShardManifest, ShardSnapshot)> {
+    if version == 0 || epoch == 0 {
+        return Err(invalid("Realtime historical observation requires an exact joined shard version"));
+    }
+    let manifest = store.read_version(version).await?;
+    if manifest.shard_id != shard || manifest.version != version
+        || manifest.writer_epoch != epoch || manifest.shard_spec_id != 0 {
+        return Err(invalid("Official shard manifest differs from its original retained version"));
+    }
+    let snapshot = manifest.sstables.iter().fold(
+        ShardSnapshot::new(shard).with_spec_id(manifest.shard_spec_id)
+            .with_current_generation(manifest.current_generation),
+        |snapshot, sstable| snapshot.with_sstable(sstable.generation, sstable.path.clone()),
+    );
+    Ok((manifest, snapshot))
+}
+
 struct EventLookup<'a> {
     original: &'a Dataset,
     base_path: &'a Path,
@@ -430,16 +452,12 @@ impl EventLookup<'_> {
         }
         let store = ShardManifestStore::new(reader.object_store(None).await?,
             base_path, dir_id, shard, 16);
-        let manifest = store.refresh_latest().await?
+        let head = store.refresh_latest().await?
             .ok_or_else(|| invalid("Official MemWAL shard manifest is absent"))?;
-        if manifest.shard_id != shard || manifest.writer_epoch != epoch || manifest.shard_spec_id != 0 {
-            return Err(invalid("MemWAL shard no longer belongs to the original publication"));
+        let (manifest, snapshot) = reopen_original_shard(&store, shard, head.version, epoch).await?;
+        if head != manifest {
+            return Err(invalid("Realtime independent observation differs from its selected shard version"));
         }
-        let snapshot = manifest.sstables.iter().fold(
-            ShardSnapshot::new(shard).with_spec_id(manifest.shard_spec_id)
-                .with_current_generation(manifest.current_generation),
-            |snapshot, sstable| snapshot.with_sstable(sstable.generation, sstable.path.clone()),
-        );
         let expected_schema = expected.schema();
         let columns = expected_schema.fields().iter()
             .map(|field| field.name().as_str()).collect::<Vec<_>>();
@@ -598,6 +616,31 @@ mod tests {
             assert_eq!((replay.matched_rows, replay.inserted_rows), (2, 0));
             assert!(replay.writer_epoch > first.writer_epoch);
             assert_eq!(replay.base_version, first.base_version);
+            // The next genuine writer advanced the official shard epoch.
+            // Historical reads must still resolve the first exact manifest,
+            // never the new head or the freshest directory contents.
+            let reader = Arc::new(Dataset::open(&uri).await.unwrap());
+            let details = reader.mem_wal_index_details().await.unwrap().unwrap();
+            let store = ShardManifestStore::new(reader.object_store(None).await.unwrap(),
+                &root, &details.dir_id, shard, 16);
+            let current = store.refresh_latest().await.unwrap().unwrap();
+            assert!(current.version > first.shard_version);
+            let (original, selected) = reopen_original_shard(&store, shard,
+                first.shard_version, first.writer_epoch).await.unwrap();
+            assert_eq!(original.version, first.shard_version);
+            assert_eq!(original.writer_epoch, first.writer_epoch);
+            let scanner = LsmScanner::new(reader, vec![selected], vec![EVENT_KEY.to_owned()])
+                .with_mem_wal_dir_id(details.dir_id.as_str()).project(&[EVENT_KEY]).unwrap();
+            let mut stream = scanner.try_into_stream().await.unwrap();
+            let mut observed = HashSet::new();
+            while let Some(batch) = stream.try_next().await.unwrap() {
+                let values = column::<StringArray>(&batch, EVENT_KEY).unwrap();
+                for value in values.iter() {
+                    observed.insert(value.unwrap().to_owned());
+                }
+            }
+            assert_eq!(observed, ids.into_iter().map(str::to_owned).collect::<HashSet<_>>());
+            drop(stream);
             std::fs::remove_dir_all(directory).unwrap();
         });
     }

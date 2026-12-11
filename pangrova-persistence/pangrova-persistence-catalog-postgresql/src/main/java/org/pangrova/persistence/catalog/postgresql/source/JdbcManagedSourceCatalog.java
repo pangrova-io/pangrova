@@ -2219,17 +2219,15 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             var target = JdbcSourceMutationIntents.eventTarget(
                     connection, proof.executionId(), proof.fingerprint(), reference);
             requireStableIncarnation(head(connection, target.key(), true), target);
-            JdbcSourceNamespace.requireCurrent(connection, deployment, reference.datasetUri());
-            JdbcSourceNamespace.requireCurrentScope(connection, deployment, reference.datasetUri(),
-                    reference.exactRevisionScopeSha256());
-            var source = byFingerprint(connection, target, reference.membershipId()).orElseThrow();
+            JdbcRealtimeEventAcceptedSource.require(connection, deployment, reference);
+            var source = byRealtimeFingerprint(connection, target, reference.membershipId()).orElseThrow();
             if (!sameReference(source.reference(), reference)) {
                 throw new IllegalStateException("Realtime command differs from original accepted source");
             }
             var intent = new SourceRealtimeEventInitializationIntent(proof.executionId(), source, target);
             var original = reopenRealtimeInitialization(connection, intent, owner).orElseThrow().issued();
             proof.requirePreparation(original);
-            requireCurrentMutationBase(connection, source);
+            requireCurrentRealtimeBase(connection, source);
             var reservation = original.reservation();
             requireScopedReservation(connection, reservation);
             if (!"PREPARING".equals(requireReservation(connection, reservation, false))) {
@@ -2256,6 +2254,31 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         });
     }
 
+    @Override public SourceSnapshot reopenRealtimeInitializationSource(SourceTableState selector, String executionId,
+            String principal, byte[] authorizationScope) {
+        var owner = currentOwner.apply(executionId);
+        return transaction(connection -> {
+            AuthorizationTransactionGate.lockPublication(connection);
+            requireExecutionOwner(connection, owner);
+            guard.requireSchemaMutationAuthority(connection, principal, selector.key(), authorizationScope);
+            guard.requireCatalog(connection, selector.key().tenant());
+            var current = head(connection, selector.key(), true);
+            requireStableIncarnation(current, selector);
+            if (selector.version() > current.version()) {
+                throw new IllegalStateException("Original realtime source version is not visible");
+            }
+            var retained = retainedSnapshot(connection, selector);
+            requireStableIncarnation(retained.table(), selector);
+            if (retained.table().revision() != selector.revision()
+                    || !Arrays.equals(retained.table().payload(), selector.payload())) {
+                throw new IllegalStateException("Original realtime source differs from its selected definition");
+            }
+            JdbcRealtimeEventAcceptedSource.require(connection, deployment, retained.reference());
+            requireExecutionOwner(connection, owner);
+            return retained;
+        });
+    }
+
     @Override public void requireAcceptedRealtimeInitialization(AcceptedSourceSnapshot reference, String executionId,
             String principal, byte[] authorizationScope) {
         if (!deployment.equals(reference.deployment()) || reference.version() != 2) {
@@ -2266,35 +2289,11 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             AuthorizationTransactionGate.lockPublication(connection);
             requireExecutionOwner(connection, owner);
             guard.requireCatalog(connection, reference.tenant());
-            try (var query = connection.prepareStatement("""
-                    SELECT i.schema_name,i.table_name
-                    FROM managed_source_publications p
-                    JOIN managed_source_mutation_preparations m USING(fingerprint)
-                    JOIN managed_source_mutation_intents i ON i.execution_id=m.execution_id
-                    JOIN managed_source_exact_closure_seals s USING(fingerprint)
-                    JOIN managed_source_prepare_invocations observed
-                      ON observed.invocation_id=m.index_observation_invocation_id
-                    WHERE p.fingerprint=? AND p.state='ACCEPTED' AND p.base_version=1 AND p.published_version=2
-                      AND p.row_count=0 AND s.data_count=0 AND i.operation='INITIALIZE_REALTIME_EVENT'
-                      AND m.index_observation_response IS NOT NULL AND s.response_sha256=m.response_sha256
-                      AND s.candidate_observation_sha256=sha256(m.index_observation_response)
-                      AND observed.state='DRAINED' AND observed.response_sha256=s.candidate_observation_sha256
-                      AND observed.fingerprint=p.fingerprint
-                    FOR SHARE OF p,m,i,s,observed
-                    """)) {
-                query.setString(1, reference.membershipId());
-                try (var row = query.executeQuery()) {
-                    if (!row.next()) throw new IllegalStateException("No original accepted MemWAL initialization");
-                    var key = new SourceTableKey(reference.tenant(), new SchemaTableName(
-                            row.getString("schema_name"), row.getString("table_name")));
-                    guard.requireSchemaMutationAuthority(connection, principal, key, authorizationScope);
-                    var current = head(connection, key, true);
-                    if (!sameReference(exactSnapshot(connection, current).reference(), reference)
-                            || JdbcSourceExactClosures.accepted(connection, reference)
-                                    .orElseThrow().dataObjects() != 0) {
-                        throw new IllegalStateException("Realtime verification differs from original initialized v2");
-                    }
-                }
+            var key = JdbcRealtimeEventAcceptedSource.requireInitialized(connection, deployment, reference);
+            guard.requireSchemaMutationAuthority(connection, principal, key, authorizationScope);
+            var current = head(connection, key, true);
+            if (!sameReference(retainedSnapshot(connection, current).reference(), reference)) {
+                throw new IllegalStateException("Realtime verification differs from original initialized v2");
             }
             requireExecutionOwner(connection, owner);
             return null;
@@ -2303,8 +2302,8 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
 
     @Override public ExactReceipt realtimeOriginalTransaction(SourceRealtimeEventInitializationIntent intent) {
         var expected = currentOwner.apply(intent.executionId());
-        return sourceMutationTransaction(intent.executionId(), intent.base(), expected, connection -> {
-            requireCurrentMutationBase(connection, intent.base());
+        return realtimeMutationTransaction(intent.executionId(), intent.base(), expected, connection -> {
+            requireCurrentRealtimeBase(connection, intent.base());
             return JdbcLanceOrdinaryFinalSlots.sealedTransaction(connection, intent.base().reference());
         });
     }
@@ -2313,7 +2312,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             Request request, String endpoint, byte[] authorizationScope) {
         request.requireEvent(intent);
         var expected = currentOwner.apply(intent.executionId());
-        return sourceMutationTransaction(intent.executionId(), intent.base(), expected, connection -> {
+        return realtimeMutationTransaction(intent.executionId(), intent.base(), expected, connection -> {
             var previous = reopenRealtimeInitialization(connection, intent, expected);
             if (previous.isPresent()) {
                 var stored = previous.orElseThrow();
@@ -2326,7 +2325,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             requireMutationLease(request, expected);
             guard.requireSchemaMutationAuthority(connection, request.principal(),
                     intent.base().table().key(), authorizationScope);
-            requireCurrentMutationBase(connection, intent.base());
+            requireCurrentRealtimeBase(connection, intent.base());
             requireOriginalMutationSource(connection, intent.base(), request);
             request.requireOriginalEventTransaction(JdbcLanceOrdinaryFinalSlots.sealedTransaction(
                     connection, intent.base().reference()), intent);
@@ -2343,7 +2342,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
 
     @Override public Optional<Issuance> reopenRealtimeInitialization(SourceRealtimeEventInitializationIntent intent) {
         var expected = currentOwner.apply(intent.executionId());
-        return sourceMutationTransaction(intent.executionId(), intent.base(), expected, connection ->
+        return realtimeMutationTransaction(intent.executionId(), intent.base(), expected, connection ->
                 reopenRealtimeInitialization(connection, intent, expected)
                         .map(JdbcSourceMutationPreparations.Stored::issued));
     }
@@ -2377,7 +2376,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             Issuance issued, Response result) {
         issued.request().requireResponse(result);
         var expected = currentOwner.apply(intent.executionId());
-        return sourceMutationTransaction(intent.executionId(), intent.base(), expected, connection -> {
+        return realtimeMutationTransaction(intent.executionId(), intent.base(), expected, connection -> {
             var original = requireOriginalRealtimeInitialization(connection, intent, expected, issued);
             if (original.joined().isPresent()) {
                 if (!original.joined().orElseThrow().same(result)) {
@@ -2385,7 +2384,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                 }
                 return original;
             }
-            requireCurrentMutationBase(connection, intent.base());
+            requireCurrentRealtimeBase(connection, intent.base());
             JdbcSourceMutationPreparations.join(connection, original, result);
             return original.joined(result);
         });
@@ -2433,7 +2432,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     private <T> T realtimeOutputTransaction(SourceRealtimeEventInitializationIntent intent,
             Issuance issued, SourceMutationOutput output, SqlOperation<T> operation) {
         var expected = currentOwner.apply(intent.executionId());
-        return sourceMutationTransaction(intent.executionId(), intent.base(), expected, connection -> {
+        return realtimeMutationTransaction(intent.executionId(), intent.base(), expected, connection -> {
             var original = requireOriginalRealtimeInitialization(connection, intent, expected, issued);
             if (!original.frozenEventOutput(output.kind()).output().equals(output)) {
                 throw new IllegalArgumentException("Realtime output differs from the durable original candidate");
@@ -2447,7 +2446,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             RealtimeEventInitializationEvidence.Verified outputs,
             RealtimeEventInitializationEvidence.Observation observation, String endpoint) {
         var expected = currentOwner.apply(intent.executionId());
-        return sourceMutationTransaction(intent.executionId(), intent.base(), expected, connection -> {
+        return realtimeMutationTransaction(intent.executionId(), intent.base(), expected, connection -> {
             var original = requireOriginalRealtimeInitialization(connection, intent, expected, issued);
             observation.requireOriginal(original);
             if (!observation.outputs().equals(outputs)) {
@@ -2457,7 +2456,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             requireRealtimeOutputs(connection, original, outputs);
             var previous = JdbcSourceMutationPreparations.readEventObservation(connection, original, outputs);
             if (previous.isPresent()) return previous.orElseThrow();
-            requireCurrentMutationBase(connection, intent.base());
+            requireCurrentRealtimeBase(connection, intent.base());
             if (observation.fencingToken() != expected.fencingToken()
                     || !observation.ownerId().equals(expected.ownerId())
                     || !observation.ownerIncarnation().equals(expected.ownerIncarnation())
@@ -2491,7 +2490,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             SourceRealtimeEventInitializationAuthority.ObservationIssued observation,
             RealtimeEventInitializationEvidence.Observed response) {
         var expected = currentOwner.apply(intent.executionId());
-        return sourceMutationTransaction(intent.executionId(), intent.base(), expected, connection -> {
+        return realtimeMutationTransaction(intent.executionId(), intent.base(), expected, connection -> {
             var original = requireOriginalRealtimeInitialization(connection, intent, expected, issued);
             var retained = requireRealtimeObservation(connection, original, observation);
             response.requireOriginal(retained.request());
@@ -2501,7 +2500,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                 }
                 return retained;
             }
-            requireCurrentMutationBase(connection, intent.base());
+            requireCurrentRealtimeBase(connection, intent.base());
             JdbcSourceMutationPreparations.joinEventObservation(connection, original, retained, response);
             return retained.joined(response);
         });
@@ -2524,7 +2523,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     @Override public SourceSnapshot adoptRealtimeInitialization(SourceRealtimeEventInitializationIntent intent,
             Issuance issued, SourceRealtimeEventInitializationAuthority.ObservationIssued observation) {
         var expected = currentOwner.apply(intent.executionId());
-        return sourceMutationTransaction(intent.executionId(), intent.base(), expected, connection -> {
+        return realtimeMutationTransaction(intent.executionId(), intent.base(), expected, connection -> {
             var original = requireOriginalRealtimeInitialization(connection, intent, expected, issued);
             var retained = requireRealtimeObservation(connection, original, observation);
             retained.joined().orElseThrow().requireOriginal(retained.request());
@@ -2537,7 +2536,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                     result.manifestDigest(), next.schemaSha256(), outputs.manifest().revision().sizeBytes(),
                     intent.base().reference().namingScheme(), reservation.fingerprint(), deployment.revision(),
                     reservation.exactRevisionScopeSha256());
-            var accepted = byFingerprint(connection, reservation.base(), reservation.fingerprint());
+            var accepted = byRealtimeFingerprint(connection, reservation.base(), reservation.fingerprint());
             if (accepted.isPresent()) {
                 if (!sameReference(accepted.orElseThrow().reference(), reference)
                         || accepted.orElseThrow().table().rows() != 0
@@ -2547,7 +2546,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                 }
                 return accepted.orElseThrow();
             }
-            requireCurrentMutationBase(connection, intent.base());
+            requireCurrentRealtimeBase(connection, intent.base());
             var prepared = registerMutationOutputs(connection, reservation, reference, 0, outputs.manifest(),
                     outputs.transaction(), result.transactionRelativePath());
             JdbcSourceMutationPreparations.retainTransaction(connection, original,
@@ -2559,6 +2558,36 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         });
     }
 
+    private void requireCurrentRealtimeBase(Connection connection, SourceSnapshot selected) throws SQLException {
+        var base = selected.table();
+        requireBase(head(connection, base.key(), true), base);
+        var original = retainedSnapshot(connection, base);
+        if (!sameReference(original.reference(), selected.reference()) || base.version() != 1) {
+            throw new IllegalStateException("Realtime mutation requires its original accepted empty v1");
+        }
+        JdbcRealtimeEventAcceptedSource.require(connection, deployment, original.reference());
+    }
+
+    private Optional<SourceSnapshot> byRealtimeFingerprint(Connection connection, SourceTableState base,
+            String fingerprint) throws SQLException {
+        var snapshot = retainedFingerprint(connection, base, fingerprint);
+        if (snapshot.isPresent()) {
+            JdbcRealtimeEventAcceptedSource.require(connection, deployment, snapshot.orElseThrow().reference());
+        }
+        return snapshot;
+    }
+
+    private <T> T realtimeMutationTransaction(String executionId, SourceSnapshot selected, ExecutionAnchor expected,
+            SqlOperation<T> operation) {
+        return sourceMutationTransaction(executionId, selected, expected, operation, connection -> {
+            if (selected.reference().version() != 1) {
+                throw new IllegalStateException("Realtime initialization requires its original empty CREATE");
+            }
+            JdbcRealtimeEventAcceptedSource.require(connection, deployment, selected.reference());
+            return null;
+        });
+    }
+
     private <T> T schemaMutationTransaction(SourceSchemaEvolutionIntent intent, ExecutionAnchor expected,
             SqlOperation<T> operation) {
         return sourceMutationTransaction(intent.executionId(), intent.base(), expected, operation);
@@ -2566,6 +2595,17 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
 
     private <T> T sourceMutationTransaction(String executionId, SourceSnapshot selected, ExecutionAnchor expected,
             SqlOperation<T> operation) {
+        return sourceMutationTransaction(executionId, selected, expected, operation, connection -> {
+            var base = selected.table();
+            JdbcSourceNamespace.requireCurrent(connection, deployment, base.datasetUri());
+            JdbcSourceNamespace.requireCurrentScope(connection, deployment, base.datasetUri(),
+                    selected.reference().exactRevisionScopeSha256());
+            return null;
+        });
+    }
+
+    private <T> T sourceMutationTransaction(String executionId, SourceSnapshot selected, ExecutionAnchor expected,
+            SqlOperation<T> operation, SqlOperation<Void> requireSource) {
         if (!executionId.equals(expected.executionId())
                 || !deployment.equals(selected.reference().deployment())) {
             throw new IllegalArgumentException("Source mutation belongs to another owner or deployment");
@@ -2576,9 +2616,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             var base = selected.table();
             guard.requireCatalog(connection, base.key().tenant());
             requireStableIncarnation(head(connection, base.key(), true), base);
-            JdbcSourceNamespace.requireCurrent(connection, deployment, base.datasetUri());
-            JdbcSourceNamespace.requireCurrentScope(connection, deployment, base.datasetUri(),
-                    selected.reference().exactRevisionScopeSha256());
+            requireSource.execute(connection);
             T result = operation.execute(connection);
             requireExecutionOwner(connection, expected);
             return result;
@@ -3794,6 +3832,16 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
 
     private SourceSnapshot exactSnapshot(Connection connection, SourceTableState selector, boolean originalOrdinary)
             throws SQLException {
+        var snapshot = retainedSnapshot(connection, selector);
+        if (originalOrdinary) {
+            requireExactClosureRead(connection, snapshot.reference());
+        } else {
+            requireSnapshotScope(connection, snapshot);
+        }
+        return snapshot;
+    }
+
+    private SourceSnapshot retainedSnapshot(Connection connection, SourceTableState selector) throws SQLException {
         try (var statement = connection.prepareStatement("SELECT * FROM managed_source_publications WHERE "
             + "catalog_name=? AND catalog_incarnation=? AND tenant_id=? AND table_id=? "
             + "AND published_version=? AND state='ACCEPTED'")) {
@@ -3802,13 +3850,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             statement.setLong(5, selector.version());
             try (var result = statement.executeQuery()) {
                 if (!result.next()) throw new IllegalStateException("Exact accepted source membership is absent");
-                var snapshot = mapSnapshot(result);
-                if (originalOrdinary) {
-                    requireExactClosureRead(connection, snapshot.reference());
-                } else {
-                    requireSnapshotScope(connection, snapshot);
-                }
-                return snapshot;
+                return mapSnapshot(result);
             }
         }
     }
@@ -3820,6 +3862,25 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
 
     private Optional<SourceSnapshot> byFingerprint(Connection connection, SourceTableState base, String fingerprint,
             boolean originalOrdinaryWrite) throws SQLException {
+        var snapshot = retainedFingerprint(connection, base, fingerprint);
+        if (snapshot.isPresent()) {
+            if (originalOrdinaryWrite) {
+                JdbcLanceOrdinaryFinalSlots.requireSealed(connection, snapshot.orElseThrow().reference());
+                var current = JdbcSourceNamespace.projectOrdinaryWriteLocation(connection, deployment,
+                        base.key().tenant(), base.datasetUri());
+                if (!snapshot.orElseThrow().reference().exactRevisionScopeSha256()
+                        .equals(current.revisionScopeSha256())) {
+                    throw new IllegalStateException("Original accepted ordinary source route differs");
+                }
+            } else {
+                requireSnapshotScope(connection, snapshot.orElseThrow());
+            }
+        }
+        return snapshot;
+    }
+
+    private Optional<SourceSnapshot> retainedFingerprint(Connection connection, SourceTableState base,
+            String fingerprint) throws SQLException {
         try (var statement = connection.prepareStatement("SELECT * FROM managed_source_publications WHERE "
             + "fingerprint=? AND catalog_name=? AND catalog_incarnation=? AND tenant_id=? AND table_id=? "
             + "AND state='ACCEPTED'")) {
@@ -3830,18 +3891,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             statement.setString(5, base.tableId());
             try (var result = statement.executeQuery()) {
                 if (!result.next()) return Optional.empty();
-                var snapshot = mapSnapshot(result);
-                if (originalOrdinaryWrite) {
-                    JdbcLanceOrdinaryFinalSlots.requireSealed(connection, snapshot.reference());
-                    var current = JdbcSourceNamespace.projectOrdinaryWriteLocation(connection, deployment,
-                            base.key().tenant(), base.datasetUri());
-                    if (!snapshot.reference().exactRevisionScopeSha256().equals(current.revisionScopeSha256())) {
-                        throw new IllegalStateException("Original accepted ordinary source route differs");
-                    }
-                } else {
-                    requireSnapshotScope(connection, snapshot);
-                }
-                return Optional.of(snapshot);
+                return Optional.of(mapSnapshot(result));
             }
         }
     }

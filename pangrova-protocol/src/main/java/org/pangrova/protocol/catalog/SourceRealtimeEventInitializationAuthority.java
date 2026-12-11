@@ -5,6 +5,7 @@ import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.connector.api.metadata.SourceRealtimeEventInitializationIntent;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
+import org.pangrova.connector.api.metadata.SourceTableState;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.RealtimeEventInitializationEvidence.Observation;
 import org.pangrova.protocol.catalog.RealtimeEventInitializationEvidence.Observed;
@@ -23,6 +24,10 @@ public interface SourceRealtimeEventInitializationAuthority {
 
     /** An accepted v2 must still have its original independently reopened, exact immutable receipt. */
     void requireAcceptedRealtimeInitialization(AcceptedSourceSnapshot reference, String executionId,
+            String principal, byte[] authorizationScope);
+
+    /** Reopen only the original empty CREATE or independently adopted initialized event table. */
+    SourceSnapshot reopenRealtimeInitializationSource(SourceTableState selector, String executionId,
             String principal, byte[] authorizationScope);
 
     /** Actual independently retained transaction of the same accepted empty v1. */

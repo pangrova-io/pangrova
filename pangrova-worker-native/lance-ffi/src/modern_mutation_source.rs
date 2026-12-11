@@ -44,7 +44,7 @@ pub(crate) struct AcceptedMutationSource {
     pub(crate) candidate_budget: u64,
 }
 
-fn validate_intent(intent: &LanceMutationIntent) -> Result<Uuid, String> {
+pub(crate) fn validate_intent(intent: &LanceMutationIntent) -> Result<Uuid, String> {
     let uuid = Uuid::parse_str(&intent.transaction_uuid)
         .map_err(|_| "Mutation requires its canonical caller-owned UUID")?;
     if uuid.is_nil() || uuid.hyphenated().to_string() != intent.transaction_uuid

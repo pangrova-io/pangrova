@@ -6,12 +6,54 @@ use crate::canonical::pangrova::protocol::v2::{checksum::Algorithm, AcceptedSour
 pub(crate) const MAX_MANIFEST_BYTES: usize = 256 * 1024 * 1024;
 
 pub(crate) fn validate(reference: &AcceptedSourceSnapshotRef, uri: &str, version: u64) -> Result<(), String> {
+    validate_membership(reference, uri, version, reference.dataset_uri.starts_with("s3://"))
+}
+
+// Original ordinary stages accept only the exact normalized S3 or OSS dataset provider.
+#[cfg(feature = "official-candidate")]
+pub(crate) fn ordinary_provider(uri: &str)
+        -> Result<crate::canonical::pangrova::protocol::v2::exact_object_revision_ref::Provider, String> {
+    use crate::canonical::pangrova::protocol::v2::exact_object_revision_ref::Provider;
+    let url = url::Url::parse(uri).map_err(|_| "Invalid original ordinary Dataset root")?;
+    let provider = match url.scheme() {
+        "s3" => Provider::S3,
+        "oss" => Provider::Oss,
+        _ => return Err("Original ordinary Dataset requires its exact remote provider".into()),
+    };
+    if url.host_str().is_none() || url.port().is_some() || !url.username().is_empty()
+        || url.password().is_some() || url.query().is_some() || url.fragment().is_some()
+        || uri.ends_with('/') || url.path().trim_start_matches('/').is_empty() {
+        return Err("Invalid original ordinary Dataset root".into());
+    }
+    Ok(provider)
+}
+
+// The original Native ordinary exact provider owner is independent of the
+// selected retained S3 reader. Preserve the latter's admission above.
+#[cfg(feature = "official-candidate")]
+pub(crate) fn validate_joined_ordinary(reference: &AcceptedSourceSnapshotRef, uri: &str, version: u64,
+        provider: crate::canonical::pangrova::protocol::v2::exact_object_revision_ref::Provider)
+        -> Result<(), String> {
+    use crate::canonical::pangrova::protocol::v2::exact_object_revision_ref::Provider;
+    let matches_provider = match provider {
+        Provider::S3 => uri.starts_with("s3://"),
+        Provider::Oss => uri.starts_with("oss://"),
+        _ => false,
+    };
+    if !matches_provider || reference.exact_revision_scope_sha256.len() != 32 {
+        return Err("Original joined metadata requires immutable scope".into());
+    }
+    validate_membership(reference, uri, version, true)
+}
+
+fn validate_membership(reference: &AcceptedSourceSnapshotRef, uri: &str, version: u64,
+        provider_allowed: bool) -> Result<(), String> {
     if reference.dataset_uri != uri || reference.version != version || version == 0
         || reference.table_id.is_empty() || reference.table_generation == 0 || reference.tenant_id.is_empty()
         || reference.catalog.is_none() || reference.accepted_origin_catalog_revision == 0
         || reference.catalog.as_ref().is_some_and(|catalog| reference.accepted_origin_catalog_revision > catalog.catalog_revision)
         || (!reference.exact_revision_scope_sha256.is_empty()
-            && (!reference.dataset_uri.starts_with("s3://") || reference.exact_revision_scope_sha256.len() != 32))
+            && (!provider_allowed || reference.exact_revision_scope_sha256.len() != 32))
         || reference.size_bytes == 0 || reference.size_bytes > MAX_MANIFEST_BYTES as u64
         || !matches!(reference.naming_scheme.as_str(), "V1" | "V2")
         || reference.membership_id.len() != 64
@@ -104,6 +146,41 @@ pub(crate) fn original_managed_object(
     }
     Ok(OriginalManagedObject { path, version: revision.version_id.clone(), bytes,
         sha256: exact_digest32(receipt.content_sha256.as_ref())? })
+}
+
+#[cfg(feature = "official-candidate")]
+pub(crate) struct OriginalOrdinaryObject {
+    pub(crate) path: object_store::path::Path,
+    pub(crate) version: String,
+    pub(crate) size: u64,
+    pub(crate) digest: [u8; 32],
+}
+
+// The original physical receipt vocabulary is shared by the Native joined
+// metadata producer. Its governing owner remains a separate caller contract.
+#[cfg(feature = "official-candidate")]
+pub(crate) fn original_ordinary_object(root: &object_store::path::Path, scope: &[u8],
+        provider: crate::canonical::pangrova::protocol::v2::exact_object_revision_ref::Provider,
+        receipt: &crate::canonical::pangrova::protocol::v2::LanceReadObjectReceipt)
+        -> Result<OriginalOrdinaryObject, String> {
+    let path = receipt.relative_path.as_str();
+    if path.is_empty() || path.len() > 2048
+        || path.split('/').any(|part| part.is_empty() || part == "." || part == "..")
+        || !path.bytes().all(|byte| byte.is_ascii_alphanumeric()
+            || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'=')) {
+        return Err("Original receipt requires a canonical object key".into());
+    }
+    let relative = object_store::path::Path::parse(path).map_err(|error| error.to_string())?;
+    let path = object_store::path::Path::from_iter(root.parts().chain(relative.parts()));
+    let revision = receipt.revision.as_ref().ok_or("Missing original immutable object revision")?;
+    let size = revision.size_bytes.ok_or("Missing original immutable byte extent")?;
+    if revision.provider != provider as i32 || revision.scope_sha256 != scope
+        || revision.object_key != path.as_ref() || size == 0
+        || !crate::source_version_ffi::valid_version(&revision.version_id) {
+        return Err("Original ordinary receipt differs from its exact managed source route".into());
+    }
+    Ok(OriginalOrdinaryObject { path, version: revision.version_id.clone(), size,
+        digest: exact_digest32(receipt.content_sha256.as_ref())? })
 }
 
 #[cfg(feature = "official-candidate")]

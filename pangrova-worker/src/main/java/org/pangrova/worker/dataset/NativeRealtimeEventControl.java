@@ -89,7 +89,7 @@ public final class NativeRealtimeEventControl implements AutoCloseable {
                     request.getTargetWorkerId(), request.getTargetWorker(), request.getDeadlineEpochMs());
             authority.requireOriginal(command, request.getDeadlineEpochMs());
             var base = request.getSource().getAcceptedSnapshot();
-            try (var lease = lease(base, request.getSecurity())) {
+            try (var lease = catalogs.leaseConfirmedRealtimeInitialization(base, request.getSecurity())) {
                 lease.requireDatasetLocation(
                         base.getDatasetUri() + "/" + request.getBaseTransaction().getRelativePath());
                 long granted = allocation.reserve(Math.multiplyExact(request.getStageBytes(), 2L));
@@ -116,7 +116,7 @@ public final class NativeRealtimeEventControl implements AutoCloseable {
                 request.getTargetWorkerId(), request.getTargetWorker(), request.getDeadlineEpochMs());
         authority.requireOriginal(command, request.getDeadlineEpochMs());
         var base = original.getSource().getAcceptedSnapshot();
-        try (var lease = lease(base, original.getSecurity())) {
+        try (var lease = catalogs.leaseConfirmedRealtimeInitialization(base, original.getSecurity())) {
             lease.requireDatasetLocation(base.getDatasetUri() + "/" + request.getCandidateManifest().getRelativePath());
             lease.requireDatasetLocation(
                     base.getDatasetUri() + "/" + request.getCandidateTransaction().getRelativePath());

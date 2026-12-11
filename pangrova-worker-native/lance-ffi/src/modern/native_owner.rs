@@ -153,6 +153,14 @@ pub(crate) unsafe fn take_joined_source(
     JoinedReadSource::new(task, owner, path, version, size)
 }
 
+#[cfg(feature = "official-candidate")]
+pub(crate) async fn open_original_ordinary(joined: &Arc<JoinedReadTask>, original: &crate::managed_reference::OriginalOrdinaryObject,
+        owner: &mut LanceCJoinedReadOwner) -> std::result::Result<crate::exact_object::ExactObject, String> {
+    let source = unsafe { take_joined_source(joined.clone(), owner.take_slot(), original.path.clone(),
+        original.version.clone(), original.size) }.map_err(|error| error.to_string())?;
+    crate::exact_object::ExactObject::from_joined(source, JOINED_RANGE_BYTES).await.map_err(|error| error.to_string())
+}
+
 #[async_trait]
 impl JoinedExactOwner for NativeCallbackOwner {
     async fn stat(&self) -> object_store::Result<JoinedObjectStat> {

@@ -96,6 +96,8 @@ import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
 import org.pangrova.connector.api.metadata.ExternalSourceRegistrationService;
 import org.pangrova.connector.api.metadata.SplitPlanningBudget;
 import org.pangrova.connector.api.exception.ConnectorException;
+import org.pangrova.common.file.StorageObjectScope;
+import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.connector.api.metadata.NativeWritePreparation;
 import org.pangrova.connector.api.metadata.PreparedSourcePublication;
@@ -413,16 +415,22 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     }
 
     @Override public boolean supportsRealtimeEventTableCreate() {
-        if (realtimeInitializer.filter(WorkerRealtimeEventInitializer::qualified).isEmpty()
-                || mutationStorage.isEmpty() || readReceiptAuthority.isEmpty()
+        if (realtimeInitializer.isEmpty() || mutationStorage.isEmpty() || readReceiptAuthority.isEmpty()
                 || !(sourceCatalog instanceof SourceRealtimeEventInitializationAuthority)) {
             return false;
         }
         try {
-            org.pangrova.protocol.catalog.CatalogStorageRoutingContract.requireS3Routing(catalog.properties());
-            return true;
+            var provider = StorageObjectScope.requireRemoteProvider(catalog.properties().get("warehouse"));
+            if (provider == StorageType.S3) {
+                org.pangrova.protocol.catalog.CatalogStorageRoutingContract.requireS3Routing(catalog.properties());
+            } else if (provider == StorageType.OSS) {
+                org.pangrova.protocol.catalog.CatalogStorageRoutingContract.ordinaryOssWriteOptions(
+                        catalog.properties());
+            } else {
+                return false;
+            }
+            return realtimeInitializer.orElseThrow().qualified(provider);
         } catch (IllegalArgumentException unavailableProvider) {
-            // Original OSS V4 event initialization is a separate still-unqualified provider cohort.
             return false;
         }
     }
@@ -443,7 +451,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             var authority = (SourceRealtimeEventInitializationAuthority) sourceCatalog;
             var initializer = realtimeInitializer.orElseThrow();
             var storage = mutationStorage.orElseThrow();
-            return storage.execute(catalog, intent.base().reference(), (accessor, location) ->
+            return storage.executeRealtime(catalog, intent.base().reference(), (accessor, location) ->
                     initializer.complete(intent, catalogBinding(), security(session), originalAuthorizationScope,
                             authority, readReceiptAuthority.orElseThrow(), accessor, location,
                             WorkerNativeDatasetControl::newMutationIdentity,
@@ -472,12 +480,17 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
 
     @Override
     public boolean realtimeEventsQualified() {
-        return realtimeEvents.filter(WorkerRealtimeEventPublisher::qualified).isPresent();
+        return realtimeEvents.filter(WorkerRealtimeEventPublisher::qualified).isPresent()
+                && StorageObjectScope.remoteProvider(catalog.properties().get("warehouse"))
+                    .filter(provider -> provider == StorageType.S3).isPresent();
     }
 
     @Override
     public String observeRealtimeEventStore(ConnectorSession session, AcceptedSourceSnapshot accepted,
             org.pangrova.connector.api.commit.WriteAuthorizationReceipt authorization) {
+        if (!realtimeEventsQualified()) {
+            throw new UnsupportedOperationException("Realtime event publisher provider is not qualified");
+        }
         return realtimeEvents.filter(WorkerRealtimeEventPublisher::qualified)
                 .orElseThrow(() -> new UnsupportedOperationException("Realtime event release is not qualified"))
                 .observe(catalogBinding(), security(session), accepted, authorization);
@@ -487,6 +500,9 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     public org.pangrova.connector.api.write.CommittedWrite publishRealtimeEvents(ConnectorSession session,
             org.pangrova.connector.api.metadata.RealtimeCdcEventAllocation allocation,
             List<byte[]> fragments, DistributedWriteCommitContext context) {
+        if (!realtimeEventsQualified()) {
+            throw new UnsupportedOperationException("Realtime event publisher provider is not qualified");
+        }
         return realtimeEvents.filter(WorkerRealtimeEventPublisher::qualified)
                 .orElseThrow(() -> new UnsupportedOperationException("Realtime event release is not qualified"))
                 .publish(catalogBinding(), security(session), allocation, fragments, context);

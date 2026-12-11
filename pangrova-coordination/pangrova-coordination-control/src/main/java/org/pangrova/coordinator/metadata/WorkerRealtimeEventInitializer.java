@@ -4,6 +4,8 @@ import com.google.protobuf.Any;
 import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.connector.api.metadata.SourceRealtimeEventInitializationIntent;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.coordinator.exception.NativeDatasetWorkerUnavailableException;
@@ -31,6 +33,8 @@ import java.io.IOException;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.util.Comparator;
+import java.util.Map;
+import java.util.Set;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Supplier;
@@ -43,11 +47,17 @@ public final class WorkerRealtimeEventInitializer {
     private final Qualification qualification;
 
     /** Separate release evidence: ordinary realtime publication or Dataset proof cannot qualify initialization. */
-    public record Qualification(String coordinatorArtifactSha256, String initializationAcceptanceSha256,
+    public record Qualification(String coordinatorArtifactSha256, Map<StorageType, String> providerAcceptanceSha256,
             String nativeInventorySha256) {
         public Qualification {
             Sha256Digests.requireSha256(coordinatorArtifactSha256, "coordinatorArtifactSha256");
-            Sha256Digests.requireSha256(initializationAcceptanceSha256, "initializationAcceptanceSha256");
+            providerAcceptanceSha256 = Map.copyOf(providerAcceptanceSha256);
+            if (providerAcceptanceSha256.isEmpty()
+                    || !Set.of(StorageType.S3, StorageType.OSS).containsAll(providerAcceptanceSha256.keySet())) {
+                throw new IllegalArgumentException("Realtime initialization needs explicit provider acceptance");
+            }
+            providerAcceptanceSha256.forEach((provider, digest) ->
+                    Sha256Digests.requireSha256(digest, provider + "InitializationAcceptanceSha256"));
             Sha256Digests.requireSha256(nativeInventorySha256, "nativeInventorySha256");
         }
     }
@@ -65,8 +75,9 @@ public final class WorkerRealtimeEventInitializer {
     }
 
     /** Two distinct registered qualified processes are required for preparation and observation. */
-    public boolean qualified() {
-        return dependencies.workers().get().stream().filter(this::eligible)
+    public boolean qualified(StorageType provider) {
+        return qualification.providerAcceptanceSha256().containsKey(provider)
+                && dependencies.workers().get().stream().filter(this::eligible)
                 .map(WorkerInfo::workerExecutionIdentity).distinct().limit(2).count() == 2;
     }
 
@@ -77,13 +88,20 @@ public final class WorkerRealtimeEventInitializer {
                 && worker.workerId().equals(workerId) && peer.equals(worker.workerExecutionIdentity()))) {
             throw new IllegalStateException("Realtime initialization requires its actual qualified registered Worker");
         }
-        return RealtimeEventInitializationEvidence.commandProof(command, workerId, peer);
+        var proof = RealtimeEventInitializationEvidence.commandProof(command, workerId, peer);
+        if (!qualified(StorageObjectScope.requireRemoteProvider(proof.source().datasetUri()))) {
+            throw new IllegalStateException("Original realtime initialization provider is not qualified");
+        }
+        return proof;
     }
 
     SourceSnapshot complete(SourceRealtimeEventInitializationIntent intent, CatalogExecutionBinding catalog,
             SecurityContext security, byte[] scope, SourceRealtimeEventInitializationAuthority authority,
             SourceExactClosureAuthority sources, ObjectStoreAccessor storage, ObjectLocation location,
             Supplier<LanceMutationIntent> candidateIdentity, Supplier<SourceMutationLease> leases) throws IOException {
+        if (!qualified(StorageObjectScope.requireRemoteProvider(intent.base().reference().datasetUri()))) {
+            throw new IllegalStateException("Original realtime initialization provider is not qualified");
+        }
         var original = authority.reopenRealtimeInitialization(intent);
         final SourceMutationEvidence.Issuance issued;
         if (original.isPresent()) {

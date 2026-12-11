@@ -114,6 +114,17 @@ final class LanceCatalogStore {
         var snapshot = authority.snapshot(state(selector));
         return new Snapshot(decode(snapshot.table()), snapshot.reference());
     }
+    Snapshot loadRealtimeInitializationSource(LanceTableHandle selector, String executionId, String principal,
+            byte[] authorizationScope) {
+        requireCatalog(selector.catalog());
+        if (!(authority instanceof org.pangrova.protocol.catalog.SourceRealtimeEventInitializationAuthority event)) {
+            throw new UnsupportedOperationException("Original realtime initialization owner is not installed");
+        }
+        var snapshot = event.reopenRealtimeInitializationSource(state(selector), executionId, principal,
+                authorizationScope);
+        return new Snapshot(decode(snapshot.table()), snapshot.reference());
+    }
+
     org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority.AppendBase ordinaryAppendBase(LanceTableHandle base) {
         requireCatalog(base.catalog());
         if (!(authority instanceof org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority ordinary)) {

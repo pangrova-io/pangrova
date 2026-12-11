@@ -31,10 +31,23 @@ final class ManagedSourceMutationStorage {
     /** Borrow a normal provider owner for the complete bounded schema mutation call. */
     <T> T execute(CatalogDescriptor catalog, AcceptedSourceSnapshot source, Operation<T> operation)
             throws IOException {
-        var location = location(catalog, source);
+        return execute(location(catalog, source), operation, false);
+    }
+
+    /** Only the independently qualified empty-event role uses the original S3/OSS two-slot provider route. */
+    <T> T executeRealtime(CatalogDescriptor catalog, AcceptedSourceSnapshot source, Operation<T> operation)
+            throws IOException {
+        var location = OrdinaryPublicationStorage.exactManagedLocation(catalog, source.deployment(), source.tenant(),
+                source.datasetUri(), source.exactRevisionScopeSha256(), secrets);
+        return execute(location, operation, true);
+    }
+
+    private <T> T execute(ObjectLocation location, Operation<T> operation, boolean requireReservedWrite)
+            throws IOException {
         try (var provider = ObjectStoreProviders.open(location.profile().type(), getClass().getClassLoader())) {
             var accessor = provider.accessor(location.profile());
-            if (!accessor.supportsExactVersionReads()) {
+            if (!accessor.supportsExactVersionReads()
+                    || (requireReservedWrite && !accessor.supportsReservedPut(location))) {
                 throw new IllegalStateException("Managed source mutation requires its versioned filesystem");
             }
             return operation.run(accessor, location);

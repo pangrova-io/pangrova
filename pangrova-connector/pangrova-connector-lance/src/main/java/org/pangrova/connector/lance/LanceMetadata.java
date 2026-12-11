@@ -593,7 +593,8 @@ public final class LanceMetadata implements ConnectorMetadata,
         }
         var owner = session.getQueryAuthority().orElseThrow();
         try (var ignored = owner.enterOperation()) {
-            var accepted = store.get().loadSnapshot(pinned);
+            var accepted = store.get().loadRealtimeInitializationSource(pinned, owner.queryId(),
+                    session.getUser(), originalAuthorizationScope);
             if (version >= 2) {
                 nativeControl().verifyRealtimeEventTable(session, accepted.reference(), originalAuthorizationScope);
                 return;

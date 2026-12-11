@@ -146,7 +146,7 @@ int32_t lance_ffi_blob_stage_retire(LanceCBlobStage* stage);
 void lance_ffi_blob_stage_close(LanceCBlobStage* stage);
 
 /** ABI implemented by the pinned Rust crate and required by Native. */
-#define PANGROVA_LANCE_C_FFI_ABI_VERSION 33u
+#define PANGROVA_LANCE_C_FFI_ABI_VERSION 34u
 #define PANGROVA_LANCE_C_FFI_MAX_BLOB_FACTS 4096u
 #define PANGROVA_LANCE_C_FFI_MAX_BATCH_ROWS 1048576u
 
@@ -185,12 +185,6 @@ typedef struct LanceCRealtimeEventReceipt {
 /* Borrows a standard ordered Arrow schema and transfers the official exact event schema. */
 int32_t lance_ffi_realtime_event_table_schema(const struct ArrowSchema* input,
     struct ArrowSchema* output, uint8_t* output_sha256, size_t output_len);
-/* Prepares only the official bounded private empty v1 -> v2 metadata candidate. */
-int32_t lance_ffi_prepare_realtime_event_initialization(const LanceCStorage* storage,
-    const uint8_t* request, size_t length, const char* spill_directory, LanceCBuffer* output);
-/* Independently reopens both exact acknowledged original metadata outputs. */
-int32_t lance_ffi_observe_realtime_event_initialization(const LanceCStorage* storage,
-    const uint8_t* request, size_t length, LanceCBuffer* output);
 /* Output contains the actual observed official MemWAL directory identity. */
 int32_t lance_ffi_realtime_event_store_observe(const LanceCStorage* storage,
     const uint8_t* accepted, size_t accepted_len, LanceCBuffer* output);
@@ -442,6 +436,15 @@ typedef struct LanceCJoinedReadOwner {
   void (*close)(void*);
 } LanceCJoinedReadOwner;
 
+/* Prepares the bounded official v1 -> v2 metadata candidate from two
+ * original exact joined read owners (manifest, transaction).
+ * Independently observes the original base and two acknowledged outputs.
+ * Neither command has credentials or provider mutation rights. */
+int32_t lance_ffi_prepare_realtime_event_initialization(const uint8_t* request, size_t length,
+    const char* spill_directory, LanceCJoinedReadOwner* owners, size_t owner_count, LanceCBuffer* output);
+int32_t lance_ffi_observe_realtime_event_initialization(const uint8_t* request, size_t length,
+    LanceCJoinedReadOwner* owners, size_t owner_count, LanceCBuffer* output);
+
 // Original ordinary candidate: ordered DATA slots then the one TRANSACTION.
 // Empty inputs have data=NULL/data_count=0, rows=0 and only EMPTY_TRANSACTION.
 // No provider write is performed here.
@@ -519,7 +522,7 @@ int32_t lance_ffi_selected_partition_next(LanceCSelectedPartition* reader,
 // Release this cursor only, not the governing task or sibling cursor.
 void lance_ffi_selected_partition_close(LanceCSelectedPartition* reader);
 
-// Private ordinary maintenance role of the same official ABI33 candidate.
+// Private ordinary maintenance role of the same official ABI34 candidate.
 // Host holds complete original accepted source receipts, canonical plan and
 // V249 attempt authority, resource grants and actual retirement. No public
 // COMPACT admission, provider mutation, publication or terminal receipt.

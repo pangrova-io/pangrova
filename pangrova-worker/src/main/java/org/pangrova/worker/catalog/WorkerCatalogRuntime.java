@@ -523,6 +523,40 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
         return OrdinaryPublicationLease.acquire(catalogs, registeredLocalEndpoint, issued, confirmed, request);
     }
 
+    /**
+     * Internal role after the original registered realtime initialization proof exchange.
+     * Only the exact original v1 provider scope is materialized; no PageSink or ordinary control is installed.
+     */
+    @Internal
+    public CatalogControlLease leaseConfirmedRealtimeInitialization(
+            org.pangrova.protocol.v2.AcceptedSourceSnapshotRef accepted,
+            org.pangrova.protocol.v2.SecurityContext security) {
+        if (!ordinaryFileTransport || !accepted.hasCatalog() || accepted.getVersion() != 1
+                || !accepted.getTenantId().equals(security.getTenantId())
+                || security.getPrincipal().isBlank() || accepted.getExactRevisionScopeSha256().size() != 32) {
+            throw new IllegalArgumentException("Realtime initialization requires its original exact empty CREATE");
+        }
+        var binding = accepted.getCatalog();
+        var tenant = security.getTenantId();
+        var entry = catalogs.acquireCatalog(binding, tenant, true);
+        boolean leased = false;
+        try {
+            var runtime = WorkerCatalogRegistry.awaitCatalog(entry);
+            var storage = runtime.ordinaryFile().apply(accepted.getDatasetUri());
+            if (!WorkerStorageRevisionScope.ordinaryScope(accepted.getDatasetUri(), storage)
+                    .equals(accepted.getExactRevisionScopeSha256())) {
+                throw new SecurityException("Realtime initialization differs from its original provider scope");
+            }
+            NativeStorageScopeResolver.requireLocation(storage,
+                    accepted.getDatasetUri() + "/" + accepted.getManifestRelativePath());
+            var lease = new CatalogControlLease(() -> catalogs.releaseCatalog(entry), storage);
+            leased = true;
+            return lease;
+        } finally {
+            if (!leased) catalogs.releaseCatalog(entry);
+        }
+    }
+
     /** Artifact-only lease, not an ordinary source, connector write or storage capability grant. */
     CatalogControlLease leaseQualifiedTrainingArtifact(ArtifactStorageAuthority authority, SecurityContext security) {
         if (!trainingArtifactQualification || !ArtifactStorageAuthorityContract.isOssCandidate(authority)

@@ -6,9 +6,8 @@ use std::{collections::HashSet, ffi::{c_char, CStr}, ptr, sync::Arc};
 use prost::Message;
 use crate::{
     canonical::pangrova::protocol::v2::{AcceptedSourceSnapshotRef, LanceReadObjectReceipt, exact_object_revision_ref::Provider},
-    exact_object::ExactObject,
-    joined_owner::{complete_command, native_owner::{take_joined_source, LanceCJoinedReadOwner}, JoinedReadTask, JOINED_RANGE_BYTES},
-    managed_reference::{exact_digest32, remaining_commit_time},
+    joined_owner::{complete_command, native_owner::{open_original_ordinary, LanceCJoinedReadOwner}, JoinedReadTask},
+    managed_reference::{exact_digest32, remaining_commit_time, original_ordinary_object, OriginalOrdinaryObject},
     modern_read_ffi::ffi,
     modern_snapshot_change::{OriginalInitialWinner, prepare_initial_from_original_winners,
         prepare_append_from_original_winners, read_original_ordinary_base},
@@ -36,46 +35,15 @@ pub(crate) struct LanceCOrdinaryInitialInput {
     pub(crate) rows: u64,
 }
 
-struct OriginalObject {
-    path: object_store::path::Path,
-    version: String,
-    size: u64,
-    digest: [u8; 32],
-}
-
 unsafe fn decode_receipt(root: &object_store::path::Path, scope: &[u8], provider: Provider,
-        bytes: *const u8, len: usize) -> Result<OriginalObject> {
+        bytes: *const u8, len: usize) -> Result<OriginalOrdinaryObject> {
     if bytes.is_null() || len == 0 || len > MAX_WIRE { return Err("Missing bounded original receipt".into()); }
     let wire = unsafe { std::slice::from_raw_parts(bytes, len) };
     let receipt = LanceReadObjectReceipt::decode(wire).map_err(|error| error.to_string())?;
     if receipt.encode_to_vec().as_slice() != wire {
         return Err("Noncanonical original ordinary receipt".into());
     }
-    let path = receipt.relative_path.as_str();
-    if path.is_empty() || path.len() > 2048
-        || path.split('/').any(|part| part.is_empty() || part == "." || part == "..")
-        || !path.bytes().all(|byte| byte.is_ascii_alphanumeric()
-            || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'=')) {
-        return Err("Original receipt requires a canonical object key".into());
-    }
-    let relative = object_store::path::Path::parse(path).map_err(|error| error.to_string())?;
-    let path = object_store::path::Path::from_iter(root.parts().chain(relative.parts()));
-    let revision = receipt.revision.as_ref().ok_or("Missing original immutable object revision")?;
-    let size = revision.size_bytes.ok_or("Missing original immutable byte extent")?;
-    if revision.provider != provider as i32 || revision.scope_sha256 != scope
-        || revision.object_key != path.as_ref() || size == 0
-        || !crate::source_version_ffi::valid_version(&revision.version_id) {
-        return Err("Original ordinary receipt differs from its exact managed source route".into());
-    }
-    Ok(OriginalObject { path, version: revision.version_id.clone(), size,
-        digest: exact_digest32(receipt.content_sha256.as_ref())? })
-}
-
-async fn open_original(joined: &Arc<JoinedReadTask>, original: &OriginalObject,
-        owner: &mut LanceCJoinedReadOwner) -> Result<ExactObject> {
-    let source = unsafe { take_joined_source(joined.clone(), owner.take_slot(), original.path.clone(),
-        original.version.clone(), original.size) }.map_err(|error| error.to_string())?;
-    ExactObject::from_joined(source, JOINED_RANGE_BYTES).await.map_err(|error| error.to_string())
+    original_ordinary_object(root, scope, provider, &receipt)
 }
 
 fn uuid_from_digest(digest: &[u8]) -> Result<uuid::Uuid> {
@@ -108,7 +76,7 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_initial_prepare(
         }
         remaining_commit_time(deadline)?;
         let uri = unsafe { CStr::from_ptr(dataset_uri) }.to_str().map_err(|error| error.to_string())?;
-        let provider = crate::modern_ordinary_file_ffi::ordinary_provider(uri)?;
+        let provider = crate::managed_reference::ordinary_provider(uri)?;
         let url = url::Url::parse(uri).map_err(|error| error.to_string())?;
         let root = object_store::path::Path::parse(url.path().trim_start_matches('/'))
             .map_err(|error| error.to_string())?;
@@ -200,12 +168,12 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_initial_prepare(
                     rows = rows.checked_add(input.rows).ok_or("Original row total overflow")?;
                     let mut original_data = Vec::with_capacity(data.len());
                     for original in data {
-                        original_data.push((open_original(&joined, &original, owners.next()
+                        original_data.push((open_original_ordinary(&joined, &original, owners.next()
                             .ok_or("Missing original ordered DATA owner")?).await?, original.digest));
                     }
                     winners.push(OriginalInitialWinner {
                         data: original_data,
-                        transaction: open_original(&joined, &transaction, owners.next()
+                        transaction: open_original_ordinary(&joined, &transaction, owners.next()
                             .ok_or("Missing original TRANSACTION owner")?).await?,
                         transaction_sha256: transaction.digest,
                         expected_uuid: uuid_from_digest(&input.attempt_sha256)?,

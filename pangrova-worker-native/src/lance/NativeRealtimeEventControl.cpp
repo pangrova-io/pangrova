@@ -1,6 +1,7 @@
 #include "lance/NativeRealtimeEventControl.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -11,6 +12,8 @@
 #include <string_view>
 
 #include "engine/resource/ExactObjectRoute.h"
+#include "engine/resource/OrdinaryFileProviderSession.h"
+#include "engine/resource/StorageReadLease.h"
 #include "engine/resource/ExactRangePlan.h"
 #include "engine/resource/FileContentIdentity.h"
 #include "engine/resource/ScopedVersionReadLease.h"
@@ -19,6 +22,7 @@
 #include "engine/resource/s3/S3ScopedVersionReader.h"
 #include "engine/velox/memory/VeloxMemoryGovernor.h"
 #include "lance/LanceStorageContext.h"
+#include "lance/LanceOriginalReadOwners.h"
 #include "pangrova/protocol/v2/lance_realtime_control.pb.h"
 #include "pangrova/protocol/v2/runtime.pb.h"
 
@@ -247,8 +251,55 @@ void requireInitializationReceipt(const pb::AcceptedSourceSnapshotRef& accepted,
       receipt.content_sha256().algorithm() == pb::Checksum::ALGORITHM_SHA256 &&
       receipt.content_sha256().digest().size() == 32 && receipt.revision().size_bytes() > 0 &&
       receipt.revision().size_bytes() <= kInitializationMetadataBytes);
-  requireRetainedExactObjectRoute(receipt.revision(), accepted.dataset_uri() + "/" + receipt.relative_path(),
-      accepted.catalog(), accepted.dataset_uri(), ExactObjectRouteProfile::ManagedSource, local, tenant);
+  const auto& revision = receipt.revision();
+  require(revision.scope_sha256() == accepted.exact_revision_scope_sha256() &&
+      revision.provider() == ordinaryFileProvider(local) && validExactObjectRevisionEnvelope(revision));
+  const auto uri = accepted.dataset_uri() + "/" + receipt.relative_path();
+  (void)requireOrdinaryFileRoute({revision.provider(), uri, revision.object_key(),
+      accepted.exact_revision_scope_sha256(), accepted.catalog().SerializeAsString(), accepted.dataset_uri(),
+      ExactObjectRouteProfile::ManagedSource}, local, tenant);
+}
+
+// Both independent operations consume only their own existing immutable
+// metadata receipts through the operation-owned physical provider callbacks.
+// The SDK receives no general object-store credential or write authority.
+template <std::size_t Count, typename Operation>
+void joinedInitialization(const pb::AcceptedSourceSnapshotRef& accepted,
+    const pb::ObjectStoreExecutionBinding& local, const std::string& tenant, uint64_t deadline,
+    const std::array<const pb::LanceReadObjectReceipt*, Count>& members, Operation operation) {
+  static_assert(Count == 2 || Count == 3);
+  uint64_t readBytes = 0;
+  for (const auto* member : members) {
+    requireInitializationReceipt(accepted, *member, local, tenant);
+    // Account for the full source/sidecar digest, independent SDK manifest
+    // and inline transaction reads, and private stage copy. Each receipt
+    // remains at most 8 MiB, and at most three distinct receipts are read.
+    constexpr uint64_t kMaximumMetadataPasses = 8;
+    readBytes += member->revision().size_bytes() * kMaximumMetadataPasses;
+  }
+  require(readBytes > 0 && readBytes <= kMaximumReadGrant);
+  const auto& root = accepted.dataset_uri();
+  const auto& scope = accepted.exact_revision_scope_sha256();
+  auto session = std::make_shared<const OrdinaryFileProviderSession>(local, accepted.catalog(),
+      root, scope, tenant, root + "/" + members.front()->relative_path());
+  auto budget = std::make_shared<TaskObjectReadBudget>(readBytes);
+  auto lease = std::make_shared<StorageReadLease>(budget, StorageReadLease::Deadline::max(),
+      1, kExactReadRangeBytes);
+  try {
+    lance::LanceOriginalReadOwners owners(accepted.catalog(), root, scope, members, local, tenant,
+        lease, deadline, StorageReadLease::Deadline::max(),
+        [session, root](const pb::LanceReadObjectReceipt& member) {
+          return session->openVersion(root + "/" + member.relative_path(), member.revision());
+        });
+    auto slots = owners.slots();
+    operation(slots);
+  } catch (...) {
+    lease->revokeAndDrain();
+    budget->stopAndDrain();
+    throw;
+  }
+  lease->revokeAndDrain();
+  budget->stopAndDrain();
 }
 
 template <typename Result>
@@ -283,14 +334,15 @@ pb::RuntimeCommandResponse NativeRealtimeEventControl::prepareInitialization(
         lance_ffi_abi_version() == PANGROVA_LANCE_C_FFI_ABI_VERSION);
     const auto& local = requireWorkerLocalStorage(command.worker_local_storage_bindings(), accepted.catalog(),
         request.security().tenant_id(), accepted.dataset_uri());
-    requireInitializationReceipt(accepted, request.source().exact_receipts().manifest(), local,
-        request.security().tenant_id());
-    requireInitializationReceipt(accepted, request.base_transaction(), local, request.security().tenant_id());
-    lance::LanceStorageContext storage(local.SerializeAsString());
+    const std::array members{&request.source().exact_receipts().manifest(), &request.base_transaction()};
     const auto wire = request.SerializeAsString();
     LanceCBuffer output{};
-    requireSdk(lance_ffi_prepare_realtime_event_initialization(storage.get(),
-        reinterpret_cast<const uint8_t*>(wire.data()), wire.size(), governor->spillDirectory().c_str(), &output));
+    joinedInitialization(accepted, local, request.security().tenant_id(), request.deadline_epoch_ms(), members,
+        [&](std::span<LanceCJoinedReadOwner> slots) {
+          requireSdk(lance_ffi_prepare_realtime_event_initialization(
+              reinterpret_cast<const uint8_t*>(wire.data()), wire.size(), governor->spillDirectory().c_str(),
+              slots.data(), slots.size(), &output));
+        });
     const auto result = initializationResult<pb::PrepareRealtimeEventInitializationResult>(output);
     require(result.sdk_joined() && result.new_version() == 2 && result.has_candidate() &&
         result.manifest_sha256().SerializeAsString() == accepted.manifest_sha256().SerializeAsString() &&
@@ -318,15 +370,15 @@ pb::RuntimeCommandResponse NativeRealtimeEventControl::observeInitialization(con
     require(lance_ffi_abi_version() == PANGROVA_LANCE_C_FFI_ABI_VERSION);
     const auto& local = requireWorkerLocalStorage(command.worker_local_storage_bindings(), accepted.catalog(),
         original.security().tenant_id(), accepted.dataset_uri());
-    requireInitializationReceipt(accepted, original.source().exact_receipts().manifest(), local,
-        original.security().tenant_id());
-    requireInitializationReceipt(accepted, request.candidate_manifest(), local, original.security().tenant_id());
-    requireInitializationReceipt(accepted, request.candidate_transaction(), local, original.security().tenant_id());
-    lance::LanceStorageContext storage(local.SerializeAsString());
+    const std::array members{&original.source().exact_receipts().manifest(), &request.candidate_manifest(),
+        &request.candidate_transaction()};
     const auto wire = request.SerializeAsString();
     LanceCBuffer output{};
-    requireSdk(lance_ffi_observe_realtime_event_initialization(storage.get(),
-        reinterpret_cast<const uint8_t*>(wire.data()), wire.size(), &output));
+    joinedInitialization(accepted, local, original.security().tenant_id(), request.deadline_epoch_ms(), members,
+        [&](std::span<LanceCJoinedReadOwner> slots) {
+          requireSdk(lance_ffi_observe_realtime_event_initialization(
+              reinterpret_cast<const uint8_t*>(wire.data()), wire.size(), slots.data(), slots.size(), &output));
+        });
     const auto result = initializationResult<pb::ObserveRealtimeEventInitializationResult>(output);
     require(result.sdk_joined() && result.version() == 2 &&
         result.joined_response_sha256().SerializeAsString() == request.joined_response_sha256().SerializeAsString() &&
