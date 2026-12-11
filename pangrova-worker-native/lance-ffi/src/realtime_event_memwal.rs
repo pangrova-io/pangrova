@@ -201,11 +201,15 @@ fn event_positions(batch: &RecordBatch, memory_bytes: usize, shard: Uuid) -> Res
     let operations = column::<StringArray>(batch, "operation")?;
     let before = column::<BinaryArray>(batch, "before_image")?;
     let after = column::<BinaryArray>(batch, "after_image")?;
+    let source_tables = column::<StringArray>(batch, "source_table")?;
+    let schema_digests = column::<StringArray>(batch, "source_schema_sha256")?;
+    let record_digests = column::<StringArray>(batch, "source_record_sha256")?;
     let mut expected = BTreeMap::new();
     for row in 0..batch.num_rows() {
         if keys.is_null(row) || providers.is_null(row) || incarnations.is_null(row)
             || topics.is_null(row) || partitions.is_null(row) || offsets.is_null(row)
-            || ordinals.is_null(row) || operations.is_null(row) {
+            || ordinals.is_null(row) || operations.is_null(row) || source_tables.is_null(row)
+            || schema_digests.is_null(row) || record_digests.is_null(row) {
             return Err(invalid("Realtime event identity or operation is absent"));
         }
         let (key, provider, incarnation, topic) = (
@@ -222,6 +226,8 @@ fn event_positions(batch: &RecordBatch, memory_bytes: usize, shard: Uuid) -> Res
         };
         if provider.trim().is_empty() || incarnation.trim().is_empty() || topic.trim().is_empty()
             || partition < 0 || offset < 0 || ordinal < 0 || !valid_images
+            || source_tables.value(row).trim().is_empty()
+            || !sha256_hex(schema_digests.value(row)) || !sha256_hex(record_digests.value(row))
             || source_shard(provider, incarnation, topic, partition) != shard
             || key != event_id(provider, incarnation, topic, partition, offset, ordinal)
             || expected.insert(key, row).is_some() {
@@ -229,6 +235,10 @@ fn event_positions(batch: &RecordBatch, memory_bytes: usize, shard: Uuid) -> Res
         }
     }
     Ok(expected)
+}
+
+fn sha256_hex(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
 struct Observation {
@@ -371,6 +381,9 @@ mod tests {
                 Field::new("operation", DataType::Utf8, false),
                 Field::new("before_image", DataType::Binary, true),
                 Field::new("after_image", DataType::Binary, true),
+                Field::new("source_table", DataType::Utf8, false),
+                Field::new("source_schema_sha256", DataType::Utf8, false),
+                Field::new("source_record_sha256", DataType::Utf8, false),
             ]));
             let empty = RecordBatch::new_empty(schema.clone());
             let mut dataset = Dataset::write(RecordBatchIterator::new([Ok(empty)], schema.clone()),
@@ -393,6 +406,9 @@ mod tests {
                 Arc::new(StringArray::from(vec!["INSERT", "UPDATE"])),
                 Arc::new(BinaryArray::from(vec![None, Some(original.as_slice())])),
                 Arc::new(BinaryArray::from(vec![Some(original.as_slice()), Some(updated.as_slice())])),
+                Arc::new(StringArray::from(vec!["orders", "orders"])),
+                Arc::new(StringArray::from(vec![format!("{:x}", Sha256::digest(b"schema")); 2])),
+                Arc::new(StringArray::from(vec![format!("{:x}", Sha256::digest(b"record")); 2])),
             ]).unwrap();
             let shard = source_shard("fixture", "fixture-physical-source", "orders", 0);
             assert_eq!(shard.to_string(), "967294a1-93b9-801f-81ae-1dbb76d29447");

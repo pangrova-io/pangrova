@@ -1,0 +1,119 @@
+package org.pangrova.streaming.cdc;
+
+import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.IntVector;
+import org.apache.arrow.vector.VarBinaryVector;
+import org.apache.arrow.vector.VarCharVector;
+import org.apache.arrow.vector.ipc.ArrowStreamReader;
+import org.junit.jupiter.api.Test;
+import org.pangrova.common.cdc.CdcSourceIncarnation;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.streaming.api.cdc.CdcEnvelope;
+import org.pangrova.streaming.api.cdc.CdcRow;
+import org.pangrova.streaming.api.cdc.CdcSourceImageSchema;
+import org.pangrova.streaming.api.enums.CdcOperation;
+import org.pangrova.streaming.api.source.CdcBufferBudget;
+import org.pangrova.streaming.api.source.SourceRecord;
+import org.pangrova.types.DeclaredType;
+import org.pangrova.types.TypeSignature;
+import org.pangrova.types.TypeSignature.TypeParameter;
+
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class RealtimeEventArrowBatchTest {
+    private static final long BYTES = 8L * 1024 * 1024;
+    private static final String SCHEMA_SHA = Sha256Digests.sha256Hex("declaration".getBytes(StandardCharsets.UTF_8));
+    private static final CdcSourceIncarnation SOURCE = new CdcSourceIncarnation("fixture", "fixture-physical-source");
+    private static final TypeSignature AMOUNT = new TypeSignature("DECIMAL", List.of(
+            TypeParameter.ofLong(18), TypeParameter.ofLong(2)));
+    private static final DeclaredType ROW = new DeclaredType(new TypeSignature("ROW", List.of(
+            TypeParameter.ofNamedType("amount", AMOUNT))), true, List.of(new DeclaredType(AMOUNT, false, List.of())));
+
+    @Test
+    void actualPositionsCarryExactTypedImagesIntoOneRetryDeterministicArrowFragment() throws IOException {
+        var first = position(0, 10, List.of(event(CdcOperation.INSERT, null, "100.01"),
+                event(CdcOperation.UPDATE, "100.01", "101.01")));
+        var second = position(0, 11, List.of(event(CdcOperation.DELETE, "101.01", null)));
+        try (var allocator = new RootAllocator(BYTES)) {
+            var encoded = RealtimeEventArrowBatch.encode(first.shardId(), List.of(first, second), allocator,
+                    CdcBufferBudget.standard());
+            assertThat(RealtimeEventArrowBatch.encode(first.shardId(), List.of(first, second), allocator,
+                    CdcBufferBudget.standard())).containsExactly(encoded);
+            assertThat(allocator.getAllocatedMemory()).isZero();
+            try (var reader = new ArrowStreamReader(new ByteArrayInputStream(encoded), allocator)) {
+                assertThat(reader.loadNextBatch()).isTrue();
+                var root = reader.getVectorSchemaRoot();
+                assertThat(root.getSchema()).isEqualTo(RealtimeEventArrowBatch.schema());
+                assertThat(root.getRowCount()).isEqualTo(3);
+                var ids = (VarCharVector) root.getVector("event_id");
+                assertThat(ids.getObject(0).toString()).isEqualTo(first.eventId(0));
+                assertThat(ids.getObject(1).toString()).isEqualTo(first.eventId(1));
+                assertThat(ids.getObject(2).toString()).isEqualTo(second.eventId(0));
+                var ordinals = (IntVector) root.getVector("decode_ordinal");
+                assertThat(ordinals.get(0)).isZero();
+                assertThat(ordinals.get(1)).isOne();
+                var before = (VarBinaryVector) root.getVector("before_image");
+                var after = (VarBinaryVector) root.getVector("after_image");
+                assertThat(before.isNull(0)).isTrue();
+                assertThat(after.isNull(2)).isTrue();
+                verifyImage(after.get(0), "100.01", allocator);
+                verifyImage(before.get(1), "100.01", allocator);
+                verifyImage(after.get(1), "101.01", allocator);
+                verifyImage(before.get(2), "101.01", allocator);
+                assertThat(root.getVector("source_schema_sha256").getObject(0).toString()).isEqualTo(SCHEMA_SHA);
+                assertThat(root.getVector("source_record_sha256").getObject(2).toString())
+                        .isEqualTo(second.imageSchema().orElseThrow().encodedRecordSha256());
+                assertThat(reader.loadNextBatch()).isFalse();
+            }
+            assertThat(allocator.getAllocatedMemory()).isZero();
+        }
+    }
+
+    @Test
+    void fragmentIsBoundedAndRetainsTheOriginalPartitionOwnership() {
+        var first = position(0, 10, List.of(event(CdcOperation.INSERT, null, "100.01")));
+        var second = position(1, 10, first.envelopes());
+        try (var allocator = new RootAllocator(BYTES)) {
+            assertThatThrownBy(() -> RealtimeEventArrowBatch.encode(first.shardId(), List.of(first, second), allocator,
+                    CdcBufferBudget.standard())).isInstanceOf(IllegalArgumentException.class).hasMessageContaining("partition");
+            assertThatThrownBy(() -> RealtimeEventArrowBatch.encode(first.shardId(), List.of(first), allocator,
+                    new CdcBufferBudget(100, 100))).isInstanceOf(RealtimeEventArrowBatch.BatchTooLarge.class);
+            assertThat(allocator.getAllocatedMemory()).isZero();
+        }
+    }
+
+    private static void verifyImage(byte[] bytes, String amount, RootAllocator allocator) throws IOException {
+        try (var image = new ArrowStreamReader(new ByteArrayInputStream(bytes), allocator)) {
+            assertThat(image.loadNextBatch()).isTrue();
+            var root = image.getVectorSchemaRoot();
+            assertThat(root.getRowCount()).isOne();
+            assertThat(root.getVector("amount").getObject(0)).isEqualTo(new BigDecimal(amount));
+            assertThat(image.loadNextBatch()).isFalse();
+        }
+    }
+
+    private static CdcPositionedRecord position(int partition, long offset, List<CdcEnvelope> events) {
+        byte[] raw = Long.toString(offset).getBytes(StandardCharsets.UTF_8);
+        var record = new SourceRecord("orders", partition, offset, null, raw, 0);
+        var schema = new CdcSourceImageSchema(Sha256Digests.sha256Hex(raw), SCHEMA_SHA,
+                events.stream().map(ignored -> new CdcSourceImageSchema.Images(ROW, ROW)).toList());
+        return CdcPositionedRecord.observed(SOURCE, record, events, Optional.of(schema));
+    }
+
+    private static CdcEnvelope event(CdcOperation operation, String before, String after) {
+        return new CdcEnvelope(operation, "orders", image(before), image(after), Optional.empty(), 0, Map.of());
+    }
+
+    private static CdcRow image(String value) {
+        return value == null ? null : CdcRow.of(Map.of("amount", new BigDecimal(value)));
+    }
+}

@@ -9,6 +9,8 @@ import org.apache.arrow.vector.FixedSizeBinaryVector;
 import org.apache.arrow.vector.Float4Vector;
 import org.apache.arrow.vector.Float8Vector;
 import org.apache.arrow.vector.IntVector;
+import org.apache.arrow.vector.SmallIntVector;
+import org.apache.arrow.vector.TinyIntVector;
 import org.apache.arrow.vector.TimeMicroVector;
 import org.apache.arrow.vector.TimeStampVector;
 import org.apache.arrow.vector.UuidVector;
@@ -65,6 +67,8 @@ public final class ArrowScalarWriter {
     }
 
     private static Writer scalarWriter(FieldVector vector) {
+        if (vector instanceof TinyIntVector v) return (row, value) -> v.setSafe(row, (Byte) value);
+        if (vector instanceof SmallIntVector v) return (row, value) -> v.setSafe(row, (Short) value);
         if (vector instanceof IntVector v) return (row, value) -> v.setSafe(row, (Integer) value);
         if (vector instanceof BigIntVector v) return (row, value) -> v.setSafe(row, (Long) value);
         if (vector instanceof Float4Vector v) return (row, value) -> v.setSafe(row, (Float) value);
