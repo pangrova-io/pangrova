@@ -13,17 +13,10 @@ import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.worker.task.memory.TaskMemoryAllocator;
 import org.pangrova.worker.task.memory.TaskMemoryRequestor;
 import org.pangrova.worker.memory.NativeMemoryCoordinator;
-import org.pangrova.protocol.execution.PlanFragment;
-import org.pangrova.protocol.execution.PlanNodeId;
-import org.pangrova.execution.api.identity.QueryId;
-import org.pangrova.protocol.execution.TaskDescriptor;
-import org.pangrova.protocol.execution.TaskResourceLimit;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.junit.jupiter.api.Test;
 
 import java.time.Instant;
-import java.util.List;
-import java.util.Map;
 import java.util.OptionalInt;
 import java.util.UUID;
 
@@ -260,13 +253,15 @@ class UnifiedMemoryAccountingTest {
     }
 
     private TaskInfo buildTaskInfo(String queryId, String taskId, long memoryBytes) {
-        TaskResourceLimit limit = new TaskResourceLimit(memoryBytes, 1, 0, "");
-        TaskDescriptor descriptor = new TaskDescriptor(
-                new QueryId(queryId),
-                new TestPlanFragment(),
-                List.of(), Map.of(),
-                0, 0, "COMPUTE", limit);
-        return new TaskInfo(taskId, queryId, descriptor, Instant.now());
+        var request = org.pangrova.testing.testkit.CanonicalTaskRequestTestFixture.builder(
+                        taskId, queryId, 0, 0,
+                        TaskKind.TASK_KIND_COMPUTE,
+                        "plan".getBytes(java.nio.charset.StandardCharsets.UTF_8))
+                .setResourceGrant(StageResourceGrant.newBuilder()
+                        .setGrantId(taskId + ":grant").setNativeMemoryBytes(memoryBytes)
+                        .setCpuSlots(1))
+                .build();
+        return new TaskInfo(taskId, SubmitTaskRequest.from(request), Instant.now());
     }
 
     private TaskInfo buildShuffleTaskInfo(long bufferBytes) {
@@ -322,12 +317,5 @@ class UnifiedMemoryAccountingTest {
                 .setCompactionStage(CompactionStageCodec.encode(work))
                 .setDeadlineEpochMs(Instant.now().plusSeconds(60).toEpochMilli()).build();
         return new TaskInfo(taskId, SubmitTaskRequest.from(request), Instant.now());
-    }
-
-    private static final class TestPlanFragment implements PlanFragment {
-        @Override
-        public PlanNodeId getId() { return new PlanNodeId("test-node"); }
-        @Override
-        public List<PlanNodeId> getChildFragmentIds() { return List.of(); }
     }
 }

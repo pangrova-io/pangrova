@@ -1542,7 +1542,7 @@ Output Tasks appear not only at the final output; intermediate Stages also have 
 
 ![SQL: SELECT c.name, SUM(o.amount)](../../website/static/img/diagrams/generated/query-execution-35-e4e3e43479.svg)
 
-The TaskDescriptor content of each Stage:
+The task content of each Stage:
 
 | Stage | splits | exchange_sources | output_config |
 |-------|--------|------------------|---------------|
@@ -1904,8 +1904,8 @@ grant/admission contract is unchanged by this setting.
 
 Parallelism calculation pseudocode:
 ```
-// Computed by the Coordinator when building the TaskDescriptor
-int computeDriverCount(Pipeline pipeline, TaskDescriptor task) {
+// Computed by the Coordinator when building the TaskRequest
+int computeDriverCount(Pipeline pipeline, TaskRequest task) {
     if (pipeline.hasTableScan()) {
         return clamp(task.splits.size(), minDrivers, maxDrivers);
     }

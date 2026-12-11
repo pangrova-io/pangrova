@@ -2,16 +2,11 @@ package org.pangrova.worker.task;
 
 import org.pangrova.worker.enums.TaskState;
 
-import org.pangrova.protocol.execution.PlanFragment;
-import org.pangrova.protocol.execution.PlanNodeId;
-import org.pangrova.execution.api.identity.QueryId;
-import org.pangrova.protocol.execution.TaskDescriptor;
+import org.pangrova.protocol.v2.TaskKind;
+import org.pangrova.protocol.rest.task.SubmitTaskRequest;
+import org.pangrova.testing.testkit.CanonicalTaskRequestTestFixture;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-
-import java.util.Collections;
-import java.util.List;
-import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -34,7 +29,7 @@ class QueryCancellationPropagatorIntegrationTest {
 
     @Test
     void submitTask_registersWithPropagator() {
-        String taskId = taskManager.submitTask(descriptorForQuery("query-1"));
+        String taskId = taskManager.submitTask(requestForQuery("query-1"));
 
         assertThat(propagator.trackedQueryCount()).isEqualTo(1);
         assertThat(propagator.taskCountForQuery("query-1")).isEqualTo(1);
@@ -42,9 +37,9 @@ class QueryCancellationPropagatorIntegrationTest {
 
     @Test
     void submitMultipleTasks_sameQuery_allRegistered() {
-        taskManager.submitTask(descriptorForQuery("query-1"));
-        taskManager.submitTask(descriptorForQuery("query-1"));
-        taskManager.submitTask(descriptorForQuery("query-1"));
+        taskManager.submitTask(requestForQuery("query-1"));
+        taskManager.submitTask(requestForQuery("query-1"));
+        taskManager.submitTask(requestForQuery("query-1"));
 
         assertThat(propagator.trackedQueryCount()).isEqualTo(1);
         assertThat(propagator.taskCountForQuery("query-1")).isEqualTo(3);
@@ -52,9 +47,9 @@ class QueryCancellationPropagatorIntegrationTest {
 
     @Test
     void submitTasks_differentQueries_trackedSeparately() {
-        taskManager.submitTask(descriptorForQuery("query-A"));
-        taskManager.submitTask(descriptorForQuery("query-A"));
-        taskManager.submitTask(descriptorForQuery("query-B"));
+        taskManager.submitTask(requestForQuery("query-A"));
+        taskManager.submitTask(requestForQuery("query-A"));
+        taskManager.submitTask(requestForQuery("query-B"));
 
         assertThat(propagator.trackedQueryCount()).isEqualTo(2);
         assertThat(propagator.taskCountForQuery("query-A")).isEqualTo(2);
@@ -63,8 +58,8 @@ class QueryCancellationPropagatorIntegrationTest {
 
     @Test
     void cancelQuery_cancelsAllBelongingTasks() {
-        String task1 = taskManager.submitTask(descriptorForQuery("query-1"));
-        String task2 = taskManager.submitTask(descriptorForQuery("query-1"));
+        String task1 = taskManager.submitTask(requestForQuery("query-1"));
+        String task2 = taskManager.submitTask(requestForQuery("query-1"));
 
         // Both tasks are in INITIALIZING — cancellable
         int cancelled = propagator.cancelQuery("query-1");
@@ -78,8 +73,8 @@ class QueryCancellationPropagatorIntegrationTest {
 
     @Test
     void cancelQuery_doesNotAffectOtherQueries() {
-        String taskA = taskManager.submitTask(descriptorForQuery("query-A"));
-        String taskB = taskManager.submitTask(descriptorForQuery("query-B"));
+        String taskA = taskManager.submitTask(requestForQuery("query-A"));
+        String taskB = taskManager.submitTask(requestForQuery("query-B"));
 
         propagator.cancelQuery("query-A");
 
@@ -92,7 +87,7 @@ class QueryCancellationPropagatorIntegrationTest {
 
     @Test
     void taskTerminalTransition_deregistersFromPropagator() {
-        String taskId = taskManager.submitTask(descriptorForQuery("query-1"));
+        String taskId = taskManager.submitTask(requestForQuery("query-1"));
 
         // Verify registered
         assertThat(propagator.taskCountForQuery("query-1")).isEqualTo(1);
@@ -108,8 +103,8 @@ class QueryCancellationPropagatorIntegrationTest {
 
     @Test
     void partialTaskCompletion_preservesRemainingTasks() {
-        String task1 = taskManager.submitTask(descriptorForQuery("query-1"));
-        String task2 = taskManager.submitTask(descriptorForQuery("query-1"));
+        String task1 = taskManager.submitTask(requestForQuery("query-1"));
+        String task2 = taskManager.submitTask(requestForQuery("query-1"));
 
         // Cancel only one task
         taskManager.cancelTask(task1);
@@ -127,8 +122,8 @@ class QueryCancellationPropagatorIntegrationTest {
 
     @Test
     void cancelQuery_returnsZero_afterAllTasksAlreadyTerminal() {
-        String task1 = taskManager.submitTask(descriptorForQuery("query-1"));
-        String task2 = taskManager.submitTask(descriptorForQuery("query-1"));
+        String task1 = taskManager.submitTask(requestForQuery("query-1"));
+        String task2 = taskManager.submitTask(requestForQuery("query-1"));
 
         // Cancel both tasks individually (terminal transitions deregister them)
         taskManager.cancelTask(task1);
@@ -143,29 +138,17 @@ class QueryCancellationPropagatorIntegrationTest {
     void noPropagator_submitSucceedsWithoutError() {
         // TaskManager without propagator — validates null-safety
         TaskManager bare = TaskManager.forHttpWiringOnly();
-        String taskId = bare.submitTask(descriptorForQuery("query-1"));
+        String taskId = bare.submitTask(requestForQuery("query-1"));
         assertThat(taskId).isNotNull();
         assertThat(bare.getTaskState(taskId))
                 .hasValue(TaskState.INITIALIZING);
     }
 
-    private static TaskDescriptor descriptorForQuery(String queryId) {
-        return new TaskDescriptor(
-                new QueryId(queryId),
-                new TestPlanFragment(),
-                List.of(),
-                Map.of(), 0, 0, "COMPUTE", org.pangrova.protocol.execution.TaskResourceLimit.NONE);
-    }
+    private static int taskCounter = 0;
 
-    private static final class TestPlanFragment implements PlanFragment {
-        @Override
-        public PlanNodeId getId() {
-            return new PlanNodeId("test-node");
-        }
-
-        @Override
-        public List<PlanNodeId> getChildFragmentIds() {
-            return Collections.emptyList();
-        }
+    private static SubmitTaskRequest requestForQuery(String queryId) {
+        return CanonicalTaskRequestTestFixture.request(
+                "task-" + (taskCounter++), queryId, 0, 0,
+                TaskKind.TASK_KIND_COMPUTE, "plan".getBytes(java.nio.charset.StandardCharsets.UTF_8));
     }
 }

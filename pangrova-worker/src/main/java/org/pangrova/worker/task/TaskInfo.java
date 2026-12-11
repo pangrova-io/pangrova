@@ -11,7 +11,7 @@ import org.pangrova.worker.task.memory.TaskMemoryAccount;
 
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.worker.resource.memory.TaskMemoryPool;
-import org.pangrova.protocol.execution.TaskDescriptor;
+
 
 /**
  * Task tracking record: immutable metadata + delegated mutable execution state.
@@ -27,7 +27,6 @@ public final class TaskInfo {
     private final String taskId;
     private final String queryId;
     private final SubmitTaskRequest request;
-    private final TaskDescriptor descriptor;
     private final String taskType;
     private final Instant startTime;
 
@@ -41,28 +40,22 @@ public final class TaskInfo {
     private TaskResultRelease resultRelease;
 
     TaskInfo(String taskId, SubmitTaskRequest request, Instant startTime) {
-        this(taskId, request.taskRequest().getAttempt().getQueryOrJobId(), request, null,
+        this(taskId, request.taskRequest().getAttempt().getQueryOrJobId(), request,
                 request.taskType(), startTime);
-    }
-
-    TaskInfo(String taskId, String queryId, TaskDescriptor descriptor, Instant startTime) {
-        this(taskId, queryId, null, descriptor, descriptor == null ? "unknown" : descriptor.taskType(), startTime);
     }
 
     private TaskInfo(
             String taskId,
             String queryId,
             SubmitTaskRequest request,
-            TaskDescriptor descriptor,
             String taskType,
             Instant startTime) {
         this.taskId = taskId;
         this.queryId = queryId;
         this.request = request;
-        this.descriptor = descriptor;
         this.taskType = taskType;
         this.startTime = startTime;
-        this.memoryAccount = new TaskMemoryAccount(taskId, queryId, request, descriptor, taskType);
+        this.memoryAccount = new TaskMemoryAccount(taskId, queryId, request, taskType);
     }
 
     // --- Immutable accessors ---
@@ -84,15 +77,15 @@ public final class TaskInfo {
     }
 
     boolean hasTaskMetadata() {
-        return request != null || descriptor != null;
+        return request != null;
     }
 
     int stageId() {
-        return request == null ? descriptor.stageId() : request.taskRequest().getAttempt().getStageId();
+        return request.taskRequest().getAttempt().getStageId();
     }
 
     int partitionId() {
-        return request == null ? descriptor.partitionId() : request.taskRequest().getAttempt().getPartitionId();
+        return request.taskRequest().getAttempt().getPartitionId();
     }
 
     public Instant startTime() {

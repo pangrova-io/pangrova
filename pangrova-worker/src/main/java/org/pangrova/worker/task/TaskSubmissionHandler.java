@@ -22,7 +22,7 @@ import static org.pangrova.common.validation.Preconditions.checkNotNull;
 
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.task.ValidatedTaskSubmission;
-import org.pangrova.protocol.execution.TaskDescriptor;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -248,27 +248,6 @@ final class TaskSubmissionHandler {
                     }
                 });
         owner.tasks.remove(info);
-    }
-
-    String submitTask(TaskDescriptor descriptor) {
-        checkNotNull(descriptor, "descriptor must not be null");
-        owner.verifyControlEpochForAdmission(null);
-        owner.tasks.requireCapacity();
-        String taskId =
-                owner.tasks.nextId(descriptor.queryId().toString());
-        String queryId = descriptor.queryId().toString();
-        TaskInfo info = new TaskInfo(taskId, queryId, descriptor, Instant.now());
-        owner.tasks.register(info);
-        owner.transition(taskId, TaskState.INITIALIZING);
-        QueryCancellationPropagator prop = owner.cancellationPropagator;
-        if (prop != null) {
-            prop.registerTask(queryId, taskId);
-        }
-        if (owner.statusCollector != null) {
-            owner.statusCollector.logTaskSubmitted(taskId);
-        }
-        LOG.info("event=task_submitted_no_wiring taskId={} queryId={}", taskId, queryId);
-        return taskId;
     }
 
     private void reserveTenantQuota(TaskInfo info) {

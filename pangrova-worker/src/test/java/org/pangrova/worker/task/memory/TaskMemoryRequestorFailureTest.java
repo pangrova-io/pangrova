@@ -1,11 +1,9 @@
 package org.pangrova.worker.task.memory;
 
 import org.junit.jupiter.api.Test;
-import org.pangrova.protocol.execution.PlanFragment;
-import org.pangrova.protocol.execution.PlanNodeId;
-import org.pangrova.execution.api.identity.QueryId;
-import org.pangrova.protocol.execution.TaskDescriptor;
-import org.pangrova.protocol.execution.TaskResourceLimit;
+import org.pangrova.protocol.v2.TaskKind;
+import org.pangrova.protocol.rest.task.SubmitTaskRequest;
+import org.pangrova.testing.testkit.CanonicalTaskRequestTestFixture;
 import org.pangrova.worker.resource.ResourceManager;
 import org.pangrova.worker.resource.memory.CriticalPressureHandler;
 import org.pangrova.worker.resource.memory.LargestQueryKiller;
@@ -18,7 +16,6 @@ import org.pangrova.worker.resource.thread.ThreadBudgetTracker;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
-import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -116,9 +113,14 @@ class TaskMemoryRequestorFailureTest {
             assertThat(arbitrator.requestMemory("other-query", 48)).isEqualTo(48);
             assertThat(arbitrator.requestMemory("request-query", 12)).isEqualTo(12);
             assertThat(node.tryReserve(16)).isEqualTo(16);
-            var descriptor = new TaskDescriptor(new QueryId("request-query"), new TestPlanFragment(),
-                    List.of(), Map.of(), 1, 0, "COMPUTE", new TaskResourceLimit(80, 1, 0, ""));
-            account = new TaskMemoryAccount("failing-task", "request-query", null, descriptor, descriptor.taskType());
+            var request = CanonicalTaskRequestTestFixture.builder(
+                            "failing-task", "request-query", 1, 0,
+                            TaskKind.TASK_KIND_COMPUTE, new byte[0])
+                    .setResourceGrant(org.pangrova.protocol.v2.StageResourceGrant.newBuilder()
+                            .setGrantId("failing-task:grant").setNativeMemoryBytes(80).setCpuSlots(1))
+                    .build();
+            account = new TaskMemoryAccount("failing-task", "request-query",
+                    SubmitTaskRequest.from(request), "COMPUTE");
             requestor = new TaskMemoryRequestor(arbitrator, 0.5);
             requestor.setNodeMemoryPool(node);
         }
@@ -203,13 +205,5 @@ class TaskMemoryRequestorFailureTest {
             super.release(queryId, bytes);
             throw failure;
         }
-    }
-
-    private static final class TestPlanFragment implements PlanFragment {
-        @Override
-        public PlanNodeId getId() { return new PlanNodeId("test-node"); }
-
-        @Override
-        public List<PlanNodeId> getChildFragmentIds() { return List.of(); }
     }
 }

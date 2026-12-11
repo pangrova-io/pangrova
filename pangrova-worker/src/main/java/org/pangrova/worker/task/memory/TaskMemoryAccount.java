@@ -1,8 +1,6 @@
 package org.pangrova.worker.task.memory;
 
 import org.pangrova.common.concurrency.ThreadSafe;
-import org.pangrova.protocol.execution.TaskDescriptor;
-import org.pangrova.protocol.execution.TaskResourceLimit;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 
 import java.util.concurrent.atomic.AtomicLong;
@@ -10,9 +8,9 @@ import java.util.concurrent.atomic.AtomicLong;
 /**
  * Per-task JVM reservation ledger and immutable memory demand.
  *
- * <p>Canonical Native capacity is a growth limit, while descriptor-only memory
- * and serialized buffers are admission reservations, as is qualified JVM
- * compaction. This account owns the counters; the task lifecycle owns admission and resource-release
+ * <p>Canonical Native capacity is a growth limit, while serialized buffers
+ * and qualified JVM compaction are admission reservations.
+ * This account owns the counters; the task lifecycle owns admission and resource-release
  * sequencing. Native handles, execution state and release receipts are not
  * part of this memory owner.</p>
  */
@@ -21,7 +19,6 @@ public final class TaskMemoryAccount {
     private final String taskId;
     private final String queryId;
     private final SubmitTaskRequest request;
-    private final TaskDescriptor descriptor;
     private final String taskType;
     private final AtomicLong allocatedMemory = new AtomicLong(0);
     private final AtomicLong reservedJvmHeap = new AtomicLong();
@@ -29,11 +26,10 @@ public final class TaskMemoryAccount {
 
     /** Creates one task's reservation ledger; memory demand is resolved when allocation is requested. */
     public TaskMemoryAccount(String taskId, String queryId,
-                             SubmitTaskRequest request, TaskDescriptor descriptor, String taskType) {
+                             SubmitTaskRequest request, String taskType) {
         this.taskId = taskId;
         this.queryId = queryId;
         this.request = request;
-        this.descriptor = descriptor;
         this.taskType = taskType;
     }
 
@@ -54,24 +50,19 @@ public final class TaskMemoryAccount {
     }
 
     int stageId() {
-        return request == null ? descriptor.stageId() : request.taskRequest().getAttempt().getStageId();
+        return request.taskRequest().getAttempt().getStageId();
     }
 
     String taskType() {
         return taskType;
     }
 
-    /** Resolves the canonical grant first; descriptor-only tasks are test wiring. */
+    /** Resolves the canonical grant from the canonical SubmitTaskRequest. */
     public long requestedNativeMemoryBytes() {
-        if (request != null) {
-            return request.taskRequest().getResourceGrant().getNativeMemoryBytes();
+        if (request == null) {
+            throw new IllegalStateException("task memory account requires a canonical SubmitTaskRequest");
         }
-        TaskDescriptor desc = descriptor;
-        if (desc == null) {
-            return 0;
-        }
-        TaskResourceLimit limit = desc.resourceLimit();
-        return (limit != null) ? limit.maxMemoryBytes() : 0;
+        return request.taskRequest().getResourceGrant().getNativeMemoryBytes();
     }
 
     /** Qualified JVM compaction uses a complete up-front working-set reservation, not Native growth. */
