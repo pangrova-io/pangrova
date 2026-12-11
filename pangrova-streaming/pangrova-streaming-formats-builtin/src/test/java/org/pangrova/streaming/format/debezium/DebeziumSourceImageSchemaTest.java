@@ -127,24 +127,44 @@ class DebeziumSourceImageSchemaTest {
     }
 
     @Test
-    void officialJsonDeclarationPreservesItsSourceTextAndOrdinaryBusinessString() {
-        String before = "{ \"count\": 1, \"label\": \"中文\" }";
-        String after = "[1, null, {\"count\":2}]";
-        Schema row = SchemaBuilder.struct().optional()
-                .field("payload", SchemaBuilder.string().name("io.debezium.data.Json").optional().build())
-                .field("label", Schema.STRING_SCHEMA).build();
-        var record = record(encode(row, new Struct(row).put("payload", before).put("label", before),
-                new Struct(row).put("payload", after).put("label", after)));
+    void officialJsonDeclarationPreservesItsSourceTextAndOrdinaryBusinessString() throws Exception {
+        // Representative distinct, actual pgoutput JSON and JSONB text from PostgreSQL 16.
+        // In particular, the JSONB value is not the original statement's input text.
+        String json = "{  \"z\" : [1.2300, null], \"中文\" : \"雪\", \"a\" : 2 }";
+        String jsonb = "{\"a\": 2, \"z\": [1.2300, null], \"中文\": \"雪\"}";
+        Schema logicalJson = SchemaBuilder.string().name("io.debezium.data.Json").optional().build();
+        Schema row = SchemaBuilder.struct().optional().field("json", logicalJson).field("jsonb", logicalJson)
+                .field("text", Schema.STRING_SCHEMA).build();
+        var record = record(encode(row, new Struct(row).put("json", json).put("jsonb", jsonb).put("text", json),
+                new Struct(row).put("json", "null").put("jsonb", null).put("text", "null")));
+        // The official Kafka Connect JsonConverter emits this complete outer envelope.
+        // The inner strings are the downstream byte-fidelity oracle, not the original INSERT literal.
+        var emitted = org.pangrova.common.json.CanonicalJsonMapper.readTree(
+                new String(record.value(), java.nio.charset.StandardCharsets.UTF_8)).path("payload");
+        var before = emitted.path("before");
+        var after = emitted.path("after");
+        assertThat(before.path("json").textValue()).isEqualTo(json);
+        assertThat(before.path("jsonb").textValue()).isEqualTo(jsonb);
+        assertThat(before.path("text").textValue()).isEqualTo(json);
+        assertThat(after.path("json").textValue()).isEqualTo("null");
+        assertThat(after.path("jsonb").isNull()).isTrue();
+        assertThat(after.path("text").textValue()).isEqualTo("null");
+
         var converter = new DebeziumJsonConverter();
         var decoded = converter.decode(record).envelopes().get(0);
-        assertThat(decoded.before().get("payload")).isEqualTo(before);
-        assertThat(decoded.after().get("payload")).isEqualTo(after);
-        assertThat(decoded.after().get("label")).isEqualTo(after);
+        assertThat(decoded.before().get("json")).isEqualTo(before.path("json").textValue());
+        assertThat(decoded.before().get("jsonb")).isEqualTo(before.path("jsonb").textValue());
+        assertThat(decoded.before().get("text")).isEqualTo(before.path("text").textValue());
+        assertThat(decoded.after().get("json")).isEqualTo(after.path("json").textValue());
+        assertThat(decoded.after().containsColumn("jsonb")).isTrue();
+        assertThat(decoded.after().get("jsonb")).isNull();
+        assertThat(decoded.after().get("text")).isEqualTo(after.path("text").textValue());
         var observed = converter.observeImageSchema(record).orElseThrow().requireRecord(record, 1);
         assertThat(observed.envelopes().get(0).before()).isEqualTo(observed.envelopes().get(0).after());
         var fields = observed.envelopes().get(0).after().children();
-        assertThat(fields.get(0)).isEqualTo(new DeclaredType(new TypeSignature("JSON"), true, List.of()));
-        assertThat(fields.get(1).signature().base()).isEqualTo("VARCHAR");
+        var exactJson = new DeclaredType(new TypeSignature("JSON"), true, List.of());
+        assertThat(fields.subList(0, 2)).containsExactly(exactJson, exactJson);
+        assertThat(fields.get(2).signature().base()).isEqualTo("VARCHAR");
         assertThat(observed.encodedRecordSha256()).isEqualTo(Sha256Digests.sha256Hex(record.value()));
     }
 
