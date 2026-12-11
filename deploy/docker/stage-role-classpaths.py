@@ -332,6 +332,7 @@ import org.pangrova.connector.api.plugin.ConnectorContext;
 import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
+import org.pangrova.protocol.catalog.LanceCompactionCatalogFormat;
 
 public class ReleaseIsolatedLanceProbe {
     private static final String FACTORY = "org.pangrova.connector.lance.LanceConnectorFactory";
@@ -376,16 +377,17 @@ public class ReleaseIsolatedLanceProbe {
             public Map<String, String> getProperties() { return Map.of("tenant_id", "release-probe"); }
             public Optional<ConnectorQueryAuthority> getQueryAuthority() { return Optional.empty(); }
         };
-        var seen = new java.util.concurrent.atomic.AtomicReference<ClassLoader>();
+        var listed = new java.util.concurrent.atomic.AtomicInteger();
         // This positive, read-only callback represents the host SPI, not a durable catalog
         // proof. Calling actual Lance metadata exercises the plugin's private dependencies.
         ManagedSourceCatalog catalog = (ManagedSourceCatalog) Proxy.newProxyInstance(host,
                 new Class<?>[] {ManagedSourceCatalog.class}, (object, method, arguments) -> {
+            require(Thread.currentThread().getContextClassLoader() == caller,
+                    "Lance host metadata callback did not restore its original context");
             return switch (method.getName()) {
                 case "deployment" -> new SourceCatalogDeployment(CATALOG, "release-probe", 1);
                 case "listSchemas" -> {
-                    require(requirePluginLoader(host, pluginArtifact) == seen.get(),
-                            "Metadata and factory entered different plugin owners");
+                    listed.incrementAndGet();
                     require(arguments[0].equals("release-probe") && arguments[1].equals("")
                             && ((Integer) arguments[2]) > 0, "Unexpected catalog SPI listing contract");
                     yield List.of("schema_probe");
@@ -395,26 +397,44 @@ public class ReleaseIsolatedLanceProbe {
         });
         for (int i = 2; i < args.length; i++) {
             ConnectorRole role = ConnectorRole.valueOf(args[i]);
+            listed.set(0);
+            var nativeCallbacks = new java.util.concurrent.atomic.AtomicInteger();
+            var catalogCallbacks = new java.util.concurrent.atomic.AtomicInteger();
             var context = new ConnectorContext() {
                 public Optional<org.pangrova.connector.api.metadata.NativeDatasetControlPlane>
                         nativeDatasetControlPlane() {
-                    seen.set(requirePluginLoader(host, pluginArtifact));
+                    require(Thread.currentThread().getContextClassLoader() == caller,
+                            "Lance Native control callback did not restore the original host context");
+                    nativeCallbacks.incrementAndGet();
                     return Optional.empty();
                 }
                 public Optional<ManagedSourceCatalog> managedSourceCatalog() {
+                    require(Thread.currentThread().getContextClassLoader() == caller,
+                            "Lance catalog lookup did not restore the original host context");
+                    catalogCallbacks.incrementAndGet();
                     return role == ConnectorRole.COORDINATOR ? Optional.of(catalog) : Optional.empty();
                 }
             };
+            ClassLoader plugin;
             try (var inventory = ConnectorPluginInventory.open(host, role, Optional.of(pluginRoot))) {
+                // Verify the actual artifact-owned service in its private scope, independently of host callbacks.
+                try (var lease = inventory.acquireService("lance", LanceCompactionCatalogFormat.class).orElseThrow()) {
+                    plugin = lease.call(format -> {
+                        ClassLoader owner = requirePluginLoader(host, pluginArtifact);
+                        require(format.getClass().getClassLoader() == owner,
+                                "Lance shared format service did not use the factory artifact owner");
+                        return owner;
+                    });
+                }
                 var factory = inventory.registry().require("lance");
                 Map<String, String> properties = Map.of("warehouse", "file:///release-probe/warehouse");
                 require(factory.storageContract().provider().equals("lance"), "Unexpected Lance storage contract");
                 factory.validateConfiguration(properties);
-                seen.set(null);
                 var connector = factory.create(CATALOG, properties, context);
                 require(Thread.currentThread().getContextClassLoader() == caller, "Factory context was not restored");
                 try {
-                    require(seen.get() != null, "Lance factory never reached the host SPI context");
+                    require(nativeCallbacks.get() == 1 && catalogCallbacks.get() == 1,
+                            "Lance factory did not invoke both original host context ports exactly once");
                     if (role == ConnectorRole.COORDINATOR) {
                         require(connector.getMetadata(session).listSchemaNames(session).equals(List.of("schema_probe")),
                                 "Lance metadata did not traverse the actual SPI");
@@ -422,6 +442,8 @@ public class ReleaseIsolatedLanceProbe {
                         // A Worker has no managed catalog authority; initialize its decoding interfaces only.
                         require(connector.getMetadata(session) != null, "Worker metadata service did not initialize");
                     }
+                    require(listed.get() == (role == ConnectorRole.COORDINATOR ? 1 : 0),
+                            "Lance metadata host listing callback count changed");
                     var codec = connector.getOutputHandleCodec();
                     require(codec.codecVersion() > 0 && codec.typeUrl().contains("lance"),
                             "Lance output codec did not initialize");
@@ -432,6 +454,8 @@ public class ReleaseIsolatedLanceProbe {
                 require(Thread.currentThread().getContextClassLoader() == caller,
                         "Connector invocation did not restore host context");
             }
+            require(plugin.getResource("META-INF/services/org.pangrova.connector.api.plugin.ConnectorFactory") == null,
+                    "Lance plugin loader retained resources after catalog and inventory shutdown");
             System.out.println("Isolated Lance artifact and metadata SPI verified: " + role);
         }
     }
