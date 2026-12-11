@@ -1,6 +1,9 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.connector.runtime.lifecycle.ConnectorServiceAccess;
+import org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease;
+import org.pangrova.protocol.catalog.PaimonCatalogFormat;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
@@ -20,6 +23,13 @@ public record PaimonOriginalSdkWriteDeployment(BiPredicate<CatalogExecutionBindi
         Objects.requireNonNull(drafts);
         if (!drafts.isAbsolute()) throw new IllegalArgumentException("Expected an owned original SDK draft directory");
     }
+    /** Borrow the exact installed artifact for this pre-existing trusted role. */
+    public ConnectorServiceLease<PaimonCatalogFormat> acquireFormat(ConnectorServiceAccess services) {
+        return Objects.requireNonNull(services).acquireService("paimon", PaimonCatalogFormat.class)
+                .orElseThrow(() -> new IllegalStateException(
+                        "Original SDK writes require the installed Paimon format"));
+    }
+
     /** Install against the existing durable original query host, never against a caller-selected storage owner. */
     public OriginalSdkWriteRuntime open(PaimonAuthoritativeCatalogFactory catalogs, DataSource data) {
         return openRuntime(catalogs, data);

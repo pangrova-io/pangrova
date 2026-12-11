@@ -27,8 +27,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
-import org.pangrova.connector.api.enums.ConnectorRole;
-import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
+import org.pangrova.coordinator.metadata.PluginConnectorHandleFactory;
 import org.pangrova.protocol.catalog.PaimonCatalogFormat;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
@@ -54,6 +53,7 @@ import org.pangrova.security.api.enums.Privilege;
 import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec;
 import org.pangrova.server.coordinator.bootstrap.PaimonAuthoritativeCatalogFactory;
 import org.pangrova.server.coordinator.bootstrap.PaimonAuthoritativeCatalogFactory.Planned;
+import org.pangrova.server.coordinator.bootstrap.PaimonOriginalSdkWriteDeployment;
 import org.pangrova.testing.testkit.file.OssVersionedObjectFixture;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
@@ -163,15 +163,19 @@ class PaimonAuthoritativeCatalogFactoryIntegrationTest {
         T verify(PaimonAuthoritativeCatalogFactory.Catalog catalog, ClassLoader owner) throws Exception;
     }
 
-    private static <T> T scopedCatalog(DataSource db, Path pluginRoot,
+    private static <T> T scopedCatalog(DataSource db, Path scratch, Path pluginRoot,
             SourceCatalogDeployment deployment, ScopedCatalogProof<T> proof) throws Exception {
         ClassLoader host = PaimonAuthoritativeCatalogFactoryIntegrationTest.class.getClassLoader();
         ClassLoader caller = Thread.currentThread().getContextClassLoader();
         ClassLoader owner;
         T result;
-        try (var inventory = ConnectorPluginInventory.open(host, ConnectorRole.COORDINATOR,
-                Optional.of(pluginRoot));
-                var lease = inventory.acquireService("paimon", PaimonCatalogFormat.class).orElseThrow()) {
+        // Service ownership alone never qualifies a task or table. Exercise the same
+        // explicit deployment service acquisition used by the Coordinator startup.
+        var role = new PaimonOriginalSdkWriteDeployment((binding, tenant) -> false, scratch);
+        var factory = new PluginConnectorHandleFactory(host, ignored -> {
+            throw new AssertionError("Literal test catalog needs no secret resolution");
+        }, descriptor -> Optional.empty(), descriptor -> Optional.empty(), Optional.of(pluginRoot));
+        try (var lease = role.acquireFormat(factory)) {
             owner = lease.call(service -> {
                 ClassLoader selected = service.getClass().getClassLoader();
                 assertThat(selected).isNotSameAs(host).isSameAs(Thread.currentThread().getContextClassLoader());
@@ -194,6 +198,8 @@ class PaimonAuthoritativeCatalogFactoryIntegrationTest {
                             .PostgresTableStoreFactory().create(Optional.of(db)).control()).orElseThrow();
             result = proof.verify(authority.open(deployment), owner);
             assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(caller);
+        } finally {
+            factory.shutdown();
         }
         assertThat(owner.getResource("META-INF/services/" + PaimonCatalogFormat.class.getName())).isNull();
         assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(caller);
@@ -220,7 +226,7 @@ class PaimonAuthoritativeCatalogFactoryIntegrationTest {
         var deployment = new SourceCatalogDeployment("lake", descriptor.incarnationId(), 1);
         Path drafts = Files.createDirectory(scratch.resolve("scoped-drafts"));
         PaimonInitialRegistrationFixture.grantCreate(db);
-        var original = scopedCatalog(db, pluginRoot, deployment, (catalog, owner) -> {
+        var original = scopedCatalog(db, scratch, pluginRoot, deployment, (catalog, owner) -> {
             var created = PaimonInitialRegistrationFixture.create(db, catalog, "tenant",
                     "CREATE TABLE lake.db.docs (id BIGINT, region VARCHAR) PARTITIONED BY (region) "
                             + "WITH ('file.format' = 'parquet', 'manifest.merge-min-count' = '1000')");
@@ -236,7 +242,7 @@ class PaimonAuthoritativeCatalogFactoryIntegrationTest {
             return new ScopedPublication(first, firstIntent, pin, owner);
         });
 
-        scopedCatalog(db, pluginRoot, deployment, (catalog, owner) -> {
+        scopedCatalog(db, scratch, pluginRoot, deployment, (catalog, owner) -> {
             assertThat(owner).isNotSameAs(original.owner());
             var first = original.publication();
             UUID table = first.root().tableUuid();
@@ -290,20 +296,20 @@ class PaimonAuthoritativeCatalogFactoryIntegrationTest {
             var retained = new JdbcPaimonRetainedPublications(db);
             try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 100, 16, 24, 1024));
                  var endpoint = new PaimonIssuedWorkerIntegrationTest.OriginalCatalogEndpoint(db)) {
-                var first = scopedCatalog(db, coordinatorPlugins, deployment, (catalog, owner) -> {
+                var first = scopedCatalog(db, scratch, coordinatorPlugins, deployment, (catalog, owner) -> {
                     var created = PaimonInitialRegistrationFixture.create(db, catalog, "tenant",
                             "CREATE TABLE lake.db.docs (id BIGINT) WITH ('file.format'='parquet')");
                     return appendScopedIssued(db, catalog, owner, created.root().tableUuid(), journal,
                             endpoint, retained, workerPlugins, drafts, 101);
                 });
-                var second = scopedCatalog(db, coordinatorPlugins, deployment, (catalog, owner) -> {
+                var second = scopedCatalog(db, scratch, coordinatorPlugins, deployment, (catalog, owner) -> {
                     assertThat(owner).isNotSameAs(first.owner());
                     return appendScopedIssued(db, catalog, owner, first.publication().root().tableUuid(), journal,
                             endpoint, retained, workerPlugins, drafts, 202);
                 });
                 assertThat(first.publication().snapshot()).isOne();
                 assertThat(second.publication().snapshot()).isEqualTo(2);
-                scopedCatalog(db, coordinatorPlugins, deployment, (catalog, owner) -> {
+                scopedCatalog(db, scratch, coordinatorPlugins, deployment, (catalog, owner) -> {
                     int requests = wire.requests().size();
                     assertThat(catalog.replay(first.intent(), first.publication().root().tableUuid()))
                             .isEqualTo(first.publication());

@@ -472,8 +472,10 @@ public final class CoordinatorBootstrap {
                         nativeDatasetControl::qualifiedIcebergAuthority,
                         deployment -> nativeDatasetControl.catalogAuthority(deployment)::openIcebergCompactionStage));
             }
-            paimonFormatLease = connectorHandleFactory.acquireBundledService("paimon",
-                    org.pangrova.protocol.catalog.PaimonCatalogFormat.class).orElse(null);
+            paimonFormatLease = originalSdkWriteDeployment == null
+                    ? connectorHandleFactory.acquireBundledService("paimon",
+                            org.pangrova.protocol.catalog.PaimonCatalogFormat.class).orElse(null)
+                    : originalSdkWriteDeployment.acquireFormat(connectorHandleFactory);
             paimonCatalogFactory = PaimonAuthoritativeCatalogFactory.create(metadataDataSource, secretResolver,
                     modelAuthority, java.util.Optional.ofNullable(paimonFormatLease).map(
                             org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease::scopedService),
