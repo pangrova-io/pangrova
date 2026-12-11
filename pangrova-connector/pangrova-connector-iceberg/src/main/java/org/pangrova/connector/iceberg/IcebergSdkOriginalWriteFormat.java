@@ -31,6 +31,34 @@ import java.util.UUID;
 /** Actual SDK implementation of the independent private issued APPEND/OVERWRITE role. */
 @Internal
 public final class IcebergSdkOriginalWriteFormat implements IcebergOriginalSdkWriteFormat {
+    @Override public boolean supportsInitialSeed(
+            org.pangrova.connector.api.metadata.table.ConnectorTableMetadata definition) {
+        return IcebergInitialMetadata.supports(definition);
+    }
+
+    @Override public org.pangrova.protocol.catalog.IcebergInitialSeed initialSeed(
+            SourceCatalogDeclaration declaration,
+            org.pangrova.connector.api.metadata.table.ConnectorTableMetadata definition) {
+        return IcebergInitialMetadata.plan(declaration, definition);
+    }
+
+    @Override public void requireInitialSeed(SourceCatalogDeclaration declaration,
+            org.pangrova.protocol.catalog.IcebergInitialSeed seed) {
+        IcebergInitialMetadata.require(declaration, seed);
+    }
+
+    @Override public CatalogObjectMembership.ExactReceipt writeInitialSeed(SourceCatalogDeclaration declaration,
+            org.pangrova.protocol.catalog.IcebergInitialSeed seed, CatalogWriteObjectReservation.Authority authority,
+            Map<String, String> resolvedCatalog, Path drafts, long spoolLimit) throws java.io.IOException {
+        return IcebergInitialMetadata.write(declaration, seed, authority, resolvedCatalog, drafts, spoolLimit);
+    }
+
+    @Override public void verifyInitialSeed(SourceCatalogDeclaration declaration,
+            org.pangrova.protocol.catalog.IcebergInitialSeed seed, CatalogObjectMembership.ExactReceipt receipt,
+            Map<String, String> resolvedCatalog) throws java.io.IOException {
+        IcebergInitialMetadata.verify(declaration, seed, receipt, resolvedCatalog);
+    }
+
     @Override public boolean recognizes(TaskRequest request) {
         if (request.getTaskKind() != TaskKind.TASK_KIND_WRITE
                 || !request.getExecutionOptions().getWrite().getOutputBinding().hasConnector()) return false;

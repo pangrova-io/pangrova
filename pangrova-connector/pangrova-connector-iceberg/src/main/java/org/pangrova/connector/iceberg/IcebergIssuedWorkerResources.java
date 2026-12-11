@@ -107,8 +107,12 @@ final class IcebergIssuedWorkerResources implements ConnectorPageSinkProvider {
                 ObjectStoreProviders.openExplicit(location.profile()), Map.of(metadata.uri(), revision),
                 WINDOW_BYTES, STREAMS)) {
             var table = IcebergPublicationMetadata.read(io, metadata.uri());
-            if (!table.metadataFileLocation().equals(metadata.uri()) || table.currentSnapshot() == null
-                    || table.currentSnapshot().sequenceNumber() != parent.identity().sequence()) {
+            boolean sameVersion = parent.initial()
+                    ? table.currentSnapshot() == null && table.lastSequenceNumber() == 0
+                    : table.currentSnapshot() != null
+                            && table.currentSnapshot().snapshotId() == parent.identity().snapshot()
+                            && table.currentSnapshot().sequenceNumber() == parent.identity().sequence();
+            if (!table.metadataFileLocation().equals(metadata.uri()) || !sameVersion) {
                 throw new IllegalStateException("Original Iceberg metadata differs from the accepted parent sequence");
             }
             return table;

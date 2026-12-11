@@ -338,6 +338,12 @@ public class IcebergWriteObjectAuthorityIntegrationTest {
         return planOverwrite(db, previous, metadata, stores).record(db, winners);
     }
 
+    static Planned planInitialAppend(DataSource db, SourceCatalogDeclaration declaration, UUID controlTable,
+            TableMetadata metadata, Supplier<ObjectStoreAccessorProvider> stores) throws SQLException {
+        var location = IcebergReservedWritePlan.location(declaration, metadata.location());
+        return prepare(db, declaration, controlTable, metadata, location, stores);
+    }
+
     static Planned planAppend(DataSource db, Fixture previous, TableMetadata metadata,
             Supplier<ObjectStoreAccessorProvider> stores) throws SQLException {
         return prepare(db, previous.declaration(), previous.plan().controlTableId(), metadata, previous.location(),

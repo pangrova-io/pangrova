@@ -168,7 +168,7 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
             ConnectorSession session, IcebergTableHandle handle, OriginalMode mode) {
         var selected = acceptedPublications.lookup(session,
                 new SchemaTableName(handle.schemaName(), handle.tableName()), java.util.OptionalLong.empty());
-        if (selected.isEmpty()) return Optional.empty();
+        if (selected.isEmpty()) return originalInitialOutput(session, handle, mode);
         var parent = selected.orElseThrow();
         if (!handle.snapshotId().equals(Optional.of(parent.snapshot()))
                 || !parent.tableRoot().equals(handle.tableLocation())
@@ -195,6 +195,28 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
             if (mode == OriginalMode.CDC) {
                 org.pangrova.connector.iceberg.write.IcebergCdcPageSink.requireSupported(table, result);
             }
+            return Optional.of(result.asOriginalPublication());
+        });
+    }
+
+    private Optional<IcebergOutputTableHandle> originalInitialOutput(
+            ConnectorSession session, IcebergTableHandle handle, OriginalMode mode) {
+        if (mode != OriginalMode.APPEND) return Optional.empty();
+        var selected = acceptedPublications.initialWriteSeed(session,
+                new SchemaTableName(handle.schemaName(), handle.tableName()));
+        if (selected.isEmpty()) return Optional.empty();
+        var seed = selected.orElseThrow();
+        if (handle.snapshotId().isPresent() || !seed.tableRoot().equals(handle.tableLocation())
+                || !seed.metadataUri().equals(handle.metadataFileLocation())
+                || !IcebergTableHandle.READ_MODE_FULL.equals(handle.readMode())) {
+            throw new IllegalArgumentException("First original Iceberg write must target its exact empty CREATE seed");
+        }
+        return acceptedPublications.withInitialTable(seed, table -> {
+            var metadata = table.operations().current();
+            if (metadata.spec().isPartitioned() || !metadata.sortOrder().isUnsorted()
+                    || !metadata.encryptionKeys().isEmpty()) return Optional.empty();
+            IcebergReadBinder.validateSelected(table, handle);
+            var result = (IcebergOutputTableHandle) IcebergOutputHandles.forInsert(handle, table);
             return Optional.of(result.asOriginalPublication());
         });
     }

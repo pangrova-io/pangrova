@@ -8,7 +8,36 @@ import java.util.Objects;
 /** The single original metadata member needed to encode a new issued Iceberg data file. */
 @Internal
 public record IcebergOriginalWriteParent(
-        RetainedIcebergSnapshot.Identity identity, CatalogObjectMembership.ExactReceipt metadata) {
+        Identity identity, CatalogObjectMembership.ExactReceipt metadata) {
+    /** The initial empty seed has no positive snapshot and no sequence advance. */
+    public record Identity(java.util.UUID tableUuid, String tableRoot, String metadataUri, long snapshot,
+            long sequence, String membershipDigest) {
+        public Identity {
+            Objects.requireNonNull(tableUuid);
+            Objects.requireNonNull(tableRoot);
+            Objects.requireNonNull(metadataUri);
+            if (!((snapshot > 0 && sequence > 0) || (snapshot == -1 && sequence == 0))
+                    || !org.pangrova.common.crypto.Sha256Digests.isSha256Hex(membershipDigest)) {
+                throw new IllegalArgumentException("Incomplete original Iceberg parent identity");
+            }
+        }
+    }
+
+    public IcebergOriginalWriteParent(RetainedIcebergSnapshot.Identity original,
+            CatalogObjectMembership.ExactReceipt metadata) {
+        this(new Identity(original.tableUuid(), original.tableRoot(), original.metadataUri(),
+                original.snapshot(), original.sequence(), original.membershipDigest()), metadata);
+    }
+
+    public boolean initial() { return identity.snapshot() == -1; }
+
+    public static IcebergOriginalWriteParent fromInitial(
+            org.pangrova.connector.api.metadata.IcebergInitialWriteSeed seed) {
+        return new IcebergOriginalWriteParent(new Identity(seed.tableUuid(), seed.tableRoot(),
+                seed.metadataUri(), -1, 0, seed.membershipDigest()), new CatalogObjectMembership.ExactReceipt(
+                        seed.metadataUri(), seed.metadata().revision(), seed.metadata().sha256()));
+    }
+
     public IcebergOriginalWriteParent {
         Objects.requireNonNull(identity);
         Objects.requireNonNull(metadata);

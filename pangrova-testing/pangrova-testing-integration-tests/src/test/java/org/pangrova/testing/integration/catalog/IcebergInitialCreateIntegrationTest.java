@@ -1,0 +1,174 @@
+package org.pangrova.testing.integration.catalog;
+
+import org.apache.iceberg.TableMetadataParser;
+import org.apache.iceberg.catalog.Namespace;
+import org.apache.iceberg.inmemory.InMemoryFileIO;
+import org.apache.iceberg.inmemory.InMemoryInputFile;
+import org.apache.iceberg.jdbc.JdbcCatalog;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
+import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
+import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.connector.api.plugin.ConnectorContext;
+import org.pangrova.connector.api.plugin.ConnectorFactory;
+import org.pangrova.connector.iceberg.IcebergConnectorFactory;
+import org.pangrova.connector.iceberg.IcebergReservedWritePlan;
+import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
+import org.pangrova.coordinator.metadata.PluginConnectorHandleFactory;
+import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
+import org.pangrova.metadata.api.catalog.CatalogDescriptor;
+import org.pangrova.metadata.api.enums.CatalogState;
+import org.pangrova.metadata.api.enums.CatalogType;
+import org.pangrova.metadata.api.session.MetadataSessionContext;
+import org.pangrova.metadata.connector.DefaultConnectorSession;
+import org.pangrova.metadata.security.MetadataTableControlPolicyProjections;
+import org.pangrova.persistence.ai.postgresql.embedding.JdbcCurrentModelAuthority;
+import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
+import org.pangrova.persistence.catalog.postgresql.source.JdbcIcebergOriginalWriteReads;
+import org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog;
+import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
+import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
+import org.pangrova.persistence.workflow.postgresql.security.PostgresTableControlWriteAuthority;
+import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.server.coordinator.bootstrap.IcebergOriginalSdkWriteDeployment;
+
+import javax.sql.DataSource;
+import java.net.URL;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Collections;
+import java.util.Enumeration;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Optional;
+import java.util.OptionalLong;
+import java.util.Set;
+import java.util.function.Supplier;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/** Explicit separately installed official SDK role: original foreground CREATE then first actual issued write. */
+public final class IcebergInitialCreateIntegrationTest {
+    private IcebergInitialCreateIntegrationTest() {}
+
+    public static void exercise(DataSource db, Path scratch, Path plugins, StorageType provider) throws Exception {
+        if (provider == StorageType.S3) {
+            S3SdkWireFixture.exercise(scratch, "fixture-bucket", fixture ->
+                    verify(db, scratch, plugins, provider, fixture.wire().endpoint(), fixture::provider));
+        } else {
+            OssSdkWireFixture.exerciseDefaultTrust(scratch, "iceberg-initial-create", fixture ->
+                    verify(db, scratch, plugins, provider, fixture.wire().endpoint(), fixture::provider));
+        }
+    }
+
+    private static void verify(DataSource db, Path scratch, Path plugins, StorageType provider, String endpoint,
+            Supplier<ObjectStoreAccessorProvider> stores) throws Exception {
+        PaimonCatalogAuthorityIntegrationTest.installSecurity(db);
+        PaimonInitialRegistrationFixture.grantCreate(db);
+        var descriptor = descriptor(db, provider, endpoint);
+        var deployment = new SourceCatalogDeployment("lake", descriptor.incarnationId(), descriptor.revision());
+        try (var sdk = new JdbcCatalog(ignored -> new InMemoryFileIO(), null, true)) {
+            sdk.initialize("lake", descriptor.properties());
+            sdk.createNamespace(Namespace.of("db"));
+        }
+        var catalogs = new PostgresCatalogDeploymentRepository(db);
+        catalogs.saveCatalogDescriptor(descriptor);
+        var drafts = Files.createDirectory(scratch.resolve("drafts"));
+        var qualifier = CatalogExecutionBindingFactory.from(descriptor);
+        var models = new JdbcCurrentModelAuthority();
+        // The test harness also uses the bundled SDK independently for readback and its established Worker driver.
+        // Only the standalone Coordinator inventory selects the separately installed role here.
+        ClassLoader parent = new ClassLoader(IcebergInitialCreateIntegrationTest.class.getClassLoader()) {
+            @Override public Enumeration<URL> getResources(String name) throws java.io.IOException {
+                if (name.equals("META-INF/services/" + ConnectorFactory.class.getName())) {
+                    return Collections.emptyEnumeration();
+                }
+                return super.getResources(name);
+            }
+        };
+        var inventory = new PluginConnectorHandleFactory(parent, ignored -> "fixture", ignored -> Optional.empty(),
+                ignored -> Optional.empty(), Optional.of(plugins));
+        try {
+            var role = new IcebergOriginalSdkWriteDeployment(
+                    (binding, tenant) -> qualifier.equals(binding) && "tenant".equals(tenant), drafts, 16L * 1024 * 1024);
+            var original = role.open(inventory, ignored -> "fixture", models, db, catalogs::getCatalogDescriptor);
+            String sql = "CREATE TABLE lake.db.docs (id BIGINT) WITH ('format-version'='2')";
+            try (var query = new PaimonInitialRegistrationFixture(db, "tenant", sql, true)) {
+                var context = query.context();
+                assertThat(original.supportsCreate(descriptor, "tenant", context)).isTrue();
+                original.create(descriptor, context);
+                var terminal = new JdbcWriteCommitJournal(db).getReceipt(context.queryId()).orElseThrow();
+                assertThat(terminal.publication()).isNull();
+            }
+        } finally {
+            inventory.shutdown();
+        }
+        var key = new SourceTableKey("tenant", new SchemaTableName("db", "docs"));
+        var parentSeed = new JdbcIcebergOriginalWriteReads(db).parent(deployment, key, OptionalLong.empty());
+        assertThat(parentSeed.parent().initial()).isTrue();
+        var seed = parentSeed.parent();
+        var declaration = new SourceCatalogDeclaration(deployment, "iceberg", descriptor.properties(), Set.of("tenant"));
+        var location = IcebergReservedWritePlan.location(declaration, seed.identity().tableRoot());
+        // Independently reopen the actual provider revision before the first Worker allocation.
+        byte[] emptyBytes;
+        try (var store = stores.get(); var input = store.accessor(location.profile()).openRevisionRange(
+                location, seed.metadata().revision(), 0, seed.metadata().revision().sizeBytes())) {
+            emptyBytes = input.readAllBytes();
+        }
+        var empty = TableMetadataParser.read(new InMemoryInputFile(seed.metadata().uri(), emptyBytes));
+        assertThat(empty.currentSnapshot()).isNull();
+        assertThat(empty.lastSequenceNumber()).isZero();
+        var host = new JdbcManagedSourceCatalog(db, deployment, ignored -> {
+            throw new AssertionError("Initial write selection must not enter another execution");
+        }, new JdbcExecutionTransactionFence(), models,
+                new PostgresTableControlWriteAuthority(new MetadataTableControlPolicyProjections()));
+        var context = new ConnectorContext() {
+            @Override public Optional<NativeDatasetControlPlane> nativeDatasetControlPlane() { return Optional.empty(); }
+            @Override public Optional<ManagedSourceCatalog> managedSourceCatalog() { return Optional.of(host); }
+        };
+        var connector = new IcebergConnectorFactory().create("lake", descriptor.properties(), context);
+        try {
+            var session = DefaultConnectorSession.fromSessionContext(new MetadataSessionContext("alice", "lake",
+                    "db", "UTC", "en", Map.of(), "tenant", "", "initial-create-first-insert"));
+            var metadata = connector.getMetadata(session);
+            var table = metadata.getTableHandle(session, key.table());
+            assertThat(metadata.supportsOriginalSdkInsert(session, table)).isTrue();
+            var output = metadata.beginInsert(session, table);
+            assertThat(output.requiresOriginalSdkPublication()).isTrue();
+            assertThat(output.writeBaseSnapshotId().orElseThrow()).isEqualTo(-1);
+            assertThat(output.tableIdentity().orElseThrow().formatTableUuid()).isEqualTo(empty.uuid());
+        } finally {
+            connector.shutdown();
+        }
+        var scope = new CatalogObjectMembership.Scope(location.revisionScopeSha256(), seed.identity().tableRoot());
+        var plan = IcebergWriteObjectAuthorityIntegrationTest.planInitialAppend(
+                db, declaration, parentSeed.controlTableId(), empty, stores);
+        IcebergIssuedWorkerIntegrationTest.originalInitialRoleWrite(db, plan, empty,
+                Map.of(seed.metadata().uri(), seed.metadata().toMembershipReceipt(scope)), stores, drafts);
+        assertThat(host.initialIcebergWriteSeed(key)).isEmpty();
+        assertThat(host.retainedIcebergSnapshot(key, OptionalLong.empty()).orElseThrow().sequence()).isOne();
+    }
+
+    private static CatalogDescriptor descriptor(DataSource db, StorageType provider, String endpoint) throws Exception {
+        String scheme = provider.name().toLowerCase(java.util.Locale.ROOT);
+        String prefix = "native.storage." + scheme + ".";
+        var properties = new HashMap<>(Map.of("type", "jdbc", "warehouse", scheme + "://fixture-bucket/warehouse",
+                prefix + "endpoint", endpoint, prefix + "region", provider == StorageType.S3 ? "us-west-1" : "cn-hangzhou",
+                prefix + "path-style-access", "true", prefix + "tls-enabled", "true",
+                prefix + "access-key", "fixture", prefix + "secret-key", "fixture"));
+        try (var c = db.getConnection()) {
+            properties.put("uri", c.getMetaData().getURL().split("\\?", 2)[0]);
+            properties.put("jdbc.user", c.getMetaData().getUserName());
+            if (db instanceof org.postgresql.ds.PGSimpleDataSource pg && pg.getPassword() != null) {
+                properties.put("jdbc.password", pg.getPassword());
+            }
+            properties.put("jdbc.schema-version", "V1");
+            properties.put("jdbc.currentSchema", c.getSchema());
+        }
+        return new CatalogDescriptor("lake", CatalogType.CONNECTOR, "iceberg", CatalogState.ACTIVE,
+                properties, "", Set.of("tenant"));
+    }
+}

@@ -44,6 +44,24 @@ public final class CompositeOriginalSdkWriteRuntime implements OriginalSdkWriteR
         return matching(role -> role.supportsCreate(catalog, tenant)).isPresent();
     }
 
+    @Override public boolean supportsCreate(CatalogDescriptor catalog, String tenant,
+            StatementExecutionContext context) {
+        return matching(role -> role.supportsCreate(catalog, tenant, context)).isPresent();
+    }
+
+    @Override public boolean supportsCreateRecovery(CatalogDescriptor catalog, WriteCommitEntry intent) {
+        return matching(role -> role.qualifies(catalog, intent.tenantId())
+                && role.supportsCreateRecovery(catalog, intent)).isPresent();
+    }
+
+    @Override public WriteRecoveryOutcome recoverCreate(CatalogDescriptor catalog, WriteCommitEntry intent,
+            long claimedToken) {
+        return matching(role -> role.qualifies(catalog, intent.tenantId())
+                && role.supportsCreateRecovery(catalog, intent))
+                .map(role -> role.recoverCreate(catalog, intent, claimedToken))
+                .orElse(WriteRecoveryOutcome.QUARANTINED);
+    }
+
     @Override public OriginalSdkWritePlan prepare(ExecutionAnchor owner, String tenant, CatalogDescriptor catalog,
             ConnectorOutputTableHandle handle, WriteOutputBinding output) {
         return write(catalog, tenant).prepare(owner, tenant, catalog, handle, output);
@@ -70,7 +88,7 @@ public final class CompositeOriginalSdkWriteRuntime implements OriginalSdkWriteR
     }
 
     @Override public void create(CatalogDescriptor catalog, StatementExecutionContext context) {
-        matching(role -> role.supportsCreate(catalog, context.session().tenantId())).orElseThrow(
+        matching(role -> role.supportsCreate(catalog, context.session().tenantId(), context)).orElseThrow(
                 () -> new IllegalStateException("No independent qualified original SDK CREATE role"))
                 .create(catalog, context);
     }

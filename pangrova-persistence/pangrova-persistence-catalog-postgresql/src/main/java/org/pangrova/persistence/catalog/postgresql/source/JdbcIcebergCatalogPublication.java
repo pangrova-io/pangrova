@@ -190,7 +190,7 @@ final class JdbcIcebergCatalogPublication {
             // The empty initial metadata itself must carry its original durable ACK.
             // A legacy catalog pointer or a current HEAD is not bootstrap authority.
             if (!inventory.rows.containsKey(baseUri)) {
-                throw new IllegalStateException("Initial Iceberg metadata has no original verified slot");
+                inventory.add(JdbcIcebergInitialSeedReads.inherited(c, p, baseUri));
             }
         } else {
             parent = retainedParent(c, p, baseUri, inventory);

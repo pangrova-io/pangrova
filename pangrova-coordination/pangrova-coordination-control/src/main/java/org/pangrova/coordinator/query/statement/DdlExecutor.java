@@ -165,7 +165,8 @@ public final class DdlExecutor {
                             new org.pangrova.security.api.identity.UserIdentity(user.principal(), user.groups(),
                                     attributes, user.authenticatedAt()), session, metadata);
                 });
-        var original = originalSdkWrites.filter(runtime -> runtime.supportsCreate(descriptor, context.tenantId()));
+        var original = originalSdkWrites.filter(
+                runtime -> runtime.supportsCreate(descriptor, context.tenantId(), statement));
         if (original.isPresent()) {
             if (statement == null || !GeneratedColumnMetadataCodec.decode(declaration.properties())
                     .getDefinitionsList().isEmpty()) {

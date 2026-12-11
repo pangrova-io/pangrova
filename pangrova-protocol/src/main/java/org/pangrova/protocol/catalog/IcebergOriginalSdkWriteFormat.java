@@ -15,6 +15,36 @@ import java.util.Objects;
 /** Explicit private original SDK write role. Iceberg SDK classes remain inside the format loader. */
 @Internal
 public interface IcebergOriginalSdkWriteFormat {
+    /** Existing ordinary DDL for other shapes is not implicitly promoted to the original seed role. */
+    default boolean supportsInitialSeed(org.pangrova.connector.api.metadata.table.ConnectorTableMetadata definition) {
+        return false;
+    }
+
+    /** Format owns the official empty metadata bytes; no external object is touched during planning. */
+    default IcebergInitialSeed initialSeed(SourceCatalogDeclaration declaration,
+            org.pangrova.connector.api.metadata.table.ConnectorTableMetadata definition) {
+        throw new UnsupportedOperationException("Original Iceberg CREATE role is not installed");
+    }
+
+    /** Recheck the exact SDK seed against the current non-secret declaration before any physical submission. */
+    default void requireInitialSeed(SourceCatalogDeclaration declaration, IcebergInitialSeed seed) {
+        throw new UnsupportedOperationException("Original Iceberg CREATE role is not installed");
+    }
+
+    /** One actual original provider submission through the already bound DDL authority. */
+    default CatalogObjectMembership.ExactReceipt writeInitialSeed(SourceCatalogDeclaration declaration,
+            IcebergInitialSeed seed, CatalogWriteObjectReservation.Authority authority,
+            Map<String, String> resolvedCatalog, Path drafts, long spoolLimit) throws java.io.IOException {
+        throw new UnsupportedOperationException("Original Iceberg CREATE role is not installed");
+    }
+
+    /** Independent exact version readback and official empty metadata reopen. */
+    default void verifyInitialSeed(SourceCatalogDeclaration declaration, IcebergInitialSeed seed,
+            CatalogObjectMembership.ExactReceipt receipt, Map<String, String> resolvedCatalog)
+            throws java.io.IOException {
+        throw new UnsupportedOperationException("Original Iceberg CREATE role is not installed");
+    }
+
     boolean recognizes(TaskRequest request);
 
     OriginalSdkWriteAdmission.Iceberg reopenWorker(TaskRequest request, SourceCatalogDeclaration declaration);

@@ -25,6 +25,9 @@ public interface TableControlStore {
 
     Optional<TableControlRecord> findById(UUID tableId);
 
+    /** Existing durable original CREATE intent protects its isolated name against ordinary re-registration. */
+    default boolean hasPendingOriginalCreate(UUID tableId) { return false; }
+
     List<TableControlRecord> listByCatalog(String catalog);
 
     List<TableControlRecord> listAll();

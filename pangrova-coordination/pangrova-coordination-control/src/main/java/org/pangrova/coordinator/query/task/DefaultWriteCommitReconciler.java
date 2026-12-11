@@ -79,6 +79,8 @@ public final class DefaultWriteCommitReconciler implements WriteCommitReconciler
         if (entry.state() != WriteCommitState.ABORTED || entry.publication() != null) {
             throw new IllegalArgumentException("Observed staging cleanup requires an unpublished abort");
         }
+        if (org.pangrova.security.codec.authorization.OriginalCreateAuthorizationReceiptCodec.MODE
+                .equals(entry.writeMode())) return false;
         SchemaTableName table = parseTable(entry.tableName());
         if (table == null || catalog == null) return false;
         var handle = decodeExactHandle(entry, table, catalog);
@@ -115,6 +117,13 @@ public final class DefaultWriteCommitReconciler implements WriteCommitReconciler
         ConnectorMetadata metadata = null;
         ConnectorOutputTableHandle handle = null;
         try {
+            if (org.pangrova.security.codec.authorization.OriginalCreateAuthorizationReceiptCodec.MODE
+                    .equals(entry.writeMode())) {
+                var runtime = originalSdkWrites.filter(value -> value.qualifies(catalog.getDescriptor(),
+                        entry.tenantId()) && value.supportsCreateRecovery(catalog.getDescriptor(), entry));
+                return runtime.isEmpty() ? WriteRecoveryOutcome.QUARANTINED
+                        : runtime.orElseThrow().recoverCreate(catalog.getDescriptor(), entry, claimedToken);
+            }
             metadata = catalog.getMetadata(session);
             boolean realtime = org.pangrova.connector.api.metadata.RealtimeCdcOutputHandle.MODE
                     .equals(entry.writeMode());

@@ -111,7 +111,10 @@ public record IcebergOutputTableHandle(
         }
         staticPartitions.forEach((key, value) -> requireText(key, "static partition column"));
         declarationProperties = IcebergDeclarationProperties.requireCanonical(declarationProperties);
-        if (originalPublication && (baseSnapshotId <= 0 || formatVersion != 2
+        // Base -1 is exclusively the first INSERT shape. The existing host and issued Worker
+        // must independently select its original committed empty CREATE seed; a handle is not authority.
+        boolean initialInsert = baseSnapshotId == -1 && MODE_INSERT.equals(writeMode);
+        if (originalPublication && (baseSnapshotId <= 0 && !initialInsert || formatVersion != 2
                 || !MODE_INSERT.equals(writeMode) && !MODE_MERGE.equals(writeMode)
                     && !(MODE_OVERWRITE.equals(writeMode)
                         && overwriteScope == IcebergOverwriteScope.WHOLE_TABLE))) {

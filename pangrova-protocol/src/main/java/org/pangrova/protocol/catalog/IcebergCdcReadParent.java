@@ -14,7 +14,7 @@ public record IcebergCdcReadParent(IcebergOriginalWriteParent parent, int member
 
     public IcebergCdcReadParent {
         Objects.requireNonNull(parent);
-        if (memberCount <= 0 || memberCount > MAX_MEMBERS) {
+        if (parent.initial() || memberCount <= 0 || memberCount > MAX_MEMBERS) {
             throw new IllegalArgumentException("Original Iceberg CDC retained membership exceeds its bounded cohort");
         }
     }

@@ -106,6 +106,7 @@ public enum SharedPackagePolicy {
             "org.pangrova.protocol.catalog.IcebergCompactionFinalizationFormat",
             "org.pangrova.protocol.catalog.IcebergCompactionPlanningFormat",
             "org.pangrova.protocol.catalog.IcebergCompactionTerminalEvidence",
+            "org.pangrova.protocol.catalog.IcebergInitialSeed",
             "org.pangrova.protocol.catalog.IcebergIssuedWrite",
             "org.pangrova.protocol.catalog.IcebergOriginalSdkWriteFormat",
             "org.pangrova.protocol.catalog.IcebergOriginalWriteIntent",

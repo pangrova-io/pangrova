@@ -22,6 +22,18 @@ public interface OriginalSdkWriteRuntime {
         return qualifies(catalog, tenant);
     }
 
+    /** Some roles independently qualify the actual original CREATE declaration shape. */
+    default boolean supportsCreate(CatalogDescriptor catalog, String tenant, StatementExecutionContext context) {
+        return supportsCreate(catalog, tenant);
+    }
+
+    /** Exact original CREATE recovery never borrows an ordinary DML output handle or permissions. */
+    default boolean supportsCreateRecovery(CatalogDescriptor catalog, WriteCommitEntry intent) { return false; }
+
+    default WriteRecoveryOutcome recoverCreate(CatalogDescriptor catalog, WriteCommitEntry intent, long claimedToken) {
+        return WriteRecoveryOutcome.QUARANTINED;
+    }
+
     /** After the ordinary SQL admission and exact handle, bind the existing original task contract. */
     OriginalSdkWritePlan prepare(ExecutionAnchor owner, String tenant, CatalogDescriptor catalog,
             ConnectorOutputTableHandle handle, WriteOutputBinding output);

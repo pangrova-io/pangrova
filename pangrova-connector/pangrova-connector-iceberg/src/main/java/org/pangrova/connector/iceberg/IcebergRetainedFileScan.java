@@ -71,6 +71,40 @@ public final class IcebergRetainedFileScan {
         }
     }
 
+    /** The previously committed original CREATE is an empty SDK table, not a positive retained snapshot. */
+    static <T> T withInitialTable(org.pangrova.connector.api.metadata.IcebergInitialWriteSeed seed,
+            Supplier<ObjectStoreAccessorProvider> stores, TableRead<T> action) throws IOException {
+        var location = IcebergReservedWritePlan.location(seed.catalog(), seed.tableRoot());
+        var scope = new CatalogObjectMembership.Scope(location.revisionScopeSha256(), seed.tableRoot());
+        var member = seed.metadata();
+        var exact = new CatalogObjectMembership.ExactReceipt(seed.metadataUri(), member.revision(), member.sha256());
+        var membership = CatalogObjectMembership.retained(scope, List.of(exact.toMembershipReceipt(scope)).iterator());
+        if (!Sha256Digests.equalSha256(membership.digest(scope), seed.membershipDigest())) {
+            throw new IllegalArgumentException("Empty Iceberg seed differs from its exact original seal");
+        }
+        try (var store = stores.get()) {
+            var relative = seed.metadataUri().substring(seed.tableRoot().length() + 1);
+            org.pangrova.filesystem.api.object.ReservedObjectTransfer.verifyOriginal(
+                    store.accessor(location.profile()), location, relative,
+                    new org.pangrova.filesystem.api.object.ReservedObjectTransfer.Intent(
+                            location.exactTarget(relative, member.revision().sizeBytes()), member.sha256()),
+                    member.revision(), () -> {});
+        }
+        try (var io = IcebergRetainedFileIO.open(seed.tableRoot(), location, stores.get(),
+                Map.of(seed.metadataUri(), member.revision()), IcebergExactInputFile.MAX_WINDOW_BYTES, 4)) {
+            var metadata = IcebergPublicationMetadata.read(io, seed.metadataUri());
+            if (metadata.formatVersion() != 2 || metadata.currentSnapshot() != null
+                    || metadata.lastSequenceNumber() != 0 || !metadata.snapshots().isEmpty()
+                    || !metadata.uuid().equals(seed.tableUuid().toString())
+                    || !metadata.location().equals(seed.tableRoot())
+                    || !metadata.metadataFileLocation().equals(seed.metadataUri())) {
+                throw new IllegalStateException("Original CREATE seed differs from actual empty SDK metadata");
+            }
+            String source = seed.catalog().deployment().catalog() + "." + seed.key().table();
+            return action.apply(new BaseTable(new StaticTableOperations(metadata, io), source));
+        }
+    }
+
     private record TableView(BaseTable table, IcebergRetainedFileIO io) implements AutoCloseable {
         @Override public void close() { io.close(); }
     }

@@ -15,6 +15,7 @@ import org.pangrova.common.file.CopyFileCommitClaim;
 import org.pangrova.common.file.CopyFilePublication;
 import org.pangrova.connector.api.commit.NativeWriteFinalization;
 import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec;
+import org.pangrova.security.codec.authorization.OriginalCreateAuthorizationReceiptCodec;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -252,8 +253,11 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
 
     @Override
     public WriteCommitState recordIntent(WriteCommitEntry entry) {
-        requireSynchronousWrite(entry);
         Objects.requireNonNull(entry, "entry must not be null");
+        if (OriginalCreateAuthorizationReceiptCodec.MODE.equals(entry.writeMode())) {
+            throw new IllegalArgumentException("Original CREATE needs its dedicated admitted transaction");
+        }
+        requireSynchronousWrite(entry);
         if (entry.state() != WriteCommitState.PENDING) {
             throw new IllegalArgumentException("Only PENDING write intents may be recorded");
         }
@@ -261,8 +265,42 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
                 entry.authorizationReceipt().authorizationScope()).equals(entry.authorizationReceipt())) {
             throw new IllegalArgumentException("Write receipt declaration differs from its canonical scope");
         }
-        try (Connection conn = dataSource.getConnection();
-             PreparedStatement ps = conn.prepareStatement(INSERT_ENTRY)) {
+        try (Connection conn = dataSource.getConnection()) {
+            return recordIntent(conn, entry);
+        } catch (SQLException e) {
+            LOG.error("event=write_commit_intent_failed queryId={} error={}",
+                    entry.queryId(), e.getMessage(), e);
+            throw new JournalWriteException(
+                    "Failed to record write commit intent for queryId=" + entry.queryId(), e,
+                    JournalAdmissionOutcome.ACCEPTED_UNESTABLISHED);
+        }
+    }
+
+    /** The already fenced CREATE owner records its original intent on the namespace/seed preparation transaction. */
+    public static WriteCommitState recordOriginalCreateIntent(Connection connection, WriteCommitEntry entry)
+            throws SQLException {
+        requireOriginalCreate(entry);
+        if (entry.state() != WriteCommitState.PENDING || connection.getAutoCommit()) {
+            throw new IllegalArgumentException("Original CREATE requires a pending transactional intent");
+        }
+        return recordIntent(connection, entry);
+    }
+
+    private static void requireOriginalCreate(WriteCommitEntry entry) {
+        var target = entry.authorizationReceipt().declaration().table();
+        if (!entry.catalogName().equals(target.catalog())
+                || !entry.tableName().equals(target.schema() + "." + target.table())
+                || !OriginalCreateAuthorizationReceiptCodec.MODE.equals(entry.writeMode())
+                || entry.baseSnapshotId() != -1 || entry.copyFile() != null || entry.cdcSource() != null
+                || entry.publication() != null || !entry.fragments().isEmpty() || entry.executionFencingToken() <= 0
+                || !OriginalCreateAuthorizationReceiptCodec.decode(entry.authorizationReceipt().authorizationScope())
+                        .receipt().equals(entry.authorizationReceipt())) {
+            throw new IllegalArgumentException("Expected exact original ordinary CREATE intent");
+        }
+    }
+
+    private static WriteCommitState recordIntent(Connection conn, WriteCommitEntry entry) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(INSERT_ENTRY)) {
             int parameter = 1;
             ps.setString(parameter++, entry.queryId()); // exact compact identity lookup
             ps.setString(parameter++, entry.queryId()); // redo INSERT
@@ -338,12 +376,6 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
             LOG.info("event=write_commit_intent_resolved queryId={} catalog={} table={} state={}",
                     entry.queryId(), entry.catalogName(), entry.tableName(), state);
             return state;
-        } catch (SQLException e) {
-            LOG.error("event=write_commit_intent_failed queryId={} error={}",
-                    entry.queryId(), e.getMessage(), e);
-            throw new JournalWriteException(
-                    "Failed to record write commit intent for queryId=" + entry.queryId(), e,
-                    JournalAdmissionOutcome.ACCEPTED_UNESTABLISHED);
         }
     }
 
@@ -658,6 +690,24 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
         }
     }
 
+    /** The verified empty SDK metadata pointer and original CREATE receipt become visible in one transaction. */
+    public static void commitOriginalCreate(Connection connection, WriteCommitEntry intent) throws SQLException {
+        requireOriginalCreate(intent);
+        if (connection.getAutoCommit()) throw new IllegalArgumentException("Original CREATE must join its owner");
+        try (var statement = connection.prepareStatement("""
+                UPDATE write_commit_journal SET state='COMMITTED',publication_started=TRUE
+                 WHERE query_id=? AND commit_fingerprint=? AND write_mode='CREATE_TABLE' AND base_snapshot_id=-1
+                   AND state='PENDING' AND published_version IS NULL AND manifest_sha256 IS NULL
+                   AND copy_claim_key IS NULL AND cdc_stream_id IS NULL
+                """)) {
+            statement.setString(1, intent.queryId());
+            statement.setString(2, intent.commitFingerprint());
+            if (statement.executeUpdate() != 1) {
+                throw new IllegalStateException("Original CREATE completion conflicts with its exact intent");
+            }
+        }
+    }
+
     /** Complete an already proved original empty CDC range on the same fenced catalog transaction. */
     public static void commitOriginalCdcNoChange(Connection connection, WriteCommitEntry intent) throws SQLException {
         if (connection.getAutoCommit() || intent.cdcSource() == null || intent.cdcSource().ranges().size() != 1
@@ -932,7 +982,11 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
                 rs.getString("idempotency_key"),
                 rs.getString("tenant_id"),
                 rs.getString("principal"),
-                DeferredAuthorizationScopeCodec.decodeWriteReceipt(rs.getBytes("deferred_authorization_scope")),
+                OriginalCreateAuthorizationReceiptCodec.MODE.equals(rs.getString("write_mode"))
+                        ? OriginalCreateAuthorizationReceiptCodec.decode(rs.getBytes("deferred_authorization_scope"))
+                                .receipt()
+                        : DeferredAuthorizationScopeCodec.decodeWriteReceipt(
+                                rs.getBytes("deferred_authorization_scope")),
                 rs.getLong("base_snapshot_id"),
                 rs.getBytes("write_output_binding"),
                 rs.getString("commit_fingerprint"),

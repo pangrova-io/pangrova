@@ -11,6 +11,7 @@ import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
 import org.pangrova.coordinator.metadata.PluginConnectorHandleFactory;
 import org.pangrova.coordinator.query.task.write.IcebergOriginalReadExchange;
 import org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime;
+import org.pangrova.coordinator.query.task.write.OriginalSdkCreateStatement;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.execution.authority.OriginalSdkWritePlan;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
@@ -32,10 +33,27 @@ import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.protocol.v2.WriteOutputBinding;
 import org.pangrova.query.dispatch.StatementExecutionContext;
 
+import org.pangrova.persistence.security.postgresql.policy.JdbcRoleStore;
+import org.pangrova.security.api.enums.Privilege;
+import org.pangrova.security.api.identity.UserIdentity;
+import org.pangrova.security.policy.authorization.DynamicRbacAccessControl;
+import org.pangrova.table.api.identity.CatalogDeploymentIdentity;
+import org.pangrova.table.registration.TableRegistrations;
+import org.pangrova.persistence.query.api.commit.WriteCommitFingerprint;
+import org.pangrova.persistence.catalog.postgresql.source.JdbcIcebergInitialAuthority;
+import org.pangrova.persistence.query.api.enums.WriteCommitState;
+import org.pangrova.protocol.catalog.IcebergInitialCreateContract;
+import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
+import org.pangrova.table.api.enums.TableControlState;
+import org.pangrova.table.api.ownership.TableControlRecord;
+import org.pangrova.persistence.table.postgresql.control.JdbcTableControlStore;
+
 import javax.sql.DataSource;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.Map;
+import java.util.List;
+import java.time.Instant;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
@@ -75,6 +93,13 @@ final class IcebergOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
     }
 
     @Override public boolean supportsCreate(CatalogDescriptor catalog, String tenant) { return false; }
+
+    @Override public boolean supportsCreate(CatalogDescriptor catalog, String tenant, StatementExecutionContext context) {
+        if (!qualifies(catalog, tenant)) return false;
+        var definition = OriginalSdkCreateStatement.capture(catalog, context);
+        return definition.isPresent()
+                && unchecked(format -> format.supportsInitialSeed(definition.orElseThrow().declaration()));
+    }
 
     @Override
     public OriginalSdkWritePlan prepare(ExecutionAnchor owner, String tenant, CatalogDescriptor descriptor,
@@ -151,9 +176,158 @@ final class IcebergOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
                 () -> new IllegalArgumentException("Original Iceberg CDC Coordinator role not qualified"));
     }
 
-    @Override public void create(CatalogDescriptor catalog, StatementExecutionContext context) {
-        throw new UnsupportedOperationException("Original Iceberg role does not replace ordinary CREATE");
+    @Override public void create(CatalogDescriptor descriptor, StatementExecutionContext context) {
+        var session = context.session();
+        String tenant = session.tenantId();
+        var catalog = current(descriptor, tenant);
+        var statement = OriginalSdkCreateStatement.capture(catalog, context).orElseThrow(
+                () -> new IllegalArgumentException("Expected exact original ordinary Iceberg CREATE"));
+        var definition = statement.declaration();
+        var state = context.stateMachine();
+        try (var operation = state.connectorAuthority().enterOperation(); var sdk = acquireFormat()) {
+            if (!unchecked(sdk, format -> format.supportsInitialSeed(definition))) {
+                throw new IllegalArgumentException(
+                        "Initial Iceberg declaration is outside the qualified ordinary shape");
+            }
+            var owner = state.journalGrant();
+            var actor = session.userIdentity();
+            var declaration = declaration(catalog);
+            var seed = unchecked(sdk, format -> format.initialSeed(declaration, definition));
+            var name = definition.table();
+            var control = TableRegistrations.freshCreatedRecord(catalog.name(), name.schema(), name.table(),
+                    actor.principal(), seed.identity(), Instant.now(),
+                    new CatalogDeploymentIdentity(catalog.incarnationId(), catalog.revision()))
+                    .toBuilder().state(TableControlState.QUARANTINED).build();
+            var receipt = statement.receipt();
+            byte[] binding = new IcebergInitialCreateContract(control.tableId(), seed).encode();
+            String mode = OriginalSdkCreateStatement.MODE;
+            String table = name.schema() + "." + name.table();
+            String fingerprint = WriteCommitFingerprint.compute(new WriteCommitFingerprint.Intent(
+                    owner.executionId(), tenant, catalog.name(), table, mode, -1, binding,
+                    actor.principal(), receipt, null, null), List.of());
+            var intent = new WriteCommitEntry(owner.executionId(), catalog.name(), table, WriteCommitState.PENDING,
+                    System.currentTimeMillis(), List.of(), mode, fingerprint, tenant, actor.principal(), receipt,
+                    -1, binding, fingerprint, owner.ownerId(), owner.ownerIncarnation(), owner.fencingToken(),
+                    null, null, null);
+            var authority = initialAuthority(declaration);
+            var registration = initialRegistration(actor, control);
+            JdbcIcebergInitialAuthority.SeedCheck check = (actual, frozen) -> unchecked(sdk, format -> {
+                format.requireInitialSeed(actual, frozen);
+                return null;
+            });
+            var prepared = authority.prepare(owner, actor, state.getSql(), intent, registration, check);
+            var result = completeInitial(owner, declaration, catalog, prepared, authority, registration, check, sdk);
+            if (result != WriteRecoveryOutcome.COMMITTED) {
+                throw new IllegalStateException("Original Iceberg CREATE metadata decision remains unconfirmed");
+            }
+        } catch (IOException failure) {
+            throw new UncheckedIOException("Original Iceberg CREATE metadata decision is unconfirmed", failure);
+        }
     }
+
+    @Override public boolean supportsCreateRecovery(CatalogDescriptor catalog, WriteCommitEntry intent) {
+        return qualifies(catalog, intent.tenantId())
+                && OriginalSdkCreateStatement.MODE.equals(intent.writeMode())
+                && intent.copyFile() == null && intent.cdcSource() == null && intent.baseSnapshotId() == -1;
+    }
+
+    @Override public WriteRecoveryOutcome recoverCreate(CatalogDescriptor descriptor, WriteCommitEntry intent,
+            long claimedToken) {
+        if (!supportsCreateRecovery(descriptor, intent)) return WriteRecoveryOutcome.QUARANTINED;
+        var owner = owners.current(intent.queryId()).orElse(null);
+        if (owner == null || claimedToken != owner.fencingToken()
+                || owner.fencingToken() < intent.executionFencingToken()
+                || owner.fencingToken() == intent.executionFencingToken() && !sameOwner(owner, intent)) {
+            return WriteRecoveryOutcome.DEFERRED;
+        }
+        var catalog = current(descriptor, intent.tenantId());
+        var declaration = declaration(catalog);
+        var authority = initialAuthority(declaration);
+        var prepared = authority.original(intent);
+        var control = new JdbcTableControlStore(data).findById(prepared.plan().controlTableId())
+                .orElseThrow(() -> new IllegalStateException("Original Iceberg CREATE control is absent"));
+        var actor = org.pangrova.security.authorization.deferred.DeferredPolicyReader.restorePrincipal(
+                intent.principal(), intent.tenantId());
+        var registration = initialRegistration(actor, control);
+        try (var sdk = acquireFormat()) {
+            JdbcIcebergInitialAuthority.SeedCheck check = (actual, frozen) -> unchecked(sdk, format -> {
+                format.requireInitialSeed(actual, frozen);
+                return null;
+            });
+            return completeInitial(owner, declaration, catalog, prepared, authority, registration, check, sdk);
+        } catch (IOException failure) {
+            throw new UncheckedIOException("Original Iceberg CREATE recovery remains unconfirmed", failure);
+        }
+    }
+
+    private JdbcIcebergInitialAuthority initialAuthority(SourceCatalogDeclaration declaration) {
+        return new JdbcIcebergInitialAuthority(data, declaration.deployment(), new JdbcExecutionTransactionFence(),
+                models, CoordinatorTableWriteAuthority.create());
+    }
+
+    private JdbcIcebergInitialAuthority.Registration initialRegistration(
+            UserIdentity actor, TableControlRecord control) {
+        var tables = new JdbcTableControlStore(data);
+        return new JdbcIcebergInitialAuthority.Registration() {
+            @Override public void authorize(java.sql.Connection connection, WriteCommitEntry intent)
+                    throws java.sql.SQLException {
+                if (!actor.principal().equals(intent.principal())) {
+                    throw new SecurityException("Original CREATE principal differs from its durable receipt");
+                }
+                var subject = JdbcRoleStore.read(connection, actor.principal(), actor.groups());
+                var table = intent.authorizationReceipt().declaration().table();
+                DynamicRbacAccessControl.requireTableGrant(actor, subject.grants(), table.catalog(),
+                        table.schema(), table.table(), Privilege.CREATE_TABLE);
+            }
+
+            @Override public void reserve(java.sql.Connection connection, JdbcIcebergInitialAuthority.Prepared original)
+                    throws java.sql.SQLException {
+                tables.reserveOriginalCreate(connection, control, original.intent().queryId(),
+                        original.intent().commitFingerprint(), original.intent().tenantId());
+            }
+
+            @Override public void activate(java.sql.Connection connection, JdbcIcebergInitialAuthority.Prepared original)
+                    throws java.sql.SQLException {
+                tables.activateOriginalCreate(connection, control, original.intent().queryId(),
+                        original.intent().commitFingerprint(), original.intent().tenantId());
+            }
+        };
+    }
+
+    private WriteRecoveryOutcome completeInitial(ExecutionAnchor owner, SourceCatalogDeclaration declaration,
+            CatalogDescriptor catalog, JdbcIcebergInitialAuthority.Prepared original,
+            JdbcIcebergInitialAuthority authority,
+            JdbcIcebergInitialAuthority.Registration registration, JdbcIcebergInitialAuthority.SeedCheck check,
+            ConnectorServiceLease<IcebergOriginalSdkWriteFormat> sdk) throws IOException {
+        var bound = authority.bind(owner, original, registration, check);
+        var resolved = resolve(catalog, original.intent().tenantId());
+        var host = ConnectorServiceLease.captureHostContext();
+        var records = bound.recoverPage(null, 2);
+        if (records.size() != 1) throw new IllegalStateException("Initial Iceberg needs its one original seed");
+        var record = records.get(0);
+        if (record.state() == CatalogWriteObjectState.STARTED) return WriteRecoveryOutcome.QUARANTINED;
+        if (record.state() == CatalogWriteObjectState.RESERVED) {
+            call(sdk, format -> format.writeInitialSeed(declaration, original.seed(),
+                    new IcebergOriginalSlotPort(host, bound), resolved, deployment.drafts(), deployment.spoolLimit()));
+        } else if (record.state() == CatalogWriteObjectState.ACKNOWLEDGED) {
+            call(sdk, format -> {
+                format.recoverAcknowledged(declaration, resolved,
+                        new IcebergOriginalSlotPort(host, bound), record.slot());
+                return null;
+            });
+        }
+        var verified = bound.recoverPage(null, 2).get(0);
+        if (verified.state() != CatalogWriteObjectState.VERIFIED) return WriteRecoveryOutcome.QUARANTINED;
+        var exact = new CatalogObjectMembership.ExactReceipt(verified.slot().uri(),
+                verified.original().orElseThrow(), verified.slot().sha256());
+        call(sdk, format -> {
+            format.verifyInitialSeed(declaration, original.seed(), exact, resolved);
+            return null;
+        });
+        authority.finish(owner, original, exact, registration, check);
+        return WriteRecoveryOutcome.COMMITTED;
+    }
+
 
     @Override
     public CommittedWrite commit(ExecutionAnchor owner, CatalogDescriptor descriptor,

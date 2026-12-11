@@ -59,9 +59,16 @@ public final class JdbcIcebergRetainedSnapshots {
     static Optional<JdbcIcebergOriginalWriteReads.Prepared> originalWriteParent(
             Connection c, SourceCatalogDeployment deployment, SourceTableKey key, OptionalLong snapshot)
             throws SQLException {
+        if (snapshot.isPresent() && snapshot.getAsLong() == -1) {
+            return JdbcIcebergInitialSeedReads.historical(c, deployment, key)
+                    .map(JdbcIcebergInitialSeedReads.Seed::prepared);
+        }
         var selected = selectParent(c, deployment, key, snapshot);
-        if (selected.isEmpty()) return Optional.empty();
-        return Optional.of(originalWriteParent(c, selected.orElseThrow()));
+        if (selected.isPresent()) return Optional.of(originalWriteParent(c, selected.orElseThrow()));
+        return snapshot.isEmpty()
+                ? JdbcIcebergInitialSeedReads.current(c, deployment, key)
+                        .map(JdbcIcebergInitialSeedReads.Seed::prepared)
+                : Optional.empty();
     }
 
     private static JdbcIcebergOriginalWriteReads.Prepared originalWriteParent(
@@ -393,9 +400,13 @@ public final class JdbcIcebergRetainedSnapshots {
         try (var read = c.prepareStatement("""
                 SELECT 1 FROM iceberg_catalog_publications a
                 JOIN write_commit_reserved_objects s ON s.reservation=a.metadata_slot
-                WHERE s.control_table_id=? LIMIT 1
+                WHERE s.control_table_id=?
+                UNION ALL
+                SELECT 1 FROM write_commit_reserved_objects s
+                WHERE s.control_table_id=? AND iceberg_original_initial_seed(s) LIMIT 1
                 """)) {
             read.setObject(1, controlTable);
+            read.setObject(2, controlTable);
             try (var rows = read.executeQuery()) {
                 return rows.next();
             }

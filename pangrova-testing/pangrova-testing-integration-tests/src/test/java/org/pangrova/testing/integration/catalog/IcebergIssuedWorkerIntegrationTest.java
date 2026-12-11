@@ -711,6 +711,20 @@ public class IcebergIssuedWorkerIntegrationTest {
     private static Accepted originalRoleWrite(DataSource db, IcebergWriteObjectAuthorityIntegrationTest.Planned draft,
             Accepted previous, Supplier<ObjectStoreAccessorProvider> stores, Path spool, long value,
             Long... expected) throws Exception {
+        return originalRoleWrite(db, draft, previous.metadata(), previous.members(), stores, spool, value, expected);
+    }
+
+    static void originalInitialRoleWrite(DataSource db, IcebergWriteObjectAuthorityIntegrationTest.Planned draft,
+            TableMetadata empty, Map<String, CatalogObjectMembership.Receipt> seed,
+            Supplier<ObjectStoreAccessorProvider> stores, Path spool) throws Exception {
+        var accepted = originalRoleWrite(db, draft, empty, seed, stores, spool, 7L, 7L);
+        assertThat(accepted.metadata().currentSnapshot().sequenceNumber()).isOne();
+        assertThat(accepted.members()).containsKey(empty.metadataFileLocation());
+    }
+
+    private static Accepted originalRoleWrite(DataSource db, IcebergWriteObjectAuthorityIntegrationTest.Planned draft,
+            TableMetadata previous, Map<String, CatalogObjectMembership.Receipt> previousMembers,
+            Supplier<ObjectStoreAccessorProvider> stores, Path spool, long value, Long... expected) throws Exception {
         var binding = WriteOutputBinding.parseFrom(draft.binding());
         var serialized = binding.getConnector().getOutputHandle();
         var codec = new IcebergOutputHandleCodec();
@@ -738,7 +752,7 @@ public class IcebergIssuedWorkerIntegrationTest {
                     new org.pangrova.connector.api.metadata.SourceTableKey("tenant",
                             new org.pangrova.connector.api.metadata.table.SchemaTableName("db", "docs")),
                     java.util.OptionalLong.empty());
-            assertThat(selected.parent().identity().metadataUri()).isEqualTo(previous.metadata().metadataFileLocation());
+            assertThat(selected.parent().identity().metadataUri()).isEqualTo(previous.metadataFileLocation());
             assertThat(format.allocateWorker(original.request(), draft.declaration(), selected.parent()).allocation())
                     .isEqualTo(original.allocation());
             var session = org.pangrova.worker.connector.session.TaskConnectorSession.from(
@@ -768,9 +782,9 @@ public class IcebergIssuedWorkerIntegrationTest {
             }
         }
         var fixture = planned.record(db, List.of(winner));
-        String base = previous.metadata().metadataFileLocation();
+        String base = previous.metadataFileLocation();
         var result = write(fixture, base, stores, spool);
-        var members = new HashMap<>(previous.members());
+        var members = new HashMap<>(previousMembers);
         members.putAll(inventory(fixture));
         var metadata = assertRowsUnordered(fixture, stores, spool, members, null, expected);
         assertThat(write(fixture, base, stores, spool)).isEqualTo(result);
