@@ -226,6 +226,7 @@ jobs:
             modern_preparation::tests::empty_ordinary_create_preserves_stable_allocation_for_first_append \
             modern_dataset_stage::tests::creates_real_v22_candidates_with_stable_ids_empty_schema_and_nullable_evolution \
             modern_snapshot_change::initial_ordinary_tests::official_v20_initial_candidate_reopens_original_two_file_transaction_cohort \
+            joined_owner::tests::ordinary_completed_command_joins_runtime_before_returning \
             modern_dataset_stage::tests::ordinary_large_list_and_narrow_dictionary_stage_reopens_exact_values; do
             log="$work/${test##*::}.log"
             cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
@@ -317,6 +318,7 @@ jobs:
             ${{ runner.temp }}/lance-ordinary-dataset/empty_ordinary_create_preserves_stable_allocation_for_first_append.log
             ${{ runner.temp }}/lance-ordinary-dataset/creates_real_v22_candidates_with_stable_ids_empty_schema_and_nullable_evolution.log
             ${{ runner.temp }}/lance-ordinary-dataset/official_v20_initial_candidate_reopens_original_two_file_transaction_cohort.log
+            ${{ runner.temp }}/lance-ordinary-dataset/ordinary_completed_command_joins_runtime_before_returning.log
             ${{ runner.temp }}/lance-ordinary-dataset/ordinary_large_list_and_narrow_dictionary_stage_reopens_exact_values.log
             ${{ runner.temp }}/lance-ordinary-dataset/schema-evolution-abi.log
             ${{ runner.temp }}/lance-ordinary-dataset/schema-evolution-cpp.log
