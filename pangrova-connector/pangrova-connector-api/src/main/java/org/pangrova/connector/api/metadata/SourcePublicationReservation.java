@@ -48,7 +48,7 @@ public record SourcePublicationReservation(SourceTableState base, String executi
                     || !snapshot.datasetUri().equals(base.datasetUri()) || snapshot.generation() != base.generation()
                     || !java.util.Arrays.equals(snapshot.schemaSha256(), base.schemaSha256())
                     || (originalOrdinary
-                            ? !snapshot.exactRevisionScopeSha256().equals(exactRevisionScopeSha256)
+                            ? !Sha256Digests.equalSha256(snapshot.exactRevisionScopeSha256(), exactRevisionScopeSha256)
                             : !compatibleScope(snapshot.exactRevisionScopeSha256(), exactRevisionScopeSha256))) {
                 throw new IllegalArgumentException("Source reservation base membership differs");
             }
