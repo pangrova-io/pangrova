@@ -33,7 +33,7 @@ std::string hexDigest(const std::string& digest) {
   return result;
 }
 
-// One actual original DATA or TRANSACTION slot. Exact provider provenance,
+// One actual original DATA, TRANSACTION or EMPTY_TRANSACTION slot. Exact provider provenance,
 // elapsed budget and per-window accounting remain shared with the task.
 pb::ExactObjectRevisionRef deliverOriginalObject(
     OrdinaryFileCustody::Role role, std::istream& source, const FileContentIdentity& content,
@@ -174,29 +174,43 @@ pb::LanceWriteFragment deliverOriginalOrdinaryWrite(
   };
   requireCurrent();
   const auto facts = stage.finish();
-  if (!facts.rows || !facts.bytes || facts.bytes > file.maximum_file_bytes()) {
-    throw std::runtime_error("Ordinary nonempty DATA receipt required");
+  const bool empty = facts.rows == 0;
+  if (empty != (facts.bytes == 0) || facts.bytes > file.maximum_file_bytes() || (empty && inputBytes != 0)) {
+    throw std::runtime_error("Original ordinary SDK rows differ from its completed physical extent");
   }
-  const FileContentIdentity content{
-      {reinterpret_cast<const char*>(facts.sha256), sizeof(facts.sha256)}, facts.bytes};
   const auto algorithm = policy.server_side_encryption() == pb::OrdinaryOssWritePolicy::AES256 ? "AES256" : "KMS";
   const OssEncryptionPolicy encryption(algorithm, policy.kms_key_id());
-  const auto session = std::make_shared<OssProviderSession>(route, storage);
-  const auto data = deliverOriginalObject(OrdinaryFileCustody::Role::Data, stage.stream(), content,
-      file.data_uri(), original.dataset_uri(), original.catalog(), storage, tenant,
-      encryption, session, receipts, pool, readBudget, deadline, requireCurrent);
-
-  // Only the pinned official encoder's verified DATA and actual immutable
-  // version can produce the official uncommitted TRANSACTION bytes.
-  auto transaction = stage.prepareTransaction(data.SerializeAsString(), content.sha256);
+  std::shared_ptr<const OssProviderSession> session;
+  std::string transaction;
+  if (empty) {
+    // The official empty writer has no DATA slot to start, acknowledge or verify.
+    transaction = stage.prepareEmptyTransaction();
+  } else {
+    const FileContentIdentity content{
+        {reinterpret_cast<const char*>(facts.sha256), sizeof(facts.sha256)}, facts.bytes};
+    session = std::make_shared<OssProviderSession>(route, storage);
+    const auto data = deliverOriginalObject(OrdinaryFileCustody::Role::Data, stage.stream(), content,
+        file.data_uri(), original.dataset_uri(), original.catalog(), storage, tenant,
+        encryption, session, receipts, pool, readBudget, deadline, requireCurrent);
+    // Only the independently verified original DATA version may form this nonempty transaction.
+    transaction = stage.prepareTransaction(data.SerializeAsString(), content.sha256);
+  }
   if (transaction.size() > file.maximum_transaction_bytes()) throw std::runtime_error("SDK transaction exceeded grant");
   FileContentDigest transactionDigest;
   transactionDigest.append(transaction);
   const auto metadata = transactionDigest.finish();
   const auto relative = original.transaction_staging_prefix() + "/transaction-" + hexDigest(metadata.sha256) + ".pb";
   const auto uri = original.dataset_uri() + "/" + relative;
+  if (empty) {
+    const auto [txnBucket, txnKey] = requireExactObjectLocation(provider, uri, false);
+    (void)txnBucket;
+    const auto txnRoute = requireOrdinaryOssWriteRoute({provider, uri, txnKey, policy.scope_sha256(),
+        original.catalog().SerializeAsString(), original.dataset_uri(), ExactObjectRouteProfile::ManagedSource}, storage, tenant);
+    session = std::make_shared<OssProviderSession>(txnRoute, storage);
+  }
   std::istringstream sidecar(std::move(transaction));
-  const auto version = deliverOriginalObject(OrdinaryFileCustody::Role::Transaction, sidecar, metadata,
+  const auto role = empty ? OrdinaryFileCustody::Role::EmptyTransaction : OrdinaryFileCustody::Role::Transaction;
+  const auto version = deliverOriginalObject(role, sidecar, metadata,
       uri, original.dataset_uri(), original.catalog(), storage, tenant,
       encryption, session, receipts, pool, readBudget, deadline, requireCurrent);
 

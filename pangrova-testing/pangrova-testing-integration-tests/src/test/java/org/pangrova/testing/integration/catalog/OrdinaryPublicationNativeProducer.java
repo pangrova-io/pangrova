@@ -96,7 +96,8 @@ final class OrdinaryPublicationNativeProducer {
                 var fragment = LanceWriteFragment.parseFrom(bytes);
                 assertThat(fragment.getTaskAttempt()).isEqualTo(attempt);
                 assertThat(fragment.getRowsWritten()).isEqualTo(rows.size());
-                assertThat(fragment.getInputBytes()).isPositive();
+                if (rows.isEmpty()) assertThat(fragment.getInputBytes()).isZero();
+                else assertThat(fragment.getInputBytes()).isPositive();
                 assertThat(fragment.getTransaction().hasExactRevision()).isTrue();
                 assertThat(fragment.getSchemaFenceSha256()).isEqualTo(task.getExecutionOptions().getWrite()
                         .getOutputBinding().getLance().getSchemaFenceSha256().getDigest());

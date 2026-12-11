@@ -149,6 +149,8 @@ message TaskFileCustodyRequest {
     ROLE_UNSPECIFIED = 0;
     DATA = 1;
     TRANSACTION = 2;
+    // Actual official empty transaction, mutually exclusive with DATA and TRANSACTION.
+    EMPTY_TRANSACTION = 3;
   }
   Role role = 8;
   string task_id = 1;

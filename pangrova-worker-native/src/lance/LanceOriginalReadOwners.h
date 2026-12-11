@@ -56,6 +56,8 @@ class LanceOriginalReadOwners final {
   // Initial ordinary publication has no accepted manifest. Its existing
   // original finalizer is the governing scope (not a fabricated accepted
   // source or borrow of the maintenance authority).
+  // Caller and SDK independently require ordered DATA/TRANSACTION pairs
+  // or one EMPTY_TRANSACTION per original winner, never dummy read slots.
   LanceOriginalReadOwners(const protocol::v2::CatalogExecutionBinding& catalog, const std::string& root,
       const std::string& scope, std::span<const protocol::v2::LanceReadObjectReceipt* const> members,
       const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& originalTenant,
@@ -63,7 +65,7 @@ class LanceOriginalReadOwners final {
       Factory originalFactory) {
     using namespace protocol::v2;
     if (!originalLease || !originalFactory || !originalDeadlineEpochMs || members.empty() ||
-        members.size() > 512 || members.size() % 2 != 0 || scope.size() != 32 ||
+        members.size() > 512 || scope.size() != 32 ||
         !storage.has_ordinary_oss_write_policy() || storage.ordinary_oss_write_policy().scope_sha256() != scope ||
         storage.tenant_id() != originalTenant || catalog.SerializeAsString() != storage.catalog().SerializeAsString() ||
         std::any_of(members.begin(), members.end(), [](auto* receipt) { return !receipt; })) {

@@ -100,6 +100,7 @@ public final class OrdinaryFileCustodyExchange {
         var role = switch (request.getRole()) {
             case DATA -> LanceOrdinaryFileAuthority.Role.DATA;
             case TRANSACTION -> LanceOrdinaryFileAuthority.Role.TRANSACTION;
+            case EMPTY_TRANSACTION -> LanceOrdinaryFileAuthority.Role.EMPTY_TRANSACTION;
             default -> throw new IllegalArgumentException("Missing original file role");
         };
         var output = new Output(role, request.getFileBytes(), digest(request.getFileSha256()));

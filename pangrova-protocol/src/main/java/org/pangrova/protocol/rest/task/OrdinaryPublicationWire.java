@@ -67,10 +67,11 @@ public final class OrdinaryPublicationWire {
                 .setTimestampMs(original.timestampMs());
         original.baseManifest().ifPresent(receipt -> proof.setBaseManifest(encodeReceipt(base.datasetUri(), receipt)));
         for (var winner : original.winners()) {
-            proof.addWinners(OriginalOrdinaryPublicationWinner.newBuilder().setAttempt(winner.attempt())
-                    .setData(encodeReceipt(base.datasetUri(), winner.data()))
+            var encoded = OriginalOrdinaryPublicationWinner.newBuilder().setAttempt(winner.attempt())
                     .setTransaction(encodeReceipt(base.datasetUri(), winner.transaction()))
-                    .setRows(winner.rows()).setInputBytes(winner.inputBytes()));
+                    .setRows(winner.rows()).setInputBytes(winner.inputBytes());
+            winner.data().ifPresent(receipt -> encoded.setData(encodeReceipt(base.datasetUri(), receipt)));
+            proof.addWinners(encoded);
         }
         var result = proof.build();
         if (result.getSerializedSize() > MAX_PROOF_BYTES) {
@@ -137,7 +138,7 @@ public final class OrdinaryPublicationWire {
     /** Raw metadata bytes are returned only by the synchronous, actual SDK producer. */
     public static OrdinaryInitialCandidate requireCandidate(OrdinaryInitialCandidate candidate) {
         if (!candidate.getUnknownFields().asMap().isEmpty() || candidate.getManifest().isEmpty()
-                || candidate.getTransaction().isEmpty() || candidate.getRows() <= 0
+                || candidate.getTransaction().isEmpty() || candidate.getRows() < 0
                 || (long) candidate.getManifest().size() + candidate.getTransaction().size() > MAX_CANDIDATE_BYTES
                 || !ProtocolChecksums.sha256(candidate.getManifest()).getDigest().equals(candidate.getManifestSha256())
                 || !ProtocolChecksums.sha256(candidate.getTransaction()).getDigest()
@@ -149,10 +150,11 @@ public final class OrdinaryPublicationWire {
 
     private static LanceOrdinaryPublication.Winner winner(String root, OriginalOrdinaryPublicationWinner value) {
         if (!value.getUnknownFields().asMap().isEmpty() || !value.hasAttempt()
-                || !value.hasData() || !value.hasTransaction()) {
-            throw new IllegalArgumentException("Ordinary winner requires its original two receipts");
+                || !value.hasTransaction() || (value.getRows() == 0) == value.hasData()) {
+            throw new IllegalArgumentException("Ordinary winner differs from its actual closed receipt cohort");
         }
-        return new LanceOrdinaryPublication.Winner(value.getAttempt(), decodeReceipt(root, value.getData()),
+        return new LanceOrdinaryPublication.Winner(value.getAttempt(),
+                value.hasData() ? Optional.of(decodeReceipt(root, value.getData())) : Optional.empty(),
                 decodeReceipt(root, value.getTransaction()), value.getRows(), value.getInputBytes());
     }
 

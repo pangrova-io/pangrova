@@ -44,6 +44,7 @@ public final class LanceOrdinaryAcknowledgement {
         var role = switch (request.getRole()) {
             case DATA -> LanceOrdinaryFileAuthority.Role.DATA;
             case TRANSACTION -> LanceOrdinaryFileAuthority.Role.TRANSACTION;
+            case EMPTY_TRANSACTION -> LanceOrdinaryFileAuthority.Role.EMPTY_TRANSACTION;
             default -> throw new IllegalArgumentException("Expected the original ordinary role");
         };
         var output = new Output(role, request.getFileBytes(),

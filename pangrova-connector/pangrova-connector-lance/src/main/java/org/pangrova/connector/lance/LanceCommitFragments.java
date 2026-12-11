@@ -187,7 +187,8 @@ final class LanceCommitFragments {
     private static void validateOrdinaryReference(LanceWriteBinding binding, LanceWriteFragment fragment,
             LanceTransactionReference reference) {
         if (!reference.hasExactRevision() || !reference.getS3VersionId().isEmpty()
-                || !reference.getUnknownFields().asMap().isEmpty() || fragment.getRowsWritten() <= 0
+                || !reference.getUnknownFields().asMap().isEmpty() || fragment.getRowsWritten() < 0
+                || (fragment.getRowsWritten() == 0 && fragment.getInputBytes() != 0)
                 || reference.getSizeBytes() > binding.getOrdinaryFile().getMaximumTransactionBytes()) {
             throw new IllegalArgumentException("Ordinary winner requires its exact original typed receipt");
         }

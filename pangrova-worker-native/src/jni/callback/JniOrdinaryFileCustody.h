@@ -26,7 +26,7 @@ class JniOrdinaryFileCustody final : public resource::OrdinaryFileCustody {
   struct Methods { jmethodID start, acknowledge, confirm; };
   JavaVM* vm_ = nullptr;
   jobject callbacks_ = nullptr;
-  std::array<Methods, 2> methods_{};
+  std::array<Methods, 3> methods_{};
   const Methods& methods(Role role) const;
 };
 }  // namespace pangrova::jni

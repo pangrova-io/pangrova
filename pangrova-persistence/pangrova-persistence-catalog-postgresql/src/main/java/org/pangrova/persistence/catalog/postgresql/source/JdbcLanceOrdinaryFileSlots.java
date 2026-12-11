@@ -118,6 +118,7 @@ final class JdbcLanceOrdinaryFileSlots implements LanceOrdinaryFileAuthority.Ses
         }
         return transactions.run(c -> {
             enrollOwner(c);
+            requireOriginalCohort(c, actual.role());
             var retained = retained(c, actual.role());
             if (retained.isPresent()) {
                 var prior = retained.orElseThrow();
@@ -142,6 +143,24 @@ final class JdbcLanceOrdinaryFileSlots implements LanceOrdinaryFileAuthority.Ses
             }
             return record;
         });
+    }
+
+    /** The existing per-owner row lock serializes mutually exclusive actual file cohorts. */
+    private void requireOriginalCohort(Connection c, Role role) throws SQLException {
+        try (var read = c.prepareStatement("""
+                SELECT ordinary_slot_role FROM write_commit_reserved_objects
+                WHERE fingerprint=? FOR SHARE
+                """)) {
+            read.setString(1, original.fingerprint());
+            try (var rows = read.executeQuery()) {
+                while (rows.next()) {
+                    boolean empty = Role.EMPTY_TRANSACTION.name().equals(rows.getString(1));
+                    if (empty != (role == Role.EMPTY_TRANSACTION)) {
+                        throw new IllegalStateException("Original empty and data file custody are mutually exclusive");
+                    }
+                }
+            }
+        }
     }
 
     private Slot slot(UUID id, Output output) {

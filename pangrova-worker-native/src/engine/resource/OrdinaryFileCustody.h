@@ -11,7 +11,7 @@ namespace pangrova::resource {
 class OrdinaryFileCustody {
  public:
   enum class Phase { PutOnce, Uncertain, Acknowledged, Verified };
-  enum class Role { Data, Transaction };
+  enum class Role { Data, Transaction, EmptyTransaction };
   struct Start {
     Phase phase;
     protocol::v2::ExactObjectRevisionRef revision;

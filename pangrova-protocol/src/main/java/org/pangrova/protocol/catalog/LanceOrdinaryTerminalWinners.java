@@ -126,7 +126,8 @@ public final class LanceOrdinaryTerminalWinners {
                 || winner.getOperation() != lance.getOperation()
                 || winner.getReadVersion() != lance.getExpectedReadVersion()
                 || !winner.getSchemaFenceSha256().equals(lance.getSchemaFenceSha256().getDigest())
-                || winner.getRowsWritten() <= 0 || winner.getInputBytes() < 0
+                || winner.getRowsWritten() < 0 || winner.getInputBytes() < 0
+                || (winner.getRowsWritten() == 0 && winner.getInputBytes() != 0)
                 || !winner.hasTransaction() || !reference.hasExactRevision() || !reference.getS3VersionId().isEmpty()
                 || !reference.getTaskAttempt().equals(attempt) || !reference.getTenantId().equals(intent.tenantId())
                 || !reference.getWriteId().equals(lance.getWriteId())
@@ -164,6 +165,7 @@ public final class LanceOrdinaryTerminalWinners {
             return datasetUri() + "/data/" + prefix.substring(prefix.lastIndexOf('/') + 1) + ".lance";
         }
         public long maximumFileBytes() { return lance.getOrdinaryFile().getMaximumFileBytes(); }
+        public boolean empty() { return fragment.getRowsWritten() == 0; }
 
         /** Decode the actual admitted task and reconstruct its original physical extent. */
         public Admission requireAdmission(byte[] sealBytes) {
@@ -207,7 +209,8 @@ public final class LanceOrdinaryTerminalWinners {
             }
         }
 
-        public LanceOrdinaryPublication.Winner retained(ExactReceipt data, ExactReceipt transaction) {
+        public LanceOrdinaryPublication.Winner retained(java.util.Optional<ExactReceipt> data,
+                ExactReceipt transaction) {
             return new LanceOrdinaryPublication.Winner(fragment.getTaskAttempt(), data, transaction,
                     fragment.getRowsWritten(), fragment.getInputBytes());
         }

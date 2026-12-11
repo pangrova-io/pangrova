@@ -26,15 +26,22 @@ public record LanceOrdinaryPublication(SourcePublicationReservation reservation,
     private static final long UUID_VARIANT_MASK = 0x3fffffffffffffffL;
     private static final long UUID_VARIANT = 0x8000000000000000L;
 
-    public record Winner(TaskAttemptId attempt, ExactReceipt data, ExactReceipt transaction, long rows,
+    public record Winner(TaskAttemptId attempt, Optional<ExactReceipt> data, ExactReceipt transaction, long rows,
             long inputBytes) {
+        public Winner(TaskAttemptId attempt, ExactReceipt data, ExactReceipt transaction, long rows,
+                long inputBytes) {
+            this(attempt, Optional.of(data), transaction, rows, inputBytes);
+        }
+
         public Winner {
             Objects.requireNonNull(attempt);
             Objects.requireNonNull(data);
             Objects.requireNonNull(transaction);
-            if (rows <= 0 || inputBytes < 0 || data.uri().equals(transaction.uri())
-                    || data.revision().sizeBytes() <= 0 || transaction.revision().sizeBytes() <= 0) {
-                throw new IllegalArgumentException("Ordinary publication requires both original closed files");
+            if (rows < 0 || inputBytes < 0 || (rows == 0) != data.isEmpty()
+                    || (rows == 0 && inputBytes != 0) || transaction.revision().sizeBytes() <= 0
+                    || data.filter(receipt -> receipt.uri().equals(transaction.uri())
+                            || receipt.revision().sizeBytes() <= 0).isPresent()) {
+                throw new IllegalArgumentException("Ordinary winner requires its actual closed file cohort");
             }
         }
     }
@@ -82,7 +89,9 @@ public record LanceOrdinaryPublication(SourcePublicationReservation reservation,
                     || !partitions.add(attempt.getStageId() + ":" + attempt.getPartitionId())) {
                 throw new IllegalArgumentException("Ordinary publication differs from its unique elected cohort");
             }
-            for (var receipt : List.of(winner.data(), winner.transaction())) {
+            var receipts = java.util.stream.Stream.concat(winner.data().stream(),
+                    java.util.stream.Stream.of(winner.transaction())).toList();
+            for (var receipt : receipts) {
                 if (receipt.revision().provider() != StorageType.OSS || !locations.add(receipt.uri())) {
                     throw new IllegalArgumentException("Ordinary publication requires distinct original OSS keys");
                 }

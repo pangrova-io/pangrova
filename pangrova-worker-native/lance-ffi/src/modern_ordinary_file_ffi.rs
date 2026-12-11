@@ -239,10 +239,10 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_file_finish(
     })
 }
 
-/// Prepare only the SDK's uncommitted initial transaction after the actual
-/// original Native owner independently read the exact provider DATA version.
-/// The same worker's synchronous durable data receipt must already have
-/// returned; this ABI never submits or publishes the sidecar.
+/// Prepare the official uncommitted transaction. For a nonempty completed
+/// stage the original Worker must already have verified its exact DATA
+/// version. A completed empty stage owns no DATA and requires no receipt.
+/// This ABI never submits or publishes the sidecar.
 #[no_mangle]
 pub(crate) unsafe extern "C" fn lance_ffi_ordinary_file_prepare_transaction(
     stage: *mut LanceCOrdinaryFileStage,
@@ -254,40 +254,51 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_file_prepare_transaction(
     ffi(-1, || {
         if out.is_null() { return Err("Missing ordinary transaction output".into()); }
         unsafe { ptr::write(out, LanceCBuffer::empty()); }
-        if exact_revision.is_null() || revision_len == 0 || revision_len > 16 * 1024
-            || observed_sha256.is_null() {
-            return Err("Missing bounded independent ordinary file evidence".into());
-        }
         let stage = unsafe { stage.as_mut() }.ok_or("Missing original ordinary stage")?;
         stage.permitted()?;
         let facts = stage.facts.ok_or("Original ordinary file has not completed")?;
         let file = stage.binding.ordinary_file.as_ref().ok_or("Missing original ordinary extent")?;
-        let revision = ExactObjectRevisionRef::decode(unsafe {
-            std::slice::from_raw_parts(exact_revision, revision_len)
-        }).map_err(|_| "Invalid original ordinary file receipt")?;
-        let uri = url::Url::parse(&file.data_uri).map_err(|_| "Invalid original ordinary data URI")?;
-        if revision.provider != Provider::Oss as i32 || revision.scope_sha256.len() != 32
-            || revision.object_key != uri.path().trim_start_matches('/')
-            || revision.size_bytes != Some(facts.bytes) || facts.rows == 0 || facts.bytes == 0
-            || !crate::source_version_ffi::valid_version(&revision.version_id) {
-            return Err("Original ordinary provider receipt differs from the closed SDK extent".into());
+        if (facts.rows == 0) != (facts.bytes == 0) {
+            return Err("Original ordinary completed rows differ from its extent".into());
         }
-        let observed: [u8; 32] = unsafe { std::slice::from_raw_parts(observed_sha256, 32) }
-            .try_into().map_err(|_| "Expected original independent SHA-256")?;
-        let name = file.data_uri.rsplit('/').next().ok_or("Missing original allocated filename")?;
-        let fragment = stage.writer.closed_facts().map_err(|error| error.to_string())?
-            .fragment_after_readback(&stage.schema, ConcreteFileVersion::V2_0, name, observed)
-            .map_err(|error| error.to_string())?;
+        let fragments = if facts.rows == 0 {
+            if !exact_revision.is_null() || revision_len != 0 || !observed_sha256.is_null() {
+                return Err("An empty ordinary stage has no original DATA receipt".into());
+            }
+            Vec::new()
+        } else {
+            if exact_revision.is_null() || revision_len == 0 || revision_len > 16 * 1024
+                || observed_sha256.is_null() {
+                return Err("Missing bounded independent ordinary file evidence".into());
+            }
+            let revision = ExactObjectRevisionRef::decode(unsafe {
+                std::slice::from_raw_parts(exact_revision, revision_len)
+            }).map_err(|_| "Invalid original ordinary file receipt")?;
+            let uri = url::Url::parse(&file.data_uri).map_err(|_| "Invalid original ordinary data URI")?;
+            if revision.provider != Provider::Oss as i32 || revision.scope_sha256.len() != 32
+                || revision.object_key != uri.path().trim_start_matches('/')
+                || revision.size_bytes != Some(facts.bytes) || facts.rows == 0 || facts.bytes == 0
+                || !crate::source_version_ffi::valid_version(&revision.version_id) {
+                return Err("Original ordinary provider receipt differs from the closed SDK extent".into());
+            }
+            let observed: [u8; 32] = unsafe { std::slice::from_raw_parts(observed_sha256, 32) }
+                .try_into().map_err(|_| "Expected original independent SHA-256")?;
+            let name = file.data_uri.rsplit('/').next().ok_or("Missing original allocated filename")?;
+            let fragment = stage.writer.closed_facts().map_err(|error| error.to_string())?
+                .fragment_after_readback(&stage.schema, ConcreteFileVersion::V2_0, name, observed)
+                .map_err(|error| error.to_string())?;
+            vec![fragment]
+        };
 
         // The pinned SDK allocates the ordinary initial operation metadata, not a
         // reconstructed Arrow field map. The unchanged original attempt selects
         // one deterministic transaction id so recovery cannot reserve another key.
         use lance_table::transaction::{Operation, TransactionBuilder, validate_operation};
         let operation = if stage.base.is_some() {
-            Operation::Append { fragments: vec![fragment] }
+            Operation::Append { fragments }
         } else {
             Operation::Overwrite {
-                fragments: vec![fragment], schema: stage.schema.clone(),
+                fragments, schema: stage.schema.clone(),
                 config_upsert_values: None, initial_bases: None,
             }
         };

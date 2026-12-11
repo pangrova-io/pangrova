@@ -12,22 +12,23 @@ void require(bool valid) {
 }
 void check(JNIEnv* env) { require(env && !env->ExceptionCheck()); }
 
-std::string incoming(JNIEnv* env, jbyteArray value, size_t limit) {
+std::string incoming(JNIEnv* env, jbyteArray value, size_t limit, bool allowEmpty = false) {
   require(value != nullptr);
   const auto length = env->GetArrayLength(value);
   check(env);
-  require(length > 0 && static_cast<size_t>(length) <= limit);
+  require(length >= 0 && (allowEmpty || length > 0) && static_cast<size_t>(length) <= limit);
+  if (length == 0) return {};
   std::string bytes(static_cast<size_t>(length), '\0');
   env->GetByteArrayRegion(value, 0, length, reinterpret_cast<jbyte*>(bytes.data()));
   check(env);
   return bytes;
 }
-std::string element(JNIEnv* env, jobjectArray values, jsize index, size_t limit) {
+std::string element(JNIEnv* env, jobjectArray values, jsize index, size_t limit, bool allowEmpty = false) {
   pangrova::jni::JniLocalFrameGuard frame(env, 2);
   require(frame.valid());
   auto value = static_cast<jbyteArray>(env->GetObjectArrayElement(values, index));
   check(env);
-  return incoming(env, value, limit);
+  return incoming(env, value, limit, allowEmpty);
 }
 jbyteArray outgoing(JNIEnv* env, const std::string& bytes) {
   require(!bytes.empty() && bytes.size() <= 8 * 1024 * 1024);
@@ -46,7 +47,7 @@ Java_org_pangrova_worker_jni_NativeRuntime_nativePrepareOrdinaryInitialCandidate
     JNIEnv* env, jclass, jbyteArray request, jbyteArray storage, jobjectArray data,
     jobjectArray transaction, jobjectArray attempts, jlongArray rows, jlong timestampMs, jlong expectedTotalRows) {
   try {
-    require(env && request && storage && data && transaction && attempts && rows && timestampMs > 0 && expectedTotalRows > 0);
+    require(env && request && storage && data && transaction && attempts && rows && timestampMs > 0 && expectedTotalRows >= 0);
     pangrova::jni::JniLocalFrameGuard frame(env, 8);
     require(frame.valid());
     const auto count = env->GetArrayLength(data);
@@ -61,10 +62,11 @@ Java_org_pangrova_worker_jni_NativeRuntime_nativePrepareOrdinaryInitialCandidate
     size_t totalBytes = 0;
     for (jsize index = 0; index < count; ++index) {
       auto rowCount = rowCounts.at(static_cast<size_t>(index));
-      require(rowCount > 0);
+      require(rowCount >= 0);
       // The original request and receipt metadata remain bounded even over
       // many winning files. The data payload is never carried through JNI.
-      auto dataBytes = element(env, data, index, 16 * 1024);
+      auto dataBytes = element(env, data, index, 16 * 1024, rowCount == 0);
+      require(dataBytes.empty() == (rowCount == 0));
       auto transactionBytes = element(env, transaction, index, 16 * 1024);
       auto attemptBytes = element(env, attempts, index, 16 * 1024);
       totalBytes += dataBytes.size() + transactionBytes.size() + attemptBytes.size();

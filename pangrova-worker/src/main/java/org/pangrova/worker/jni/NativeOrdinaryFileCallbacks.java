@@ -59,6 +59,11 @@ public final class NativeOrdinaryFileCallbacks {
         return start(TaskFileCustodyRequest.Role.TRANSACTION, size, sha256);
     }
 
+    /** Actual closed official empty transaction; never a DATA allocation. */
+    public StartReceipt startEmptyTransaction(long size, byte[] sha256) {
+        return start(TaskFileCustodyRequest.Role.EMPTY_TRANSACTION, size, sha256);
+    }
+
     private StartReceipt start(TaskFileCustodyRequest.Role role, long size, byte[] sha256) {
         var file = file(role, size, sha256);
         var result = reporter.exchangeFile(file, file.start(), original.getDeadlineEpochMs());
@@ -81,6 +86,10 @@ public final class NativeOrdinaryFileCallbacks {
         acknowledge(TaskFileCustodyRequest.Role.TRANSACTION, size, sha256, revision);
     }
 
+    public void acknowledgeEmptyTransaction(long size, byte[] sha256, byte[] revision) {
+        acknowledge(TaskFileCustodyRequest.Role.EMPTY_TRANSACTION, size, sha256, revision);
+    }
+
     private void acknowledge(TaskFileCustodyRequest.Role role, long size, byte[] sha256, byte[] revision) {
         var file = file(role, size, sha256);
         var request = file.acknowledge(decode(revision));
@@ -98,6 +107,10 @@ public final class NativeOrdinaryFileCallbacks {
         confirm(TaskFileCustodyRequest.Role.TRANSACTION, size, sha256, revision, observedSha256);
     }
 
+    public void confirmEmptyTransaction(long size, byte[] sha256, byte[] revision, byte[] observedSha256) {
+        confirm(TaskFileCustodyRequest.Role.EMPTY_TRANSACTION, size, sha256, revision, observedSha256);
+    }
+
     private void confirm(TaskFileCustodyRequest.Role role, long size, byte[] sha256, byte[] revision,
             byte[] observedSha256) {
         var file = file(role, size, sha256);
@@ -110,7 +123,7 @@ public final class NativeOrdinaryFileCallbacks {
         String closed = digest(sha256);
         String key = switch (role) {
             case DATA -> dataKey;
-            case TRANSACTION -> transactionPrefix + "/transaction-" + closed + ".pb";
+            case TRANSACTION, EMPTY_TRANSACTION -> transactionPrefix + "/transaction-" + closed + ".pb";
             default -> throw new IllegalArgumentException("Missing ordinary file role");
         };
         return new TaskFileCustodyWire(original, role,

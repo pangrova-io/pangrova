@@ -138,7 +138,9 @@ typedef enum LanceWriteOperation {
 /** Owned bytes returned by the FFI. Release exactly once with buffer_free. */
 typedef PangrovaFsBuffer LanceCBuffer;
 /** Bounded official metadata of an independently read and durably retained DATA version.
- * Does not write the sidecar or publish a Dataset. Caller owns the returned buffer. */
+ * For a genuinely completed empty stage only, pass NULL revision, zero length and NULL
+ * observed hash; no DATA receipt exists. Does not write the sidecar or publish a Dataset.
+ * Caller owns the returned buffer. */
 int32_t lance_ffi_ordinary_file_prepare_transaction(LanceCOrdinaryFileStage* stage,
     const uint8_t* exact_revision, size_t revision_len, const uint8_t observed_sha256[32],
     LanceCBuffer* out);
@@ -328,8 +330,9 @@ typedef struct LanceCJoinedReadOwner {
   void (*close)(void*);
 } LanceCJoinedReadOwner;
 
-// Original ordinary initial candidate. The two joined slots for each input
-// are ordered DATA, TRANSACTION and no provider write is performed here.
+// Original ordinary initial candidate. Nonempty inputs own DATA then TRANSACTION.
+// Empty inputs have data=NULL/data_len=0, rows=0 and only EMPTY_TRANSACTION.
+// No provider write is performed here.
 typedef struct LanceCOrdinaryInitialInput {
   const uint8_t* data;
   size_t data_len;

@@ -74,11 +74,26 @@ TEST(LanceOrdinaryFileStageTest, ProducesOneDeterministicOfficialTransactionFrom
   options.object_read_bytes = file->maximum_file_bytes() + file->maximum_transaction_bytes();
   options.object_write_bytes = options.object_read_bytes;
   options.deadline_epoch_ms = now + 60000;
-  LanceOrdinaryFileStage stage(options, schemaData.schema);
   struct Close {
     LanceOrdinaryFileStage& owner;
     ~Close() { try { owner.close(); } catch (...) {} }
-  } cleanup{stage};
+  };
+  // Real zero-row official SDK closure yields transaction metadata only.
+  // No DATA stream, version or receipt is manufactured by this stage.
+  {
+    LanceOrdinaryFileStage empty(options, schemaData.schema);
+    Close closeEmpty{empty};
+    const auto facts = empty.finish();
+    ASSERT_EQ(facts.rows, 0u);
+    ASSERT_EQ(facts.bytes, 0u);
+    const auto transaction = empty.prepareEmptyTransaction();
+    ASSERT_FALSE(transaction.empty());
+    EXPECT_LE(transaction.size(), file->maximum_transaction_bytes());
+    EXPECT_EQ(empty.prepareEmptyTransaction(), transaction);
+    ASSERT_NO_THROW(empty.close());
+  }
+  LanceOrdinaryFileStage stage(options, schemaData.schema);
+  Close cleanup{stage};
 
   arrow::Int32Builder data;
   constexpr uint32_t rows = 65537;

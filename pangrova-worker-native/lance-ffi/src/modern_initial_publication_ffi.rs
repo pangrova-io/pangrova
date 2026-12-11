@@ -93,7 +93,8 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_initial_prepare(
     ffi(-1, || {
         if dataset_uri.is_null() || scope.is_null() || schema_fence.is_null() || fingerprint.is_null()
             || inputs.is_null() || owners.is_null() || out_transaction.is_null() || out_manifest.is_null()
-            || out_rows.is_null() || count == 0 || count > MAX_WINNERS || owner_count != 2 * count
+            || out_rows.is_null() || count == 0 || count > MAX_WINNERS
+            || owner_count < count || owner_count > 2 * count
             || metadata_budget == 0 || metadata_budget > MAX_METADATA || timestamp_ms == 0 {
             return Err("Missing bounded original ordinary final input".into());
         }
@@ -142,18 +143,34 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_initial_prepare(
         let mut wire_bytes = 0usize;
         let mut decoded = Vec::with_capacity(count);
         let mut keys = HashSet::new();
+        let mut expected_owners = 0usize;
         for input in inputs {
             wire_bytes = wire_bytes.checked_add(input.data_len).and_then(|sum| sum.checked_add(input.transaction_len))
                 .ok_or("Original ordinary descriptor byte overflow")?;
-            if wire_bytes > MAX_WIRE || input.rows == 0 {
+            if wire_bytes > MAX_WIRE {
                 return Err("Original ordinary descriptor exceeds its bounded cohort".into());
             }
-            let data = unsafe { decode_receipt(&root, scope, input.data, input.data_len) }?;
+            let data = if input.rows == 0 {
+                if !input.data.is_null() || input.data_len != 0 {
+                    return Err("Empty ordinary winner has no original DATA receipt".into());
+                }
+                None
+            } else {
+                let data = unsafe { decode_receipt(&root, scope, input.data, input.data_len) }?;
+                if !keys.insert(data.path.clone()) {
+                    return Err("Original ordinary receipt cohort repeats a physical object".into());
+                }
+                Some(data)
+            };
             let transaction = unsafe { decode_receipt(&root, scope, input.transaction, input.transaction_len) }?;
-            if !keys.insert(data.path.clone()) || !keys.insert(transaction.path.clone()) {
+            if !keys.insert(transaction.path.clone()) {
                 return Err("Original ordinary receipt cohort repeats a physical object".into());
             }
+            expected_owners += if data.is_some() { 2 } else { 1 };
             decoded.push((input, data, transaction));
+        }
+        if expected_owners != owner_count {
+            return Err("Original ordinary receipt roles differ from their actual owners".into());
         }
         let slots = unsafe { std::slice::from_raw_parts_mut(owners, owner_count) };
         let mut contexts = HashSet::new();
@@ -169,17 +186,23 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_initial_prepare(
             let result = async {
                 let mut winners = Vec::with_capacity(count);
                 let mut rows = 0u64;
-                for ((input, data, transaction), pair) in decoded.into_iter().zip(slots.chunks_exact_mut(2)) {
+                let mut owners = slots.iter_mut();
+                for (input, data, transaction) in decoded {
                     rows = rows.checked_add(input.rows).ok_or("Original row total overflow")?;
+                    let data = if let Some(original) = data {
+                        Some((open_original(&joined, &original, owners.next()
+                            .ok_or("Missing original DATA owner")?).await?, original.digest))
+                    } else { None };
                     winners.push(OriginalInitialWinner {
-                        data: open_original(&joined, &data, &mut pair[0]).await?,
-                        transaction: open_original(&joined, &transaction, &mut pair[1]).await?,
-                        data_sha256: data.digest,
+                        data,
+                        transaction: open_original(&joined, &transaction, owners.next()
+                            .ok_or("Missing original TRANSACTION owner")?).await?,
                         transaction_sha256: transaction.digest,
                         expected_uuid: uuid_from_digest(&input.attempt_sha256)?,
                         rows: input.rows,
                     });
                 }
+                if owners.next().is_some() { return Err("Unconsumed original ordinary owner".into()); }
                 let (prepared, rows) = if let Some((reference, bytes)) = original_base {
                     let base = read_original_ordinary_base(bytes, &reference).await.map_err(|error| error.to_string())?;
                     prepare_append_from_original_winners(&root, &base, exact_digest32(reference.manifest_sha256.as_ref())?,

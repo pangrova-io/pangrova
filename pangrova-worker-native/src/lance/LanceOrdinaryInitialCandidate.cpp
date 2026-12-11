@@ -105,41 +105,45 @@ OrdinaryInitialCandidate prepareOrdinaryInitialCandidate(const std::string& orig
     pb::LanceWriteFragment fragment;
     require(fragment.ParseFromString(winner->second->commit_metadata()) && fragment.has_transaction() &&
         fragment.task_attempt().SerializeAsString() == input.attempt && fragment.rows_written() == input.rows &&
-        fragment.rows_written() > 0 && fragment.dataset_uri() == root && fragment.write_id() == binding.write_id() &&
+        (input.rows != 0 || fragment.input_bytes() == 0) && fragment.dataset_uri() == root && fragment.write_id() == binding.write_id() &&
         fragment.operation() == binding.operation() && fragment.read_version() == binding.expected_read_version());
     elected.erase(winner);
+    const bool empty = input.rows == 0;
+    require(input.data.empty() == empty);
     pb::LanceReadObjectReceipt data, transaction;
-    require(data.ParseFromString(input.data) && transaction.ParseFromString(input.transaction) &&
-        data.has_revision() && transaction.has_revision() && data.has_content_sha256() &&
+    require(transaction.ParseFromString(input.transaction) && transaction.has_revision() &&
         transaction.has_content_sha256());
     const auto attemptSha = digest(input.attempt);
     const auto name = "attempt-" + hex(attemptSha);
     const auto& reference = fragment.transaction();
-    require(data.relative_path() == "data/" + name + ".lance" &&
-        transaction.relative_path() == binding.allocation_staging_prefix() + "/" + name +
+    require(transaction.relative_path() == binding.allocation_staging_prefix() + "/" + name +
             "/transaction-" + hex(reference.sha256().digest()) + ".pb" &&
         transaction.relative_path() == reference.relative_object_key() && reference.has_exact_revision() &&
         reference.s3_version_id().empty() && transaction.revision().SerializeAsString() ==
             reference.exact_revision().SerializeAsString() &&
         transaction.content_sha256().SerializeAsString() == reference.sha256().SerializeAsString() &&
-        data.content_sha256().algorithm() == pb::Checksum::ALGORITHM_SHA256 &&
-        data.content_sha256().digest().size() == 32 && data.revision().size_bytes() > 0 &&
-        data.revision().size_bytes() <= binding.ordinary_file().maximum_file_bytes() &&
-        data.revision().size_bytes() <= kMaxOriginalFileBytes && transaction.revision().size_bytes() > 0 &&
+        transaction.revision().size_bytes() > 0 &&
         transaction.revision().size_bytes() <= binding.ordinary_file().maximum_transaction_bytes() &&
-        transaction.revision().size_bytes() <= 1024 * 1024 &&
-        locations.insert(data.relative_path()).second && locations.insert(transaction.relative_path()).second);
+        transaction.revision().size_bytes() <= 1024 * 1024 && locations.insert(transaction.relative_path()).second);
+    if (!empty) {
+      require(data.ParseFromString(input.data) && data.has_revision() && data.has_content_sha256() &&
+          data.relative_path() == "data/" + name + ".lance" &&
+          data.content_sha256().algorithm() == pb::Checksum::ALGORITHM_SHA256 &&
+          data.content_sha256().digest().size() == 32 && data.revision().size_bytes() > 0 &&
+          data.revision().size_bytes() <= binding.ordinary_file().maximum_file_bytes() &&
+          data.revision().size_bytes() <= kMaxOriginalFileBytes && locations.insert(data.relative_path()).second);
+    }
     // Independently hash whole files and bound repeated SDK metadata reads by
     // the actual original immutable extents, not an unbounded default.
-    const auto bytes = data.revision().size_bytes() + transaction.revision().size_bytes();
+    const auto bytes = (empty ? 0 : data.revision().size_bytes()) + transaction.revision().size_bytes();
     require(bytes <= (std::numeric_limits<uint64_t>::max() - readBytes) / 4 &&
         input.rows <= std::numeric_limits<uint64_t>::max() - expectedRows);
     readBytes += bytes * 4;
     expectedRows += input.rows;
-    receipts.push_back(std::move(data));
+    if (!empty) receipts.push_back(std::move(data));
     receipts.push_back(std::move(transaction));
     LanceCOrdinaryInitialInput wire{};
-    wire.data = reinterpret_cast<const uint8_t*>(input.data.data());
+    wire.data = empty ? nullptr : reinterpret_cast<const uint8_t*>(input.data.data());
     wire.data_len = input.data.size();
     wire.transaction = reinterpret_cast<const uint8_t*>(input.transaction.data());
     wire.transaction_len = input.transaction.size();
@@ -149,7 +153,7 @@ OrdinaryInitialCandidate prepareOrdinaryInitialCandidate(const std::string& orig
   }
   require(elected.empty());
   const auto append = binding.operation() == pb::LANCE_WRITE_OPERATION_APPEND;
-  require(append ? expectedTotalRows > expectedRows : expectedTotalRows == expectedRows);
+  require(append ? expectedTotalRows >= expectedRows : expectedTotalRows == expectedRows);
   if (append) {
     const auto bytes = binding.ordinary_file().base_manifest().revision().size_bytes();
     require(bytes > 0 && bytes <= kMaxMetadataBytes && readBytes <= std::numeric_limits<uint64_t>::max() - bytes);

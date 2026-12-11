@@ -20,6 +20,15 @@ import static org.assertj.core.api.Assertions.assertThat;
 class IndependentLanceOrdinaryPublicationE2ETest {
     @Test void actualOriginalTaskFeedsAnOfficialCandidateFromBothImmutableVersions(@TempDir Path directory)
             throws Exception {
+        run(directory, "nonempty");
+    }
+
+    @Test void actualEmptyTasksRetainNoDataAndPreserveOriginalAppendHistory(@TempDir Path directory)
+            throws Exception {
+        run(directory, "empty");
+    }
+
+    private static void run(Path directory, String scenario) throws Exception {
         var roles = LocalRuntimeArtifacts.fromRequiredProperties();
         String test = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
         var log = directory.resolve("ordinary-native-worker.log");
@@ -29,7 +38,7 @@ class IndependentLanceOrdinaryPublicationE2ETest {
                 "--add-opens=java.base/java.util=ALL-UNNAMED", "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED",
                 "-cp", roles.workerClasspath() + File.pathSeparator + test,
                 OrdinaryPublicationNativeQualification.class.getName(), directory.toRealPath().toString(),
-                roles.nativeSha256()).redirectErrorStream(true).redirectOutput(log.toFile());
+                roles.nativeSha256(), scenario).redirectErrorStream(true).redirectOutput(log.toFile());
         child.environment().put("PANGROVA_NATIVE_OSS_CA_BUNDLE", directory.resolve("oss-test-ca.pem").toString());
         var process = child.start();
         try {

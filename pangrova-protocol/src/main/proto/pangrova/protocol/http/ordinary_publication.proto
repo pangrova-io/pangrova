@@ -42,6 +42,8 @@ message OriginalOrdinaryPublicationProof {
 
 message OriginalOrdinaryPublicationWinner {
   pangrova.protocol.v2.TaskAttemptId attempt = 1;
+  // Present exactly when the actual elected task produced positive rows.
+  // An empty task owns only its genuine official transaction receipt.
   pangrova.protocol.v2.LanceReadObjectReceipt data = 2;
   pangrova.protocol.v2.LanceReadObjectReceipt transaction = 3;
   uint64 rows = 4;

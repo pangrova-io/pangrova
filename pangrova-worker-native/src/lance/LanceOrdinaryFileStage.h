@@ -74,6 +74,23 @@ class LanceOrdinaryFileStage final {
     return {reinterpret_cast<const char*>(buffer.data), buffer.len};
   }
 
+  // A genuine empty completed SDK stage contributes only its original
+  // EMPTY_TRANSACTION. No fabricated data object, version, or content hash.
+  std::string prepareEmptyTransaction() {
+    LanceCBuffer buffer{};
+    if (lance_ffi_ordinary_file_prepare_transaction(stage_, nullptr, 0, nullptr, &buffer) != 0) {
+      fail("Prepare original empty ordinary SDK transaction");
+    }
+    struct Release {
+      LanceCBuffer value;
+      ~Release() { lance_ffi_buffer_free(value); }
+    } release{buffer};
+    if (!buffer.data || !buffer.len || buffer.len > 1024 * 1024) {
+      throw std::runtime_error("Ordinary SDK returned an invalid empty transaction extent");
+    }
+    return {reinterpret_cast<const char*>(buffer.data), buffer.len};
+  }
+
   // One opened original stage, with no additional file-sized spill or
   // payload. The existing provider's two-pass SHA/MD5 reader can rewind it.
   std::istream& stream() {

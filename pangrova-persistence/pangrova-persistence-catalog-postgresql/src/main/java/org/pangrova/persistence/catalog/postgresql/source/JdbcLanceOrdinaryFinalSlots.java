@@ -142,7 +142,8 @@ final class JdbcLanceOrdinaryFinalSlots implements LanceOrdinaryFinalObjects.Ses
                         || !reference.namingScheme().equals(row.getString("naming_scheme"))
                         || !java.util.Arrays.equals(reference.manifestSha256(), row.getBytes("manifest_sha256"))
                         || !java.util.Arrays.equals(reference.schemaSha256(), row.getBytes("schema_sha256"))
-                        || reference.manifestSize() != row.getLong("manifest_size") || row.getLong("data_count") <= 0) {
+                        || reference.manifestSize() != row.getLong("manifest_size")
+                        || (row.getLong("data_count") == 0) != (row.getLong("row_count") == 0)) {
                     throw new IllegalStateException("Ordinary snapshot lacks its original complete final seal");
                 }
                 if (row.next()) throw new IllegalStateException("Ambiguous original ordinary final seal");
@@ -263,7 +264,7 @@ final class JdbcLanceOrdinaryFinalSlots implements LanceOrdinaryFinalObjects.Ses
             var publication = original.publication();
             var reservation = publication.reservation();
             var base = reservation.base();
-            var data = publication.winners().stream().map(LanceOrdinaryPublication.Winner::data)
+            var data = publication.winners().stream().flatMap(value -> value.data().stream())
                     .sorted(Comparator.comparing(ExactReceipt::uri)).toList();
             var selected = data.stream().map(value -> new CatalogObjectMembership.Required(value.uri(),
                     value.revision().sizeBytes())).toList();

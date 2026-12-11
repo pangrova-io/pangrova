@@ -210,7 +210,7 @@ public interface LanceOrdinaryFileAuthority {
         public String objectUri(Output output) {
             return switch (output.role()) {
                 case DATA -> inventory.objectLocation();
-                case TRANSACTION -> inventory.ordinaryTransaction().prefix()
+                case TRANSACTION, EMPTY_TRANSACTION -> inventory.ordinaryTransaction().prefix()
                         + "/transaction-" + output.sha256() + ".pb";
             };
         }
@@ -226,7 +226,7 @@ public interface LanceOrdinaryFileAuthority {
         public String authorizationSha256() { return Sha256Digests.sha256Hex(authority.authorizationScope()); }
     }
 
-    enum Role { DATA, TRANSACTION }
+    enum Role { DATA, TRANSACTION, EMPTY_TRANSACTION }
 
     /** Actual SDK-closed file facts, before the original provider submission. */
     record Output(Role role, long bytes, String sha256) {

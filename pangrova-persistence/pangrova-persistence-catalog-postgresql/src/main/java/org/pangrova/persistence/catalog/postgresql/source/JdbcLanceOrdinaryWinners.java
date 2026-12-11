@@ -148,16 +148,18 @@ final class JdbcLanceOrdinaryWinners {
                     var receipt = receipt(row, reservation, winner);
                     switch (row.getString("ordinary_slot_role")) {
                         case "DATA" -> {
-                            if (data != null
+                            if (winner.empty() || data != null
                                     || !receipt.uri().equals(winner.dataUri())
                                     || receipt.revision().sizeBytes() > winner.maximumFileBytes()) {
                                 throw new IllegalStateException("Original ordinary DATA differs from its issued slot");
                             }
                             data = receipt;
                         }
-                        case "TRANSACTION" -> {
-                            if (transaction != null) {
-                                throw new IllegalStateException("Original ordinary TRANSACTION is ambiguous");
+                        case "TRANSACTION", "EMPTY_TRANSACTION" -> {
+                            boolean empty = "EMPTY_TRANSACTION".equals(row.getString("ordinary_slot_role"));
+                            if (winner.empty() != empty || transaction != null) {
+                                throw new IllegalStateException(
+                                        "Ordinary transaction differs from its original cohort");
                             }
                             winner.requireTransaction(receipt);
                             transaction = receipt;
@@ -167,10 +169,10 @@ final class JdbcLanceOrdinaryWinners {
                 }
             }
         }
-        if (data == null || transaction == null) {
-            throw new IllegalStateException("Ordinary terminal winner requires both independently verified slots");
+        if (winner.empty() != (data == null) || transaction == null) {
+            throw new IllegalStateException("Ordinary terminal winner requires its independently verified slots");
         }
-        return winner.retained(data, transaction);
+        return winner.retained(Optional.ofNullable(data), transaction);
     }
 
     private static ExactReceipt receipt(ResultSet row, SourcePublicationReservation reservation,

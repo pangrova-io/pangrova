@@ -36,7 +36,7 @@ public final class TaskFileCustodyWire {
                 maximum = issuance.getMaximumFileBytes();
                 uri = issuance.getDataUri();
             }
-            case TRANSACTION -> {
+            case TRANSACTION, EMPTY_TRANSACTION -> {
                 maximum = issuance.getMaximumTransactionBytes();
                 uri = inventory.ordinaryTransaction().prefix() + "/transaction-" + fileSha256 + ".pb";
             }

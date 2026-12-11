@@ -84,6 +84,9 @@ JniOrdinaryFileCustody::JniOrdinaryFileCustody(JNIEnv* env, jobject callbacks) {
   methods_[1] = {method(env, type, "startTransaction", signature),
       method(env, type, "acknowledgeTransaction", "(J[B[B)V"),
       method(env, type, "confirmTransaction", "(J[B[B[B)V")};
+  methods_[2] = {method(env, type, "startEmptyTransaction", signature),
+      method(env, type, "acknowledgeEmptyTransaction", "(J[B[B)V"),
+      method(env, type, "confirmEmptyTransaction", "(J[B[B[B)V")};
   callbacks_ = env->NewGlobalRef(callbacks);
   check(env);
   if (!callbacks_) throw std::runtime_error("Cannot retain the original task custody owner");
@@ -99,6 +102,7 @@ const JniOrdinaryFileCustody::Methods& JniOrdinaryFileCustody::methods(Role role
   switch (role) {
     case Role::Data: return methods_[0];
     case Role::Transaction: return methods_[1];
+    case Role::EmptyTransaction: return methods_[2];
   }
   throw std::invalid_argument("Original custody role is missing");
 }
