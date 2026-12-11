@@ -10,6 +10,7 @@ import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.coordinator.query.session.SessionContextConverter;
 import org.pangrova.coordinator.query.statement.dml.DmlExpressionEvaluator;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
+import org.pangrova.metadata.catalog.CatalogMetadata;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogType;
@@ -614,7 +615,8 @@ public final class DdlExecutor {
         ConnectorSession session = SessionContextConverter.toConnectorSession(context, catalog, schema);
         ConnectorMetadata metadata = ConnectorTableLookup.getMetadata(catalogRegistry, catalog, session);
         try {
-            metadata.createSchema(session, schema, Map.of());
+            CatalogMetadata.createConfirmedSchema(metadata, session, catalog, schema, Map.of(),
+                    this::invalidateSchemaCache);
         } catch (SchemaAlreadyExistsException alreadyExists) {
             if (!stmt.ifNotExists()) {
                 throw alreadyExists;
@@ -622,7 +624,6 @@ public final class DdlExecutor {
             LOG.info("event=schema_already_exists catalog={} schema={}", catalog, schema);
             return List.of();
         }
-        invalidateSchemaCache();
         LOG.info("event=schema_created catalog={} schema={}", catalog, schema);
         return List.of();
     }

@@ -156,11 +156,17 @@ public final class CatalogMetadata implements MetadataService {
         CatalogHandle handle = catalogRegistry.getCatalog(catalogName);
         ConnectorSession connSession = DefaultConnectorSession.fromSessionContext(session, catalogName, schemaName);
         ConnectorMetadata metadata = handle.getMetadata(connSession);
-        metadata.createSchema(connSession, schemaName, properties);
-        invalidateCatalogCaches(catalogName);
-        // A connector may accept the request without creating anything, so success is only reported
-        // once the schema is observable through the same listing callers read it back from.
-        if (!metadata.listSchemaNames(connSession).contains(schemaName)) {
+        createConfirmedSchema(metadata, connSession, catalogName, schemaName, properties,
+                () -> invalidateCatalogCaches(catalogName));
+    }
+
+    /** Common schema DDL confirmation using the caller's original resolved connector and session. */
+    public static void createConfirmedSchema(ConnectorMetadata metadata, ConnectorSession session,
+            String catalogName, String schemaName, Map<String, String> properties, Runnable invalidate) {
+        metadata.createSchema(session, schemaName, properties);
+        invalidate.run();
+        // Confirm through the same owner and session that performed the actual mutation.
+        if (!metadata.listSchemaNames(session).contains(schemaName)) {
             throw new MetadataException(PangrovaErrorCode.METADATA_METASTORE_ERROR,
                     "Schema creation could not be confirmed: " + catalogName + "." + schemaName);
         }

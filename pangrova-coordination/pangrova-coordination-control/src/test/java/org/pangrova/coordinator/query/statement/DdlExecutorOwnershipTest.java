@@ -62,6 +62,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -637,9 +638,33 @@ class DdlExecutorOwnershipTest {
 
     @Test
     void createSchemaDelegatesANewSchemaToTheConnector() {
-        ddlExecutor.executeCreateSchema(schema("CREATE SCHEMA test_cat.analytics"), context());
+        var invalidations = new AtomicInteger();
+        var executor = new DdlExecutor(registry, null, invalidations::incrementAndGet);
+        executor.executeCreateSchema(schema("CREATE SCHEMA test_cat.analytics"), context());
 
         assertThat(metadata.schemas).containsExactly("analytics");
+        assertThat(metadata.schemaListedSession).isSameAs(metadata.schemaCreatedSession);
+        assertThat(metadata.schemaCreatedSession.getCatalog()).hasValue("test_cat");
+        assertThat(metadata.schemaCreatedSession.getSchema()).hasValue("analytics");
+        assertThat(invalidations).hasValue(1);
+        executor.executeCreateSchema(schema("CREATE SCHEMA IF NOT EXISTS test_cat.analytics"), context());
+        assertThat(invalidations).hasValue(1);
+    }
+
+    @Test
+    void createSchemaConfirmsTheActualNamespaceBeforeReportingSuccess() {
+        var invalidations = new AtomicInteger();
+        var executor = new DdlExecutor(registry, null, invalidations::incrementAndGet);
+        metadata.confirmSchemaCreation = false;
+
+        assertThatThrownBy(() -> executor.executeCreateSchema(
+                schema("CREATE SCHEMA test_cat.analytics"), context()))
+                .isInstanceOf(org.pangrova.metadata.api.exception.MetadataException.class)
+                .hasMessageContaining("Schema creation could not be confirmed");
+        assertThat(metadata.schemaListedSession).isSameAs(metadata.schemaCreatedSession);
+        assertThat(metadata.schemas).isEmpty();
+        // Acknowledged mutation invalidates old observations before read-back.
+        assertThat(invalidations).hasValue(1);
     }
 
     @Test
@@ -708,6 +733,9 @@ class DdlExecutorOwnershipTest {
         private final Map<String, String> uuids = new LinkedHashMap<>();
         private final Set<String> schemas = new LinkedHashSet<>();
         private RuntimeException schemaFailure;
+        private ConnectorSession schemaCreatedSession;
+        private ConnectorSession schemaListedSession;
+        private boolean confirmSchemaCreation = true;
         private boolean altered;
         private boolean identityAvailable = true;
         private boolean identityFailure;
@@ -787,7 +815,11 @@ class DdlExecutorOwnershipTest {
 
         @Override
         public List<String> listSchemaNames(ConnectorSession session) {
-            return List.of("default");
+            schemaListedSession = session;
+            var visible = new ArrayList<String>();
+            visible.add("default");
+            visible.addAll(schemas);
+            return List.copyOf(visible);
         }
 
         @Override
@@ -808,8 +840,12 @@ class DdlExecutorOwnershipTest {
             if (schemaFailure != null) {
                 throw schemaFailure;
             }
-            if (!schemas.add(schemaName)) {
+            if (schemas.contains(schemaName)) {
                 throw new SchemaAlreadyExistsException(schemaName);
+            }
+            schemaCreatedSession = session;
+            if (confirmSchemaCreation) {
+                schemas.add(schemaName);
             }
         }
 
