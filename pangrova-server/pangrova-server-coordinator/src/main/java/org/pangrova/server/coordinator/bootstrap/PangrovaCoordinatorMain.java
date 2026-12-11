@@ -157,7 +157,10 @@ public final class PangrovaCoordinatorMain {
                                 org.pangrova.config.constants.IndexingOptions.ARTIFACT_PUBLISH_POLL_INTERVAL),
                         config.getInt(org.pangrova.config.constants.IndexingOptions.ARTIFACT_PUBLISH_BATCH_SIZE),
                         java.time.Clock.systemUTC()),
-                config.getLong(CoordinatorOptions.TRAINING_DATASET_SOURCE_READ_BYTES_PER_TASK));
+                config.getLong(CoordinatorOptions.TRAINING_DATASET_SOURCE_READ_BYTES_PER_TASK),
+                new CoordinatorBootstrapConfig.RealtimeEventIoBudget(
+                        config.getLong(CoordinatorOptions.REALTIME_EVENT_READ_BYTES_PER_TASK),
+                        config.getLong(CoordinatorOptions.REALTIME_EVENT_WRITE_BYTES_PER_TASK)));
         try {
             CoordinatorShuffleProviders.validate(bootstrap);
         } catch (IllegalArgumentException invalid) {

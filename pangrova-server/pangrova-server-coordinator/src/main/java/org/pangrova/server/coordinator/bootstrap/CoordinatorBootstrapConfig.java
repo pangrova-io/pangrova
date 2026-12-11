@@ -33,7 +33,7 @@ public record CoordinatorBootstrapConfig(
         IndexingConfig indexingConfig,
         org.pangrova.coordinator.generation.DurableGenerationDispatcher.Settings artifactDispatchSettings,
         org.pangrova.coordinator.generation.DurableGenerationPublisher.PollSettings artifactPublicationSettings,
-        long trainingDatasetSourceReadBytesPerTask) {
+        long trainingDatasetSourceReadBytesPerTask, RealtimeEventIoBudget realtimeEventIoBudget) {
 
     public CoordinatorBootstrapConfig {
         if (core == null) {
@@ -60,9 +60,40 @@ public record CoordinatorBootstrapConfig(
         if (trainingDatasetSourceReadBytesPerTask < 0) {
             throw new IllegalArgumentException("Dataset compute source read budget must not be negative");
         }
+        java.util.Objects.requireNonNull(realtimeEventIoBudget, "Realtime event I/O budget");
         // metadataJdbcConfig, securityConfig, observabilityBootstrapConfig are
         // nullable — they are only required when the corresponding feature flag
         // is enabled. Callers must check featureFlags before accessing them.
+    }
+
+    /** Separate explicit event transport budget, never derived from JVM or Native memory. */
+    public record RealtimeEventIoBudget(long readBytes, long writeBytes) {
+        public RealtimeEventIoBudget {
+            long maximum = 256L * 1024 * 1024;
+            if (readBytes < 0 || writeBytes < 0 || readBytes > maximum || writeBytes > maximum
+                    || (readBytes == 0) != (writeBytes == 0)) {
+                throw new IllegalArgumentException(
+                        "Realtime event staging requires both explicit I/O budgets or neither");
+            }
+        }
+        public static RealtimeEventIoBudget disabled() { return new RealtimeEventIoBudget(0, 0); }
+        public boolean enabled() { return readBytes > 0 && writeBytes > 0; }
+        public void apply(org.pangrova.protocol.v2.StageResourceGrant.Builder grant) {
+            if (!enabled()) throw new IllegalStateException("Realtime event object I/O is not enrolled");
+            grant.setObjectStoreReadBytes(readBytes).setObjectStoreWriteBytes(writeBytes);
+        }
+    }
+
+    public CoordinatorBootstrapConfig(CoreConfig core, FeatureFlags featureFlags, QueryConfig query,
+            TransportConfig transport, WorkerHealthConfig workerHealth, MetadataJdbcConfig metadataJdbcConfig,
+            SecurityConfig securityConfig, ObservabilityConfig observabilityBootstrapConfig,
+            String indexBasePath, IndexingConfig indexingConfig,
+            org.pangrova.coordinator.generation.DurableGenerationDispatcher.Settings artifactDispatchSettings,
+            org.pangrova.coordinator.generation.DurableGenerationPublisher.PollSettings artifactPublicationSettings,
+            long trainingDatasetSourceReadBytesPerTask) {
+        this(core, featureFlags, query, transport, workerHealth, metadataJdbcConfig, securityConfig,
+                observabilityBootstrapConfig, indexBasePath, indexingConfig, artifactDispatchSettings,
+                artifactPublicationSettings, trainingDatasetSourceReadBytesPerTask, RealtimeEventIoBudget.disabled());
     }
 
     /** Default unqualified retained source I/O for existing bootstrap callers. */

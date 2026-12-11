@@ -4,6 +4,7 @@ import org.pangrova.common.cdc.CdcSourceInventory;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.persistence.query.api.commit.CdcPreparedExecution;
 import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.catalog.RealtimeEventStageReceipts;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
 import org.pangrova.connector.api.commit.CdcCommitEventTimeEvidence.RangeEvidence;
@@ -313,8 +314,12 @@ public final class CdcStreamExecution {
             throw new IllegalStateException(
                     "Completed CDC task has no typed connector commit fragment: task=" + taskId);
         }
-        var evidence = CdcEventTimeReceipts.decode(
-                completed.issued().taskRequest(), report.canonicalStatus()).ranges();
+        var issued = completed.issued().taskRequest();
+        var observed = CdcEventTimeReceipts.decode(issued, report.canonicalStatus());
+        if (issued.getCdcIngest().hasRealtimeOutput()) {
+            RealtimeEventStageReceipts.requireCompletedTask(issued, staged, observed);
+        }
+        var evidence = observed.ranges();
         Optional<CdcPreparedExecution.JoinedTask> joined = Optional.empty();
         if (preparedRecorder.isPresent()) {
             var compact = CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(report.canonicalStatus());

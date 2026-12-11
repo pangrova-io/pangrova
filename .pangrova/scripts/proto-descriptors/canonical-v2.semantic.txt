@@ -2954,12 +2954,48 @@ file {
   syntax: "proto3"
 }
 file {
+  name: "pangrova/protocol/v2/lance_realtime.proto"
+  package: "pangrova.protocol.v2"
+  dependency: "pangrova/protocol/v2/common.proto"
+  dependency: "pangrova/protocol/v2/connector.proto"
+  message_type {
+    name: "RealtimeEventOutputBinding"
+    field { name: "accepted_base" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.AcceptedSourceSnapshotRef" json_name: "acceptedBase" }
+    field { name: "event_store_incarnation" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "eventStoreIncarnation" }
+    field { name: "allocation_id" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "allocationId" }
+    field { name: "qualified_target" number: 4 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "qualifiedTarget" }
+    field { name: "checkpoint_id" number: 5 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "checkpointId" }
+    field { name: "authorization_scope_sha256" number: 6 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "authorizationScopeSha256" }
+  }
+  message_type {
+    name: "RealtimeEventStageReceipt"
+    field { name: "attempt" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.TaskAttemptId" json_name: "attempt" }
+    field { name: "canonical_request_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalRequestSha256" }
+    field { name: "allocation_id" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "allocationId" }
+    field { name: "source_provider" number: 4 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "sourceProvider" }
+    field { name: "source_incarnation" number: 5 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "sourceIncarnation" }
+    field { name: "empty" number: 6 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "empty" }
+    field { name: "topic" number: 7 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "topic" }
+    field { name: "partition" number: 8 label: LABEL_OPTIONAL type: TYPE_INT32 json_name: "partition" }
+    field { name: "first_offset" number: 9 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "firstOffset" }
+    field { name: "last_offset_exclusive" number: 10 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "lastOffsetExclusive" }
+    field { name: "shard_id" number: 11 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "shardId" }
+    field { name: "rows" number: 12 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "rows" }
+    field { name: "relative_path" number: 13 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "relativePath" }
+    field { name: "original_revision" number: 14 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExactObjectRevisionRef" json_name: "originalRevision" }
+    field { name: "content_sha256" number: 15 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "contentSha256" }
+  }
+  options { java_package: "org.pangrova.protocol.v2" java_multiple_files: true }
+  syntax: "proto3"
+}
+file {
   name: "pangrova/protocol/v2/task.proto"
   package: "pangrova.protocol.v2"
   dependency: "pangrova/protocol/v2/common.proto"
   dependency: "pangrova/protocol/v2/connector.proto"
   dependency: "pangrova/protocol/v2/execution_binding.proto"
   dependency: "pangrova/protocol/v2/capability.proto"
+  dependency: "pangrova/protocol/v2/lance_realtime.proto"
   message_type {
     name: "PartitionValue"
     field { name: "column_name" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "columnName" }
@@ -3112,6 +3148,7 @@ file {
     field { name: "base_snapshot_id" number: 11 label: LABEL_OPTIONAL type: TYPE_SINT64 json_name: "baseSnapshotId" }
     field { name: "allowed_operations" number: 12 label: LABEL_REPEATED type: TYPE_ENUM type_name: ".pangrova.protocol.v2.CdcWriteOperation" json_name: "allowedOperations" }
     field { name: "source_incarnation" number: 13 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "sourceIncarnation" }
+    field { name: "realtime_output" number: 14 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.RealtimeEventOutputBinding" json_name: "realtimeOutput" }
   }
   message_type {
     name: "CdcSourceRange"
@@ -4405,6 +4442,7 @@ file {
   dependency: "pangrova/protocol/v2/execution_binding.proto"
   dependency: "pangrova/protocol/v2/index.proto"
   dependency: "pangrova/protocol/v2/lance_index.proto"
+  dependency: "pangrova/protocol/v2/lance_realtime.proto"
   dependency: "pangrova/protocol/v2/model.proto"
   dependency: "pangrova/protocol/v2/plan_extension.proto"
   dependency: "pangrova/protocol/v2/remote_shuffle.proto"
@@ -4445,6 +4483,7 @@ file {
   public_dependency: 13
   public_dependency: 14
   public_dependency: 15
+  public_dependency: 16
   syntax: "proto3"
 }
 file {

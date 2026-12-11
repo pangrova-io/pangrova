@@ -272,7 +272,7 @@ public final class CdcWorkerTaskBackend implements WorkerExecutedTaskBackend {
             try {
                 requireActive();
                 CdcRangeIngestResult result;
-                try (var opened = resources.open(request)) {
+                try (var opened = resources.open(request, spec)) {
                     requireActive();
                     if (!opened.converter().formatId().equals(request.getCdcIngest().getFormatId())) {
                         throw new IllegalArgumentException("CDC Worker converter differs from its admitted format");

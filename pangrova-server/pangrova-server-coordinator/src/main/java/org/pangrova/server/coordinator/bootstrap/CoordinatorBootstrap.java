@@ -579,7 +579,7 @@ public final class CoordinatorBootstrap {
             return;
         }
         try {
-            streamingBootstrap = new StreamingBootstrap(metadataDataSource);
+            streamingBootstrap = new StreamingBootstrap(metadataDataSource, config.realtimeEventIoBudget());
             LOG.info("event=phase_started phase=streaming_bootstrap");
         } catch (Exception e) {
             LOG.warn("event=phase_failed phase=streaming_bootstrap error={}", e.getMessage(), e);
@@ -673,6 +673,12 @@ public final class CoordinatorBootstrap {
                 || query.writeCommitTracker() == null) {
             throw new IllegalStateException("Ordinary file custody requires the original query and catalog owners");
         }
+        var eventAuthority = new org.pangrova.persistence.catalog.postgresql.source.JdbcRealtimeEventStageAuthority(
+                metadataDataSource);
+        var events = config.realtimeEventIoBudget().enabled()
+                ? new org.pangrova.coordinator.query.task.write.RealtimeEventCustodyExchange(
+                        query.taskTracker()::getTaskRequest, eventAuthority, eventAuthority::retainAcknowledgement)
+                : null;
         return new org.pangrova.coordinator.query.task.write.OrdinaryFileCustodyExchange(
                 query.taskTracker()::getTaskRequest, query.writeCommitTracker(),
                 nativeDatasetControl::catalogAuthority, (owner, candidate) -> {
@@ -682,7 +688,7 @@ public final class CoordinatorBootstrap {
                     new org.pangrova.coordinator.metadata.OrdinaryPublicationStorage(secretResolver)
                             .transfer(catalog, owner, candidate);
                 }, new org.pangrova.persistence.catalog.postgresql.source.JdbcLanceOrdinaryAcknowledgements(
-                        metadataDataSource)::retain);
+                        metadataDataSource)::retain, events);
     }
 
     DataSource metadataDataSource() { return metadataDataSource; }

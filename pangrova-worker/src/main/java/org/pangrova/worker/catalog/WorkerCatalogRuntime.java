@@ -24,6 +24,8 @@ import org.pangrova.connector.api.enums.ConnectorRole;
 import org.pangrova.security.api.secret.SecretResolver;
 import org.pangrova.connector.api.metadata.ConnectorOutputHandleCodec;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
+import org.pangrova.connector.api.metadata.RealtimeCdcOutputHandle;
+import org.pangrova.protocol.catalog.RealtimeEventTaskContract;
 
 import java.security.MessageDigest;
 import java.util.List;
@@ -43,6 +45,8 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
     private final Optional<PaimonIssuedTaskRuntime> issuedPaimon;
     private final boolean trainingArtifactQualification;
     private final boolean ordinaryFileTransport;
+    private volatile RealtimeStageFactory realtimeStageFactory;
+    private org.pangrova.worker.file.ObjectStoreAccessorFactory realtimeStores;
     private final ConcurrentHashMap<String, TaskCatalogResources> taskBindings = new ConcurrentHashMap<>();
 
     /** Creates a runtime from trusted deployment and plugin inventories. */
@@ -128,6 +132,34 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
         }
     }
 
+    /** Installed only by the existing trusted Worker composition root before admitting event tasks. */
+    @Internal
+    public synchronized void installRealtimeStageFactory(RealtimeStageFactory factory) {
+        if (realtimeStageFactory != null || !taskBindings.isEmpty()) {
+            throw new IllegalStateException("Realtime stage owner already installed or tasks already admitted");
+        }
+        realtimeStageFactory = java.util.Objects.requireNonNull(factory);
+    }
+
+    /** Installs the original task resources on an already enrolled Worker custody and memory owner. */
+    @Internal
+    public synchronized void installRealtimeEventStage(
+            org.pangrova.worker.task.report.RemoteTaskStatusReporter reporter,
+            org.pangrova.worker.file.ObjectStoreAccessorFactory stores,
+            org.pangrova.worker.resource.memory.NodeMemoryPool node,
+            org.pangrova.worker.resource.memory.MemoryArbitrator arbitrator) {
+        installRealtimeStageFactory((request, handle, storage) ->
+                WorkerRealtimeEventResources.open(request, handle, storage, reporter, stores, node, arbitrator));
+        realtimeStores = stores;
+    }
+
+    @FunctionalInterface
+    @Internal
+    public interface RealtimeStageFactory {
+        RealtimeResources open(TaskRequest original, RealtimeCdcOutputHandle handle,
+                org.pangrova.protocol.v2.ObjectStoreExecutionBinding storage);
+    }
+
     @Override
     public void bindTask(String taskId, TaskRequest request) {
         requireTaskIdentity(taskId, request);
@@ -175,6 +207,33 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
                 throw new IllegalArgumentException(
                         "Output handle columns differ from pinned columns");
             }
+            boolean event = outputHandle instanceof RealtimeCdcOutputHandle;
+            if (event || cdc && request.getCdcIngest().hasRealtimeOutput()) {
+                if (!cdc || !event || !request.getCdcIngest().hasRealtimeOutput()) {
+                    throw new IllegalArgumentException("Event handle requires the original distinct CDC task binding");
+                }
+                var selected = (RealtimeCdcOutputHandle) outputHandle;
+                RealtimeEventTaskContract.requireOriginalHandle(request.getCdcIngest(), selected.eventAllocation());
+                var target = selected.targetTable().orElseThrow();
+                if (!(catalogBinding.getCatalogName() + "." + target.schema() + "." + target.table())
+                        .equals(request.getCdcIngest().getRealtimeOutput().getQualifiedTarget())) {
+                    throw new IllegalArgumentException("Event staging target differs from the original handle");
+                }
+                var factory = java.util.Objects.requireNonNull(realtimeStageFactory,
+                        "Original Worker realtime staging role is not installed");
+                var resources = factory.open(request, selected, runtime.storage());
+                try {
+                    publish(taskId, new TaskCatalogResources(() ->
+                            org.pangrova.common.lifecycle.ResourceCloser.closeAll(
+                                    null, resources::close, () -> catalogs.releaseCatalog(entry)),
+                            null, null, resources));
+                    bound = true;
+                } catch (RuntimeException | Error failure) {
+                    org.pangrova.common.lifecycle.ResourceCloser.closeAll(failure, resources::close);
+                    throw failure;
+                }
+                return;
+            }
             validateNativeOutput(runtime, session, request, outputHandle);
             CatalogResources resources =
                     taskResources(runtime, session, outputHandle, serialized, nativeSink);
@@ -197,7 +256,7 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
             var serialized = original.getExecutionOptions().getWrite().getOutputBinding().getLance().getOutputHandle();
             var handle = decodeOutput(runtime, serialized);
             var lease = OrdinaryFileTaskLease.bind(original, handle, runtime.ordinaryFile());
-            var task = new TaskCatalogResources(() -> catalogs.releaseCatalog(entry), null, lease);
+            var task = new TaskCatalogResources(() -> catalogs.releaseCatalog(entry), null, lease, null);
             publish(taskId, task);
             bound = true;
         } finally {
@@ -226,7 +285,7 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
     }
 
     private void publish(String taskId, CatalogResources resources, Runnable release) {
-        publish(taskId, new TaskCatalogResources(release, resources, null));
+        publish(taskId, new TaskCatalogResources(release, resources, null, null));
     }
 
     private void publish(String taskId, TaskCatalogResources task) {
@@ -288,6 +347,13 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
     }
 
     @Override
+    public Optional<RealtimeResources> realtimeResources(String taskId) {
+        var binding = taskBindings.get(taskId);
+        if (binding == null) throw new IllegalStateException("Task connector binding not found: " + taskId);
+        return Optional.ofNullable(binding.realtime());
+    }
+
+    @Override
     public void releaseTask(String taskId) {
         TaskCatalogResources binding = taskBindings.remove(taskId);
         if (binding != null) {
@@ -299,6 +365,7 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
     public void close() {
         // A failed drain remains retryable. Active leases still need their plugin classes.
         catalogs.close();
+        if (realtimeStores != null) realtimeStores.close();
         issuedPaimon.ifPresent(PaimonIssuedTaskRuntime::close);
         plugins.close();
     }
@@ -494,5 +561,5 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
     }
 
     private record TaskCatalogResources(Runnable release, CatalogResources resources,
-            OrdinaryFileTaskLease ordinaryFile) {}
+            OrdinaryFileTaskLease ordinaryFile, RealtimeResources realtime) {}
 }

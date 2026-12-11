@@ -48,18 +48,19 @@ public final class RealtimeCdcStageWriter {
         @Override
         public List<byte[]> writePositionedBatch(List<CdcPositionedRecord> records) {
             if (records.isEmpty()) return List.of(requireReceipt(stage.empty()));
-            Map<TopicPartitionOffset, List<CdcPositionedRecord>> partitions = new LinkedHashMap<>();
+            Map<CdcTaskRange, List<CdcPositionedRecord>> intervals = new LinkedHashMap<>();
             for (var record : records) {
                 var key = new TopicPartitionOffset(record.topic(), record.partition());
-                if (!record.source().equals(spec.physicalSource()) || !ranges.containsKey(key)
-                        || ranges.get(key).stream().noneMatch(range -> range.contains(record.offset()))) {
-                    throw new IllegalArgumentException(
-                            "Realtime event differs from its exact admitted source interval");
+                if (!record.source().equals(spec.physicalSource()) || !ranges.containsKey(key)) {
+                    throw new IllegalArgumentException("Realtime event differs from its admitted source partition");
                 }
-                partitions.computeIfAbsent(key, ignored -> new ArrayList<>()).add(record);
+                var range = ranges.get(key).stream().filter(value -> value.contains(record.offset())).findFirst()
+                        .orElseThrow(() -> new IllegalArgumentException(
+                                "Realtime event differs from its exact admitted source interval"));
+                intervals.computeIfAbsent(range, ignored -> new ArrayList<>()).add(record);
             }
             List<byte[]> receipts = new ArrayList<>();
-            for (var partition : partitions.values()) encodeAndStage(partition, receipts);
+            for (var interval : intervals.values()) encodeAndStage(interval, receipts);
             return List.copyOf(receipts);
         }
 

@@ -8,6 +8,7 @@ import "pangrova/protocol/v2/common.proto";
 import "pangrova/protocol/v2/connector.proto";
 import "pangrova/protocol/v2/execution_binding.proto";
 import "pangrova/protocol/v2/capability.proto";
+import "pangrova/protocol/v2/lance_realtime.proto";
 
 enum TaskKind {
   TASK_KIND_UNSPECIFIED = 0;
@@ -211,6 +212,8 @@ message CdcIngestBinding {
   // Positive observed provider-owned physical identity, independently of stream owner epoch.
   // The actual Worker data consumer must observe this incarnation before and after staging.
   string source_incarnation = 13;
+  // Only the separately qualified independent event-table output carries this original allocation.
+  RealtimeEventOutputBinding realtime_output = 14;
 }
 
 enum CdcWriteOperation {

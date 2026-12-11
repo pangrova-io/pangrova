@@ -285,6 +285,18 @@ public final class CoordinatorOptions {
                     .build();
 
     /** Explicit I/O grant for each retained Dataset compute task, independent of its memory allowance. */
+    public static final ConfigOption<Long> REALTIME_EVENT_READ_BYTES_PER_TASK =
+            ConfigOptions.key("coordinator.cdc.event-stage.read.max-bytes-per-task")
+                    .longType().defaultValue(0L)
+                    .withDescription("Exact original event staging version readback bytes per task; zero disables.")
+                    .build();
+
+    public static final ConfigOption<Long> REALTIME_EVENT_WRITE_BYTES_PER_TASK =
+            ConfigOptions.key("coordinator.cdc.event-stage.write.max-bytes-per-task")
+                    .longType().defaultValue(0L)
+                    .withDescription("Exact original event staging write bytes per task; zero disables.")
+                    .build();
+
     public static final ConfigOption<Long> TRAINING_DATASET_SOURCE_READ_BYTES_PER_TASK =
             ConfigOptions.key("coordinator.training-dataset.source-read.max-bytes-per-task")
                     .longType()

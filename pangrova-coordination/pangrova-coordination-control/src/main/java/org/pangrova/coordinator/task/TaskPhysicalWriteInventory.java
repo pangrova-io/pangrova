@@ -105,6 +105,9 @@ public final class TaskPhysicalWriteInventory {
     }
 
     static PhysicalWriteIssuance projectNative(TaskRequest request) {
+        if (request.getTaskKind() == TaskKind.TASK_KIND_CDC_INGEST && request.getCdcIngest().hasRealtimeOutput()) {
+            return org.pangrova.protocol.catalog.RealtimeEventTaskContract.inventory(request);
+        }
         var write = request.getExecutionOptions().getWrite();
         if (write.getOutputBinding().hasLance() && write.getOutputBinding().getLance().hasOrdinaryFile()) {
             return LanceOrdinaryFilePlan.inventory(request);

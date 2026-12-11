@@ -151,13 +151,18 @@ class CdcRangeIngestorTest {
             @Override public byte[] empty() { return new byte[]{0}; }
             @Override public void close() {}
         };
+        var eventSpec = new CdcRangeIngestSpec("stream", "epoch", SOURCE,
+                List.of(new CdcTaskRange("orders", 0, 10, 11), new CdcTaskRange("orders", 0, 13, 14),
+                        new CdcTaskRange("orders", 1, 20, 22)), 10, Duration.ofMillis(1), Duration.ofSeconds(1));
         try (var allocator = new org.apache.arrow.memory.RootAllocator(8L * 1024 * 1024)) {
-            var writer = RealtimeCdcStageWriter.bind(spec(), allocator, eventStage);
-            var ingested = new CdcRangeIngestor(spec(), reader, converter, writer, () -> false).ingest();
+            var writer = RealtimeCdcStageWriter.bind(eventSpec, allocator, eventStage);
+            var ingested = new CdcRangeIngestor(eventSpec, reader, converter, writer, () -> false).ingest();
             assertThat(ingested.decodedEnvelopeCount()).isEqualTo(4);
-            assertThat(staged).extracting(batch -> batch.partition()).containsExactly(0, 1);
-            assertThat(staged).extracting(batch -> batch.rows()).containsExactly(2, 2);
-            assertThat(ingested.commitFragments()).containsExactly(new byte[]{1}, new byte[]{2});
+            assertThat(staged).extracting(batch -> batch.partition()).containsExactly(0, 1, 0);
+            assertThat(staged).extracting(batch -> batch.rows()).containsExactly(1, 2, 1);
+            assertThat(staged).extracting(batch -> batch.firstOffset()).containsExactly(10L, 20L, 13L);
+            assertThat(staged).extracting(batch -> batch.lastOffsetExclusive()).containsExactly(11L, 22L, 14L);
+            assertThat(ingested.commitFragments()).containsExactly(new byte[]{1}, new byte[]{2}, new byte[]{3});
             assertThat(reader.commits).isZero();
             for (var batch : staged) {
                 var data = batch.ipc();
@@ -167,7 +172,7 @@ class CdcRangeIngestorTest {
                 try (var ipc = new org.apache.arrow.vector.ipc.ArrowStreamReader(
                         new java.io.ByteArrayInputStream(bytes), allocator)) {
                     assertThat(ipc.loadNextBatch()).isTrue();
-                    assertThat(ipc.getVectorSchemaRoot().getRowCount()).isEqualTo(2);
+                    assertThat(ipc.getVectorSchemaRoot().getRowCount()).isEqualTo(batch.rows());
                     assertThat(ipc.loadNextBatch()).isFalse();
                 }
             }

@@ -426,7 +426,7 @@ public class RemoteTaskStatusReporter implements TaskStatusReporter, AutoCloseab
         long remaining = Math.min(deadlineEpochMs - System.currentTimeMillis(),
                 TerminalReportDeliveryPolicy.REQUEST_TIMEOUT.toMillis());
         if (remaining <= 0) throw new IllegalStateException("Original file custody deadline expired");
-        return sendFileReceipt(file, request, remaining, false);
+        return sendFileReceipt(file::requireReply, request, remaining, false, false);
     }
 
     /** One bounded original provider ACK delivery, not a renewed task/START/readback deadline. */
@@ -434,15 +434,31 @@ public class RemoteTaskStatusReporter implements TaskStatusReporter, AutoCloseab
         if (!request.hasAcknowledge() || fileTransport == null) {
             throw new IllegalArgumentException("Expected original acknowledgement on its installed task transport");
         }
-        return sendFileReceipt(file, request, TerminalReportDeliveryPolicy.REQUEST_TIMEOUT.toMillis(), true);
+        return sendFileReceipt(file::requireReply, request, TerminalReportDeliveryPolicy.REQUEST_TIMEOUT.toMillis(),
+                true, false);
     }
 
-    private TaskFileCustodyReply sendFileReceipt(TaskFileCustodyWire file, TaskFileCustodyRequest request,
-            long remaining, boolean retainedAcknowledgement) {
+    /** Reuse only the explicitly enrolled original mTLS custody endpoint for event metadata operations. */
+    public TaskFileCustodyReply exchangeEvent(org.pangrova.protocol.rest.task.RealtimeEventCustodyWire wire,
+            TaskFileCustodyRequest request, long deadlineEpochMs) {
+        boolean acknowledgement = request.hasAcknowledge();
+        long remaining = acknowledgement ? TerminalReportDeliveryPolicy.REQUEST_TIMEOUT.toMillis()
+                : Math.min(deadlineEpochMs - System.currentTimeMillis(),
+                        TerminalReportDeliveryPolicy.REQUEST_TIMEOUT.toMillis());
+        if (remaining <= 0 || fileTransport == null
+                || request.getRole() != TaskFileCustodyRequest.Role.EVENT_FRAGMENT) {
+            throw new IllegalStateException("Original event custody transport or deadline unavailable");
+        }
+        return sendFileReceipt(wire::requireReply, request, remaining, acknowledgement, true);
+    }
+
+    private TaskFileCustodyReply sendFileReceipt(
+            java.util.function.BiFunction<TaskFileCustodyRequest, TaskFileCustodyReply, TaskFileCustodyReply> validator,
+            TaskFileCustodyRequest request, long remaining, boolean retainedAcknowledgement, boolean privateRequired) {
         var fileClient = fileTransport;
         String origin = fileClient != null ? fileClient.origin() : baseUrl;
         var transportClient = fileClient != null ? fileClient.client().httpClient() : httpClient;
-        if (progressClosed || (retainedAcknowledgement && fileClient == null)
+        if (progressClosed || ((retainedAcknowledgement || privateRequired) && fileClient == null)
                 || internalAuthSecret == null || !"https".equals(URI.create(origin).getScheme())
                 || transportClient.followRedirects() != HttpClient.Redirect.NEVER
                 || request.getSerializedSize() > TaskFileCustodyWire.MAX_BODY_BYTES) {
@@ -467,7 +483,7 @@ public class RemoteTaskStatusReporter implements TaskStatusReporter, AutoCloseab
                     .filter(TaskStatusWire.MEDIA_TYPE::equalsIgnoreCase).isEmpty()) {
                 throw new IllegalStateException("No original task file custody acknowledgement");
             }
-            return file.requireReply(request, TaskFileCustodyReply.parseFrom(bytes.toByteArray()));
+            return validator.apply(request, TaskFileCustodyReply.parseFrom(bytes.toByteArray()));
         } catch (InterruptedException interrupted) {
             pending.cancel(true);
             Thread.currentThread().interrupt();

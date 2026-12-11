@@ -7,6 +7,7 @@ option java_multiple_files = true;
 import "pangrova/protocol/v2/execution_binding.proto";
 import "pangrova/protocol/v2/runtime.proto";
 import "pangrova/protocol/v2/task.proto";
+import "pangrova/protocol/v2/lance_realtime.proto";
 import "pangrova/protocol/v2/common.proto";
 import "pangrova/protocol/v2/result.proto";
 
@@ -151,8 +152,12 @@ message TaskFileCustodyRequest {
     TRANSACTION = 2;
     // Actual official empty transaction, mutually exclusive with DATA and TRANSACTION.
     EMPTY_TRANSACTION = 3;
+    EVENT_FRAGMENT = 4;
   }
   Role role = 8;
+  // Event-only original source interval and content identity; never the Arrow payload.
+  pangrova.protocol.v2.RealtimeEventStageReceipt realtime_event_fragment = 10;
+  string event_reservation_id = 11;
   // DATA only: the exact ordinal in the original admitted roster.
   uint32 data_ordinal = 9;
   string task_id = 1;
@@ -164,6 +169,7 @@ message TaskFileCustodyRequest {
     // Original provider response, never derived from a lookup of "latest".
     pangrova.protocol.v2.ExactObjectRevisionRef acknowledge = 6;
     FileReadback confirm = 7;
+    FileStartRequest reserve_event = 12;
   }
 }
 
@@ -182,7 +188,21 @@ message TaskFileCustodyReply {
     FileStartedWithoutReceipt uncertain = 3;
     pangrova.protocol.v2.ExactObjectRevisionRef acknowledged = 4;
     pangrova.protocol.v2.ExactObjectRevisionRef verified = 5;
+    EventFileReservation event_reservation = 6;
   }
+}
+
+message EventFileReservation {
+  enum State {
+    STATE_UNSPECIFIED = 0;
+    RESERVED = 1;
+    STARTED = 2;
+    ACKNOWLEDGED = 3;
+    VERIFIED = 4;
+  }
+  string reservation_id = 1;
+  State state = 2;
+  pangrova.protocol.v2.ExactObjectRevisionRef revision = 3;
 }
 
 message FilePutPermission {

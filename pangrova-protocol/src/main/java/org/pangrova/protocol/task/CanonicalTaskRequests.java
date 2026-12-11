@@ -336,6 +336,9 @@ public final class CanonicalTaskRequests {
         if (!cdc.hasWrite()) {
             throw new IllegalArgumentException("CDC ingest task requires its exact connector write binding");
         }
+        if (cdc.hasRealtimeOutput()) {
+            org.pangrova.protocol.catalog.RealtimeEventTaskContract.requireTask(request);
+        }
         var checksum = cdc.getCommitIdentitySha256();
         if (cdc.getCommitIdentitySha256().getAlgorithm() != Checksum.Algorithm.ALGORITHM_SHA256
                 || checksum.getDigest().size() != SHA256_BYTES

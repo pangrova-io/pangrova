@@ -17,7 +17,8 @@ public record PhysicalWriteIssuance(String tenantId, String provider, String cat
         String catalogIncarnation, long catalogRevision, String targetTable, String outputHandleSha256,
         long baseSnapshotId, String writeId, String generation, String objectLocation, String allocationSha256,
         @JsonInclude(JsonInclude.Include.NON_EMPTY) List<String> outputLocations,
-        @JsonInclude(JsonInclude.Include.NON_NULL) OrdinaryTransaction ordinaryTransaction) {
+        @JsonInclude(JsonInclude.Include.NON_NULL) OrdinaryTransaction ordinaryTransaction,
+        @JsonInclude(JsonInclude.Include.NON_NULL) RealtimeEventExtent realtimeEventExtent) {
     private static final int MAX_STORAGE_LOCATION = 8192;
     private static final int MAX_OUTPUT_LOCATIONS = 256;
     private static final Pattern SHA256 = Pattern.compile("[0-9a-f]{64}");
@@ -26,7 +27,7 @@ public record PhysicalWriteIssuance(String tenantId, String provider, String cat
             long catalogRevision, String targetTable, String outputHandleSha256, long baseSnapshotId, String writeId,
             String generation, String objectLocation, String allocationSha256) {
         this(tenantId, provider, catalogName, catalogIncarnation, catalogRevision, targetTable, outputHandleSha256,
-                baseSnapshotId, writeId, generation, objectLocation, allocationSha256, List.of(), null);
+                baseSnapshotId, writeId, generation, objectLocation, allocationSha256, List.of(), null, null);
     }
 
     /** Other formats keep exactly their existing location inventory. */
@@ -34,7 +35,47 @@ public record PhysicalWriteIssuance(String tenantId, String provider, String cat
             long catalogRevision, String targetTable, String outputHandleSha256, long baseSnapshotId, String writeId,
             String generation, String objectLocation, String allocationSha256, List<String> outputLocations) {
         this(tenantId, provider, catalogName, catalogIncarnation, catalogRevision, targetTable, outputHandleSha256,
-                baseSnapshotId, writeId, generation, objectLocation, allocationSha256, outputLocations, null);
+                baseSnapshotId, writeId, generation, objectLocation, allocationSha256, outputLocations, null, null);
+    }
+
+    /** Original ordinary transaction roster remains byte-identical when the realtime field is absent. */
+    public PhysicalWriteIssuance(String tenantId, String provider, String catalogName, String catalogIncarnation,
+            long catalogRevision, String targetTable, String outputHandleSha256, long baseSnapshotId, String writeId,
+            String generation, String objectLocation, String allocationSha256, List<String> outputLocations,
+            OrdinaryTransaction ordinaryTransaction) {
+        this(tenantId, provider, catalogName, catalogIncarnation, catalogRevision, targetTable, outputHandleSha256,
+                baseSnapshotId, writeId, generation, objectLocation, allocationSha256, outputLocations,
+                ordinaryTransaction, null);
+    }
+
+    /** Exact source intervals of an already admitted task, not object paths or a new offset authority. */
+    public record SourceInterval(String topic, int partition, long start, long end) {
+        public SourceInterval {
+            requireText(topic, "topic");
+            if (partition < 0 || start < 0 || end <= start) {
+                throw new IllegalArgumentException("Invalid realtime source interval");
+            }
+        }
+    }
+
+    /** The private content-addressed staging extent; individual files are reserved before actual PUT. */
+    public record RealtimeEventExtent(String stream, String checkpointId, long streamEpoch, String sourceProvider,
+            String sourceIncarnation, String acceptedMembership, String acceptedManifestSha256,
+            String authorizationSha256,
+            long maximumBytes, List<SourceInterval> ranges) {
+        public RealtimeEventExtent {
+            requireText(stream, "stream");
+            requireText(checkpointId, "checkpointId");
+            requireText(sourceProvider, "sourceProvider");
+            requireText(sourceIncarnation, "sourceIncarnation");
+            ranges = List.copyOf(ranges);
+            if (streamEpoch < 0 || ranges.isEmpty() || ranges.size() > 256 || maximumBytes <= 0
+                    || maximumBytes > 256L * 1024 * 1024 || !SHA256.matcher(acceptedMembership).matches()
+                    || !SHA256.matcher(acceptedManifestSha256).matches()
+                    || !SHA256.matcher(authorizationSha256).matches()) {
+                throw new IllegalArgumentException("Invalid admitted realtime staging extent");
+            }
+        }
     }
 
     /** Original same-attempt content-addressed official metadata extent, not an arbitrary object list. */
@@ -64,6 +105,12 @@ public record PhysicalWriteIssuance(String tenantId, String provider, String cat
         }
         requireStorageLocation(objectLocation);
         outputLocations = outputLocations == null ? List.of() : List.copyOf(outputLocations);
+        if (realtimeEventExtent != null && (ordinaryTransaction != null || !outputLocations.isEmpty()
+                || baseSnapshotId <= 0 || !objectLocation.endsWith(
+                        "/_pangrova/realtime-staging/" + writeId + "/attempt-" + generation)
+                || !SHA256.matcher(generation).matches())) {
+            throw new IllegalArgumentException("Realtime event extent must remain separate from ordinary output slots");
+        }
         if (ordinaryTransaction != null) {
             String attempt = ordinaryTransaction.prefix().substring(ordinaryTransaction.prefix().lastIndexOf('/') + 1);
             int data = objectLocation.lastIndexOf("/data/");
@@ -92,6 +139,8 @@ public record PhysicalWriteIssuance(String tenantId, String provider, String cat
 
     /** All pre-issued locations in canonical order; the old one-output inventory has no redundant JSON field. */
     public List<String> locations() {
+        // An extent is not a physical object and must not be treated as a deletion or listing target.
+        if (realtimeEventExtent != null) return List.of();
         return outputLocations.isEmpty() ? List.of(objectLocation) : outputLocations;
     }
 

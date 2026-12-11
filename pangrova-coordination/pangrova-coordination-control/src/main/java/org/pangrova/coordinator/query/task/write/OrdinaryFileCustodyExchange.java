@@ -48,6 +48,7 @@ public final class OrdinaryFileCustodyExchange {
     private final Function<SourceCatalogDeployment, LanceOrdinaryFileAuthority> authorities;
     private final Completion completion;
     private final Function<LanceOrdinaryAcknowledgement, ExactObjectRevision> acknowledgementRetention;
+    private final RealtimeEventCustodyExchange eventExchange;
 
     @FunctionalInterface
     public interface Completion {
@@ -73,11 +74,20 @@ public final class OrdinaryFileCustodyExchange {
     public OrdinaryFileCustodyExchange(Function<String, SubmitTaskRequest> tasks, NativeWriteCommitTracker writes,
             Function<SourceCatalogDeployment, LanceOrdinaryFileAuthority> authorities, Completion completion,
             Function<LanceOrdinaryAcknowledgement, ExactObjectRevision> acknowledgementRetention) {
+        this(tasks, writes, authorities, completion, acknowledgementRetention, null);
+    }
+
+    /** Installs the independently scoped realtime event staging role on the existing private transport. */
+    public OrdinaryFileCustodyExchange(Function<String, SubmitTaskRequest> tasks, NativeWriteCommitTracker writes,
+            Function<SourceCatalogDeployment, LanceOrdinaryFileAuthority> authorities, Completion completion,
+            Function<LanceOrdinaryAcknowledgement, ExactObjectRevision> acknowledgementRetention,
+            RealtimeEventCustodyExchange eventExchange) {
         this.tasks = Objects.requireNonNull(tasks);
         this.writes = Objects.requireNonNull(writes);
         this.authorities = Objects.requireNonNull(authorities);
         this.completion = Objects.requireNonNull(completion);
         this.acknowledgementRetention = acknowledgementRetention;
+        this.eventExchange = eventExchange;
     }
 
     /** The existing original source authority confirms, but never creates, this command. */
@@ -94,6 +104,14 @@ public final class OrdinaryFileCustodyExchange {
     /** Resolve the retained original task and transact its one existing slot for this authenticated Worker. */
     public TaskFileCustodyReply apply(WorkerExecutionIdentity authenticatedWorker, TaskFileCustodyRequest request) {
         Objects.requireNonNull(authenticatedWorker);
+        if (request.getRole() == TaskFileCustodyRequest.Role.EVENT_FRAGMENT) {
+            return Objects.requireNonNull(eventExchange, "Original event custody is not enrolled")
+                    .apply(authenticatedWorker, request);
+        }
+        if (request.hasRealtimeEventFragment() || !request.getEventReservationId().isEmpty()
+                || request.hasReserveEvent()) {
+            throw new IllegalArgumentException("Ordinary file custody cannot carry event staging metadata");
+        }
         if (acknowledgementRetention != null
                 && request.getOperationCase() == TaskFileCustodyRequest.OperationCase.ACKNOWLEDGE) {
             var observed = acknowledgementRetention.apply(LanceOrdinaryAcknowledgement.from(authenticatedWorker,

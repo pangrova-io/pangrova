@@ -23,10 +23,16 @@ final class StreamingBootstrap {
     private final JdbcStreamOffsetStore offsetStore;
     private final CdcSourceRegistry sources;
     private final CdcRecordConverterRegistry converters;
+    private final CoordinatorBootstrapConfig.RealtimeEventIoBudget eventIoBudget;
     private JournaledCdcRuntime journaledRuntime;
     private boolean leaderActive;
 
     StreamingBootstrap(DataSource dataSource) {
+        this(dataSource, CoordinatorBootstrapConfig.RealtimeEventIoBudget.disabled());
+    }
+
+    StreamingBootstrap(DataSource dataSource, CoordinatorBootstrapConfig.RealtimeEventIoBudget eventIoBudget) {
+        this.eventIoBudget = java.util.Objects.requireNonNull(eventIoBudget);
         var loader = StreamingBootstrap.class.getClassLoader();
         stateStore = new JdbcStreamStateStore(dataSource);
         offsetStore = new JdbcStreamOffsetStore(dataSource);
@@ -52,6 +58,7 @@ final class StreamingBootstrap {
         runtime.setActive(leaderActive);
     }
 
+    CoordinatorBootstrapConfig.RealtimeEventIoBudget eventIoBudget() { return eventIoBudget; }
     StreamStateStore stateStore() { return stateStore; }
     JdbcStreamOffsetStore offsetStore() { return offsetStore; }
     CdcSourceRegistry sourceRegistry() { return sources; }

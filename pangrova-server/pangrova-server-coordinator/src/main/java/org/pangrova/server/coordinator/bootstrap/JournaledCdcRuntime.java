@@ -75,6 +75,7 @@ final class JournaledCdcRuntime implements AutoCloseable {
     private final JdbcRunningStreamFeed runningStreams;
     private final JdbcStreamOffsetStore offsetStore;
     private final CdcSourceRegistry sources;
+    private final CoordinatorBootstrapConfig.RealtimeEventIoBudget eventIoBudget;
     private final CatalogRegistry catalogRegistry;
     private final WriteCommitJournal journal;
     private final org.pangrova.query.api.write.WriteAuthorityResolver authorityResolver;
@@ -104,6 +105,7 @@ final class JournaledCdcRuntime implements AutoCloseable {
         this.stateStore = java.util.Objects.requireNonNull(streaming.stateStore(), "stateStore");
         this.offsetStore = java.util.Objects.requireNonNull(streaming.offsetStore(), "offsetStore");
         this.sources = java.util.Objects.requireNonNull(streaming.sourceRegistry(), "sources");
+        this.eventIoBudget = streaming.eventIoBudget();
         this.catalogRegistry = java.util.Objects.requireNonNull(catalogRegistry, "catalogRegistry");
         this.journal = java.util.Objects.requireNonNull(journal, "journal");
         this.authorityResolver = java.util.Objects.requireNonNull(authorityResolver, "authorityResolver");
@@ -389,8 +391,10 @@ final class JournaledCdcRuntime implements AutoCloseable {
             CdcSourceReader reader, Map<TopicPartitionOffset, Long> starts,
             CdcTaskPlanner.SourceOffsets observed, BatchOwner owner) {
         ExecutionAnchor anchor = owner.anchor();
-        if (local != null && state.targetKind() == org.pangrova.streaming.api.enums.CdcTargetKind.EVENT_TABLE) {
-            throw new UnsupportedOperationException("Realtime event tables require the admitted Native Worker runtime");
+        boolean events = state.targetKind() == org.pangrova.streaming.api.enums.CdcTargetKind.EVENT_TABLE;
+        if (events && (local != null || !eventIoBudget.enabled())) {
+            throw new UnsupportedOperationException(
+                    "Realtime event tables require admitted Native Workers and explicit object I/O budgets");
         }
         CdcWriteAuthority.CdcWritePlan writePlan = CdcWriteAuthority.allocate(
                 state, catalog, session, authorityResolver);
@@ -414,12 +418,13 @@ final class JournaledCdcRuntime implements AutoCloseable {
                 .setTenantId(state.tenantId())
                 .setPrincipal(state.creatorIdentity())
                 .build();
-        StageResourceGrant grant = StageResourceGrant.newBuilder()
+        var grantBuilder = StageResourceGrant.newBuilder()
                 .setGrantId(anchor.executionId() + ":grant")
                 .setCpuSlots(1)
                 .setNativeMemoryBytes(256L * 1024 * 1024)
-                .setJvmHeapBytes(256L * 1024 * 1024)
-                .build();
+                .setJvmHeapBytes(256L * 1024 * 1024);
+        if (events) eventIoBudget.apply(grantBuilder);
+        StageResourceGrant grant = grantBuilder.build();
         // Observe the persisted scheduling hint after freezing the current checkpoint.
         // No process-local cursor can be lost at a Coordinator failover.
         var startAfter = observed.startAfterOldestPending(starts, offsetStore.partitionAdvanceOrder(state));

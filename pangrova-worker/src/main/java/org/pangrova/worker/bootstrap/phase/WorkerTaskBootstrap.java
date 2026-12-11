@@ -74,6 +74,19 @@ public final class WorkerTaskBootstrap {
         if (config.transportSecurityConfig().fileCustodyTlsPort() != 0) {
             if (ordinaryFileOwner == null) throw new IllegalStateException("No Native original-file catalog owner");
             ordinaryFileOwner.setOrdinaryFileReporter(reporter);
+            if (workerBackends.stream().anyMatch(backend -> backend.supports(
+                    org.pangrova.protocol.v2.TaskKind.TASK_KIND_CDC_INGEST))
+                    && refs.catalogResourceResolver()
+                        instanceof org.pangrova.worker.catalog.WorkerCatalogRuntime catalogs) {
+                var stores = org.pangrova.worker.file.ObjectStoreAccessorFactory.discover();
+                try {
+                    catalogs.installRealtimeEventStage(
+                            reporter, stores, refs.nodeMemoryPool(), refs.memoryArbitrator());
+                } catch (RuntimeException | Error failure) {
+                    org.pangrova.common.lifecycle.ResourceCloser.closeAll(failure, stores::close);
+                    throw failure;
+                }
+            }
         }
         MemoryRefs memoryDeps =
                 new MemoryRefs(
