@@ -20,6 +20,7 @@ import org.pangrova.common.client.dataset.DatasetPhysicalRead;
 import org.pangrova.common.client.dataset.DatasetRangeRequest;
 import org.pangrova.common.client.dataset.DatasetVersionId;
 import org.pangrova.common.client.dataset.DatasetVersionStatus;
+import org.pangrova.common.client.session.RetryPolicy;
 import org.pangrova.common.enums.DatasetReadCapability;
 import org.pangrova.common.enums.DatasetReadStrategy;
 import org.pangrova.common.client.dataset.DatasetVersionStatus.SourceVersion;
@@ -39,8 +40,10 @@ import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
 import java.util.function.Consumer;
 import java.util.stream.IntStream;
 
@@ -143,6 +146,67 @@ class DatasetNextPageClientTest {
                     rangeWire(START + 2, STOP), rangeWire(START + 4, STOP));
         } finally {
             server.stop(0);
+        }
+    }
+
+    @Test
+    void logicalPageIteratorDoesNotAdvanceOnAValidReplyPastItsSharedDeadline() throws Exception {
+        var requests = new CopyOnWriteArrayList<JsonNode>();
+        var server = server(exchange -> {
+            var body = read(exchange);
+            requests.add(body);
+            long end = Math.min(body.get("start").longValue() + 3, body.get("stop").longValue());
+            send(exchange, 200, Map.of("range", body, "pageStop", end, "fullObjectBytes", 256L, "objectCount", 1));
+        });
+        var timeout = Duration.ofSeconds(5);
+        var observation = new QueryObservation(Duration.ofSeconds(3));
+        var pause = new AtomicBoolean();
+        var retry = new RetryPolicy(1, Duration.ZERO, Duration.ZERO, 1.0);
+        int port = server.getAddress().getPort();
+        var config = new PangrovaRestClientConfig("127.0.0.1", port, timeout, timeout, false,
+                null, null, null, retry, null, 1, null);
+        try (var owner = RestHttpClientOwner.create(config, null)) {
+            var routing = new EndpointSelector(List.of("127.0.0.1:" + port), "http");
+            var mapper = JsonMapperFactory.create();
+            var transport = new DatasetTransport(routing, new RetryableHttpExecutor(owner, retry, routing, timeout),
+                    new RestResponseHandler(mapper), timeout, request -> {
+                        if (pause.compareAndSet(true, false)) waitForObservationExpiry(observation);
+                    }, (body, path) -> {
+                        try {
+                            return mapper.writeValueAsBytes(body);
+                        } catch (IOException failure) {
+                            throw new AssertionError(failure);
+                        }
+                    });
+            var datasets = new DatasetClient(transport, new DatasetClient.ReadAccess(null, null, null, null));
+            var request = request();
+            var pages = datasets.iteratePages(request, observation);
+            assertThat(pages.next().request().stop()).isEqualTo(START + 3);
+            // Delay only the continuating original request after its HTTP budget is calculated.
+            // The server still returns an ordinary exact, final page, with no read lease or malformed fields.
+            pause.set(true);
+            assertThatThrownBy(pages::next).isInstanceOf(PangrovaClientException.class)
+                    .satisfies(error -> assertThat(((PangrovaClientException) error).errorCode())
+                            .isEqualTo("QUERY_STATUS_DEADLINE_EXCEEDED"));
+            assertThat(pages.hasNext()).isTrue();
+            assertThat(requests).containsExactly(rangeWire(START, STOP), rangeWire(START + 3, STOP));
+            assertThat(datasets.nextPage(new DatasetRangeRequest(request.versionStatus(), START + 3, STOP, PROJECTION))
+                    .request().stop()).isEqualTo(STOP);
+            assertThat(requests).hasSize(3);
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    private static void waitForObservationExpiry(QueryObservation observation) {
+        while (true) {
+            try {
+                observation.checkActive();
+            } catch (PangrovaClientException failure) {
+                assertThat(failure.errorCode()).isEqualTo("QUERY_STATUS_DEADLINE_EXCEEDED");
+                return;
+            }
+            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(5));
         }
     }
 

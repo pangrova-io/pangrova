@@ -149,7 +149,10 @@ public final class DatasetClient {
     }
 
     DatasetPage nextPage(DatasetRangeRequest request, QueryObservation observation) {
-        return nextPage(request, body -> transport.page(body, observation));
+        var page = nextPage(request, body -> transport.page(body, observation));
+        // A completed HTTP segment does not include validation of the immutable page receipt.
+        observation.checkActive();
+        return page;
     }
 
     private DatasetPage nextPage(DatasetRangeRequest request, Function<Object, byte[]> plan) {
