@@ -184,9 +184,11 @@ public final class JdbcWriteCommitObjectAuthority {
         Objects.requireNonNull(recover);
         Objects.requireNonNull(sdk);
         requirePublicationSdk();
-        var adopted = authorizedContext(owner, plan, null, false, (c, intent, declaration) ->
-                JdbcIcebergWorkerReceipts.adopt(c, intent, plan,
-                        uri -> security.sdk().verify(intent, declaration, plan, uri)));
+        var adopted = authorizedContext(owner, plan, null, false, (c, intent, declaration) -> {
+            java.util.function.Consumer<String> verify = uri -> security.sdk().verify(intent, declaration, plan, uri);
+            return intent.cdcSource() == null ? JdbcIcebergWorkerReceipts.adopt(c, intent, plan, verify)
+                    : JdbcIcebergCdcWorkerReceipts.adopt(c, intent, plan, verify);
+        });
         var authority = bind(owner, plan);
         for (var record : adopted) {
             if (record.state() == CatalogWriteObjectState.ACKNOWLEDGED) {

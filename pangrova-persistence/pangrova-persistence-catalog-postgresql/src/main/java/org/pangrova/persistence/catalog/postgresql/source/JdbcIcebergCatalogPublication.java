@@ -148,13 +148,17 @@ final class JdbcIcebergCatalogPublication {
             }
             return new WriteInput(schema, null, null, Map.of(), accepted);
         }
-        IcebergPublicationOperation.require(intent.writeMode(), p.baseSnapshot());
         if (intent.state() != WriteCommitState.PENDING || intent.publication() != null
-                || intent.copyFile() != null || intent.cdcSource() != null) {
-            throw new IllegalStateException("Iceberg exact publication requires its original pending ordinary write");
+                || intent.copyFile() != null) {
+            throw new IllegalStateException("Iceberg exact publication requires its original pending write");
         }
 
-        JdbcIcebergWorkerReceipts.requireVerified(c, intent, p);
+        if (intent.cdcSource() == null) {
+            IcebergPublicationOperation.require(intent.writeMode(), p.baseSnapshot());
+            JdbcIcebergWorkerReceipts.requireVerified(c, intent, p);
+        } else {
+            JdbcIcebergCdcWorkerReceipts.requireVerified(c, intent, p);
+        }
         var inventory = new Inventory(p);
         loadOriginal(c, p, inventory);
         String parent = null;

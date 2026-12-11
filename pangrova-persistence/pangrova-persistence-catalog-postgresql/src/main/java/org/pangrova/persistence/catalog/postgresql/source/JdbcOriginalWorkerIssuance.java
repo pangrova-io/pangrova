@@ -5,6 +5,7 @@ import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.protocol.catalog.OriginalSdkWriteIssuance;
 import org.pangrova.protocol.catalog.PaimonIssuedWrite;
 import org.pangrova.protocol.catalog.IcebergIssuedWrite;
+import org.pangrova.protocol.catalog.IcebergCdcIssuedWrite;
 import org.pangrova.protocol.catalog.PaimonFixedIssuedOutputs;
 import org.pangrova.protocol.catalog.LanceOriginalInputCohort.NativeWinnerIssuance;
 import org.pangrova.execution.api.ownership.PhysicalWriteIssuance;
@@ -22,8 +23,8 @@ final class JdbcOriginalWorkerIssuance {
 
     static UUID requireEvent(Connection c, OriginalSdkWriteIssuance a) throws SQLException {
         var event = requireFinishedEvent(c, a.executionId(), a.taskId(), row -> matchesIssuance(row, a));
-        if (a instanceof PaimonFixedIssuedOutputs fixed && fixed.requiresExclusiveWriter()) {
-            requireExclusiveOriginalWriter(c, fixed);
+        if (a.requiresExclusiveWriter()) {
+            requireExclusiveOriginalWriter(c, a);
         }
         return event;
     }
@@ -78,6 +79,12 @@ final class JdbcOriginalWorkerIssuance {
         return requireActive(c, original, original.seal().getDeadlineEpochMs());
     }
 
+    static UUID requireActive(Connection c, IcebergCdcIssuedWrite original) throws SQLException {
+        var event = requireActive(c, original, original.original().seal().getDeadlineEpochMs());
+        requireExclusiveOriginalWriter(c, original);
+        return event;
+    }
+
     static UUID requireActive(Connection c, PaimonIssuedWrite a) throws SQLException {
         return requireActive(c, a, a.deadlineEpochMs());
     }
@@ -88,21 +95,23 @@ final class JdbcOriginalWorkerIssuance {
         return event;
     }
 
-    /** The original fixed PK cohort has one issued task for all buckets, in the existing retained inventory. */
-    private static void requireExclusiveOriginalWriter(Connection c, PaimonFixedIssuedOutputs allocation)
+    /** Format-owned exclusive mutation uses one issued writer in the existing retained inventory. */
+    private static void requireExclusiveOriginalWriter(Connection c, OriginalSdkWriteIssuance allocation)
             throws SQLException {
         try (var read = c.prepareStatement("""
                 SELECT count(*) FROM physical_write_issuance_inventory i
-                WHERE i.query_id=? AND i.physical_write_allocation->>'provider'='paimon'
+                WHERE i.query_id=? AND i.physical_write_allocation->>'provider'=?
                   AND i.physical_write_allocation->>'catalogName'=?
                   AND i.physical_write_allocation->>'targetTable'=?
                 """)) {
             read.setString(1, allocation.executionId());
-            read.setString(2, allocation.deployment().catalog());
-            read.setString(3, allocation.qualifiedTable());
+            read.setString(2, allocation.format());
+            read.setString(3, allocation.deployment().catalog());
+            read.setString(4, allocation.qualifiedTable());
             try (var rows = read.executeQuery()) {
                 if (!rows.next() || rows.getLong(1) != 1) {
-                    throw new IllegalStateException("Paimon fixed primary-key original write is not its sole writer");
+                    throw new IllegalStateException(
+                            allocation.format() + " original mutation is not its sole issued writer");
                 }
             }
         }

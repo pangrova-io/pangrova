@@ -51,6 +51,8 @@ public record IcebergCdcIssuedWrite(IcebergIssuedWrite original, String sourceId
         return HexFormat.of().formatHex(checksum.getDigest().toByteArray());
     }
 
+    @Override public boolean requiresExclusiveWriter() { return true; }
+
     @Override public TaskKind originalTaskKind() { return TaskKind.TASK_KIND_CDC_INGEST; }
 
     @Override public void requireCdcSource(CdcIngestBinding binding) {

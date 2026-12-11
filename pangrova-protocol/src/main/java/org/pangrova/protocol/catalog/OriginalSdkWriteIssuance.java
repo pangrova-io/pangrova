@@ -22,6 +22,9 @@ public interface OriginalSdkWriteIssuance {
         throw new IllegalArgumentException("SDK allocation has no original CDC source contract");
     }
 
+    /** Some fixed original SDK mutation cohorts own exactly one issued writer. */
+    default boolean requiresExclusiveWriter() { return false; }
+
     String format();
     SourceCatalogDeployment deployment();
     String tenant();
