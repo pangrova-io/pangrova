@@ -126,7 +126,7 @@ public final class KernelDynamicTableService {
         }
         if (action instanceof AlterDynamicTableAction.SetRefreshMode setMode) {
             var refresh = MaterializationRefreshSelection.from(
-                    java.util.Optional.of(setMode.mode()), java.util.Optional.empty());
+                    java.util.Optional.of(setMode.mode()), setMode.incrementalStrategy());
             service.setRefreshMode(new SetRefreshMode(object, principal, refresh.mode(),
                     refresh.strategy(), command(context)));
             return result("Dynamic Table " + object.name() + " refresh mode set to "

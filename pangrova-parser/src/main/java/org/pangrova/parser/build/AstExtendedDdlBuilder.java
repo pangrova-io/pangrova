@@ -178,7 +178,9 @@ final class AstExtendedDdlBuilder extends PangrovaSqlBaseVisitor<Object> {
             PangrovaSqlParser.AlterDtSetRefreshModeContext ctx) {
         return new AlterDynamicTableStatement(
                 parent.visitQualifiedName(ctx.qualifiedName()),
-                new AlterDynamicTableAction.SetRefreshMode(visitDtRefreshMode(ctx.dtRefreshMode())));
+                new AlterDynamicTableAction.SetRefreshMode(visitDtRefreshMode(ctx.dtRefreshMode()),
+                        Optional.ofNullable(ctx.namedIncrementalStrategy())
+                                .map(strategy -> strategyOf(strategy.getText()))));
     }
 
     @Override

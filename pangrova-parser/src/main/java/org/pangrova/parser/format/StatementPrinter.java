@@ -392,7 +392,8 @@ final class StatementPrinter {
             return "SET TARGET_LAG = '" + stl.newLag() + "'";
         }
         if (action instanceof AlterDynamicTableAction.SetRefreshMode mode) {
-            return "SET REFRESH_MODE = " + mode.mode().name();
+            return "SET REFRESH_MODE = " + mode.mode().name() + mode.incrementalStrategy()
+                    .map(strategy -> " INCREMENTAL_STRATEGY = " + strategy.name()).orElse("");
         }
         if (action instanceof AlterDynamicTableAction.Rename rename) {
             return "RENAME TO " + printer.printId(rename.newName());

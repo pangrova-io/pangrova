@@ -726,11 +726,12 @@ dtRefreshMode
     ;
 
 incrementalStrategy
-    : AUTO                 #autoIncrementalStrategy
-    | APPEND_ONLY          #appendOnlyIncrementalStrategy
-    | PARTITION_REPLACE    #partitionReplaceIncrementalStrategy
-    | AFFECTED_KEY         #affectedKeyIncrementalStrategy
-    | CDC                  #cdcIncrementalStrategy
+    : AUTO
+    | namedIncrementalStrategy
+    ;
+
+namedIncrementalStrategy
+    : APPEND_ONLY | PARTITION_REPLACE | AFFECTED_KEY | CDC
     ;
 
 alterDynamicTable
@@ -738,7 +739,8 @@ alterDynamicTable
     | ALTER DYNAMIC TABLE qualifiedName RESUME                                  #alterDtResume
     | ALTER DYNAMIC TABLE qualifiedName REFRESH                                 #alterDtRefresh
     | ALTER DYNAMIC TABLE qualifiedName SET TARGET_LAG EQ STRING_LITERAL        #alterDtSetTargetLag
-    | ALTER DYNAMIC TABLE qualifiedName SET REFRESH_MODE EQ dtRefreshMode       #alterDtSetRefreshMode
+    | ALTER DYNAMIC TABLE qualifiedName SET REFRESH_MODE EQ dtRefreshMode
+        (INCREMENTAL_STRATEGY EQ namedIncrementalStrategy)?                      #alterDtSetRefreshMode
     | ALTER DYNAMIC TABLE qualifiedName RENAME TO qualifiedName                 #alterDtRename
     | ALTER DYNAMIC TABLE qualifiedName REDEFINE AS query                       #alterDtRedefine
     | ALTER DYNAMIC TABLE qualifiedName BACKFILL EMBEDDING columnName=identifier #alterDtBackfillEmbedding

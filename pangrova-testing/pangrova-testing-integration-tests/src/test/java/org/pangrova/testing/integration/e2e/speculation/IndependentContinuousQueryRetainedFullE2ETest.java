@@ -8,6 +8,7 @@ import org.pangrova.materialization.api.domain.MaterializationId;
 import org.pangrova.materialization.api.enums.RefreshKind;
 import org.pangrova.materialization.api.enums.RetainedReadRole;
 import org.pangrova.materialization.api.enums.TriggerKind;
+import org.pangrova.materialization.api.identity.StrategyId;
 import org.pangrova.persistence.materialization.postgresql.JdbcMaterializationRepository;
 import org.pangrova.persistence.materialization.postgresql.JdbcMaterializationRetainedReadHolds;
 import org.pangrova.testing.testkit.ContainerTestBase;
@@ -44,7 +45,7 @@ class IndependentContinuousQueryRetainedFullE2ETest extends ContainerTestBase {
                 var object = MaterializationId.parse(ProcessSecurityAuthority.TENANT + "/" + LOGICAL);
                 var initial = repository.findPublishedGeneration(object).orElseThrow();
                 requireOriginalFull(db, initial);
-                assertThat(rows(processes)).containsExactly(17L);
+                assertThat(rows(processes, LOGICAL)).containsExactly(17L);
 
                 processes.command("INSERT INTO " + SOURCE + " VALUES (23)", FLIGHT);
                 var observed = new AtomicReference<Generation>();
@@ -55,7 +56,7 @@ class IndependentContinuousQueryRetainedFullE2ETest extends ContainerTestBase {
                             assertThat(current.sourceVector()).isNotEqualTo(initial.sourceVector());
                             assertThat(repository.findAttempt(current.producingAttempt()).orElseThrow().trigger())
                                     .isEqualTo(TriggerKind.SCHEDULED);
-                            assertThat(rows(processes)).containsExactly(17L, 23L);
+                            assertThat(rows(processes, LOGICAL)).containsExactly(17L, 23L);
                             requireOriginalFull(db, current);
                             observed.set(current);
                         });
@@ -70,6 +71,68 @@ class IndependentContinuousQueryRetainedFullE2ETest extends ContainerTestBase {
                 throw failure;
             }
         }
+    }
+
+    @Test
+    void namedAppendRefreshesThePublishedFullAndKeepsEveryOccurrence() throws Exception {
+        String logical = "spec_catalog.default.dt_original_append";
+        try (var processes = new IndependentLocalProcesses()) {
+            try {
+                processes.startCoordinatorAndFirstWorker();
+                processes.createSourceCatalog();
+                processes.command("CREATE TABLE " + SOURCE + " (id BIGINT)", FLIGHT);
+                processes.command("INSERT INTO " + SOURCE + " VALUES (17)", FLIGHT);
+                processes.query("CREATE DYNAMIC TABLE " + logical
+                        + " REFRESH_MODE = FULL AS SELECT id FROM " + SOURCE, FLIGHT);
+                var db = processes.metadataDataSource();
+                var repository = new JdbcMaterializationRepository(db);
+                var object = MaterializationId.parse(ProcessSecurityAuthority.TENANT + "/" + logical);
+                var initial = repository.findPublishedGeneration(object).orElseThrow();
+                requireOriginalFull(db, initial);
+                processes.query("ALTER DYNAMIC TABLE " + logical + " SET REFRESH_MODE = INCREMENTAL"
+                        + " INCREMENTAL_STRATEGY = APPEND_ONLY", FLIGHT);
+                var base = repository.findPublishedGeneration(object).orElseThrow();
+                assertThat(base.id()).isNotEqualTo(initial.id());
+                requireOriginalFull(db, base);
+                assertThat(repository.findObject(object).orElseThrow().incrementalStrategy())
+                        .contains(StrategyId.APPEND_ONLY);
+                processes.command("INSERT INTO " + SOURCE + " VALUES (23), (23)", FLIGHT);
+                processes.query("ALTER DYNAMIC TABLE " + logical + " REFRESH", FLIGHT);
+                var result = repository.findPublishedGeneration(object).orElseThrow();
+                assertThat(result.refreshKind()).isEqualTo(RefreshKind.INCREMENTAL_APPEND_ONLY);
+                assertThat(result.baseGeneration()).contains(base.id());
+                assertThat(rows(processes, logical)).containsExactly(17L, 23L, 23L);
+                requireOriginalAppend(db, result, base);
+                await("release of each original append role owner").atMost(Duration.ofMinutes(2))
+                        .untilAsserted(() -> assertThat(released(db, result.producingAttempt())).isTrue());
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException(
+                        "Append diagnostics at " + processes.retainDiagnostics()));
+                throw failure;
+            }
+        }
+    }
+
+    private static void requireOriginalAppend(DataSource db, Generation result, Generation base) {
+        var retained = new JdbcMaterializationRetainedReadHolds(db).find(result.producingAttempt())
+                .orElseThrow().reservation();
+        assertThat(retained.scope().roles()).containsExactlyInAnyOrder(
+                RetainedReadRole.TARGET, RetainedReadRole.BEFORE, RetainedReadRole.BASE_PHYSICAL);
+        var owner = retained.scope().base().orElseThrow();
+        assertThat(owner.generation()).isEqualTo(base.id());
+        assertThat(owner.producingAttempt()).isEqualTo(base.producingAttempt());
+        var before = retained.selection(RetainedReadRole.BEFORE);
+        var target = retained.selection(RetainedReadRole.TARGET);
+        assertThat(before.source()).isEqualTo(target.source());
+        assertThat(before.snapshot().snapshotToken()).isEqualTo(
+                base.sourceVector().snapshots().get(before.source()).snapshotToken());
+        assertThat(target.snapshot().snapshotToken()).isEqualTo(
+                result.sourceVector().snapshots().get(target.source()).snapshotToken())
+                .isNotEqualTo(before.snapshot().snapshotToken());
+        var physical = retained.selection(RetainedReadRole.BASE_PHYSICAL).source();
+        assertThat(physical.catalog()).isEqualTo(base.physicalTable().catalog());
+        assertThat(physical.schema()).isEqualTo(base.physicalTable().schema());
+        assertThat(physical.table()).isEqualTo(base.physicalTable().table());
     }
 
     private static void requireOriginalFull(DataSource db, Generation generation) {
@@ -93,9 +156,9 @@ class IndependentContinuousQueryRetainedFullE2ETest extends ContainerTestBase {
         }
     }
 
-    private static List<Long> rows(IndependentLocalProcesses processes) throws Exception {
+    private static List<Long> rows(IndependentLocalProcesses processes, String table) throws Exception {
         try (var c = processes.openJdbc(); var q = c.createStatement();
-                var rows = q.executeQuery("SELECT id FROM " + LOGICAL + " ORDER BY id")) {
+                var rows = q.executeQuery("SELECT id FROM " + table + " ORDER BY id")) {
             var result = new ArrayList<Long>();
             while (rows.next()) result.add(rows.getLong(1));
             return List.copyOf(result);
