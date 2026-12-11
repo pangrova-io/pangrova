@@ -73,6 +73,15 @@ uses version `1` and requires each of the following top-level entries:
 | `catalogs[]` | `name`, `incarnation`, `revision`, `configurationSha256`, `tenant` |
 | `workers[]` | `workerId`, `admissionDomainId`, `incarnationId`, `credentialFile`, `tenants`, `cpuSlots`, `heapBytes`, `spoolBytes`, `readBytes`, `writeBytes` |
 
+Optionally set `preparedRecoveryCatalogs` to a list of exact entries from
+`catalogs` to allow a successor to publish an **already prepared** COMPACT on
+those deployments. Each entry repeats the catalog name, incarnation, revision,
+configuration digest and tenant. For example, if only catalog A is qualified
+for recovery, list A here even if both A and B can run Worker stages. Omit the
+list or leave it empty to keep prepared publications deferred. The successor
+still needs the original durable preparation, matching catalog binding, current
+table policy and its own maintenance lease; it does not rerun the Worker.
+
 TLS files and peer credential files are independently provisioned by the
 deployment owner. The manifest references their paths, not secret values.
 Each peer credential belongs to one exact Worker incarnation and must be

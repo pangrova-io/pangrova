@@ -89,7 +89,7 @@ class PaimonCompactionDeploymentFactoryTest {
             var worker = worker(Files.writeString(directory.resolve("deployment-peer"), peerCredential));
             var original = originalWire(worker);
             var manifest = new PaimonCompactionDeploymentFactory.Manifest(1, listener, RUN,
-                    List.of(original.catalog()), List.of(worker));
+                    List.of(original.catalog()), List.of(worker), List.of());
             var file = directory.resolve("qualified-deployment.json");
             JsonMapperFactory.writer().writeValue(file.toFile(), manifest);
             var configured = PangrovaConfiguration.fromYaml(Map.of(
@@ -110,6 +110,49 @@ class PaimonCompactionDeploymentFactoryTest {
                 verifyControlRoundTrip(deployment, operations, original, port, peerCredential, ca.root());
             }
         }
+    }
+
+    @Test
+    void successorUsesOnlyExplicitExactRecoveryCatalogsFromTheConfiguredManifest() throws Exception {
+        var file = Files.createFile(directory.resolve("deployment.json"));
+        var listener = new PaimonCompactionDeploymentFactory.Listener("localhost", 8443,
+                file.toString(), file.toString(), file.toString(), 4, 2, 4, 5000);
+        var first = catalog();
+        var second = catalog();
+        var manifest = new PaimonCompactionDeploymentFactory.Manifest(1, listener, RUN,
+                List.of(first, second), List.of(worker(file)), List.of(first));
+        var mapper = JsonMapperFactory.create();
+        var document = mapper.<com.fasterxml.jackson.databind.node.ObjectNode>valueToTree(manifest);
+        mapper.writeValue(file.toFile(), document);
+        var config = PangrovaConfiguration.fromYaml(Map.of(
+                CoordinatorOptions.COMPACTION_DEPLOYMENT_PROVIDER.key(), "paimon-static",
+                "coordinator.compaction.deployment.properties.manifest-file", file.toString()));
+        var bootstrap = CoordinatorBootstrapConfig.withDefaults("coordinator", 0);
+        var granted = CoordinatorCompactionDeployments.prepare(config, bootstrap).orElseThrow()
+                .preparedRecovery().orElseThrow();
+        assertThat(granted.qualifies(first.binding(), first.tenant())).isTrue();
+        assertThat(granted.qualifies(second.binding(), second.tenant())).isFalse();
+        assertThat(granted.qualifies(first.binding(), "other")).isFalse();
+        var nextRevision = first.binding().toBuilder().setCatalogRevision(first.revision() + 1).build();
+        assertThat(granted.qualifies(nextRevision, first.tenant())).isFalse();
+
+        document.remove("preparedRecoveryCatalogs");
+        mapper.writeValue(file.toFile(), document);
+        assertThat(CoordinatorCompactionDeployments.prepare(config, bootstrap).orElseThrow()
+                .preparedRecovery()).isEmpty();
+    }
+
+    @Test
+    void preparedRecoveryCannotExtendOrDuplicateTheQualifiedScope() {
+        var first = catalog();
+        var second = catalog();
+        var policy = new PaimonCompactionDeploymentPolicy(RUN.limits(), List.of(first, second),
+                List.of(worker(directory.resolve("provisioned"))));
+        assertThat(policy.preparedRecovery(List.of())).isEmpty();
+        assertThatThrownBy(() -> policy.preparedRecovery(List.of(catalog())))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> policy.preparedRecovery(List.of(first, first)))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     private static void verifyControlRoundTrip(CoordinatorCompactionDeployment deployment,

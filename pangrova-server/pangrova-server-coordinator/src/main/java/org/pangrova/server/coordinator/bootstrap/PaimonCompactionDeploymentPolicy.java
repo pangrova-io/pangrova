@@ -78,6 +78,20 @@ final class PaimonCompactionDeploymentPolicy {
                 .setObjectStoreReadBytes(worker.readBytes()).setObjectStoreWriteBytes(worker.writeBytes()).build());
     }
 
+    /** A separately qualified subset; ordinary stage admission never implies successor publication. */
+    Optional<CoordinatorCompactionDeployment.PreparedRecoveryPolicy> preparedRecovery(List<CatalogScope> selected) {
+        if (selected.isEmpty()) return Optional.empty();
+        if (selected.size() > catalogs.size()) {
+            throw new IllegalArgumentException("Prepared recovery exceeds the qualified catalog scope");
+        }
+        var qualified = selected.stream().map(scope -> new QualifiedCatalog(scope.binding(), scope.tenant()))
+                .collect(java.util.stream.Collectors.toUnmodifiableSet());
+        if (qualified.size() != selected.size() || !catalogs.containsAll(qualified)) {
+            throw new IllegalArgumentException("Prepared recovery requires unique, exact qualified catalog scopes");
+        }
+        return Optional.of((binding, tenant) -> qualified.contains(new QualifiedCatalog(binding, tenant)));
+    }
+
     private boolean permits(CatalogExecutionBinding binding, String tenant) {
         return catalogs.contains(new QualifiedCatalog(binding, tenant));
     }

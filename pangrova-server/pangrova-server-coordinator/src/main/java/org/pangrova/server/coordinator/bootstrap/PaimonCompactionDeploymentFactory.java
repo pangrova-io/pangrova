@@ -56,7 +56,7 @@ public final class PaimonCompactionDeploymentFactory implements CoordinatorCompa
                             millis(listener.drainTimeoutMs()));
                     return PaimonStageControlTransport.start(settings, (session, authorization) ->
                             authenticatedPeer(peers, authorization), operations);
-                });
+                }, policy.preparedRecovery(manifest.preparedRecoveryCatalogs()));
     }
 
     private static Manifest readManifest(Path file) {
@@ -127,12 +127,15 @@ public final class PaimonCompactionDeploymentFactory implements CoordinatorCompa
 
     record Manifest(int version, Listener listener, Run run,
             List<PaimonCompactionDeploymentPolicy.CatalogScope> catalogs,
-            List<PaimonCompactionDeploymentPolicy.PeerResources> workers) {
+            List<PaimonCompactionDeploymentPolicy.PeerResources> workers,
+            List<PaimonCompactionDeploymentPolicy.CatalogScope> preparedRecoveryCatalogs) {
         Manifest {
             java.util.Objects.requireNonNull(listener);
             java.util.Objects.requireNonNull(run);
             catalogs = List.copyOf(catalogs);
             workers = List.copyOf(workers);
+            preparedRecoveryCatalogs = preparedRecoveryCatalogs == null
+                    ? List.of() : List.copyOf(preparedRecoveryCatalogs);
             if (version != 1 || catalogs.size() > MAX_PEERS || workers.size() > MAX_PEERS) {
                 throw new IllegalArgumentException("Invalid qualified compaction manifest version or deployment bound");
             }
