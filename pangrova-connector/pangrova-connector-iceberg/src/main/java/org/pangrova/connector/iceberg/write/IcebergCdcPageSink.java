@@ -41,7 +41,8 @@ import java.util.function.Consumer;
 
 /** Stages ordered before/after images as a single Iceberg v2 position-delete and append fragment. */
 public final class IcebergCdcPageSink implements ConnectorCdcPageSink {
-    private static final Set<TypeID> TYPES = Set.of(TypeID.BOOLEAN, TypeID.INTEGER, TypeID.LONG, TypeID.STRING);
+    private static final Set<TypeID> TYPES = Set.of(
+            TypeID.BOOLEAN, TypeID.INTEGER, TypeID.LONG, TypeID.STRING, TypeID.DECIMAL);
     private static final long MAX_SCAN_BYTES = 64L * 1024 * 1024;
     private static final long MAX_SCAN_ROWS = 100_000;
     private static final int MAX_SCAN_FILES = 1_024;
@@ -69,7 +70,7 @@ public final class IcebergCdcPageSink implements ConnectorCdcPageSink {
                 || table.schema().columns().stream().anyMatch(field -> !TYPES.contains(field.type().typeId()))) {
             throw new UnsupportedOperationException(
                     "Iceberg CDC mutations require unpartitioned or stable identity-partitioned v2 tables "
-                            + "with boolean, integer, bigint or string columns");
+                            + "with boolean, integer, bigint, string or exact decimal columns");
         }
         if (!handle.schemaJson().equals(SchemaParser.toJson(table.schema()))
                 || !handle.partitionSpecJson().equals(org.apache.iceberg.PartitionSpecParser.toJson(table.spec()))) {
@@ -124,8 +125,19 @@ public final class IcebergCdcPageSink implements ConnectorCdcPageSink {
             case INTEGER -> raw == null ? invalidValue(field.name()) : ExactValueCoercion.toInt(raw, field.name());
             case LONG -> raw == null ? invalidValue(field.name()) : ExactValueCoercion.toLong(raw, field.name());
             case STRING -> raw instanceof String value ? value : invalidValue(field.name());
+            case DECIMAL -> decimalImage(field, raw);
             default -> throw new IllegalStateException("Unsupported Iceberg CDC column: " + field.name());
         };
+    }
+
+    private static Object decimalImage(NestedField field, Object raw) {
+        var type = (org.apache.iceberg.types.Types.DecimalType) field.type();
+        Object normalized = IcebergValueCoercion.coerceValue(raw, type, field.name());
+        if (!(normalized instanceof java.math.BigDecimal decimal) || decimal.scale() != type.scale()
+                || decimal.precision() > type.precision()) {
+            return invalidValue(field.name());
+        }
+        return decimal;
     }
 
     private static Object invalidValue(String column) {
@@ -219,9 +231,11 @@ public final class IcebergCdcPageSink implements ConnectorCdcPageSink {
                 IcebergCompactionExecutor.forEachSurvivingRow(table, schema, task,
                         IcebergCompactionExecutor.deletedPositions(table, task), (row, position) -> {
                             verifyPartition.accept(row);
-                            List<Object> key = schema.columns().stream().map(field -> row.getField(field.name()))
-                                    .map(value -> value instanceof CharSequence chars ? chars.toString() : value)
-                                    .toList();
+                            List<Object> key = schema.columns().stream().map(field -> {
+                                Object value = row.getField(field.name());
+                                return normalizeValue(field, value instanceof CharSequence chars
+                                        ? chars.toString() : value);
+                            }).toList();
                             if (removalKeys.contains(key)) {
                                 matches.get(key).add(new Match(path, position, null));
                             }

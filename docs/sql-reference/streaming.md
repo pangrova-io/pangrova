@@ -58,7 +58,7 @@ snapshot cannot establish the order of repeated changes to the same key.
 Multi-partition MERGE is not qualified for publication. INSERT-only streams
 retain independent bounded append ranges. Iceberg mutations require a format v2 table that is
 unpartitioned or has one stable identity partition specification, whole Parquet files, Parquet position
-deletes, and boolean, integer, bigint or string columns. An update may change
+deletes, and boolean, integer, bigint, string or exact fixed-scale decimal columns. An update may change
 identity partition values; the delete uses the exact source file's partition and
 the after-image is written to its new partition. Transformed and evolved
 partition specifications remain unsupported. Before-image scans also validate
@@ -68,6 +68,8 @@ before and after images. Each before-image must identify exactly one visible
 row, including changes from earlier events in the same range. Values in the
 supported INTEGER and BIGINT image columns are compared in the exact target
 integer domain; fractional or out-of-domain values are not silently narrowed.
+DECIMAL images are normalized to the declared precision and scale without rounding;
+SDK file pruning and before-image comparison use that same exact decimal domain.
 Use a single source partition to preserve that event order.
 The connector rejects a mutation scan above 1,024 files, 100,000 records, or
 64 MiB of file data. The ordered CDC range has a 16 MiB payload limit and at most 10,000 offsets.

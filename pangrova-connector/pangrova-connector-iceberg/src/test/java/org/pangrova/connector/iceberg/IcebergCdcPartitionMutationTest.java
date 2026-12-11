@@ -16,6 +16,7 @@ import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.SupportsNamespaces;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.data.GenericRecord;
+import org.apache.iceberg.data.IcebergGenerics;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.data.parquet.GenericParquetReaders;
 import org.apache.iceberg.data.parquet.GenericParquetWriter;
@@ -27,6 +28,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.pangrova.batch.api.page.Page;
 import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
 import org.pangrova.connector.api.enums.CdcRowKind;
@@ -40,6 +43,7 @@ import org.pangrova.persistence.query.api.commit.WriteCommitFingerprint;
 import org.pangrova.types.value.TypedRow;
 
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -125,6 +129,10 @@ class IcebergCdcPartitionMutationTest {
             fixture.largeDestinationOnlyMovesPreserveRowsAndReplay();
             fixture.coordinatorCatalog.dropTable(IDENTIFIER, true);
             fixture.ordinarySdkCustomDataLocationPreservesExactPartitionsAndHistory();
+            fixture.coordinatorCatalog.dropTable(IDENTIFIER, true);
+            fixture.exactDecimalImagesMutateAndReplayWithoutChangingHistoricalRows(false);
+            fixture.coordinatorCatalog.dropTable(IDENTIFIER, true);
+            fixture.exactDecimalImagesMutateAndReplayWithoutChangingHistoricalRows(true);
         } finally {
             fixture.closeCatalogs();
         }
@@ -445,6 +453,78 @@ class IcebergCdcPartitionMutationTest {
         table.refresh();
         assertThat(read(table, table.currentSnapshot().snapshotId())).containsExactlyInAnyOrder(updated, keep);
         assertThat(read(table, base)).containsExactlyInAnyOrder(a, keep);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void exactDecimalImagesMutateAndReplayWithoutChangingHistoricalRows(boolean partitioned) throws IOException {
+        var schema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()),
+                Types.NestedField.optional(2, "amount", Types.DecimalType.of(30, 6)),
+                Types.NestedField.required(3, "note", Types.StringType.get()));
+        var spec = partitioned ? PartitionSpec.builderFor(schema).identity("amount").build()
+                : PartitionSpec.unpartitioned();
+        var table = coordinatorCatalog.createTable(IDENTIFIER, schema, spec, Map.of("format-version", "2"));
+        var original = new DecimalRow(1, new BigDecimal("12345678901234567890.123456"), "before");
+        var removed = new DecimalRow(2, new BigDecimal("-100.250000"), "delete");
+        var retained = new DecimalRow(3, null, "unchanged");
+        var initial = List.of(original, removed, retained);
+        var insert = metadata.beginInsert(SESSION, metadata.getTableHandle(SESSION, NAME));
+        byte[] inserted;
+        try (var sink = worker.getPageSinkProvider().createPageSink(TX, SESSION, insert)) {
+            sink.appendPage(new Page(List.of("id", "amount", "note"), initial.stream().map(DecimalRow::typed).toList()));
+            inserted = sink.finishWithMetadata();
+        }
+        metadata.finishDistributedWrite(SESSION, insert, List.of(inserted));
+        table.refresh();
+        long base = table.currentSnapshot().snapshotId();
+        assertThat(readDecimals(table, base)).containsExactlyInAnyOrderElementsOf(initial);
+
+        var updated = new DecimalRow(1, new BigDecimal("200.500000"), "after");
+        var added = new DecimalRow(4, new BigDecimal("0.000001"), "inserted");
+        var output = roundTrip(beginMerge());
+        byte[] fragment;
+        try (var sink = worker.getPageSinkProvider().createCdcPageSink(TX, SESSION, output)) {
+            // Both input observations are exact despite source scale differences.
+            sink.appendRow(new DecimalRow(1, new BigDecimal("12345678901234567890.1234560"), "before").typed(),
+                    CdcRowKind.UPDATE_BEFORE);
+            sink.appendRow(new DecimalRow(1, new BigDecimal("200.5"), "after").typed(), CdcRowKind.UPDATE_AFTER);
+            sink.appendRow(new DecimalRow(2, new BigDecimal("-100.25"), "delete").typed(), CdcRowKind.DELETE);
+            sink.appendRow(added.typed(), CdcRowKind.INSERT);
+            fragment = sink.finishWithMetadata();
+        }
+        var staged = IcebergFragmentParser.collectAllFragments(table, output, List.of(fragment));
+        assertThat(staged.deleteFiles()).hasSize(partitioned ? 2 : 1);
+        assertThat(staged.dataFiles()).hasSize(partitioned ? 2 : 1);
+        assertDeleteFilePartitions(table, base, staged.deleteFiles(), 2);
+        var receipt = context(output, List.of(fragment), "decimal-images", 0, 3);
+        metadata.finishDistributedWrite(SESSION, output, List.of(fragment), receipt);
+        table.refresh();
+        long published = table.currentSnapshot().snapshotId();
+        assertThat(table.currentSnapshot().parentId()).isEqualTo(base);
+        assertThat(readDecimals(table, published)).containsExactlyInAnyOrder(updated, retained, added);
+        assertThat(readDecimals(table, base)).containsExactlyInAnyOrderElementsOf(initial);
+        new IcebergMetadata(coordinatorCatalog, CATALOG).finishDistributedWrite(
+                SESSION, roundTrip(output), List.of(fragment), receipt);
+        table.refresh();
+        assertThat(table.currentSnapshot().snapshotId()).isEqualTo(published);
+        assertThat(readDecimals(table, published)).containsExactlyInAnyOrder(updated, retained, added);
+    }
+
+    private static List<DecimalRow> readDecimals(Table table, long snapshot) throws IOException {
+        var result = new ArrayList<DecimalRow>();
+        try (var records = IcebergGenerics.read(table).useSnapshot(snapshot).build()) {
+            for (var row : records) {
+                result.add(new DecimalRow(((Number) row.getField("id")).longValue(),
+                        (BigDecimal) row.getField("amount"), row.getField("note").toString()));
+            }
+        }
+        return result;
+    }
+
+    private record DecimalRow(long id, BigDecimal amount, String note) {
+        TypedRow typed() {
+            return TypedRow.builder().putLong("id", id).putRaw("amount", amount).putString("note", note).build();
+        }
     }
 
     private Table create(PartitionSpec spec) {
