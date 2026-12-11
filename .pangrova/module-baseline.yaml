@@ -5119,9 +5119,11 @@ artifacts:
         - pangrova-worker
       test:
         - pangrova-common
+        - pangrova-connector-api
         - pangrova-protocol
         - pangrova-streaming-api
         - pangrova-streaming-pipeline
+        - pangrova-worker
     exportedPackages:
       - org.pangrova.streaming.worker
     providers:
