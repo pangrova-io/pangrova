@@ -31,7 +31,7 @@ public record LanceOfficialIndexCandidate(LanceOfficialIndexProposal proposal, U
     public enum Role { INDEX, MANIFEST, TRANSACTION }
 
     private static final Set<String> VECTOR_MEMBERS = Set.of("index.idx", "auxiliary.idx");
-    private static final Pattern TEXT_PART = Pattern.compile("part_[1-9][0-9]*_(docs|invert|tokens)\\.lance");
+    private static final Pattern TEXT_PART = Pattern.compile("part_(0|[1-9][0-9]*)_(docs|invert|tokens)\\.lance");
 
     /** One actual closed SDK index object, not its bytes or authority to write a storage key. */
     public record IndexMember(String relativePath, long bytes, String sha256) {

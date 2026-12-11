@@ -68,6 +68,15 @@ class LanceOfficialIndexProposalTest {
 
     @Test
     void exactVectorAndTextMetadataFactsRemainTypedThroughOriginalIndependentObservation() {
+        verifyExactTypedMetadataFacts(1);
+    }
+
+    @Test
+    void zeroBasedOfficialTextPartitionRetainsExactOriginalIndependentObservation() {
+        verifyExactTypedMetadataFacts(0);
+    }
+
+    private static void verifyExactTypedMetadataFacts(int textPartition) {
         var fixture = source();
         for (var spec : List.of(vector(4), text())) {
             var proposal = proposal(fixture, spec, fixture.data());
@@ -79,7 +88,7 @@ class LanceOfficialIndexProposalTest {
             // Pure protocol fixture only: the independently joined real SDK produces these facts in its own worker.
             var details = LanceOfficialIndexEvidence.detailsSha256("fixture/official-kind-" + proposal.kindTag(),
                     ByteString.copyFromUtf8("typed index details"));
-            var prepared = prepare(request, manifest, transaction, details);
+            var prepared = prepare(request, manifest, transaction, details, textPartition);
             assertThat(LanceOfficialIndexEvidence.reopenPrepared(request, prepared.bytes()).wire())
                     .isEqualTo(prepared.wire());
             var outputs = prepared.candidate().outputs();
@@ -138,7 +147,7 @@ class LanceOfficialIndexProposalTest {
     }
 
     private static LanceOfficialIndexEvidence.Prepared prepare(LanceOfficialIndexEvidence.Request request,
-            ByteString manifest, ByteString transaction, String details) {
+            ByteString manifest, ByteString transaction, String details, int textPartition) {
         var proposal = request.proposal();
         var result = LanceOfficialIndexPrepareResult.newBuilder().setProposalFingerprint(proposal.fingerprint())
                 .setPrepareRequestSha256(checksum(request.digest())).setIndexUuid(proposal.indexId().toString())
@@ -147,8 +156,9 @@ class LanceOfficialIndexProposalTest {
                 .setManifestSha256(ProtocolChecksums.sha256(manifest)).setTransactionBytes(transaction)
                 .setTransactionSha256(ProtocolChecksums.sha256(transaction)).setSpec(proposal.spec())
                 .setIndexDetailsSha256(checksum(details)).setSdkJoined(true);
+        String part = "part_" + textPartition;
         var names = proposal.kindTag() == 1 ? List.of("auxiliary.idx", "index.idx")
-                : List.of("metadata.lance", "part_1_docs.lance", "part_1_invert.lance", "part_1_tokens.lance");
+                : List.of("metadata.lance", part + "_docs.lance", part + "_invert.lance", part + "_tokens.lance");
         for (String name : names) {
             result.addIndexMembers(member(proposal.indexDirectory() + "/" + name, 29));
         }

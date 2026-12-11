@@ -45,8 +45,7 @@ fn require_member_profile(kind: OfficialSearchKind, names: &[&str]) -> Result<()
                 if name == "metadata.lance" { metadata = true; continue; }
                 let (part, member) = name.strip_prefix("part_").and_then(|suffix| suffix.split_once('_'))
                     .ok_or("Official BM25 receipt lacks actual partition identity")?;
-                if !part.as_bytes().first().is_some_and(|value| matches!(*value, b'1'..=b'9'))
-                    || !part.bytes().all(|value| value.is_ascii_digit()) {
+                if !crate::private_generated_stage::canonical_inverted_partition_ordinal(part) {
                     return Err("Official BM25 receipt has invalid partition ordinal".into());
                 }
                 let bit = match member {
@@ -60,6 +59,24 @@ fn require_member_profile(kind: OfficialSearchKind, names: &[&str]) -> Result<()
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod member_profile_tests {
+    use super::*;
+
+    #[test]
+    fn official_bm25_receipts_include_the_actual_zero_partition() {
+        // SDK15 may assign partition zero or a positive ordinal; both still
+        // require the original complete docs/invert/tokens group and metadata.
+        require_member_profile(OfficialSearchKind::Utf8Bm25SimpleEnglishV15, &[
+            "metadata.lance", "part_0_docs.lance", "part_0_invert.lance", "part_0_tokens.lance",
+        ]).unwrap();
+        require_member_profile(OfficialSearchKind::Utf8Bm25SimpleEnglishV15, &[
+            "metadata.lance", "part_0_docs.lance", "part_0_invert.lance", "part_0_tokens.lance",
+            "part_17_docs.lance", "part_17_invert.lance", "part_17_tokens.lance",
+        ]).unwrap();
     }
 }
 

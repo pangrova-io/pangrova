@@ -18,6 +18,13 @@ use object_store::{
 
 const MAX_STAGE_OBJECTS: usize = 256;
 
+// The official pinned inverted SDK uses either zero or a canonical nonzero
+// partition ordinal. Both refer to the same admitted segment/member domain.
+pub(crate) fn canonical_inverted_partition_ordinal(ordinal: &str) -> bool {
+    ordinal == "0" || (ordinal.as_bytes().first().is_some_and(|byte| matches!(byte, b'1'..=b'9'))
+        && ordinal.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OutputKind {
     ManagedBlob,
@@ -203,8 +210,7 @@ impl GeneratedStageStore {
                     if name == "metadata.lance" { return true; }
                     let Some(part) = name.strip_prefix("part_") else { return false; };
                     let Some((ordinal, member)) = part.split_once('_') else { return false; };
-                    ordinal.as_bytes().first().is_some_and(|byte| matches!(byte, b'1'..=b'9'))
-                        && ordinal.bytes().all(|byte| byte.is_ascii_digit())
+                    canonical_inverted_partition_ordinal(ordinal)
                         && matches!(member, "docs.lance" | "invert.lance" | "tokens.lance")
                 }),
         }
@@ -295,6 +301,9 @@ impl GeneratedStageStore {
             if name == "metadata.lance" { metadata = true; continue; }
             let (ordinal, member) = name.strip_prefix("part_").and_then(|part| part.split_once('_'))
                 .ok_or_else(|| error("Inverted stage member lacks its actual partition"))?;
+            if !canonical_inverted_partition_ordinal(ordinal) {
+                return Err(error("Inverted stage member differs from its canonical partition"));
+            }
             let bit = match member {
                 "docs.lance" => 1, "invert.lance" => 2, "tokens.lance" => 4,
                 _ => return Err(error("Inverted stage member differs from its typed component")),
