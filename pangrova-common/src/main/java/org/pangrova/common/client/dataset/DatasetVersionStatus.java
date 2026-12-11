@@ -25,7 +25,7 @@ public record DatasetVersionStatus(
         long retentionUntilEpochMs,
         String generation,
         String jobId,
-        List<SourceVersion> sourceVersions) {
+        List<SourceVersion> sourceVersions, DatasetPhysicalRead physicalRead) {
 
     public static final int MAX_SOURCE_VERSIONS = 16;
     public static final String MATERIALIZED_ORDER_VERSION = "artifact-manifest-order-v1";
@@ -33,6 +33,15 @@ public record DatasetVersionStatus(
     private static final String SHA256_PATTERN = "[0-9a-f]{64}";
 
 
+
+    /** Ordinary Dataset metadata has no qualified physical supply observation. */
+    public DatasetVersionStatus(DatasetVersionId id, DatasetVersionState state, DatasetReadStrategy readStrategy,
+            DatasetReadCapability readCapability, String manifestSha256, String schemaSha256, List<String> columns,
+            Long rowCount, String orderVersion, Integer epoch, long retentionUntilEpochMs, String generation,
+            String jobId, List<SourceVersion> sourceVersions) {
+        this(id, state, readStrategy, readCapability, manifestSha256, schemaSha256, columns, rowCount,
+                orderVersion, epoch, retentionUntilEpochMs, generation, jobId, sourceVersions, null);
+    }
 
     public DatasetVersionStatus {
         Objects.requireNonNull(id, "Dataset version ID");
@@ -50,6 +59,10 @@ public record DatasetVersionStatus(
         sourceVersions = List.copyOf(sourceVersions);
         requireColumns(columns);
         requireSources(sourceVersions);
+        if (physicalRead != null && (state != DatasetVersionState.PUBLISHED
+                || readStrategy != DatasetReadStrategy.SNAPSHOT || sourceVersions.size() < 2)) {
+            throw new IllegalArgumentException("Physical read requires its qualified published source vector");
+        }
         requireReadShape(state, readStrategy, readCapability, rowCount, orderVersion, epoch, generation, jobId);
     }
 

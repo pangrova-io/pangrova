@@ -1,5 +1,6 @@
 package org.pangrova.client.http;
 
+import org.pangrova.common.client.dataset.DatasetPhysicalRead;
 import org.pangrova.common.client.enums.ClientFailureCode;
 import org.pangrova.client.http.constants.HttpStatusCodes;
 import com.fasterxml.jackson.databind.DeserializationFeature;
@@ -58,7 +59,17 @@ final class DatasetMetadataWire {
     }
 
     private static DatasetVersionStatus version(JsonNode node, DatasetVersionId expected) {
-        requireFields(node, VERSION_FIELDS);
+        if (node == null || !node.isObject()) throw malformed();
+        var fields = new HashSet<>(VERSION_FIELDS);
+        if (node.has("physicalRead")) fields.add("physicalRead");
+        requireFields(node, fields);
+        DatasetPhysicalRead physical = null;
+        if (node.has("physicalRead")) {
+            var value = node.get("physicalRead");
+            requireFields(value, Set.of("contractVersion", "planSha256", "maxPageRows"));
+            physical = new DatasetPhysicalRead(text(value.get("contractVersion")),
+                    optionalText(value.get("planSha256")), Math.toIntExact(exactLong(value.get("maxPageRows"))));
+        }
         var actual = new DatasetVersionId(text(node.get("catalog")), text(node.get("schema")),
                 text(node.get("name")), exactLong(node.get("version")));
         if (!actual.equals(expected)) {
@@ -71,7 +82,7 @@ final class DatasetMetadataWire {
                 columns(node.get("columns")), rowCount(node.get("splitRowCounts")),
                 optionalText(node.get("orderVersion")), optionalEpoch(node.get("epoch")),
                 exactLong(node.get("retentionUntilEpochMs")), optionalText(node.get("generation")),
-                optionalText(node.get("jobId")), sources(node.get("sourceVersions")));
+                optionalText(node.get("jobId")), sources(node.get("sourceVersions")), physical);
     }
 
     static byte[] emptySchema(byte[] body, DatasetVersionStatus expected) {

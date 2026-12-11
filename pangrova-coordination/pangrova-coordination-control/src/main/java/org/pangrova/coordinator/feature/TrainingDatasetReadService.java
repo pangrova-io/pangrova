@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.feature;
 
+import org.pangrova.common.client.dataset.DatasetPhysicalRead;
 import org.pangrova.coordinator.feature.enums.MaterializedReadAdmission;
 
 import org.pangrova.ai.control.feature.DatasetPhysicalManifest;
@@ -83,6 +84,7 @@ public final class TrainingDatasetReadService {
     private final Consumer<List<TaskStateEvent>> journal;
     private final Duration timeout;
     private final Clock clock;
+    private final DatasetPhysicalServingPolicy physicalPolicy;
     private final ConcurrentSkipListMap<String, PendingRead> localReads = new ConcurrentSkipListMap<>();
     private final TrainingDatasetReadReconciler readReconciler = new TrainingDatasetReadReconciler();
 
@@ -115,6 +117,16 @@ public final class TrainingDatasetReadService {
     public TrainingDatasetReadService(TrainingDatasetStatementService statements, QueryManager queries,
             QueryDispatcher execution, CoordinatorTaskTracker tracker,
             Consumer<List<TaskStateEvent>> journal, Duration timeout, Clock clock) {
+        this(statements, queries, execution, tracker, journal, timeout, clock,
+                DatasetPhysicalServingPolicy.unavailable());
+    }
+
+    /** An explicitly reviewed release can supply its own exact same-version evidence policy. */
+    public TrainingDatasetReadService(TrainingDatasetStatementService statements, QueryManager queries,
+            QueryDispatcher execution, CoordinatorTaskTracker tracker,
+            Consumer<List<TaskStateEvent>> journal, Duration timeout, Clock clock,
+            DatasetPhysicalServingPolicy physicalPolicy) {
+        this.physicalPolicy = Objects.requireNonNull(physicalPolicy);
         this.statements = Objects.requireNonNull(statements);
         lifecycle = this.statements.lifecycle();
         QueryManager queryOwner = Objects.requireNonNull(queries);
@@ -194,6 +206,44 @@ public final class TrainingDatasetReadService {
     }
 
     /** Authoritative metadata projection; this does not admit a data read. */
+    /** Public metadata observes only admitted current cohort capability, never creates a manifest or lease. */
+    public Optional<DatasetPhysicalRead> describePhysicalRead(Key key, QuerySession caller,
+            TrainingDatasetStatementService.VersionDescription description) {
+        if (!physicalPolicy.approves(description.sourceVersions()) || !qualifiedPhysicalWorker(caller.tenantId())) {
+            return Optional.empty();
+        }
+        return statements.describePhysicalVector(key, caller, description);
+    }
+
+    private boolean qualifiedPhysicalWorker(String tenant) {
+        try {
+            workerPlacement.get().selectMatching(tenant, candidate ->
+                    physicalPolicy.supports(candidate.capabilityInventory()));
+            return true;
+        } catch (NoAvailableWorkerException unavailable) {
+            return false;
+        }
+    }
+
+    private void requirePublicPhysical(TrainingDatasetStatementService.SnapshotRead read) {
+        var sources = read.members().stream().map(member -> {
+            var source = member.hold().source();
+            return new TrainingDatasetStatementService.SourceVersion(source.id(), source.format(), source.snapshot());
+        }).toList();
+        if (!read.version().definition().publicSnapshotVector()
+                || !physicalPolicy.approves(sources)
+                || read.members().stream().anyMatch(member -> !member.hold().source().location().startsWith("s3://"))
+                || !qualifiedPhysicalWorker(read.session().tenantId())) {
+            throw new IllegalStateException("Stable physical Dataset supply is not qualified for this deployment");
+        }
+    }
+
+    private void requirePublicPhysicalPolicy() {
+        if (!physicalPolicy.enabled()) {
+            throw new IllegalStateException("Stable physical Dataset supply is not qualified for this release");
+        }
+    }
+
     public TrainingDatasetStatementService.VersionDescription describeVersion(Key key, QuerySession caller) {
         return statements.describeVersion(key, caller);
     }
@@ -330,6 +380,20 @@ public final class TrainingDatasetReadService {
     public CompletionStage<OpenedPhysicalPage> openPhysicalPage(Key key, String manifestSha256,
             DatasetPhysicalSplitPlan.Checkpoint from, int maxRows, Optional<List<String>> projection,
             QuerySession caller) {
+        return openPhysicalPage(key, manifestSha256, from, maxRows, projection, caller, false);
+    }
+
+    /** Public bounded physical read uses the same admitted native page and explicit release proof. */
+    public CompletionStage<OpenedPhysicalPage> openPublicPhysicalPage(Key key, String manifestSha256,
+            DatasetPhysicalSplitPlan.Checkpoint from, int maxRows, Optional<List<String>> projection,
+            QuerySession caller) {
+        requirePublicPhysicalPolicy();
+        return openPhysicalPage(key, manifestSha256, from, maxRows, projection, caller, true);
+    }
+
+    private CompletionStage<OpenedPhysicalPage> openPhysicalPage(Key key, String manifestSha256,
+            DatasetPhysicalSplitPlan.Checkpoint from, int maxRows, Optional<List<String>> projection,
+            QuerySession caller, boolean publicSupply) {
         Objects.requireNonNull(from);
         var selected = Objects.requireNonNull(projection).map(List::copyOf);
         if (from.exhausted() || maxRows <= 0 || maxRows > PhysicalLocatorPagePlan.MAX_PAGE_ROWS) {
@@ -344,7 +408,7 @@ public final class TrainingDatasetReadService {
         return openRetainedSnapshot(key, manifestSha256, caller, "DATASET PHYSICAL PAGE",
                 (state, read, request) -> dispatchQualificationPage(state, read, request, from, maxRows,
                         PhysicalLocatorPagePlan.Projection.resolve(request.columns(),
-                                selected.orElse(request.columns())), recordScope),
+                                selected.orElse(request.columns())), recordScope, publicSupply),
                 (opened, request) -> Objects.requireNonNull(scope.get(), "Missing admitted physical page scope")
                         .receipt(opened, request));
     }
@@ -407,6 +471,19 @@ public final class TrainingDatasetReadService {
     /** Discovers a bounded page of members for the original retained Dataset plan. */
     public CompletionStage<PhysicalMemberPage> discoverPhysicalMembers(Key key, String manifestSha256,
             Optional<DatasetPhysicalSplitPlan.MetadataCursor> after, int limit, QuerySession caller) {
+        return discoverPhysicalMembers(key, manifestSha256, after, limit, caller, false);
+    }
+
+    /** Public explicit first preparation and subsequent bounded member discovery. */
+    public CompletionStage<PhysicalMemberPage> discoverPublicPhysicalMembers(Key key, String manifestSha256,
+            Optional<DatasetPhysicalSplitPlan.MetadataCursor> after, int limit, QuerySession caller) {
+        requirePublicPhysicalPolicy();
+        return discoverPhysicalMembers(key, manifestSha256, after, limit, caller, true);
+    }
+
+    private CompletionStage<PhysicalMemberPage> discoverPhysicalMembers(Key key, String manifestSha256,
+            Optional<DatasetPhysicalSplitPlan.MetadataCursor> after, int limit, QuerySession caller,
+            boolean publicSupply) {
         Objects.requireNonNull(after);
         if (limit <= 0 || limit > DatasetPhysicalManifest.MAX_PAGE_MEMBERS) {
             throw new IllegalArgumentException("Invalid Dataset metadata page limit");
@@ -417,13 +494,19 @@ public final class TrainingDatasetReadService {
                     .map(id -> new DatasetPhysicalSplitPlan.Checkpoint(plan.sha256(), id, -1).token()).toList();
             return new PhysicalMemberPage(manifestSha256, plan.sha256(), tokens,
                     page.next().map(DatasetPhysicalSplitPlan.MetadataCursor::lastMemberId).orElse(null));
-        });
+        }, publicSupply);
     }
 
     private <T> CompletionStage<T> discoverPhysicalMetadata(Key key, String manifestSha256, QuerySession caller,
             Function<DatasetPhysicalManifestCursor, T> discover) {
+        return discoverPhysicalMetadata(key, manifestSha256, caller, discover, false);
+    }
+
+    private <T> CompletionStage<T> discoverPhysicalMetadata(Key key, String manifestSha256, QuerySession caller,
+            Function<DatasetPhysicalManifestCursor, T> discover, boolean publicSupply) {
         return discoverRetainedMetadata(key, manifestSha256, caller, "DATASET PHYSICAL MEMBER",
-                session -> discover.apply(statements.prepareQualificationManifest(key, manifestSha256, session)));
+                session -> discover.apply(statements.prepareQualificationManifest(key, manifestSha256, session,
+                        publicSupply ? this::requirePublicPhysical : ignored -> {})));
     }
 
     private <T> CompletionStage<T> discoverRetainedMetadata(Key key, String manifestSha256, QuerySession caller,
@@ -528,9 +611,10 @@ public final class TrainingDatasetReadService {
     private CompletionStage<QueryDispatchOutcome> dispatchQualificationPage(QueryStateMachine state,
             TrainingDatasetStatementService.SnapshotRead read, ReadRequest lease,
             DatasetPhysicalSplitPlan.Checkpoint from, int maxRows, PhysicalLocatorPagePlan.Projection projection,
-            Consumer<PhysicalPageScope> admittedScope) {
+            Consumer<PhysicalPageScope> admittedScope, boolean publicSupply) {
+        if (publicSupply) requirePublicPhysical(read);
         if (read.members().size() > 1) {
-            return dispatchVectorPage(state, read, lease, from, maxRows, projection, admittedScope);
+            return dispatchVectorPage(state, read, lease, from, maxRows, projection, admittedScope, publicSupply);
         }
         return switch (TrainingDatasetStatementService.locatorDomain(read)) {
             case OBJECT_REVISION -> dispatchPhysicalPage(state, read, lease, from, maxRows, projection, admittedScope);
@@ -542,7 +626,7 @@ public final class TrainingDatasetReadService {
     private CompletionStage<QueryDispatchOutcome> dispatchVectorPage(QueryStateMachine state,
             TrainingDatasetStatementService.SnapshotRead read, ReadRequest lease,
             DatasetPhysicalSplitPlan.Checkpoint from, int maxRows, PhysicalLocatorPagePlan.Projection projection,
-            Consumer<PhysicalPageScope> admittedScope) {
+            Consumer<PhysicalPageScope> admittedScope, boolean publicSupply) {
         if (!state.tryTransition(QueryState.PLANNING)) return cancelled();
         var plan = statements.prepareVectorManifest(read);
         var page = plan.preparePage(from, maxRows, projection.columns(), nativeReadReceipts);
@@ -550,7 +634,7 @@ public final class TrainingDatasetReadService {
                 page.from(), maxRows, projection.columns()));
         var selector = workerPlacement.get().bindStagePlacement(read.session().tenantId());
         var placement = selectPageWorker(selector, read.session().tenantId(),
-                page.objectBytes(), PhysicalLocatorPagePlan::supportsPage);
+                page.objectBytes(), publicSupply ? physicalPolicy::supports : PhysicalLocatorPagePlan::supportsPage);
         var logicalTypes = projection.logicalTypes(read.relation().stageGraph().stages().get(0).resultColumnTypes());
         var task = DatasetReadPageTasks.vector(read.session(), page, placement.grant(), lease, logicalTypes,
                 clock.instant());

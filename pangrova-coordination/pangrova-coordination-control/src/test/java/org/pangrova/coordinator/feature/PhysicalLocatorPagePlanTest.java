@@ -22,6 +22,7 @@ import org.pangrova.protocol.constants.BuiltInCapabilityIdentifiers;
 import org.pangrova.protocol.substrait.SubstraitRelationLayout;
 
 import java.util.List;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -199,6 +200,24 @@ class PhysicalLocatorPagePlanTest {
         assertThat(PhysicalLocatorPagePlan.supportsPage(inventory)).isTrue();
         assertThat(PhysicalLocatorPagePlan.supportsPage(org.pangrova.protocol.v2.CapabilityInventory
                 .getDefaultInstance())).isFalse();
+    }
+
+    @Test
+    void releaseQualifiedPhysicalSupplyUsesTheExactCapturedNativeInventoryAndCohort() throws Exception {
+        var inventory = org.pangrova.testing.testkit.function.ActualNativeCatalogue.inventory();
+        var sources = List.of(new TrainingDatasetStatementService.SourceVersion("lake.raw.events", "PAIMON", "4"),
+                new TrainingDatasetStatementService.SourceVersion("media.raw.events", "LANCE", "7"));
+        assertThat(DatasetPhysicalServingPolicy.unavailable().approves(sources)).isFalse();
+        String artifact = org.pangrova.common.crypto.Sha256Digests.sha256Hex("test-artifact-identity");
+        String evidence = org.pangrova.common.crypto.Sha256Digests.sha256Hex("test-release-evidence");
+        var cohort = Set.of(org.pangrova.connector.api.enums.ConnectorFormat.PAIMON,
+                org.pangrova.connector.api.enums.ConnectorFormat.LANCE);
+        var policy = DatasetPhysicalServingPolicy.forQualifiedRelease(artifact,
+                new DatasetPhysicalServingPolicy.Qualification(artifact, evidence,
+                        org.pangrova.common.crypto.Sha256Digests.sha256Hex(inventory.toByteArray()),
+                        Set.of(cohort)));
+        assertThat(policy.approves(sources)).isTrue();
+        assertThat(policy.supports(inventory)).isTrue();
     }
 
     private static Plan compile(String sql) throws Exception {

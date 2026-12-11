@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.feature;
 
+import org.pangrova.common.client.dataset.DatasetPhysicalRead;
 import org.pangrova.coordinator.enums.DatasetCreationMode;
 import org.pangrova.ai.control.enums.TrainingDatasetPinState;
 import java.util.function.Consumer;
@@ -77,6 +78,7 @@ public final class TrainingDatasetStatementService {
     private final PhysicalManifestPlanner physicalManifestPlanner;
     private final PartitionManifestPlanner partitionManifestPlanner;
     private final VectorManifestPlanner vectorManifestPlanner;
+    private final VectorManifestDescription vectorManifestDescription;
     private final TrainingDatasetRetentionMaintenance retentionMaintenance;
     private final TrainingDatasetDefinitionValidator validator = new TrainingDatasetDefinitionValidator();
     private final Clock clock;
@@ -99,6 +101,12 @@ public final class TrainingDatasetStatementService {
     @FunctionalInterface
     private interface VectorManifestPlanner {
         DatasetVectorPhysicalManifest.Stored prepare(SnapshotRead read, Clock clock);
+    }
+
+    @FunctionalInterface
+    private interface VectorManifestDescription {
+        java.util.Optional<DatasetPhysicalRead> describe(Version version, TrainingDatasetVersion logical,
+                List<SourceHoldStatus> members);
     }
 
     /** Borrowed V215/V180 authority for accepted Paimon metadata and durable Dataset owners. */
@@ -183,6 +191,8 @@ public final class TrainingDatasetStatementService {
                 read, catalogs, retention, lifecycle, lifecycleClock);
         vectorManifestPlanner = (read, lifecycleClock) -> DatasetVectorPhysicalManifest.prepare(
                 read, catalogs, retention, lifecycle, lifecycleClock);
+        vectorManifestDescription = (version, logical, members) -> DatasetVectorPhysicalManifest.describe(
+                version, logical, members, catalogs, lifecycle, clock);
         this.clock = Objects.requireNonNull(clock);
         retentionMaintenance = new TrainingDatasetRetentionMaintenance(lifecycle, jobs, this::releaseSources,
                 this::manifest, new TrainingDatasetArtifactReclaimer(catalogs, secrets, lifecycle, clock)::reclaim,
@@ -652,6 +662,20 @@ public final class TrainingDatasetStatementService {
         return new VersionDescription(version, description.sourceVersions(), java.util.Optional.of(proof));
     }
 
+    java.util.Optional<DatasetPhysicalRead> describePhysicalVector(Key key, QuerySession caller,
+            VersionDescription authorized) {
+        var version = authorized.version();
+        if (version.state() != TrainingDatasetState.PUBLISHED || !version.definition().publicSnapshotVector()
+                || !version.definition().key().equals(key)
+                || !version.definition().retentionUntil().isAfter(clock.instant())) {
+            return java.util.Optional.empty();
+        }
+        var logical = requireOwner(key, caller);
+        var members = authorizePublicSources(version, logical, caller);
+        validateRetainedSource(version);
+        return vectorManifestDescription.describe(version, logical, members);
+    }
+
     /** Internal process-selected mode; no caller metadata or public route can select qualification. */
     private VersionDescription describeVersion(Key key, QuerySession session, MaterializedReadAdmission admission) {
         var candidate = requireOwner(key, session);
@@ -941,8 +965,14 @@ public final class TrainingDatasetStatementService {
      */
     @org.pangrova.common.api.annotation.Internal
     DatasetPhysicalManifestCursor prepareQualificationManifest(Key key, String manifestSha256, QuerySession caller) {
+        return prepareQualificationManifest(key, manifestSha256, caller, ignored -> {});
+    }
+
+    DatasetPhysicalManifestCursor prepareQualificationManifest(Key key, String manifestSha256, QuerySession caller,
+            Consumer<SnapshotRead> requireCohort) {
         try (var operation = caller.queryAuthority().orElseThrow().enterOperation()) {
             var read = snapshotRead(key, caller, manifestSha256);
+            requireCohort.accept(read);
             if (caller.queryAuthority().orElseThrow().isClosed()) {
                 throw invalid("Dataset physical metadata query closed during compilation");
             }

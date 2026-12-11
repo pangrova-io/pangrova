@@ -18,6 +18,7 @@ from .client import Client, QueryBatchStream, _positive
 from .errors import ProtocolError
 from .models import ResultEndpoint, integer, object_value, text
 from .dataset import (
+    DatasetPhysicalRead,
     DatasetRangeExpired,
     DatasetRangeRequest,
     DatasetRangeSession,
@@ -136,9 +137,22 @@ def _version_status(catalog: str, schema: str, name: str, version: int, response
             raise ProtocolError("Invalid Dataset generation identity")
         if state == "PUBLISHED" and (rows is None or generation is None or job is None):
             raise ProtocolError("Published materialization lacks complete generation metadata")
+    sources = _source_versions(response)
+    physical = response.get("physicalRead")
+    descriptor = None
+    if physical is not None:
+        try:
+            if (type(physical) is not dict or set(physical) != {"contractVersion", "planSha256", "maxPageRows"}
+                    or state != "PUBLISHED" or strategy != "SNAPSHOT" or len(sources) < 2):
+                raise ValueError("Unexpected physical Dataset metadata")
+            descriptor = DatasetPhysicalRead(
+                physical["contractVersion"], physical["planSha256"], physical["maxPageRows"])
+        except (TypeError, ValueError) as exc:
+            raise ProtocolError("Invalid qualified physical Dataset metadata") from exc
     return DatasetVersionStatus(catalog, schema, name, version, state, strategy, capability, manifest,
-                                schema_digest, columns, retention, _source_versions(response),
-                                row_count=rows, order_version=order, generation=generation, job_id=job)
+                                schema_digest, columns, retention, sources,
+                                row_count=rows, order_version=order, generation=generation, job_id=job,
+                                physical_read=descriptor)
 
 
 def _published(client: Client, catalog: str, schema: str, name: str, version: int) -> DatasetVersionStatus:
@@ -155,7 +169,7 @@ def _snapshot_manifest(status: DatasetVersionStatus) -> SnapshotDatasetManifest:
         raise ProtocolError("Published snapshot lacks its immutable manifest")
     manifest = SnapshotDatasetManifest(status.catalog, status.schema, status.name, status.version,
         status.manifest_sha256, status.schema_sha256, status.columns, status.retention_until_epoch_ms,
-        status.source_versions)
+        status.source_versions, status.physical_read)
     _check_expiry(manifest.retention_until)
     return manifest
 

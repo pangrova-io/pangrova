@@ -94,6 +94,25 @@ def _canonical_source_versions(values: Sequence[DatasetSourceVersion]) -> tuple[
 
 
 @dataclass(frozen=True, slots=True)
+class DatasetPhysicalRead:
+    """Qualified physical supply contract; a missing plan digest means preparation is still required."""
+
+    contract_version: str
+    plan_sha256: str | None
+    max_page_rows: int
+
+    def __post_init__(self) -> None:
+        if self.contract_version != "source-occurrence-locator-v1":
+            raise ValueError("Unsupported Dataset physical read contract")
+        if self.plan_sha256 is not None and (
+            type(self.plan_sha256) is not str or fullmatch(r"[0-9a-f]{64}", self.plan_sha256) is None
+        ):
+            raise ValueError("Invalid Dataset physical plan commitment")
+        if type(self.max_page_rows) is not int or not 0 < self.max_page_rows <= 4096:
+            raise ValueError("Invalid Dataset physical page budget")
+
+
+@dataclass(frozen=True, slots=True)
 class DatasetVersionStatus:
     """Exact lifecycle metadata, not authority to open a read."""
 
@@ -113,9 +132,15 @@ class DatasetVersionStatus:
     order_version: str | None = None
     generation: str | None = None
     job_id: str | None = None
+    physical_read: DatasetPhysicalRead | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "source_versions", _canonical_source_versions(self.source_versions))
+        if self.physical_read is not None and (
+            not isinstance(self.physical_read, DatasetPhysicalRead) or self.state != "PUBLISHED"
+            or self.read_strategy != "SNAPSHOT" or len(self.source_versions) < 2
+        ):
+            raise ValueError("Physical read is confined to a published qualified source vector")
 
     @property
     def retention_until(self) -> datetime:
@@ -135,6 +160,7 @@ class SnapshotDatasetManifest:
     columns: tuple[str, ...]
     retention_until_epoch_ms: int
     source_versions: tuple[DatasetSourceVersion, ...]
+    physical_read: DatasetPhysicalRead | None = None
 
     def __post_init__(self) -> None:
         for label in ("catalog", "schema", "name"):
@@ -146,6 +172,10 @@ class SnapshotDatasetManifest:
                 raise ValueError(f"{label} must be a lowercase SHA-256 digest")
         object.__setattr__(self, "columns", _projection(self.columns))
         object.__setattr__(self, "source_versions", _canonical_source_versions(self.source_versions))
+        if self.physical_read is not None and (
+            not isinstance(self.physical_read, DatasetPhysicalRead) or len(self.source_versions) < 2
+        ):
+            raise ValueError("Physical read requires a qualified source vector")
         _epoch_ms(self.retention_until_epoch_ms, "retention_until_epoch_ms")
 
     @property

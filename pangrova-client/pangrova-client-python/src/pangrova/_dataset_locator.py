@@ -201,6 +201,15 @@ def _qualification_path(manifest: SnapshotDatasetManifest) -> str:
     return _version_path(manifest.catalog, manifest.schema, manifest.name, manifest.version) + "/qualification"
 
 
+def _public_path(manifest: SnapshotDatasetManifest, plan: str | None = None) -> str:
+    capability = manifest.physical_read
+    if capability is None:
+        raise DatasetReadError("Server has not qualified stable physical reads for this Dataset")
+    if plan is not None and capability.plan_sha256 is not None and plan != capability.plan_sha256:
+        raise DatasetReadError("Physical Dataset checkpoint differs from its published plan")
+    return _version_path(manifest.catalog, manifest.schema, manifest.name, manifest.version)
+
+
 def discover_physical_member(
     client: Client, manifest: SnapshotDatasetManifest, checkpoint: LocatorCheckpoint | None = None,
 ) -> LocatorCheckpoint | None:
@@ -261,7 +270,7 @@ class LocatorMemberPage:
 
 def discover_physical_members(
     client: Client, manifest: SnapshotDatasetManifest, after: LocatorMetadataCursor | None = None,
-    *, limit: int = MAX_METADATA_MEMBERS,
+    *, limit: int = MAX_METADATA_MEMBERS, public: bool = False,
 ) -> LocatorMemberPage:
     """Private bounded metadata allocation for independently assigned Native readers.
 
@@ -274,7 +283,9 @@ def discover_physical_members(
     if after is not None and not isinstance(after, LocatorMetadataCursor):
         raise ValueError("Expected a physical Dataset metadata cursor")
     _check_expiry(manifest.retention_until)
-    _, response = client._request_json("POST", _qualification_path(manifest) + "/physical-members", body={
+    path = (_public_path(manifest, None if after is None else after.plan_sha256)
+            if public else _qualification_path(manifest))
+    _, response = client._request_json("POST", path + "/physical-members", body={
         "manifestSha256": manifest.manifest_sha256,
         "after": None if after is None else {"planSha256": after.plan_sha256, "lastMemberId": after.last_member_id},
         "limit": limit,
@@ -289,6 +300,8 @@ def discover_physical_members(
             or (after is not None and after.plan_sha256 != plan)
             or type(tokens) is not list or len(tokens) > limit):
         raise ProtocolError("Physical Dataset member page differs from its exact plan")
+    if public:
+        _public_path(manifest, plan)
     previous = "" if after is None else after.last_member_id
     starts = []
     for token in tokens:
@@ -310,7 +323,7 @@ def discover_physical_members(
 def read_and_confirm_physical_page(
     client: Client, manifest: SnapshotDatasetManifest, checkpoint: LocatorCheckpoint,
     expected_schema: Schema, max_rows: int, max_bytes: int,
-    commit: Callable[[tuple[RecordBatch, ...], LocatorCheckpoint], None],
+    commit: Callable[[tuple[RecordBatch, ...], LocatorCheckpoint], None], *, public: bool = False,
 ) -> LocatorCheckpoint:
     """Private route to the actual Native page owner; no retry or implicit checkpoint advancement."""
     _check_expiry(manifest.retention_until)
@@ -324,13 +337,16 @@ def read_and_confirm_physical_page(
     body = {"manifestSha256": manifest.manifest_sha256, "checkpointToken": checkpoint.to_token(), "maxRows": max_rows}
     if columns != manifest.columns:
         body["columns"] = list(columns)
-    _, receipt = client._request_json("POST", _qualification_path(manifest) + "/physical-page", body=body)
+    path = _public_path(manifest, checkpoint.plan_sha256) if public else _qualification_path(manifest)
+    if public and max_rows > manifest.physical_read.max_page_rows:
+        raise ValueError("Locator page exceeds the qualified Dataset budget")
+    _, receipt = client._request_json("POST", path + "/physical-page", body=body)
     return consume_locator_page(client, receipt, manifest, checkpoint, expected_schema, max_rows, max_bytes, commit)
 
 
 def iter_physical_member_pages(
     client_factory: Callable[[], Client], manifest: SnapshotDatasetManifest,
-    after: LocatorMetadataCursor | None = None, *, limit: int = MAX_METADATA_MEMBERS,
+    after: LocatorMetadataCursor | None = None, *, limit: int = MAX_METADATA_MEMBERS, public: bool = False,
 ) -> Iterator[LocatorMemberPage]:
     """Enumerate immutable member assignments one metadata page at a time.
 
@@ -341,7 +357,7 @@ def iter_physical_member_pages(
     """
     while True:
         with client_factory() as client:
-            page = discover_physical_members(client, manifest, after, limit=limit)
+            page = discover_physical_members(client, manifest, after, limit=limit, public=public)
         yield page
         if page.next is None:
             return
@@ -353,6 +369,7 @@ def consume_physical_member(
     checkpoint: LocatorCheckpoint, expected_schema: Schema, *,
     max_rows: int, max_bytes: int, max_pages: int,
     commit: Callable[[LocatorCheckpoint, tuple[RecordBatch, ...], LocatorCheckpoint], None],
+    public: bool = False,
 ) -> LocatorCheckpoint:
     """Consume a bounded number of pages within one externally assigned member.
 
@@ -383,7 +400,7 @@ def consume_physical_member(
         with client_factory() as client:
             candidate = read_and_confirm_physical_page(
                 client, manifest, checkpoint, expected_schema, max_rows, max_bytes,
-                lambda batches, end: commit(checkpoint, batches, end),
+                lambda batches, end: commit(checkpoint, batches, end), public=public,
             )
         # Update in-memory progress only after the application callback returns.
         # Persisted progress is authoritative across process or connection loss.

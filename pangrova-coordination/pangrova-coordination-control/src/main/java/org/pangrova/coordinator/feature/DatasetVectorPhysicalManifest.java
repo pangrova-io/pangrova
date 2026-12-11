@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.feature;
 
+import org.pangrova.common.client.dataset.DatasetPhysicalRead;
+import org.pangrova.ai.control.feature.FeatureCatalogStore;
 import org.pangrova.ai.control.feature.DatasetPhysicalLocator;
 import org.pangrova.ai.control.feature.DatasetPhysicalManifest;
 import org.pangrova.ai.control.feature.DatasetPhysicalSourceVector;
@@ -108,6 +110,48 @@ final class DatasetVectorPhysicalManifest {
                     member -> decode(verifier, routes, member));
             return new Stored(read, vector, Map.copyOf(routes), manifest);
         });
+    }
+
+    /** Metadata-only eligibility and existing sealed plan lookup; no descriptor enumeration on a GET. */
+    static Optional<DatasetPhysicalRead> describe(TrainingDatasetLifecycleStore.Version version,
+            FeatureCatalogStore.TrainingDatasetVersion logical,
+            List<TrainingDatasetLifecycleStore.SourceHoldStatus> members, CatalogRegistry catalogs,
+            TrainingDatasetLifecycleStore lifecycle, Clock clock) {
+        if (!version.definition().publicSnapshotVector() || members.size() < 2
+                || !version.definition().retentionUntil().isAfter(clock.instant())) {
+            return Optional.empty();
+        }
+        var scopes = new HashMap<String, String>();
+        for (var member : members) {
+            var hold = member.hold();
+            var source = hold.source();
+            if (!source.location().startsWith("s3://")) return Optional.empty();
+            var handle = catalogs.getCatalog(TrainingDatasetSourceRetention.name(source).catalog());
+            var descriptor = handle.getDescriptor();
+            if (handle.getState() != CatalogState.ACTIVE || !Sha256Digests.matchesSha256(
+                    CatalogExecutionBindingFactory.from(descriptor).toByteArray(), hold.catalogSha256())) {
+                return Optional.empty();
+            }
+            try {
+                scopes.put(source.id(), route(descriptor, source).revisionScopeSha256());
+            } catch (IllegalArgumentException unsupportedRoute) {
+                return Optional.empty();
+            }
+        }
+        // The exact source-plan cohort is determined from the previously published protected wire.
+        try {
+            IndependentUnionInputs.branchPlans(logical.normalizedPlan(), scopes.keySet());
+        } catch (IllegalArgumentException unsupported) {
+            return Optional.empty();
+        }
+        var vector = DatasetPhysicalSourceVector.from(version, logical, members, scopes,
+                org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec.sha256(
+                        version.intent().orElseThrow().authorizationScope()));
+        var header = lifecycle.physicalManifests().forSourceVector(vector).find(
+                version.definition().key(), version.intent().orElseThrow(), clock.instant());
+        return Optional.of(new DatasetPhysicalRead(DatasetPhysicalRead.CONTRACT_VERSION,
+                header.map(DatasetPhysicalManifest.Header::planSha256).orElse(null),
+                PhysicalLocatorPagePlan.MAX_PAGE_ROWS));
     }
 
     private static ObjectLocation route(CatalogDescriptor descriptor, TrainingDatasetLifecycleStore.Source source) {

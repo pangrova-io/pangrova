@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.http.endpoint;
 
+import org.pangrova.common.client.dataset.DatasetPhysicalRead;
 import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
 import com.fasterxml.jackson.databind.JsonNode;
 import jakarta.ws.rs.Consumes;
@@ -74,7 +75,18 @@ public final class TrainingDatasetsResource {
             Map<String, Long> splitRowCounts, String orderVersion, Integer epoch, long retentionUntilEpochMs,
             String jobId, String readStrategy, String readCapability,
             List<TrainingDatasetStatementService.SourceVersion> sourceVersions,
-            @JsonInclude(JsonInclude.Include.NON_NULL) TrainingDatasetLifecycleStore.PublishedArrowSchema arrowSchema) {
+            @JsonInclude(JsonInclude.Include.NON_NULL) TrainingDatasetLifecycleStore.PublishedArrowSchema arrowSchema,
+            @JsonInclude(JsonInclude.Include.NON_NULL) DatasetPhysicalRead physicalRead) {
+        public VersionMetadata(String catalog, String schema, String name, long version, String state,
+                String generation, String manifestSha256, String schemaSha256, List<String> columns,
+                Map<String, Long> splitRowCounts, String orderVersion, Integer epoch, long retentionUntilEpochMs,
+                String jobId, String readStrategy, String readCapability,
+                List<TrainingDatasetStatementService.SourceVersion> sourceVersions,
+                TrainingDatasetLifecycleStore.PublishedArrowSchema arrowSchema) {
+            this(catalog, schema, name, version, state, generation, manifestSha256, schemaSha256, columns,
+                    splitRowCounts, orderVersion, epoch, retentionUntilEpochMs, jobId, readStrategy, readCapability,
+                    sourceVersions, arrowSchema, null);
+        }
         public VersionMetadata {
             columns = List.copyOf(columns);
             splitRowCounts = splitRowCounts == null ? null : Map.copyOf(splitRowCounts);
@@ -95,7 +107,9 @@ public final class TrainingDatasetsResource {
         var dataset = key(session, catalog, schema, name, version);
         var result = includeArrowSchema ? reads.describeEmptyResult(dataset, session)
                 : reads.describeVersion(dataset, session);
-        return noStore(Response.ok(metadata(result))).build();
+        var physical = includeArrowSchema ? Optional.<DatasetPhysicalRead>empty()
+                : reads.describePhysicalRead(dataset, session, result);
+        return noStore(Response.ok(metadata(result, physical.orElse(null)))).build();
     }
 
     /** Discovers one bounded immutable range without issuing a Worker task or read lease. */
@@ -188,14 +202,32 @@ public final class TrainingDatasetsResource {
             @PathParam("name") String name, @PathParam("version") long version, JsonNode request,
             @Context ContainerRequestContext context, @Suspended AsyncResponse response) {
         requirePhysicalQualification();
+        physicalMembers(catalog, schema, name, version, request, context, response, false);
+    }
+
+    /** Explicit bounded public preparation/discovery, guarded by the actual release policy. */
+    @POST
+    @Path("/{catalog}/{schema}/{name}/versions/{version}/physical-members")
+    public void discoverPublicPhysicalMembers(@PathParam("catalog") String catalog, @PathParam("schema") String schema,
+            @PathParam("name") String name, @PathParam("version") long version, JsonNode request,
+            @Context ContainerRequestContext context, @Suspended AsyncResponse response) {
+        physicalMembers(catalog, schema, name, version, request, context, response, true);
+    }
+
+    private void physicalMembers(String catalog, String schema, String name, long version, JsonNode request,
+            ContainerRequestContext context, AsyncResponse response, boolean publicSupply) {
         var scope = parsePhysicalMembers(request);
         var session = session(context);
-        reads.discoverPhysicalMembers(key(session, catalog, schema, name, version), scope.manifestSha256(),
-                scope.after(), scope.limit(), session).whenComplete((result, failure) -> {
-                    if (failure == null) response.resume(noStore(Response.ok(result)).build());
-                    else response.resume(failure instanceof CompletionException && failure.getCause() != null
-                            ? failure.getCause() : failure);
-                });
+        var key = key(session, catalog, schema, name, version);
+        var stage = publicSupply
+                ? reads.discoverPublicPhysicalMembers(
+                        key, scope.manifestSha256(), scope.after(), scope.limit(), session)
+                : reads.discoverPhysicalMembers(key, scope.manifestSha256(), scope.after(), scope.limit(), session);
+        stage.whenComplete((result, failure) -> {
+            if (failure == null) response.resume(noStore(Response.ok(result)).build());
+            else response.resume(failure instanceof CompletionException && failure.getCause() != null
+                    ? failure.getCause() : failure);
+        });
     }
 
     record PhysicalMembersRequest(String manifestSha256, Optional<DatasetPhysicalSplitPlan.MetadataCursor> after,
@@ -233,20 +265,38 @@ public final class TrainingDatasetsResource {
             @PathParam("name") String name, @PathParam("version") long version, JsonNode request,
             @Context ContainerRequestContext context, @Suspended AsyncResponse response) {
         requirePhysicalQualification();
+        physicalPage(catalog, schema, name, version, request, context, response, false);
+    }
+
+    /** Public source-occurrence page: ordinary auth and current exact release policy both apply. */
+    @POST
+    @Path("/{catalog}/{schema}/{name}/versions/{version}/physical-page")
+    public void openPublicPhysicalPage(@PathParam("catalog") String catalog, @PathParam("schema") String schema,
+            @PathParam("name") String name, @PathParam("version") long version, JsonNode request,
+            @Context ContainerRequestContext context, @Suspended AsyncResponse response) {
+        physicalPage(catalog, schema, name, version, request, context, response, true);
+    }
+
+    private void physicalPage(String catalog, String schema, String name, long version, JsonNode request,
+            ContainerRequestContext context, AsyncResponse response, boolean publicSupply) {
         var scope = parsePhysical(request, true);
         var session = session(context);
-        reads.openPhysicalPage(key(session, catalog, schema, name, version), scope.manifestSha256(),
-                scope.checkpoint().orElseThrow(), scope.maxRows(), scope.columns(), session)
-                .whenComplete((result, failure) -> {
-                    if (failure == null) {
-                        if (!response.resume(noStore(Response.ok(result)).build())) {
-                            reads.close(session.tenantId(), result.read().readId(), session.userIdentity().principal());
-                        }
-                    } else {
-                        response.resume(failure instanceof CompletionException && failure.getCause() != null
-                                ? failure.getCause() : failure);
-                    }
-                });
+        var key = key(session, catalog, schema, name, version);
+        var stage = publicSupply
+                ? reads.openPublicPhysicalPage(key, scope.manifestSha256(), scope.checkpoint().orElseThrow(),
+                        scope.maxRows(), scope.columns(), session)
+                : reads.openPhysicalPage(key, scope.manifestSha256(), scope.checkpoint().orElseThrow(),
+                        scope.maxRows(), scope.columns(), session);
+        stage.whenComplete((result, failure) -> {
+            if (failure == null) {
+                if (!response.resume(noStore(Response.ok(result)).build())) {
+                    reads.close(session.tenantId(), result.read().readId(), session.userIdentity().principal());
+                }
+            } else {
+                response.resume(failure instanceof CompletionException && failure.getCause() != null
+                        ? failure.getCause() : failure);
+            }
+        });
     }
 
     private void requirePhysicalQualification() {
@@ -382,6 +432,11 @@ public final class TrainingDatasetsResource {
     }
 
     static VersionMetadata metadata(TrainingDatasetStatementService.VersionDescription description) {
+        return metadata(description, null);
+    }
+
+    static VersionMetadata metadata(TrainingDatasetStatementService.VersionDescription description,
+            DatasetPhysicalRead physicalRead) {
         var version = description.version();
         var def = version.definition();
         var id = def.key().id();
@@ -395,7 +450,7 @@ public final class TrainingDatasetsResource {
                 reference ? null : TrainingDatasetLifecycleStore.ORDER_VERSION, reference ? null : 0,
                 def.retentionUntil().toEpochMilli(), job == null ? null : job.jobId(),
                 def.strategy().name(), reference ? "SNAPSHOT_SQL" : "MATERIALIZED_RANGE",
-                description.sourceVersions(), description.arrowSchema().orElse(null));
+                description.sourceVersions(), description.arrowSchema().orElse(null), physicalRead);
     }
 
     private static Response.ResponseBuilder noStore(Response.ResponseBuilder builder) {

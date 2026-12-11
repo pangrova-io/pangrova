@@ -427,6 +427,27 @@ class DatasetMetadataClientTest {
         }
     }
 
+    @Test
+    void optionalPublicPhysicalReadPreservesTheOriginalSnapshotCapability() throws Exception {
+        var body = snapshot("PUBLISHED");
+        body.put("sourceVersions", List.of(
+                Map.of("sourceId", "lake.raw.a", "format", "PAIMON", "snapshot", "4"),
+                Map.of("sourceId", "media.raw.b", "format", "LANCE", "snapshot", "7")));
+        var physical = new java.util.HashMap<String, Object>();
+        physical.put("contractVersion", "source-occurrence-locator-v1");
+        physical.put("planSha256", null);
+        physical.put("maxPageRows", 64);
+        body.put("physicalRead", physical);
+        var status = DatasetMetadataWire.version(
+                org.pangrova.common.json.JsonMapperFactory.shared().writeValueAsBytes(body), ID);
+        assertThat(status.readCapability()).isEqualTo(DatasetReadCapability.SNAPSHOT_SQL);
+        assertThat(status.physicalRead().planSha256()).isNull();
+        physical.put("planSha256", DIGEST);
+        var sealed = DatasetMetadataWire.version(
+                org.pangrova.common.json.JsonMapperFactory.shared().writeValueAsBytes(body), ID);
+        assertThat(sealed.physicalRead().planSha256()).isEqualTo(DIGEST);
+    }
+
     private static Map<String, Object> snapshot(String state) {
         var body = common(state);
         body.put("readStrategy", "SNAPSHOT");
