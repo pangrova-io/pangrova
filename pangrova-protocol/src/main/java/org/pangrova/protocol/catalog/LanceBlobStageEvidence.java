@@ -236,17 +236,50 @@ public final class LanceBlobStageEvidence {
         }
         var id = expected.transaction();
         var uuid = ByteBuffer.allocate(16).putLong(id.getMostSignificantBits()).putLong(id.getLeastSignificantBits());
+        // Each binding is reported by name: one operator is rejected because Native published a different
+        // transaction than the Coordinator issued, and a shared message cannot distinguish that from a
+        // truncated inventory, which are opposite operator responses.
         if (!report.getPublicationIntentSha256().equals(ByteString.copyFrom(
-                    HexFormat.of().parseHex(reservation.fingerprint())))
-                || !report.getTransactionUuid().equals(ByteString.copyFrom(uuid.array()))
-                || report.getTimestampNanos() != expected.timestampNanos()
-                || report.getVersion() != Math.addExact(reservation.base().version(), 1)
-                || report.getRows() <= reservation.base().rows() || report.getRows() > MAX_ROWS
-                || !qualifiedField(report)
-                || report.getInventorySha256().size() != 32 || report.getSemanticSchemaSha256().size() != 32
-                || !report.getPhysicalSchemaSha256().equals(ByteString.copyFrom(reservation.base().schemaSha256()))
-                || report.getMembersCount() < 3 || report.getMembersCount() > MAX_MEMBERS) {
-            throw new IllegalArgumentException("Native managed Blob inventory differs from its original write");
+                HexFormat.of().parseHex(reservation.fingerprint())))) {
+            throw new IllegalArgumentException(
+                    "Native managed Blob inventory intent differs from its original CREATE intent");
+        }
+        if (!report.getTransactionUuid().equals(ByteString.copyFrom(uuid.array()))) {
+            throw new IllegalArgumentException(
+                    "Native managed Blob inventory transaction differs from its original CREATE transaction");
+        }
+        if (report.getTimestampNanos() != expected.timestampNanos()) {
+            throw new IllegalArgumentException(
+                    "Native managed Blob inventory timestamp differs from its original CREATE timestamp");
+        }
+        if (report.getVersion() != Math.addExact(reservation.base().version(), 1)) {
+            throw new IllegalArgumentException(
+                    "Native managed Blob inventory version is not the successor of its original CREATE base");
+        }
+        if (report.getRows() <= reservation.base().rows()) {
+            throw new IllegalArgumentException(
+                    "Native managed Blob inventory rows did not grow over its original CREATE base rows");
+        }
+        if (report.getRows() > MAX_ROWS) {
+            throw new IllegalArgumentException("Native managed Blob inventory rows exceed the bounded domain");
+        }
+        if (!qualifiedField(report)) {
+            throw new IllegalArgumentException(
+                    "Native managed Blob inventory Blob field binding differs from its original CREATE grant");
+        }
+        if (report.getInventorySha256().size() != 32 || report.getSemanticSchemaSha256().size() != 32) {
+            throw new IllegalArgumentException("Native managed Blob inventory carries an unsealed digest");
+        }
+        if (!report.getPhysicalSchemaSha256().equals(ByteString.copyFrom(reservation.base().schemaSha256()))) {
+            throw new IllegalArgumentException(
+                    "Native managed Blob inventory physical schema differs from its original CREATE schema");
+        }
+        if (report.getMembersCount() < 3) {
+            throw new IllegalArgumentException(
+                    "Native managed Blob inventory members are fewer than its original CREATE requires");
+        }
+        if (report.getMembersCount() > MAX_MEMBERS) {
+            throw new IllegalArgumentException("Native managed Blob inventory members exceed the bounded domain");
         }
         return verifyMembers(reservation, expected, report);
     }
