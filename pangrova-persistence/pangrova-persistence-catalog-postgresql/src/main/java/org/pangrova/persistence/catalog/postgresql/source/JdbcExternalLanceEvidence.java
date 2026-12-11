@@ -5,6 +5,8 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.HexFormat;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.security.DigestInputStream;
@@ -127,7 +129,7 @@ public final class JdbcExternalLanceEvidence {
         // Both independent complete body observations consume the same explicit total I/O grant.
         long observationLimit = intent.byteBudget() / 2;
         if (observationLimit == 0) throw new IllegalArgumentException("External observation exceeds its total budget");
-        requireOriginalRoute(intent);
+        var replay = requireOriginalRoute(intent, owner.isPresent());
         var loader = JdbcExternalLanceEvidence.class.getClassLoader();
         ExternalLanceObservation observation;
         try (var provider = ObjectStoreProviders.open(StorageType.S3, loader)) {
@@ -135,35 +137,33 @@ public final class JdbcExternalLanceEvidence {
             if (!source.supportsExactVersionReads()) {
                 throw new IllegalStateException("External observation requires exact provider version reads");
             }
-            observation = observe(intent, source, observer, observationLimit, requireCurrent);
+            observation = observe(intent, source, observer, observationLimit, requireCurrent, replay);
         }
         requireCurrent.run();
         // Independent exact provider readback and original current deployment/registration CAS.
         long consumed = observation.objects().stream().mapToLong(Receipt::bytes).reduce(0L, Math::addExact);
         long remaining = Math.subtractExact(intent.byteBudget(), consumed);
+        if (replay.isPresent()) {
+            return replayRegistration(intent, observation, replay.orElseThrow(), remaining, requireCurrent, owner);
+        }
         enroll(observation, intent.location(), remaining, true, requireCurrent, owner);
         return observation.registration();
     }
 
     private ExternalLanceObservation observe(ObservationIntent intent, ObjectStoreAccessor source,
-            ManifestObserver observer, long observationLimit, Runnable requireCurrent) throws IOException {
+            ManifestObserver observer, long observationLimit, Runnable requireCurrent, Optional<OriginalReplay> replay)
+            throws IOException {
         var location = intent.location();
-        String modern = LanceExternalManifestCodec.manifestPath(intent.version(), true);
-        String legacy = LanceExternalManifestCodec.manifestPath(intent.version(), false);
-        requireCurrent.run();
-        var modernReceipt = observeIfPresent(source, location, modern);
-        requireCurrent.run();
-        var legacyReceipt = observeIfPresent(source, location, legacy);
-        if (modernReceipt.isPresent() == legacyReceipt.isPresent()) {
-            throw new IllegalStateException("External selected manifest is absent or has ambiguous version paths");
-        }
-        String manifestPath = modernReceipt.isPresent() ? modern : legacy;
-        var manifest = modernReceipt.or(() -> legacyReceipt).orElseThrow();
+        var selected = replay.map(original -> original.manifest(intent))
+                .orElseGet(() -> selectNewManifest(intent, source, requireCurrent));
+        String manifestPath = selected.path();
+        var manifest = selected.revision();
         if (manifest.sizeBytes() <= 0 || manifest.sizeBytes() > LanceExternalManifestCodec.MAX_MANIFEST_BYTES
                 || manifest.sizeBytes() > observationLimit) {
             throw new IllegalArgumentException("External selected manifest exceeds its original budget");
         }
         requireCurrent.run();
+        if (replay.isPresent()) source.statRevision(location, manifest);
         byte[] bytes = new byte[Math.toIntExact(manifest.sizeBytes())];
         try (var input = source.openRevisionRange(location, manifest, 0, manifest.sizeBytes())) {
             int offset = 0;
@@ -190,7 +190,8 @@ public final class JdbcExternalLanceEvidence {
                 receipts.add(receipt(intent, path, manifest, Sha256Digests.sha256Hex(bytes)));
                 continue;
             }
-            var revision = source.headExactVersion(location, path);
+            var revision = replay.map(original -> original.revision(intent, path))
+                    .orElseGet(() -> source.headExactVersion(location, path));
             if (revision.sizeBytes() > remaining) {
                 throw new IllegalArgumentException("External dependency inventory exceeds its original budget");
             }
@@ -204,8 +205,72 @@ public final class JdbcExternalLanceEvidence {
                 receipts);
     }
 
-    private void requireOriginalRoute(ObservationIntent intent) {
-        transaction(c -> {
+    private record SelectedManifest(String path, ExactObjectRevision revision) {}
+
+    private static SelectedManifest selectNewManifest(ObservationIntent intent, ObjectStoreAccessor source,
+            Runnable requireCurrent) {
+        var location = intent.location();
+        String modern = LanceExternalManifestCodec.manifestPath(intent.version(), true);
+        String legacy = LanceExternalManifestCodec.manifestPath(intent.version(), false);
+        requireCurrent.run();
+        var modernReceipt = observeIfPresent(source, location, modern);
+        requireCurrent.run();
+        var legacyReceipt = observeIfPresent(source, location, legacy);
+        if (modernReceipt.isPresent() == legacyReceipt.isPresent()) {
+            throw new IllegalStateException("External selected manifest is absent or has ambiguous version paths");
+        }
+        return new SelectedManifest(modernReceipt.isPresent() ? modern : legacy,
+                modernReceipt.or(() -> legacyReceipt).orElseThrow());
+    }
+
+    private record OriginalReplay(Reference reference, ExternalLanceObservation observation,
+            Map<String, Receipt> members) {
+        static OriginalReplay from(Reference reference, ExternalLanceObservation observation) {
+            var members = new HashMap<String, Receipt>();
+            observation.objects().forEach(member -> members.put(member.uri(), member));
+            return new OriginalReplay(reference, observation, Map.copyOf(members));
+        }
+
+        SelectedManifest manifest(ObservationIntent intent) {
+            var path = observation.manifestUri().substring(intent.datasetUri().length() + 1);
+            return new SelectedManifest(path, revision(intent, path));
+        }
+
+        ExactObjectRevision revision(ObservationIntent intent, String path) {
+            var member = members.get(intent.datasetUri() + "/" + path);
+            if (member == null || !Sha256Digests.equalSha256(member.namespaceId(),
+                    intent.location().revisionScopeSha256())) {
+                throw new IllegalStateException("External Lance replay differs from its original immutable members");
+            }
+            return intent.location().exactRevision(path, member.version(), member.bytes());
+        }
+
+        void requireSame(ExternalLanceObservation actual) {
+            if (!observation.registration().sameRegistration(actual.registration())
+                    || !observation.manifestUri().equals(actual.manifestUri())
+                    || !observation.objects().equals(actual.objects())) {
+                throw new IllegalStateException("External Lance replay differs from the original observed evidence");
+            }
+        }
+    }
+
+    private ExternalSourceRegistration replayRegistration(ObservationIntent intent, ExternalLanceObservation observed,
+            OriginalReplay original, long remaining, Runnable requireCurrent, Optional<OriginalRegistrationOwner> owner)
+            throws IOException {
+        original.requireSame(observed);
+        verifyObjects(observed, intent.location(), remaining, requireCurrent);
+        requireCurrent.run();
+        return transaction(c -> {
+            requireFinalOwner(c, owner, requireCurrent);
+            requireActive(c, original.observation());
+            original.requireSame(requireStored(c, original.reference()));
+            requireFinalOwner(c, owner, requireCurrent);
+            return original.observation().registration();
+        });
+    }
+
+    private Optional<OriginalReplay> requireOriginalRoute(ObservationIntent intent, boolean fencedReplay) {
+        return transaction(c -> {
             JdbcCatalogWriteGuard.requireCatalog(c, intent.key().tenant(), deployment);
             if (!"lance".equals(JdbcCatalogWriteGuard.currentDeclaration(c, deployment).provider())
                     || !Sha256Digests.equalSha256(
@@ -213,8 +278,48 @@ public final class JdbcExternalLanceEvidence {
                             intent.location().revisionScopeSha256())) {
                 throw new SecurityException("External observation differs from its original current catalog route");
             }
-            return null;
+            if (!fencedReplay) return Optional.empty();
+            var active = external.load(c, intent.key());
+            if (active.isEmpty()) return Optional.empty();
+            return Optional.of(requireReplay(c, intent, active.orElseThrow()));
         });
+    }
+
+    private OriginalReplay requireReplay(Connection connection, ObservationIntent intent,
+            ExternalSourceRegistration registration) throws SQLException {
+        if (!registration.registrationId().equals(intent.registrationId())
+                || !registration.datasetUri().equals(intent.datasetUri()) || registration.version() != intent.version()
+                || registration.originRevision() != deployment.revision()) {
+            throw new IllegalStateException("External Lance replay requires its original active registration");
+        }
+        // Same lock order as V161 retirement; a previously unobserved registration is not promoted on replay.
+        external.requireActiveRegistration(connection, registration);
+        var reference = originalReference(connection, registration);
+        var evidence = requireStored(connection, reference);
+        if (!registration.sameRegistration(evidence.registration())
+                || !Sha256Digests.equalSha256(evidence.objects().get(0).namespaceId(),
+                        intent.location().revisionScopeSha256())) {
+            throw new IllegalStateException("External Lance replay differs from the active registration evidence");
+        }
+        return OriginalReplay.from(reference, evidence);
+    }
+
+    private Reference originalReference(Connection connection, ExternalSourceRegistration registration)
+            throws SQLException {
+        try (var query = connection.prepareStatement("SELECT evidence_sha256 FROM external_lance_registration_evidence "
+                + "WHERE catalog_name=? AND catalog_incarnation=? AND tenant_id=? AND registration_id=? FOR SHARE")) {
+            query.setString(1, deployment.catalog());
+            query.setString(2, deployment.incarnation());
+            query.setString(3, registration.key().tenant());
+            query.setString(4, registration.registrationId());
+            try (var result = query.executeQuery()) {
+                if (!result.next()) {
+                    throw new IllegalStateException("Original external Lance observation is unavailable");
+                }
+                return new Reference(deployment, registration.key().tenant(), registration.registrationId(),
+                        result.getString(1));
+            }
+        }
     }
 
     private static Optional<ExactObjectRevision> observeIfPresent(ObjectStoreAccessor source, ObjectLocation location,
