@@ -24,6 +24,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Function;
 import java.util.function.LongSupplier;
 
 /** Builds one bounded original Worker admission through the shared placement service. */
@@ -67,9 +68,10 @@ public final class WorkerCompactionAdmissionSelector implements WorkerCompaction
         var attempt = work.attempt().attemptId();
         var excluded = priorRejections(attempt);
         try {
+            var candidates = grants.forPlacement(security, work);
             var selected = workers.selectMatching(security.getTenantId(),
                     worker -> !excluded.contains(worker.workerExecutionIdentity())
-                            && grants.grant(worker, security, work).isPresent());
+                            && candidates.apply(worker).isPresent());
             // Recheck the original exact deployment/resource policy after the actual placement.
             var grant = grants.grant(selected, security, work);
             if (grant.isEmpty()) return Optional.empty();
@@ -133,5 +135,11 @@ public final class WorkerCompactionAdmissionSelector implements WorkerCompaction
     @FunctionalInterface
     public interface QualifiedGrantPolicy {
         Optional<StageResourceGrant> grant(WorkerInfo worker, SecurityContext security, CompactionStageCodec.Work work);
+
+        /** One candidate scan only. The selected Worker is always qualified again through grant. */
+        default Function<WorkerInfo, Optional<StageResourceGrant>> forPlacement(
+                SecurityContext security, CompactionStageCodec.Work work) {
+            return worker -> grant(worker, security, work);
+        }
     }
 }

@@ -89,28 +89,17 @@ public final class IcebergCompactionCatalogs {
     /** Refine the existing finite grant for a format-recognized sorted group only. */
     public WorkerCompactionAdmissionSelector.QualifiedGrantPolicy grants(
             WorkerCompactionAdmissionSelector.QualifiedGrantPolicy original) {
-        return (worker, security, work) -> {
-            var existing = original.grant(worker, security, work);
-            if (existing.isEmpty() || !ConnectorFormat.ICEBERG.connectorId().equals(
-                    work.catalog().getConnectorProvider())) {
-                return existing;
-            }
+        return new IcebergPlacementGrants(original, (security, work) -> {
             var tenant = security.getTenantId();
-            if (!admits(work.catalog(), tenant) || worker.workerExecutionIdentity() == null) return Optional.empty();
+            if (!admits(work.catalog(), tenant)) return IcebergPlacementGrants.Group.unavailable();
             var fixed = current(work.catalog(), tenant);
             var service = plugins.acquireService(fixed.declaration().provider(), IcebergCompactionPlanningFormat.class);
-            if (service.isEmpty()) return Optional.empty();
+            if (service.isEmpty()) return IcebergPlacementGrants.Group.unavailable();
             try (var owner = service.orElseThrow()) {
                 var kind = owner.call(format -> format.groupKind(work.attempt().group()));
-                if (kind == IcebergCompactionPlanningFormat.GroupKind.ORDINARY) {
-                    return existing.filter(grant -> !grant.hasCompactionNativeSort());
-                }
-                if (kind != IcebergCompactionPlanningFormat.GroupKind.NATIVE_SORT) return Optional.empty();
-                var peer = new IcebergCompactionQualification.Peer(worker.workerId(), worker.workerExecutionIdentity());
-                return sortedGrant(existing.orElseThrow(), fixed.qualification().nativeSort().get(peer),
-                        worker.availableMemoryBytes());
+                return new IcebergPlacementGrants.Group(kind, fixed.qualification().nativeSort());
             }
-        };
+        });
     }
 
     static Optional<StageResourceGrant> sortedGrant(StageResourceGrant existing,
