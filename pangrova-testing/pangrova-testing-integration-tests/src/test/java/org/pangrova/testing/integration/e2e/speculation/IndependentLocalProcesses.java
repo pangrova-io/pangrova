@@ -9,6 +9,7 @@ import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec;
 import org.pangrova.common.client.query.QueryStatusResponse;
 import org.pangrova.common.client.enums.ResultProtocol;
+import org.pangrova.config.constants.ConnectorOptions;
 import org.pangrova.config.enums.ShuffleMode;
 import org.pangrova.protocol.rest.worker.WorkerRegistrationRequest;
 import org.pangrova.protocol.rest.worker.WorkerControlResponse;
@@ -40,6 +41,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
@@ -377,7 +379,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
             main = fixture.getName();
         }
         coordinator = launch("coordinator", classpath, main,
-                coordinatorYaml(cdcKafkaBootstrap != null || indexing ? "COMBINED" : "QUERY"),
+                artifacts.coordinatorPlugins(), coordinatorYaml(cdcKafkaBootstrap != null || indexing ? "COMBINED" : "QUERY"),
                 "-Xms128m", "-Xmx512m",
                 "-XX:MaxDirectMemorySize=128m",
                 "-Dpangrova.index.basePath=" + (artifactRoot == null
@@ -436,7 +438,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
     void startMaintenanceOnly() throws Exception {
         coordinator = launch("maintenance", artifacts.coordinatorClasspath(),
                 "org.pangrova.server.coordinator.bootstrap.PangrovaCoordinatorMain",
-                coordinatorYaml("MAINTENANCE"), "-Xms128m", "-Xmx512m", "-XX:MaxDirectMemorySize=128m");
+                artifacts.coordinatorPlugins(), coordinatorYaml("MAINTENANCE"), "-Xms128m", "-Xmx512m", "-XX:MaxDirectMemorySize=128m");
         Awaitility.await("standalone maintenance CDC leader").atMost(STARTUP_TIMEOUT).until(() -> {
             requireAlive(coordinator);
             String log = Files.readString(coordinator.log());
@@ -478,7 +480,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
             mainClass = fixture.getName();
         }
         OwnedProcess process = launch(id, classpath, mainClass,
-                workerYaml(id, spill, shuffleSpill), "-Xms128m", "-Xmx384m",
+                artifacts.workerPlugins(), workerYaml(id, spill, shuffleSpill), "-Xms128m", "-Xmx384m",
                 "-XX:MaxDirectMemorySize=128m", "-Dio.netty.maxDirectMemory=0");
         workers.put(id, process);
         RegisteredWorker accepted = awaitRegistration(id, after, process);
@@ -832,11 +834,17 @@ final class IndependentLocalProcesses implements AutoCloseable {
         }
     }
 
-    private OwnedProcess launch(String name, String classpath, String mainClass, String yaml, String... jvmArgs)
-            throws IOException {
+    static String roleConfiguration(String yaml, Optional<Path> plugins) throws IOException {
+        if (plugins.isEmpty()) return yaml;
+        return yaml + (yaml.endsWith("\n") ? "" : "\n") + ConnectorOptions.PLUGIN_DIRECTORY.key() + ": "
+                + JsonMapperFactory.shared().writeValueAsString(plugins.orElseThrow().toString()) + "\n";
+    }
+
+    private OwnedProcess launch(String name, String classpath, String mainClass, Optional<Path> plugins,
+                                String yaml, String... jvmArgs) throws IOException {
         Path config = privateFile(name, ".yml");
         Path log = privateFile(name, ".log");
-        Files.writeString(config, yaml, StandardCharsets.UTF_8);
+        Files.writeString(config, roleConfiguration(yaml, plugins), StandardCharsets.UTF_8);
         List<String> command = new ArrayList<>();
         command.add(javaExecutable.toString());
         command.addAll(Arrays.asList(jvmArgs));

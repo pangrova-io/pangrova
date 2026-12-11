@@ -89,6 +89,24 @@ consumer re-verifies the frozen JAR manifest, the ordered role classpaths and
 that every staged JNI entry matches the Release library byte for byte, so a
 stale stage fails instead of testing old code.
 
+To exercise the explicit private connector candidate instead of the bundled
+local roles, use a separate empty stage directory:
+
+```bash
+mkdir -p /tmp/pangrova-isolated-runtime
+.pangrova/scripts/stage-local-runtime.sh pangrova-worker-native/build \
+  /tmp/pangrova-isolated-runtime --isolated-connector-candidate
+```
+
+In addition to the three printed properties, set
+`-Dpangrova.e2e.local.isolated-connector-candidate=true`. The original stager
+qualifies the official independent Iceberg, Paimon and Lance module closures;
+the frozen manifest covers their role-local plugin JARs and the Standalone
+inventory. Independent Coordinator and Worker JVMs select their own verified
+plugin roots in their existing process configuration. This is an explicit
+local test candidate, not production qualification or image provenance; all
+existing capability and runtime checks still apply.
+
 ## 5. Reference checks and performance
 
 The current operator-fuzzer script generates DuckDB reference results; that

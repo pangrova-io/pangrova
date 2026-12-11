@@ -1,20 +1,33 @@
 #!/usr/bin/env bash
-# Usage: stage-local-runtime.sh <Release-native-build-dir> <empty-stage-dir> [--skip-maven]
+# Usage: stage-local-runtime.sh <Release-native-build-dir> <empty-stage-dir> [--skip-maven] [--isolated-connector-candidate]
 #
 # Freeze the packaged role classpaths, the classifier Native bundle and its SHA-256 manifest
-# from this workstation instead of from a production image. The layout and inventory order are
-# identical to stage-production-regression-native.sh so the independent-process E2E consumers
-# (LocalRuntimeArtifacts) verify local evidence with the same rules.
+# from this workstation instead of from a production image. The bundled layout and inventory
+# order are identical to stage-production-regression-native.sh. The explicit private candidate
+# additionally freezes each role's plugin closure. The independent-process E2E consumers
+# (LocalRuntimeArtifacts) verify the selected layout with the same release identity rules.
 set -euo pipefail
 export LC_ALL=C
 
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
-[[ $# -ge 2 && $# -le 3 ]] || die "Usage: $0 <Release-native-build-dir> <empty-stage-dir> [--skip-maven]"
+[[ $# -ge 2 && $# -le 4 ]] || die "Usage: $0 <Release-native-build-dir> <empty-stage-dir> [--skip-maven] [--isolated-connector-candidate]"
 resolve() { [[ -d "$1" ]] && (cd "$1" && pwd) || { printf 'ERROR: Missing directory: %s\n' "$1" >&2; return 1; }; }
 build_dir="$(resolve "${1%/}")"
 stage="$(resolve "${2%/}")"
-skip_maven="${3:-}"
-[[ "$skip_maven" == "" || "$skip_maven" == --skip-maven ]] || die "Unknown argument: $skip_maven"
+shift 2
+skip_maven=""
+isolated_candidate=false
+for option in "$@"; do
+    case "$option" in
+        --skip-maven)
+            [[ "$skip_maven" == "" ]] || die "Duplicate argument: $option"
+            skip_maven=--skip-maven ;;
+        --isolated-connector-candidate)
+            [[ "$isolated_candidate" == false ]] || die "Duplicate argument: $option"
+            isolated_candidate=true ;;
+        *) die "Unknown argument: $option" ;;
+    esac
+done
 
 case "$(uname -s)" in
     Darwin) resource_os=osx; library_suffix=dylib ;;
@@ -60,7 +73,12 @@ if [[ "$skip_maven" != --skip-maven ]]; then
 fi
 
 mkdir -p "$stage/lib" "$stage/cli" "$stage/shuffle"
-python3 deploy/docker/stage-role-classpaths.py . "$stage/lib"
+if [[ "$isolated_candidate" == true ]]; then
+    python3 deploy/docker/stage-role-classpaths.py . "$stage/lib" \
+        --install-isolated-iceberg --install-isolated-lance --install-isolated-paimon
+else
+    python3 deploy/docker/stage-role-classpaths.py . "$stage/lib"
+fi
 cli_exec=("$root"/pangrova-client/pangrova-client-cli/target/pangrova-client-cli-*-exec.jar)
 shuffle_exec=("$root"/pangrova-shuffle/pangrova-shuffle-service/target/pangrova-shuffle-service-*-exec.jar)
 [[ ${#cli_exec[@]} -eq 1 && ${#shuffle_exec[@]} -eq 1 ]] || die "Missing the CLI or Shuffle executable"
@@ -84,12 +102,13 @@ PY
 [[ "$native_sha" == "$expected_sha" ]] \
     || die "Staged classifier JNI differs from the Release Native library"
 
-python3 - "$stage" <<'PY'
+python3 - "$stage" "$isolated_candidate" <<'PY'
 import hashlib
 import sys
 from pathlib import Path
 
 stage = Path(sys.argv[1]).resolve()
+isolated_candidate = sys.argv[2] == "true"
 inventory = []
 
 
@@ -106,7 +125,8 @@ if len(cli) != 1:
     raise SystemExit("Stage must contain exactly one CLI executable")
 inventory.extend(cli)
 inventory.extend(frozen(stage / "lib"))
-for role in ("coordinator", "worker"):
+roles = ("coordinator", "worker", "standalone") if isolated_candidate else ("coordinator", "worker")
+for role in roles:
     role_dir = stage / "lib" / role
     jars = frozen(role_dir)
     listed = [role_dir / name for name in (role_dir / "classpath.list").read_text().split()]
@@ -114,6 +134,9 @@ for role in ("coordinator", "worker"):
         raise SystemExit(f"Role classpath differs from its inventory: {role}")
     inventory.append(role_dir / "classpath.list")
     inventory.extend(jars)
+    if isolated_candidate:
+        for plugin in sorted((role_dir / "plugins").iterdir()):
+            inventory.extend(frozen(plugin))
 inventory.extend(frozen(stage / "shuffle"))
 manifest = stage / "runtime.sha256"
 manifest.write_text("".join(f"{digest(path)}  {path.relative_to(stage)}\n" for path in inventory))
@@ -127,3 +150,7 @@ Run the independent-process suites with:
   -Dpangrova.e2e.local.native-lib="$native_library" \
   -Dpangrova.e2e.local.jar-manifest="$stage/runtime.sha256"
 EOF
+
+if [[ "$isolated_candidate" == true ]]; then
+    printf 'And add the explicit private-role candidate property:\n  -Dpangrova.e2e.local.isolated-connector-candidate=true\n'
+fi
