@@ -5,6 +5,8 @@
 #include <unordered_set>
 #include <utility>
 
+#include <arrow/type.h>
+
 #include "engine/columnar/CanonicalOrderedBatch.h"
 #include "engine/columnar/ColumnarImportLayout.h"
 #include "engine/memory/ColumnarMemoryPool.h"
