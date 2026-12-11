@@ -26,7 +26,7 @@ public class PaimonCdcPageSink extends AbstractPaimonPageSink implements Connect
 
     @Override
     public List<Column> targetKeyColumns() {
-        return targetKey;
+        return List.copyOf(targetKey);
     }
 
     private static List<Column> observeTargetKey(FileStoreTable table) {

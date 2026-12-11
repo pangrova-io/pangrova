@@ -27,9 +27,12 @@ import org.pangrova.protocol.catalog.PaimonStagedObject;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InvalidObjectException;
 import java.io.NotSerializableException;
+import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.io.OutputStream;
+import java.io.Serial;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -842,7 +845,18 @@ final class PaimonSharedObjectFileIO implements FileIO {
         }
     }
 
+    @Serial
     private void writeObject(ObjectOutputStream ignored) throws IOException {
         throw new NotSerializableException("Paimon metadata provider authority is process-owned");
+    }
+
+    @Serial
+    private void readObject(ObjectInputStream ignored) throws InvalidObjectException {
+        throw new InvalidObjectException("Paimon metadata I/O requires its original provider and live read authority");
+    }
+
+    @Serial
+    private void readObjectNoData() throws InvalidObjectException {
+        throw new InvalidObjectException("Paimon metadata I/O requires its original provider and live read authority");
     }
 }

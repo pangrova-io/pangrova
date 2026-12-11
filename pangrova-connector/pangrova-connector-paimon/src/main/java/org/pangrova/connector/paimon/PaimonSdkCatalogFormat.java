@@ -547,12 +547,6 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
 
     private PaimonRetainedFileScan retainedScan(PaimonAcceptedRequest accepted,
             Iterator<CatalogObjectMembership.Receipt> members, Map<String, String> resolvedCatalog,
-            Consumer<PaimonRetainedPublication> requireOwner) throws Exception {
-        return retainedScan(accepted, members, resolvedCatalog, requireOwner, () -> {});
-    }
-
-    private PaimonRetainedFileScan retainedScan(PaimonAcceptedRequest accepted,
-            Iterator<CatalogObjectMembership.Receipt> members, Map<String, String> resolvedCatalog,
             Consumer<PaimonRetainedPublication> requireOwner, Runnable checkpoint) throws Exception {
         checkpoint.run();
         var location = PaimonObjectStoreCatalog.retainedRoute(resolvedCatalog,
