@@ -374,12 +374,7 @@ class DatasetReadClientFlightTest {
     void qualifiedPhysicalMemberStreamsActualFlightIntoCallerDraftBeforeReturningCandidate() throws Exception {
         try (var fixture = new Fixture(3); var rest = fixture.client(false)) {
             fixture.physicalPages = true;
-            var selected = new DatasetVersionStatus(ID, DatasetVersionState.PUBLISHED, DatasetReadStrategy.SNAPSHOT,
-                    DatasetReadCapability.SNAPSHOT_SQL, DIGEST, DIGEST, COLUMNS, null, null, null,
-                    Instant.now().plusSeconds(60).toEpochMilli(), null, null,
-                    List.of(new SourceVersion("lake.raw.samples", "ICEBERG", "1"),
-                            new SourceVersion("media.raw.samples", "LANCE", "7")),
-                    new DatasetPhysicalRead(DatasetPhysicalRead.CONTRACT_VERSION, null, 64));
+            var selected = physicalStatus();
             var datasets = rest.trainingDatasets();
             var page = datasets.physicalMembers(selected, null, 8, TIMEOUT);
             assertThat(page.members()).hasSize(1);
@@ -414,6 +409,74 @@ class DatasetReadClientFlightTest {
             assertThat(fixture.closeCalls).hasValue(1);
             assertThat(start.confirmedPosition()).isEqualTo(-1);
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {3, 4})
+    void physicalDraftReopensTheExactCheckpointAndConfirmsExhaustionOnlyAtEof(int rows) throws Exception {
+        try (var fixture = new Fixture(rows); var rest = fixture.client(false)) {
+            fixture.physicalPages = true;
+            var selected = physicalStatus();
+            var datasets = rest.trainingDatasets();
+            var start = datasets.physicalMembers(selected, null, 8, TIMEOUT).members().get(0);
+            var draft = new PhysicalDraft();
+            var first = datasets.readPhysicalPage(selected, start, COLUMNS, 2, draft, TIMEOUT);
+            assertThat(first.rowCount()).isEqualTo(2);
+            assertThat(first.checkpoint().confirmedPosition()).isEqualTo(5);
+            assertThat(first.checkpoint().exhausted()).isFalse();
+            assertThat(fixture.active.get()).isNull();
+            assertThat(fixture.closeCalls).hasValue(1);
+
+            // The caller persists only after the draft and the successful close are confirmed.
+            var reopened = DatasetPhysicalCheckpoint.fromToken(first.checkpoint().token());
+            var second = datasets.readPhysicalPage(selected, reopened, COLUMNS, 2, draft, TIMEOUT);
+            assertThat(second.rowCount()).isEqualTo(rows - 2);
+            assertThat(second.checkpoint().confirmedPosition()).isEqualTo(Fixture.physicalPosition(rows - 1));
+            assertThat(second.checkpoint().exhausted()).isEqualTo(rows == 3);
+            assertThat(fixture.active.get()).isNull();
+            assertThat(fixture.closeCalls).hasValue(2);
+
+            if (rows == 4) {
+                var end = datasets.readPhysicalPage(selected, second.checkpoint(), COLUMNS, 2, draft, TIMEOUT);
+                assertThat(end.rowCount()).isZero();
+                assertThat(end.checkpoint().confirmedPosition()).isEqualTo(second.checkpoint().confirmedPosition());
+                assertThat(end.checkpoint().exhausted()).isTrue();
+                assertThat(fixture.openRequests.get(2).path("checkpointToken").asText())
+                        .isEqualTo(second.checkpoint().token());
+            }
+            assertThat(draft.ids).containsExactlyElementsOf(
+                    java.util.stream.LongStream.range(41, 41L + rows).boxed().toList());
+            assertThat(fixture.openRequests.get(1).path("checkpointToken").asText()).isEqualTo(reopened.token());
+            assertThat(fixture.active.get()).isNull();
+            assertThat(fixture.overlapCalls).hasValue(0);
+            assertThat(fixture.flightCalls).hasValue(rows - 1);
+            assertThat(fixture.statusCalls).hasValue(rows - 1);
+            assertThat(fixture.closeCalls).hasValue(rows - 1);
+        }
+    }
+
+    private static final class PhysicalDraft implements DatasetClient.PhysicalPageDraft {
+        private final List<Long> ids = new ArrayList<>();
+
+        @Override
+        public void schema(List<ColumnDescriptor> projection, ResultSchemaIdentity resultSchema) {
+            assertThat(projection.stream().map(ColumnDescriptor::name).toList()).isEqualTo(COLUMNS);
+            assertThat(resultSchema).isNotNull();
+        }
+
+        @Override
+        public void append(Object[] projectedRow) {
+            ids.add((Long) projectedRow[0]);
+        }
+    }
+
+    private static DatasetVersionStatus physicalStatus() {
+        return new DatasetVersionStatus(ID, DatasetVersionState.PUBLISHED, DatasetReadStrategy.SNAPSHOT,
+                DatasetReadCapability.SNAPSHOT_SQL, DIGEST, DIGEST, COLUMNS, null, null, null,
+                Instant.now().plusSeconds(60).toEpochMilli(), null, null,
+                List.of(new SourceVersion("lake.raw.samples", "ICEBERG", "1"),
+                        new SourceVersion("media.raw.samples", "LANCE", "7")),
+                new DatasetPhysicalRead(DatasetPhysicalRead.CONTRACT_VERSION, null, 64));
     }
 
     @Test
@@ -685,7 +748,8 @@ class DatasetReadClientFlightTest {
             }
             openRequests.add(body);
             openPaths.add(path);
-            var read = new Read(UUID.randomUUID().toString());
+            var slice = path.endsWith("/physical-page") ? physicalSlice(body) : null;
+            var read = new Read(UUID.randomUUID().toString(), slice);
             if (!active.compareAndSet(null, read)) {
                 overlapCalls.incrementAndGet();
                 send(exchange, 503, Map.of("error_code", "CAPACITY", "message", "Fixture read slot still owned"));
@@ -735,6 +799,22 @@ class DatasetReadClientFlightTest {
             }
             send(exchange, 200, reply);
         }
+
+        private PhysicalSlice physicalSlice(JsonNode body) {
+            var checkpoint = DatasetPhysicalCheckpoint.fromToken(body.path("checkpointToken").asText());
+            assertThat(checkpoint.planSha256()).isEqualTo(DIGEST);
+            assertThat(checkpoint.memberId()).isEqualTo("b".repeat(64));
+            assertThat(checkpoint.exhausted()).isFalse();
+            int offset = 0;
+            while (offset < rows && physicalPosition(offset) <= checkpoint.confirmedPosition()) offset++;
+            return new PhysicalSlice(offset, Math.min(rows - offset, body.path("maxRows").intValue()));
+        }
+
+        private static long physicalPosition(int row) {
+            return 2L + row * 3L;
+        }
+
+        private record PhysicalSlice(int offset, int count) {}
 
         private void closeRead(HttpExchange exchange) throws IOException {
             var read = active.get();
@@ -807,15 +887,17 @@ class DatasetReadClientFlightTest {
                         new BigIntVector("id", allocator), new VarBinaryVector("payload", allocator))) {
                     listener.start(root);
                     root.allocateNew();
-                    for (int row = 0; row < rows; row++) {
-                        ((BigIntVector) root.getVector(0)).setSafe(row, 2L + row * 3);
-                        ((BigIntVector) root.getVector(1)).setSafe(row, 41L + row);
+                    var slice = java.util.Objects.requireNonNull(read.slice);
+                    for (int row = 0; row < slice.count(); row++) {
+                        int original = slice.offset() + row;
+                        ((BigIntVector) root.getVector(0)).setSafe(row, physicalPosition(original));
+                        ((BigIntVector) root.getVector(1)).setSafe(row, 41L + original);
                         var binary = (VarBinaryVector) root.getVector(2);
-                        if (row == 1) binary.setNull(row);
-                        else binary.setSafe(row, new byte[]{(byte) (row + 1)});
+                        if (original == 1) binary.setNull(row);
+                        else binary.setSafe(row, new byte[]{(byte) (original + 1)});
                     }
-                    root.setRowCount(rows);
-                    listener.putNext();
+                    root.setRowCount(slice.count());
+                    if (slice.count() > 0) listener.putNext();
                     read.sent.set(true);
                     listener.completed();
                 } catch (RuntimeException failure) {
@@ -894,10 +976,14 @@ class DatasetReadClientFlightTest {
 
         private static final class Read {
             private final String id;
+            private final PhysicalSlice slice;
             private final AtomicBoolean sent = new AtomicBoolean();
             private final AtomicInteger statusCalls = new AtomicInteger();
 
-            Read(String id) { this.id = id; }
+            Read(String id, PhysicalSlice slice) {
+                this.id = id;
+                this.slice = slice;
+            }
         }
     }
 }
