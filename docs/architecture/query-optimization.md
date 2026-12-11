@@ -79,7 +79,10 @@ Guarantees:
   quarantined attempts are retried after the quiescing grace even while their
   anchor lives. A live coordinator is never robbed of its in-flight attempt.
 - Reader-pin insertion serializes with generation collection, so a generation
-  selected by GC cannot be dropped after a concurrent reader pinned it.
+  selected by GC cannot be dropped after a concurrent reader pinned it. When
+  the connector owns a retained output and the query has its committed receipt,
+  the reader must reopen that exact version. A missing hold is not a reason
+  to read the connector's current version.
 - A scheduled refresh that loses to a concurrent publication releases its
   lease and retries after the base backoff without counting a failure.
   Reconciliation, source-pin reclamation, and GC run on their own executor, so

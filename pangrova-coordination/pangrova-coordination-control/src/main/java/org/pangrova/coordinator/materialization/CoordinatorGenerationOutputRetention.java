@@ -57,17 +57,23 @@ final class CoordinatorGenerationOutputRetention {
         var session = scopedSession(table, tenant, reader);
         var metadata = scope.queryCatalog(session).metadata();
         var receipt = output.receipt(publication.generation(), table);
-        var result = metadata.generationOutputRetention(session).flatMap(retention -> {
+        var result = metadata.generationOutputRetention(session).map(retention -> {
             requireConnector(scope, output.connectorId());
-            return retention.restore(receipt).map(original -> new ReadSelection(receipt,
-                    new PinnedPublication(original.version(), selected -> {
-                        if (!original.readIdentity().equals(selected.sourceIdentity())) {
-                            throw MaterializationException.evidenceMismatch(
-                                    "Selected output differs from its held identity");
-                        }
-                        retention.requireSelection(receipt, selected);
-                        scope.verifyCurrent();
-                    })));
+            // Once a format owns the captured output, a missing hold is not an ordinary live read.
+            var original = retention.restore(receipt).orElseThrow(() ->
+                    MaterializationException.evidenceMismatch("Original generation hold is missing"));
+            if (original.version() != receipt.version()) {
+                throw MaterializationException.evidenceMismatch(
+                        "Retained generation version differs from its committed output");
+            }
+            return new ReadSelection(receipt, new PinnedPublication(receipt.version(), selected -> {
+                if (!original.readIdentity().equals(selected.sourceIdentity())) {
+                    throw MaterializationException.evidenceMismatch(
+                            "Selected output differs from its held identity");
+                }
+                retention.requireSelection(receipt, selected);
+                scope.verifyCurrent();
+            }));
         });
         scope.verifyCurrent();
         return result;
