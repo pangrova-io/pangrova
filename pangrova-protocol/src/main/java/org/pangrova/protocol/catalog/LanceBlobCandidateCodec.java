@@ -158,6 +158,10 @@ public final class LanceBlobCandidateCodec {
                 || selection.getDataAndMediaCount() == 0 || selection.getDataAndMediaCount() > MAX_DATA_MEMBERS) {
             throw new IllegalArgumentException("Invalid bounded original retired Blob candidate");
         }
+        if (stage.getDatasetUri().startsWith("oss://")
+                && (selection.hasAppendBase() || selection.hasRetainedMedia())) {
+            throw new IllegalArgumentException("Private original OSS Blob candidate requires initial CREATE");
+        }
         var parent = selection.hasAppendBase()
                 ? Optional.of(LanceBlobAppendParent.decode(selection.getAppendBase(), stage.getCatalog(),
                         stage.getDatasetUri(), HexFormat.of().formatHex(stage.getExactRevisionScopeSha256()

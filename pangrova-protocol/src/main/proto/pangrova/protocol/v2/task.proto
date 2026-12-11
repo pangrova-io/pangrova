@@ -262,6 +262,24 @@ message ObjectStoreExecutionBinding {
   // current read owner projects the original catalog's encryption scope;
   // there is no ordinary write policy or new storage authority here.
   QualifiedLanceOssBlobRead qualified_lance_oss_blob_read = 9;
+  // Worker-local original private initial managed Blob CREATE output.
+  // This is neither an ordinary file writer nor an independent read lease.
+  QualifiedLanceOssBlobWrite qualified_lance_oss_blob_write = 10;
+}
+
+message QualifiedLanceOssBlobWrite {
+  enum OwnerRole {
+    OWNER_ROLE_UNSPECIFIED = 0;
+    ORIGINAL_INPUT = 1;
+    STAGE_PRODUCER = 2;
+    MEMBER_VERIFY = 3;
+    CANDIDATE_OBSERVER = 4;
+  }
+  bytes request_sha256 = 1;
+  bytes scope_sha256 = 2;
+  OrdinaryOssWritePolicy.ServerSideEncryption server_side_encryption = 3;
+  string kms_key_id = 4;
+  OwnerRole owner_role = 5;
 }
 
 message QualifiedLanceOssBlobRead {

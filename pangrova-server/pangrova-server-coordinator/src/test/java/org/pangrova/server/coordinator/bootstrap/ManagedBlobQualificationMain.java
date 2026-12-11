@@ -55,7 +55,8 @@ public final class ManagedBlobQualificationMain {
     private static final long MIB = 1024L * 1024;
     private static final NativeOriginalInputLimits LIMITS = new NativeOriginalInputLimits(4, MIB, 4 * MIB, 4);
 
-    public record Input(UserIdentity actor, String tenant) {
+    public record Input(UserIdentity actor, String tenant, boolean initialOssOnly) {
+        public Input(UserIdentity actor, String tenant) { this(actor, tenant, false); }
         public Input {
             if (actor == null || tenant == null || tenant.isBlank()) {
                 throw new IllegalArgumentException("Managed Blob fixture requires its authenticated tenant");
@@ -67,6 +68,8 @@ public final class ManagedBlobQualificationMain {
             List<ManagedBlobRetainedQualification.RangeRead> ranges, long partitionId) {}
 
     public record Generations(Receipt initial, Receipt appended, Receipt inherited, Receipt referenced) {}
+
+    public record InitialOss(String executionId, String fingerprint) {}
 
     private ManagedBlobQualificationMain() {}
 
@@ -94,8 +97,16 @@ public final class ManagedBlobQualificationMain {
                 input.actor(), input.tenant(), Optional.empty(), new OtelExecutionTraceContextFactory().capture());
         // Trusted fixture setup only. The private definition uses the actual connector/Native port,
         // the ordinary table-registration path and durable tenant metadata, not SQL bypass flags.
-        createDefinition(bootstrap, caller);
+        createDefinition(bootstrap, caller, input.initialOssOnly());
         var initial = submitWrite(bootstrap, caller, input.tenant(), 1, Optional.empty());
+        if (input.initialOssOnly()) {
+            // OSS APPEND remains separately unqualified. Prove only the actual original initial CAS.
+            Path staging = directory.resolve("receipt.staging");
+            JsonMapperFactory.shared().writeValue(staging.toFile(),
+                    new InitialOss(initial.queryId(), initial.commitFingerprint()));
+            Files.move(staging, directory.resolve("receipt.json"), java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+            return;
+        }
         var appended = submitWrite(bootstrap, caller, input.tenant(), 2, Optional.empty());
         // Source row is actually selected by the official SDK, not guessed
         // from fragment names or reconstructed from a test-side raw URI.
@@ -244,7 +255,8 @@ public final class ManagedBlobQualificationMain {
         }
     }
 
-    private static void createDefinition(CoordinatorBootstrap bootstrap, QuerySession caller) throws Exception {
+    private static void createDefinition(CoordinatorBootstrap bootstrap, QuerySession caller,
+            boolean initialOssOnly) throws Exception {
         String queryId = UUID.randomUUID().toString();
         var registry = bootstrap.getMetadataBootstrap().catalogRegistry();
         var result = bootstrap.getQueryManager().submitAdmittedWrite(queryId, "CREATE MANAGED BLOB TEST FIXTURE",
@@ -253,6 +265,11 @@ public final class ManagedBlobQualificationMain {
                         throw new IllegalStateException("Fixture definition requires the ordinary query owner");
                     }
                     var catalog = registry.getCatalog(CATALOG);
+                    if (initialOssOnly) {
+                        state.bindOriginalInputDefinition(
+                                new org.pangrova.connector.api.metadata.OriginalInputDefinitionScope(
+                                session.queryId(), session.tenantId(), new QualifiedTableName(CATALOG, SCHEMA, TABLE)));
+                    }
                     var connector = SessionContextConverter.toConnectorSession(session, CATALOG, SCHEMA);
                     var metadata = catalog.getMetadata(connector);
                     var row = new RowType(List.of(new RowField("data", VarbinaryType.INSTANCE),

@@ -10,6 +10,8 @@ import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.protocol.storage.ArtifactStorageAuthorityContract;
 import org.pangrova.protocol.v2.ArtifactStorageAuthority;
+import org.pangrova.protocol.v2.ExactObjectRevisionRef;
+import org.pangrova.protocol.v2.LanceWriteOperation;
 import org.pangrova.protocol.v2.LanceWriteBinding;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.protocol.write.NativeWriteBinder;
@@ -47,22 +49,35 @@ public final class OriginalArrowInputStorageAuthority {
             throw new IllegalArgumentException("Private original input differs from its exact catalog deployment");
         }
         var properties = descriptor.properties();
-        CatalogStorageRoutingContract.requireS3Routing(properties);
+        boolean oss = output.getDatasetUri().startsWith("oss://");
+        if (oss && (output.getOperation() != LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE
+                || output.getExpectedReadVersion() != 0 || output.hasBaseSnapshot()
+                || output.getOriginalInputAllocation().hasRetainedMedia())) {
+            throw new IllegalArgumentException("Original OSS Blob input requires the private initial CREATE");
+        }
+        if (oss) CatalogStorageRoutingContract.requireOssRouting(properties);
+        else CatalogStorageRoutingContract.requireS3Routing(properties);
+        String scheme = oss ? "oss" : "s3";
         String warehouse = properties.getOrDefault("warehouse", "");
         if (URI.create(warehouse).getRawPath().isEmpty()) warehouse += "/";
-        StorageObjectScope.object("s3", warehouse, output.getDatasetUri());
+        StorageObjectScope.object(scheme, warehouse, output.getDatasetUri());
         String root = output.getDatasetUri() + "/"
                 + NativeWriteBinder.attemptPrefix(output.getAllocationStagingPrefix(), task.getAttempt())
                 + "/original-arrow";
-        StorageObjectScope.object("s3", output.getDatasetUri(), root);
+        StorageObjectScope.object(scheme, output.getDatasetUri(), root);
+        String prefix = "native.storage." + scheme + ".";
+        var options = oss ? CatalogStorageRoutingContract.ordinaryOssWriteOptions(properties)
+                : Map.of("path-style-access", properties.get(prefix + "path-style-access"));
         var route = ObjectLocation.forRoot(ArtifactStorageAuthorityContract.REVISION_PROFILE,
-                StorageType.S3, root, properties.get("native.storage.s3.endpoint"),
-                properties.get("native.storage.s3.region"), Map.of(),
-                Map.of("path-style-access", properties.get("native.storage.s3.path-style-access")));
-        var authority = ArtifactStorageAuthority.newBuilder().setCatalog(output.getCatalog()).setRootUri(root)
-                .setRequireS3Version(true).setExactRevisionScopeSha256(ByteString.copyFrom(
-                        HexFormat.of().parseHex(route.revisionScopeSha256()))).build();
-        ArtifactStorageAuthorityContract.validate(authority);
+                oss ? StorageType.OSS : StorageType.S3, root, properties.get(prefix + "endpoint"),
+                properties.get(prefix + "region"), Map.of(), options);
+        var builder = ArtifactStorageAuthority.newBuilder().setCatalog(output.getCatalog()).setRootUri(root)
+                .setRequireS3Version(!oss).setExactRevisionScopeSha256(ByteString.copyFrom(
+                        HexFormat.of().parseHex(route.revisionScopeSha256())));
+        if (oss) builder.setExactRevisionProvider(ExactObjectRevisionRef.Provider.PROVIDER_OSS);
+        var authority = builder.build();
+        if (oss) ArtifactStorageAuthorityContract.validateQualifiedVersionedCandidate(authority);
+        else ArtifactStorageAuthorityContract.validate(authority);
         return authority;
     }
 

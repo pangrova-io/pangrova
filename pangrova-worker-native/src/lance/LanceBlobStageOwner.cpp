@@ -51,11 +51,19 @@ std::string LanceBlobStageOwner::prepare(const LanceBlobStageInvocation& origina
       throw std::invalid_argument("Managed Blob APPEND differs from its original accepted parent");
     }
   }
+  if (original.datasetUri.starts_with("oss://")) {
+    const auto& local = resource::requireWorkerLocalStorage(workerStorage, catalog, tenant, original.datasetUri);
+    if (request.has_append_base() || !local.has_qualified_lance_oss_blob_write()
+        || local.qualified_lance_oss_blob_write().scope_sha256() != original.storageScopeSha256) {
+      throw std::invalid_argument("Original OSS Blob stage differs from its initial bound target scope");
+    }
+  }
   // This local lease is retained after the synchronous SDK prepare returns;
   // member transfer must still use the durable V269 member reservation.
   return slot_.prepare(original, [&] {
     return LanceBlobStageTransfer::fromElectedArrowInput(request, catalog, tenant, workerStorage, localGrant,
-        std::move(pool), std::move(readBudget), std::move(stopped), deadlineEpochMs);
+        std::move(pool), std::move(readBudget), std::move(stopped), deadlineEpochMs,
+        original.datasetUri, original.requestSha256);
   });
 }
 

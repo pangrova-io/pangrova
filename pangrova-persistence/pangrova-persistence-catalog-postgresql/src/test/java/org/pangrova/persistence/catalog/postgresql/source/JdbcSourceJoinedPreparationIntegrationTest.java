@@ -180,8 +180,19 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         exerciseOriginalManagedBlob(true);
     }
 
+    @Test
+    void originalInitialOssManagedBlobUsesSeparateAcceptedSealAndOriginalCas() throws Exception {
+        var fixture = exerciseOriginalManagedBlob(true, true);
+        assertThat(fixture.reservation().base().datasetUri()).startsWith("oss://");
+        assertThat(fixture.reservation().exactRevisionScopeSha256()).hasSize(64);
+    }
+
     private static Fixture exerciseOriginalManagedBlob(boolean publish) throws Exception {
-        var fixture = fixture(true);
+        return exerciseOriginalManagedBlob(publish, false);
+    }
+
+    private static Fixture exerciseOriginalManagedBlob(boolean publish, boolean oss) throws Exception {
+        var fixture = fixture(true, oss);
         var reservation = fixture.reservation();
         var authority = fixture.authority();
         var transaction = UUID.fromString("10203040-5060-7080-90a0-b0c0d0e0f001");
@@ -221,7 +232,7 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         }
         var receipts = authority.verifiedBlobStage(reservation);
         assertThat(receipts.dataAndMedia()).hasSize(2);
-        assertThat(authority.load(KEY).orElseThrow().version()).isZero();
+        assertThat(fixtureHeadNumber(fixture, "visible_version")).isZero();
         assertThat(count(fixture.source(), "managed_lance_blob_stage_members")).isEqualTo(4);
         assertThat(count(fixture.source(), "managed_source_exact_closure_seals")).isZero();
         var retirement = org.pangrova.protocol.v2.LanceBlobStageControlResult.newBuilder()
@@ -241,7 +252,7 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         assertThat(authority.verifiedBlobStage(reservation).transaction()).isEqualTo(receipts.transaction());
         assertThat(authority.reopenBlobCandidate(reservation)).contains(observed);
         assertThat(count(fixture.source(), "managed_source_exact_closure_seals")).isZero();
-        assertThat(authority.load(KEY).orElseThrow().version()).isZero();
+        assertThat(fixtureHeadNumber(fixture, "visible_version")).isZero();
         return fixture;
     }
 
@@ -414,13 +425,14 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         var prepared = authority.prepareBlobPublication(reservation);
         var replay = authority.prepareBlobPublication(reservation);
         assertThat(prepared.rows()).isEqualTo(2);
-        assertThat(prepared.candidate().manifestSha256()).isEqualTo(HexFormat.of().parseHex(receipts.manifest().sha256()));
+        assertThat(prepared.candidate().manifestSha256())
+                .isEqualTo(HexFormat.of().parseHex(receipts.manifest().sha256()));
         assertThat(replay.objectsSha256()).isEqualTo(prepared.objectsSha256());
         assertThat(count(fixture.source(), "managed_source_objects")).isEqualTo(4);
         assertThat(count(fixture.source(), "managed_source_exact_closure_receipts")).isEqualTo(3);
         assertThat(count(fixture.source(), "managed_source_exact_closure_seals")).isOne();
         assertThat(authority.acceptedExactClosure(prepared.candidate())).isEmpty();
-        assertThat(authority.load(KEY).orElseThrow().version()).isZero();
+        assertThat(fixtureHeadNumber(fixture, "visible_version")).isZero();
         var journal = new JdbcWriteCommitJournal(fixture.source());
         assertThat(journal.getEntry(EXECUTION).orElseThrow().state()).isEqualTo(WriteCommitState.PENDING);
 
@@ -431,8 +443,8 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         var accepted = authority.accept(reservation, prepared, next);
         var acceptedReplay = authority.accept(reservation, prepared, next);
         assertThat(acceptedReplay.reference().membershipId()).isEqualTo(accepted.reference().membershipId());
-        assertThat(authority.load(KEY).orElseThrow().version()).isOne();
-        assertThat(authority.load(KEY).orElseThrow().rows()).isEqualTo(2);
+        assertThat(fixtureHeadNumber(fixture, "visible_version")).isOne();
+        assertThat(fixtureHeadNumber(fixture, "row_count")).isEqualTo(2);
         var entry = journal.getEntry(EXECUTION).orElseThrow();
         assertThat(entry.state()).isEqualTo(WriteCommitState.COMMITTED);
         assertThat(entry.publication().publishedVersion()).isOne();
@@ -446,6 +458,23 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         // Publication is not permission to reclaim the V269/V281 source owners.
         assertThat(authority.reserveCleanup(reservation)).isEmpty();
         assertThat(authority.verifiedBlobStage(reservation).transaction()).isEqualTo(receipts.transaction());
+    }
+
+    private static long fixtureHeadNumber(Fixture fixture, String column) throws Exception {
+        if (!fixture.reservation().base().datasetUri().startsWith("oss://")) {
+            var head = fixture.authority().load(KEY).orElseThrow();
+            return "visible_version".equals(column) ? head.version() : head.rows();
+        }
+        // Fixture-only assertion of original CAS, not a new connector lookup or storage right.
+        try (var connection = fixture.source().getConnection(); var statement = connection.prepareStatement(
+                "SELECT visible_version,row_count FROM managed_source_heads WHERE tenant_id=? AND table_id=?")) {
+            statement.setString(1, TENANT);
+            statement.setString(2, fixture.reservation().base().tableId());
+            try (var row = statement.executeQuery()) {
+                if (!row.next()) throw new IllegalStateException("Original fixture source head absent");
+                return row.getLong(column);
+            }
+        }
     }
 
     private static LanceBlobStageAuthority.ObservedCandidate observeRetiredCandidate(
@@ -550,11 +579,17 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         return fixture(false);
     }
 
-    private record OriginalFixture(byte[] allocation, List<byte[]> fragments) { }
+    private record OriginalFixture(byte[] allocation, List<byte[]> fragments,
+            org.pangrova.connector.api.metadata.NativeOriginalArrowInputAllocation original) { }
 
     private static Fixture fixture(boolean originalBlob) throws Exception {
+        return fixture(originalBlob, false);
+    }
+
+    private static Fixture fixture(boolean originalBlob, boolean oss) throws Exception {
         var source = MigratedPostgres.create();
-        provision(source);
+        provision(source, oss);
+        String dataset = oss ? ROOT.replace("s3://", "oss://") : ROOT;
         var owner = new JdbcExecutionAnchorStore(source).tryAcquire(EXECUTION, "coordinator", "process",
                 Duration.ofMinutes(10)).orElseThrow();
         var catalog = CatalogExecutionBinding.newBuilder().setCatalogName(DEPLOYMENT.catalog())
@@ -562,7 +597,7 @@ class JdbcSourceJoinedPreparationIntegrationTest {
                 .setCatalogRevision(DEPLOYMENT.revision())
                 .setConfigurationFingerprint(ProtocolChecksums.sha256(new byte[]{1})).build();
         byte[] output = WriteOutputBinding.newBuilder().setLance(LanceWriteBinding.newBuilder()
-                .setCatalog(catalog).setDatasetUri(ROOT)
+                .setCatalog(catalog).setDatasetUri(dataset)
                 .setOperation(LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE)
                 .setSchemaFenceSha256(checksum(SCHEMA_BYTES))).build().toByteArray();
         var name = new QualifiedTableName(DEPLOYMENT.catalog(), KEY.table().schema(), KEY.table().table());
@@ -573,8 +608,9 @@ class JdbcSourceJoinedPreparationIntegrationTest {
                 Optional.of(new DeferredAuthorizationScope.DefinitionSnapshot(declaration, List.of()))));
         // The Blob fixture uses the real task issuance and write journals.
         var fragments = List.of(new byte[]{1});
+        OriginalFixture original = null;
         if (originalBlob) {
-            var original = originalFixture(source, owner, catalog);
+            original = originalFixture(source, owner, catalog, dataset);
             output = original.allocation();
             fragments = original.fragments();
         }
@@ -602,14 +638,27 @@ class JdbcSourceJoinedPreparationIntegrationTest {
                     assertThat(scope.definitionSnapshot().orElseThrow().declaration()).isEqualTo(declaration);
                     return Set.of("fixture-writer");
                 });
-        var base = authority.load(KEY).orElseThrow();
+        org.pangrova.connector.api.metadata.SourceTableState base;
+        if (oss) {
+            var scope = new org.pangrova.connector.api.metadata.OriginalInputDefinitionScope(EXECUTION, TENANT, name);
+            var table = new org.pangrova.connector.api.metadata.SourceTableState(KEY, "table-id", dataset,
+                    1, 1, 0, 0, SCHEMA_BYTES, new byte[]{1});
+            authority.createInitialOssBlobDefinition(
+                    scope, table, java.util.Objects.requireNonNull(original).original());
+            base = authority.loadInitialOssBlobDefinition(scope).orElseThrow();
+            assertThat(base.tableId()).isEqualTo(table.tableId());
+            assertThat(base.schemaSha256()).isEqualTo(table.schemaSha256());
+        } else {
+            base = authority.load(KEY).orElseThrow();
+        }
         var reservation = authority.reserve(base, entry.fragments(), entry.commitContext());
         return new Fixture(source, authority, reservation, catalog, owner);
     }
 
     private static OriginalFixture originalFixture(DataSource source, ExecutionAnchor owner,
-            CatalogExecutionBinding catalog) {
-        var output = new NativeWriteAllocation(ROOT, NativeWriteOperation.CREATE, 0, SCHEMA_BYTES,
+            CatalogExecutionBinding catalog, String dataset) {
+        boolean oss = dataset.startsWith("oss://");
+        var output = new NativeWriteAllocation(dataset, NativeWriteOperation.CREATE, 0, SCHEMA_BYTES,
                 "blob-write", "_pangrova/write-staging/blob-write", "blob-generation", List.of("payload"));
         var logicalSchema = new Schema(List.of(
                 new Field("payload", new FieldType(true, new ArrowType.Struct(), null,
@@ -617,13 +666,13 @@ class JdbcSourceJoinedPreparationIntegrationTest {
                             new Field("data", FieldType.nullable(new ArrowType.LargeBinary()), List.of()),
                             new Field("uri", FieldType.nullable(new ArrowType.Utf8()), List.of())))),
                 Map.of("lance.blob.managed", "true"));
-        var allocation = OriginalArrowInputAllocationCodec.encode(
-                OriginalArrowInputAllocationCodec.freeze(output, logicalSchema, 2, 4096, 8192, 2));
+        var originalInput = OriginalArrowInputAllocationCodec.freeze(output, logicalSchema, 2, 4096, 8192, 2);
+        var allocation = OriginalArrowInputAllocationCodec.encode(originalInput);
         var encoded = SerializedConnectorOutputHandle.newBuilder().setPayload(ByteString.copyFromUtf8("fixture output"))
                 .addAllWriteColumnNames(output.writeColumnNames());
         encoded.setPayloadChecksum(ProtocolChecksums.sha256(encoded.getPayload()));
         var lance = LanceWriteBinding.newBuilder().setCatalog(catalog).setOutputHandle(encoded)
-                .setDatasetUri(ROOT).setWriteId(output.writeId()).setGeneration(output.generation())
+                .setDatasetUri(dataset).setWriteId(output.writeId()).setGeneration(output.generation())
                 .setOperation(LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE)
                 .setSchemaFenceSha256(checksum(SCHEMA_BYTES)).setAllocationStagingPrefix(output.stagingPrefix())
                 .setTransactionStagingPrefix(output.stagingPrefix()).addAllWriteColumnNames(output.writeColumnNames())
@@ -650,11 +699,22 @@ class JdbcSourceJoinedPreparationIntegrationTest {
                         .setExecutionOptions(TaskExecutionOptions.newBuilder().setWrite(WriteTaskOptions.newBuilder()
                                 .setTargetTable(DEPLOYMENT.catalog() + "." + KEY.table()).setOutputBinding(template)))
                         .build();
-                String root = ROOT + "/" + NativeWriteBinder.attemptPrefix(output.stagingPrefix(), attempt)
+                String root = dataset + "/" + NativeWriteBinder.attemptPrefix(output.stagingPrefix(), attempt)
                         + "/original-arrow";
-                var scope = ProtocolChecksums.sha256(root.getBytes(StandardCharsets.UTF_8)).getDigest();
-                var storage = ArtifactStorageAuthority.newBuilder().setCatalog(catalog).setRootUri(root)
-                        .setRequireS3Version(true).setExactRevisionScopeSha256(scope).build();
+                var scope = oss ? ByteString.copyFrom(HexFormat.of().parseHex(
+                        org.pangrova.filesystem.api.object.ObjectLocation.forRoot(
+                                org.pangrova.protocol.storage.ArtifactStorageAuthorityContract.REVISION_PROFILE,
+                                org.pangrova.common.enums.StorageType.OSS, root,
+                                "https://oss-cn-hangzhou.aliyuncs.com", "cn-hangzhou", Map.of(),
+                                Map.of("path-style-access", "true", "sse-type", "AES256", "sse-kms-key-id", ""))
+                                .revisionScopeSha256()))
+                        : ProtocolChecksums.sha256(root.getBytes(StandardCharsets.UTF_8)).getDigest();
+                var provider = oss ? ExactObjectRevisionRef.Provider.PROVIDER_OSS
+                        : ExactObjectRevisionRef.Provider.PROVIDER_S3;
+                var storageBuilder = ArtifactStorageAuthority.newBuilder().setCatalog(catalog).setRootUri(root)
+                        .setRequireS3Version(!oss).setExactRevisionScopeSha256(scope);
+                if (oss) storageBuilder.setExactRevisionProvider(provider);
+                var storage = storageBuilder.build();
                 var request = OriginalArrowInputTaskPlan.bind(initial, allocation, storage);
                 var issued = OriginalArrowInputTaskPlan.require(request);
                 var allocationDigest = ProtocolChecksums.sha256(issued.toByteArray());
@@ -680,35 +740,53 @@ class JdbcSourceJoinedPreparationIntegrationTest {
                 var retained = ArtifactObject.newBuilder().setObjectId("original-" + partition).setOpaqueUri(uri)
                         .setChecksum(checksum(SCHEMA_BYTES)).setRowCount(1).setSizeBytes(2048)
                         .setScope(ArtifactObjectScope.ARTIFACT_OBJECT_SCOPE_WORK_UNIT).setObjectRole("TABULAR_DATA")
-                        .setSourceObjectId(attempt.getTaskId()).setS3VersionId("fixture-input-" + partition)
-                        .setExactRevision(ExactObjectRevisionRef.newBuilder().setProvider(
-                                ExactObjectRevisionRef.Provider.PROVIDER_S3).setScopeSha256(scope)
+                        .setSourceObjectId(attempt.getTaskId())
+                        .setExactRevision(ExactObjectRevisionRef.newBuilder().setProvider(provider)
+                                .setScopeSha256(scope)
                                 .setObjectKey(URI.create(uri).getPath().substring(1))
                                 .setVersionId("fixture-input-" + partition).setSizeBytes(2048));
+                if (!oss) retained.setS3VersionId("fixture-input-" + partition);
                 var fragment = LanceOriginalArrowInputFragment.newBuilder().setContractVersion(1)
                         .setTaskAttempt(attempt).setAllocationSha256(allocationDigest).setIssuedTask(issued)
                         .addObjects(retained).setRowsWritten(1).setInputBytes(2048).build();
                 fragments.add(OriginalArrowInputReceiptCodec.require(request, fragment).toByteArray());
             }
         }
-        return new OriginalFixture(template.toByteArray(), List.copyOf(fragments));
+        return new OriginalFixture(template.toByteArray(), List.copyOf(fragments), originalInput);
     }
 
     private static void provision(DataSource source) throws Exception {
+        provision(source, false);
+    }
+
+    private static void provision(DataSource source, boolean oss) throws Exception {
         try (var connection = source.getConnection(); var statement = connection.createStatement()) {
-            statement.execute("""
+            if (oss) {
+                statement.execute("""
+                        INSERT INTO catalog_definitions(name,type,provider,state,properties,incarnation_id,revision)
+                        VALUES('source-scope','CONNECTOR','lance','ACTIVE',
+                        '{"warehouse":"oss://bucket/warehouse","native.storage.oss.endpoint":
+                          "https://oss-cn-hangzhou.aliyuncs.com","native.storage.oss.region":"cn-hangzhou",
+                          "native.storage.oss.path-style-access":"true","native.storage.oss.tls-enabled":"true",
+                          "native.storage.oss.sse-type":"AES256"}','instance',1)
+                        """);
+            } else {
+                statement.execute("""
                     INSERT INTO catalog_definitions(name,type,provider,state,properties,incarnation_id,revision)
                     VALUES('source-scope','CONNECTOR','lance','ACTIVE',
                     '{"warehouse":"s3://bucket/warehouse","native.storage.s3.endpoint":"https://localhost:9000",
                       "native.storage.s3.region":"us-east-1","native.storage.s3.path-style-access":"true",
                       "native.storage.s3.tls-enabled":"true"}','instance',1)
                     """);
+            }
             statement.execute("INSERT INTO managed_source_schemas VALUES ('source-scope','instance','tenant','db')");
-            statement.execute("""
-                    INSERT INTO managed_source_heads VALUES('source-scope','instance','tenant','db','records',
-                    'table-id','s3://bucket/warehouse/table.lance',1,1,0,0,
-                        decode(repeat('ab',32),'hex'),decode('01','hex'))
-                    """);
+            if (!oss) {
+                statement.execute("""
+                        INSERT INTO managed_source_heads VALUES('source-scope','instance','tenant','db','records',
+                        'table-id','s3://bucket/warehouse/table.lance',1,1,0,0,
+                            decode(repeat('ab',32),'hex'),decode('01','hex'))
+                        """);
+            }
         }
         var tenants = new JdbcTenantStore(source);
         tenants.createTenant(new Tenant(TENANT, TENANT, TenantStatus.ACTIVE, null, List.of(), List.of(), null,

@@ -84,6 +84,40 @@ class LanceOriginalReadOwners final {
         });
   }
 
+  // Independent original retired Blob candidate, before V191/CAS acceptance.
+  // A candidate is not an accepted snapshot and must never construct one to read its receipts.
+  struct OssBlobCandidateTag {};
+  LanceOriginalReadOwners(OssBlobCandidateTag, const protocol::v2::CatalogExecutionBinding& catalog,
+      const resource::OriginalOssBlobRoute& original, const std::string& scope,
+      std::span<const protocol::v2::LanceReadObjectReceipt* const> members,
+      const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& originalTenant,
+      std::shared_ptr<Lease> originalLease, uint64_t originalDeadlineEpochMs, Lease::Deadline until,
+      Factory originalFactory) {
+    using namespace protocol::v2;
+    if (!originalLease || !originalFactory || !originalDeadlineEpochMs || members.size() < 3 || members.size() > 258
+        || scope.size() != 32 || original.role != QualifiedLanceOssBlobWrite::CANDIDATE_OBSERVER || original.input
+        || !storage.has_qualified_lance_oss_blob_write() || storage.has_ordinary_oss_write_policy()
+        || storage.has_qualified_lance_oss_blob_read() || storage.tenant_id() != originalTenant
+        || catalog.SerializeAsString() != storage.catalog().SerializeAsString()
+        || storage.qualified_lance_oss_blob_write().scope_sha256() != scope
+        || std::any_of(members.begin(), members.end(), [](auto* receipt) { return !receipt; })) {
+      throw std::invalid_argument("Original OSS Blob candidate requires its independent read-only owner");
+    }
+    initialize(members, originalLease, originalDeadlineEpochMs, until, std::move(originalFactory),
+        [&](const LanceReadObjectReceipt& receipt) {
+          const auto& revision = receipt.revision();
+          const auto uri = original.datasetUri + "/" + receipt.relative_path();
+          const auto [bucket, key] = resource::requireExactObjectLocation(ExactObjectRevisionRef::PROVIDER_OSS, uri, false);
+          (void)bucket;
+          if (!receipt.has_revision() || revision.provider() != ExactObjectRevisionRef::PROVIDER_OSS
+              || revision.scope_sha256() != scope || revision.object_key() != key
+              || !resource::validExactObjectRevisionEnvelope(revision)) {
+            throw std::invalid_argument("Original OSS Blob candidate differs from its verified member receipt");
+          }
+          (void)resource::requireOriginalOssBlobRoute(original, uri, storage, originalTenant);
+        });
+  }
+
   // Initial ordinary publication has no accepted manifest. Its existing
   // original finalizer is the governing scope (not a fabricated accepted
   // source or borrow of the maintenance authority).

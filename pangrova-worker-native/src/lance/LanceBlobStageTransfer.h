@@ -84,7 +84,8 @@ class LanceBlobStageTransfer final {
       const LanceCBlobStageOptions& localGrant,
       std::shared_ptr<arrow::MemoryPool> pool,
       std::shared_ptr<resource::TaskObjectReadBudget> readBudget,
-      std::function<bool()> stopped, uint64_t deadlineEpochMs = 0);
+      std::function<bool()> stopped, uint64_t deadlineEpochMs,
+      const std::string& datasetUri, const std::string& ownerSha256);
   // Metadata and schema preflight of the complete bounded elected cohort.
   // Does not open objects, resolve storage credentials or grant a stage.
   static LanceBlobInputSchema requireElectedInput(

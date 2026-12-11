@@ -355,7 +355,7 @@ void verify_ordinary_rewrite(const std::filesystem::path& root) {
 int main(int argc, char** argv) {
   try {
     if (argc != 2) throw std::runtime_error("Usage: modern-managed-abi-probe <fixture-root>");
-    require(lance_ffi_abi_version() == 36u, "Expected single official Lance ABI36");
+    require(lance_ffi_abi_version() == 37u, "Expected single official Lance ABI37");
     auto* volatile event_init = &lance_ffi_prepare_realtime_event_initialization;
     auto* volatile event_init_observe = &lance_ffi_observe_realtime_event_initialization;
     require(event_init != nullptr && event_init_observe != nullptr,

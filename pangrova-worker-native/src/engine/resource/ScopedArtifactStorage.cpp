@@ -28,6 +28,16 @@ std::unique_ptr<ScopedArtifactStorage> openScopedArtifactStorage(
   return openScopedS3ArtifactStorage(binding);
 }
 
+std::unique_ptr<ScopedArtifactStorage> openScopedOriginalOssBlobStorage(const std::string& binding,
+    const OriginalOssBlobRoute& original, std::string_view exactChild) {
+#ifdef PANGROVA_LINK_OSS_READER
+  return openScopedOriginalOssBlobArtifactStorage(binding, original, exactChild);
+#else
+  (void)binding; (void)original; (void)exactChild;
+  throw std::invalid_argument("Private original OSS Blob storage is not linked");
+#endif
+}
+
 std::unique_ptr<ScopedMultipartTransport> openScopedMultipartTransport(
     ArtifactObjectProvider provider, const std::string& binding, std::string_view uri,
     const NativeMultipartWritePolicy& policy, const std::string& workerCaBundle) {

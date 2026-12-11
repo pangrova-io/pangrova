@@ -91,6 +91,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private CoordinatorQualification coordinatorQualification;
     private String artifactRoot;
     private Path ossQualificationCa;
+    private Path originalOssBlobTrustCa;
 
     private record CoordinatorQualification(Class<?> launcher, String directoryProperty, Path directory,
             List<Class<?>> supportingFixtures) { }
@@ -309,6 +310,18 @@ final class IndependentLocalProcesses implements AutoCloseable {
         return enableCoordinatorQualification(
                 org.pangrova.server.coordinator.bootstrap.MaterializedDatasetQualificationMain.class,
                 "pangrova.test.materialized-qualification", "materialized-qualification");
+    }
+
+    /** Test-only native OSS trust, retaining the ordinary worker launcher rather than artifact qualification. */
+    Path enableOriginalOssBlobQualification(Path ca) throws IOException {
+        if (coordinator != null || ossQualificationCa != null || originalOssBlobTrustCa != null) {
+            throw new IllegalStateException("Configure the original OSS fixture before startup");
+        }
+        originalOssBlobTrustCa = ca.toRealPath();
+        return enableCoordinatorQualification(
+                org.pangrova.server.coordinator.bootstrap.ManagedBlobQualificationMain.class,
+                org.pangrova.server.coordinator.bootstrap.ManagedBlobQualificationMain.DIRECTORY_PROPERTY,
+                "original-oss-blob", org.pangrova.coordinator.metadata.ManagedBlobRetainedQualification.class);
     }
 
     org.pangrova.security.api.identity.UserIdentity authenticatedFixtureActor() {
@@ -879,8 +892,9 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 "-cp", classpath, mainClass, "--config", config.toString()));
         ProcessBuilder builder = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(log.toFile());
         if (stageStorage != null) stageStorage.configureEnvironment(builder.environment());
-        if (ossQualificationCa != null && name.startsWith(nodeName + "-worker-")) {
-            builder.environment().put("PANGROVA_NATIVE_OSS_CA_BUNDLE", ossQualificationCa.toString());
+        Path nativeOssTrust = originalOssBlobTrustCa != null ? originalOssBlobTrustCa : ossQualificationCa;
+        if (nativeOssTrust != null && name.startsWith(nodeName + "-worker-")) {
+            builder.environment().put("PANGROVA_NATIVE_OSS_CA_BUNDLE", nativeOssTrust.toString());
         }
         if (durableLineage) {
             builder.environment().put("OPENLINEAGE_URL", lineageCollector.toASCIIString());

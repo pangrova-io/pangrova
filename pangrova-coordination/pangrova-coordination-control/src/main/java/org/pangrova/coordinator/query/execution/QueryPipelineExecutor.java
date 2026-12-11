@@ -391,6 +391,14 @@ final class QueryPipelineExecutor {
                         && !insert.overwrite())) {
             throw new IllegalArgumentException("Original input admission requires a plain INSERT");
         }
+        if (admission.mediaCell().isEmpty() && originalInitialOssTarget(session, admission)) {
+            if (!admission.executionId().equals(session.queryId()) || !admission.tenantId().equals(session.tenantId())
+                    || session.queryAuthority().orElseThrow() != sm.connectorAuthority()) {
+                throw new IllegalArgumentException("Original input definition requires its actual trusted query");
+            }
+            sm.bindOriginalInputDefinition(new org.pangrova.connector.api.metadata.OriginalInputDefinitionScope(
+                    admission.executionId(), admission.tenantId(), admission.target()));
+        }
         SqlCompiler compiler = securityPolicyApplier.getCompiler().forSession(
                 org.pangrova.coordinator.query.session.SessionContextConverter.toConnectorSession(session),
                 session.publicationRevision());
@@ -415,6 +423,13 @@ final class QueryPipelineExecutor {
         return schedulingEngine.startQuery(sm, session, prepared.plan(),
                 withWriteObservation(prepared.context(), reads), stmt, java.util.Optional.empty(),
                 java.util.Optional.of(admission.withResolvedMedia(original.input())));
+    }
+
+    private boolean originalInitialOssTarget(QuerySession session, OriginalInputInsertAdmission admission) {
+        if (catalogRegistry == null) return false;
+        var deployment = catalogRegistry.requireVisibleDescriptor(admission.target().catalog(), session.tenantId());
+        return "lance".equals(deployment.provider())
+                && deployment.properties().getOrDefault("warehouse", "").startsWith("oss://");
     }
 
     private record RetainedMedia(

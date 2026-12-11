@@ -90,18 +90,18 @@ final class JdbcSourceNamespace {
         return projectManagedOssWriteLocation(connection, deployment, tenant, datasetUri);
     }
 
-    /** The ordinary immutable PUT must retain its explicitly declared encryption policy in the route digest. */
-    private static ObjectLocation projectManagedOssWriteLocation(Connection connection,
+    /** Pure original managed OSS write-route identity, shared by independent authorized release owners. */
+    static ObjectLocation projectManagedOssWriteLocation(Connection connection,
             SourceCatalogDeployment deployment,
             String tenant, String datasetUri) throws SQLException {
         JdbcCatalogWriteGuard.requireCatalog(connection, tenant, deployment);
         var declaration = JdbcCatalogWriteGuard.currentDeclaration(connection, deployment);
         if (!"lance".equals(declaration.provider()) || !datasetUri.startsWith("oss://")) {
-            throw new IllegalArgumentException("Ordinary managed write requires its explicitly declared OSS route");
+            throw new IllegalArgumentException("Managed write requires its explicitly declared OSS route");
         }
         var properties = declaration.properties();
         StorageObjectScope.object("oss", properties.get("warehouse"), datasetUri);
-        var options = CatalogStorageRoutingContract.ordinaryOssWriteOptions(properties);
+        var options = CatalogStorageRoutingContract.originalOssEncryptionOptions(properties);
         return ObjectLocation.forRoot(AcceptedSourceSnapshot.REVISION_PROFILE, StorageType.OSS, datasetUri,
                 properties.get(NATIVE_OSS_PREFIX + "endpoint"), properties.get(NATIVE_OSS_PREFIX + "region"),
                 Map.of(), options);

@@ -23,4 +23,8 @@ std::string runQualifiedOssBlobRead(
     uint64_t readBytes, std::string_view canonicalRequest, std::string_view requestSha256,
     const std::string& localStorage, const OssBlobJoinedCall& call);
 
+// Separate V330 candidate observer: actual original verified members, not an accepted snapshot.
+std::string runQualifiedOssBlobCandidate(const protocol::v2::LanceBlobCandidateObserveRequest& request,
+    std::string_view canonicalRequest, const std::string& localStorage);
+
 }  // namespace pangrova::lance

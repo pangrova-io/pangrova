@@ -71,6 +71,40 @@ class OriginalArrowInputTaskPlanTest {
         assertThat(OriginalArrowInputReceiptCodec.require(planned, winner.toByteArray())).isEqualTo(winner);
     }
 
+    /** Actual initial input wire shape: typed OSS version has no S3 legacy version field. */
+    @Test
+    void privateOriginalOssCreateKeepsTypedReceiptAndSlots() {
+        var fixture = fixture();
+        var execution = fixture.initial().getExecutionOptions();
+        var write = execution.getWrite();
+        var output = write.getOutputBinding();
+        var lance = output.getLance();
+        String dataset = "oss://bucket/table";
+        var request = fixture.initial().toBuilder().setExecutionOptions(execution.toBuilder().setWrite(
+                write.toBuilder().setOutputBinding(output.toBuilder().setLance(lance.toBuilder()
+                        .setDatasetUri(dataset))))).build();
+        String root = fixture.authority().getRootUri().replace("s3://", "oss://");
+        var authority = fixture.authority().toBuilder().setRootUri(root).setRequireS3Version(false)
+                .setExactRevisionProvider(ExactObjectRevisionRef.Provider.PROVIDER_OSS).build();
+        var planned = OriginalArrowInputTaskPlan.bind(request, fixture.input(), authority);
+        var issued = OriginalArrowInputTaskPlan.require(planned);
+        assertThat(issued.getObjectUrisList()).containsExactly(root + "/segment-0.arrow", root + "/segment-1.arrow");
+        String uri = issued.getObjectUris(0);
+        var retained = ArtifactObject.newBuilder().setObjectId("original-oss-0").setOpaqueUri(uri)
+                .setChecksum(ProtocolChecksums.sha256(new byte[] {2})).setRowCount(8).setSizeBytes(2048)
+                .setScope(ArtifactObjectScope.ARTIFACT_OBJECT_SCOPE_WORK_UNIT).setObjectRole("TABULAR_DATA")
+                .setSourceObjectId(fixture.attempt().getTaskId())
+                .setExactRevision(ExactObjectRevisionRef.newBuilder().setProvider(
+                        ExactObjectRevisionRef.Provider.PROVIDER_OSS)
+                        .setScopeSha256(authority.getExactRevisionScopeSha256())
+                        .setObjectKey(URI.create(uri).getPath().substring(1)).setVersionId("original-oss-version")
+                        .setSizeBytes(2048));
+        var winner = LanceOriginalArrowInputFragment.newBuilder().setContractVersion(1)
+                .setTaskAttempt(fixture.attempt()).setAllocationSha256(ProtocolChecksums.sha256(issued.toByteArray()))
+                .addObjects(retained).setRowsWritten(8).setInputBytes(2048).setIssuedTask(issued).build();
+        assertThat(OriginalArrowInputReceiptCodec.require(planned, winner)).isEqualTo(winner);
+    }
+
     @Test
     void insufficientWriteGrantNamesTheBudgetItFailed() {
         var fixture = fixture();

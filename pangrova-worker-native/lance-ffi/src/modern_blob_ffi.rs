@@ -114,16 +114,25 @@ impl NativeOssBlobSource {
     unsafe fn take(accepted: &AcceptedSourceSnapshotRef, receipts: &[&LanceReadObjectReceipt],
             owners: &mut [LanceCJoinedReadOwner], task: Arc<JoinedReadTask>) -> Result<Self, String> {
         validate_joined_ordinary(accepted, &accepted.dataset_uri, accepted.version, Provider::Oss)?;
-        if ordinary_provider(&accepted.dataset_uri)? != Provider::Oss {
+        unsafe { Self::take_root(&accepted.dataset_uri, &accepted.exact_revision_scope_sha256,
+            receipts, owners, task, 5) }
+    }
+
+    // The retired candidate has no accepted snapshot. Its real V330 stage
+    // supplies the exact target and finite, independently verified receipts.
+    unsafe fn take_root(dataset_uri: &str, scope: &[u8], receipts: &[&LanceReadObjectReceipt],
+            owners: &mut [LanceCJoinedReadOwner], task: Arc<JoinedReadTask>, maximum: usize)
+            -> Result<Self, String> {
+        if ordinary_provider(dataset_uri)? != Provider::Oss || scope.len() != 32 {
             return Err("Original Blob requires its accepted OSS provider".into());
         }
-        if receipts.is_empty() || receipts.len() > 5 || receipts.len() != owners.len() {
+        if receipts.is_empty() || receipts.len() > maximum || receipts.len() != owners.len() {
             return Err("Original OSS Blob requires its bounded exact read roster".into());
         }
-        let uri = url::Url::parse(&accepted.dataset_uri).map_err(|error| error.to_string())?;
+        let uri = url::Url::parse(dataset_uri).map_err(|error| error.to_string())?;
         if uri.scheme() != "oss" || uri.host_str().is_none() || !uri.username().is_empty()
             || uri.password().is_some() || uri.query().is_some() || uri.fragment().is_some()
-            || accepted.dataset_uri.contains('%') {
+            || dataset_uri.contains('%') {
             return Err("Original OSS Blob root differs from its accepted provider".into());
         }
         let key = uri.path().strip_prefix('/').ok_or("Original OSS Blob root has no key")?;
@@ -142,7 +151,7 @@ impl NativeOssBlobSource {
             if relative.as_ref().is_empty() || relative.as_ref() != receipt.relative_path
                 || !paths.insert(receipt.relative_path.as_str())
                 || revision.provider != Provider::Oss as i32
-                || revision.scope_sha256 != accepted.exact_revision_scope_sha256
+                || revision.scope_sha256.as_slice() != scope
                 || revision.object_key != path.as_ref()
                 || !crate::source_version_ffi::valid_version(&revision.version_id) {
                 return Err("Original OSS Blob member differs from its exact accepted root".into());
@@ -648,6 +657,153 @@ async fn run_candidate(
     result
 }
 
+// Independent private OSS observer accepts only the original version-one CREATE.
+fn validate_initial_oss_candidate(request: &LanceBlobCandidateObserveRequest) -> Result<(), String> {
+    const MIB: u64 = 1024 * 1024;
+    let observer = request.original_observer.as_ref().ok_or("Missing original independent Blob observer")?;
+    let worker = observer.target_worker.as_ref().ok_or("Missing original registered observer process")?;
+    let mut unissued = (*request).clone();
+    let unissued_observer = unissued.original_observer.as_mut().unwrap();
+    unissued_observer.invocation_id.clear();
+    unissued_observer.request_sha256.clear();
+    if observer.invocation_id.len() != 32
+        || !observer.invocation_id.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        || observer.request_sha256.len() != 32
+        || observer.request_sha256.as_slice() != Sha256::digest(unissued.encode_to_vec()).as_slice()
+        || worker.admission_domain_id.is_empty() || worker.incarnation_id.is_empty() {
+        return Err("Independent Blob observer differs from its original canonical invocation".into());
+    }
+    let stage = request.stage.as_ref().ok_or("Missing original Blob invocation")?;
+    let selection = request.selection.as_ref().ok_or("Missing original Blob candidate selection")?;
+    let inventory = selection.inventory.as_ref().ok_or("Missing original SDK sealed inventory")?;
+    stage.catalog.as_ref().ok_or("Missing original Blob catalog authority")?;
+    let security = stage.security.as_ref().ok_or("Missing original Blob security authority")?;
+    if stage.input.is_some() || !stage.retirement_response_sha256.is_empty()
+        || stage.execution_id.is_empty() || stage.invocation_id.len() != 32
+        || stage.request_sha256.len() != 32 || stage.exact_revision_scope_sha256.len() != 32
+        || stage.control_epoch == 0 || stage.execution_owner.is_none()
+        || security.tenant_id.is_empty() || security.principal.is_empty()
+        || !stage.dataset_uri.starts_with("oss://")
+        || selection.append_base.is_some() || selection.retained_media.is_some()
+        || selection.retirement_response_sha256.len() != 32
+        || stage.publication_intent_sha256 != inventory.publication_intent_sha256
+        || inventory.version != 1
+        || inventory.rows == 0 || inventory.rows > 4096
+        || inventory.blob_field_ids.len() != 1 || inventory.blob_field_ids[0] < 0
+        || selection.metadata_budget_bytes < 64 * 1024 || selection.metadata_budget_bytes > 8 * MIB
+        || selection.data_and_media.is_empty() || selection.data_and_media.len() > 256
+        || inventory.members.len() != selection.data_and_media.len() + 2
+    {
+        return Err("Invalid bounded original managed Blob candidate selection".into());
+    }
+    Ok(())
+}
+
+async fn observe_initial_oss_candidate(source: &NativeOssBlobSource, request: &LanceBlobCandidateObserveRequest) -> Result<LanceBlobCandidateObserveResult, String> {
+    use crate::canonical::pangrova::protocol::v2::lance_blob_stage_inventory::member::Role;
+    const MIB: u64 = 1024 * 1024;
+    let selection = request.selection.as_ref().ok_or("Missing original Blob candidate selection")?;
+    let inventory = selection.inventory.as_ref().ok_or("Missing original SDK sealed inventory")?;
+    let sha = |value: &[u8]| -> Result<[u8; 32], String> {
+        value.try_into().map_err(|_| "Original Blob digest length differs".into())
+    };
+    let intent = crate::write_identity::hex_digest(&sha(&inventory.publication_intent_sha256)?);
+    let transaction_id = uuid::Uuid::from_slice(&inventory.transaction_uuid).map_err(|error| error.to_string())?;
+    let mut seal = Sha256::new();
+    seal.update(b"pangrova.lance.managed-blob.members.v1\0");
+    seal.update((inventory.members.len() as u32).to_be_bytes());
+    let mut manifest = None;
+    let mut transaction = None;
+    let mut manifest_sha = None;
+    let mut transaction_sha = None;
+    let mut metadata_bytes = 0_u64;
+    let mut data_bytes = 0_u64;
+    let mut selected = selection.data_and_media.iter();
+    let mut objects = HashMap::new();
+    let mut prior = "";
+    for member in &inventory.members {
+        if prior >= member.relative_path.as_str() || member.size_bytes == 0 || member.size_bytes > 64 * MIB {
+            return Err("Original Blob candidate member ordinal or length differs".into());
+        }
+        prior = member.relative_path.as_str();
+        let role = Role::try_from(member.role).map_err(|_| "Unknown original Blob candidate role")?;
+        let receipt = match role {
+            Role::Manifest => selection.manifest.as_ref().ok_or("Missing original manifest receipt")?,
+            Role::Transaction => selection.transaction.as_ref().ok_or("Missing original transaction receipt")?,
+            Role::Data | Role::Media => selected.next().ok_or("Missing original data/media receipt")?,
+            _ => return Err("Invalid original Blob candidate member role".into()),
+        };
+        if receipt.relative_path != member.relative_path
+            || receipt.revision.as_ref().and_then(|revision| revision.size_bytes) != Some(member.size_bytes)
+            || digest32(receipt.content_sha256.as_ref())? != sha(&member.sha256)? {
+            return Err("Exact candidate receipt differs from original sealed member".into());
+        }
+        let exact = source.open(receipt).await?;
+        // One bounded mebibyte avoids per-64 KiB backend calls for
+        // large staged carriers, retaining the existing joined range grant.
+        let digest = digest_object_window(&exact, MIB as usize).await.map_err(|error| error.to_string())?;
+        if digest != sha(&member.sha256)? || exact.size() != member.size_bytes {
+            return Err("Retained candidate actual content differs from original SDK member".into());
+        }
+        seal.update((member.role as u32).to_be_bytes());
+        seal.update((member.relative_path.len() as u32).to_be_bytes());
+        seal.update(member.relative_path.as_bytes());
+        seal.update(exact.size().to_be_bytes());
+        seal.update(digest);
+        match role {
+            Role::Manifest => {
+                if manifest.replace(exact).is_some() { return Err("Repeated exact candidate manifest".into()); }
+                manifest_sha = Some(digest);
+                metadata_bytes += member.size_bytes;
+            }
+            Role::Transaction => {
+                if transaction.replace(exact).is_some() { return Err("Repeated exact candidate transaction".into()); }
+                transaction_sha = Some(digest);
+                metadata_bytes += member.size_bytes;
+            }
+            Role::Data | Role::Media => {
+                data_bytes += member.size_bytes;
+                if objects.insert((None, exact.location().clone()), exact).is_some() {
+                    return Err("Blob candidate repeats an original exact retained object".into());
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+    let observed_inventory: [u8; 32] = seal.finalize().into();
+    if selected.next().is_some() || metadata_bytes > selection.metadata_budget_bytes
+        || data_bytes == 0 || data_bytes > 256 * MIB
+        || metadata_bytes + data_bytes != inventory.total_bytes
+        || observed_inventory != sha(&inventory.inventory_sha256)? {
+        return Err("Actual retained closure differs from original SDK stage inventory".into());
+    }
+    let original = ManagedBlobCandidateExpectation {
+        intent: &intent, transaction_id, timestamp_nanos: u128::from(inventory.timestamp_nanos),
+        rows: inventory.rows, manifest_sha256: manifest_sha.ok_or("Missing observed manifest hash")?,
+        transaction_sha256: transaction_sha.ok_or("Missing observed transaction hash")?,
+        physical_schema_sha256: sha(&inventory.physical_schema_sha256)?,
+        semantic_schema_sha256: sha(&inventory.semantic_schema_sha256)?,
+        blob_field_ids: inventory.blob_field_ids.clone(),
+        metadata_budget: selection.metadata_budget_bytes,
+    };
+    let observation = crate::managed_blob_write::observe_managed_blob_candidate(source.root(),
+        manifest.ok_or("Missing observed manifest")?, transaction.ok_or("Missing observed transaction")?,
+        objects, &original).await.map_err(|error| error.to_string())?;
+    let schema = arrow_schema::Schema::from(&observation.manifest.schema);
+    Ok(LanceBlobCandidateObserveResult {
+        selection_sha256: Sha256::digest(selection.encode_to_vec()).to_vec(),
+        inventory_sha256: observed_inventory.to_vec(),
+        physical_schema_sha256: crate::physical_file::physical_shape_digest(&schema)
+            .map_err(|error| error.to_string())?.to_vec(),
+        semantic_schema_sha256: SemanticSchemaIdentityV3::from_arrow(&schema).digest().to_vec(),
+        field_rows: observation.field_rows().map_err(|error| error.to_string())?.into_iter()
+            .map(|(id, rows)| FieldRows { field_id: Some(id), rows_sha256: rows.to_vec() }).collect(),
+        rows: observation.manifest.next_row_id, sdk_joined: true,
+        original_observer: request.original_observer.clone(),
+    })
+}
+
+
 /// Borrowed protobuf bytes cross only the synchronous command boundary.
 /// The output is not returned until the actual joined read task has drained.
 unsafe fn decode_request<T: Message + Default>(
@@ -821,6 +977,39 @@ pub unsafe extern "C" fn lance_ffi_plan_oss_blob_manifest_from_joined(
             result
         })?;
         unsafe { *out = into_c_buffer(result); }
+        Ok(0)
+    })
+}
+
+/// Independent original OSS CREATE candidate: no accepted snapshot or PUT owner.
+#[no_mangle]
+pub unsafe extern "C" fn lance_ffi_oss_blob_observe_candidate_from_joined(
+    bytes: *const u8, len: usize, owners: *mut LanceCJoinedReadOwner, count: usize,
+    out: *mut LanceCBuffer,
+) -> i32 {
+    ffi(-1, || {
+        let request: LanceBlobCandidateObserveRequest = unsafe { decode_request(bytes, len, out) }?;
+        validate_initial_oss_candidate(&request)?;
+        if owners.is_null() || count < 3 || count > 258 {
+            return Err("Original OSS Blob candidate requires its bounded verified receipt roster".into());
+        }
+        let slots = unsafe { std::slice::from_raw_parts_mut(owners, count) };
+        let stage = request.stage.as_ref().ok_or("Missing original Blob stage")?;
+        let selection = request.selection.as_ref().ok_or("Missing original Blob selection")?;
+        let mut receipts = vec![selection.manifest.as_ref().ok_or("Missing original manifest")?,
+            selection.transaction.as_ref().ok_or("Missing original transaction")?];
+        receipts.extend(selection.data_and_media.iter());
+        let task = Arc::new(JoinedReadTask::default());
+        let result = complete_command(stage.deadline_epoch_ms, async {
+            let result = async {
+                let source = unsafe { NativeOssBlobSource::take_root(&stage.dataset_uri,
+                    &stage.exact_revision_scope_sha256, &receipts, slots, task.clone(), 258) }?;
+                observe_initial_oss_candidate(&source, &request).await
+            }.await;
+            task.close().await.map_err(|error| error.to_string())?;
+            result
+        })?;
+        unsafe { *out = into_c_buffer(result.encode_to_vec()); }
         Ok(0)
     })
 }

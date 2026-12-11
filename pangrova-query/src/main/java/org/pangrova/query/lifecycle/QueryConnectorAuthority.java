@@ -5,10 +5,12 @@ import org.pangrova.connector.api.query.ConnectorQueryOperation;
 import org.pangrova.connector.api.metadata.ConnectorMetadataLease;
 import org.pangrova.connector.api.metadata.ConnectorMetadataScope;
 import org.pangrova.connector.api.metadata.ConnectorQueryCleanupResult;
+import org.pangrova.connector.api.metadata.OriginalInputDefinitionScope;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 
@@ -19,6 +21,7 @@ final class QueryConnectorAuthority implements ConnectorMetadataScope {
     private final ConnectorQueryAuthority issued;
     private final Map<String, MetadataBegin> metadata = new LinkedHashMap<>();
     private boolean cleaning;
+    private OriginalInputDefinitionScope originalInputDefinition;
 
     QueryConnectorAuthority(QueryStateMachine state, ConnectorQueryAuthority issued) {
         this.state = state;
@@ -27,6 +30,18 @@ final class QueryConnectorAuthority implements ConnectorMetadataScope {
 
     boolean matches(ConnectorQueryAuthority other) {
         return issued == other;
+    }
+
+    synchronized void bindOriginalInputDefinition(OriginalInputDefinitionScope scope) {
+        if (isClosed() || !queryId().equals(scope.executionId())
+                || (originalInputDefinition != null && !originalInputDefinition.equals(scope))) {
+            throw new IllegalStateException("Original input definition differs from this query owner");
+        }
+        originalInputDefinition = scope;
+    }
+
+    @Override public synchronized Optional<OriginalInputDefinitionScope> originalInputDefinition() {
+        return Optional.ofNullable(originalInputDefinition);
     }
 
     @Override public String queryId() {

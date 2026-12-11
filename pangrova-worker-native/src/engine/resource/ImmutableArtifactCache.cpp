@@ -247,7 +247,7 @@ MaterializedArtifact ImmutableArtifactCache::materialize(
     const std::string& storage_binding,
     const std::string& storage_authority,
     std::function<bool()> cancelled,
-    OwnerMemoryResource* scratch_owner) {
+    OwnerMemoryResource* scratch_owner, const OriginalOssBlobRoute* original_blob) {
   // Only the synchronous load leader allocates a transfer/verification
   // window. Neither a verified cache hit nor a follower owns this scratch.
   auto& scratch = scratch_owner ? *scratch_owner : standaloneHeapResource();
@@ -284,8 +284,17 @@ MaterializedArtifact ImmutableArtifactCache::materialize(
       throw std::invalid_argument("Qualified OSS artifact requires its exact bounded storage route");
     }
     resource::requireQualifiedArtifactRevision(authority, object);
-    resource::requireQualifiedOssArtifactRoute(authority, object.opaque_uri(), storage, storage.tenant_id());
+    if (original_blob) {
+      if (!original_blob->input || original_blob->input->SerializeAsString() != authority.SerializeAsString()
+          || original_blob->role != protocol::v2::QualifiedLanceOssBlobWrite::STAGE_PRODUCER) {
+        throw std::invalid_argument("Original Blob input cache differs from its exact elected receipt");
+      }
+      (void)resource::requireOriginalOssBlobRoute(*original_blob, object.opaque_uri(), storage, storage.tenant_id());
+    } else {
+      resource::requireQualifiedOssArtifactRoute(authority, object.opaque_uri(), storage, storage.tenant_id());
+    }
   } else {
+    if (original_blob) throw std::invalid_argument("Original OSS Blob cannot borrow an ordinary S3 cache owner");
     if (versioned && (!object.opaque_uri().starts_with("s3://") || object.s3_version_id() == "null" ||
         object.s3_version_id().size() > 1024)) {
       throw std::invalid_argument("Versioned artifact read requires exact scoped S3 storage authority");
@@ -465,7 +474,9 @@ MaterializedArtifact ImmutableArtifactCache::materialize(
         original_revision.emplace(*provider,
             object.opaque_uri(), object.has_exact_revision() ? object.exact_revision().version_id()
                 : object.s3_version_id(), object.size_bytes(), expected_digest);
-        versioned_storage = resource::openScopedArtifactStorage(*provider, storage_binding);
+        versioned_storage = original_blob
+            ? resource::openScopedOriginalOssBlobStorage(storage_binding, *original_blob, object.opaque_uri())
+            : resource::openScopedArtifactStorage(*provider, storage_binding);
       } else {
         auto fs = facebook::velox::filesystems::getFileSystem(object.opaque_uri(), nullptr);
         if (!fs) throw std::runtime_error("No registered filesystem for artifact object");

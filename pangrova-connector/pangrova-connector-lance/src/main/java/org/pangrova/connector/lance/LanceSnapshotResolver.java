@@ -67,11 +67,26 @@ final class LanceSnapshotResolver {
     }
 
     LanceTableHandle resolve(ConnectorSession session, LanceTableHandle selector) {
-        return select(session, selector).table();
+        return originalEmptyDefinition(session, selector).orElseGet(() -> select(session, selector).table());
     }
 
     LanceTableHandle catalogDefinition(ConnectorSession session, LanceTableHandle selector) {
-        return exactCatalogSelection(session, selector).table();
+        return originalEmptyDefinition(session, selector)
+                .orElseGet(() -> exactCatalogSelection(session, selector).table());
+    }
+
+    private Optional<LanceTableHandle> originalEmptyDefinition(ConnectorSession session, LanceTableHandle selector) {
+        if (selector.datasetUri().startsWith("oss://") && selector.version() == 0
+                && catalog.equals(selector.catalog()) && selector.datasetUri().startsWith(warehouse + "/")) {
+            var scope = LanceOriginalInputDefinitions.scope(session, selector.catalog(), selector.tenantId(),
+                    selector.table());
+            if (scope.isPresent()) {
+                LanceSessionIdentity.requireTenant(session, selector.tenantId());
+                var current = store.get().loadOriginalOssBlobDefinition(scope.orElseThrow());
+                return Optional.of(requireExactEmptyDefinition(current, selector));
+            }
+        }
+        return Optional.empty();
     }
 
     Selection select(ConnectorSession session, LanceTableHandle selector) {

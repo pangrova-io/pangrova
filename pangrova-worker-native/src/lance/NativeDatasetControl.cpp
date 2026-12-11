@@ -412,16 +412,33 @@ proto::RuntimeCommandResponse NativeDatasetControl::controlBlobStageMember(
     lance::detail::requireMemberPath(member.relative_path());
     const auto& root = stage.dataset_uri();
     const auto uri = root + "/" + member.relative_path();
-    // The current managed source execution is still qualified for S3. The
-    // provider SPI remains common; OSS must independently qualify its route.
-    constexpr auto provider = proto::ExactObjectRevisionRef::PROVIDER_S3;
+    const bool oss = root.starts_with("oss://");
+    const auto provider = oss ? proto::ExactObjectRevisionRef::PROVIDER_OSS
+        : proto::ExactObjectRevisionRef::PROVIDER_S3;
+    const auto artifactProvider = oss ? resource::ArtifactObjectProvider::OSS : resource::ArtifactObjectProvider::S3;
     const auto [bucket, key] = resource::requireExactObjectLocation(provider, uri, false);
     (void)bucket;
     const auto& local = resource::requireWorkerLocalStorage(command.worker_local_storage_bindings(),
         stage.catalog(), stage.security().tenant_id(), uri);
     const auto catalogBytes = stage.catalog().SerializeAsString();
-    resource::requireExactObjectRoute({provider, uri, key, stage.exact_revision_scope_sha256(), catalogBytes,
-        root, resource::ExactObjectRouteProfile::ManagedSource}, local, stage.security().tenant_id());
+    const resource::OriginalOssBlobRoute route{root, stage.request_sha256(),
+        type == proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_VERIFY
+            ? proto::QualifiedLanceOssBlobWrite::MEMBER_VERIFY
+            : proto::QualifiedLanceOssBlobWrite::STAGE_PRODUCER, std::nullopt};
+    if (oss) {
+      if (!local.has_qualified_lance_oss_blob_write() ||
+          local.qualified_lance_oss_blob_write().scope_sha256() != stage.exact_revision_scope_sha256()) {
+        throw std::invalid_argument("Original OSS Blob member differs from its exact target scope");
+      }
+      (void)resource::requireOriginalOssBlobRoute(route, uri, local, stage.security().tenant_id());
+    } else {
+      resource::requireExactObjectRoute({provider, uri, key, stage.exact_revision_scope_sha256(), catalogBytes,
+          root, resource::ExactObjectRouteProfile::ManagedSource}, local, stage.security().tenant_id());
+    }
+    const auto openStorage = [&] {
+      return oss ? resource::openScopedOriginalOssBlobStorage(local.SerializeAsString(), route, uri)
+          : resource::openScopedArtifactStorage(artifactProvider, local.SerializeAsString());
+    };
     lance::BlobMemberIntent intent{{}, {}, request.ordinal(), static_cast<uint32_t>(member.role()),
         member.relative_path(), root, uri, {member.sha256(), member.size_bytes()}};
     std::copy_n(stage.publication_intent_sha256().begin(), intent.intent.size(), intent.intent.begin());
@@ -438,7 +455,7 @@ proto::RuntimeCommandResponse NativeDatasetControl::controlBlobStageMember(
     if (type == proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_PUT) {
       if (!governor) throw std::runtime_error("Original Blob PUT requires initialized Native memory owner");
       auto pool = governor->veloxMemoryManager()->addLeafPool("original-lance-blob-member");
-      auto storage = resource::openScopedArtifactStorage(resource::ArtifactObjectProvider::S3, local.SerializeAsString());
+      auto storage = openStorage();
       owner.withStage(invocation, [&](lance::LanceBlobStageTransfer& current) {
         receipt.emplace(current.upload(intent, *storage, *pool, scratch, requireCurrent));
       });
@@ -456,9 +473,9 @@ proto::RuntimeCommandResponse NativeDatasetControl::controlBlobStageMember(
           original.size_bytes() != member.size_bytes()) {
         throw std::invalid_argument("Original Blob readback differs from the durable acknowledged revision");
       }
-      receipt.emplace(resource::ArtifactObjectProvider::S3, uri, original.version_id(), member.size_bytes(),
+      receipt.emplace(artifactProvider, uri, original.version_id(), member.size_bytes(),
           member.sha256());
-      auto storage = resource::openScopedArtifactStorage(resource::ArtifactObjectProvider::S3, local.SerializeAsString());
+      auto storage = openStorage();
       auto budget = std::make_shared<resource::TaskObjectReadBudget>(member.size_bytes());
       lance::LanceBlobStageTransfer::verifyUploaded(intent, *storage, *receipt, *budget, scratch, requireCurrent);
     } else {

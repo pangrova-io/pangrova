@@ -293,6 +293,17 @@ public class QueryStateMachine {
         return connectorAuthority;
     }
 
+    /** Trusted original-input dispatch only; never a client session property or a new query authority. */
+    @org.pangrova.common.api.annotation.Internal
+    public synchronized void bindOriginalInputDefinition(
+            org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope) {
+        if (connectorAuthority == null || !hasJournalOwnership() || connectorAdmissionClosed()
+                || !connectorAuthority.queryId().equals(scope.executionId())) {
+            throw new IllegalStateException("Original input definition requires its admitted current query owner");
+        }
+        connectorAuthority.bindOriginalInputDefinition(scope);
+    }
+
     public synchronized boolean hasConnectorAuthority() {
         return connectorAuthority != null;
     }

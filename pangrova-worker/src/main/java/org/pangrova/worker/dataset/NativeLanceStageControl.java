@@ -1,5 +1,6 @@
 package org.pangrova.worker.dataset;
 
+import com.google.protobuf.ByteString;
 import com.google.protobuf.Any;
 import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.common.concurrency.ThreadSafe;
@@ -19,6 +20,7 @@ import org.pangrova.protocol.v2.RuntimeCommand;
 import org.pangrova.protocol.v2.RuntimeCommandResponse;
 import org.pangrova.protocol.v2.RuntimeCommandType;
 import org.pangrova.worker.catalog.CatalogControlLease;
+import org.pangrova.protocol.v2.QualifiedLanceOssBlobWrite.OwnerRole;
 import org.pangrova.worker.catalog.WorkerCatalogRuntime;
 import org.pangrova.worker.catalog.WorkerStorageRevisionScope;
 import org.pangrova.worker.exception.ControlAdmissionRejectedException;
@@ -83,24 +85,33 @@ final class NativeLanceStageControl implements AutoCloseable {
         if (active != null || !retirements.canPrepare(request.getInvocationId()) || allocation == null) {
             throw new ControlAdmissionRejectedException();
         }
+        if (originalOss(request) && (request.getInput().hasAppendBase()
+                || request.getInput().getAllocation().hasRetainedMedia())) {
+            throw new IllegalArgumentException("Original OSS Blob stage requires its initial CREATE");
+        }
         long requested = resourceGrant(request);
-        CatalogControlLease lease = catalogs.leaseControl(
-                request.getCatalog(), request.getSecurity(), Optional.empty());
+        CatalogControlLease lease = stageLease(request, OwnerRole.STAGE_PRODUCER, request.getRequestSha256());
         long granted = 0;
         boolean entered = false;
         try {
             requireStageScope(request, lease);
             for (var winner : request.getInput().getWinnersList()) {
                 var authority = winner.getIssuedTask().getStorageAuthority();
-                ArtifactStorageAuthorityContract.validate(authority);
+                boolean oss = originalOss(request);
+                if (oss) ArtifactStorageAuthorityContract.validateQualifiedVersionedCandidate(authority);
+                else ArtifactStorageAuthorityContract.validate(authority);
                 if (!authority.getCatalog().equals(request.getCatalog())) {
                     throw new IllegalArgumentException("Original input differs from its catalog deployment");
                 }
                 lease.requireDatasetLocation(authority.getRootUri());
-                org.pangrova.common.file.StorageObjectScope.contained("s3", request.getDatasetUri(),
+                org.pangrova.common.file.StorageObjectScope.contained(oss ? "oss" : "s3", request.getDatasetUri(),
                         authority.getRootUri());
-                WorkerStorageRevisionScope.require(ArtifactStorageAuthorityContract.REVISION_PROFILE,
-                        authority.getRootUri(), authority.getExactRevisionScopeSha256(), lease.storageBinding());
+                if (oss) {
+                    WorkerStorageRevisionScope.requireOriginalBlobInputScope(authority, lease.storageBinding());
+                } else {
+                    WorkerStorageRevisionScope.require(ArtifactStorageAuthorityContract.REVISION_PROFILE,
+                            authority.getRootUri(), authority.getExactRevisionScopeSha256(), lease.storageBinding());
+                }
                 for (var object : winner.getObjectsList()) lease.requireDatasetLocation(object.getOpaqueUri());
             }
             if (request.getInput().hasAppendBase()) {
@@ -162,10 +173,10 @@ final class NativeLanceStageControl implements AutoCloseable {
         var stage = request.getStage();
         if (active != null && active.original().getInvocationId().equals(stage.getInvocationId())) {
             requireOriginal(active.original(), stage);
-            return callMember(command, request, active.catalog());
+            if (!originalOss(stage)) return callMember(command, request, active.catalog());
         }
         if (allocation == null) throw new ControlAdmissionRejectedException();
-        try (var lease = catalogs.leaseControl(stage.getCatalog(), stage.getSecurity(), Optional.empty())) {
+        try (var lease = stageLease(stage, OwnerRole.MEMBER_VERIFY, stage.getRequestSha256())) {
             long requested = request.getMember().getSizeBytes();
             long granted = allocation.reserve(requested);
             try {
@@ -209,7 +220,12 @@ final class NativeLanceStageControl implements AutoCloseable {
         }
         claimOriginalObserver(request);
         if (allocation == null) throw new ControlAdmissionRejectedException();
-        try (var lease = catalogs.leaseControl(stage.getCatalog(), stage.getSecurity(), Optional.empty())) {
+        if (originalOss(stage) && (request.getSelection().hasAppendBase()
+                || request.getSelection().hasRetainedMedia())) {
+            throw new IllegalArgumentException("Original OSS Blob observation requires its initial CREATE");
+        }
+        try (var lease = stageLease(stage, OwnerRole.CANDIDATE_OBSERVER,
+                request.getOriginalObserver().getRequestSha256())) {
             requireStageScope(stage, lease);
             for (var member : request.getSelection().getInventory().getMembersList()) {
                 lease.requireDatasetLocation(stage.getDatasetUri() + "/" + member.getRelativePath());
@@ -259,10 +275,29 @@ final class NativeLanceStageControl implements AutoCloseable {
         }
     }
 
+    private static boolean originalOss(LanceBlobStageControlRequest stage) {
+        return stage.getDatasetUri().startsWith("oss://");
+    }
+
+    private CatalogControlLease stageLease(LanceBlobStageControlRequest stage, OwnerRole role, ByteString owner) {
+        if (originalOss(stage)) return catalogs.leaseOriginalOssBlobStage(stage, role, owner);
+        return catalogs.leaseControl(stage.getCatalog(), stage.getSecurity(), Optional.empty());
+    }
+
     private static void requireStageScope(LanceBlobStageControlRequest stage, CatalogControlLease lease) {
         lease.requireDatasetLocation(stage.getDatasetUri());
-        WorkerStorageRevisionScope.requireSource(stage.getDatasetUri(), stage.getExactRevisionScopeSha256(),
-                lease.storageBinding());
+        if (originalOss(stage)) {
+            var storage = lease.storageBinding();
+            if (!storage.hasQualifiedLanceOssBlobWrite() || storage.hasOrdinaryOssWritePolicy()
+                    || storage.hasQualifiedLanceOssBlobRead()
+                    || !java.security.MessageDigest.isEqual(stage.getExactRevisionScopeSha256().toByteArray(),
+                            storage.getQualifiedLanceOssBlobWrite().getScopeSha256().toByteArray())) {
+                throw new IllegalArgumentException("Original OSS Blob stage scope differs from the actual role");
+            }
+        } else {
+            WorkerStorageRevisionScope.requireSource(stage.getDatasetUri(), stage.getExactRevisionScopeSha256(),
+                    lease.storageBinding());
+        }
     }
 
     private static long resourceGrant(LanceBlobStageControlRequest request) {

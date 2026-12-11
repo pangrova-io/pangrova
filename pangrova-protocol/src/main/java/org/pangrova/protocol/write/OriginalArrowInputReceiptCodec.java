@@ -82,7 +82,11 @@ public final class OriginalArrowInputReceiptCodec {
                     || object.getSizeBytes() > allocation.getMaximumTotalBytes() - bytes) {
                 throw new IllegalArgumentException("Original Arrow receipt differs from its bounded allocated slot");
             }
-            ArtifactStorageAuthorityContract.requireTypedRevision(plan.getStorageAuthority(), object);
+            if (ArtifactStorageAuthorityContract.isOssCandidate(plan.getStorageAuthority())) {
+                ArtifactStorageAuthorityContract.requireQualifiedTypedRevision(plan.getStorageAuthority(), object);
+            } else {
+                ArtifactStorageAuthorityContract.requireTypedRevision(plan.getStorageAuthority(), object);
+            }
             rows += object.getRowCount();
             bytes += object.getSizeBytes();
         }

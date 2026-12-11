@@ -1,5 +1,8 @@
 #include "engine/executor/driver/PlanExecutionWriteSinks.h"
 
+#include "engine/resource/ExactObjectRoute.h"
+#include "engine/resource/FileContentIdentity.h"
+
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -689,8 +692,18 @@ void drainOutputToRetainedLanceInput(
         }
         acknowledgements.resize(targets.size());
         started.resize(targets.size(), false);
-        auto storage = resource::openScopedArtifactStorage(resource::ArtifactObjectProvider::S3,
-            admission.storage_binding);
+        auto openOriginalStorage = [&] {
+          if (!resource::isQualifiedOssArtifact(issued.storage_authority())) {
+            return resource::openScopedArtifactStorage(resource::ArtifactObjectProvider::S3, admission.storage_binding);
+          }
+          if (targets.empty()) throw std::invalid_argument("Original OSS Blob input has no completed bounded segment");
+          resource::FileContentDigest digest;
+          digest.append(issued.SerializeAsString());
+          const resource::OriginalOssBlobRoute source{original.dataset_uri(), digest.finish().sha256,
+              protocol::v2::QualifiedLanceOssBlobWrite::ORIGINAL_INPUT, issued.storage_authority()};
+          return resource::openScopedOriginalOssBlobStorage(admission.storage_binding, source, targets.front().uri);
+        };
+        auto storage = openOriginalStorage();
         std::array<char, 64 * 1024> scratch{};
         const auto requireCurrent = [&] {
           if (stopped() || outcome->load(std::memory_order_acquire) != WriteProducerOutcome::FINALIZING) {

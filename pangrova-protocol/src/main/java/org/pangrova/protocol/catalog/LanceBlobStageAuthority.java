@@ -17,6 +17,19 @@ import java.util.Optional;
  * write capability, an accepted snapshot or permission to retire the live SDK stage.
  */
 public interface LanceBlobStageAuthority {
+    /** Private CREATE metadata only, with its original actual Connector allocation. */
+    default void createInitialOssBlobDefinition(org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope,
+            org.pangrova.connector.api.metadata.SourceTableState table,
+            org.pangrova.connector.api.metadata.NativeOriginalArrowInputAllocation original) {
+        throw new UnsupportedOperationException("Original private OSS Blob definition is unavailable");
+    }
+
+    /** Reopen only the admitted target's current version-zero definition; no accepted source read right. */
+    default Optional<org.pangrova.connector.api.metadata.SourceTableState> loadInitialOssBlobDefinition(
+            org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope) {
+        throw new UnsupportedOperationException("Original private OSS Blob definition lookup is unavailable");
+    }
+
     record StageGrant(SourcePrepareInvocation invocation, LanceBlobStageEvidence.Expected expected,
             boolean firstDispatch) {
         public StageGrant {

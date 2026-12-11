@@ -90,6 +90,29 @@ final class LanceCatalogStore {
         authority.create(state(table));
     }
 
+    void createOriginalBlob(LanceTableHandle table,
+            org.pangrova.connector.api.metadata.NativeOriginalArrowInputAllocation input,
+            org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope) {
+        requireCatalog(table.catalog());
+        if (!(authority instanceof org.pangrova.protocol.catalog.LanceBlobStageAuthority original)) {
+            throw new IllegalStateException("Private initial OSS Blob definition owner is unavailable");
+        }
+        original.createInitialOssBlobDefinition(scope, state(table), input);
+    }
+
+    LanceTableHandle loadOriginalOssBlobDefinition(
+            org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope) {
+        requireCatalog(scope.table().catalog());
+        if (!(authority instanceof org.pangrova.protocol.catalog.LanceBlobStageAuthority original)) {
+            throw new IllegalStateException("Private initial OSS Blob definition owner is unavailable");
+        }
+        var table = original.loadInitialOssBlobDefinition(scope).map(LanceCatalogStore::decode).orElse(null);
+        if (table != null) {
+            LanceManagedBlobDeclaration.qualifiedWriteColumns(table.properties(), table.columns());
+        }
+        return table;
+    }
+
     void replaceUnpublishedDefinition(LanceTableHandle expected, LanceTableHandle next) {
         requireCatalog(expected.catalog());
         requireCatalog(next.catalog());

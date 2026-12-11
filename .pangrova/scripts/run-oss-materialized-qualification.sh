@@ -46,7 +46,8 @@ done < <(find "$stage/lib" -name "$name" -type f -print0)
 # The test itself checks the actual linked native bytes against every staged
 # JNI resource. No image-provenance property is supplied to this local cohort.
 # Select each named acceptance explicitly; an existing green test cannot stand in for a missing second one.
-for suite in IndependentOssMaterializedDatasetE2ETest IndependentLanceOrdinaryPublicationE2ETest; do
+for suite in IndependentOssMaterializedDatasetE2ETest IndependentLanceOrdinaryPublicationE2ETest \
+    IndependentOssManagedBlobPublicationE2ETest; do
   mvn -B -Pnative-runtime,full-regression \
     -pl pangrova-testing/pangrova-testing-integration-tests \
     -Dpangrova.e2e.excludedGroups=none \

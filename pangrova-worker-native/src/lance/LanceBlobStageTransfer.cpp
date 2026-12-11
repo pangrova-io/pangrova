@@ -121,11 +121,13 @@ std::vector<protocol::v2::ArtifactObject> retainedBlobInputObjects(
   }
   std::vector<ArtifactObject> objects;
   objects.reserve(retained.size());
+  const auto provider = resource::qualifiedArtifactProvider(authority);
+  const bool oss = provider == ExactObjectRevisionRef::PROVIDER_OSS;
   for (size_t ordinal = 0; ordinal < retained.size(); ++ordinal) {
     const auto& member = retained[ordinal];
     const auto& revision = member.revision;
     if (member.ordinal != ordinal || member.rows == 0 || member.objectId.empty() ||
-        revision.provider() != resource::ArtifactObjectProvider::S3) {
+        revision.provider() != (oss ? resource::ArtifactObjectProvider::OSS : resource::ArtifactObjectProvider::S3)) {
       throw std::invalid_argument("Original Blob receipt differs from its admitted artifact route");
     }
     ArtifactObject object;
@@ -139,15 +141,15 @@ std::vector<protocol::v2::ArtifactObject> retainedBlobInputObjects(
     object.set_row_count(member.rows);
     object.set_ordinal(member.ordinal);
     object.set_scope(ARTIFACT_OBJECT_SCOPE_WORK_UNIT);
-    object.set_s3_version_id(revision.version());
+    if (!oss) object.set_s3_version_id(revision.version());
     auto* typed = object.mutable_exact_revision();
-    typed->set_provider(ExactObjectRevisionRef::PROVIDER_S3);
+    typed->set_provider(provider);
     typed->set_scope_sha256(authority.exact_revision_scope_sha256());
     const auto location = resource::requireExactObjectLocation(typed->provider(), revision.uri(), false);
     typed->set_object_key(std::string(location.second));
     typed->set_version_id(revision.version());
     typed->set_size_bytes(revision.size());
-    resource::requireTypedArtifactRevision(authority, object);
+    resource::requireQualifiedArtifactRevision(authority, object);
     objects.emplace_back(std::move(object));
   }
   return objects;
@@ -323,7 +325,8 @@ LanceBlobInputSchema LanceBlobStageTransfer::requireElectedInput(
         !attempt.has_execution_owner() || !tasks.insert(attempt.task_id()).second ||
         (previous && key <= *previous) || !sameDigest(issued.logical_allocation_sha256(), allocationSha) ||
         !sameDigest(winner.allocation_sha256(), sha256(issued)) ||
-        authority.catalog().SerializeAsString() != catalogBytes || !authority.require_s3_version() ||
+        authority.catalog().SerializeAsString() != catalogBytes ||
+        (resource::isQualifiedOssArtifact(authority) ? request.has_append_base() : !authority.require_s3_version()) ||
         authority.exact_revision_scope_sha256().size() != 32 ||
         !scopes.insert(authority.root_uri()).second ||
         static_cast<uint32_t>(issued.object_uris_size()) != allocation.maximum_objects() ||
@@ -351,7 +354,7 @@ LanceBlobInputSchema LanceBlobStageTransfer::requireElectedInput(
           input.checksum().digest().size() != 32 || !input.encryption_key_ref().empty()) {
         throw std::invalid_argument("Managed Blob input differs from its complete immutable cohort");
       }
-      resource::requireTypedArtifactRevision(authority, input);
+      resource::requireQualifiedArtifactRevision(authority, input);
       rows += input.row_count();
       bytes += input.size_bytes();
       winnerRows += input.row_count();
@@ -373,7 +376,7 @@ std::unique_ptr<LanceBlobStageTransfer> LanceBlobStageTransfer::fromElectedArrow
     const google::protobuf::RepeatedPtrField<protocol::v2::ObjectStoreExecutionBinding>& workerStorage,
     const LanceCBlobStageOptions& localGrant, std::shared_ptr<arrow::MemoryPool> pool,
     std::shared_ptr<resource::TaskObjectReadBudget> readBudget, std::function<bool()> stopped,
-    uint64_t deadlineEpochMs) {
+    uint64_t deadlineEpochMs, const std::string& datasetUri, const std::string& ownerSha256) {
   if (!pool || !readBudget || !stopped || !localGrant.spill_directory || !*localGrant.spill_directory) {
     throw std::invalid_argument("Managed Blob stage requires its local execution grant");
   }
@@ -390,13 +393,24 @@ std::unique_ptr<LanceBlobStageTransfer> LanceBlobStageTransfer::fromElectedArrow
   // Preflight all independently admitted scopes before the first object
   // read. Resolve credentials only from the actual local catalog deployment.
   const auto& local = resource::requireWorkerLocalStorage(workerStorage, catalog, tenant, "");
+  const bool oss = datasetUri.starts_with("oss://");
+  if (oss && request.has_append_base()) throw std::invalid_argument("Original OSS Blob requires initial CREATE");
   for (const auto& winner : request.winners()) {
     const auto& authority = winner.issued_task().storage_authority();
+    if (resource::isQualifiedOssArtifact(authority) != oss) {
+      throw std::invalid_argument("Original Blob input differs from its actual output provider");
+    }
     resource::validateStorageLocation(local, authority.root_uri());
     for (const auto& object : winner.objects()) {
       resource::validateStorageLocation(local, object.opaque_uri());
-      resource::requireRetainedExactObjectRoute(object.exact_revision(), object.opaque_uri(), catalog,
-          authority.root_uri(), resource::ExactObjectRouteProfile::ArtifactGeneration, local, tenant);
+      if (oss) {
+        const resource::OriginalOssBlobRoute route{datasetUri, ownerSha256,
+            protocol::v2::QualifiedLanceOssBlobWrite::STAGE_PRODUCER, authority};
+        (void)resource::requireOriginalOssBlobRoute(route, object.opaque_uri(), local, tenant);
+      } else {
+        resource::requireRetainedExactObjectRoute(object.exact_revision(), object.opaque_uri(), catalog,
+            authority.root_uri(), resource::ExactObjectRouteProfile::ArtifactGeneration, local, tenant);
+      }
     }
   }
   const auto storage = local.SerializeAsString();
@@ -413,10 +427,13 @@ std::unique_ptr<LanceBlobStageTransfer> LanceBlobStageTransfer::fromElectedArrow
   memory::ArrowMemoryResource scratch(*pool);
   for (int group = 0; group < request.winners_size(); ++group) {
     const auto& winner = request.winners(group);
-    const auto authority = winner.issued_task().storage_authority().SerializeAsString();
+    const auto& authorityWire = winner.issued_task().storage_authority();
+    const auto authority = authorityWire.SerializeAsString();
+    const resource::OriginalOssBlobRoute route{datasetUri, ownerSha256,
+        protocol::v2::QualifiedLanceOssBlobWrite::STAGE_PRODUCER, authorityWire};
     for (const auto& input : winner.objects()) {
       auto lease = resource::ImmutableArtifactCache::instance().materialize(input, remaining, readBudget,
-          storage, authority, cancelled, &scratch);
+          storage, authority, cancelled, &scratch, oss ? &route : nullptr);
       files.push_back({lease.local_path, lease.size_bytes, input.checksum().digest(),
           input.row_count(), 0, input.row_count()});
       remaining -= input.size_bytes();

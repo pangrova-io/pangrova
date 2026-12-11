@@ -298,6 +298,10 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
             bindOrdinaryFile(taskId, request, catalogBinding, tenantId);
             return;
         }
+        if (OriginalOssBlobInputTaskLease.isOriginal(request)) {
+            bindOriginalOssBlobInput(taskId, request, catalogBinding, tenantId);
+            return;
+        }
         // Connector instances hold locally resolved credentials. A deployment
         // shared by tenants must never share the first tenant's connector.
         CatalogEntry entry = catalogs.acquireCatalog(catalogBinding, tenantId);
@@ -359,6 +363,47 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
                 catalogs.releaseCatalog(entry);
             }
         }
+    }
+
+    private void bindOriginalOssBlobInput(String taskId, TaskRequest original,
+            CatalogExecutionBinding catalog, String tenant) {
+        var issued = OriginalOssBlobInputTaskLease.requireOriginal(original);
+        // The installed connector instance is used only to decode its own private output handle.
+        // Its ordinary local policy is not consumed or included in the Blob task.
+        var entry = catalogs.acquireCatalog(catalog, tenant, true);
+        boolean bound = false;
+        try {
+            var runtime = WorkerCatalogRegistry.awaitCatalog(entry);
+            var write = original.getExecutionOptions().getWrite();
+            var output = write.getOutputBinding().getLance();
+            var handle = decodeOutput(runtime, output.getOutputHandle());
+            var declaration = catalogs.acquirePrivateDeclaration(catalog, tenant);
+            boolean retained = false;
+            try {
+                var actual = declaration.declaration();
+                var storage = NativeStorageScopeResolver.originalOssBlobWrite(catalog, tenant,
+                        output.getDatasetUri(), ProtocolChecksums.sha256(issued.toByteArray()).getDigest(),
+                        org.pangrova.protocol.v2.QualifiedLanceOssBlobWrite.OwnerRole.ORIGINAL_INPUT,
+                        actual.declaration().properties(), actual.resolved());
+                var lease = OriginalOssBlobInputTaskLease.bind(original, handle, storage);
+                publish(taskId, new TaskCatalogResources(() -> org.pangrova.common.lifecycle.ResourceCloser.closeAll(
+                        null, declaration::close, () -> catalogs.releaseCatalog(entry)), null, null, null, lease));
+                retained = true;
+                bound = true;
+            } finally {
+                if (!retained) declaration.close();
+            }
+        } finally {
+            if (!bound) catalogs.releaseCatalog(entry);
+        }
+    }
+
+    TaskRequest prepareOriginalOssBlobInput(TaskRequest original) {
+        var task = taskBindings.get(original.getAttempt().getTaskId());
+        if (task == null || task.originalOssBlob() == null) {
+            throw new IllegalStateException("No bound original OSS Blob input task");
+        }
+        return task.originalOssBlob().prepare(original);
     }
 
     private void bindOrdinaryFile(String taskId, TaskRequest original, CatalogExecutionBinding catalog, String tenant) {
@@ -661,6 +706,36 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
         }
     }
 
+    /** Original private Blob lifecycle projection after the existing Worker control verifies its owner. */
+    @Internal
+    public CatalogControlLease leaseOriginalOssBlobStage(
+            org.pangrova.protocol.v2.LanceBlobStageControlRequest stage,
+            org.pangrova.protocol.v2.QualifiedLanceOssBlobWrite.OwnerRole role,
+            com.google.protobuf.ByteString ownerSha256) {
+        if (!stage.getDatasetUri().startsWith("oss://") || !stage.hasCatalog() || !stage.hasSecurity()
+                || stage.getSecurity().getTenantId().isBlank() || stage.getSecurity().getPrincipal().isBlank()
+                || stage.getExactRevisionScopeSha256().size() != 32
+                || role == org.pangrova.protocol.v2.QualifiedLanceOssBlobWrite.OwnerRole.ORIGINAL_INPUT
+                || stage.getInput().hasAppendBase()) {
+            throw new IllegalArgumentException("Original OSS Blob stage requires its private initial owner");
+        }
+        var lease = catalogs.acquirePrivateDeclaration(stage.getCatalog(), stage.getSecurity().getTenantId());
+        try {
+            var actual = lease.declaration();
+            var storage = NativeStorageScopeResolver.originalOssBlobWrite(stage.getCatalog(),
+                    stage.getSecurity().getTenantId(), stage.getDatasetUri(), ownerSha256, role,
+                    actual.declaration().properties(), actual.resolved());
+            if (!MessageDigest.isEqual(stage.getExactRevisionScopeSha256().toByteArray(),
+                    storage.getQualifiedLanceOssBlobWrite().getScopeSha256().toByteArray())) {
+                throw new IllegalArgumentException("Original OSS Blob stage differs from its authorized target scope");
+            }
+            return new CatalogControlLease(lease::close, storage);
+        } catch (RuntimeException | Error failure) {
+            lease.close();
+            throw failure;
+        }
+    }
+
     /** Artifact-only lease, not an ordinary source, connector write or storage capability grant. */
     CatalogControlLease leaseQualifiedTrainingArtifact(ArtifactStorageAuthority authority, SecurityContext security) {
         if (!trainingArtifactQualification || !ArtifactStorageAuthorityContract.isOssCandidate(authority)
@@ -750,5 +825,11 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
     }
 
     private record TaskCatalogResources(Runnable release, CatalogResources resources,
-            OrdinaryFileTaskLease ordinaryFile, RealtimeResources realtime) {}
+            OrdinaryFileTaskLease ordinaryFile, RealtimeResources realtime,
+            OriginalOssBlobInputTaskLease originalOssBlob) {
+        TaskCatalogResources(Runnable release, CatalogResources resources,
+                OrdinaryFileTaskLease ordinaryFile, RealtimeResources realtime) {
+            this(release, resources, ordinaryFile, realtime, null);
+        }
+    }
 }

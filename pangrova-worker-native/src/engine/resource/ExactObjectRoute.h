@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -93,6 +94,19 @@ ExactObjectRoute requireQualifiedOssBlobReadRoute(
     const protocol::v2::ExactObjectRevisionRef& original, std::string_view uri,
     const protocol::v2::CatalogExecutionBinding& catalog, std::string_view root,
     const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& tenant);
+
+// Original private Blob CREATE role and immutable owner. Input artifact roots
+// retain their own scope in addition to the independently frozen target root.
+struct OriginalOssBlobRoute {
+  std::string datasetUri;
+  std::string ownerSha256;
+  protocol::v2::QualifiedLanceOssBlobWrite::OwnerRole role;
+  std::optional<protocol::v2::ArtifactStorageAuthority> input;
+};
+ExactObjectRoute requireOriginalOssBlobRoute(const OriginalOssBlobRoute& original,
+    std::string_view uri, const protocol::v2::ObjectStoreExecutionBinding& local,
+    const std::string& tenant);
+
 
 // Verify the explicit OSS generation scope against the actual resolved storage
 // before opening a provider or accepting a cached original object. URI must

@@ -3301,6 +3301,23 @@ file {
     field { name: "qualified_lance_scalar_read" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.QualifiedLanceScalarRead" json_name: "qualifiedLanceScalarRead" }
     field { name: "qualified_lance_official_index_read" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.QualifiedLanceOfficialIndexRead" json_name: "qualifiedLanceOfficialIndexRead" }
     field { name: "qualified_lance_oss_blob_read" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.QualifiedLanceOssBlobRead" json_name: "qualifiedLanceOssBlobRead" }
+    field { name: "qualified_lance_oss_blob_write" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.QualifiedLanceOssBlobWrite" json_name: "qualifiedLanceOssBlobWrite" }
+  }
+  message_type {
+    name: "QualifiedLanceOssBlobWrite"
+    field { name: "request_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "requestSha256" }
+    field { name: "scope_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "scopeSha256" }
+    field { name: "server_side_encryption" number: 3 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.OrdinaryOssWritePolicy.ServerSideEncryption" json_name: "serverSideEncryption" }
+    field { name: "kms_key_id" number: 4 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "kmsKeyId" }
+    field { name: "owner_role" number: 5 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.QualifiedLanceOssBlobWrite.OwnerRole" json_name: "ownerRole" }
+    enum_type {
+      name: "OwnerRole"
+      value { name: "OWNER_ROLE_UNSPECIFIED" number: 0 }
+      value { name: "ORIGINAL_INPUT" number: 1 }
+      value { name: "STAGE_PRODUCER" number: 2 }
+      value { name: "MEMBER_VERIFY" number: 3 }
+      value { name: "CANDIDATE_OBSERVER" number: 4 }
+    }
   }
   message_type {
     name: "QualifiedLanceOssBlobRead"

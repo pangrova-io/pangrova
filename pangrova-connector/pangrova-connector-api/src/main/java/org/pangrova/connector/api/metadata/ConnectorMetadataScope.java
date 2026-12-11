@@ -4,6 +4,7 @@ import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 
 import java.util.Objects;
+import java.util.Optional;
 import java.util.function.Supplier;
 
 /**
@@ -27,6 +28,9 @@ public interface ConnectorMetadataScope extends ConnectorQueryAuthority {
 
     /** Retains the winning catalog lease once, regardless of which query path resolves it first. */
     ConnectorMetadataLease acquireMetadata(String resolvedCatalog, Supplier<ConnectorMetadataLease> lookup);
+
+    /** Only the actual trusted original input Query may select its private version-zero definition. */
+    default Optional<OriginalInputDefinitionScope> originalInputDefinition() { return Optional.empty(); }
 
     /** Releases retained metadata after physical drain; failed cleanup remains owned for retry. */
     ConnectorQueryCleanupResult cleanupMetadata();

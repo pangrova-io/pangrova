@@ -2056,9 +2056,11 @@ executor::WriteConfigInfo parseWriteOptions(
     const bool originalCreate = create && !lance.has_base_snapshot();
     const bool originalAppend = lance.operation() == proto::LANCE_WRITE_OPERATION_APPEND &&
         lance.has_base_snapshot() && lance.expected_read_version() > 0;
-    if ((!originalCreate && !originalAppend) ||
+    const bool oss = lance.dataset_uri().starts_with("oss://");
+    if ((!originalCreate && !originalAppend) || (oss && (!originalCreate || input.has_retained_media())) ||
         issued.task_attempt().SerializeAsString() != serialized_attempt ||
-        !issued.has_storage_authority() || !authority.require_s3_version() ||
+        !issued.has_storage_authority() ||
+        (oss ? !pangrova::resource::isQualifiedOssArtifact(authority) : !authority.require_s3_version()) ||
         authority.exact_revision_scope_sha256().size() != 32 || authority.root_uri() != root ||
         authority.catalog().SerializeAsString() != catalog.SerializeAsString() ||
         issued.logical_allocation_sha256().algorithm() != proto::Checksum::ALGORITHM_SHA256 ||
@@ -2440,12 +2442,19 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request,
           for (const auto& uri : issued.object_uris()) {
             const auto& local = pangrova::resource::requireWorkerLocalStorage(
                 request.worker_local_storage_bindings(), authority.catalog(), request.security().tenant_id(), uri);
-            constexpr auto provider = proto::ExactObjectRevisionRef::PROVIDER_S3;
-            const auto location = pangrova::resource::requireExactObjectLocation(provider, uri, false);
-            pangrova::resource::requireExactObjectRoute({provider, uri, std::string(location.second),
-                authority.exact_revision_scope_sha256(), authority.catalog().SerializeAsString(), authority.root_uri(),
-                pangrova::resource::ExactObjectRouteProfile::ArtifactGeneration},
-                local, request.security().tenant_id());
+            if (pangrova::resource::isQualifiedOssArtifact(authority)) {
+              const auto bytes = issued.SerializeAsString();
+              const pangrova::resource::OriginalOssBlobRoute route{original.dataset_uri(),
+                  sha256(bytes.data(), bytes.size()), proto::QualifiedLanceOssBlobWrite::ORIGINAL_INPUT, authority};
+              (void)pangrova::resource::requireOriginalOssBlobRoute(route, uri, local, request.security().tenant_id());
+            } else {
+              constexpr auto provider = proto::ExactObjectRevisionRef::PROVIDER_S3;
+              const auto location = pangrova::resource::requireExactObjectLocation(provider, uri, false);
+              pangrova::resource::requireExactObjectRoute({provider, uri, std::string(location.second),
+                  authority.exact_revision_scope_sha256(), authority.catalog().SerializeAsString(), authority.root_uri(),
+                  pangrova::resource::ExactObjectRouteProfile::ArtifactGeneration},
+                  local, request.security().tenant_id());
+            }
           }
         }
       }

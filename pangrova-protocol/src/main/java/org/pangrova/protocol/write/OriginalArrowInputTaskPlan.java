@@ -151,10 +151,23 @@ public final class OriginalArrowInputTaskPlan {
     }
 
     private static String requireRoot(LanceWriteBinding lance, ArtifactStorageAuthority authority) {
-        ArtifactStorageAuthorityContract.validate(authority);
+        boolean oss = lance.getDatasetUri().startsWith("oss://");
+        if (oss) {
+            // The existing private CREATE owner supplies the attempt-local typed OSS receipt.
+            // APPEND and retained media still require their separate same-parent contract.
+            if (lance.getOperation() != LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE
+                    || lance.getExpectedReadVersion() != 0 || lance.hasBaseSnapshot()
+                    || lance.getOriginalInputAllocation().hasRetainedMedia()
+                    || !ArtifactStorageAuthorityContract.isOssCandidate(authority)) {
+                throw new IllegalArgumentException("Original OSS Blob input requires the private initial CREATE");
+            }
+            ArtifactStorageAuthorityContract.validateQualifiedVersionedCandidate(authority);
+        } else {
+            ArtifactStorageAuthorityContract.validate(authority);
+        }
         var root = lance.getDatasetUri() + "/" + lance.getTransactionStagingPrefix() + "/original-arrow";
-        StorageObjectScope.object("s3", lance.getDatasetUri(), root);
-        if (!authority.getCatalog().equals(lance.getCatalog()) || !authority.getRequireS3Version()
+        StorageObjectScope.object(oss ? "oss" : "s3", lance.getDatasetUri(), root);
+        if (!authority.getCatalog().equals(lance.getCatalog()) || authority.getRequireS3Version() == oss
                 || authority.getExactRevisionScopeSha256().size() != 32 || !authority.getRootUri().equals(root)) {
             throw new IllegalArgumentException("Original Arrow input requires its already qualified storage scope");
         }

@@ -140,6 +140,10 @@ public final class LanceMetadata implements ConnectorMetadata,
 
     @Override public ConnectorTableHandle getTableHandle(ConnectorSession session, SchemaTableName tableName) {
         String tenant = LanceSessionIdentity.tenant(session);
+        if (warehouse.startsWith("oss://")) {
+            var scope = LanceOriginalInputDefinitions.scope(session, catalog, tenant, tableName);
+            if (scope.isPresent()) return store.get().loadOriginalOssBlobDefinition(scope.orElseThrow());
+        }
         return store.get().load(catalog, tenant, tableName);
     }
 
@@ -296,7 +300,13 @@ public final class LanceMetadata implements ConnectorMetadata,
     @Override public ConnectorOutputTableHandle beginOriginalInputInsert(ConnectorSession session,
             ConnectorTableHandle table, org.pangrova.connector.api.metadata.NativeOriginalInputLimits limits) {
         var requested = requireTable(session, table);
-        var current = store.get().load(requested.catalog(), requested.tenantId(), requested.table());
+        if (requested.datasetUri().startsWith("oss://") && requested.version() != 0) {
+            throw new IllegalArgumentException("Private OSS Blob input requires the original empty definition");
+        }
+        var current = requested.datasetUri().startsWith("oss://")
+                ? store.get().loadOriginalOssBlobDefinition(LanceOriginalInputDefinitions.scope(session,
+                        requested.catalog(), requested.tenantId(), requested.table()).orElseThrow())
+                : store.get().load(requested.catalog(), requested.tenantId(), requested.table());
         NativeWriteOperation operation;
         if (requested.version() == 0) {
             LanceSnapshotResolver.requireExactEmptyDefinition(current, requested);
@@ -342,7 +352,12 @@ public final class LanceMetadata implements ConnectorMetadata,
         var frozen = LanceManagedBlobDeclaration.allocate(output, observed, rows, objectBytes, totalBytes, objects);
         var original = output.withOriginalInput(frozen);
         // Validate both original declaration and exact input before persisting the definition.
-        store.get().create(table);
+        if (table.datasetUri().startsWith("oss://")) {
+            var scope = LanceOriginalInputDefinitions.scope(session, catalog, tenant, table.table()).orElseThrow();
+            store.get().createOriginalBlob(table, frozen, scope);
+        } else {
+            store.get().create(table);
+        }
         return original;
     }
 

@@ -58,9 +58,10 @@ public final class LanceBlobStageMemberCodec {
     private static ExactObjectRevision.Target target(LanceBlobStageMemberRequest value) {
         String root = value.getStage().getDatasetUri();
         String scheme = URI.create(root).getScheme();
-        // The current managed source authority is still qualified for S3.
-        // The exact provider SPI can later admit OSS through its own route.
-        if (!"s3".equals(scheme)) throw new IllegalArgumentException("Unqualified managed Blob member provider");
+        // The stage owner, not this wire codec, admits the private original provider.
+        if (!"s3".equals(scheme) && !"oss".equals(scheme)) {
+            throw new IllegalArgumentException("Unqualified managed Blob member provider");
+        }
         String location = StorageObjectScope.object(scheme, root, root + "/" + value.getMember().getRelativePath());
         return new ExactObjectRevision.Target(StorageType.valueOf(scheme.toUpperCase(Locale.ROOT)),
                 HexFormat.of().formatHex(value.getStage().getExactRevisionScopeSha256().toByteArray()),

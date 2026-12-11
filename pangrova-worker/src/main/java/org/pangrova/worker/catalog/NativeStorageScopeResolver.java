@@ -134,6 +134,35 @@ final class NativeStorageScopeResolver {
                 .setScopeSha256(acceptedScope).setRequestSha256(requestSha256)).build();
     }
 
+    /** Project the original private Blob CREATE from its own live catalog declaration. */
+    static ObjectStoreExecutionBinding originalOssBlobWrite(CatalogExecutionBinding catalog, String tenant,
+            String datasetUri, com.google.protobuf.ByteString ownerSha256,
+            org.pangrova.protocol.v2.QualifiedLanceOssBlobWrite.OwnerRole role,
+            Map<String, String> raw, Map<String, String> resolved) {
+        var options = CatalogStorageRoutingContract.originalOssEncryptionOptions(raw);
+        CatalogStorageRoutingContract.validateResolved(catalog.getConnectorProvider(), raw, resolved);
+        if (!options.equals(CatalogStorageRoutingContract.originalOssEncryptionOptions(resolved))
+                || !datasetUri.startsWith("oss://") || ownerSha256.size() != 32
+                || role == org.pangrova.protocol.v2.QualifiedLanceOssBlobWrite.OwnerRole.OWNER_ROLE_UNSPECIFIED
+                || role == org.pangrova.protocol.v2.QualifiedLanceOssBlobWrite.OwnerRole.UNRECOGNIZED) {
+            throw new IllegalArgumentException("Original OSS Blob output scope differs from its declaration");
+        }
+        var storage = createOssCandidate(catalog, tenant, resolved);
+        requireLocation(storage, datasetUri);
+        var oss = storage.getOss();
+        var route = org.pangrova.filesystem.api.object.ObjectLocation.forRoot(
+                org.pangrova.connector.api.metadata.AcceptedSourceSnapshot.REVISION_PROFILE,
+                org.pangrova.common.enums.StorageType.OSS, datasetUri, oss.getEndpoint(), oss.getRegion(),
+                Map.of(), options);
+        var mode = org.pangrova.protocol.v2.OrdinaryOssWritePolicy.ServerSideEncryption.valueOf(
+                options.get("sse-type"));
+        return storage.toBuilder().setQualifiedLanceOssBlobWrite(org.pangrova.protocol.v2.QualifiedLanceOssBlobWrite
+                .newBuilder().setServerSideEncryption(mode).setKmsKeyId(options.get("sse-kms-key-id"))
+                .setScopeSha256(com.google.protobuf.ByteString.copyFrom(
+                        java.util.HexFormat.of().parseHex(route.revisionScopeSha256())))
+                .setRequestSha256(ownerSha256).setOwnerRole(role)).build();
+    }
+
     private static S3ExecutionSettings s3(Map<String, String> values) {
         String endpoint = required(values, "native.storage.s3.endpoint");
         URI uri = URI.create(endpoint);

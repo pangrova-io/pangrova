@@ -203,4 +203,32 @@ public final class WorkerStorageRevisionScope {
             throw new SecurityException("Exact revision scope differs from the actual admitted storage route");
         }
     }
+
+    /** Reopen only the independently scoped issued original Blob input generation. */
+    @org.pangrova.common.api.annotation.Internal
+    public static void requireOriginalBlobInputScope(ArtifactStorageAuthority authority,
+            ObjectStoreExecutionBinding storage) {
+        ArtifactStorageAuthorityContract.validateQualifiedVersionedCandidate(authority);
+        if (!ArtifactStorageAuthorityContract.isOssCandidate(authority)
+                || !authority.getCatalog().equals(storage.getCatalog())
+                || !storage.hasOss() || !storage.hasQualifiedLanceOssBlobWrite()
+                || storage.hasOrdinaryOssWritePolicy() || storage.hasQualifiedLanceOssBlobRead()) {
+            throw new IllegalArgumentException("Original OSS Blob input requires its separate authorized scope");
+        }
+        var oss = storage.getOss();
+        var policy = storage.getQualifiedLanceOssBlobWrite();
+        var addressing = org.pangrova.protocol.catalog.CatalogStorageRoutingContract.ossAddressing(oss);
+        var location = org.pangrova.filesystem.api.object.ObjectLocation.forRoot(
+                ArtifactStorageAuthorityContract.REVISION_PROFILE, org.pangrova.common.enums.StorageType.OSS,
+                authority.getRootUri(), oss.getEndpoint(), oss.getRegion(), java.util.Map.of(), java.util.Map.of(
+                        "path-style-access", Boolean.toString(addressing.pathStyle()),
+                        org.pangrova.common.enums.StorageAddressingMode.OPTION, addressing.literal(),
+                        "sse-type", policy.getServerSideEncryption().name(), "sse-kms-key-id", policy.getKmsKeyId()));
+        NativeStorageScopeResolver.requireLocation(storage, authority.getRootUri());
+        if (!java.security.MessageDigest.isEqual(authority.getExactRevisionScopeSha256().toByteArray(),
+                java.util.HexFormat.of().parseHex(location.revisionScopeSha256()))) {
+            throw new IllegalArgumentException("Original OSS Blob input scope differs from its exact local route");
+        }
+    }
+
 }

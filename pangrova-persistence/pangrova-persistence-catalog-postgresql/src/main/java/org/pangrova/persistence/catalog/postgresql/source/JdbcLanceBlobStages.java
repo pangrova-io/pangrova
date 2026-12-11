@@ -2,6 +2,7 @@ package org.pangrova.persistence.catalog.postgresql.source;
 
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
@@ -80,6 +81,71 @@ final class JdbcLanceBlobStages {
             insert.executeUpdate();
         }
         return new StageGrant(invocation, expected, true);
+    }
+
+    /** Reopen the actual V191/V269/V330 initial OSS closure, never an ordinary final-file seal. */
+    static boolean hasOriginalInitialOssSeal(Connection c, AcceptedSourceSnapshot reference, boolean accepted)
+            throws SQLException {
+        if (!reference.datasetUri().startsWith("oss://") || reference.version() != 1
+                || reference.exactRevisionScopeSha256().isBlank()) return false;
+        try (var query = c.prepareStatement("""
+                SELECT EXISTS(SELECT 1 FROM managed_lance_blob_stages WHERE fingerprint=?) AS enrolled,
+                    EXISTS(SELECT 1 FROM managed_lance_blob_stages b
+                        JOIN managed_source_publications p USING(fingerprint)
+                        JOIN managed_source_exact_closure_intents i USING(fingerprint)
+                        JOIN managed_source_exact_closure_seals s USING(fingerprint)
+                        JOIN managed_source_prepare_invocations producer ON producer.invocation_id=b.invocation_id
+                        JOIN managed_source_prepare_invocations observer
+                            ON observer.invocation_id=b.candidate_observer_invocation_id
+                        JOIN managed_source_exact_closure_receipts r ON r.fingerprint=s.fingerprint
+                            AND r.relative_path=s.manifest_relative_path
+                        WHERE b.fingerprint=? AND p.state IN ('PREPARED','ACCEPTED') AND (NOT ? OR p.state='ACCEPTED')
+                            AND p.catalog_name=? AND p.catalog_incarnation=? AND p.catalog_revision=?
+                            AND p.tenant_id=? AND p.table_id=? AND p.generation=? AND p.dataset_uri=?
+                            AND p.base_version=0 AND p.published_version=1 AND p.inherited_membership IS NULL
+                            AND p.exact_receipt_protocol=3 AND p.exact_revision_scope_sha256=?
+                            AND i.scope_sha256=p.exact_revision_scope_sha256 AND i.base_membership IS NULL
+                            AND p.manifest_relative_path=? AND p.manifest_sha256=? AND p.schema_sha256=?
+                            AND p.manifest_size=? AND p.naming_scheme='V2'
+                            AND r.provider='OSS' AND r.scope_sha256=i.scope_sha256
+                            AND r.size_bytes=p.manifest_size AND r.content_sha256=encode(p.manifest_sha256,'hex')
+                            AND b.retirement_bytes IS NOT NULL AND b.candidate_observation_bytes IS NOT NULL
+                            AND producer.state='DRAINED' AND producer.fingerprint=p.fingerprint
+                            AND producer.execution_id=p.execution_id AND s.invocation_id=b.invocation_id
+                            AND producer.response_sha256=sha256(b.retirement_bytes)
+                            AND s.response_sha256=sha256(b.retirement_bytes)
+                            AND observer.state='DRAINED' AND observer.fingerprint=p.fingerprint
+                            AND observer.execution_id=p.execution_id
+                            AND observer.worker_endpoint=b.candidate_observer_endpoint
+                            AND observer.worker_endpoint<>producer.worker_endpoint
+                            AND observer.response_sha256=sha256(b.candidate_observation_bytes)
+                            AND s.candidate_observation_sha256=sha256(b.candidate_observation_bytes)) AS sealed
+                """)) {
+            int index = 1;
+            query.setString(index++, reference.membershipId());
+            query.setString(index++, reference.membershipId());
+            query.setBoolean(index++, accepted);
+            query.setString(index++, reference.deployment().catalog());
+            query.setString(index++, reference.deployment().incarnation());
+            query.setLong(index++, reference.acceptedOriginRevision());
+            query.setString(index++, reference.tenant());
+            query.setString(index++, reference.tableId());
+            query.setLong(index++, reference.generation());
+            query.setString(index++, reference.datasetUri());
+            query.setString(index++, reference.exactRevisionScopeSha256());
+            query.setString(index++, reference.manifestRelativePath());
+            query.setBytes(index++, reference.manifestSha256());
+            query.setBytes(index++, reference.schemaSha256());
+            query.setLong(index, reference.manifestSize());
+            try (var row = query.executeQuery()) {
+                if (!row.next()) throw new IllegalStateException("Missing original OSS Blob closure observation");
+                if (!row.getBoolean("enrolled")) return false;
+                if (!row.getBoolean("sealed")) {
+                    throw new IllegalStateException("Original OSS Blob closure lacks its exact independent seal");
+                }
+                return true;
+            }
+        }
     }
 
     static Optional<StageGrant> reopen(Connection c, SourcePublicationReservation reservation) throws SQLException {

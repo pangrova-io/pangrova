@@ -19,6 +19,7 @@ namespace facebook::velox::memory { class MemoryPool; }
 
 namespace pangrova::resource {
 class ScopedMultipartTransport;
+struct OriginalOssBlobRoute;
 struct NativeMultipartWritePolicy;
 
 // Scoped, version-aware artifact owner SPI. Native task identity and root
@@ -133,6 +134,10 @@ class ScopedArtifactStorage {
 // rejected at the factory boundary.
 std::unique_ptr<ScopedArtifactStorage> openScopedArtifactStorage(
     ArtifactObjectProvider provider, const std::string& binding);
+
+/** Private original Blob CREATE, never a generic artifact qualification or an ordinary writer. */
+std::unique_ptr<ScopedArtifactStorage> openScopedOriginalOssBlobStorage(const std::string& binding,
+    const OriginalOssBlobRoute& original, std::string_view exactChild);
 
 // Same scoped provider factory, with explicit original multipart transport
 // selection with the caller's explicit original policy. S3 uses the existing

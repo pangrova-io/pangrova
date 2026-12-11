@@ -9,7 +9,7 @@
 #include <string>
 #include <utility>
 
-namespace pangrova::resource { class TaskObjectReadBudget; class OwnerMemoryResource; }
+namespace pangrova::resource { class TaskObjectReadBudget; class OwnerMemoryResource; struct OriginalOssBlobRoute; }
 
 #include "pangrova/protocol/v2/execution_binding.pb.h"
 
@@ -62,7 +62,8 @@ class ImmutableArtifactCache final {
       const std::string& storage_binding = {},
       const std::string& storage_authority = {},
       std::function<bool()> cancelled = {},
-      OwnerMemoryResource* scratch_owner = nullptr);
+      OwnerMemoryResource* scratch_owner = nullptr,
+      const OriginalOssBlobRoute* original_blob = nullptr);
 
  private:
   struct State;

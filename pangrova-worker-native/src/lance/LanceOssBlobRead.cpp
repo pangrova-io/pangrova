@@ -130,4 +130,66 @@ std::string runQualifiedOssBlobRead(
 #endif
 }
 
+std::string runQualifiedOssBlobCandidate(const protocol::v2::LanceBlobCandidateObserveRequest& request,
+    std::string_view canonicalRequest, const std::string& localStorage) {
+#if !defined(PANGROVA_LINK_OSS_READER)
+  (void)request; (void)canonicalRequest; (void)localStorage;
+  throw std::invalid_argument("Original OSS Blob candidate requires the linked V4 owner");
+#else
+  const auto& stage = request.stage();
+  const auto& selection = request.selection();
+  const auto& observer = request.original_observer();
+  pb::ObjectStoreExecutionBinding storage;
+  require(storage.ParseFromString(localStorage) && storage.GetReflection()->GetUnknownFields(storage).empty()
+      && storage.has_qualified_lance_oss_blob_write() && !storage.has_ordinary_oss_write_policy()
+      && !storage.has_qualified_lance_oss_blob_read() && storage.has_oss() && !storage.has_s3()
+      && stage.has_catalog() && stage.has_security() && request.has_original_observer()
+      && observer.request_sha256().size() == 32 && selection.has_manifest() && selection.has_transaction()
+      && selection.data_and_media_size() > 0 && selection.data_and_media_size() <= 256
+      && !selection.has_append_base() && !selection.has_retained_media()
+      && !canonicalRequest.empty() && canonicalRequest.size() <= kMaxResponseBytes);
+  const resource::OriginalOssBlobRoute original{stage.dataset_uri(), observer.request_sha256(),
+      pb::QualifiedLanceOssBlobWrite::CANDIDATE_OBSERVER, std::nullopt};
+  const auto& policy = storage.qualified_lance_oss_blob_write();
+  require(policy.scope_sha256() == stage.exact_revision_scope_sha256());
+  const auto route = resource::requireOriginalOssBlobRoute(original,
+      stage.dataset_uri() + "/" + selection.manifest().relative_path(), storage, stage.security().tenant_id());
+  const auto algorithm = policy.server_side_encryption() == pb::OrdinaryOssWritePolicy::AES256 ? "AES256" : "KMS";
+  const resource::OssEncryptionPolicy encryption(algorithm, policy.kms_key_id());
+  const auto session = std::make_shared<const resource::OssProviderSession>(route, storage);
+  constexpr uint64_t originalCandidateRead = 768ULL * 1024 * 1024;
+  const auto budget = std::make_shared<resource::TaskObjectReadBudget>(originalCandidateRead);
+  const auto calls = std::make_shared<std::atomic_uint32_t>(kMaxOriginalBackendCalls);
+  using Lease = resource::StorageReadLease;
+  const auto lease = std::make_shared<Lease>(budget, Lease::Deadline::max(), 1, resource::kExactReadRangeBytes);
+  std::vector<const pb::LanceReadObjectReceipt*> members{&selection.manifest(), &selection.transaction()};
+  for (const auto& member : selection.data_and_media()) members.push_back(&member);
+  const auto root = stage.dataset_uri();
+  ResponseBuffer buffer;
+  try {
+    LanceOriginalReadOwners owners(LanceOriginalReadOwners::OssBlobCandidateTag{}, stage.catalog(), original,
+        stage.exact_revision_scope_sha256(), members, storage, stage.security().tenant_id(), lease,
+        stage.deadline_epoch_ms(), Lease::Deadline::max(),
+        [session, root, encryption, calls](const pb::LanceReadObjectReceipt& receipt) {
+          const auto& revision = receipt.revision();
+          auto reader = session->openVersion(root + "/" + receipt.relative_path(), revision.version_id(),
+              revision.size_bytes(), encryption);
+          return std::make_unique<BoundedOriginalOssReader>(std::move(reader), calls);
+        });
+    auto slots = owners.slots();
+    const auto status = lance_ffi_oss_blob_observe_candidate_from_joined(
+        reinterpret_cast<const uint8_t*>(canonicalRequest.data()), canonicalRequest.size(),
+        slots.data(), slots.size(), &buffer.value);
+    require(status == 0 && buffer.value.data && buffer.value.len > 0 && buffer.value.len <= kMaxResponseBytes);
+  } catch (...) {
+    lease->revokeAndDrain();
+    budget->stopAndDrain();
+    throw;
+  }
+  lease->revokeAndDrain();
+  budget->stopAndDrain();
+  return {reinterpret_cast<const char*>(buffer.value.data), buffer.value.len};
+#endif
+}
+
 }  // namespace pangrova::lance

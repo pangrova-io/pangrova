@@ -1091,8 +1091,17 @@ proto::LanceBlobCandidateObserveResult LanceDatasetPublication::observeBlobCandi
       selection.metadata_budget_bytes() <= 8 * 1024 * 1024 && selection.data_and_media_size() > 0 &&
       selection.data_and_media_size() <= 256 && inventory.members_size() == selection.data_and_media_size() + 2,
       "Blob candidate observation requires bounded original retained stage");
-  auto result = blobCommand<proto::LanceBlobCandidateObserveRequest, proto::LanceBlobCandidateObserveResult>(
-      request, storageBinding, lance_ffi_blob_observe_candidate);
+  proto::LanceBlobCandidateObserveResult result;
+  if (stage.dataset_uri().starts_with("oss://")) {
+    require(!append, "Original OSS Blob candidate requires its private initial CREATE");
+    ensureRuntime();
+    const auto response = runQualifiedOssBlobCandidate(request, canonical(request), storageBinding);
+    require(result.ParseFromString(response), "Original OSS Blob candidate returned an invalid result");
+    validateKnownFields(result);
+  } else {
+    result = blobCommand<proto::LanceBlobCandidateObserveRequest, proto::LanceBlobCandidateObserveResult>(
+        request, storageBinding, lance_ffi_blob_observe_candidate);
+  }
   require(result.sdk_joined() && result.has_original_observer() &&
       canonical(result.original_observer()) == canonical(observer) &&
       equal(sha256(canonical(selection)), result.selection_sha256()) &&

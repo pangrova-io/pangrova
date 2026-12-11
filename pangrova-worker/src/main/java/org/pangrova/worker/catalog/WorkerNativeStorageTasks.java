@@ -31,6 +31,10 @@ public final class WorkerNativeStorageTasks {
         if (request.getWorkerLocalStorageBindingsCount() != 0 || request.hasWorkerLocalCopyInput()) {
             throw new SecurityException("Network TaskRequest must not contain Worker-local storage settings");
         }
+        if (OriginalOssBlobInputTaskLease.isOriginal(request)) {
+            if (catalogs == null) throw new IllegalStateException("No original OSS Blob input admission");
+            return catalogs.prepareOriginalOssBlobInput(request);
+        }
         if (request.getExecutionOptions().getWrite().getOutputBinding().getLance().hasOrdinaryFile()) {
             if (catalogs == null) throw new IllegalStateException("No original CREATE admission");
             return catalogs.prepareOrdinaryFile(request);
