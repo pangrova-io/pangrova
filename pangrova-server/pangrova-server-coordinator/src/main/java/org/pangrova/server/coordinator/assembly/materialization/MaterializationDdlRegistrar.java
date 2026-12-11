@@ -7,6 +7,7 @@ import org.pangrova.coordinator.materialization.KernelMaterializationObservabili
 import org.pangrova.coordinator.materialization.KernelMaterializedViewService;
 import org.pangrova.coordinator.materialization.MaterializationKernelFactory;
 import javax.sql.DataSource;
+import org.pangrova.persistence.materialization.postgresql.JdbcNativeMaterializationCommits;
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
 import org.pangrova.coordinator.query.execution.dispatch.MetadataExecutionFactory;
 import org.pangrova.coordinator.query.execution.dispatch.NativeDmlCompileFunction;
@@ -71,7 +72,7 @@ public final class MaterializationDdlRegistrar {
                 Objects.requireNonNull(catalogs, "catalogs"),
                 Objects.requireNonNull(coordination, "coordination"),
                 new CtasTask(tableDdl, dmlDispatch, compiler),
-                Objects.requireNonNull(metadataDataSource, "metadataDataSource"),
+                new JdbcNativeMaterializationCommits(metadataDataSource),
                 accessControl,
                 compiler,
                 MaterializationExtensionRegistry.discover(MaterializationDdlRegistrar.class.getClassLoader()),

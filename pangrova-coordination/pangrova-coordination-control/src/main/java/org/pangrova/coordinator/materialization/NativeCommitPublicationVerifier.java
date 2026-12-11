@@ -1,11 +1,6 @@
 package org.pangrova.coordinator.materialization;
 
-import java.sql.Connection;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
-import java.sql.SQLException;
-import java.util.HexFormat;
-import javax.sql.DataSource;
+import org.pangrova.persistence.materialization.api.publication.NativeMaterializationCommits;
 import org.pangrova.materialization.api.exception.MaterializationException;
 import org.pangrova.materialization.api.port.PublicationVerification;
 import org.pangrova.materialization.api.port.PublicationVerifier;
@@ -20,42 +15,20 @@ import org.pangrova.materialization.api.port.PublicationVerifier;
  */
 public final class NativeCommitPublicationVerifier implements PublicationVerifier {
 
-    private final DataSource dataSource;
+    private final NativeMaterializationCommits commits;
 
-    public NativeCommitPublicationVerifier(DataSource dataSource) {
-        this.dataSource = dataSource;
+    public NativeCommitPublicationVerifier(NativeMaterializationCommits commits) {
+        this.commits = java.util.Objects.requireNonNull(commits, "commits");
     }
 
     @Override
     public void verify(PublicationVerification verification) {
         String anchor = verification.attempt().fence().executionAnchor();
-        String candidate = verification.generation().physicalTable().catalog() + '.'
-                + verification.generation().physicalTable().schema() + '.'
-                + verification.generation().physicalTable().table();
-        try (Connection connection = dataSource.getConnection();
-             PreparedStatement statement = connection.prepareStatement(
-                     "SELECT catalog_name, table_name, commit_fingerprint, manifest_sha256 "
-                             + "FROM materialization.native_commit_capture WHERE query_id=?")) {
-            statement.setString(1, anchor);
-            try (ResultSet result = statement.executeQuery()) {
-                if (!result.next()) {
-                    throw MaterializationException.evidenceMismatch(
-                            "publication has no native commit capture for anchor " + anchor);
-                }
-                String capturedCandidate = result.getString("catalog_name") + '.'
-                        + result.getString("table_name");
-                String manifest = HexFormat.of().formatHex(result.getBytes("manifest_sha256"));
-                if (!candidate.equals(capturedCandidate)
-                        || !verification.evidence().commitFingerprint()
-                                .equals(result.getString("commit_fingerprint"))
-                        || !verification.evidence().manifestHash().equals(manifest)) {
-                    throw MaterializationException.evidenceMismatch(
-                            "commit evidence does not match the native commit of " + capturedCandidate);
-                }
-            }
-        } catch (SQLException failure) {
-            throw MaterializationException.repositoryFailure(
-                    "native commit verification failed", failure);
+        var capture = commits.capture(anchor).orElseThrow(() -> MaterializationException.evidenceMismatch(
+                "publication has no native commit capture for anchor " + anchor));
+        if (!capture.belongsTo(verification.attempt()) || !capture.matches(verification.evidence())) {
+            throw MaterializationException.evidenceMismatch(
+                    "commit evidence does not match the native commit for anchor " + anchor);
         }
     }
 }

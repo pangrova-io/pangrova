@@ -1,7 +1,7 @@
 package org.pangrova.coordinator.materialization;
 
 import java.util.Objects;
-import javax.sql.DataSource;
+import org.pangrova.persistence.materialization.api.publication.NativeMaterializationCommits;
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
 import org.pangrova.query.dispatch.StatementExecutionContext;
 import org.pangrova.coordinator.query.execution.dispatch.task.CtasTask;
@@ -39,7 +39,7 @@ public final class MaterializationKernelFactory {
     private final CatalogRegistry catalogs;
     private final HighAvailabilityCoordinationService coordination;
     private final CtasTask ctas;
-    private final DataSource metadataDataSource;
+    private final NativeMaterializationCommits commits;
     private final AccessControl accessControl;
     private final java.util.function.Supplier<SqlCompiler> compiler;
 
@@ -51,13 +51,13 @@ public final class MaterializationKernelFactory {
      * @param catalogs connector catalog registry
      * @param coordination leader election
      * @param ctas native CTAS task
-     * @param metadataDataSource metadata data source
+     * @param commits original Native publication captures
      * @param accessControl current authorization policy
      */
     public MaterializationKernelFactory(MaterializationRepository repository,
             MaterializationCatalog catalog, CatalogRegistry catalogs,
             HighAvailabilityCoordinationService coordination, CtasTask ctas,
-            DataSource metadataDataSource, AccessControl accessControl,
+            NativeMaterializationCommits commits, AccessControl accessControl,
             java.util.function.Supplier<SqlCompiler> compiler, MaterializationExtensionRegistry extensions,
             RetainedAuthorityStores retainedAuthority) {
         this.extensions = Objects.requireNonNull(extensions, "extensions");
@@ -67,7 +67,7 @@ public final class MaterializationKernelFactory {
         this.catalogs = Objects.requireNonNull(catalogs, "catalogs");
         this.coordination = Objects.requireNonNull(coordination, "coordination");
         this.ctas = Objects.requireNonNull(ctas, "ctas");
-        this.metadataDataSource = Objects.requireNonNull(metadataDataSource, "metadataDataSource");
+        this.commits = Objects.requireNonNull(commits, "commits");
         this.accessControl = Objects.requireNonNull(accessControl, "accessControl");
         this.compiler = Objects.requireNonNull(compiler, "compiler");
     }
@@ -98,7 +98,7 @@ public final class MaterializationKernelFactory {
                 repository,
                 catalog,
                 planner,
-                new NativeCtasExecutionEngine(context, catalogs, ctas, metadataDataSource, compiler,
+                new NativeCtasExecutionEngine(context, catalogs, ctas, commits, compiler,
                         new MaterializationRetainedAdmission.RuntimeAuthority(
                                 retainedAuthority.admissions(), retainedAuthority.holds(),
                                 coordination::requireExecutionAnchor, coordination::validateDurableExecutionToken,
@@ -108,7 +108,7 @@ public final class MaterializationKernelFactory {
                 new CoordinatorMaterializationAuthorizer(context.session(), accessControl),
                 fence,
                 fence,
-                new NativeCommitPublicationVerifier(metadataDataSource),
+                new NativeCommitPublicationVerifier(commits),
                 extensions,
                 new UuidIdGenerator(),
                 new CoordinatorClock()));
@@ -130,8 +130,8 @@ public final class MaterializationKernelFactory {
         return catalogs;
     }
 
-    public DataSource metadataDataSource() {
-        return metadataDataSource;
+    public NativeMaterializationCommits commits() {
+        return commits;
     }
 
     public CoordinatorExecutionFence fence(String queryId) {
@@ -140,7 +140,7 @@ public final class MaterializationKernelFactory {
     }
 
     public PublicationVerifier verifier() {
-        return new NativeCommitPublicationVerifier(metadataDataSource);
+        return new NativeCommitPublicationVerifier(commits);
     }
 
     /** Returns the shared ordinary and original retained FULL pinning strategy. */

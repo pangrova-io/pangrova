@@ -1,0 +1,39 @@
+package org.pangrova.persistence.materialization.api.publication;
+
+import org.pangrova.connector.api.materialization.CommitEvidence;
+import org.pangrova.materialization.api.domain.RefreshAttempt;
+
+import java.time.Instant;
+import java.util.Optional;
+
+/** Read-only observations of the existing native write journal and its durable materialization capture. */
+public interface NativeMaterializationCommits {
+    /** One original capture from the commit transaction, not a reconstructed result from the current table. */
+    record Capture(String tenant, String catalog, String table, String fingerprint, String manifestSha256,
+            Instant committedAt) {
+        private static final String FORMAT = "native-commit-v1";
+
+        public boolean belongsTo(RefreshAttempt attempt) {
+            var candidate = attempt.candidateTable();
+            return tenant.equals(attempt.object().tenant().value()) && catalog.equals(candidate.catalog())
+                    && table.equals(candidate.schema() + '.' + candidate.table());
+        }
+
+        /** The current capture schema does not attest the connector id; callers supply it separately. */
+        public CommitEvidence evidence(String connectorId) {
+            return new CommitEvidence(connectorId, fingerprint, manifestSha256, FORMAT, committedAt);
+        }
+
+        /** Compare every evidence field actually recorded by the native capture. */
+        public boolean matches(CommitEvidence supplied) {
+            return FORMAT.equals(supplied.formatVersion()) && fingerprint.equals(supplied.commitFingerprint())
+                    && manifestSha256.equals(supplied.manifestHash()) && committedAt.equals(supplied.committedAt());
+        }
+    }
+
+    /** The execution anchor is the durable query identifier; no later attempt can be substituted. */
+    Optional<Capture> capture(String anchor);
+
+    /** Only a positive abort or independent evidence of absence may settle an uncaptured write. */
+    Optional<String> journalState(String anchor);
+}

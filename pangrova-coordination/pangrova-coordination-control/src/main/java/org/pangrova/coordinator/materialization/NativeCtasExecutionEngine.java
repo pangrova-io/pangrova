@@ -2,17 +2,12 @@ package org.pangrova.coordinator.materialization;
 
 import org.pangrova.query.api.enums.QueryState;
 
-import java.sql.Connection;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
-import java.sql.SQLException;
 import java.time.Instant;
-import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
+import org.pangrova.persistence.materialization.api.publication.NativeMaterializationCommits;
 import java.util.Locale;
 import java.util.Map;
-import javax.sql.DataSource;
 import org.pangrova.planner.metadata.catalog.PlanningSnapshotSelectors;
 import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.query.dispatch.StatementExecutionContext;
@@ -50,7 +45,7 @@ public final class NativeCtasExecutionEngine implements ExecutionEngine {
     private final StatementExecutionContext context;
     private final CatalogRegistry catalogs;
     private final CtasTask ctas;
-    private final DataSource metadataDataSource;
+    private final NativeMaterializationCommits commits;
     private final java.util.function.Supplier<org.pangrova.planner.analysis.SqlCompiler> compiler;
     private final MaterializationRetainedAdmission.RuntimeAuthority admissionAuthority;
 
@@ -60,22 +55,22 @@ public final class NativeCtasExecutionEngine implements ExecutionEngine {
      * @param context statement execution context
      * @param catalogs connector catalog registry
      * @param ctas native CTAS task
-     * @param metadataDataSource metadata data source
+     * @param commits original Native publication captures
      */
     public NativeCtasExecutionEngine(StatementExecutionContext context, CatalogRegistry catalogs,
-            CtasTask ctas, DataSource metadataDataSource,
+            CtasTask ctas, NativeMaterializationCommits commits,
             java.util.function.Supplier<org.pangrova.planner.analysis.SqlCompiler> compiler) {
-        this(context, catalogs, ctas, metadataDataSource, compiler, null);
+        this(context, catalogs, ctas, commits, compiler, null);
     }
 
     NativeCtasExecutionEngine(StatementExecutionContext context, CatalogRegistry catalogs,
-            CtasTask ctas, DataSource metadataDataSource,
+            CtasTask ctas, NativeMaterializationCommits commits,
             java.util.function.Supplier<org.pangrova.planner.analysis.SqlCompiler> compiler,
             MaterializationRetainedAdmission.RuntimeAuthority admissionAuthority) {
         this.context = context;
         this.catalogs = catalogs;
         this.ctas = ctas;
-        this.metadataDataSource = metadataDataSource;
+        this.commits = commits;
         this.compiler = compiler;
         this.admissionAuthority = admissionAuthority;
     }
@@ -272,36 +267,12 @@ public final class NativeCtasExecutionEngine implements ExecutionEngine {
     }
 
     private CommitEvidence readEvidence(ExecutionRequest request, String catalog) {
-        String candidate = request.attempt().candidateTable().catalog() + '.'
-                + request.attempt().candidateTable().schema() + '.'
-                + request.attempt().candidateTable().table();
-        try (Connection connection = metadataDataSource.getConnection();
-             PreparedStatement statement = connection.prepareStatement(
-                     "SELECT catalog_name, table_name, commit_fingerprint, manifest_sha256, committed_at "
-                             + "FROM materialization.native_commit_capture WHERE query_id=?")) {
-            statement.setString(1, context.queryId());
-            try (ResultSet result = statement.executeQuery()) {
-                if (!result.next()) {
-                    throw MaterializationException.evidenceMismatch(
-                            "native commit capture is missing for query " + context.queryId());
-                }
-                String committedCandidate = result.getString("catalog_name") + '.'
-                        + result.getString("table_name");
-                if (!candidate.equals(committedCandidate)) {
-                    throw MaterializationException.evidenceMismatch(
-                            "native commit targeted " + committedCandidate
-                                    + " instead of the reserved candidate " + candidate);
-                }
-                return new CommitEvidence(
-                        catalogProviderId(catalog),
-                        result.getString("commit_fingerprint"),
-                        HexFormat.of().formatHex(result.getBytes("manifest_sha256")),
-                        "native-commit-v1",
-                        result.getTimestamp("committed_at").toInstant());
-            }
-        } catch (SQLException failure) {
-            throw MaterializationException.repositoryFailure("native commit capture read failed", failure);
+        var capture = commits.capture(context.queryId()).orElseThrow(() -> MaterializationException.evidenceMismatch(
+                "native commit capture is missing for query " + context.queryId()));
+        if (!capture.belongsTo(request.attempt())) {
+            throw MaterializationException.evidenceMismatch("native commit does not match the reserved candidate");
         }
+        return capture.evidence(catalogProviderId(catalog));
     }
 
     private String catalogProviderId(String catalog) {

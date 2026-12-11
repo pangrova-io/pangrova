@@ -720,13 +720,21 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
                 .satisfies(found -> assertThat(found.state())
                         .isEqualTo(GenerationState.CANDIDATE));
 
-        CommitEvidence evidence = new CommitEvidence("iceberg", "d".repeat(64), MANIFEST_HASH,
-                "iceberg-v3", now);
-        seedCommittedJournal(dataSource, authority, tenant, requester, candidateTable,
-                evidence, now);
+        var commits = new JdbcNativeMaterializationCommits(dataSource);
+        assertThat(commits.capture(authority.anchor())).isEmpty();
+        var written = new CommitEvidence("iceberg", "d".repeat(64), MANIFEST_HASH, "iceberg-v3", now);
+        seedCommittedJournal(dataSource, authority, tenant, requester, candidateTable, written, now);
+        assertThat(commits.journalState(authority.anchor())).contains("COMMITTED");
         // The coordinator purges the redo journal after retiring the write; evidence must
         // already be captured durably at that point.
         purgeJournal(dataSource, authority.anchor());
+        assertThat(commits.journalState(authority.anchor())).isEmpty();
+        var persisted = commits.capture(authority.anchor()).orElseThrow();
+        assertThat(persisted.belongsTo(attempt)).isTrue();
+        var evidence = persisted.evidence("iceberg");
+        assertThat(evidence.commitFingerprint()).isEqualTo(written.commitFingerprint());
+        assertThat(evidence.manifestHash()).isEqualTo(written.manifestHash());
+        assertThat(persisted.matches(evidence)).isTrue();
         repository.recordCommitEvidence(attemptId, evidence, now);
 
         assertThat(repository.findAttempt(attemptId)).get()

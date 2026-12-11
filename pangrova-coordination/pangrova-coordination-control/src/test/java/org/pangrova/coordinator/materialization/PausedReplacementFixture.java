@@ -5,7 +5,7 @@ import org.pangrova.materialization.api.enums.MaterializationDefinitionOperation
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
-import java.time.temporal.ChronoUnit;
+import org.pangrova.persistence.materialization.postgresql.JdbcNativeMaterializationCommits;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
@@ -197,9 +197,12 @@ final class PausedReplacementFixture {
                     .isTrue();
             journal.acknowledgeNoDeferredWork(intent.commitFingerprint());
             journal.purge(intent.queryId());
-            var evidence = new CommitEvidence("iceberg", intent.commitFingerprint(),
-                    HexFormat.of().formatHex(publication.finalization().manifestSha256()), "iceberg-v2",
-                    Instant.now().truncatedTo(ChronoUnit.MICROS));
+            var persisted = new JdbcNativeMaterializationCommits(fixture.db()).capture(intent.queryId()).orElseThrow();
+            assertThat(persisted.belongsTo(reserved.attempt())).isTrue();
+            var evidence = persisted.evidence("iceberg");
+            assertThat(evidence.commitFingerprint()).isEqualTo(intent.commitFingerprint());
+            assertThat(evidence.manifestHash())
+                    .isEqualTo(HexFormat.of().formatHex(publication.finalization().manifestSha256()));
             repository.recordCommitEvidence(id, evidence, Instant.now());
             assertThat(repository.findAttempt(id).orElseThrow().state()).isEqualTo(AttemptState.COMMITTED);
             table.refresh();
@@ -278,8 +281,9 @@ final class PausedReplacementFixture {
             String name = "paused-recovery-" + UUID.randomUUID();
             assertThat(coordination.acquireQueryOwnership(name, "fixture-owner")).isTrue();
             var fence = new CoordinatorExecutionFence(coordination, name, () -> epoch);
-            var verifier = new NativeCommitPublicationVerifier(fixture.db());
-            var recovery = new NativeCommitRecovery(fixture.db(),
+            var commits = new JdbcNativeMaterializationCommits(fixture.db());
+            var verifier = new NativeCommitPublicationVerifier(commits);
+            var recovery = new NativeCommitRecovery(commits,
                     new CoordinatorPhysicalGenerationStore(fixture.registry(), new OtelExecutionTraceContextFactory()),
                     fixture.registry());
             var reconciler = new MaterializationReconciler(repo, recovery, verifier, fence, fence,
