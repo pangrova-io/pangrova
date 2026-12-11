@@ -5,6 +5,8 @@ import org.pangrova.config.PangrovaConfiguration;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
 import org.pangrova.server.coordinator.bootstrap.CoordinatorBootstrap;
 import org.pangrova.server.coordinator.bootstrap.TrustedDatasetRelease;
+import org.pangrova.server.coordinator.bootstrap.TrustedCoordinatorRelease;
+import org.pangrova.server.coordinator.bootstrap.TrustedRealtimeEventRelease;
 import org.pangrova.server.coordinator.bootstrap.CoordinatorBootstrapConfig;
 import org.pangrova.server.coordinator.bootstrap.PangrovaCoordinatorMain;
 import org.pangrova.server.coordinator.bootstrap.PaimonOriginalSdkWriteDeployment;
@@ -86,10 +88,20 @@ public final class EmbeddedCoordinator implements AutoCloseable {
             Optional<PaimonOriginalSdkWriteDeployment> paimon, Optional<IcebergOriginalSdkWriteDeployment> iceberg,
             Optional<TrustedReleaseEvidence.VerifiedRole> synchronousAcceptance, TrustedDatasetRelease datasets,
             Optional<TrustedReleaseEvidence.VerifiedRole> retainedHistoryAcceptance) {
+        return startQualifiedRelease(configuration, paimon, iceberg,
+                new TrustedCoordinatorRelease(synchronousAcceptance, datasets, retainedHistoryAcceptance,
+                        TrustedRealtimeEventRelease.unavailable()));
+    }
+
+    /** Independently verified typed roles enter only the existing trusted deployment path. */
+    @org.pangrova.common.api.annotation.Internal
+    public static EmbeddedCoordinator startQualifiedRelease(PangrovaConfiguration configuration,
+            Optional<PaimonOriginalSdkWriteDeployment> paimon, Optional<IcebergOriginalSdkWriteDeployment> iceberg,
+            TrustedCoordinatorRelease release) {
         validator().validate(configuration);
         var config = PangrovaCoordinatorMain.buildBootstrapConfig(configuration);
         return start(config, PangrovaCoordinatorMain.configuredBootstrap(configuration, config, paimon, iceberg,
-                synchronousAcceptance, datasets, retainedHistoryAcceptance));
+                release));
     }
 
     /** Only an installed independent history reader supplies this private original Dataset owner. */

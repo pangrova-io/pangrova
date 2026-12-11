@@ -117,12 +117,25 @@ public final class PangrovaCoordinatorMain {
             java.util.Optional<TrustedReleaseEvidence.VerifiedRole> synchronousAcceptance,
             TrustedDatasetRelease datasetAcceptance,
             java.util.Optional<TrustedReleaseEvidence.VerifiedRole> retainedHistoryAcceptance) {
-        retainedHistoryAcceptance.ifPresent(history -> requireSameHistoryCoordinatorRelease(history,
-                synchronousAcceptance, datasetAcceptance));
+        return configuredBootstrap(configuration, config, ordinaryWrites, icebergWrites,
+                new TrustedCoordinatorRelease(synchronousAcceptance, datasetAcceptance, retainedHistoryAcceptance,
+                        TrustedRealtimeEventRelease.unavailable()));
+    }
+
+    /** One trusted deployment entry, carrying independent typed release evidence and no ordinary settings. */
+    @org.pangrova.common.api.annotation.Internal
+    public static CoordinatorBootstrap configuredBootstrap(PangrovaConfiguration configuration,
+            CoordinatorBootstrapConfig config, java.util.Optional<PaimonOriginalSdkWriteDeployment> ordinaryWrites,
+            java.util.Optional<IcebergOriginalSdkWriteDeployment> icebergWrites,
+            TrustedCoordinatorRelease release) {
+        var synchronous = release.synchronous();
+        var datasets = release.datasets();
+        var history = release.retainedHistory();
+        history.ifPresent(proof -> requireSameHistoryCoordinatorRelease(proof, synchronous, datasets));
         var roles = new CoordinatorQueryReleasePolicies(
-                synchronousAcceptance.map(PangrovaCoordinatorMain::synchronousPolicy),
-                datasetAcceptance.policy(synchronousAcceptance), retainedHistoryAcceptance.map(proof ->
-                        retainedHistoryPolicy(proof, config.trainingDatasetSourceReadBytesPerTask())));
+                synchronous.map(PangrovaCoordinatorMain::synchronousPolicy), datasets.policy(synchronous),
+                history.map(proof -> retainedHistoryPolicy(proof, config.trainingDatasetSourceReadBytesPerTask())),
+                release.realtimeEvents().resolve(synchronous, datasets, history));
         var deployment = CoordinatorCompactionDeployments.prepare(configuration, config);
         return new CoordinatorBootstrap(config,
                 Path.of(configuration.getString(CoordinatorOptions.ADMISSION_STATE_DIRECTORY)),

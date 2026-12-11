@@ -159,7 +159,8 @@ public final class CoordinatorBootstrap {
         this.releasePolicies = java.util.Objects.requireNonNull(releasePolicies, "releasePolicies");
         if ((releasePolicies.synchronousGeneratedWrites().isPresent()
                 || releasePolicies.datasetPhysicalServing().isPresent()
-                || releasePolicies.retainedRealtimeHistory().isPresent()) && !config.role().isQuery()) {
+                || releasePolicies.retainedRealtimeHistory().isPresent()
+                || releasePolicies.realtimeEvents().present()) && !config.role().isQuery()) {
             throw new IllegalArgumentException("Qualified query releases require the query owner");
         }
         if ((ordinaryWrites != null || icebergWrites != null) && !config.role().isQuery()) {
@@ -452,6 +453,9 @@ public final class CoordinatorBootstrap {
 
     private void startMetadata() {
         if (!config.metadataEnabled()) {
+            if (releasePolicies.realtimeEvents().present()) {
+                throw new IllegalStateException("Qualified realtime event roles require the durable metadata owner");
+            }
             LOG.info("event=phase_skipped phase=metadata reason=not_configured");
             return;
         }
@@ -476,6 +480,7 @@ public final class CoordinatorBootstrap {
             nativeDatasetControl = new NativeDatasetControlBootstrap(config.internalAuthSecret(),
                     () -> query, () -> ha == null ? null : ha.haService(), metadataDataSource,
                     modelAuthority, secretResolver);
+            releasePolicies.realtimeEvents().install(nativeDatasetControl);
             nativeReadReceiptPorts.bind(nativeDatasetControl::receiptPortForCatalog);
             connectorHandleFactory = new PluginConnectorHandleFactory(
                     cl, secretResolver, nativeDatasetControl::forCatalog, nativeDatasetControl::sourceForCatalog,

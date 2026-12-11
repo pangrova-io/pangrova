@@ -1,0 +1,101 @@
+package org.pangrova.server.coordinator.bootstrap;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.config.PangrovaConfiguration;
+import org.pangrova.coordinator.testinfra.ModelAuthorityFixtures;
+import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
+import org.postgresql.ds.PGSimpleDataSource;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.MessageDigest;
+import java.security.Signature;
+import java.util.HexFormat;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/** Actual independent role handoff with fixture evidence; no Worker admission or production event qualification. */
+class TrustedRealtimeEventReleaseBootstrapTest {
+
+    @Test
+    void independentProviderInitializationAndPublicationReachOriginalOwner(@TempDir Path directory)
+            throws Exception {
+        var fixture = new EvidenceFixture(directory);
+        var s3 = fixture.verify(TrustedReleaseEvidence.Role.REALTIME_EVENT_INITIALIZATION, StorageType.S3);
+        var oss = fixture.verify(TrustedReleaseEvidence.Role.REALTIME_EVENT_INITIALIZATION, StorageType.OSS);
+        var publication = fixture.verify(TrustedReleaseEvidence.Role.REALTIME_EVENT_PUBLICATION, StorageType.S3);
+        var release = new TrustedRealtimeEventRelease(Optional.of(s3), Optional.of(oss), Optional.of(publication));
+        var roles = release.resolve(Optional.empty(), TrustedDatasetRelease.unavailable(), Optional.empty());
+        assertThat(roles.initializer().orElseThrow().providerAcceptanceSha256()).containsExactlyInAnyOrderEntriesOf(
+                Map.of(StorageType.S3, s3.acceptance().acceptanceSha256(),
+                        StorageType.OSS, oss.acceptance().acceptanceSha256()));
+        assertThat(roles.initializer().orElseThrow().nativeInventorySha256()).isEqualTo(
+                s3.observedArtifacts().inventorySha256());
+        assertThat(roles.publisher().orElseThrow().acceptanceEvidenceSha256()).isEqualTo(
+                publication.acceptance().acceptanceSha256());
+        assertThat(TrustedRealtimeEventRelease.unavailable()
+                .resolve(Optional.empty(), TrustedDatasetRelease.unavailable(), Optional.empty()).present()).isFalse();
+
+        // Real typed metadata owner installation; no database operation, task or Worker is issued here.
+        try (var control = new NativeDatasetControlBootstrap("fixture-credential", () -> null, () -> null,
+                new PGSimpleDataSource(), ModelAuthorityFixtures.models(), ignored -> "fixture")) {
+            roles.install(control);
+            assertThat(roles.observedCoordinatorSha256()).contains(s3.observedArtifacts().coordinatorSha256());
+        }
+        var trusted = new TrustedCoordinatorRelease(Optional.empty(), TrustedDatasetRelease.unavailable(),
+                Optional.empty(), release);
+        var config = CoordinatorBootstrapConfig.withDefaults("trusted-event-fixture", 0);
+        assertThat(PangrovaCoordinatorMain.configuredBootstrap(PangrovaConfiguration.fromYaml(Map.of()), config,
+                Optional.empty(), Optional.empty(), trusted).isStarted()).isFalse();
+    }
+
+    private static final class EvidenceFixture {
+        private final Path root;
+        private final Path coordinator;
+        private final Path worker;
+        private final Path nativeArtifact;
+        private final Path inventory;
+        private final KeyPair keys;
+        private final TrustedReleaseEvidence.Release release;
+        private final TrustedReleaseEvidence.Artifacts identities;
+
+        private EvidenceFixture(Path root) throws Exception {
+            this.root = root;
+            coordinator = Files.writeString(root.resolve("coordinator"), "fixture coordinator");
+            worker = Files.writeString(root.resolve("worker"), "fixture worker");
+            nativeArtifact = Files.writeString(root.resolve("native"), "fixture native");
+            inventory = Files.writeString(root.resolve("inventory"), "fixture registered inventory");
+            identities = new TrustedReleaseEvidence.Artifacts(digest(coordinator), digest(worker),
+                    digest(nativeArtifact), digest(inventory));
+            release = new TrustedReleaseEvidence.Release("d".repeat(40), "candidate-fixture", "linux-x86_64",
+                    "4", "1");
+            keys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        }
+
+        private TrustedReleaseEvidence.VerifiedRole verify(TrustedReleaseEvidence.Role role, StorageType provider)
+                throws Exception {
+            String scope = role.name() + ":" + provider.name();
+            Path report = Files.writeString(root.resolve(role.name() + "-" + provider.name()),
+                    "fixture independent positive " + scope);
+            var acceptance = new TrustedReleaseEvidence.Acceptance(role, release, identities, "fixture-" + scope,
+                    digest(report), Set.of(provider.name()));
+            var signer = Signature.getInstance("Ed25519");
+            signer.initSign(keys.getPrivate());
+            signer.update(acceptance.canonicalPayload());
+            return TrustedReleaseEvidence.verify(keys.getPublic(), acceptance, signer.sign(),
+                    new TrustedReleaseEvidence.Observation(release, coordinator, worker, nativeArtifact,
+                            inventory, report));
+        }
+    }
+
+    private static String digest(Path fixture) throws Exception {
+        return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(fixture)));
+    }
+}
