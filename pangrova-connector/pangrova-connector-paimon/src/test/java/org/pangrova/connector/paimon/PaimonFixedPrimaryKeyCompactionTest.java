@@ -63,6 +63,7 @@ class PaimonFixedPrimaryKeyCompactionTest {
             catalog.createTable(TABLE, Schema.newBuilder().column("id", DataTypes.BIGINT())
                     .column("value", DataTypes.STRING()).primaryKey("id")
                     .option("bucket", "1").option("write-only", "true")
+                    .option("sort-spill-threshold", "2")
                     .option("compaction.min.file-num", "2").build(), false);
             var table = (FileStoreTable) catalog.getTable(TABLE);
             assertThat(PaimonFixedPrimaryKeyCompaction.supports(table)).isTrue();
@@ -109,14 +110,10 @@ class PaimonFixedPrimaryKeyCompactionTest {
             assertThat(group.inputInventorySha256()).isEqualTo(encoded.sha256());
             assertThat(Base64.getDecoder().decode(group.inputReference())).isEqualTo(encoded.bytes());
             var attempt = new CompactionStage.Attempt(plan, group, UUID.randomUUID());
-            PaimonAppendCompactionStage.Result result;
-            try (var stage = maintenance.openFixedKeyStage(table, attempt,
-                    Files.createDirectory(directory.resolve("spill")), 1024 * 1024, () -> {})) {
-                result = stage.execute(() -> {});
-                assertThat(result.message().removed()).hasSize(decoded.files().size());
-                assertThat(result.message().produced()).isNotEmpty();
-                assertThat(result.output().physicalObjects()).isPositive();
-            }
+            var result = executeInOriginalWorkerSpill(table, maintenance, attempt);
+            assertThat(result.message().removed()).hasSize(decoded.files().size());
+            assertThat(result.message().produced()).isNotEmpty();
+            assertThat(result.output().physicalObjects()).isPositive();
             // The original stage has joined its owned SDK executor before the separate publication.
             var reopenedMaintenance = PaimonCompactionMaintenance.fixedPrimaryKey(() -> table, physicalBudget,
                     () -> directory.resolve("spill"), null);
@@ -150,6 +147,28 @@ class PaimonFixedPrimaryKeyCompactionTest {
                     .doesNotContainAnyElementsOf(selected.physical().dataFiles().keySet());
             assertThat(rows(current.copy(Map.of("scan.snapshot-id", Long.toString(old)))))
                     .isEqualTo(expected(2L, "removed", 7L, "first"));
+        }
+    }
+
+    private PaimonAppendCompactionStage.Result executeInOriginalWorkerSpill(FileStoreTable table,
+            PaimonCompactionMaintenance maintenance, CompactionStage.Attempt attempt) throws Exception {
+        try (var owned = PaimonCompactionScratch.open(directory)) {
+            var spill = owned.createSpill();
+            PaimonAppendCompactionStage.Result result;
+            try (var stage = maintenance.openFixedKeyStage(table, attempt, spill, 1024 * 1024, () -> {})) {
+                result = stage.execute(() -> {});
+                // All three source runs overlap and exceed the official spill threshold of two.
+                assertThat(spillChildren(spill)).anyMatch(path -> path.getFileName().toString()
+                        .startsWith("paimon-io-"));
+            }
+            assertThat(spillChildren(spill)).isEmpty();
+            return result;
+        }
+    }
+
+    private static List<Path> spillChildren(Path spill) throws Exception {
+        try (var children = Files.list(spill)) {
+            return children.toList();
         }
     }
 

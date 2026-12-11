@@ -334,7 +334,7 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
         }
     }
 
-    /** Transfers the stage owner to the retained session before any writer begins. */
+    /** Transfers the stage owner and its dedicated spill directory before any retained writer begins. */
     PaimonAppendCompactionStage openRetainedStage(FileStoreTable table, CompactionStage.Attempt attempt,
             Path spill, Runnable requireActive) throws IOException {
         if (retained == null || fixedPrimaryKey) {
@@ -345,7 +345,7 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
 
     /**
      * Private original fixed-key stage factory. The caller must supply its already
-     * admitted table/I/O and explicit row bound; no production role is installed here.
+     * admitted table/I/O, dedicated spill directory and explicit row bound; no production role is installed here.
      */
     PaimonAppendCompactionStage openFixedKeyStage(FileStoreTable table, CompactionStage.Attempt attempt,
             Path spill, long maxRowBytes, Runnable requireActive) throws IOException {
@@ -366,12 +366,13 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
         String commitUser = table.coreOptions().createCommitUser() + "_compact_" + plan.run().runId();
         return PaimonAppendCompactionStage.fixedPrimaryKey(table, parent, fixed,
                 decodeReference(group.inputReference()), group.inputInventorySha256(), commitUser,
-                spill.resolve(attempt.attemptId().toString()), budget, maxRowBytes, requireActive);
+                spill, budget, maxRowBytes, requireActive);
     }
 
     private PaimonAppendCompactionStage.Result executeStage(FileStoreTable table, CompactionStage.Attempt attempt,
             Path spill, Runnable requireActive) throws IOException {
-        try (var stage = openSdkStage(table, attempt, spill, requireActive)) {
+        // Only the ordinary non-retained path receives a shared spill root.
+        try (var stage = openSdkStage(table, attempt, spill.resolve(attempt.attemptId().toString()), requireActive)) {
             return stage.execute(requireActive);
         }
     }
@@ -401,7 +402,7 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
         String commitUser = table.coreOptions().createCommitUser()
                 + "_compact_" + plan.run().runId();
         return new PaimonAppendCompactionStage(table, snapshot, expected, inputs.partition(),
-                inputs.files(), commitUser, spill.resolve(attempt.attemptId().toString()), budget, algorithm);
+                inputs.files(), commitUser, spill, budget, algorithm);
     }
 
     private FileStoreTable readTable() {

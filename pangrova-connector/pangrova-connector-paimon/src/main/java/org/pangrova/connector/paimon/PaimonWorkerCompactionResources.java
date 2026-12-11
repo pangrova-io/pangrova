@@ -216,7 +216,7 @@ public final class PaimonWorkerCompactionResources implements CompactionWorkerRe
         private final PaimonStageReadBudget reads;
         private final long rowBound;
         private final PaimonRetainedCompactionPlanning.Opening opening = new PaimonRetainedCompactionPlanning.Opening();
-        private Path local;
+        private PaimonCompactionScratch local;
 
         StageLease(PaimonCompactionAuthority.StageReservations reservation, ObjectLocation location,
                 PaimonCompactionGroupBudget physical, CompactionStageCodec.Work work, DraftBudget task,
@@ -251,9 +251,9 @@ public final class PaimonWorkerCompactionResources implements CompactionWorkerRe
                         schemaBudget, reads, rowBound, mow, active);
                 var cursor = PaimonCompactionMaintenance.issuedCursor(attempt.plan(), work.pageOrdinal());
                 var page = session.nextPage(cursor, active);
-                local = Files.createTempDirectory(drafts, "compact-");
-                var spill = Files.createDirectory(local.resolve("spill"));
-                return session.stage(page, attempt, reservation, local, spill,
+                local = PaimonCompactionScratch.open(drafts);
+                var spill = local.createSpill();
+                return session.stage(page, attempt, reservation, local.drafts(), spill,
                         task.fileBytes(), task.spoolBytes(),
                         active).receipt();
             } catch (IOException failure) {
@@ -265,8 +265,7 @@ public final class PaimonWorkerCompactionResources implements CompactionWorkerRe
             try {
                 opening.close();
                 if (local != null) {
-                    Files.deleteIfExists(local.resolve("spill"));
-                    Files.deleteIfExists(local);
+                    local.close();
                     local = null;
                 }
             } catch (IOException failure) {
