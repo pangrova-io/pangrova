@@ -904,14 +904,6 @@ impl ObservedManagedBlobCandidate {
 /// Independent official SDK read of a complete exact candidate. This owner
 /// neither uses the original live SDK stage nor rebuilds its transaction.
 /// The caller supplies already admitted immutable provider object receipts.
-pub(crate) async fn observe_managed_blob_candidate(
-    root: &Path, manifest_object: ExactObject, transaction_object: ExactObject,
-    receipts: HashMap<(Option<u32>, Path), ExactObject>, original: &ManagedBlobCandidateExpectation<'_>,
-) -> Result<ObservedManagedBlobCandidate> {
-    observe_managed_blob_candidate_with_parent(root, manifest_object, transaction_object,
-        receipts, original, None).await
-}
-
 pub(crate) async fn observe_managed_blob_candidate_with_parent(
     root: &Path, manifest_object: ExactObject, transaction_object: ExactObject,
     receipts: HashMap<(Option<u32>, Path), ExactObject>, original: &ManagedBlobCandidateExpectation<'_>,
@@ -1652,8 +1644,8 @@ pub(crate) mod tests {
             let transaction = ExactObject::new(destination, transaction_stat, 4 * 1024 * 1024).unwrap();
             prepared.retire_stage().unwrap();
             drop(prepared);
-            let observed = observe_managed_blob_candidate(&root, manifest, transaction, objects, &original)
-                .await.unwrap();
+            let observed = observe_managed_blob_candidate_with_parent(&root, manifest, transaction, objects,
+                &original, None).await.unwrap();
             assert_eq!(observed.manifest.next_row_id, 4);
             let facts = observed.field_rows().unwrap();
             assert_eq!(facts.len(), 1);
