@@ -89,6 +89,22 @@ its persisted metadata, then closes both installed classloaders. All three
 options qualify the actual declared Java module closure, not remote
 object-store data or the full Native production path.
 
+For an explicit container qualification candidate, use the same three private
+runtime closures, role configuration templates and launcher with:
+
+```bash
+docker buildx bake -f deploy/docker/docker-bake.hcl \
+  --set pangrova.args.ISOLATED_CONNECTOR_CANDIDATE=true \
+  --set pangrova.tags=pangrova/pangrova:isolated-candidate
+```
+
+The default build argument is `false`, leaving the bundled production image
+unchanged. The candidate's copied configuration lives in
+`/opt/pangrova/config`, and each role selects its own
+`/opt/pangrova/lib/<role>/plugins` through the existing launcher. A custom
+configuration must supply its own explicit plugin directory. The candidate
+layout does not enable unqualified production or Native capabilities.
+
 The separate test executable
 `org.pangrova.testing.integration.catalog.PaimonScopedServiceQualification`
 extends this qualification to the authoritative catalog's actual private

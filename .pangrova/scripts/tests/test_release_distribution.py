@@ -119,6 +119,37 @@ class ReleaseDistributionTest(unittest.TestCase):
                 (f'connector:\n  plugin-directory: "${{PANGROVA_HOME}}/lib/{role}/plugins"\n').encode()))
             self.assertNotIn(str(distribution).encode(), data)
 
+    def test_docker_candidate_stages_all_roles_and_uses_container_configuration(self):
+        distribution = self.root / "container candidate"
+        shutil.copytree(ROOT / "etc", distribution / "config")
+        originals = {role: (distribution / "config" / f"{role}.yml").read_bytes()
+                     for role in release.ROLE_MAINS}
+        for role in release.ROLE_MAINS:
+            (distribution / "lib" / role / "plugins").mkdir(parents=True)
+
+        # The default container config copy is untouched without an explicit
+        # selection; the candidate entry point uses only the canonical stager.
+        release.configure_isolated_connector_roles(distribution, (), configuration="config")
+        for role, original in originals.items():
+            self.assertEqual(original, (distribution / "config" / f"{role}.yml").read_bytes())
+        project = self.root / "project"
+        args = ["package-release.py", "stage-docker-candidate", "--project", str(project),
+                "--distribution", str(distribution)]
+        with patch.object(sys, "argv", args), patch.object(release.subprocess, "run") as stage:
+            release.main()
+        stage.assert_called_once_with(
+            release.role_stage_command(project.resolve(), distribution.resolve() / "lib",
+                                       release.ISOLATABLE_CONNECTORS), check=True)
+        release.require_isolated_connector_roles(distribution, configuration="config")
+        self.assertFalse((distribution / "etc").exists())
+        self.assertIn("Selected private connectors: iceberg, lance, paimon.",
+                      (distribution / "ISOLATED-CONNECTORS.md").read_text())
+        for role, original in originals.items():
+            data = (distribution / "config" / f"{role}.yml").read_bytes()
+            self.assertEqual(original + (b"" if original.endswith(b"\n") else b"\n")
+                             + release.isolated_connector_template(role), data)
+            self.assertEqual(original, (ROOT / "etc" / f"{role}.yml").read_bytes())
+
     def test_explicit_isolated_selection_cli_forwards_repeated_connectors(self):
         args = ["package-release.py", "assemble", "--project", str(self.root), "--classifier", "linux-x86_64",
                 "--native-dir", str(self.root / "native"), "--bundle-dir", str(self.root / "bundle"),
