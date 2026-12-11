@@ -70,6 +70,8 @@ import org.pangrova.worker.task.TenantExecutionQuotaEnforcer;
 import org.pangrova.worker.task.TransportRefs;
 import org.pangrova.worker.task.memory.MemoryRefs;
 
+import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
+
 import javax.sql.DataSource;
 import java.io.IOException;
 import java.net.URI;
@@ -88,6 +90,8 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
+import java.util.function.LongSupplier;
 import org.pangrova.coordinator.query.statement.WorkerCompactionPlanningLease;
 import java.util.concurrent.Executors;
 
@@ -115,18 +119,34 @@ final class IcebergRetainedCompactionWorkerFixture {
     record FinalizationCall(IcebergCompactionFinalizationArtifact artifact, WorkerCompactionPlanningLease planner,
             IcebergCompactionCatalogs catalogs) {}
 
+    /** Provider-neutral test custody; the existing real S3 and OSS SDK fixtures keep their own TLS and object stores. */
+    record WireSession(Supplier<ObjectStoreAccessorProvider> stores, LongSupplier puts) {
+        static WireSession s3(S3SdkWireFixture.Session wire) {
+            return new WireSession(wire::provider,
+                    () -> wire.wire().requests().stream().filter(r -> "PUT".equals(r.method())).count());
+        }
+
+        static WireSession oss(OssSdkWireFixture.Session wire) {
+            return new WireSession(wire::provider,
+                    () -> wire.wire().requests().stream().filter(r -> "PUT".equals(r.method())).count());
+        }
+
+        ObjectStoreAccessorProvider provider() { return stores.get(); }
+        long putCount() { return puts.getAsLong(); }
+    }
+
     static Optional<FinalRun> verify(DataSource db, IcebergWriteObjectAuthorityIntegrationTest.Fixture first,
             IcebergCatalogPublication.Retained retained, S3SdkWireFixture.Session wire,
             IcebergRetainedCompactionPlanningFixture.PlanningContext context, CompactionPlanPage page,
             Map<String, String> resolved, Optional<ActualNativeTaskFixture> nativeRuntime,
             Optional<FinalizationCall> finalArtifact)
             throws Exception {
-        return verify(db, first, retained, wire, context, page, resolved, nativeRuntime, finalArtifact,
+        return verify(db, first, retained, WireSession.s3(wire), context, page, resolved, nativeRuntime, finalArtifact,
                 Optional.empty());
     }
 
     static Optional<FinalRun> verify(DataSource db, IcebergWriteObjectAuthorityIntegrationTest.Fixture first,
-            IcebergCatalogPublication.Retained retained, S3SdkWireFixture.Session wire,
+            IcebergCatalogPublication.Retained retained, WireSession wire,
             IcebergRetainedCompactionPlanningFixture.PlanningContext context, CompactionPlanPage page,
             Map<String, String> resolved, Optional<ActualNativeTaskFixture> nativeRuntime,
             Optional<FinalizationCall> finalArtifact, Optional<ProcessIncarnationStore> prequalified)
@@ -142,7 +162,7 @@ final class IcebergRetainedCompactionWorkerFixture {
     }
 
     private static Optional<FinalRun> verifyOnWorker(DataSource db, IcebergWriteObjectAuthorityIntegrationTest.Fixture first,
-            IcebergCatalogPublication.Retained retained, S3SdkWireFixture.Session wire,
+            IcebergCatalogPublication.Retained retained, WireSession wire,
             IcebergRetainedCompactionPlanningFixture.PlanningContext context, CompactionPlanPage page,
             Map<String, String> resolved, Optional<ActualNativeTaskFixture> nativeRuntime,
             Optional<FinalizationCall> finalArtifact, Optional<IcebergOriginalStageTransportFixture> remote,
@@ -270,7 +290,7 @@ final class IcebergRetainedCompactionWorkerFixture {
     }
 
     private static FinalRun publish(DataSource db, IcebergCatalogPublication.Retained retained,
-            S3SdkWireFixture.Session wire, JdbcManagedSourceCatalog host,
+            WireSession wire, JdbcManagedSourceCatalog host,
             IcebergCompactionAdmission.PublicationInput input, CompactionMaintenance.SettlementSource settlements,
             FinalizationCall finalization, boolean deleteAware) throws Exception {
         var artifact = finalization.artifact();
@@ -287,7 +307,7 @@ final class IcebergRetainedCompactionWorkerFixture {
         var before = host.openIcebergCompactionFinalMetadata(input, settlements);
         assertThat(before.admitted()).doesNotContainKey(original.uri());
         assertThat(originalState(before.metadata(), original)).isEqualTo(CatalogWriteObjectState.ACKNOWLEDGED);
-        long puts = wire.wire().requests().stream().filter(r -> "PUT".equals(r.method())).count();
+        long puts = wire.putCount();
         // Restart the actual original finalizer with its real host authority, not the interruption fixture.
         var prepared = artifact.prepare(before, settlements);
         assertThat(prepared.request().metadataUri()).isEqualTo(original.uri());
@@ -295,10 +315,10 @@ final class IcebergRetainedCompactionWorkerFixture {
         assertThat(before.metadata().acknowledged(original)).isEqualTo(exactAck);
         assertThat(source.settled().settlementSha256()).isEqualTo(prepared.settlementSha256());
         assertThat(pointer(db)).isEqualTo(retained.metadataUri());
-        assertThat(wire.wire().requests().stream().filter(r -> "PUT".equals(r.method())).count()).isEqualTo(puts);
+        assertThat(wire.putCount()).isEqualTo(puts);
         var resumed = host.openIcebergCompactionFinalMetadata(input, settlements);
         assertThat(artifact.prepare(resumed, settlements)).isEqualTo(prepared);
-        assertThat(wire.wire().requests().stream().filter(r -> "PUT".equals(r.method())).count()).isEqualTo(puts);
+        assertThat(wire.putCount()).isEqualTo(puts);
         // The actual existing CompactionMaintenance.publish bridge runs the original host-owned finalization.
         assertThat(finalization.planner().settlesDurableNoRewrite()).isTrue();
         var publication = finalization.planner().publish(input.plan(), settlements, source.settled().requireActive());
@@ -307,7 +327,7 @@ final class IcebergRetainedCompactionWorkerFixture {
         assertThat(pointer(db)).isEqualTo(prepared.request().metadataUri());
         var result = new FinalRun(host, input, settlements, prepared.request(), terminal);
         assertThat(result.replay()).isEqualTo(terminal);
-        assertThat(wire.wire().requests().stream().filter(r -> "PUT".equals(r.method())).count()).isEqualTo(puts);
+        assertThat(wire.putCount()).isEqualTo(puts);
         return result;
     }
 
@@ -482,7 +502,7 @@ final class IcebergRetainedCompactionWorkerFixture {
     }
 
     private static void verifyPhysical(IcebergWriteObjectAuthorityIntegrationTest.Fixture first,
-            IcebergCatalogPublication.Retained retained, S3SdkWireFixture.Session wire,
+            IcebergCatalogPublication.Retained retained, WireSession wire,
             IcebergRetainedCompactionPlanningFixture.PlanningContext context, CompactionStage.Attempt attempt,
             MaintenanceStageObjectAuthority.Settled settled, List<CatalogObjectMembership.ExactReceipt> outputs,
             Path directory, boolean sorted, boolean deleteAware) throws Exception {

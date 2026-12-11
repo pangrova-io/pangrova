@@ -93,7 +93,8 @@ final class IcebergRetainedCompactionPlanningFixture {
     /** Actual accepted deleted parent: role-qualified planner, one original V3 group and registered Worker/CAS. */
     static IcebergRetainedCompactionWorkerFixture.FinalRun verifyDeleteAware(DataSource db,
             IcebergWriteObjectAuthorityIntegrationTest.Fixture first,
-            IcebergCatalogPublication.Retained retained, S3SdkWireFixture.Session wire, Path spool) throws Exception {
+            IcebergCatalogPublication.Retained retained, IcebergRetainedCompactionWorkerFixture.WireSession wire,
+            Path spool) throws Exception {
         var inventory = new PluginConnectorHandleFactory(IcebergRetainedCompactionPlanningFixture.class.getClassLoader(),
                 secret -> "fixture", descriptor -> Optional.empty());
         var incarnation = org.pangrova.common.lifecycle.ProcessIncarnationStore.open(
@@ -105,8 +106,9 @@ final class IcebergRetainedCompactionPlanningFixture {
                     new org.pangrova.protocol.execution.identity.WorkerExecutionIdentity(
                             identity.ownershipDomainId(), identity.incarnationId()));
             var resolved = new HashMap<>(first.declaration().properties());
-            resolved.put("native.storage.s3.access-key", "fixture");
-            resolved.put("native.storage.s3.secret-key", "fixture");
+            String storage = "native.storage." + first.plan().provider().name().toLowerCase(java.util.Locale.ROOT);
+            resolved.put(storage + ".access-key", "fixture");
+            resolved.put(storage + ".secret-key", "fixture");
             var finalSpool = java.nio.file.Files.createDirectory(spool.resolve("delete-aware-final"));
             var artifact = new IcebergCompactionFinalizationArtifact(inventory, resolved,
                     new IcebergCompactionFinalizationFormat.MetadataResources(finalSpool, 2 * MIB, 4 * MIB,

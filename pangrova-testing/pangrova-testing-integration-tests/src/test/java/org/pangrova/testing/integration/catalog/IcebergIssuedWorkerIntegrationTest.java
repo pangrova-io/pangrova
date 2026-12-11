@@ -285,34 +285,52 @@ public class IcebergIssuedWorkerIntegrationTest {
     }
 
     public static void exerciseAcceptedCdcDeleteThenCompaction(DataSource db, Path directory) throws Exception {
-        S3SdkWireFixture.exercise(directory, "fixture-bucket", wire -> {
-            Path spool = Files.createDirectory(directory.resolve("spool"));
-            var accepted = exerciseOriginalCdcRole(db, StorageType.S3, wire.wire().endpoint(), wire::provider,
-                    spool, CdcCase.DELETE);
-            var first = accepted.fixture();
-            var retained = retained(db, first, accepted.publication().publishedVersion());
-            org.apache.iceberg.TableMetadata current;
-            try (var io = fileIo(first, wire::provider, spool, retained.members()); var catalog = catalog(first, io)) {
-                current = ((HasTableOperations) catalog.loadTable(TABLE)).operations().current();
+        S3SdkWireFixture.exercise(directory, "fixture-bucket", wire -> exerciseAcceptedCdcDeleteThenCompaction(
+                db, StorageType.S3, wire.wire().endpoint(), wire::provider,
+                IcebergRetainedCompactionWorkerFixture.WireSession.s3(wire),
+                Files.createDirectory(directory.resolve("spool"))));
+    }
+
+    @Test
+    @Timeout(180)
+    void acceptedOssCdcDeleteThenOriginalDeleteAwareCompaction() throws Exception {
+        exerciseAcceptedOssCdcDeleteThenCompaction(MigratedPostgres.create(), directory);
+    }
+
+    public static void exerciseAcceptedOssCdcDeleteThenCompaction(DataSource db, Path directory) throws Exception {
+        OssSdkWireFixture.exerciseDefaultTrust(directory, "iceberg-delete-aware-original-oss",
+                wire -> exerciseAcceptedCdcDeleteThenCompaction(db, StorageType.OSS, wire.wire().endpoint(),
+                        wire::provider, IcebergRetainedCompactionWorkerFixture.WireSession.oss(wire),
+                        Files.createDirectory(directory.resolve("spool"))));
+    }
+
+    private static void exerciseAcceptedCdcDeleteThenCompaction(DataSource db, StorageType provider, String endpoint,
+            Supplier<ObjectStoreAccessorProvider> stores, IcebergRetainedCompactionWorkerFixture.WireSession wire,
+            Path spool) throws Exception {
+        var accepted = exerciseOriginalCdcRole(db, provider, endpoint, stores, spool, CdcCase.DELETE);
+        var first = accepted.fixture();
+        var retained = retained(db, first, accepted.publication().publishedVersion());
+        org.apache.iceberg.TableMetadata current;
+        try (var io = fileIo(first, stores, spool, retained.members()); var catalog = catalog(first, io)) {
+            current = ((HasTableOperations) catalog.loadTable(TABLE)).operations().current();
+        }
+        var currentFixture = new IcebergWriteObjectAuthorityIntegrationTest.Fixture(first.owner(), first.intent(),
+                current, first.location(), first.plan(), first.authority(), first.declaration());
+        var compacted = IcebergRetainedCompactionPlanningFixture.verifyDeleteAware(
+                db, currentFixture, retained, wire, spool);
+        var finalVersion = retained(db, currentFixture, compacted.terminal().snapshotId());
+        try (var io = fileIo(first, stores, spool, finalVersion.members()); var catalog = catalog(first, io)) {
+            var table = catalog.loadTable(TABLE);
+            assertThat(table.currentSnapshot().operation()).isEqualTo(DataOperations.REPLACE);
+            assertThat(table.currentSnapshot().parentId()).isEqualTo(retained.snapshot());
+            assertCdcRows(table, finalVersion.snapshot());
+            try (var tasks = table.newScan().planFiles()) {
+                assertThat(tasks).isEmpty();
             }
-            var currentFixture = new IcebergWriteObjectAuthorityIntegrationTest.Fixture(first.owner(), first.intent(),
-                    current, first.location(), first.plan(), first.authority(), first.declaration());
-            var compacted = IcebergRetainedCompactionPlanningFixture.verifyDeleteAware(
-                    db, currentFixture, retained, wire, spool);
-            var finalVersion = retained(db, currentFixture, compacted.terminal().snapshotId());
-            try (var io = fileIo(first, wire::provider, spool, finalVersion.members()); var catalog = catalog(first, io)) {
-                var table = catalog.loadTable(TABLE);
-                assertThat(table.currentSnapshot().operation()).isEqualTo(DataOperations.REPLACE);
-                assertThat(table.currentSnapshot().parentId()).isEqualTo(retained.snapshot());
-                assertCdcRows(table, finalVersion.snapshot());
-                try (var tasks = table.newScan().planFiles()) {
-                    assertThat(tasks).isEmpty();
-                }
-            }
-            var historical = retained(db, first, first.metadata().currentSnapshot().snapshotId());
-            assertRetainedCdcRows(first, wire::provider, spool, historical, 7L);
-            assertRetainedCdcRows(first, wire::provider, spool, retained);
-        });
+        }
+        var historical = retained(db, first, first.metadata().currentSnapshot().snapshotId());
+        assertRetainedCdcRows(first, stores, spool, historical, 7L);
+        assertRetainedCdcRows(first, stores, spool, retained);
     }
 
     private static void assertRetainedCdcRows(IcebergWriteObjectAuthorityIntegrationTest.Fixture first,

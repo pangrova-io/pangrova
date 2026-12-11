@@ -188,8 +188,9 @@ final class IcebergServingReadFixture {
             @Override public Optional<ManagedSourceCatalog> managedSourceCatalog() { return Optional.of(host); }
         };
         var properties = new HashMap<>(first.declaration().properties());
-        properties.put("native.storage.s3.access-key", "fixture");
-        properties.put("native.storage.s3.secret-key", "fixture");
+        String storage = "native.storage." + first.plan().provider().name().toLowerCase(java.util.Locale.ROOT);
+        properties.put(storage + ".access-key", "fixture");
+        properties.put(storage + ".secret-key", "fixture");
         var connector = new IcebergConnectorFactory().create("lake", properties, context);
         try {
             var session = DefaultConnectorSession.fromSessionContext(new MetadataSessionContext("owner", "lake",

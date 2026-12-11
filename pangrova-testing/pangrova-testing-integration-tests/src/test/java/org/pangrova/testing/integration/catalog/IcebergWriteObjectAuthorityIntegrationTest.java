@@ -282,11 +282,10 @@ public class IcebergWriteObjectAuthorityIntegrationTest {
                 prefix + "endpoint", endpoint,
                 prefix + "region", provider == StorageType.OSS ? "cn-hangzhou" : "us-west-1",
                 prefix + "path-style-access", "true"));
-        if (provider == StorageType.S3) {
-            properties.put(prefix + "tls-enabled", Boolean.toString("https".equals(java.net.URI.create(endpoint).getScheme())));
-            properties.put(prefix + "access-key", "${ENV:ICEBERG_TEST_ACCESS_KEY}");
-            properties.put(prefix + "secret-key", "${ENV:ICEBERG_TEST_SECRET_KEY}");
-        }
+        properties.put(prefix + "tls-enabled",
+                Boolean.toString("https".equals(java.net.URI.create(endpoint).getScheme())));
+        properties.put(prefix + "access-key", "${ENV:ICEBERG_TEST_ACCESS_KEY}");
+        properties.put(prefix + "secret-key", "${ENV:ICEBERG_TEST_SECRET_KEY}");
         if (stores != null) {
             try (var c = db.getConnection()) {
                 properties.put("uri", c.getMetaData().getURL().split("\\?", 2)[0]);
