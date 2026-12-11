@@ -85,6 +85,11 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
             }
             return new Handle(observed, target, schema, true);
         }
+        @Override public DeleteMutationMode deleteMutationMode() {
+            return !timeTravel && PaimonFixedPrimaryKeyWriteEffect.supportsInsert(
+                    org.apache.paimon.schema.TableSchema.fromJson(observed.seed().json()))
+                    ? DeleteMutationMode.MATCHED_ROWS : DeleteMutationMode.COPY_ON_WRITE;
+        }
         @Override public TableCapabilities capabilities() { return CAPABILITIES; }
         @Override public Optional<TableIdentity> tableIdentity() { return schema.handle().tableIdentity(); }
         @Override public List<String> partitionKeys() { return schema.handle().partitionKeys(); }
@@ -230,6 +235,21 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
 
     @Override public boolean supportsOriginalSdkInsert(ConnectorSession session, ConnectorTableHandle table) {
         return table instanceof InitialHandle || table instanceof Handle handle && !handle.timeTravel();
+    }
+
+    @Override public boolean supportsOriginalSdkDelete(ConnectorSession session, ConnectorTableHandle table) {
+        return table instanceof Handle handle && handle.deleteMutationMode() == ConnectorTableHandle
+                .DeleteMutationMode.MATCHED_ROWS;
+    }
+
+    @Override public ConnectorOutputTableHandle beginDelete(ConnectorSession session, ConnectorTableHandle table) {
+        if (!supportsOriginalSdkDelete(session, table)) {
+            throw new IllegalArgumentException("Paimon DELETE requires the exact fixed-primary-key serving snapshot");
+        }
+        var current = currentTarget(session, ((Handle) table).observed());
+        var parent = current.publication();
+        return format.planDeleteHandle(current.declaration(), new PaimonAppendSelection(parent.root(),
+                parent.revision(), parent.snapshot(), current.seed(), Optional.of(parent)));
     }
 
     /** Planning allocates names only. The host must still admit the writer and issue its exact journal. */

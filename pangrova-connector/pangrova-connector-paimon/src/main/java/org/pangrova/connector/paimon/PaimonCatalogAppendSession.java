@@ -276,15 +276,20 @@ public final class PaimonCatalogAppendSession {
         String seed = Sha256Digests.sha256Hex(JsonSerdeUtil.toJson(decoder));
         boolean primaryKey = !decoder.primaryKeys().isEmpty();
         requireFixedSchema(decoder, options, primaryKey, fixed.size());
-        var mode = primaryKey ? org.pangrova.protocol.catalog.PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_INSERT
-                : org.pangrova.protocol.catalog.PaimonFixedIssuedOutputs.Mode.APPEND;
+        var mode = fixed.get(0).receipt().mode();
+        if (primaryKey == (mode == org.pangrova.protocol.catalog.PaimonFixedIssuedOutputs.Mode.APPEND)
+                || (mode == org.pangrova.protocol.catalog.PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_DELETE
+                        && plan.parentSnapshot() <= 0)) {
+            throw new IllegalArgumentException("Fixed Paimon mutation mode differs from original SDK schema");
+        }
         for (var worker : fixed) {
             if (!seed.equals(worker.receipt().seedSha256()) || worker.receipt().mode() != mode) {
                 throw new IllegalArgumentException("Fixed Paimon publication differs from original SDK seed");
             }
             for (var bucket : worker.receipt().results()) {
                 messages.add(PaimonFixedAppendMessages.decode(bucket, options.bucket(),
-                        plan.root().schemaId(), plan.parentSnapshot(), plan.root().scope().tableRoot()));
+                        plan.root().schemaId(), plan.parentSnapshot(), plan.root().scope().tableRoot(),
+                        mode == org.pangrova.protocol.catalog.PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_DELETE));
             }
         }
         for (var worker : fixed) {
@@ -321,7 +326,9 @@ public final class PaimonCatalogAppendSession {
             var expected = effects.get(i).primaryKeyEffect();
             var message = (org.apache.paimon.table.sink.CommitMessageImpl) messages.get(i);
             var actual = PaimonFixedPrimaryKeyWriteEffect.inspect(table, message, plan.parentSnapshot(),
-                    sequences.getOrDefault(message.bucket(), -1L), expected.inputRows(), logicalRowLimit);
+                    sequences.getOrDefault(message.bucket(), -1L), expected.inputRows(), logicalRowLimit,
+                    worker.receipt().mode() == org.pangrova.protocol.catalog.PaimonFixedIssuedOutputs
+                            .Mode.PRIMARY_KEY_DELETE);
             if (!actual.equals(expected)) {
                 throw new IOException("Paimon primary-key original SDK logical output differs after readback");
             }

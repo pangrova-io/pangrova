@@ -263,10 +263,10 @@ final class QuerySchedulingEngine {
                             : java.util.Optional.empty());
             session.stageImportWrite().ifPresent(permit -> requireStageTarget(permit, dmlCtx, catalogHandle,
                     metadata, connectorSession, tableHandle));
-            boolean sdkInsert = materialization.isEmpty() && originalInput.isEmpty()
-                    && qualifiedOriginalInsert(session, dmlCtx, catalogHandle, metadata, connectorSession, tableHandle);
-            requireWriteCapability(metadata, connectorSession, tableHandle, dmlCtx.writeMode(), qualifiedName,
-                    sdkInsert);
+            boolean sdkWrite = materialization.isEmpty() && originalInput.isEmpty()
+                    && qualifiedOriginalWrite(session, dmlCtx, catalogHandle, metadata, connectorSession, tableHandle);
+            requireWriteCapability(metadata, connectorSession, tableHandle, dmlCtx, qualifiedName,
+                    sdkWrite);
             var deferredAuthority = resolveGeneratedWriteAuthority(
                     qualifiedName, metadata, tableHandle, connectorSession, dmlCtx.writeMode(), observation,
                     session.internalMaterializationExecution(), queryId);
@@ -282,7 +282,7 @@ final class QuerySchedulingEngine {
                 }
                 var existing = reservation.awaitResult();
                 requireSameAdmittedWrite(existing, connectorSession, deferredAuthority, allocationIntent);
-                if (existing.outputHandle().requiresOriginalSdkPublication() != sdkInsert) {
+                if (existing.outputHandle().requiresOriginalSdkPublication() != sdkWrite) {
                     throw new IllegalStateException("Existing SDK write qualification changed before dispatch");
                 }
                 session.stageImportWrite().ifPresent(permit -> requireStageAllocation(permit, existing.outputHandle()));
@@ -290,7 +290,7 @@ final class QuerySchedulingEngine {
             }
             var admitted = allocateReservedWrite(reservation, new WriteAdmission(queryId, catalog, connectorSession,
                     metadata, tableHandle, dmlCtx, catalogHandle, deferredAuthority, allocationIntent,
-                    session.stageImportWrite(), materialization, originalInput, sdkInsert));
+                    session.stageImportWrite(), materialization, originalInput, sdkWrite));
             LOG.info("event=write_context_auto_registered queryId={} table={} writeMode={}",
                     queryId, targetTable, dmlCtx.writeMode());
             return admitted;
@@ -303,14 +303,22 @@ final class QuerySchedulingEngine {
         }
     }
 
-    private boolean qualifiedOriginalInsert(QuerySession session, DmlWriteContext context,
+    private boolean qualifiedOriginalWrite(QuerySession session, DmlWriteContext context,
             org.pangrova.metadata.api.catalog.CatalogHandle catalog, ConnectorMetadata metadata,
             ConnectorSession connectorSession, ConnectorTableHandle table) {
-        return "INSERT".equals(context.writeMode()) && context.partitionSpec().isEmpty()
-                && session.stageImportWrite().isEmpty() && !session.internalMaterializationExecution()
-                && originalSdkWrites.filter(runtime -> runtime.qualifies(catalog.getDescriptor(),
-                        session.tenantId())).isPresent()
-                && metadata.supportsOriginalSdkInsert(connectorSession, table);
+        if (!context.partitionSpec().isEmpty() || session.stageImportWrite().isPresent()
+                || session.internalMaterializationExecution()
+                || originalSdkWrites.filter(runtime -> runtime.qualifies(catalog.getDescriptor(),
+                        session.tenantId())).isEmpty()) {
+            return false;
+        }
+        return switch (context.writeMode()) {
+            case "INSERT" -> metadata.supportsOriginalSdkInsert(connectorSession, table);
+            case "DELETE" -> context.deleteMutationMode() == ConnectorTableHandle.DeleteMutationMode.MATCHED_ROWS
+                    && table.deleteMutationMode() == context.deleteMutationMode()
+                    && metadata.supportsOriginalSdkDelete(connectorSession, table);
+            default -> false;
+        };
     }
 
     private record WriteAdmission(String queryId, String catalogName, ConnectorSession session,
@@ -320,7 +328,7 @@ final class QuerySchedulingEngine {
             WriteAllocationIntent intent,
             java.util.Optional<org.pangrova.query.api.session.StageImportWritePermit> stagePermit,
             Optional<MaterializationInsertAdmission.Prepared> materialization,
-            Optional<OriginalInputInsertAdmission> originalInput, boolean sdkInsert) {}
+            Optional<OriginalInputInsertAdmission> originalInput, boolean sdkWrite) {}
 
     private Optional<MaterializationScanScope> allocateReservedWrite(
             NativeWriteCommitTracker.WriteReservation reservation, WriteAdmission admission) {
@@ -332,7 +340,7 @@ final class QuerySchedulingEngine {
                             admission.originalInput().orElseThrow().limits())
                     : beginWrite(admission.metadata(), admission.session(), admission.table(), admission.context());
             var allocated = outputHandle;
-            if (allocated.requiresOriginalSdkPublication() != admission.sdkInsert()) {
+            if (allocated.requiresOriginalSdkPublication() != admission.sdkWrite()) {
                 throw new IllegalStateException("Original SDK output differs from its explicit host qualification");
             }
             admission.originalInput().ifPresent(original -> {
@@ -450,18 +458,23 @@ final class QuerySchedulingEngine {
      * unsupported, so a connector cannot enter the write path by omission.
      */
     private static void requireWriteCapability(ConnectorMetadata metadata,
-            ConnectorSession session, ConnectorTableHandle table, String writeMode,
-            org.pangrova.connector.api.metadata.table.QualifiedTableName target, boolean sdkInsert) {
+            ConnectorSession session, ConnectorTableHandle table, DmlWriteContext context,
+            org.pangrova.connector.api.metadata.table.QualifiedTableName target, boolean sdkWrite) {
         var capabilities = metadata.getTableCapabilities(session, table);
-        String mode = writeMode == null ? "" : writeMode.toUpperCase(java.util.Locale.ROOT);
+        String mode = context.writeMode().toUpperCase(java.util.Locale.ROOT);
         boolean requiresDelete = mode.equals("DELETE") || mode.equals("UPDATE")
                 || mode.equals("MERGE");
-        if (requiresDelete && !capabilities.supportsDelete()) {
+        if (context.deleteMutationMode() == ConnectorTableHandle.DeleteMutationMode.MATCHED_ROWS
+                && (!sdkWrite || table.deleteMutationMode() != context.deleteMutationMode())) {
+            throw new PangrovaException(PangrovaErrorCode.CONNECTOR_UNSUPPORTED_OPERATION,
+                    "Matched-row DELETE requires its explicitly qualified original SDK role");
+        }
+        if (requiresDelete && !capabilities.supportsDelete() && !("DELETE".equals(mode) && sdkWrite)) {
             throw new PangrovaException(PangrovaErrorCode.CONNECTOR_UNSUPPORTED_OPERATION,
                     metadata.getClass().getSimpleName() + " does not support "
                             + mode + " on " + target + " (no delete capability declared)");
         }
-        if (!capabilities.supportsWrite() && !sdkInsert) {
+        if (!capabilities.supportsWrite() && !sdkWrite) {
             throw new PangrovaException(PangrovaErrorCode.CONNECTOR_UNSUPPORTED_OPERATION,
                     metadata.getClass().getSimpleName() + " does not support writes on "
                             + target + " (no write capability declared)");
@@ -473,12 +486,18 @@ final class QuerySchedulingEngine {
             ConnectorTableHandle table, DmlWriteContext context) {
         return switch (context.writeMode()) {
             case "INSERT" -> metadata.beginInsert(session, table);
-            case "OVERWRITE", "UPDATE", "DELETE", "MERGE" ->
-                context.partitionSpec().isEmpty() ? metadata.beginOverwrite(session, table)
-                            : metadata.beginOverwrite(session, table, staticPartitionBindings(context.partitionSpec()));
+            case "DELETE" -> context.deleteMutationMode() == ConnectorTableHandle.DeleteMutationMode.MATCHED_ROWS
+                    ? metadata.beginDelete(session, table) : overwrite(metadata, session, table, context);
+            case "OVERWRITE", "UPDATE", "MERGE" -> overwrite(metadata, session, table, context);
             default -> throw new IllegalArgumentException(
                     "Unsupported distributed write mode: " + context.writeMode());
         };
+    }
+
+    private static ConnectorOutputTableHandle overwrite(ConnectorMetadata metadata, ConnectorSession session,
+            ConnectorTableHandle table, DmlWriteContext context) {
+        return context.partitionSpec().isEmpty() ? metadata.beginOverwrite(session, table)
+                : metadata.beginOverwrite(session, table, staticPartitionBindings(context.partitionSpec()));
     }
 
     private static Map<String, String> staticPartitionBindings(List<String> specification) {

@@ -50,7 +50,11 @@ final class PaimonIssuedWorkerResources implements ConnectorPageSinkProvider {
 
     @Override public ConnectorPageSink createPageSink(ConnectorTransactionHandle transaction,
             ConnectorSession current, ConnectorOutputTableHandle output) {
-        if (!session.equals(current) || !handle.equals(output)) {
+        return create(current, output, "INSERT");
+    }
+
+    private ConnectorPageSink create(ConnectorSession current, ConnectorOutputTableHandle output, String mode) {
+        if (!session.equals(current) || !handle.equals(output) || !mode.equals(handle.writeMode())) {
             throw new IllegalArgumentException("Paimon sink differs from the bound original task");
         }
         admission.requireOriginal(authority);
@@ -76,7 +80,7 @@ final class PaimonIssuedWorkerResources implements ConnectorPageSinkProvider {
 
     @Override public ConnectorPageSink createDeletePageSink(ConnectorTransactionHandle transaction,
             ConnectorSession current, ConnectorOutputTableHandle output) {
-        throw new UnsupportedOperationException("Original Paimon SDK task supports only append");
+        return create(current, output, "DELETE");
     }
 
     private Iterator<CatalogObjectMembership.Receipt> members(PaimonRetainedPublication parent) {

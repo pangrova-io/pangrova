@@ -321,6 +321,36 @@ public final class JdbcPaimonCatalogAuthority {
         });
     }
 
+    /** Completes a zero-effect original DELETE in its existing journal without publishing any new snapshot. */
+    public void finishEmptyDelete(ExecutionAnchor owner, UUID table) {
+        authorized(owner, (c, intent) -> {
+            if (!"DELETE".equals(intent.writeMode()) || intent.baseSnapshotId() <= 0
+                    || !sameOwner(owner, intent) || owner.fencingToken() != intent.executionFencingToken()
+                    || intent.publication() != null || intent.state() == WriteCommitState.ABORTED) {
+                throw new IllegalStateException("No original fenced zero-effect Paimon DELETE");
+            }
+            var head = JdbcPaimonInitialSchemas.head(c, deployment, intent.tenantId(), table, true);
+            var root = head.root();
+            var parent = JdbcPaimonAcceptedRequests.requireSnapshot(c, root, intent.baseSnapshotId());
+            var plan = new PaimonStagedObject.Plan(root, parent.revision(), parent.snapshot(),
+                    intent.commitFingerprint());
+            requireOriginalPlan(owner, root, parent.snapshot(), intent);
+            security.plan().verify(project(intent), guard.currentDeclaration(c), root,
+                    parent.revision(), parent.snapshot());
+            JdbcPaimonWorkerReceipts.requireEmptyDelete(c, intent, plan);
+            if (intent.state() == WriteCommitState.COMMITTED) return null;
+            requireOriginalParent(c, owner, root, parent.revision(), parent.snapshot(), intent);
+            try (var terminal = c.prepareStatement("UPDATE write_commit_journal SET state='COMMITTED' "
+                    + "WHERE query_id=? AND commit_fingerprint=? AND state='PENDING' AND published_version IS NULL "
+                    + "AND manifest_sha256 IS NULL")) {
+                terminal.setString(1, intent.queryId());
+                terminal.setString(2, intent.commitFingerprint());
+                if (terminal.executeUpdate() != 1) throw new IllegalStateException("Original DELETE terminal changed");
+            }
+            return null;
+        });
+    }
+
     /** Recover the exact accepted publication of this write, even if the live head advanced before return. */
     public PaimonRetainedPublication committedPublication(ExecutionAnchor owner, PaimonStagedObject.Plan plan) {
         return authorized(owner, (c, intent) -> {

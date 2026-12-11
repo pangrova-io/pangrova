@@ -41,7 +41,7 @@ final class PaimonFixedAppendDraftSession {
     BatchTableWrite writer() {
         var writerTable = table.copy(Map.of("write-only", "true"));
         var writer = writerTable.newWrite(targets.identity().generation());
-        if (targets.primaryKeyInsert() && targets.identity().baseSnapshot() >= 0) {
+        if (targets.primaryKeyWrite() && targets.identity().baseSnapshot() >= 0) {
             // The SDK's default restore searches filesystem snapshots. The accepted
             // catalog exposes precisely one immutable original snapshot, not a latest pointer.
             writer.withWriteRestore(new FileSystemWriteRestore(writerTable.coreOptions(),
@@ -52,8 +52,9 @@ final class PaimonFixedAppendDraftSession {
     }
 
     void write(BatchTableWrite writer, InternalRow row) throws Exception {
-        if (row.getRowKind() != RowKind.INSERT) {
-            throw new IOException("Paimon fixed append requires ordinary INSERT rows");
+        var expected = targets.primaryKeyDelete() ? RowKind.DELETE : RowKind.INSERT;
+        if (row.getRowKind() != expected) {
+            throw new IOException("Paimon fixed draft differs from its original operation rows");
         }
         int bucket = writer.getBucket(row);
         targets.requireSlot(bucket, 0);
@@ -100,7 +101,7 @@ final class PaimonFixedAppendDraftSession {
         if (table.bucketMode() != BucketMode.HASH_FIXED || table.coreOptions().bucket() != targets.bucketCount()) {
             throw new IllegalArgumentException("Paimon SDK table differs from the original fixed bucket layout");
         }
-        var prior = targets.primaryKeyInsert()
+        var prior = targets.primaryKeyWrite()
                 ? PaimonFixedPrimaryKeyWriteEffect.parentSequences(table, parent.load(), drafts, () -> {})
                 : Map.<Integer, Long>of();
         return new PaimonFixedAppendDraftSession(table, targets, drafts, prior, drafts.logicalRowLimit());

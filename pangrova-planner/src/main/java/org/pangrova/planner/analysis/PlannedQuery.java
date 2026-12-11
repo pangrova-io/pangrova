@@ -384,7 +384,10 @@ public final class PlannedQuery {
                         PlanTable.require(modify).getQualifiedName(),
                         PlannedDmlOperation.fromCalciteName(
                                 modify.getOperation().name()),
-                        org.pangrova.planner.declaration.CompiledWriteDeclaration.capture(modify)));
+                        org.pangrova.planner.declaration.CompiledWriteDeclaration.capture(modify),
+                        modify.getOperation() == TableModify.Operation.DELETE ? PlanTable.deleteMutationMode(modify)
+                                : org.pangrova.connector.api.metadata.table.ConnectorTableHandle
+                                        .DeleteMutationMode.COPY_ON_WRITE));
     }
 
     /**

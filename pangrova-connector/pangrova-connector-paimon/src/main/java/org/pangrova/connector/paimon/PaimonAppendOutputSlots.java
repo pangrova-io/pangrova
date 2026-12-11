@@ -55,6 +55,11 @@ final class PaimonAppendOutputSlots {
 
     /** Fixed unpartitioned ordinary append has all physical output buckets known before dispatch. */
     static PaimonAppendOutputSlots fixed(PaimonIssuedWrite original, PaimonInitialSchema seed, int slotsPerBucket) {
+        return fixed(original, seed, slotsPerBucket, "INSERT");
+    }
+
+    static PaimonAppendOutputSlots fixed(PaimonIssuedWrite original, PaimonInitialSchema seed, int slotsPerBucket,
+            String writeMode) {
         var schema = TableSchema.fromJson(seed.json());
         String schemaPath = new org.apache.paimon.schema.FileSystemSchemaManager(null,
                 new Path(original.scope().tableRoot()), "main").toSchemaPath(schema.id()).toString();
@@ -77,7 +82,18 @@ final class PaimonAppendOutputSlots {
                         original.root().schemaFingerprint())) {
             throw new IllegalArgumentException("Expected the exact original ordinary fixed Paimon append schema");
         }
-        var mode = primaryKey ? PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_INSERT : PaimonFixedIssuedOutputs.Mode.APPEND;
+        var mode = switch (writeMode) {
+            case "INSERT" -> primaryKey ? PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_INSERT
+                    : PaimonFixedIssuedOutputs.Mode.APPEND;
+            case "DELETE" -> {
+                if (!primaryKey || original.baseSnapshot() < 1
+                        || !PaimonFixedPrimaryKeyWriteEffect.supportsInsert(schema)) {
+                    throw new IllegalArgumentException("Expected existing exact primary-key DELETE parent");
+                }
+                yield PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_DELETE;
+            }
+            default -> throw new IllegalArgumentException("Unsupported original fixed Paimon operation");
+        };
         return new PaimonAppendOutputSlots(original, options.bucket(), slotsPerBucket, true, seed.sha256(), mode);
     }
 
@@ -88,7 +104,10 @@ final class PaimonAppendOutputSlots {
     PaimonIssuedWrite identity() { return identity; }
     List<Slot> slots() { return slots; }
     int bucketCount() { return bucketCount; }
-    boolean primaryKeyInsert() { return fixedOutputs != null && fixedOutputs.requiresExclusiveWriter(); }
+    boolean primaryKeyWrite() { return fixedOutputs != null && fixedOutputs.requiresExclusiveWriter(); }
+    boolean primaryKeyDelete() {
+        return fixedOutputs != null && fixedOutputs.mode() == PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_DELETE;
+    }
     boolean matchesSeed(PaimonInitialSchema seed) {
         return seedSha256.isEmpty() || seedSha256.equals(seed.sha256());
     }

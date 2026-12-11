@@ -64,9 +64,14 @@ final class PaimonIssuedMessage {
     }
 
     static void requireFile(DataFileMeta file, long schema) throws IOException {
+        requireFile(file, schema, false);
+    }
+
+    static void requireFile(DataFileMeta file, long schema, boolean delete) throws IOException {
+        long expectedDeletes = delete ? file.rowCount() : 0L;
         if (!"parquet".equals(file.fileFormat()) || file.fileSize() <= 0 || file.rowCount() <= 0
                 || file.schemaId() != schema || !file.extraFiles().isEmpty() || file.externalPath().isPresent()
-                || file.deleteRowCount().orElse(0L) != 0 || file.embeddedIndex() != null) {
+                || file.deleteRowCount().orElse(0L) != expectedDeletes || file.embeddedIndex() != null) {
             throw new IOException("Paimon issued file is outside the ordinary Parquet cohort");
         }
     }

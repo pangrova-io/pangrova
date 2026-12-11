@@ -48,6 +48,20 @@ class DmlCopyOnWritePolicyTest {
     private static final UserIdentity WRITER = new UserIdentity("writer", Set.of(), Map.of(), Instant.EPOCH);
 
     @Test
+    void qualifiedMatchedDeleteUsesOnlyOriginalVisibleRowsWithoutInversion() {
+        var sql = "DELETE FROM target_rows WHERE id > 1";
+        var matched = (LogicalFilter) lowered(sql, true, false, true);
+        assertThat(matched.getInput()).isInstanceOf(TableScan.class);
+        assertThat(matched.getRowType().getFieldNames()).containsExactly("id", "tenant", "score");
+        assertThat(value(matched.getCondition(), matched.getInput(), 1L, 1L, 10L)).isEqualTo(false);
+        assertThat(value(matched.getCondition(), matched.getInput(), 2L, 2L, 20L)).isEqualTo(false);
+        assertThat(value(matched.getCondition(), matched.getInput(), 3L, 1L, 30L)).isEqualTo(true);
+        var masked = (LogicalFilter) lowered("DELETE FROM target_rows WHERE score > 0", false, true, true);
+        assertThat(value(masked.getCondition(), masked.getInput(), 3L, 1L, 30L)).isEqualTo(false);
+        assertThat(lowered("DELETE FROM target_rows", false, false, true)).isInstanceOf(TableScan.class);
+    }
+
+    @Test
     void deletePredicatePreservesRowsOutsidePolicy() {
         LogicalFilter survivors = (LogicalFilter) lowered("DELETE FROM target_rows WHERE id > 1", true, false);
 
@@ -184,17 +198,25 @@ class DmlCopyOnWritePolicyTest {
     }
 
     private static RelNode lowered(String sql, boolean rowPolicy, boolean mask) {
+        return lowered(sql, rowPolicy, mask, false);
+    }
+
+    private static RelNode lowered(String sql, boolean rowPolicy, boolean mask, boolean matched) {
         AtomicReference<RelNode> result = new AtomicReference<>();
         new DmlOperationConverter(node -> {
             result.set(node);
             return new SubstraitConverter().convert(node).getRoots().get(0).getInput();
-        }, join -> { }).convert(protectedPlan(sql, rowPolicy, mask));
+        }, join -> { }).convert(protectedPlan(sql, rowPolicy, mask, matched));
         return result.get();
     }
 
     private static LogicalTableModify protectedPlan(String sql, boolean rowPolicy, boolean mask) {
+        return protectedPlan(sql, rowPolicy, mask, false);
+    }
+
+    private static LogicalTableModify protectedPlan(String sql, boolean rowPolicy, boolean mask, boolean matched) {
         CalciteSchema schema = CalciteSchema.createRootSchema(false);
-        schema.add("target_rows", table());
+        schema.add("target_rows", matched ? matchedTable() : table());
         schema.add("source_rows", table());
         RelNode plan = new PangrovaPlanner(schema).plan(sql).plan();
         DynamicRbacAccessControl authority = authority(rowPolicy, mask);
@@ -217,6 +239,24 @@ class DmlCopyOnWritePolicyTest {
                 "target_rows", "tenant = 1", List.of("writers"), true, 1, null)) : List.of();
         return new DynamicRbacAccessControl(new StaticGrantStore(List.of()), roles,
                 new RowLevelSecurityFilter(new ImmutablePolicies(policies)), new ColumnMaskingProcessor(masks));
+    }
+
+    private static AbstractTable matchedTable() {
+        var handle = new org.pangrova.connector.api.metadata.table.ConnectorTableHandle() {
+            @Override public DeleteMutationMode deleteMutationMode() { return DeleteMutationMode.MATCHED_ROWS; }
+        };
+        var columns = List.of("id", "tenant", "score");
+        var metadata = new org.pangrova.connector.api.metadata.table.ConnectorTableMetadata(
+                new org.pangrova.connector.api.metadata.table.SchemaTableName("default", "target_rows"), columns,
+                columns.stream().map(name -> new org.pangrova.connector.api.metadata.table.ConnectorTableMetadata
+                        .Column(name, org.pangrova.types.enums.PangrovaType.BIGINT)).toList(), Map.of());
+        var read = new org.pangrova.connector.api.metadata.table.ConnectorReadSelection(handle,
+                new org.pangrova.connector.api.metadata.table.ConnectorTableReadMetadata(metadata,
+                        org.pangrova.connector.api.enums.TableDeclarationEvidence.EXACT),
+                org.pangrova.connector.api.metadata.table.TableStatistics.UNKNOWN,
+                org.pangrova.connector.api.enums.ReadSnapshotState.UNVERSIONED, java.util.OptionalLong.empty(), "",
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
+        return org.pangrova.planner.metadata.catalog.MetadataResolvedTable.fromReadBinding(() -> read);
     }
 
     private static AbstractTable table() {

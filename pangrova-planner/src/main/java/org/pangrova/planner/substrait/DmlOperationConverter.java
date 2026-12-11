@@ -74,6 +74,18 @@ final class DmlOperationConverter {
         if (filterCandidate instanceof LogicalProject project) {
             filterCandidate = project.getInput();
         }
+        if (PlanTable.deleteMutationMode(modify) == org.pangrova.connector.api.metadata.table.ConnectorTableHandle
+                .DeleteMutationMode.MATCHED_ROWS) {
+            // Security mutations retain the physical row and apply masks only to expressions/predicates.
+            // Do not invert a matched-row DELETE or project only a key; SDK receives full old rows.
+            if (!filterCandidate.getRowType().getFieldNames().equals(PlanTable.require(modify).getRowType()
+                    .getFieldNames())) {
+                throw new SubstraitConversionException(
+                        org.pangrova.common.enums.PangrovaErrorCode.NATIVE_UNSUPPORTED_PLAN,
+                        "Matched DELETE requires complete original physical rows");
+            }
+            return visitFn.apply(filterCandidate);
+        }
         if (filterCandidate instanceof LogicalFilter filter) {
             RexBuilder rexBuilder = filter.getCluster().getRexBuilder();
             RexNode cond = filter.getCondition();

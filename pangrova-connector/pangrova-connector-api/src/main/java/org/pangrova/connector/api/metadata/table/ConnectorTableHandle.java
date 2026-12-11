@@ -131,6 +131,12 @@ public interface ConnectorTableHandle {
         return java.util.Optional.empty();
     }
 
+    /** Planner input shape for DELETE; the default retains the existing copy-on-write contract. */
+    enum DeleteMutationMode { COPY_ON_WRITE, MATCHED_ROWS }
+
+    /** Matched rows are the complete physical previous rows selected by the protected predicate. */
+    default DeleteMutationMode deleteMutationMode() { return DeleteMutationMode.COPY_ON_WRITE; }
+
     /** Returns capabilities declared by the handle; undeclared means unsupported. */
     default TableCapabilities capabilities() {
         return TableCapabilities.UNSUPPORTED;

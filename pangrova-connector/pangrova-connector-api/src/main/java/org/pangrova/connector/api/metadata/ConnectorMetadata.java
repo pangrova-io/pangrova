@@ -468,6 +468,11 @@ public interface ConnectorMetadata
     }
 
     /** A separate original-SDK INSERT route requires explicit host deployment qualification. */
+    /** An exact original SDK DELETE keeps the same publication owner as its matched-row plan. */
+    default boolean supportsOriginalSdkDelete(ConnectorSession session, ConnectorTableHandle table) {
+        return false;
+    }
+
     default boolean supportsOriginalSdkInsert(ConnectorSession session, ConnectorTableHandle table) {
         return false;
     }

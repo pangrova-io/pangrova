@@ -92,7 +92,7 @@ final class PaimonIssuedDraft implements FileIO {
             };
         }
         var local = locals.get(path);
-        if (slots.primaryKeyInsert() && local != null) {
+        if (slots.primaryKeyWrite() && local != null) {
             if (local.active || local.digest == null || local.position <= 0
                     || Files.size(local.path) != local.position) {
                 throw new IOException("Paimon original primary-key draft is not a completed immutable slot");

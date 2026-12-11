@@ -8,6 +8,7 @@ import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.connector.api.metadata.table.ConnectorTableHandle.DeleteMutationMode;
 import org.pangrova.planner.metadata.catalog.MetadataResolvedTable;
 import org.pangrova.planner.metadata.catalog.PlanningRelationAuthority;
 
@@ -52,6 +53,14 @@ public final class PlanTable {
             throw invalid("Metadata relation requires compiled typed authority");
         }
         return PlanningRelationAuthority.physical(display);
+    }
+
+    /** Mutation planning follows the immutable selected connector handle, not a format-name heuristic. */
+    public static DeleteMutationMode deleteMutationMode(TableModify modify) {
+        var table = require(modify);
+        var selected = table.unwrap(MetadataResolvedTable.class);
+        return selected == null ? DeleteMutationMode.COPY_ON_WRITE : selected.selectedReadBinding()
+                .map(binding -> binding.handle().deleteMutationMode()).orElse(DeleteMutationMode.COPY_ON_WRITE);
     }
 
     private static PangrovaException invalid(String message) {

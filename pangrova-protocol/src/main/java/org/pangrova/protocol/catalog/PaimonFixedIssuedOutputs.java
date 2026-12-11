@@ -18,7 +18,7 @@ public record PaimonFixedIssuedOutputs(PaimonIssuedWrite original, String seedSh
     public static final int MAX_SLOTS = 256;
 
     /** The exact format-owned insertion mode determines whether this task is the sole bucket writer. */
-    public enum Mode { APPEND, PRIMARY_KEY_INSERT }
+    public enum Mode { APPEND, PRIMARY_KEY_INSERT, PRIMARY_KEY_DELETE }
 
     public record Slot(int bucket, int ordinal, String uri) {}
 
@@ -87,13 +87,15 @@ public record PaimonFixedIssuedOutputs(PaimonIssuedWrite original, String seedSh
         return original.matchesCanonicalSeal(originalSeal);
     }
 
-    public boolean requiresExclusiveWriter() { return mode == Mode.PRIMARY_KEY_INSERT; }
+    public boolean requiresExclusiveWriter() { return mode != Mode.APPEND; }
 
     @Override public String allocationSha256() {
         var digest = Sha256Digests.sha256();
-        Sha256Digests.updateUtf8Frame(digest, requiresExclusiveWriter()
-                ? "pangrova-paimon-fixed-primary-key-output-slots-v1"
-                : "pangrova-paimon-fixed-output-slots-v1");
+        Sha256Digests.updateUtf8Frame(digest, switch (mode) {
+            case APPEND -> "pangrova-paimon-fixed-output-slots-v1";
+            case PRIMARY_KEY_INSERT -> "pangrova-paimon-fixed-primary-key-output-slots-v1";
+            case PRIMARY_KEY_DELETE -> "pangrova-paimon-fixed-primary-key-delete-slots-v1";
+        });
         Sha256Digests.updateUtf8Frame(digest, original.allocationSha256());
         Sha256Digests.updateUtf8Frame(digest, seedSha256);
         for (var slot : slots()) {

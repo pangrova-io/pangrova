@@ -76,6 +76,30 @@ final class JdbcPaimonWorkerReceipts {
         return PaimonWorkerWriteReceipt.isEnvelope(bytes) || PaimonFixedWorkerWriteReceipt.isEnvelope(bytes);
     }
 
+    /** Same exact FINISHED original winner and retained parent, but no physical output is admissible. */
+    static void requireEmptyDelete(Connection c, WriteCommitEntry intent, PaimonStagedObject.Plan plan)
+            throws SQLException {
+        var workers = originalFixedWorkers(c, intent, plan);
+        if (!"DELETE".equals(intent.writeMode()) || workers.size() != 1 || !workers.get(0).receipt().emptyDelete()) {
+            throw new IllegalArgumentException("No exact original zero-row Paimon DELETE receipt");
+        }
+        requireNoDeletePublication(c, intent);
+    }
+
+    private static void requireNoDeletePublication(Connection c, WriteCommitEntry intent) throws SQLException {
+        try (var query = c.prepareStatement("SELECT EXISTS "
+                + "(SELECT 1 FROM paimon_catalog_preparations WHERE fingerprint=?)"
+                + " OR EXISTS (SELECT 1 FROM paimon_reserved_append_objects WHERE fingerprint=?)")) {
+            query.setString(1, intent.commitFingerprint());
+            query.setString(2, intent.commitFingerprint());
+            try (var row = query.executeQuery()) {
+                if (!row.next() || row.getBoolean(1)) {
+                    throw new IllegalStateException("Zero-effect original DELETE already has physical preparation");
+                }
+            }
+        }
+    }
+
     static List<PaimonAppendAuthority.IssuedFixedBatch> adoptFixed(Connection c, WriteCommitEntry intent,
             PaimonStagedObject.Plan plan) throws SQLException {
         var batches = new ArrayList<PaimonAppendAuthority.IssuedFixedBatch>();
@@ -109,7 +133,10 @@ final class JdbcPaimonWorkerReceipts {
         for (byte[] wire : fragments) {
             var receipt = PaimonFixedWorkerWriteReceipt.decode(wire);
             var allocation = receipt.restoreAllocation(plan, handle);
-            if (!allocation.seedSha256().equals(seed.sha256()) || !intent.queryId().equals(allocation.executionId())
+            if (("DELETE".equals(intent.writeMode()) != (allocation.mode()
+                    == PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_DELETE))
+                    || !allocation.seedSha256().equals(seed.sha256())
+                    || !intent.queryId().equals(allocation.executionId())
                     || !allocation.matchesOriginalOwner(intent.ownerId(), intent.ownerIncarnation(),
                             intent.executionFencingToken()) || !tasks.add(allocation.taskId())
                     || !allocation.uris().stream().allMatch(uris::add)) {
@@ -174,7 +201,10 @@ final class JdbcPaimonWorkerReceipts {
     private static List<byte[]> recognizedOriginal(WriteCommitEntry intent,
             java.util.function.Predicate<byte[]> receiptType) {
         var fragments = intent.fragments();
-        if (!"INSERT".equals(intent.writeMode()) || intent.copyFile() != null || intent.cdcSource() != null
+        if (!java.util.List.of("INSERT", "DELETE").contains(intent.writeMode())
+                || ("DELETE".equals(intent.writeMode()) && (intent.baseSnapshotId() <= 0 || fragments.size() != 1
+                        || !PaimonFixedWorkerWriteReceipt.isEnvelope(fragments.get(0))))
+                || intent.copyFile() != null || intent.cdcSource() != null
                 || fragments.isEmpty() || fragments.size() > MAX_WINNERS) {
             throw new IllegalArgumentException("Paimon Worker adoption requires ordinary bounded append winners");
         }

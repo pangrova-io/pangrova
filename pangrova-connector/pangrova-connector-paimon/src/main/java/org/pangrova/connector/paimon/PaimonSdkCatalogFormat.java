@@ -189,11 +189,15 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
 
     /** Same immutable allocation for a catalog-owned journal and an ordinary connector plan. */
     PaimonOutputTableHandle planAppendHandle(SourceCatalogDeclaration declaration, PaimonAppendSelection selection) {
-        return appendHandle(declaration, selection, java.util.UUID.randomUUID());
+        return appendHandle(declaration, selection, java.util.UUID.randomUUID(), "INSERT");
+    }
+
+    PaimonOutputTableHandle planDeleteHandle(SourceCatalogDeclaration declaration, PaimonAppendSelection selection) {
+        return appendHandle(declaration, selection, java.util.UUID.randomUUID(), "DELETE");
     }
 
     private PaimonOutputTableHandle appendHandle(SourceCatalogDeclaration declaration, PaimonAppendSelection selection,
-            java.util.UUID allocation) {
+            java.util.UUID allocation, String writeMode) {
         var root = selection.root();
         if (!declaration.deployment().equals(root.deployment())
                 || !root.scope().equals(scope(declaration.properties(), root.scope().tableRoot()))) {
@@ -201,6 +205,10 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
         }
         var schema = TableSchema.fromJson(selection.seed().json());
         requireIssuedSchema(schema);
+        if ("DELETE".equals(writeMode) && (selection.snapshot() <= 0
+                || !PaimonFixedPrimaryKeyWriteEffect.supportsInsert(schema))) {
+            throw new IllegalArgumentException("Expected existing exact fixed-primary-key Paimon DELETE");
+        }
         var options = new org.apache.paimon.CoreOptions(org.apache.paimon.options.Options.fromMap(schema.options()));
         String suffix = "pg-" + allocation + "-";
         return new PaimonOutputTableHandle(root.schema(), root.table(),
@@ -208,7 +216,7 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
                 JsonSerdeUtil.toFlatJson(schema.logicalRowType()),
                 new PaimonOutputTableHandle.Layout(schema.primaryKeys(),
                         schema.partitionKeys()),
-                new PaimonOutputTableHandle.WriteSemantics(Map.of(), "INSERT",
+                new PaimonOutputTableHandle.WriteSemantics(Map.of(), writeMode,
                         selection.workerBaseSnapshot(),
                         new PaimonOutputTableHandle.StagedFileNames(allocation,
                                 options.dataFilePrefix() + suffix, options.changelogFilePrefix() + suffix),
@@ -223,7 +231,8 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
             org.pangrova.protocol.v2.WriteOutputBinding original) {
         if (!original.hasConnector()) throw new IllegalArgumentException("Expected an original SDK append binding");
         var incoming = PaimonWriteLifecycle.boundHandle(original);
-        var expected = appendHandle(declaration, selection, incoming.stagedFileNames().allocationId());
+        var expected = appendHandle(declaration, selection, incoming.stagedFileNames().allocationId(),
+                incoming.writeMode());
         if (!outputBinding(declaration, expected).equals(original)) {
             throw new IllegalStateException("Original Paimon output differs from its catalog or selected parent");
         }
@@ -253,7 +262,8 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
         var schema = TableSchema.fromJson(seed.json());
         requireIssuedSchema(schema);
         var handle = PaimonWriteLifecycle.boundHandle(PaimonWriteLifecycle.parseWriteBinding(intent.outputWire()));
-        if (!handle.authoritativeAppend().orElseThrow().seed().equals(seed)
+        if (!handle.writeMode().equals(intent.writeMode())
+                || !handle.authoritativeAppend().orElseThrow().seed().equals(seed)
                 || !JsonSerdeUtil.toFlatJson(schema.logicalRowType()).equals(handle.rowTypeJson())
                 || !schema.primaryKeys().equals(handle.primaryKeys())
                 || !schema.partitionKeys().equals(handle.partitionKeys())
@@ -286,7 +296,7 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
         int buckets = fixedBuckets(TableSchema.fromJson(selection.seed().json()));
         if (buckets > 0) {
             var slots = PaimonAppendOutputSlots.fixed(allocation, selection.seed(),
-                    slotsPerBucket(buckets));
+                    slotsPerBucket(buckets), handle.writeMode());
             return new OriginalSdkWriteAdmission.PaimonFixed(slots.fixedOutputs(), selection);
         }
         return new OriginalSdkWriteAdmission.Paimon(allocation, selection);

@@ -26,11 +26,19 @@ import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
 public record DmlWriteTarget(
         List<String> qualifiedTableName,
         PlannedDmlOperation operation,
-        Optional<WriteDeclarationSnapshot> declaration
+        Optional<WriteDeclarationSnapshot> declaration,
+        org.pangrova.connector.api.metadata.table.ConnectorTableHandle.DeleteMutationMode deleteMutationMode
 ) {
+    public DmlWriteTarget(List<String> qualifiedTableName, PlannedDmlOperation operation,
+            Optional<WriteDeclarationSnapshot> declaration) {
+        this(qualifiedTableName, operation, declaration,
+                org.pangrova.connector.api.metadata.table.ConnectorTableHandle.DeleteMutationMode.COPY_ON_WRITE);
+    }
+
     public DmlWriteTarget {
         qualifiedTableName = List.copyOf(qualifiedTableName);
         Objects.requireNonNull(declaration, "declaration");
+        Objects.requireNonNull(deleteMutationMode, "deleteMutationMode");
         if (operation == null) {
             throw new NullPointerException("operation must not be null");
         }

@@ -54,13 +54,18 @@ final class PaimonFixedPrimaryKeyWriteEffect {
 
     static long physicalRows(List<DataFileMeta> files, long schema, long priorMax, long inputRows)
             throws IOException {
+        return physicalRows(files, schema, priorMax, inputRows, false);
+    }
+
+    static long physicalRows(List<DataFileMeta> files, long schema, long priorMax, long inputRows,
+            boolean delete) throws IOException {
         if (priorMax < -1 || inputRows <= 0 || files.isEmpty()) {
             throw new IOException("Paimon primary-key INSERT needs its original nonempty bucket input");
         }
         long maximum = Math.addExact(priorMax, inputRows);
         long physical = 0;
         for (var file : files) {
-            PaimonIssuedMessage.requireFile(file, schema);
+            PaimonIssuedMessage.requireFile(file, schema, delete);
             if (file.level() != 0 || file.minSequenceNumber() <= priorMax
                     || file.maxSequenceNumber() < file.minSequenceNumber() || file.maxSequenceNumber() > maximum
                     || file.minKey() == null || file.maxKey() == null) {
@@ -75,11 +80,16 @@ final class PaimonFixedPrimaryKeyWriteEffect {
     /** Read solely the actual SDK-authored new group; the accepted historical parent is not counted twice. */
     static PaimonFixedWorkerWriteReceipt.PrimaryKeyEffect inspect(FileStoreTable table, CommitMessageImpl message,
             long parentSnapshot, long priorMax, long inputRows, long maxRowBytes) throws IOException {
-        if (!supportsInsert(table.schema()) || maxRowBytes <= 0) {
+        return inspect(table, message, parentSnapshot, priorMax, inputRows, maxRowBytes, false);
+    }
+
+    static PaimonFixedWorkerWriteReceipt.PrimaryKeyEffect inspect(FileStoreTable table, CommitMessageImpl message,
+            long parentSnapshot, long priorMax, long inputRows, long maxRowBytes, boolean delete) throws IOException {
+        if (!supportsInsert(table.schema()) || maxRowBytes <= 0 || (delete && parentSnapshot <= 0)) {
             throw new IOException("Paimon primary-key INSERT needs its original bounded SDK reader");
         }
         var files = message.newFilesIncrement().newFiles();
-        long physical = physicalRows(files, table.schema().id(), priorMax, inputRows);
+        long physical = physicalRows(files, table.schema().id(), priorMax, inputRows, delete);
         var path = table.store().pathFactory().createDataFilePathFactory(message.partition(), message.bucket());
         var split = DataSplit.builder().withSnapshot(Math.max(1, parentSnapshot)).withPartition(message.partition())
                 .withBucket(message.bucket()).withTotalBuckets(message.totalBuckets())
@@ -88,14 +98,22 @@ final class PaimonFixedPrimaryKeyWriteEffect {
         var serializer = new InternalRowSerializer(table.rowType());
         var digest = Sha256Digests.sha256();
         long logical = 0;
-        try (var reader = table.newReadBuilder().newRead().createReader(split);
+        var sdkRead = table.newReadBuilder().newRead();
+        if (delete) {
+            if (!(sdkRead instanceof org.apache.paimon.table.source.InnerTableRead inner)) {
+                throw new IOException("Official Paimon primary-key reader does not expose tombstones");
+            }
+            sdkRead = inner.forceKeepDelete();
+        }
+        var expected = delete ? org.apache.paimon.types.RowKind.DELETE : org.apache.paimon.types.RowKind.INSERT;
+        try (var reader = sdkRead.createReader(split);
                 var output = new DataOutputStream(new DigestOutputStream(OutputStream.nullOutputStream(), digest))) {
             for (var batch = reader.readBatch(); batch != null; batch = reader.readBatch()) {
                 try {
                     for (var row = batch.next(); row != null; row = batch.next()) {
-                        if (logical == physical || row.getRowKind() != org.apache.paimon.types.RowKind.INSERT) {
+                        if (logical == physical || row.getRowKind() != expected) {
                             throw new IOException(
-                                    "Paimon primary-key INSERT logical new group differs from physical rows");
+                                    "Paimon primary-key logical new group differs from its original operation");
                         }
                         var binary = serializer.toBinaryRow(row);
                         if (binary.getSizeInBytes() > maxRowBytes) {
@@ -110,6 +128,9 @@ final class PaimonFixedPrimaryKeyWriteEffect {
                     batch.releaseBatch();
                 }
             }
+        }
+        if (delete && logical != inputRows) {
+            throw new IOException("Paimon primary-key DELETE lost or duplicated original matched rows");
         }
         return new PaimonFixedWorkerWriteReceipt.PrimaryKeyEffect(priorMax, inputRows, physical, logical,
                 HexFormat.of().formatHex(digest.digest()));
