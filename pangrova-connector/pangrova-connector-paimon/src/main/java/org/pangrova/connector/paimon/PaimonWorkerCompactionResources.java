@@ -9,6 +9,7 @@ import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
+import org.pangrova.protocol.catalog.PaimonMowCompactionReference;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
 import org.pangrova.protocol.maintenance.CompactionStageReadBudget;
 import org.pangrova.protocol.maintenance.CompactionWorkerResources;
@@ -109,10 +110,10 @@ public final class PaimonWorkerCompactionResources implements CompactionWorkerRe
                 && (declaration.allowedTenants().isEmpty()
                         || declaration.allowedTenants().contains(request.getSecurity().getTenantId()))
                 && "PAIMON".equals(plan.table().format())
-                && mow == org.pangrova.protocol.catalog.PaimonMowCompactionReference.fromOriginalGroup(
-                        work.attempt().group()).isPresent()
+                && mow == PaimonMowCompactionReference.fromOriginalGroup(work.attempt().group()).isPresent()
                 && coversTask(work.attempt(), grant, spoolLimit)
-                && (!mow || mowMetadataBytes(work.attempt(), grant.getObjectStoreReadBytes()) > 0);
+                && (!mow || PaimonMowCompactionReference.metadataReadBytes(
+                        work.attempt(), grant.getObjectStoreReadBytes()) > 0);
     }
 
     /** The original input includes aligned SDK sidecars; each output is also independently read back. */
@@ -137,15 +138,6 @@ public final class PaimonWorkerCompactionResources implements CompactionWorkerRe
                 sdk.metadataOpens(), sdk.records(), sdk.uniqueObjects(), sdk.pathBytes());
     }
 
-    private static long mowMetadataBytes(CompactionStage.Attempt attempt, long readBytes) {
-        // SDK execution and independent logical readback each open the original input/output again.
-        // Require conservative preflight; actual streaming reads still share the original hard meter.
-        long input = attempt.group().inputBytes();
-        long output = attempt.plan().budget().maxOutputBytesPerGroup();
-        if (input > readBytes / 2 || output > (readBytes - 2 * input) / 2) return 0;
-        return readBytes - 2 * input - 2 * output;
-    }
-
     @Override
     public Lease open(TaskRequest request, CompactionStageCodec.Work work) {
         if (!supports(request, work)) {
@@ -156,7 +148,8 @@ public final class PaimonWorkerCompactionResources implements CompactionWorkerRe
         var schemaBudget = schemaBudget(attempt, readBytes);
         if (mow) {
             schemaBudget = new PaimonManifestClosure.Budget(Math.min(schemaBudget.metadataBytes(),
-                    mowMetadataBytes(attempt, readBytes)), schemaBudget.metadataOpens(), schemaBudget.records(),
+                    PaimonMowCompactionReference.metadataReadBytes(attempt, readBytes)),
+                    schemaBudget.metadataOpens(), schemaBudget.records(),
                     schemaBudget.uniqueObjects(), schemaBudget.pathBytes());
         }
         // Only the existing original issuance can supply a source and reservation session.

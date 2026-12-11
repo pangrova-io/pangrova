@@ -3,6 +3,7 @@ package org.pangrova.protocol.catalog;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.compaction.CompactionPlan;
+import org.pangrova.connector.api.compaction.CompactionStage;
 
 import java.util.Optional;
 
@@ -34,6 +35,19 @@ public record PaimonMowCompactionReference(long snapshot, int bucket, int dataFi
         if (!uri.startsWith(prefix)) return false;
         String name = uri.substring(prefix.length());
         return !name.isEmpty() && !name.contains("/") && name.endsWith(".parquet");
+    }
+
+    /**
+     * Returns the metadata remainder of this already qualified MOW attempt, or zero if none remains.
+     * The existing Worker preflight reserves one pass each for SDK execution and independent readback.
+     * Divide before multiplying to keep even a maximal original grant within long arithmetic.
+     * This bound neither allocates a grant nor replaces accounting of actual provider ranges.
+     */
+    public static long metadataReadBytes(CompactionStage.Attempt attempt, long readBytes) {
+        long input = attempt.group().inputBytes();
+        long output = attempt.plan().budget().maxOutputBytesPerGroup();
+        if (input > readBytes / 2 || output > (readBytes - 2 * input) / 2) return 0;
+        return readBytes - 2 * input - 2 * output;
     }
 
     /** Interpret the original group only; this carries no storage or mutation permission. */
