@@ -48,6 +48,7 @@ import java.util.UUID;
 import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Real pinned SDK input/output merge oracle, without opening a new accepted production route. */
 class PaimonFixedPrimaryKeyCompactionTest {
@@ -67,6 +68,7 @@ class PaimonFixedPrimaryKeyCompactionTest {
                     .option("compaction.min.file-num", "2").build(), false);
             var table = (FileStoreTable) catalog.getTable(TABLE);
             assertThat(PaimonFixedPrimaryKeyCompaction.supports(table)).isTrue();
+            verifyDraftSequenceModeRemainsScan(table);
             write(table, GenericRow.of(7L, text("first")), GenericRow.of(2L, text("removed")));
             var old = table.latestSnapshot().orElseThrow().id();
             write(table, GenericRow.of(7L, (Object) null), GenericRow.ofKind(RowKind.DELETE, 2L, text("removed")),
@@ -150,6 +152,14 @@ class PaimonFixedPrimaryKeyCompactionTest {
         }
     }
 
+    private static void verifyDraftSequenceModeRemainsScan(FileStoreTable table) throws Exception {
+        PaimonFixedPrimaryKeyWriteEffect.requireInsertSchema(table.schema());
+        var snapshotMode = table.copy(Map.of("write.sequence-number-init-mode", "snapshot"));
+        assertThat(PaimonFixedPrimaryKeyCompaction.supports(snapshotMode)).isTrue();
+        assertThatThrownBy(() -> PaimonFixedPrimaryKeyWriteEffect.requireInsertSchema(snapshotMode.schema()))
+                .isInstanceOf(java.io.IOException.class).hasMessageContaining("qualified SDK declaration");
+    }
+
     private PaimonAppendCompactionStage.Result executeInOriginalWorkerSpill(FileStoreTable table,
             PaimonCompactionMaintenance maintenance, CompactionStage.Attempt attempt) throws Exception {
         try (var owned = PaimonCompactionScratch.open(directory)) {
@@ -194,6 +204,13 @@ class PaimonFixedPrimaryKeyCompactionTest {
             assertThat(original.bucketIds()).containsExactlyInAnyOrder(0, 1);
             assertThat(original.completeBucket(0)).hasSize(2);
             assertThat(original.completeBucket(1)).hasSize(2);
+            assertThat(PaimonFixedPrimaryKeyWriteEffect.verifiedParentSequences(table, parent, original, () -> {}))
+                    .isEqualTo(PaimonFixedPrimaryKeyWriteEffect.parentSequences(table, Optional.of(parent),
+                            local, () -> {})).containsKeys(0, 1);
+            var earlier = table.snapshotManager().snapshot(parent.id() - 1);
+            assertThatThrownBy(() -> PaimonFixedPrimaryKeyWriteEffect.verifiedParentSequences(
+                    table, earlier, original, () -> {})).isInstanceOf(java.io.IOException.class)
+                    .hasMessageContaining("original snapshot");
             var previousRows = rows(table);
             var groupBudget = new PaimonCompactionGroupBudget(16, 16_000_000, 8, 16_000_000);
             var maintenance = PaimonCompactionMaintenance.fixedPrimaryKey(() -> table, groupBudget,
@@ -278,6 +295,7 @@ class PaimonFixedPrimaryKeyCompactionTest {
         var fixture = fixedInput(local, snapshot, head, budget, route);
         try (var ignored = fixture.io()) {
             var request = new PaimonAcceptedRequest(publication, owner.proposal, PaimonAcceptedRequestKind.COMPACT);
+            verifyWorkerParentSequenceReuse(request, owner.retained, route, fixture.owner().store, budget);
             var declaration = new SourceCatalogDeclaration(publication.root().deployment(), "paimon",
                     Map.of("warehouse", "s3://bucket/root"), Set.of("tenant"));
             var candidates = new ArrayList<PaimonRetainedFileRead>();
@@ -302,6 +320,31 @@ class PaimonFixedPrimaryKeyCompactionTest {
             assertThat(fixture.owner().store.heads).isZero();
             assertThat(fixture.owner().store.lists).isZero();
         }
+    }
+
+    private static void verifyWorkerParentSequenceReuse(PaimonAcceptedRequest original,
+            List<CatalogObjectMembership.Receipt> members, ObjectLocation route,
+            PaimonSharedObjectFileIOTest.Store store, PaimonManifestClosure.Budget budget) throws Exception {
+        java.util.function.Supplier<org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider> stores =
+                () -> new PaimonSharedObjectFileIOTest.Owner(StorageType.S3, store);
+        try (var input = PaimonCatalogAppendSession.openAccepted(original, members.iterator(), route, stores)) {
+            var snapshot = input.loader().load().orElseThrow();
+            var bound = PaimonRetainedSchema.open(input.head(), original.accepted().root().schemaFingerprint(),
+                    snapshot, input.io(), budget);
+            var verified = PaimonFixedAppendDraftSession.verifyParent(original, input, snapshot, bound);
+            int afterVerification = store.ranges.size();
+            var sequences = verified.sequences(input.loader());
+            assertThat(store.ranges).hasSize(afterVerification);
+            assertThat(sequences).isNotEmpty().isEqualTo(PaimonFixedPrimaryKeyWriteEffect.parentSequences(
+                    bound.table(), Optional.of(snapshot), input.io(), () -> {}));
+            var other = PaimonOriginalAppendParent.from(input.head(), original.accepted().root(),
+                    original.accepted().root().schemaFingerprint(), Optional.of(original));
+            assertThatThrownBy(() -> verified.sequences(other)).isInstanceOf(java.io.IOException.class)
+                    .hasMessageContaining("same verified parent owner");
+        }
+        assertThatThrownBy(() -> PaimonCatalogAppendSession.openAccepted(original,
+                members.subList(0, members.size() - 1).iterator(), route, stores))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("inventory count differs");
     }
 
     private record FixedInput(PaimonSharedObjectFileIO io, PaimonSharedObjectFileIOTest.Owner owner) {}

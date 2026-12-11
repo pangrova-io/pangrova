@@ -35,14 +35,26 @@ final class PaimonFixedPrimaryKeyWriteEffect {
                         == CoreOptions.SequenceNumberInitMode.SCAN;
     }
 
-    static Map<Integer, Long> parentSequences(FileStoreTable table, Optional<Snapshot> parent,
-            FileIO retained, Runnable checkpoint) throws IOException {
-        if (!supportsInsert(table.schema())) {
+    static void requireInsertSchema(TableSchema schema) throws IOException {
+        if (!supportsInsert(schema)) {
             throw new IOException("Paimon primary-key INSERT differs from its qualified SDK declaration");
         }
+    }
+
+    static Map<Integer, Long> parentSequences(FileStoreTable table, Optional<Snapshot> parent,
+            FileIO retained, Runnable checkpoint) throws IOException {
+        requireInsertSchema(table.schema());
         if (parent.isEmpty()) return Map.of();
-        var selected = PaimonManifestClosure.inspectFixedPrimaryKeySelection(table, parent.orElseThrow(),
+        var snapshot = parent.orElseThrow();
+        var selected = PaimonManifestClosure.inspectFixedPrimaryKeySelection(table, snapshot,
                 retained, PaimonManifestClosure.Budget.maximum(), checkpoint);
+        return verifiedParentSequences(table, snapshot, selected, checkpoint);
+    }
+
+    /** Project sequence bounds from the exact complete parent groups; write admission is checked separately. */
+    static Map<Integer, Long> verifiedParentSequences(FileStoreTable table, Snapshot parent,
+            PaimonManifestClosure.FixedPrimaryKeySelection selected, Runnable checkpoint) throws IOException {
+        selected.requireOriginal(table, parent);
         var result = new HashMap<Integer, Long>();
         for (var bucket : selected.bucketIds()) {
             for (var file : selected.completeBucket(bucket)) {

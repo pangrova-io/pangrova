@@ -1,6 +1,7 @@
 package org.pangrova.connector.paimon;
 
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.Snapshot;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.operation.FileSystemWriteRestore;
 import org.apache.paimon.schema.TableSchema;
@@ -10,6 +11,7 @@ import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.types.RowKind;
+import org.pangrova.protocol.catalog.PaimonAcceptedRequest;
 import org.pangrova.protocol.catalog.PaimonInitialSchema;
 import org.pangrova.protocol.catalog.PaimonStagedObject;
 
@@ -18,6 +20,8 @@ import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.function.Predicate;
 
 /** Actual bounded SDK fixed append drafting, with no provider submit or catalog commit authority. */
 final class PaimonFixedAppendDraftSession {
@@ -107,11 +111,42 @@ final class PaimonFixedAppendDraftSession {
                 parentSequences, logicalRowLimit);
     }
 
+    /** Minted only after this task's existing accepted membership and SDK closure are both verified. */
+    static final class VerifiedParent {
+        private final Predicate<PaimonOriginalAppendParent> sameOwner;
+        private final Map<Integer, Long> sequences;
+
+        private VerifiedParent(PaimonOriginalAppendParent owner, Map<Integer, Long> sequences) {
+            sameOwner = current -> current == owner;
+            this.sequences = Map.copyOf(sequences);
+        }
+
+        Map<Integer, Long> sequences(PaimonOriginalAppendParent current) throws IOException {
+            if (!sameOwner.test(current)) {
+                throw new IOException("Paimon fixed draft requires its same verified parent owner");
+            }
+            return Map.copyOf(sequences);
+        }
+    }
+
+    static VerifiedParent verifyParent(PaimonAcceptedRequest accepted,
+            PaimonCatalogAppendSession.AcceptedInput input, Snapshot snapshot, PaimonRetainedSchema.Bound bound)
+            throws IOException {
+        var verified = PaimonCatalogAppendSession.requireAcceptedFixedClosure(accepted, input, snapshot,
+                bound, () -> {});
+        return new VerifiedParent(input.loader(), PaimonFixedPrimaryKeyWriteEffect.verifiedParentSequences(
+                verified.table(), snapshot, verified.inventory(), () -> {}));
+    }
+
     static List<PaimonFixedAppendMessages.Prepared> stage(PaimonAppendOutputSlots targets, PaimonInitialSchema seed,
             PaimonIssuedDraft drafts, PaimonOriginalAppendParent parent, Iterator<InternalRow> rows,
             Runnable checkpoint) throws Exception {
         checkpoint.run();
-        var session = open(targets, seed, drafts, parent);
+        var table = issuedTable(targets, seed, drafts, parent);
+        var prior = targets.primaryKeyWrite()
+                ? PaimonFixedPrimaryKeyWriteEffect.parentSequences(table, parent.load(), drafts, () -> {})
+                : Map.<Integer, Long>of();
+        var session = new PaimonFixedAppendDraftSession(table, targets, drafts, prior, drafts.logicalRowLimit());
         List<CommitMessage> messages;
         try (var writer = session.writer()) {
             while (rows.hasNext()) {
@@ -126,6 +161,20 @@ final class PaimonFixedAppendDraftSession {
     }
 
     static PaimonFixedAppendDraftSession open(PaimonAppendOutputSlots targets, PaimonInitialSchema seed,
+            PaimonIssuedDraft drafts, PaimonOriginalAppendParent parent, Optional<VerifiedParent> verifiedParent)
+            throws IOException {
+        var table = issuedTable(targets, seed, drafts, parent);
+        if (targets.primaryKeyWrite()) PaimonFixedPrimaryKeyWriteEffect.requireInsertSchema(table.schema());
+        boolean needsVerifiedParent = targets.primaryKeyWrite() && targets.identity().baseSnapshot() > 0;
+        if (verifiedParent.isPresent() != needsVerifiedParent) {
+            throw new IOException("Paimon fixed draft differs from its original verified parent closure");
+        }
+        var prior = needsVerifiedParent ? verifiedParent.orElseThrow().sequences(parent)
+                : Map.<Integer, Long>of();
+        return new PaimonFixedAppendDraftSession(table, targets, drafts, prior, drafts.logicalRowLimit());
+    }
+
+    private static FileStoreTable issuedTable(PaimonAppendOutputSlots targets, PaimonInitialSchema seed,
             PaimonIssuedDraft drafts, PaimonOriginalAppendParent parent) throws IOException {
         var schema = TableSchema.fromJson(seed.json());
         var original = targets.identity();
@@ -141,9 +190,6 @@ final class PaimonFixedAppendDraftSession {
         if (table.bucketMode() != BucketMode.HASH_FIXED || table.coreOptions().bucket() != targets.bucketCount()) {
             throw new IllegalArgumentException("Paimon SDK table differs from the original fixed bucket layout");
         }
-        var prior = targets.primaryKeyWrite()
-                ? PaimonFixedPrimaryKeyWriteEffect.parentSequences(table, parent.load(), drafts, () -> {})
-                : Map.<Integer, Long>of();
-        return new PaimonFixedAppendDraftSession(table, targets, drafts, prior, drafts.logicalRowLimit());
+        return table;
     }
 }

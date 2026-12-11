@@ -205,6 +205,7 @@ public final class PaimonIssuedPageSink implements ColumnarPageSink,
         var owner = Objects.requireNonNull(stores.get());
         PaimonSharedObjectFileIO historical = null;
         PaimonIssuedDraft draft = null;
+        Optional<PaimonFixedAppendDraftSession.VerifiedParent> verifiedParent = Optional.empty();
         java.util.Set<String> admitted = java.util.Set.of();
         try {
             requireProvider(allocation, location, owner,
@@ -229,7 +230,7 @@ public final class PaimonIssuedPageSink implements ColumnarPageSink,
                     throw new IllegalArgumentException(
                             "Paimon Worker original parent schema differs from enrolled seed");
                 }
-                verifyParentClosure(parent.orElseThrow(),
+                verifiedParent = verifyParentClosure(parent.orElseThrow(),
                         new PaimonCatalogAppendSession.AcceptedInput(head, selected, historical), proven, schema);
             } else if (parentMembers.hasNext()) {
                 throw new IllegalArgumentException("Paimon empty original parent has unexpected members");
@@ -239,7 +240,7 @@ public final class PaimonIssuedPageSink implements ColumnarPageSink,
                     Math.min(limit, PaimonSharedObjectFileIO.MAX_METADATA_BYTES), limit);
             historical = null; // draft owns the dedicated read provider.
             if (fixed != null) {
-                var session = PaimonFixedAppendDraftSession.open(slots, seed, draft, selected);
+                var session = PaimonFixedAppendDraftSession.open(slots, seed, draft, selected, verifiedParent);
                 return new PaimonIssuedPageSink(allocation, location, owner, draft, session.writer(),
                         converter, columns, new FixedSession(fixed, session));
             }
@@ -256,15 +257,15 @@ public final class PaimonIssuedPageSink implements ColumnarPageSink,
         }
     }
 
-    private static void verifyParentClosure(PaimonAcceptedRequest parent,
-            PaimonCatalogAppendSession.AcceptedInput input, PaimonRetainedSchema.Bound proven, TableSchema schema)
-            throws IOException {
+    private static Optional<PaimonFixedAppendDraftSession.VerifiedParent> verifyParentClosure(
+            PaimonAcceptedRequest parent, PaimonCatalogAppendSession.AcceptedInput input,
+            PaimonRetainedSchema.Bound proven, TableSchema schema) throws IOException {
         var original = input.loader().load().orElseThrow();
         if (schema.primaryKeys().isEmpty()) {
             PaimonCatalogAppendSession.requireAcceptedClosure(parent, input, original, proven);
-        } else {
-            PaimonCatalogAppendSession.requireAcceptedFixedClosure(parent, input, original, proven, () -> {});
+            return Optional.empty();
         }
+        return Optional.of(PaimonFixedAppendDraftSession.verifyParent(parent, input, original, proven));
     }
 
     private static void requireProvider(PaimonIssuedWrite allocation, ObjectLocation location,
