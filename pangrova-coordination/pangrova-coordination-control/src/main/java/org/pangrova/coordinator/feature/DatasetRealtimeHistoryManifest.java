@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.feature;
 
+import org.pangrova.ai.control.enums.TrainingDatasetReadState;
 import org.pangrova.ai.control.feature.DatasetPhysicalManifest;
 import org.pangrova.ai.control.feature.DatasetPhysicalLocator;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
@@ -39,11 +40,7 @@ final class DatasetRealtimeHistoryManifest {
                     String after = "";
                     int count = 0;
                     while (true) {
-                        var current = lifecycle.requireCurrentSnapshotRead(lease, clock.instant());
-                        if (!current.request().equals(lease) || current.state()
-                                != org.pangrova.ai.control.enums.TrainingDatasetReadState.PREPARING) {
-                            throw new IllegalStateException("Retained history manifest lost its original read lease");
-                        }
+                        requirePreparing(lifecycle, lease, clock);
                         var limits = limits(lease);
                         var found = planner.observeRetainedRealtimeEventStage(history.connector(), history.selection(),
                                 after, projection, limits, grant, target, horizon);
@@ -67,8 +64,15 @@ final class DatasetRealtimeHistoryManifest {
         return new Stored(manifest, projection);
     }
 
+    static void requirePreparing(TrainingDatasetLifecycleStore lifecycle, ReadRequest lease, Clock clock) {
+        var current = lifecycle.requireCurrentSnapshotRead(lease, clock.instant());
+        if (!current.request().equals(lease) || current.state() != TrainingDatasetReadState.PREPARING) {
+            throw new IllegalStateException("Retained history manifest lost its original read lease");
+        }
+    }
+
     static Stored reopen(TrainingDatasetStatementService.RetainedHistoryRead history,
-            TrainingDatasetLifecycleStore lifecycle, Clock clock) {
+            TrainingDatasetLifecycleStore lifecycle, Clock clock, String expectedPlanSha256) {
         var read = history.read();
         var hold = read.members().get(0).hold();
         var sourceScope = history.selector().exactScopeSha256();
@@ -78,7 +82,7 @@ final class DatasetRealtimeHistoryManifest {
         long horizon = read.version().definition().retentionUntil().toEpochMilli();
         var manifest = DatasetStoredManifest.reopen(read.version().readManifestSha256().orElseThrow(), sourceScope,
                 lifecycle.physicalManifests(), read.version().definition().key(), read.intent(), clock,
-                member -> decode(verifier, member, horizon));
+                expectedPlanSha256, member -> decode(verifier, member, horizon));
         read.validateOwner().accept(hold);
         return new Stored(manifest, physicalProjection(history));
     }

@@ -740,7 +740,7 @@ public final class TrainingDatasetReadService {
         }
         return discoverRetainedMetadata(key, manifestSha256, caller, "DATASET RETAINED HISTORY SUCCESSOR", session -> {
             var history = statements.retainedHistoryRead(key, session, manifestSha256);
-            var plan = DatasetRealtimeHistoryManifest.reopen(history, lifecycle, clock);
+            var plan = DatasetRealtimeHistoryManifest.reopen(history, lifecycle, clock, confirmedStage.planSha256());
             plan.manifest().requireCheckpoint(confirmedStage);
             var next = plan.manifest().resume(confirmedStage);
             next.ifPresent(plan.manifest()::requireCheckpoint);
@@ -837,6 +837,11 @@ public final class TrainingDatasetReadService {
             AtomicReference<DatasetPhysicalSplitPlan.Checkpoint> openedStage) {
         if (!state.tryTransition(QueryState.PLANNING)) return cancelled();
         var read = history.read();
+        // A supplied stage checkpoint belongs to an already sealed history, never to first observation.
+        var resumed = from.map(cursor -> {
+            DatasetRealtimeHistoryManifest.requirePreparing(lifecycle, lease, clock);
+            return DatasetRealtimeHistoryManifest.reopen(history, lifecycle, clock, cursor.planSha256());
+        });
         var planner = historyPlanner(history.descriptor());
         var role = requireHistoryRole();
         var grant = role.grant();
@@ -850,8 +855,10 @@ public final class TrainingDatasetReadService {
         if (admitted.getNativeMemoryBytes() < grant.nativeMemoryBytes()) {
             throw new IllegalStateException("Original retained event stage exceeds its current Worker memory grant");
         }
-        var plan = DatasetRealtimeHistoryManifest.prepare(history, lifecycle, lease, planner, grant, target, clock);
+        var plan = resumed.orElseGet(() ->
+                DatasetRealtimeHistoryManifest.prepare(history, lifecycle, lease, planner, grant, target, clock));
         var member = plan.requireMember(from);
+        if (resumed.isPresent()) DatasetRealtimeHistoryManifest.requirePreparing(lifecycle, lease, clock);
         var split = member.descriptor();
         long bytes = DatasetRealtimeHistoryManifest.readBytes(split);
         if (bytes > grant.physicalReadBytes()) {

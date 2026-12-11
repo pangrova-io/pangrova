@@ -97,9 +97,12 @@ final class DatasetStoredManifest<T> {
     /** Reopen an existing immutable root without ever re-entering original provider observation. */
     static <T> DatasetStoredManifest<T> reopen(String logicalManifest, String storageScope,
             DatasetPhysicalManifest.Store store, TrainingDatasetLifecycleStore.Key key,
-            TrainingDatasetLifecycleStore.Intent intent, Clock clock, Decoder<T> decoder) {
+            TrainingDatasetLifecycleStore.Intent intent, Clock clock, String expectedPlanSha256, Decoder<T> decoder) {
         var header = store.find(key, intent, clock.instant()).orElseThrow(
                 () -> new IllegalStateException("No sealed original physical Dataset manifest"));
+        if (!Sha256Digests.equalSha256(header.planSha256(), expectedPlanSha256)) {
+            throw wrongPlan();
+        }
         return new DatasetStoredManifest<>(requireContext(header, logicalManifest, storageScope),
                 store, key, intent, clock, decoder);
     }
