@@ -212,9 +212,11 @@ class ExternalLanceEvidenceIntegrationTest {
         var original = observation(deployment, input, 1, storage.datasetRoot(), receipts);
         var registration = original.registration();
         long deadline = System.currentTimeMillis() + 60_000;
+        long observedBytes = original.objects().stream().mapToLong(Receipt::bytes).reduce(0L, Math::addExact);
+        long totalBudget = Math.multiplyExact(2L, observedBytes);
         var intent = new JdbcExternalLanceEvidence.ObservationIntent(registration.key(),
                 UUID.randomUUID().toString(), registration.datasetUri(), registration.version(), storage.location(),
-                BUDGET, deadline);
+                totalBudget, deadline);
         var verified = registry.externalLanceEvidence().observeAndRegister(intent, (path, bytes, version, end) -> {
             var selected = input.path("snapshots").path("1");
             assertThat(path).isEqualTo(selected.path("manifest").asText());

@@ -2,6 +2,7 @@ package org.pangrova.worker.dataset;
 
 import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.protocol.catalog.NativeRealtimeEventInitializationCodec;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import org.pangrova.protocol.v2.AcceptedSourceSnapshotRef;
@@ -9,6 +10,10 @@ import org.pangrova.protocol.v2.LanceRealtimeEventPublishRequest;
 import org.pangrova.protocol.v2.LanceRealtimeEventPublishResult;
 import org.pangrova.protocol.v2.LanceRealtimeEventStoreObserveRequest;
 import org.pangrova.protocol.v2.LanceRealtimeEventStoreObserveResult;
+import org.pangrova.protocol.v2.ObserveRealtimeEventInitializationRequest;
+import org.pangrova.protocol.v2.ObserveRealtimeEventInitializationResult;
+import org.pangrova.protocol.v2.PrepareRealtimeEventInitializationRequest;
+import org.pangrova.protocol.v2.PrepareRealtimeEventInitializationResult;
 import org.pangrova.protocol.v2.RuntimeCommand;
 import org.pangrova.protocol.v2.RuntimeCommandResponse;
 import org.pangrova.protocol.v2.SecurityContext;
@@ -59,14 +64,84 @@ public final class NativeRealtimeEventControl implements AutoCloseable {
 
     /** No envelope, original-proof, catalog lease or resource grant can be supplied by a generic external caller. */
     synchronized byte[] execute(RuntimeCommand command, boolean publish) throws InvalidProtocolBufferException {
+        requireOriginalEnvelope(command);
+        return publish ? publish(command, command.getPayload().unpack(LanceRealtimeEventPublishRequest.class))
+                : observe(command, command.getPayload().unpack(LanceRealtimeEventStoreObserveRequest.class));
+    }
+
+    private void requireOriginalEnvelope(RuntimeCommand command) {
         if (closed || !CanonicalProtocolIdentity.current().equals(command.getProtocol()) || command.hasAttempt()
                 || command.getWorkerLocalStorageBindingsCount() != 0
                 || !command.getUnknownFields().asMap().isEmpty()
                 || !command.getPayload().getUnknownFields().asMap().isEmpty()) {
             throw new IllegalArgumentException("Original event command requires its canonical local-free envelope");
         }
-        return publish ? publish(command, command.getPayload().unpack(LanceRealtimeEventPublishRequest.class))
-                : observe(command, command.getPayload().unpack(LanceRealtimeEventStoreObserveRequest.class));
+    }
+
+    /** The same registered private role independently proves the already issued empty-table operation. */
+    synchronized byte[] executeInitialization(RuntimeCommand command, boolean prepare)
+            throws InvalidProtocolBufferException {
+        requireOriginalEnvelope(command);
+        if (prepare) {
+            var request = command.getPayload().unpack(PrepareRealtimeEventInitializationRequest.class);
+            NativeRealtimeEventInitializationCodec.requireRequest(request);
+            requireInitializationFence(request.getExecutionId(), request.getExecutionOwner(), request.getControlEpoch(),
+                    request.getTargetWorkerId(), request.getTargetWorker(), request.getDeadlineEpochMs());
+            authority.requireOriginal(command, request.getDeadlineEpochMs());
+            var base = request.getSource().getAcceptedSnapshot();
+            try (var lease = lease(base, request.getSecurity())) {
+                lease.requireDatasetLocation(
+                        base.getDatasetUri() + "/" + request.getBaseTransaction().getRelativePath());
+                long granted = allocation.reserve(Math.multiplyExact(request.getStageBytes(), 2L));
+                try {
+                    if (granted != Math.multiplyExact(request.getStageBytes(), 2L)) {
+                        throw new ControlAdmissionRejectedException();
+                    }
+                    var response = callNative(command, lease);
+                    var result = response(response).getPayload().unpack(PrepareRealtimeEventInitializationResult.class);
+                    NativeRealtimeEventInitializationCodec.requireCandidate(request, result);
+                    requireInitializationFence(request.getExecutionId(), request.getExecutionOwner(),
+                            request.getControlEpoch(), request.getTargetWorkerId(), request.getTargetWorker(),
+                            request.getDeadlineEpochMs());
+                    return response;
+                } finally {
+                    if (granted > 0) allocation.unreserve(granted);
+                }
+            }
+        }
+        var request = command.getPayload().unpack(ObserveRealtimeEventInitializationRequest.class);
+        NativeRealtimeEventInitializationCodec.requireObservationRequest(request);
+        var original = request.getPreparation();
+        requireInitializationFence(original.getExecutionId(), request.getExecutionOwner(), request.getControlEpoch(),
+                request.getTargetWorkerId(), request.getTargetWorker(), request.getDeadlineEpochMs());
+        authority.requireOriginal(command, request.getDeadlineEpochMs());
+        var base = original.getSource().getAcceptedSnapshot();
+        try (var lease = lease(base, original.getSecurity())) {
+            lease.requireDatasetLocation(base.getDatasetUri() + "/" + request.getCandidateManifest().getRelativePath());
+            lease.requireDatasetLocation(
+                    base.getDatasetUri() + "/" + request.getCandidateTransaction().getRelativePath());
+            long requested = Math.multiplyExact(original.getSource().getMetadataBudgetBytes(), 2L);
+            long granted = allocation.reserve(requested);
+            try {
+                if (granted != requested) throw new ControlAdmissionRejectedException();
+                var response = callNative(command, lease);
+                var result = response(response).getPayload().unpack(ObserveRealtimeEventInitializationResult.class);
+                NativeRealtimeEventInitializationCodec.requireObservationResult(request, result);
+                requireInitializationFence(original.getExecutionId(), request.getExecutionOwner(),
+                        request.getControlEpoch(), request.getTargetWorkerId(), request.getTargetWorker(),
+                        request.getDeadlineEpochMs());
+                return response;
+            } finally {
+                if (granted > 0) allocation.unreserve(granted);
+            }
+        }
+    }
+
+    private void requireInitializationFence(String executionId, org.pangrova.protocol.v2.ExecutionOwnerIdentity owner,
+            long epoch, String worker, WorkerExecutionIdentity identity, long deadline) {
+        requireTarget(worker, identity, deadline);
+        tasks.verifyControlEpochForAdmission(epoch);
+        tasks.verifyExecutionOwnerForControl(executionId, owner);
     }
 
     private byte[] observe(RuntimeCommand command, LanceRealtimeEventStoreObserveRequest request)

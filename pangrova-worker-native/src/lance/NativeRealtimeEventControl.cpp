@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <span>
 #include <stdexcept>
@@ -212,6 +213,125 @@ pb::RuntimeCommandResponse NativeRealtimeEventControl::observe(const pb::Runtime
       lance_ffi_buffer_free(observed);
       throw;
     }
+  } catch (const std::invalid_argument& error) {
+    return failure(error, true);
+  } catch (const std::exception& error) {
+    return failure(error, false);
+  }
+}
+
+namespace {
+constexpr uint64_t kInitializationMetadataBytes = 8ULL * 1024 * 1024;
+
+void requireInitializationPreparation(const pb::PrepareRealtimeEventInitializationRequest& request) {
+  const auto& source = request.source();
+  const auto& accepted = source.accepted_snapshot();
+  const auto& owner = request.execution_owner();
+  require(request.has_catalog() && request.has_security() && request.has_source() &&
+      source.has_accepted_snapshot() && source.has_exact_receipts() && source.has_intent() &&
+      known(source) && known(source.exact_receipts()) && known(source.intent()) &&
+      accepted.catalog().SerializeAsString() == request.catalog().SerializeAsString() &&
+      accepted.version() == 1 && source.exact_receipts().complete_data_objects() == 0 &&
+      source.exact_receipts().objects_size() == 0 && request.has_base_transaction() &&
+      request.has_target_worker() && request.has_execution_owner() && known(owner) &&
+      !request.execution_id().empty() && !owner.owner_id().empty() && !owner.owner_incarnation().empty() &&
+      owner.fencing_token() > 0 && request.control_epoch() > 0 &&
+      request.stage_bytes() >= source.metadata_budget_bytes() &&
+      request.stage_bytes() <= kInitializationMetadataBytes);
+}
+
+void requireInitializationReceipt(const pb::AcceptedSourceSnapshotRef& accepted,
+    const pb::LanceReadObjectReceipt& receipt, const pb::ObjectStoreExecutionBinding& local,
+    const std::string& tenant) {
+  require(known(receipt) && receipt.has_revision() && receipt.has_content_sha256() &&
+      receipt.content_sha256().algorithm() == pb::Checksum::ALGORITHM_SHA256 &&
+      receipt.content_sha256().digest().size() == 32 && receipt.revision().size_bytes() > 0 &&
+      receipt.revision().size_bytes() <= kInitializationMetadataBytes);
+  requireRetainedExactObjectRoute(receipt.revision(), accepted.dataset_uri() + "/" + receipt.relative_path(),
+      accepted.catalog(), accepted.dataset_uri(), ExactObjectRouteProfile::ManagedSource, local, tenant);
+}
+
+template <typename Result>
+Result initializationResult(LanceCBuffer& result) {
+  try {
+    Result response;
+    require(result.data && result.len > 0 && result.len <= kInitializationMetadataBytes + kMaximumControlBytes &&
+        response.ParseFromArray(result.data, static_cast<int>(result.len)) && known(response));
+    lance_ffi_buffer_free(result);
+    result = {};
+    return response;
+  } catch (...) {
+    lance_ffi_buffer_free(result);
+    result = {};
+    throw;
+  }
+}
+}  // namespace
+
+pb::RuntimeCommandResponse NativeRealtimeEventControl::prepareInitialization(
+    const pb::RuntimeCommand& command, velox::VeloxMemoryGovernor* governor) {
+  try {
+    const auto request = unpack<pb::PrepareRealtimeEventInitializationRequest>(command);
+    requireInitializationPreparation(request);
+    const auto& accepted = request.source().accepted_snapshot();
+    requireBase(accepted, request.security(), request.target_worker_id(), request.target_worker(),
+        request.deadline_epoch_ms());
+    require(governor && governor->spillEnabled() && !governor->spillDirectory().empty() &&
+        std::filesystem::path(governor->spillDirectory()).is_absolute() &&
+        (governor->maxSpillBytes() <= 0 ||
+         request.stage_bytes() <= static_cast<uint64_t>(governor->maxSpillBytes())) &&
+        lance_ffi_abi_version() == PANGROVA_LANCE_C_FFI_ABI_VERSION);
+    const auto& local = requireWorkerLocalStorage(command.worker_local_storage_bindings(), accepted.catalog(),
+        request.security().tenant_id(), accepted.dataset_uri());
+    requireInitializationReceipt(accepted, request.source().exact_receipts().manifest(), local,
+        request.security().tenant_id());
+    requireInitializationReceipt(accepted, request.base_transaction(), local, request.security().tenant_id());
+    lance::LanceStorageContext storage(local.SerializeAsString());
+    const auto wire = request.SerializeAsString();
+    LanceCBuffer output{};
+    requireSdk(lance_ffi_prepare_realtime_event_initialization(storage.get(),
+        reinterpret_cast<const uint8_t*>(wire.data()), wire.size(), governor->spillDirectory().c_str(), &output));
+    const auto result = initializationResult<pb::PrepareRealtimeEventInitializationResult>(output);
+    require(result.sdk_joined() && result.new_version() == 2 && result.has_candidate() &&
+        result.manifest_sha256().SerializeAsString() == accepted.manifest_sha256().SerializeAsString() &&
+        !result.event_store_incarnation().empty() && request.deadline_epoch_ms() > nowMillis());
+    return success(result);
+  } catch (const std::invalid_argument& error) {
+    return failure(error, true);
+  } catch (const std::exception& error) {
+    return failure(error, false);
+  }
+}
+
+pb::RuntimeCommandResponse NativeRealtimeEventControl::observeInitialization(const pb::RuntimeCommand& command) {
+  try {
+    const auto request = unpack<pb::ObserveRealtimeEventInitializationRequest>(command);
+    require(request.has_preparation() && request.has_execution_owner() && request.has_target_worker() &&
+        request.has_candidate_manifest() && request.has_candidate_transaction() &&
+        request.has_joined_response_sha256() && request.joined_response_sha256().digest().size() == 32 &&
+        !request.event_store_incarnation().empty());
+    const auto& original = request.preparation();
+    requireInitializationPreparation(original);
+    const auto& accepted = original.source().accepted_snapshot();
+    requireBase(accepted, original.security(), request.target_worker_id(), request.target_worker(),
+        request.deadline_epoch_ms());
+    require(lance_ffi_abi_version() == PANGROVA_LANCE_C_FFI_ABI_VERSION);
+    const auto& local = requireWorkerLocalStorage(command.worker_local_storage_bindings(), accepted.catalog(),
+        original.security().tenant_id(), accepted.dataset_uri());
+    requireInitializationReceipt(accepted, original.source().exact_receipts().manifest(), local,
+        original.security().tenant_id());
+    requireInitializationReceipt(accepted, request.candidate_manifest(), local, original.security().tenant_id());
+    requireInitializationReceipt(accepted, request.candidate_transaction(), local, original.security().tenant_id());
+    lance::LanceStorageContext storage(local.SerializeAsString());
+    const auto wire = request.SerializeAsString();
+    LanceCBuffer output{};
+    requireSdk(lance_ffi_observe_realtime_event_initialization(storage.get(),
+        reinterpret_cast<const uint8_t*>(wire.data()), wire.size(), &output));
+    const auto result = initializationResult<pb::ObserveRealtimeEventInitializationResult>(output);
+    require(result.sdk_joined() && result.version() == 2 &&
+        result.joined_response_sha256().SerializeAsString() == request.joined_response_sha256().SerializeAsString() &&
+        result.event_store_incarnation() == request.event_store_incarnation() && request.deadline_epoch_ms() > nowMillis());
+    return success(result);
   } catch (const std::invalid_argument& error) {
     return failure(error, true);
   } catch (const std::exception& error) {

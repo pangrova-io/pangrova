@@ -82,12 +82,21 @@ final class JdbcLanceOrdinaryFinalSlots implements LanceOrdinaryFinalObjects.Ses
     }
 
     static void requireSealed(Connection c, AcceptedSourceSnapshot reference) throws SQLException {
+        sealedTransaction(c, reference);
+    }
+
+    /** Reopen the original independently verified transaction receipt of the same accepted version. */
+    static ExactReceipt sealedTransaction(Connection c, AcceptedSourceSnapshot reference) throws SQLException {
         if (StorageObjectScope.remoteProvider(reference.datasetUri()).isEmpty() || reference.version() <= 0
                 || reference.exactRevisionScopeSha256().isEmpty()) {
             throw new IllegalArgumentException("Not an original ordinary snapshot");
         }
         try (var read = c.prepareStatement("""
-                SELECT p.*,s.data_count FROM managed_source_publications p
+                SELECT p.*,s.data_count,t.uri AS retained_txn_uri,t.provider AS retained_txn_provider,
+                    t.storage_scope AS retained_txn_scope,t.object_key AS retained_txn_key,
+                    t.object_version AS retained_txn_version,t.bytes AS retained_txn_bytes,
+                    t.sha256 AS retained_txn_sha256
+                FROM managed_source_publications p
                 JOIN managed_source_exact_closure_seals s USING(fingerprint)
                 JOIN managed_source_prepare_invocations i ON i.invocation_id=s.invocation_id
                     AND i.fingerprint=p.fingerprint AND i.state='DRAINED' AND i.response_sha256=s.response_sha256
@@ -149,7 +158,14 @@ final class JdbcLanceOrdinaryFinalSlots implements LanceOrdinaryFinalObjects.Ses
                         || (row.getLong("data_count") == 0) != (row.getLong("row_count") == 0)) {
                     throw new IllegalStateException("Ordinary snapshot lacks its original complete final seal");
                 }
+                var receipt = new ExactReceipt(row.getString("retained_txn_uri"),
+                        new ExactObjectRevision(org.pangrova.common.enums.StorageType.valueOf(
+                                row.getString("retained_txn_provider")), row.getString("retained_txn_scope"),
+                                row.getString("retained_txn_key"), row.getString("retained_txn_version"),
+                                row.getLong("retained_txn_bytes")),
+                        HexFormat.of().formatHex(row.getBytes("retained_txn_sha256")));
                 if (row.next()) throw new IllegalStateException("Ambiguous original ordinary final seal");
+                return receipt;
             }
         }
     }

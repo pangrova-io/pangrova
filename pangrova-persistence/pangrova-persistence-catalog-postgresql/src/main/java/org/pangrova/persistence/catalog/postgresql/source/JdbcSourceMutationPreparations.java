@@ -9,11 +9,14 @@ import org.pangrova.protocol.catalog.LanceScalarIndexProposal;
 import org.pangrova.protocol.catalog.LanceOfficialIndexProposal;
 import org.pangrova.connector.api.metadata.SourceRowDeletionIntent;
 import org.pangrova.connector.api.metadata.SourceSchemaEvolutionIntent;
+import org.pangrova.connector.api.metadata.SourceRealtimeEventInitializationIntent;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.SourceMutationEvidence.Issuance;
 import org.pangrova.protocol.catalog.SourceMutationEvidence.Request;
 import org.pangrova.protocol.catalog.SourceMutationEvidence.Response;
+import org.pangrova.protocol.catalog.RealtimeEventInitializationEvidence;
+import org.pangrova.protocol.catalog.SourceRealtimeEventInitializationAuthority;
 import org.pangrova.protocol.catalog.NativeRowDeletionObservationCodec.QualifiedObservation;
 
 import java.sql.Connection;
@@ -163,6 +166,23 @@ final class JdbcSourceMutationPreparations {
                 request, original.invocation(), joined, false), original.authorizationScope()));
     }
 
+    static Optional<Stored> readEvent(Connection connection, SourcePublicationReservation reservation,
+            SourceRealtimeEventInitializationIntent intent) throws SQLException {
+        var wire = readWire(connection, reservation);
+        if (wire.isEmpty()) return Optional.empty();
+        var original = wire.orElseThrow();
+        if (!"INITIALIZE_REALTIME_EVENT".equals(original.operation())) {
+            throw new IllegalArgumentException("Expected original realtime initialization");
+        }
+        var request = Request.reopenEvent(intent, original.request());
+        var issued = new Issuance(reservation, original.invocation(), request, joined(original, request), false);
+        if (issued.joined().isPresent()) {
+            JdbcSourcePreparationInvocations.requireJoinedResponse(connection, original.invocation(),
+                    issued.joined().orElseThrow().digest());
+        }
+        return Optional.of(new Stored(issued, original.principal(), original.authorizationScope()));
+    }
+
     private static Optional<Response> joined(Wire wire, Request request) {
         return Optional.ofNullable(wire.response()).map(request::reopenResponse);
     }
@@ -303,6 +323,36 @@ final class JdbcSourceMutationPreparations {
         }
         return Optional.of(new LanceOfficialIndexAuthority.ObservationIssued(request, original.invocation(), response,
                 false));
+    }
+
+    static Optional<SourceRealtimeEventInitializationAuthority.ObservationIssued> readEventObservation(
+            Connection connection, Issuance issued, RealtimeEventInitializationEvidence.Verified outputs)
+            throws SQLException {
+        var wire = readIndexObservation(connection, issued.reservation(), issued.invocation());
+        if (wire.isEmpty()) return Optional.empty();
+        var original = wire.orElseThrow();
+        var request = RealtimeEventInitializationEvidence.reopenObservation(issued, outputs, original.request());
+        var response = Optional.ofNullable(original.response())
+                .map(bytes -> RealtimeEventInitializationEvidence.reopenObserved(request, bytes));
+        if (response.isPresent()) {
+            JdbcSourcePreparationInvocations.requireJoinedResponse(connection, original.invocation(),
+                    response.orElseThrow().digest());
+        }
+        return Optional.of(new SourceRealtimeEventInitializationAuthority.ObservationIssued(request,
+                original.invocation(), response, false));
+    }
+
+    static void issueEventObservation(Connection connection, Issuance issued,
+            SourceRealtimeEventInitializationAuthority.ObservationIssued observation) throws SQLException {
+        issueIndexObservation(connection, issued.reservation(), issued.invocation(), observation.invocation(),
+                observation.request().bytes());
+    }
+
+    static void joinEventObservation(Connection connection, Issuance issued,
+            SourceRealtimeEventInitializationAuthority.ObservationIssued observation,
+            RealtimeEventInitializationEvidence.Observed actual) throws SQLException {
+        joinIndexObservation(connection, issued.reservation(), issued.invocation(), observation.invocation(),
+                actual.bytes(), actual.digest());
     }
 
     private static Optional<ObservationWire> readIndexObservation(Connection connection,

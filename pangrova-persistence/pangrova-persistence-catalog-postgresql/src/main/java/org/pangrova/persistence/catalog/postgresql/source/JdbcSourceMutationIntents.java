@@ -2,6 +2,7 @@ package org.pangrova.persistence.catalog.postgresql.source;
 
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.SourceSchemaEvolutionIntent;
+import org.pangrova.connector.api.metadata.SourceRealtimeEventInitializationIntent;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
@@ -74,6 +75,11 @@ final class JdbcSourceMutationIntents {
                     index.fieldId(), index.fieldName(), index.indexName(), List.of(), null, null);
         }
 
+        static Intent event(SourceRealtimeEventInitializationIntent initialization) {
+            return new Intent(initialization.executionId(), initialization.base(), initialization.target(),
+                    "INITIALIZE_REALTIME_EVENT", null, null, null, List.of(), null, null);
+        }
+
         static Intent rows(SourceRowDeletionIntent deletion) {
             return new Intent(deletion.executionId(), deletion.base(), deletion.target(), "DELETE_ROWS",
                     null, null, null, deletion.stableRowIds(), null, null);
@@ -87,15 +93,21 @@ final class JdbcSourceMutationIntents {
     /** The command may only reopen a target already retained by its original mutation owner. */
     static IndexTarget indexTarget(Connection connection, String executionId, String fingerprint,
             AcceptedSourceSnapshot source) throws SQLException {
-        return indexTarget(connection, executionId, fingerprint, source, "CREATE_SCALAR_INDEX");
+        return retainedMutationTarget(connection, executionId, fingerprint, source, "CREATE_SCALAR_INDEX");
     }
 
     static IndexTarget officialIndexTarget(Connection connection, String executionId, String fingerprint,
             AcceptedSourceSnapshot source) throws SQLException {
-        return indexTarget(connection, executionId, fingerprint, source, "CREATE_OFFICIAL_INDEX");
+        return retainedMutationTarget(connection, executionId, fingerprint, source, "CREATE_OFFICIAL_INDEX");
     }
 
-    private static IndexTarget indexTarget(Connection connection, String executionId, String fingerprint,
+    static SourceTableState eventTarget(Connection connection, String executionId, String fingerprint,
+            AcceptedSourceSnapshot source) throws SQLException {
+        return retainedMutationTarget(connection, executionId, fingerprint, source,
+                "INITIALIZE_REALTIME_EVENT").target();
+    }
+
+    private static IndexTarget retainedMutationTarget(Connection connection, String executionId, String fingerprint,
             AcceptedSourceSnapshot source, String operation) throws SQLException {
         try (var query = connection.prepareStatement("""
                 SELECT i.tenant_id,i.schema_name,i.table_name,i.table_id,i.dataset_uri,i.generation,
@@ -126,7 +138,7 @@ final class JdbcSourceMutationIntents {
             query.setString(parameter++, source.exactRevisionScopeSha256());
             try (var row = query.executeQuery()) {
                 if (!row.next()) {
-                    throw new IllegalStateException("Original index command has no retained intent");
+                    throw new IllegalStateException("Original mutation command has no retained intent");
                 }
                 var key = new SourceTableKey(row.getString("tenant_id"), new SchemaTableName(
                         row.getString("schema_name"), row.getString("table_name")));
@@ -138,6 +150,16 @@ final class JdbcSourceMutationIntents {
                         row.getString("target_name"));
             }
         }
+    }
+
+    static void record(Connection connection, SourceRealtimeEventInitializationIntent intent, ExecutionAnchor owner)
+            throws SQLException {
+        record(connection, Intent.event(intent), owner);
+    }
+
+    static void requireRecorded(Connection connection, SourceRealtimeEventInitializationIntent intent,
+            ExecutionAnchor owner) throws SQLException {
+        requireRecorded(connection, Intent.event(intent), owner);
     }
 
     static void record(Connection connection, SourceSchemaEvolutionIntent intent, ExecutionAnchor owner)

@@ -2,12 +2,15 @@ package org.pangrova.coordinator.metadata;
 
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.metadata.SourceSchemaEvolutionIntent;
+import org.pangrova.connector.api.metadata.SourceRealtimeEventInitializationIntent;
 import org.pangrova.connector.api.metadata.SourceRowDeletionIntent;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.filesystem.api.object.ReservedObjectTransfer;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.SourceMutationOutput;
+import org.pangrova.protocol.catalog.SourceMutationEvidence;
+import org.pangrova.protocol.catalog.SourceRealtimeEventInitializationAuthority;
 import org.pangrova.protocol.catalog.SourceSchemaMutationAuthority;
 import org.pangrova.protocol.catalog.SourceRowDeletionAuthority;
 import org.pangrova.protocol.catalog.SourceSchemaMutationAuthority.Issued;
@@ -43,6 +46,13 @@ final class SourceMutationOutputWriter {
             SourceRowDeletionIntent intent, SourceRowDeletionAuthority.Issued original,
             ObjectStoreAccessor storage, ObjectLocation location, Runnable checkpoint) {
         return new SourceMutationOutputWriter(new RowPlan(authority, intent, original),
+                storage, location, checkpoint);
+    }
+
+    static SourceMutationOutputWriter event(SourceRealtimeEventInitializationAuthority authority,
+            SourceRealtimeEventInitializationIntent intent, SourceMutationEvidence.Issuance original,
+            ObjectStoreAccessor storage, ObjectLocation location, Runnable checkpoint) {
+        return new SourceMutationOutputWriter(new EventPlan(authority, intent, original),
                 storage, location, checkpoint);
     }
 
@@ -104,6 +114,33 @@ final class SourceMutationOutputWriter {
         }
         @Override public ExactReceipt confirm(SourceMutationOutput output, ExactObjectRevision revision, String digest) {
             return authority.confirmRowOutput(intent, original, output, revision, digest);
+        }
+    }
+
+    private record EventPlan(SourceRealtimeEventInitializationAuthority authority,
+            SourceRealtimeEventInitializationIntent intent, SourceMutationEvidence.Issuance original)
+            implements OutputPlan {
+        @Override public SourceMutationOutput.Frozen frozen(SourceMutationOutputKind kind) {
+            return original.frozenEventOutput(kind);
+        }
+        @Override public Optional<SourceMutationOutput.Recorded> inspect(SourceMutationOutput output) {
+            return authority.inspectRealtimeOutput(intent, original, output);
+        }
+        @Override public SourceMutationOutput.Recorded reserve(SourceMutationOutput output) {
+            return authority.reserveRealtimeOutput(intent, original, output);
+        }
+        @Override public void start(SourceMutationOutput output) {
+            authority.startRealtimeOutput(intent, original, output);
+        }
+        @Override public void acknowledge(SourceMutationOutput output, ExactObjectRevision revision) {
+            authority.acknowledgeRealtimeOutput(intent, original, output, revision);
+        }
+        @Override public ExactObjectRevision acknowledged(SourceMutationOutput output) {
+            return authority.acknowledgedRealtimeOutput(intent, original, output);
+        }
+        @Override public ExactReceipt confirm(SourceMutationOutput output, ExactObjectRevision revision,
+                String digest) {
+            return authority.confirmRealtimeOutput(intent, original, output, revision, digest);
         }
     }
 

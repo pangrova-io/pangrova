@@ -257,6 +257,12 @@ public final class LanceMetadata implements ConnectorMetadata,
         var table = new LanceTableHandle(catalog, tenant, metadata.table(), tableId,
                 warehouse + "/" + tableId + ".lance", columns, metadata.properties(), fence, 0, 1, 0);
         store.get().create(table);
+        // Event v1 must retain its actual EMPTY_TRANSACTION and the two
+        // exact final metadata receipts before the independent v2 operation.
+        if (profile == org.pangrova.connector.api.metadata.NativeDatasetSchemaProfile.REALTIME_EVENT
+                && table.datasetUri().startsWith("s3://")) {
+            return allocateQualifiedS3Ordinary(session, table);
+        }
         return allocate(table, NativeWriteOperation.CREATE, "INSERT");
     }
     @Override public ConnectorOutputTableHandle createOriginalInputTable(ConnectorSession session,

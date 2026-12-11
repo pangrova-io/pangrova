@@ -79,6 +79,8 @@ mod realtime_event_memwal;
 #[cfg(feature = "official-candidate")]
 mod realtime_event_memwal_ffi;
 #[cfg(feature = "official-candidate")]
+mod realtime_event_initialization_ffi;
+#[cfg(feature = "official-candidate")]
 #[path = "managed_blob_stage_store.rs"]
 mod managed_blob_stage_store;
 #[cfg(feature = "official-candidate")]

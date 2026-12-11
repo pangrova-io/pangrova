@@ -128,6 +128,8 @@ enum RuntimeCommandType {
   RUNTIME_COMMAND_TYPE_DRAIN_LANCE_SCALAR_INDEX_LOCAL = 46;
   RUNTIME_COMMAND_TYPE_LANCE_SCALAR_INDEX_READ_PLAN = 47;
   RUNTIME_COMMAND_TYPE_LANCE_EXTERNAL_MANIFEST_OBSERVE = 48;
+  RUNTIME_COMMAND_TYPE_PREPARE_REALTIME_EVENT_INITIALIZATION = 49;
+  RUNTIME_COMMAND_TYPE_OBSERVE_REALTIME_EVENT_INITIALIZATION = 50;
   RUNTIME_COMMAND_TYPE_PREPARE_LANCE_OFFICIAL_INDEX = 51;
   RUNTIME_COMMAND_TYPE_OBSERVE_LANCE_OFFICIAL_INDEX = 52;
   RUNTIME_COMMAND_TYPE_PUT_LANCE_OFFICIAL_INDEX_MEMBER = 53;
@@ -1049,4 +1051,51 @@ message LanceBlobStageInventory {
   // Stable official field IDs in the exact original manifest schema order.
   // The existing qualified publication producer still requires one field.
   repeated int32 blob_field_ids = 12;
+}
+
+message PrepareRealtimeEventInitializationRequest {
+  CatalogExecutionBinding catalog = 1;
+  SecurityContext security = 2;
+  LanceMutationSource source = 3;
+  LanceReadObjectReceipt base_transaction = 4;
+  string execution_id = 5;
+  ExecutionOwnerIdentity execution_owner = 6;
+  uint64 control_epoch = 7;
+  uint64 deadline_epoch_ms = 8;
+  uint64 stage_bytes = 9;
+  string target_worker_id = 10;
+  WorkerExecutionIdentity target_worker = 11;
+}
+
+message PrepareRealtimeEventInitializationResult {
+  bytes transaction_bytes = 1;
+  Checksum manifest_sha256 = 2;
+  uint64 new_version = 3;
+  bool sdk_joined = 4;
+  LanceMutationCandidate candidate = 5;
+  string event_store_incarnation = 6;
+}
+
+// An independently admitted read-only reopen of the original two provider receipts.
+message ObserveRealtimeEventInitializationRequest {
+  PrepareRealtimeEventInitializationRequest preparation = 1;
+  Checksum joined_response_sha256 = 2;
+  LanceReadObjectReceipt candidate_manifest = 3;
+  LanceReadObjectReceipt candidate_transaction = 4;
+  string event_store_incarnation = 5;
+  ExecutionOwnerIdentity execution_owner = 6;
+  uint64 control_epoch = 7;
+  uint64 deadline_epoch_ms = 8;
+  string target_worker_id = 9;
+  WorkerExecutionIdentity target_worker = 10;
+}
+
+message ObserveRealtimeEventInitializationResult {
+  Checksum joined_response_sha256 = 1;
+  Checksum original_manifest_sha256 = 2;
+  Checksum candidate_manifest_sha256 = 3;
+  LanceReadObjectReceipt candidate_transaction = 4;
+  uint64 version = 5;
+  string event_store_incarnation = 6;
+  bool sdk_joined = 7;
 }

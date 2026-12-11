@@ -193,7 +193,8 @@ final class LanceCommitFragments {
             throw new IllegalArgumentException("Ordinary winner requires its exact original typed receipt");
         }
         var revision = org.pangrova.protocol.storage.ObjectRevisionCodec.decode(reference.getExactRevision());
-        if (revision.provider() != org.pangrova.common.enums.StorageType.OSS
+        if (org.pangrova.common.file.StorageObjectScope.remoteProvider(binding.getDatasetUri())
+                .filter(revision.provider()::equals).isEmpty()
                 || revision.sizeBytes() != reference.getSizeBytes()) {
             throw new IllegalArgumentException("Ordinary winner differs from its original provider version");
         }

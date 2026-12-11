@@ -299,6 +299,36 @@ final class JdbcSourceExactClosures {
                 original.dataMembershipSha256());
     }
 
+    /** Empty event table: the independently observed inline MemWAL has no DATA or INDEX file members. */
+    static void adoptRealtimeEventClosure(Connection connection,
+            org.pangrova.protocol.catalog.SourceMutationEvidence.Issuance original,
+            PreparedSourcePublication prepared,
+            org.pangrova.protocol.catalog.SourceRealtimeEventInitializationAuthority.ObservationIssued observation)
+            throws SQLException {
+        var reservation = original.reservation();
+        requireTransaction(connection);
+        var inheritance = requireReservation(connection, prepared.candidate().deployment(), reservation);
+        if (!enrolled(connection, reservation) || !inheritance.equals(baseMembership(reservation))) {
+            throw new IllegalStateException("Realtime initialization requires its original accepted closure");
+        }
+        var base = reservation.baseSnapshot().orElseThrow();
+        var source = accepted(connection, base).orElseThrow();
+        if (base.version() != 1 || source.dataObjects() != 0 || prepared.rows() != 0) {
+            throw new IllegalStateException("Realtime initialization must preserve the original empty data closure");
+        }
+        observation.request().requireOriginal(original);
+        var observed = observation.joined().orElseThrow();
+        observed.requireOriginal(observation.request());
+        JdbcSourceObjectRegistrar.requireHeader(connection, reservation, prepared, true);
+        var preparedDigest = original.joined().orElseThrow().digest();
+        JdbcSourcePreparationInvocations.requireJoinedResponse(connection, original.invocation(), preparedDigest);
+        JdbcSourcePreparationInvocations.requireJoinedResponse(connection, observation.invocation(), observed.digest());
+        var manifest = observation.request().outputs().manifest();
+        insertOwnedReceipt(connection, reservation.fingerprint(), reservation.manifestRelativePath(), manifest);
+        insertSeal(connection, reservation, original.invocation(), preparedDigest, 0,
+                source.dataMembershipSha256(), observed.digest());
+    }
+
     /** Adopt only independently observed members of the original accepted inline mutation source. */
     static void adoptInlineRowClosure(Connection connection, SourcePublicationReservation reservation,
             PreparedSourcePublication prepared, SourcePrepareInvocation invocation, byte[] responseDigest,

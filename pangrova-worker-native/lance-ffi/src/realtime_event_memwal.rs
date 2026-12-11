@@ -199,7 +199,7 @@ fn same_fields(schema: &Schema, incoming: &Schema) -> bool {
                 && a.is_nullable() == b.is_nullable())
 }
 
-fn event_fields() -> [(&'static str, DataType, bool); 13] {
+pub(crate) fn event_fields() -> [(&'static str, DataType, bool); 13] {
     [
         (EVENT_KEY, DataType::Utf8, false),
         ("source_provider", DataType::Utf8, false),

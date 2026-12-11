@@ -11,6 +11,8 @@ import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.v2.LanceMutationCandidate;
 import org.pangrova.protocol.v2.PrepareRowDeleteRequest;
 import org.pangrova.protocol.v2.PrepareRowDeleteResult;
+import org.pangrova.protocol.v2.PrepareRealtimeEventInitializationRequest;
+import org.pangrova.protocol.v2.PrepareRealtimeEventInitializationResult;
 
 import java.net.URI;
 import java.util.HexFormat;
@@ -74,6 +76,15 @@ public record SourceMutationOutput(String fingerprint, SourceMutationOutputKind 
     public static Frozen frozenRowDeletion(SourcePublicationReservation reservation,
             PrepareRowDeleteRequest request, PrepareRowDeleteResult result, SourceMutationOutputKind kind) {
         var candidate = NativeDatasetMutationCodec.requireCandidate(request, result);
+        requireOriginal(reservation, request.getExecutionId(), request.getCatalog(), request.getSource());
+        return frozen(reservation, candidate, result.getTransactionBytes(), kind);
+    }
+
+    /** Same two original immutable control metadata slots as other joined mutations. */
+    public static Frozen frozenRealtimeInitialization(SourcePublicationReservation reservation,
+            PrepareRealtimeEventInitializationRequest request, PrepareRealtimeEventInitializationResult result,
+            SourceMutationOutputKind kind) {
+        var candidate = NativeRealtimeEventInitializationCodec.requireCandidate(request, result);
         requireOriginal(reservation, request.getExecutionId(), request.getCatalog(), request.getSource());
         return frozen(reservation, candidate, result.getTransactionBytes(), kind);
     }

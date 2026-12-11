@@ -1117,6 +1117,16 @@ std::vector<uint8_t> dispatchParsedCommand(const proto::RuntimeCommand& cmd,
       }
       resp = lance::NativeOfficialIndexControl::execute(cmd, globalVeloxMemoryGovernor());
       break;
+    case proto::RUNTIME_COMMAND_TYPE_PREPARE_REALTIME_EVENT_INITIALIZATION:
+    case proto::RUNTIME_COMMAND_TYPE_OBSERVE_REALTIME_EVENT_INITIALIZATION:
+      if (executor_handle != 0) {
+        resp = errorResponse("Realtime initialization is not a generic task executor command");
+        break;
+      }
+      resp = cmd.command_type() == proto::RUNTIME_COMMAND_TYPE_PREPARE_REALTIME_EVENT_INITIALIZATION
+          ? NativeRealtimeEventControl::prepareInitialization(cmd, globalVeloxMemoryGovernor())
+          : NativeRealtimeEventControl::observeInitialization(cmd);
+      break;
     case proto::RUNTIME_COMMAND_TYPE_REALTIME_EVENT_STORE_OBSERVE:
     case proto::RUNTIME_COMMAND_TYPE_REALTIME_EVENT_PUBLISH:
       if (executor_handle != 0) {

@@ -24,6 +24,7 @@ import org.pangrova.connector.api.metadata.SourceTableKey;
 
 import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.connector.api.metadata.SourceSchemaEvolutionIntent;
+import org.pangrova.connector.api.metadata.SourceRealtimeEventInitializationIntent;
 import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
 
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
@@ -56,6 +57,8 @@ import org.pangrova.protocol.catalog.NativeRowDeletionObservationCodec.Qualified
 import org.pangrova.protocol.catalog.SourceMutationEvidence.Issuance;
 import org.pangrova.protocol.catalog.SourceMutationEvidence.Request;
 import org.pangrova.protocol.catalog.SourceMutationEvidence.Response;
+import org.pangrova.protocol.catalog.RealtimeEventInitializationEvidence;
+import org.pangrova.protocol.catalog.SourceRealtimeEventInitializationAuthority;
 import org.pangrova.connector.api.metadata.SourceRowDeletionIntent;
 import org.pangrova.protocol.catalog.LanceBlobStageAuthority;
 import org.pangrova.protocol.catalog.LanceBlobStageEvidence;
@@ -111,7 +114,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         org.pangrova.protocol.catalog.PaimonServingCatalog.Provider,
         org.pangrova.protocol.catalog.PaimonCompactionAuthority.Provider, IcebergCompactionAdmission.Provider,
         LanceCompactionAuthority, LanceCompactionAuthority.Provider, LanceOrdinaryFileAuthority,
-        LanceScalarIndexAuthority, LanceOfficialIndexAuthority {
+        LanceScalarIndexAuthority, LanceOfficialIndexAuthority, SourceRealtimeEventInitializationAuthority {
     private static final String HEAD_KEY = "catalog_name=? AND catalog_incarnation=? AND tenant_id=? "
         + "AND schema_name=? AND table_name=?";
     private static final int RESERVATION_GENERATION_PARAMETER = 11;
@@ -2195,6 +2198,365 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         JdbcSourceObjectRegistrar.register(connection, deployment, reservation, prepared,
                 new SourceObjectPage(0, "", objects, inventory, true));
         return prepared;
+    }
+
+    @Override public void requireRealtimeInitializationProof(RealtimeEventInitializationEvidence.CommandProof proof) {
+        var reference = proof.source();
+        if (!deployment.equals(reference.deployment())) {
+            throw new IllegalArgumentException("Realtime initialization belongs to another original deployment");
+        }
+        var owner = currentOwner.apply(proof.executionId());
+        transaction(connection -> {
+            AuthorizationTransactionGate.lockPublication(connection);
+            requireExecutionOwner(connection, owner);
+            if (proof.fencingToken() != owner.fencingToken() || !proof.ownerId().equals(owner.ownerId())
+                    || !proof.ownerIncarnation().equals(owner.ownerIncarnation())
+                    || proof.deadlineEpochMs() <= System.currentTimeMillis()
+                    || proof.deadlineEpochMs() > owner.expiresAt().toEpochMilli()) {
+                throw new IllegalStateException("Realtime command requires its current original mutation owner");
+            }
+            guard.requireCatalog(connection, reference.tenant());
+            var target = JdbcSourceMutationIntents.eventTarget(
+                    connection, proof.executionId(), proof.fingerprint(), reference);
+            requireStableIncarnation(head(connection, target.key(), true), target);
+            JdbcSourceNamespace.requireCurrent(connection, deployment, reference.datasetUri());
+            JdbcSourceNamespace.requireCurrentScope(connection, deployment, reference.datasetUri(),
+                    reference.exactRevisionScopeSha256());
+            var source = byFingerprint(connection, target, reference.membershipId()).orElseThrow();
+            if (!sameReference(source.reference(), reference)) {
+                throw new IllegalStateException("Realtime command differs from original accepted source");
+            }
+            var intent = new SourceRealtimeEventInitializationIntent(proof.executionId(), source, target);
+            var original = reopenRealtimeInitialization(connection, intent, owner).orElseThrow().issued();
+            proof.requirePreparation(original);
+            requireCurrentMutationBase(connection, source);
+            var reservation = original.reservation();
+            requireScopedReservation(connection, reservation);
+            if (!"PREPARING".equals(requireReservation(connection, reservation, false))) {
+                throw new IllegalStateException("Realtime command is outside its original publication state");
+            }
+            if (proof.operation() == RealtimeEventInitializationEvidence.Operation.PREPARE) {
+                if (original.joined().isPresent()) {
+                    throw new IllegalStateException("Original realtime preparation has already joined");
+                }
+                JdbcSourcePreparationInvocations.requirePendingIndex(connection, original.invocation(), owner);
+            } else {
+                var outputs = proof.outputs();
+                requireRealtimeOutputs(connection, original, outputs);
+                var observation = JdbcSourceMutationPreparations.readEventObservation(
+                        connection, original, outputs).orElseThrow();
+                proof.requireObservation(observation.request());
+                if (observation.joined().isPresent()) {
+                    throw new IllegalStateException("Original realtime observation has already joined");
+                }
+                JdbcSourcePreparationInvocations.requirePendingIndex(connection, observation.invocation(), owner);
+            }
+            requireExecutionOwner(connection, owner);
+            return null;
+        });
+    }
+
+    @Override public void requireAcceptedRealtimeInitialization(AcceptedSourceSnapshot reference, String executionId,
+            String principal, byte[] authorizationScope) {
+        if (!deployment.equals(reference.deployment()) || reference.version() != 2) {
+            throw new IllegalArgumentException("Realtime verification requires the original initialized v2");
+        }
+        var owner = currentOwner.apply(executionId);
+        transaction(connection -> {
+            AuthorizationTransactionGate.lockPublication(connection);
+            requireExecutionOwner(connection, owner);
+            guard.requireCatalog(connection, reference.tenant());
+            try (var query = connection.prepareStatement("""
+                    SELECT i.schema_name,i.table_name
+                    FROM managed_source_publications p
+                    JOIN managed_source_mutation_preparations m USING(fingerprint)
+                    JOIN managed_source_mutation_intents i ON i.execution_id=m.execution_id
+                    JOIN managed_source_exact_closure_seals s USING(fingerprint)
+                    JOIN managed_source_prepare_invocations observed
+                      ON observed.invocation_id=m.index_observation_invocation_id
+                    WHERE p.fingerprint=? AND p.state='ACCEPTED' AND p.base_version=1 AND p.published_version=2
+                      AND p.row_count=0 AND s.data_count=0 AND i.operation='INITIALIZE_REALTIME_EVENT'
+                      AND m.index_observation_response IS NOT NULL AND s.response_sha256=m.response_sha256
+                      AND s.candidate_observation_sha256=sha256(m.index_observation_response)
+                      AND observed.state='DRAINED' AND observed.response_sha256=s.candidate_observation_sha256
+                      AND observed.fingerprint=p.fingerprint
+                    FOR SHARE OF p,m,i,s,observed
+                    """)) {
+                query.setString(1, reference.membershipId());
+                try (var row = query.executeQuery()) {
+                    if (!row.next()) throw new IllegalStateException("No original accepted MemWAL initialization");
+                    var key = new SourceTableKey(reference.tenant(), new SchemaTableName(
+                            row.getString("schema_name"), row.getString("table_name")));
+                    guard.requireSchemaMutationAuthority(connection, principal, key, authorizationScope);
+                    var current = head(connection, key, true);
+                    if (!sameReference(exactSnapshot(connection, current).reference(), reference)
+                            || JdbcSourceExactClosures.accepted(connection, reference)
+                                    .orElseThrow().dataObjects() != 0) {
+                        throw new IllegalStateException("Realtime verification differs from original initialized v2");
+                    }
+                }
+            }
+            requireExecutionOwner(connection, owner);
+            return null;
+        });
+    }
+
+    @Override public ExactReceipt realtimeOriginalTransaction(SourceRealtimeEventInitializationIntent intent) {
+        var expected = currentOwner.apply(intent.executionId());
+        return sourceMutationTransaction(intent.executionId(), intent.base(), expected, connection -> {
+            requireCurrentMutationBase(connection, intent.base());
+            return JdbcLanceOrdinaryFinalSlots.sealedTransaction(connection, intent.base().reference());
+        });
+    }
+
+    @Override public Issuance issueRealtimeInitialization(SourceRealtimeEventInitializationIntent intent,
+            Request request, String endpoint, byte[] authorizationScope) {
+        request.requireEvent(intent);
+        var expected = currentOwner.apply(intent.executionId());
+        return sourceMutationTransaction(intent.executionId(), intent.base(), expected, connection -> {
+            var previous = reopenRealtimeInitialization(connection, intent, expected);
+            if (previous.isPresent()) {
+                var stored = previous.orElseThrow();
+                if (!stored.issued().request().same(request)
+                        || !Arrays.equals(stored.authorizationScope(), authorizationScope)) {
+                    throw new IllegalArgumentException("Realtime initialization differs from original durable request");
+                }
+                return stored.issued();
+            }
+            requireMutationLease(request, expected);
+            guard.requireSchemaMutationAuthority(connection, request.principal(),
+                    intent.base().table().key(), authorizationScope);
+            requireCurrentMutationBase(connection, intent.base());
+            requireOriginalMutationSource(connection, intent.base(), request);
+            request.requireOriginalEventTransaction(JdbcLanceOrdinaryFinalSlots.sealedTransaction(
+                    connection, intent.base().reference()), intent);
+            JdbcSourceMutationIntents.record(connection, intent, expected);
+            var reservation = mutationReservation(intent.executionId(), intent.base(), request.fingerprint());
+            insertMutationReservation(connection, reservation, expected);
+            JdbcSourceExactClosures.enroll(connection, deployment, reservation);
+            var invocation = JdbcSourcePreparationInvocations.issue(connection, reservation, expected, 0, "",
+                    endpoint, request.digest());
+            JdbcSourceMutationPreparations.insert(connection, reservation, invocation, request, authorizationScope);
+            return new Issuance(reservation, invocation, request, Optional.empty(), true);
+        });
+    }
+
+    @Override public Optional<Issuance> reopenRealtimeInitialization(SourceRealtimeEventInitializationIntent intent) {
+        var expected = currentOwner.apply(intent.executionId());
+        return sourceMutationTransaction(intent.executionId(), intent.base(), expected, connection ->
+                reopenRealtimeInitialization(connection, intent, expected)
+                        .map(JdbcSourceMutationPreparations.Stored::issued));
+    }
+
+    private Optional<JdbcSourceMutationPreparations.Stored> reopenRealtimeInitialization(Connection connection,
+            SourceRealtimeEventInitializationIntent intent, ExecutionAnchor owner) throws SQLException {
+        var fingerprint = JdbcSourceMutationPreparations.fingerprint(connection, intent.executionId());
+        if (fingerprint.isEmpty()) return Optional.empty();
+        JdbcSourceMutationIntents.requireRecorded(connection, intent, owner);
+        var reservation = mutationReservation(intent.executionId(), intent.base(), fingerprint.orElseThrow());
+        var stored = JdbcSourceMutationPreparations.readEvent(connection, reservation, intent).orElseThrow();
+        guard.requireSchemaMutationAuthority(connection, stored.principal(), intent.base().table().key(),
+                stored.authorizationScope());
+        stored.issued().request().requireOriginalEventTransaction(JdbcLanceOrdinaryFinalSlots.sealedTransaction(
+                connection, intent.base().reference()), intent);
+        return Optional.of(stored);
+    }
+
+    private Issuance requireOriginalRealtimeInitialization(Connection connection,
+            SourceRealtimeEventInitializationIntent intent, ExecutionAnchor owner, Issuance issued)
+            throws SQLException {
+        var original = reopenRealtimeInitialization(connection, intent, owner).orElseThrow().issued();
+        if (!original.request().same(issued.request())
+                || !sameMutationInvocation(original.invocation(), issued.invocation())) {
+            throw new IllegalArgumentException("Realtime initialization belongs to another original invocation");
+        }
+        return original;
+    }
+
+    @Override public Issuance joinRealtimeInitialization(SourceRealtimeEventInitializationIntent intent,
+            Issuance issued, Response result) {
+        issued.request().requireResponse(result);
+        var expected = currentOwner.apply(intent.executionId());
+        return sourceMutationTransaction(intent.executionId(), intent.base(), expected, connection -> {
+            var original = requireOriginalRealtimeInitialization(connection, intent, expected, issued);
+            if (original.joined().isPresent()) {
+                if (!original.joined().orElseThrow().same(result)) {
+                    throw new IllegalArgumentException("Realtime initialization differs from original joined result");
+                }
+                return original;
+            }
+            requireCurrentMutationBase(connection, intent.base());
+            JdbcSourceMutationPreparations.join(connection, original, result);
+            return original.joined(result);
+        });
+    }
+
+    @Override public Optional<SourceMutationOutput.Recorded> inspectRealtimeOutput(
+            SourceRealtimeEventInitializationIntent intent, Issuance issued, SourceMutationOutput output) {
+        return realtimeOutputTransaction(intent, issued, output, c -> JdbcSourceMutationOutputs.read(c, output));
+    }
+
+    @Override public SourceMutationOutput.Recorded reserveRealtimeOutput(SourceRealtimeEventInitializationIntent intent,
+            Issuance issued, SourceMutationOutput output) {
+        return realtimeOutputTransaction(intent, issued, output, c -> JdbcSourceMutationOutputs.reserve(c, output));
+    }
+
+    @Override public void startRealtimeOutput(SourceRealtimeEventInitializationIntent intent, Issuance issued,
+            SourceMutationOutput output) {
+        realtimeOutputTransaction(intent, issued, output, c -> {
+            requireCurrentMutationBase(c, intent.base());
+            JdbcSourceMutationOutputs.start(c, output);
+            return null;
+        });
+    }
+
+    @Override public void acknowledgeRealtimeOutput(SourceRealtimeEventInitializationIntent intent, Issuance issued,
+            SourceMutationOutput output, ExactObjectRevision revision) {
+        realtimeOutputTransaction(intent, issued, output, c -> {
+            JdbcSourceMutationOutputs.acknowledge(c, output, revision);
+            return null;
+        });
+    }
+
+    @Override public ExactObjectRevision acknowledgedRealtimeOutput(SourceRealtimeEventInitializationIntent intent,
+            Issuance issued, SourceMutationOutput output) {
+        return realtimeOutputTransaction(intent, issued, output,
+                c -> JdbcSourceMutationOutputs.acknowledged(c, output));
+    }
+
+    @Override public ExactReceipt confirmRealtimeOutput(SourceRealtimeEventInitializationIntent intent, Issuance issued,
+            SourceMutationOutput output, ExactObjectRevision revision, String observedSha256) {
+        return realtimeOutputTransaction(intent, issued, output,
+                c -> JdbcSourceMutationOutputs.confirm(c, output, revision, observedSha256));
+    }
+
+    private <T> T realtimeOutputTransaction(SourceRealtimeEventInitializationIntent intent,
+            Issuance issued, SourceMutationOutput output, SqlOperation<T> operation) {
+        var expected = currentOwner.apply(intent.executionId());
+        return sourceMutationTransaction(intent.executionId(), intent.base(), expected, connection -> {
+            var original = requireOriginalRealtimeInitialization(connection, intent, expected, issued);
+            if (!original.frozenEventOutput(output.kind()).output().equals(output)) {
+                throw new IllegalArgumentException("Realtime output differs from the durable original candidate");
+            }
+            return operation.execute(connection);
+        });
+    }
+
+    @Override public SourceRealtimeEventInitializationAuthority.ObservationIssued issueRealtimeObservation(
+            SourceRealtimeEventInitializationIntent intent, Issuance issued,
+            RealtimeEventInitializationEvidence.Verified outputs,
+            RealtimeEventInitializationEvidence.Observation observation, String endpoint) {
+        var expected = currentOwner.apply(intent.executionId());
+        return sourceMutationTransaction(intent.executionId(), intent.base(), expected, connection -> {
+            var original = requireOriginalRealtimeInitialization(connection, intent, expected, issued);
+            observation.requireOriginal(original);
+            if (!observation.outputs().equals(outputs)) {
+                throw new IllegalArgumentException(
+                        "Realtime observation differs from the verified output receipt pair");
+            }
+            requireRealtimeOutputs(connection, original, outputs);
+            var previous = JdbcSourceMutationPreparations.readEventObservation(connection, original, outputs);
+            if (previous.isPresent()) return previous.orElseThrow();
+            requireCurrentMutationBase(connection, intent.base());
+            if (observation.fencingToken() != expected.fencingToken()
+                    || !observation.ownerId().equals(expected.ownerId())
+                    || !observation.ownerIncarnation().equals(expected.ownerIncarnation())
+                    || observation.deadlineEpochMs() <= System.currentTimeMillis()
+                    || observation.deadlineEpochMs() > expected.expiresAt().toEpochMilli()
+                    || endpoint.equals(original.invocation().workerEndpoint())) {
+                throw new IllegalStateException(
+                        "Realtime observation requires an independent current original invocation");
+            }
+            var reservation = original.reservation();
+            var invocation = JdbcSourcePreparationInvocations.issue(connection, reservation, expected, 1,
+                    reservation.manifestRelativePath(), endpoint, observation.digest());
+            var proposed = new SourceRealtimeEventInitializationAuthority.ObservationIssued(observation,
+                    invocation, Optional.empty(), true);
+            JdbcSourceMutationPreparations.issueEventObservation(connection, original, proposed);
+            return proposed;
+        });
+    }
+
+    private static void requireRealtimeOutputs(Connection connection, Issuance original,
+            RealtimeEventInitializationEvidence.Verified outputs) throws SQLException {
+        outputs.requireOriginal(original);
+        JdbcSourceMutationOutputs.requireVerified(connection,
+                original.frozenEventOutput(SourceMutationOutputKind.MANIFEST).output(), outputs.manifest());
+        JdbcSourceMutationOutputs.requireVerified(connection,
+                original.frozenEventOutput(SourceMutationOutputKind.TRANSACTION).output(), outputs.transaction());
+    }
+
+    @Override public SourceRealtimeEventInitializationAuthority.ObservationIssued joinRealtimeObservation(
+            SourceRealtimeEventInitializationIntent intent, Issuance issued,
+            SourceRealtimeEventInitializationAuthority.ObservationIssued observation,
+            RealtimeEventInitializationEvidence.Observed response) {
+        var expected = currentOwner.apply(intent.executionId());
+        return sourceMutationTransaction(intent.executionId(), intent.base(), expected, connection -> {
+            var original = requireOriginalRealtimeInitialization(connection, intent, expected, issued);
+            var retained = requireRealtimeObservation(connection, original, observation);
+            response.requireOriginal(retained.request());
+            if (retained.joined().isPresent()) {
+                if (!retained.joined().orElseThrow().same(response)) {
+                    throw new IllegalArgumentException("Realtime observation differs from its original joined result");
+                }
+                return retained;
+            }
+            requireCurrentMutationBase(connection, intent.base());
+            JdbcSourceMutationPreparations.joinEventObservation(connection, original, retained, response);
+            return retained.joined(response);
+        });
+    }
+
+    private static SourceRealtimeEventInitializationAuthority.ObservationIssued requireRealtimeObservation(
+            Connection connection, Issuance original,
+            SourceRealtimeEventInitializationAuthority.ObservationIssued observation) throws SQLException {
+        var verified = observation.request().outputs();
+        requireRealtimeOutputs(connection, original, verified);
+        var retained = JdbcSourceMutationPreparations.readEventObservation(connection, original, verified)
+                .orElseThrow();
+        if (!retained.request().same(observation.request())
+                || !sameMutationInvocation(retained.invocation(), observation.invocation())) {
+            throw new IllegalArgumentException("Realtime observation differs from its durable original issuance");
+        }
+        return retained;
+    }
+
+    @Override public SourceSnapshot adoptRealtimeInitialization(SourceRealtimeEventInitializationIntent intent,
+            Issuance issued, SourceRealtimeEventInitializationAuthority.ObservationIssued observation) {
+        var expected = currentOwner.apply(intent.executionId());
+        return sourceMutationTransaction(intent.executionId(), intent.base(), expected, connection -> {
+            var original = requireOriginalRealtimeInitialization(connection, intent, expected, issued);
+            var retained = requireRealtimeObservation(connection, original, observation);
+            retained.joined().orElseThrow().requireOriginal(retained.request());
+            var outputs = retained.request().outputs();
+            var reservation = original.reservation();
+            var next = intent.target();
+            var result = original.joined().orElseThrow();
+            var reference = new AcceptedSourceSnapshot(deployment, next.key().tenant(), next.tableId(),
+                    next.generation(), next.datasetUri(), next.version(), reservation.manifestRelativePath(),
+                    result.manifestDigest(), next.schemaSha256(), outputs.manifest().revision().sizeBytes(),
+                    intent.base().reference().namingScheme(), reservation.fingerprint(), deployment.revision(),
+                    reservation.exactRevisionScopeSha256());
+            var accepted = byFingerprint(connection, reservation.base(), reservation.fingerprint());
+            if (accepted.isPresent()) {
+                if (!sameReference(accepted.orElseThrow().reference(), reference)
+                        || accepted.orElseThrow().table().rows() != 0
+                        || !Arrays.equals(accepted.orElseThrow().table().payload(), next.payload())) {
+                    throw new IllegalStateException(
+                            "Realtime initialization differs from original accepted publication");
+                }
+                return accepted.orElseThrow();
+            }
+            requireCurrentMutationBase(connection, intent.base());
+            var prepared = registerMutationOutputs(connection, reservation, reference, 0, outputs.manifest(),
+                    outputs.transaction(), result.transactionRelativePath());
+            JdbcSourceMutationPreparations.retainTransaction(connection, original,
+                    result.transactionRelativePath(), outputs.transaction());
+            JdbcSourceExactClosures.adoptRealtimeEventClosure(connection, original, prepared, retained);
+            acceptCandidate(connection, reservation, prepared, next);
+            updateMutationHead(connection, intent.base().table(), next);
+            return new SourceSnapshot(next, reference);
+        });
     }
 
     private <T> T schemaMutationTransaction(SourceSchemaEvolutionIntent intent, ExecutionAnchor expected,

@@ -265,7 +265,7 @@ public final class NativeDatasetMutationCodec {
         return result.getCandidate();
     }
 
-    private static void requireCandidate(LanceMutationSource source, LanceMutationCandidate candidate,
+    static void requireCandidate(LanceMutationSource source, LanceMutationCandidate candidate,
             long version, boolean joined, ByteString transaction) {
         if (!candidate.getUnknownFields().asMap().isEmpty() || !joined
                 || transaction.isEmpty() || transaction.size() > MAX_CANDIDATE_BYTES

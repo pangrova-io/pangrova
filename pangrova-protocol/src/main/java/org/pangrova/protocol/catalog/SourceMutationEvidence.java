@@ -7,6 +7,7 @@ import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.connector.api.metadata.SourceRowDeletionIntent;
 import org.pangrova.connector.api.metadata.SourceSchemaEvolutionIntent;
+import org.pangrova.connector.api.metadata.SourceRealtimeEventInitializationIntent;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.storage.ObjectRevisionCodec;
 import org.pangrova.protocol.v2.LanceMutationCandidate;
@@ -14,6 +15,8 @@ import org.pangrova.protocol.v2.LanceMutationSource;
 import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
 import org.pangrova.protocol.v2.PrepareRowDeleteRequest;
 import org.pangrova.protocol.v2.PrepareRowDeleteResult;
+import org.pangrova.protocol.v2.PrepareRealtimeEventInitializationRequest;
+import org.pangrova.protocol.v2.PrepareRealtimeEventInitializationResult;
 import org.pangrova.protocol.v2.PrepareSchemaEvolutionRequest;
 import org.pangrova.protocol.v2.PrepareSchemaEvolutionResult;
 
@@ -31,9 +34,13 @@ public final class SourceMutationEvidence {
         private final PrepareSchemaEvolutionRequest schema;
         private final PrepareRowDeleteRequest row;
 
-        private Request(PrepareSchemaEvolutionRequest schema, PrepareRowDeleteRequest row) {
+        private final PrepareRealtimeEventInitializationRequest event;
+
+        private Request(PrepareSchemaEvolutionRequest schema, PrepareRowDeleteRequest row,
+                PrepareRealtimeEventInitializationRequest event) {
             this.schema = schema;
             this.row = row;
+            this.event = event;
         }
 
         /** Project the exact typed schema intent after canonical request validation. */
@@ -58,7 +65,7 @@ public final class SourceMutationEvidence {
             if (!same) {
                 throw new IllegalArgumentException("Schema mutation field operation differs from the original intent");
             }
-            return new Request(request, null);
+            return new Request(request, null, null);
         }
 
         /** Project the exact selected row intent after canonical request validation. */
@@ -70,7 +77,28 @@ public final class SourceMutationEvidence {
                     || !request.getStableRowIdsList().equals(intent.stableRowIds())) {
                 throw new IllegalArgumentException("Row deletion request differs from its exact original selected IDs");
             }
-            return new Request(null, request);
+            return new Request(null, request, null);
+        }
+
+        /** Project one immutable empty event initialization without introducing a second ledger. */
+        public static Request event(SourceRealtimeEventInitializationIntent intent,
+                PrepareRealtimeEventInitializationRequest request) {
+            NativeRealtimeEventInitializationCodec.requireRequest(request);
+            if (!request.getExecutionId().equals(intent.executionId())
+                    || !request.getSource().getAcceptedSnapshot().equals(
+                        SourceSnapshotCodec.encode(intent.base().reference(), request.getCatalog()))) {
+                throw new IllegalArgumentException("Event initialization source differs from the original intent");
+            }
+            return new Request(null, null, request);
+        }
+
+        /** Reopen the exact original persisted event initialization request. */
+        public static Request reopenEvent(SourceRealtimeEventInitializationIntent intent, byte[] bytes) {
+            try {
+                return event(intent, PrepareRealtimeEventInitializationRequest.parseFrom(bytes));
+            } catch (InvalidProtocolBufferException malformed) {
+                throw new IllegalStateException("Stored original event initialization bytes are malformed", malformed);
+            }
         }
 
         /** Reopen the original persisted schema request, preserving canonical validation. */
@@ -92,11 +120,13 @@ public final class SourceMutationEvidence {
         }
 
         private LanceMutationSource source() {
-            return schema != null ? schema.getSource() : row.getSource();
+            if (schema != null) return schema.getSource();
+            return row != null ? row.getSource() : event.getSource();
         }
 
         private ExecutionOwnerIdentity owner() {
-            return schema != null ? schema.getExecutionOwner() : row.getExecutionOwner();
+            if (schema != null) return schema.getExecutionOwner();
+            return row != null ? row.getExecutionOwner() : event.getExecutionOwner();
         }
 
         public void requireSchema(SourceSchemaEvolutionIntent intent) {
@@ -107,27 +137,53 @@ public final class SourceMutationEvidence {
             row(intent, Objects.requireNonNull(row));
         }
 
-        public void requireResponse(Response result) {
-            if (schema != null) response(Objects.requireNonNull(result.schema));
-            else response(Objects.requireNonNull(result.row));
+        public void requireEvent(SourceRealtimeEventInitializationIntent intent) {
+            event(intent, Objects.requireNonNull(event));
         }
 
-        public byte[] bytes() { return schema != null ? schema.toByteArray() : row.toByteArray(); }
+        /** Require the original durable CREATE transaction, not a current provider observation. */
+        public void requireOriginalEventTransaction(CatalogObjectMembership.ExactReceipt transaction,
+                SourceRealtimeEventInitializationIntent intent) {
+            requireEvent(intent);
+            if (!NativeDatasetReadReceiptCodec.encodeObject(
+                    intent.base().reference().datasetUri(), transaction).equals(event.getBaseTransaction())) {
+                throw new IllegalArgumentException("Event initialization differs from the original CREATE transaction");
+            }
+        }
+
+        /** Revalidate the joined response under the same original typed request. */
+        public void requireResponse(Response result) {
+            if (schema != null) {
+                response(Objects.requireNonNull(result.schema));
+            } else if (row != null) {
+                response(Objects.requireNonNull(result.row));
+            } else {
+                response(Objects.requireNonNull(result.event));
+            }
+        }
+
+        public byte[] bytes() {
+            if (schema != null) return schema.toByteArray();
+            return row != null ? row.toByteArray() : event.toByteArray();
+        }
         public byte[] digest() { return Sha256Digests.sha256().digest(bytes()); }
         public String principal() {
-            return (schema != null ? schema.getSecurity() : row.getSecurity()).getPrincipal();
+            if (schema != null) return schema.getSecurity().getPrincipal();
+            return (row != null ? row.getSecurity() : event.getSecurity()).getPrincipal();
         }
         public String ownerId() { return owner().getOwnerId(); }
         public String ownerIncarnation() { return owner().getOwnerIncarnation(); }
         public long fencingToken() { return owner().getFencingToken(); }
         public long deadlineEpochMs() {
-            return schema != null ? schema.getDeadlineEpochMs() : row.getDeadlineEpochMs();
+            if (schema != null) return schema.getDeadlineEpochMs();
+            return row != null ? row.getDeadlineEpochMs() : event.getDeadlineEpochMs();
         }
         public String fingerprint() { return source().getIntent().getPublicationIntentId(); }
         public String transactionUuid() { return source().getIntent().getTransactionUuid(); }
         public long timestampEpochNanos() { return source().getIntent().getTimestampEpochNanos(); }
         public boolean same(Request other) {
-            return Objects.equals(schema, other.schema) && Objects.equals(row, other.row);
+            return Objects.equals(schema, other.schema) && Objects.equals(row, other.row)
+                    && Objects.equals(event, other.event);
         }
 
         /** Require the original accepted closure to match the canonical request evidence. */
@@ -145,8 +201,9 @@ public final class SourceMutationEvidence {
         /** Reopen and validate the original persisted SDK response. */
         public Response reopenResponse(byte[] bytes) {
             try {
-                return schema != null ? response(PrepareSchemaEvolutionResult.parseFrom(bytes))
-                        : response(PrepareRowDeleteResult.parseFrom(bytes));
+                if (schema != null) return response(PrepareSchemaEvolutionResult.parseFrom(bytes));
+                return row != null ? response(PrepareRowDeleteResult.parseFrom(bytes))
+                        : response(PrepareRealtimeEventInitializationResult.parseFrom(bytes));
             } catch (InvalidProtocolBufferException malformed) {
                 throw new IllegalStateException("Stored original mutation response is malformed", malformed);
             }
@@ -154,12 +211,17 @@ public final class SourceMutationEvidence {
 
         private Response response(PrepareSchemaEvolutionResult result) {
             var candidate = NativeDatasetMutationCodec.requireCandidate(Objects.requireNonNull(schema), result);
-            return new Response(result, null, candidate, result.getTransactionBytes());
+            return new Response(result, null, null, candidate, result.getTransactionBytes());
         }
 
         private Response response(PrepareRowDeleteResult result) {
             var candidate = NativeDatasetMutationCodec.requireCandidate(Objects.requireNonNull(row), result);
-            return new Response(null, result, candidate, result.getTransactionBytes());
+            return new Response(null, result, null, candidate, result.getTransactionBytes());
+        }
+        private Response response(PrepareRealtimeEventInitializationResult result) {
+            var candidate = NativeRealtimeEventInitializationCodec.requireCandidate(
+                    Objects.requireNonNull(event), result);
+            return new Response(null, null, result, candidate, result.getTransactionBytes());
         }
     }
 
@@ -167,23 +229,30 @@ public final class SourceMutationEvidence {
     public static final class Response {
         private final PrepareSchemaEvolutionResult schema;
         private final PrepareRowDeleteResult row;
+        private final PrepareRealtimeEventInitializationResult event;
         private final LanceMutationCandidate candidate;
         private final ByteString transaction;
 
         private Response(PrepareSchemaEvolutionResult schema, PrepareRowDeleteResult row,
-                LanceMutationCandidate candidate, ByteString transaction) {
+                PrepareRealtimeEventInitializationResult event, LanceMutationCandidate candidate,
+                ByteString transaction) {
             this.schema = schema;
             this.row = row;
+            this.event = event;
             this.candidate = candidate;
             this.transaction = transaction;
         }
 
-        public byte[] bytes() { return schema != null ? schema.toByteArray() : row.toByteArray(); }
+        public byte[] bytes() {
+            if (schema != null) return schema.toByteArray();
+            return row != null ? row.toByteArray() : event.toByteArray();
+        }
         public byte[] digest() { return Sha256Digests.sha256().digest(bytes()); }
         public byte[] manifestDigest() { return candidate.getCandidateManifestSha256().getDigest().toByteArray(); }
         public String transactionRelativePath() { return candidate.getTransactionRelativePath(); }
         public boolean same(Response other) {
-            return Objects.equals(schema, other.schema) && Objects.equals(row, other.row);
+            return Objects.equals(schema, other.schema) && Objects.equals(row, other.row)
+                    && Objects.equals(event, other.event);
         }
 
         /** Require independently observed physical outputs to match the original SDK bytes. */
@@ -244,6 +313,11 @@ public final class SourceMutationEvidence {
             return SourceMutationOutput.expected(schema(), kind);
         }
 
+        public SourceMutationOutput.Frozen frozenEventOutput(SourceMutationOutputKind kind) {
+            return SourceMutationOutput.frozenRealtimeInitialization(reservation,
+                    Objects.requireNonNull(request.event), joined.orElseThrow().event, kind);
+        }
+
         public SourceMutationOutput expectedRowOutput(SourceMutationOutputKind kind) {
             var issued = row();
             return SourceMutationOutput.frozenRowDeletion(reservation, issued.request(),
@@ -252,6 +326,10 @@ public final class SourceMutationEvidence {
     }
 
     public static Response joinSchema(Issuance original, PrepareSchemaEvolutionResult result) {
+        return original.request().response(result);
+    }
+
+    public static Response joinEvent(Issuance original, PrepareRealtimeEventInitializationResult result) {
         return original.request().response(result);
     }
 

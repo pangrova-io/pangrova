@@ -5628,6 +5628,52 @@ file {
     reserved_range { start: 7 end: 8 }
     reserved_name: "blob_field_id"
   }
+  message_type {
+    name: "PrepareRealtimeEventInitializationRequest"
+    field { name: "catalog" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CatalogExecutionBinding" json_name: "catalog" }
+    field { name: "security" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.SecurityContext" json_name: "security" }
+    field { name: "source" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceMutationSource" json_name: "source" }
+    field { name: "base_transaction" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "baseTransaction" }
+    field { name: "execution_id" number: 5 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "executionId" }
+    field { name: "execution_owner" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExecutionOwnerIdentity" json_name: "executionOwner" }
+    field { name: "control_epoch" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "controlEpoch" }
+    field { name: "deadline_epoch_ms" number: 8 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "deadlineEpochMs" }
+    field { name: "stage_bytes" number: 9 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "stageBytes" }
+    field { name: "target_worker_id" number: 10 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "targetWorkerId" }
+    field { name: "target_worker" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.WorkerExecutionIdentity" json_name: "targetWorker" }
+  }
+  message_type {
+    name: "PrepareRealtimeEventInitializationResult"
+    field { name: "transaction_bytes" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "transactionBytes" }
+    field { name: "manifest_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "manifestSha256" }
+    field { name: "new_version" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "newVersion" }
+    field { name: "sdk_joined" number: 4 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "sdkJoined" }
+    field { name: "candidate" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceMutationCandidate" json_name: "candidate" }
+    field { name: "event_store_incarnation" number: 6 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "eventStoreIncarnation" }
+  }
+  message_type {
+    name: "ObserveRealtimeEventInitializationRequest"
+    field { name: "preparation" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.PrepareRealtimeEventInitializationRequest" json_name: "preparation" }
+    field { name: "joined_response_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "joinedResponseSha256" }
+    field { name: "candidate_manifest" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "candidateManifest" }
+    field { name: "candidate_transaction" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "candidateTransaction" }
+    field { name: "event_store_incarnation" number: 5 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "eventStoreIncarnation" }
+    field { name: "execution_owner" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExecutionOwnerIdentity" json_name: "executionOwner" }
+    field { name: "control_epoch" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "controlEpoch" }
+    field { name: "deadline_epoch_ms" number: 8 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "deadlineEpochMs" }
+    field { name: "target_worker_id" number: 9 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "targetWorkerId" }
+    field { name: "target_worker" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.WorkerExecutionIdentity" json_name: "targetWorker" }
+  }
+  message_type {
+    name: "ObserveRealtimeEventInitializationResult"
+    field { name: "joined_response_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "joinedResponseSha256" }
+    field { name: "original_manifest_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "originalManifestSha256" }
+    field { name: "candidate_manifest_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "candidateManifestSha256" }
+    field { name: "candidate_transaction" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "candidateTransaction" }
+    field { name: "version" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "version" }
+    field { name: "event_store_incarnation" number: 6 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "eventStoreIncarnation" }
+    field { name: "sdk_joined" number: 7 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "sdkJoined" }
+  }
   enum_type {
     name: "RuntimeCommandType"
     value { name: "RUNTIME_COMMAND_TYPE_UNSPECIFIED" number: 0 }
@@ -5679,6 +5725,8 @@ file {
     value { name: "RUNTIME_COMMAND_TYPE_DRAIN_LANCE_SCALAR_INDEX_LOCAL" number: 46 }
     value { name: "RUNTIME_COMMAND_TYPE_LANCE_SCALAR_INDEX_READ_PLAN" number: 47 }
     value { name: "RUNTIME_COMMAND_TYPE_LANCE_EXTERNAL_MANIFEST_OBSERVE" number: 48 }
+    value { name: "RUNTIME_COMMAND_TYPE_PREPARE_REALTIME_EVENT_INITIALIZATION" number: 49 }
+    value { name: "RUNTIME_COMMAND_TYPE_OBSERVE_REALTIME_EVENT_INITIALIZATION" number: 50 }
     value { name: "RUNTIME_COMMAND_TYPE_PREPARE_LANCE_OFFICIAL_INDEX" number: 51 }
     value { name: "RUNTIME_COMMAND_TYPE_OBSERVE_LANCE_OFFICIAL_INDEX" number: 52 }
     value { name: "RUNTIME_COMMAND_TYPE_PUT_LANCE_OFFICIAL_INDEX_MEMBER" number: 53 }

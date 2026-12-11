@@ -146,6 +146,15 @@ public final class NativeDatasetControlService implements AutoCloseable {
                         "Native dataset control body exceeds metadata limits");
             }
             RuntimeCommand command = parse(bytes);
+            if (command.getCommandType() == RuntimeCommandType
+                    .RUNTIME_COMMAND_TYPE_PREPARE_REALTIME_EVENT_INITIALIZATION
+                    || command.getCommandType() == RuntimeCommandType
+                        .RUNTIME_COMMAND_TYPE_OBSERVE_REALTIME_EVENT_INITIALIZATION) {
+                if (realtimeEvents == null) throw new IllegalStateException("No qualified original event control");
+                return realtimeEvents.executeInitialization(command,
+                        command.getCommandType() == RuntimeCommandType
+                            .RUNTIME_COMMAND_TYPE_PREPARE_REALTIME_EVENT_INITIALIZATION);
+            }
             if (command.getCommandType() == RuntimeCommandType.RUNTIME_COMMAND_TYPE_REALTIME_EVENT_STORE_OBSERVE
                     || command.getCommandType() == RuntimeCommandType.RUNTIME_COMMAND_TYPE_REALTIME_EVENT_PUBLISH) {
                 if (realtimeEvents == null) throw new IllegalStateException("No qualified original event control");

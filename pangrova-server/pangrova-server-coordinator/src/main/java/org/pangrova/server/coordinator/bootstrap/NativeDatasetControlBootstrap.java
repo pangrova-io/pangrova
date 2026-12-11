@@ -40,6 +40,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
     private final org.pangrova.security.api.secret.SecretResolver secrets;
     private boolean closed;
     private org.pangrova.coordinator.metadata.WorkerRealtimeEventPublisher realtimeEvents;
+    private org.pangrova.coordinator.metadata.WorkerRealtimeEventInitializer realtimeInitializer;
     private ExternalLanceRegistry.ReleaseAuthority externalRegistrations;
 
     NativeDatasetControlBootstrap(String secret, Supplier<QueryBootstrap> queries,
@@ -67,7 +68,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
                     new ExternalLanceRegistry(catalog, source, release, this::observeExternalLance,
                             () -> requireExternalRelease(release)));
         return Optional.of(new WorkerNativeDatasetControl(catalog, dependencies, client, source, secrets,
-                Optional.ofNullable(realtimeEvents), external));
+                Optional.ofNullable(realtimeEvents), external, Optional.ofNullable(realtimeInitializer)));
     }
 
     /** Only the independent trusted release owner may install the qualified metadata registration role. */
@@ -165,10 +166,35 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
                 runningArtifact, proof, dependencies, client, authority);
     }
 
+    /** Only the separately verified same-version initializer release can install this private role. */
+    synchronized void installRealtimeEventInitialization(String runningArtifact,
+            org.pangrova.coordinator.metadata.WorkerRealtimeEventInitializer.Qualification proof) {
+        if (closed || realtimeInitializer != null) {
+            throw new IllegalStateException("Original realtime initialization cannot be replaced");
+        }
+        realtimeInitializer = new org.pangrova.coordinator.metadata.WorkerRealtimeEventInitializer(
+                runningArtifact, proof, dependencies, client);
+    }
+
     /** No trusted release is enrolled by ordinary Native metadata startup. */
     org.pangrova.protocol.v2.RuntimeCommand requireRealtimeEventProof(String workerId,
             org.pangrova.protocol.execution.identity.WorkerExecutionIdentity peer,
             org.pangrova.protocol.v2.RuntimeCommand command) throws com.google.protobuf.InvalidProtocolBufferException {
+        if (command.getCommandType() == org.pangrova.protocol.v2.RuntimeCommandType
+                .RUNTIME_COMMAND_TYPE_PREPARE_REALTIME_EVENT_INITIALIZATION
+                || command.getCommandType() == org.pangrova.protocol.v2.RuntimeCommandType
+                    .RUNTIME_COMMAND_TYPE_OBSERVE_REALTIME_EVENT_INITIALIZATION) {
+            org.pangrova.coordinator.metadata.WorkerRealtimeEventInitializer initializer;
+            synchronized (this) {
+                if (closed || realtimeInitializer == null) {
+                    throw new IllegalStateException("Original realtime initialization release has not been enrolled");
+                }
+                initializer = realtimeInitializer;
+            }
+            var proof = initializer.requirePeer(workerId, peer, command);
+            catalogAuthority(proof.source().deployment()).requireRealtimeInitializationProof(proof);
+            return command;
+        }
         org.pangrova.coordinator.metadata.WorkerRealtimeEventPublisher role;
         synchronized (this) {
             if (closed || realtimeEvents == null) {

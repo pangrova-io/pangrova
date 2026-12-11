@@ -90,6 +90,9 @@ public final class JdbcExternalLanceEvidence {
             throws IOException {
         Objects.requireNonNull(observer);
         requireDeadline(intent);
+        // Both independent complete body observations consume the same explicit total I/O grant.
+        long observationLimit = intent.byteBudget() / 2;
+        if (observationLimit == 0) throw new IllegalArgumentException("External observation exceeds its total budget");
         requireOriginalRoute(intent);
         var loader = JdbcExternalLanceEvidence.class.getClassLoader();
         ExternalLanceObservation observation;
@@ -98,16 +101,18 @@ public final class JdbcExternalLanceEvidence {
             if (!source.supportsExactVersionReads()) {
                 throw new IllegalStateException("External observation requires exact provider version reads");
             }
-            observation = observe(intent, source, observer);
+            observation = observe(intent, source, observer, observationLimit);
         }
         requireDeadline(intent);
         // Independent exact provider readback and original current deployment/registration CAS.
-        enroll(observation, intent.location(), intent.byteBudget(), true, () -> requireDeadline(intent));
+        long consumed = observation.objects().stream().mapToLong(Receipt::bytes).reduce(0L, Math::addExact);
+        long remaining = Math.subtractExact(intent.byteBudget(), consumed);
+        enroll(observation, intent.location(), remaining, true, () -> requireDeadline(intent));
         return observation.registration();
     }
 
     private ExternalLanceObservation observe(ObservationIntent intent, ObjectStoreAccessor source,
-            ManifestObserver observer) throws IOException {
+            ManifestObserver observer, long observationLimit) throws IOException {
         var location = intent.location();
         String modern = LanceExternalManifestCodec.manifestPath(intent.version(), true);
         String legacy = LanceExternalManifestCodec.manifestPath(intent.version(), false);
@@ -119,7 +124,7 @@ public final class JdbcExternalLanceEvidence {
         String manifestPath = modernReceipt.isPresent() ? modern : legacy;
         var manifest = modernReceipt.or(() -> legacyReceipt).orElseThrow();
         if (manifest.sizeBytes() <= 0 || manifest.sizeBytes() > LanceExternalManifestCodec.MAX_MANIFEST_BYTES
-                || manifest.sizeBytes() > intent.byteBudget()) {
+                || manifest.sizeBytes() > observationLimit) {
             throw new IllegalArgumentException("External selected manifest exceeds its original budget");
         }
         byte[] bytes;
@@ -135,7 +140,7 @@ public final class JdbcExternalLanceEvidence {
                 manifestPath, bytes);
 
         var receipts = new ArrayList<Receipt>(observed.requiredPaths().size());
-        long remaining = intent.byteBudget() - manifest.sizeBytes();
+        long remaining = observationLimit - manifest.sizeBytes();
         for (String path : observed.requiredPaths()) {
             requireDeadline(intent);
             if (path.equals(manifestPath)) {

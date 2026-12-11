@@ -25,6 +25,7 @@ enum OutputKind {
     ScalarIndex(uuid::Uuid),
     IvfFlatIndex(uuid::Uuid),
     InvertedIndex(uuid::Uuid),
+    RealtimeInitialization,
 }
 
 fn error(message: &'static str) -> object_store::Error {
@@ -107,6 +108,11 @@ impl GeneratedStageStore {
         Self::new(parent, limit, object_limit, OutputKind::InvertedIndex(index))
     }
 
+    pub(crate) fn new_realtime_initialization(parent: &FsPath, limit: u64)
+        -> std::result::Result<Arc<Self>, String> {
+        Self::new(parent, limit, 4, OutputKind::RealtimeInitialization)
+    }
+
     fn new(parent: &FsPath, limit: u64, object_limit: usize, kind: OutputKind) -> std::result::Result<Arc<Self>, String> {
         if !parent.is_absolute() || limit == 0 || object_limit == 0 || object_limit > MAX_STAGE_OBJECTS {
             return Err("Generated stage requires its admitted absolute spill directory and byte grant".into());
@@ -119,6 +125,7 @@ impl GeneratedStageStore {
             OutputKind::ScalarIndex(_) => "scalar-index",
             OutputKind::IvfFlatIndex(_) => "ivf-flat-index",
             OutputKind::InvertedIndex(_) => "inverted-index",
+            OutputKind::RealtimeInitialization => "realtime-event-init",
         };
         let directory = parent.join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
         let mut builder = std::fs::DirBuilder::new();
@@ -172,6 +179,21 @@ impl GeneratedStageStore {
                 .is_some_and(|name| !name.is_empty() && !name.contains('/') && name.ends_with(".lance")),
             // Pinned official Lance15 IVF_FLAT has exactly these two files.
             // Do not let a typed vector stage write arbitrary .idx objects.
+            OutputKind::RealtimeInitialization => {
+                use lance_table::io::commit::ManifestNamingScheme;
+                // Exactly the two official manifests and two SDK sidecars of
+                // an empty v1 -> v2 operation; no data or index members.
+                let naming = ManifestNamingScheme::V2;
+                if [1, 2].into_iter().any(|version| self.relative(
+                    &naming.manifest_path(&self.root, version)).is_ok_and(|path| path == relative)) {
+                    return true;
+                }
+                relative.strip_prefix("_transactions/").and_then(|name|
+                    name.strip_suffix(".txn")).and_then(|name| name.split_once('-'))
+                    .is_some_and(|(base, id)| matches!(base, "0" | "1")
+                        && uuid::Uuid::parse_str(id).is_ok_and(|value|
+                            !value.is_nil() && value.hyphenated().to_string() == id))
+            },
             OutputKind::IvfFlatIndex(index) => relative
                 .strip_prefix(&format!("_indices/{}/", index.hyphenated()))
                 .is_some_and(|name| matches!(name, "index.idx" | "auxiliary.idx")),
@@ -227,6 +249,17 @@ impl GeneratedStageStore {
     }
 
     /// Seal the separately allocated scalar stage only after every SDK owner joined.
+    pub(crate) fn seal_realtime_initialization(&self) -> Result<BTreeMap<Path, u64>> {
+        if self.kind != OutputKind::RealtimeInitialization || Arc::strong_count(&self.directory) != 1 {
+            return Err(error("Realtime initialization has unjoined local output owners"));
+        }
+        let inventory = self.seal()?;
+        if inventory.len() != 4 {
+            return Err(error("Realtime initialization differs from its four joined metadata objects"));
+        }
+        Ok(inventory)
+    }
+
     pub(crate) fn seal_scalar_index(&self, index: uuid::Uuid) -> Result<BTreeMap<Path, u64>> {
         if self.kind != OutputKind::ScalarIndex(index) || Arc::strong_count(&self.directory) != 1 {
             return Err(error("Scalar index has unjoined local output owners"));

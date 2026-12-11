@@ -29,6 +29,7 @@ import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.protocol.catalog.SourceSchemaMutationAuthority;
 import org.pangrova.protocol.catalog.SourceRowDeletionAuthority;
+import org.pangrova.protocol.catalog.SourceRealtimeEventInitializationAuthority;
 import org.pangrova.connector.api.metadata.SourceRowDeletionIntent;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.LanceScalarIndexProposal;
@@ -235,6 +236,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     private final Optional<ManagedSourceMutationStorage> mutationStorage;
     private final Optional<OrdinaryPublicationStorage> ordinaryStorage;
     private final Optional<WorkerRealtimeEventPublisher> realtimeEvents;
+    private final Optional<WorkerRealtimeEventInitializer> realtimeInitializer;
     private final Optional<OfficialIndexWorkerQualification> officialIndexQualification;
     private final Optional<ExternalSourceRegistrationService> externalRegistration;
 
@@ -316,6 +318,18 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 realtimeEvents, officialIndexQualification, Optional.empty());
     }
 
+    /** Distinct externally qualified roles use the same existing Native host and storage providers. */
+    public WorkerNativeDatasetControl(CatalogDescriptor catalog, Dependencies dependencies,
+            NativeDatasetControlClient client, ManagedSourceCatalog sourceCatalog,
+            org.pangrova.security.api.secret.SecretResolver secrets,
+            Optional<WorkerRealtimeEventPublisher> realtimeEvents,
+            Optional<ExternalSourceRegistrationService> externalRegistration,
+            Optional<WorkerRealtimeEventInitializer> realtimeInitializer) {
+        this(catalog, dependencies, client, sourceCatalog, Optional.of(new ManagedSourceMutationStorage(secrets)),
+                Optional.of(new OrdinaryPublicationStorage(secrets)), realtimeEvents, Optional.empty(),
+                externalRegistration, realtimeInitializer);
+    }
+
     private WorkerNativeDatasetControl(CatalogDescriptor catalog, Dependencies dependencies,
             NativeDatasetControlClient client, ManagedSourceCatalog sourceCatalog,
             Optional<ManagedSourceMutationStorage> mutationStorage,
@@ -323,6 +337,19 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             Optional<WorkerRealtimeEventPublisher> realtimeEvents,
             Optional<OfficialIndexWorkerQualification> officialIndexQualification,
             Optional<ExternalSourceRegistrationService> externalRegistration) {
+        this(catalog, dependencies, client, sourceCatalog, mutationStorage, ordinaryStorage,
+                realtimeEvents, officialIndexQualification, externalRegistration, Optional.empty());
+    }
+
+    private WorkerNativeDatasetControl(CatalogDescriptor catalog, Dependencies dependencies,
+            NativeDatasetControlClient client, ManagedSourceCatalog sourceCatalog,
+            Optional<ManagedSourceMutationStorage> mutationStorage,
+            Optional<OrdinaryPublicationStorage> ordinaryStorage,
+            Optional<WorkerRealtimeEventPublisher> realtimeEvents,
+            Optional<OfficialIndexWorkerQualification> officialIndexQualification,
+            Optional<ExternalSourceRegistrationService> externalRegistration,
+            Optional<WorkerRealtimeEventInitializer> realtimeInitializer) {
+        this.realtimeInitializer = Objects.requireNonNull(realtimeInitializer);
         this.externalRegistration = Objects.requireNonNull(externalRegistration);
         this.officialIndexQualification = Objects.requireNonNull(officialIndexQualification);
         this.realtimeEvents = Objects.requireNonNull(realtimeEvents);
@@ -382,6 +409,64 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 .filter(worker -> worker.healthState() == HealthState.ACTIVE && workerId.equals(worker.workerId())
                         && identity.equals(worker.workerExecutionIdentity())).findFirst()
                 .orElseThrow(NativeDatasetWorkerUnavailableException::new);
+    }
+
+    @Override public boolean supportsRealtimeEventTableCreate() {
+        if (realtimeInitializer.filter(WorkerRealtimeEventInitializer::qualified).isEmpty()
+                || mutationStorage.isEmpty() || readReceiptAuthority.isEmpty()
+                || !(sourceCatalog instanceof SourceRealtimeEventInitializationAuthority)) {
+            return false;
+        }
+        try {
+            org.pangrova.protocol.catalog.CatalogStorageRoutingContract.requireS3Routing(catalog.properties());
+            return true;
+        } catch (IllegalArgumentException unavailableProvider) {
+            // Original OSS V4 event initialization is a separate still-unqualified provider cohort.
+            return false;
+        }
+    }
+
+    @Override public SourceSnapshot initializeRealtimeEventTable(ConnectorSession session,
+            org.pangrova.connector.api.metadata.SourceRealtimeEventInitializationIntent intent,
+            byte[] originalAuthorizationScope) {
+        if (!supportsRealtimeEventTableCreate()) {
+            throw new UnsupportedOperationException("Original realtime initialization release is not qualified");
+        }
+        var query = session.getQueryAuthority().orElseThrow();
+        try (var ignored = query.enterOperation()) {
+            if (!query.queryId().equals(intent.executionId())
+                    || !security(session).getTenantId().equals(intent.base().table().key().tenant())) {
+                throw new IllegalArgumentException(
+                        "Realtime initialization differs from its original admitted execution");
+            }
+            var authority = (SourceRealtimeEventInitializationAuthority) sourceCatalog;
+            var initializer = realtimeInitializer.orElseThrow();
+            var storage = mutationStorage.orElseThrow();
+            return storage.execute(catalog, intent.base().reference(), (accessor, location) ->
+                    initializer.complete(intent, catalogBinding(), security(session), originalAuthorizationScope,
+                            authority, readReceiptAuthority.orElseThrow(), accessor, location,
+                            WorkerNativeDatasetControl::newMutationIdentity,
+                            () -> mutationLease(query, intent.executionId())));
+        } catch (java.io.IOException failure) {
+            throw new NativeDatasetControlRpcException("Original realtime initialization remains unconfirmed", failure);
+        }
+    }
+
+    @Override public void verifyRealtimeEventTable(ConnectorSession session, AcceptedSourceSnapshot reference,
+            byte[] originalAuthorizationScope) {
+        if (!supportsRealtimeEventTableCreate()) {
+            throw new UnsupportedOperationException("Original realtime initialization release is not qualified");
+        }
+        var query = session.getQueryAuthority().orElseThrow();
+        try (var ignored = query.enterOperation()) {
+            var principal = security(session);
+            if (!principal.getTenantId().equals(reference.tenant())) {
+                throw new IllegalArgumentException("Realtime verification differs from its original tenant");
+            }
+            var authority = (SourceRealtimeEventInitializationAuthority) sourceCatalog;
+            authority.requireAcceptedRealtimeInitialization(reference, query.queryId(), principal.getPrincipal(),
+                    originalAuthorizationScope);
+        }
     }
 
     @Override

@@ -227,6 +227,9 @@ mod schema_mutation_observe;
 #[cfg(feature = "official-candidate")]
 #[path = "modern/row_deletion_observe.rs"]
 mod row_deletion_observe;
+#[cfg(feature = "official-candidate")]
+#[path = "modern/realtime_event_initialization.rs"]
+pub(crate) mod realtime_event_initialization;
 
 #[cfg(feature = "managed-dataset-abi")]
 #[path = "modern/index_query.rs"]
