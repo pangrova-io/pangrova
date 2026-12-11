@@ -43,7 +43,7 @@ final class PaimonFixedPrimaryKeyCompaction {
         return table.bucketMode() == BucketMode.HASH_FIXED && options.bucket() > 0
                 && table.partitionKeys().isEmpty() && !table.primaryKeys().isEmpty()
                 && options.mergeEngine() == CoreOptions.MergeEngine.DEDUPLICATE
-                && options.sequenceField().isEmpty() && !options.ignoreDelete()
+                && options.sequenceField().isEmpty() && !options.snapshotSequenceOrdering() && !options.ignoreDelete()
                 && "parquet".equals(table.options().getOrDefault("file.format", "parquet"))
                 && PaimonManifestClosure.ordinaryCompaction(options)
                 && PaimonManifestClosure.ordinaryStorage(options)

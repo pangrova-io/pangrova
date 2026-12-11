@@ -342,6 +342,53 @@ class PaimonSharedObjectFileIOTest {
         }
     }
 
+    @Test
+    void sameWorkerReadGrantChargesIndependentVerificationAndEveryReopenedRange() throws Exception {
+        for (var provider : List.of(StorageType.S3, StorageType.OSS)) {
+            var owner = new Owner(provider, false);
+            String rootUri = path(owner, "events").toString();
+            var profile = location(owner).profile();
+            var location = ObjectLocation.forRoot(profile.name(), provider, rootUri, profile.endpoint(),
+                    profile.region(), profile.credentials(), profile.options());
+            String schema = "1".repeat(64);
+            var head = new PaimonSnapshotCommitPolicy.Head(java.util.UUID.randomUUID(), "main", rootUri,
+                    location.revisionScopeSha256(), java.util.UUID.randomUUID(), 0);
+            var root = new org.pangrova.protocol.catalog.PaimonRetainedPublication.Root(
+                    new org.pangrova.connector.api.metadata.SourceCatalogDeployment("lake", "installed", 1),
+                    "tenant", head.tableId(), "main", "db", "events", head.scope(), 0, schema);
+            var plan = new org.pangrova.protocol.catalog.PaimonStagedObject.Plan(root, head.revision(), 0, schema);
+            var parent = PaimonOriginalAppendParent.from(head, root, schema, Optional.empty());
+            var meter = new PaimonStageReadBudget(16);
+            var ledger = new StageJournal();
+            var writer = new PaimonReservedObjectWriter(plan, ledger, owner.store, location, meter, () -> {});
+            byte[] bytes = {1, 2, 3, 4};
+            var slot = writer.reserve(rootUri + "/manifest/original", bytes.length,
+                    org.pangrova.common.crypto.Sha256Digests.sha256Hex(bytes));
+            writer.submit(slot, new ByteArrayInputStream(bytes));
+            var receipt = writer.verify(slot);
+            assertThat(meter.charged()).isEqualTo(4);
+            try (var staged = PaimonSharedObjectFileIO.staging(plan, parent, Optional.empty(), ledger, location,
+                    new Owner(provider, owner.store), staging, 1024, 1024, meter, () -> {})) {
+                var exact = new org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt(
+                        slot.uri(), ledger.observed(slot), receipt.sha256());
+                staged.admitVerified(slot, exact);
+                assertThat(meter.charged()).isEqualTo(8);
+                try (var input = staged.newInputStream(new Path(slot.uri()))) {
+                    assertThat(input.read()).isEqualTo(1);
+                    assertThat(meter.charged()).isEqualTo(12);
+                    input.seek(0);
+                    assertThat(input.read()).isEqualTo(1);
+                    assertThat(meter.charged()).isEqualTo(16);
+                    input.seek(0);
+                    int ranges = owner.store.ranges.size();
+                    assertThatThrownBy(input::read).hasMessageContaining("cumulative read grant exceeded");
+                    assertThat(meter.charged()).isEqualTo(16);
+                    assertThat(owner.store.ranges).hasSize(ranges);
+                }
+            }
+        }
+    }
+
     private static void verifyStagedSdkFiles(org.apache.paimon.table.FileStoreTable table,
             org.apache.paimon.fs.local.LocalFileIO local, StorageType provider) throws Exception {
         var owner = new Owner(provider, false);

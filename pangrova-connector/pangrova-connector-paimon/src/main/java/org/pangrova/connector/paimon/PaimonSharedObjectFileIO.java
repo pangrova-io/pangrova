@@ -38,6 +38,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.LongConsumer;
 
 /**
  * Provider-neutral Paimon metadata discovery and immutable generation IO. Uses the existing
@@ -69,6 +70,8 @@ final class PaimonSharedObjectFileIO implements FileIO {
     private final transient PaimonRetainedObjects retained;
     private final transient PaimonCatalogSnapshotFile historical;
     private final transient PaimonWriteStage stage;
+    private final transient LongConsumer reserveRead;
+    private final transient Runnable readCheckpoint;
 
     private int active;
     private int activeReads;
@@ -100,12 +103,18 @@ final class PaimonSharedObjectFileIO implements FileIO {
     static PaimonSharedObjectFileIO published(String warehouse, ObjectLocation location,
             ObjectStoreAccessorProvider owner, PaimonRetainedObjects inventory, PaimonOriginalAppendParent parent)
             throws IOException {
+        return published(warehouse, location, owner, inventory, parent, ignored -> {}, () -> {});
+    }
+
+    static PaimonSharedObjectFileIO published(String warehouse, ObjectLocation location,
+            ObjectStoreAccessorProvider owner, PaimonRetainedObjects inventory, PaimonOriginalAppendParent parent,
+            LongConsumer reserveRead, Runnable readCheckpoint) throws IOException {
         // The constructor enforces the same warehouse and deployment constraints as all shared SDK reads.
         var clean = StorageObjectScope.canonical(URI.create(warehouse).getScheme(), warehouse)
                 .toString().replaceAll("/+$", "");
         var file = parent.history(inventory, location, clean);
         return new PaimonSharedObjectFileIO(clean, location, owner, null, 0, inventory, file, null,
-                PaimonFileIoMode.RETAINED);
+                PaimonFileIoMode.RETAINED, reserveRead, readCheckpoint);
     }
 
     /** Exclusive private SDK staging view: no provider listing, current-key lookup, mutable snapshot file or rename. */
@@ -113,6 +122,15 @@ final class PaimonSharedObjectFileIO implements FileIO {
             PaimonOriginalAppendParent parent, java.util.Optional<PaimonRetainedObjects> previous,
             PaimonObjectReservationAuthority ledger, ObjectLocation location, ObjectStoreAccessorProvider owner,
             java.nio.file.Path drafts, long fileLimit, long spoolLimit) throws IOException {
+        return staging(plan, parent, previous, ledger, location, owner, drafts, fileLimit, spoolLimit,
+                ignored -> {}, () -> {});
+    }
+
+    static PaimonSharedObjectFileIO staging(PaimonStagedObject.Plan plan,
+            PaimonOriginalAppendParent parent, java.util.Optional<PaimonRetainedObjects> previous,
+            PaimonObjectReservationAuthority ledger, ObjectLocation location, ObjectStoreAccessorProvider owner,
+            java.nio.file.Path drafts, long fileLimit, long spoolLimit, LongConsumer reserveRead,
+            Runnable readCheckpoint) throws IOException {
         String tableRoot = plan.root().scope().tableRoot();
         boolean hasParent = parent.requirePlan(plan);
         if (previous.isPresent() != hasParent) {
@@ -121,7 +139,7 @@ final class PaimonSharedObjectFileIO implements FileIO {
         PaimonCatalogSnapshotFile file = hasParent ? parent.history(previous.orElseThrow(), location, tableRoot) : null;
         var config = new StageConfiguration(plan, ledger, previous, spoolLimit);
         return new PaimonSharedObjectFileIO(tableRoot, location, owner, drafts, fileLimit,
-                null, file, config, PaimonFileIoMode.STAGED);
+                null, file, config, PaimonFileIoMode.STAGED, reserveRead, readCheckpoint);
     }
 
     void admitVerified(PaimonStagedObject slot, CatalogObjectMembership.ExactReceipt original) throws IOException {
@@ -149,6 +167,16 @@ final class PaimonSharedObjectFileIO implements FileIO {
     private PaimonSharedObjectFileIO(String warehouse, ObjectLocation location, ObjectStoreAccessorProvider owner,
             java.nio.file.Path stagingDirectory, long metadataLimit, PaimonRetainedObjects retained,
             PaimonCatalogSnapshotFile historical, StageConfiguration config, PaimonFileIoMode mode) {
+        this(warehouse, location, owner, stagingDirectory, metadataLimit, retained, historical, config, mode,
+                ignored -> {}, () -> {});
+    }
+
+    private PaimonSharedObjectFileIO(String warehouse, ObjectLocation location, ObjectStoreAccessorProvider owner,
+            java.nio.file.Path stagingDirectory, long metadataLimit, PaimonRetainedObjects retained,
+            PaimonCatalogSnapshotFile historical, StageConfiguration config, PaimonFileIoMode mode,
+            LongConsumer reserveRead, Runnable readCheckpoint) {
+        this.reserveRead = Objects.requireNonNull(reserveRead);
+        this.readCheckpoint = Objects.requireNonNull(readCheckpoint);
         this.mode = mode;
         this.location = Objects.requireNonNull(location);
         this.owner = Objects.requireNonNull(owner);
@@ -175,7 +203,8 @@ final class PaimonSharedObjectFileIO implements FileIO {
             throw new IllegalArgumentException("Paimon metadata accessor differs from its owned provider");
         }
         this.stage = config == null ? null : new PaimonWriteStage(config.plan(),
-                new PaimonReservedObjectWriter(config.plan(), config.ledger(), accessor, location),
+                new PaimonReservedObjectWriter(config.plan(), config.ledger(), accessor, location,
+                        reserveRead, readCheckpoint),
                 config.admitted(), config.spoolLimit());
     }
 
@@ -592,6 +621,12 @@ final class PaimonSharedObjectFileIO implements FileIO {
             if (position == admitted.sizeBytes()) return -1;
             if (window == null) {
                 int size = (int) Math.min(READ_WINDOW_BYTES, admitted.sizeBytes() - position);
+                readCheckpoint.run();
+                try {
+                    reserveRead.accept(size);
+                } catch (java.io.UncheckedIOException failure) {
+                    throw failure.getCause();
+                }
                 window = ExactObjectRangeWindow.open(accessor, location, admitted, position, size);
             }
             int count = window.read(buffer, offset, length);

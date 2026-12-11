@@ -140,7 +140,10 @@ public final class PaimonWorkerCompactionResources implements CompactionWorkerRe
                 PaimonManifestClosure.Budget.MAX_OBJECTS, budget.maxInputBytesPerGroup(),
                 PaimonManifestClosure.Budget.MAX_OBJECTS, budget.maxOutputBytesPerGroup());
         var task = host.forTask(request.getResourceGrant().getSpillBytes(), budget.maxOutputBytesPerGroup());
-        return new StageLease(reservation, location, physical, work, task, schemaBudget);
+        var grant = request.getResourceGrant();
+        long rowBound = Math.min(grant.getJvmHeapBytes(), attempt.group().workingSetBytes());
+        return new StageLease(reservation, location, physical, work, task, schemaBudget,
+                new PaimonStageReadBudget(grant.getObjectStoreReadBytes()), rowBound);
     }
 
     /** Effective limits never exceed either the SDK's existing bounds or this original task's grant. */
@@ -177,12 +180,16 @@ public final class PaimonWorkerCompactionResources implements CompactionWorkerRe
         private final CompactionStageCodec.Work work;
         private final DraftBudget task;
         private final PaimonManifestClosure.Budget schemaBudget;
+        private final PaimonStageReadBudget reads;
+        private final long rowBound;
         private final PaimonRetainedCompactionPlanning.Opening opening = new PaimonRetainedCompactionPlanning.Opening();
         private Path local;
 
         StageLease(PaimonCompactionAuthority.StageReservations reservation, ObjectLocation location,
                 PaimonCompactionGroupBudget physical, CompactionStageCodec.Work work, DraftBudget task,
-                PaimonManifestClosure.Budget schemaBudget) {
+                PaimonManifestClosure.Budget schemaBudget, PaimonStageReadBudget reads, long rowBound) {
+            this.reads = reads;
+            this.rowBound = rowBound;
             this.task = task;
             this.schemaBudget = schemaBudget;
             this.reservation = reservation;
@@ -208,7 +215,7 @@ public final class PaimonWorkerCompactionResources implements CompactionWorkerRe
                 // partial opening or close failure cannot lose the original owner.
                 var session = opening.open(reservation, location,
                         () -> providers.apply(location.profile()), physical,
-                        schemaBudget, active);
+                        schemaBudget, reads, rowBound, active);
                 var cursor = PaimonCompactionMaintenance.issuedCursor(attempt.plan(), work.pageOrdinal());
                 var page = session.nextPage(cursor, active);
                 local = Files.createTempDirectory(drafts, "compact-");

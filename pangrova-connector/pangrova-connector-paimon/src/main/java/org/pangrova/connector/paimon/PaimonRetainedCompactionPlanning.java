@@ -29,6 +29,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CancellationException;
 import java.util.function.Supplier;
+import java.util.function.LongConsumer;
 
 /**
  * Reopens the durable original maintenance owner through the official SDK on the same
@@ -44,6 +45,8 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
     private final ObjectLocation location;
     private final Supplier<ObjectStoreAccessorProvider> stores;
     private final TableSchema schema;
+    private final PaimonStageReadBudget workerReads;
+    private final long rowBound;
     private boolean closed;
     private volatile PhysicalStage physicalStage;
     private volatile boolean cancellationRequested;
@@ -51,7 +54,8 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
     private PaimonRetainedCompactionPlanning(PaimonCompactionAuthority.OriginalSource source,
             PaimonCompactionAuthority.Recorded recorded, PaimonCatalogAppendSession.AcceptedInput input,
             PaimonCompactionMaintenance maintenance, ObjectLocation location,
-            Supplier<ObjectStoreAccessorProvider> stores, TableSchema schema) {
+            Supplier<ObjectStoreAccessorProvider> stores, TableSchema schema, PaimonStageReadBudget workerReads,
+            long rowBound) {
         this.source = source;
         this.recorded = recorded;
         this.input = input;
@@ -59,6 +63,8 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
         this.location = location;
         this.stores = stores;
         this.schema = schema;
+        this.workerReads = workerReads;
+        this.rowBound = rowBound;
     }
 
     static PaimonRetainedCompactionPlanning open(PaimonCompactionAuthority authority,
@@ -122,6 +128,13 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
                 ObjectLocation location, Supplier<ObjectStoreAccessorProvider> stores,
                 PaimonCompactionGroupBudget groupBudget, PaimonManifestClosure.Budget schemaBudget,
                 Runnable checkpoint) throws IOException {
+            return open(source, location, stores, groupBudget, schemaBudget, null, 0, checkpoint);
+        }
+
+        PaimonRetainedCompactionPlanning open(PaimonCompactionAuthority.OriginalSource source,
+                ObjectLocation location, Supplier<ObjectStoreAccessorProvider> stores,
+                PaimonCompactionGroupBudget groupBudget, PaimonManifestClosure.Budget schemaBudget,
+                PaimonStageReadBudget workerReads, long rowBound, Runnable checkpoint) throws IOException {
             var recorded = source.recorded();
             if (begun) throw new IllegalStateException("Original Paimon opening already started");
             begun = true;
@@ -134,7 +147,7 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
                     originalMembers(source), location, () -> {
                         provider = Objects.requireNonNull(stores.get());
                         return provider;
-                    }, checkpoint);
+                    }, workerReads == null ? ignored -> {} : workerReads, checkpoint);
             provider = null; // The created FileIO owns the provider now.
             var snapshot = input.loader().load().orElseThrow();
             var bound = PaimonRetainedSchema.open(input.head(), publication.root().schemaFingerprint(),
@@ -143,8 +156,12 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
                     bound.schema(), PaimonCatalogAppendSession.environment(input.loader(), null));
             source.requireActive();
             checkpoint.run();
+            var maintenance = PaimonFixedPrimaryKeyCompaction.supports(table)
+                    ? PaimonCompactionMaintenance.fixedPrimaryKey(() -> table, groupBudget, () -> {
+                        throw new UnsupportedOperationException("Retained planning has no Worker spool authority");
+                    }, admission) : new PaimonCompactionMaintenance(table, groupBudget, admission);
             session = new PaimonRetainedCompactionPlanning(source, recorded, input,
-                    new PaimonCompactionMaintenance(table, groupBudget, admission), location, stores, bound.schema());
+                    maintenance, location, stores, bound.schema(), workerReads, rowBound);
             input = null; // The session owns the complete accepted input.
             if (cancellationRequested) session.requestCancellation();
             return session;
@@ -234,10 +251,10 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
         // the Worker lease. Do not close its FileIO before the writer has joined.
         physicalStage = new PhysicalStage(Objects.requireNonNull(stores.get()));
         try {
-            var io = physicalStage.open(stagedPlan, prior, reservations, drafts, fileBytes, spoolBytes);
+            var io = physicalStage.open(stagedPlan, prior, reservations, drafts, fileBytes, spoolBytes, active);
             var table = FileStoreTableFactory.create(io, new Path(publication.root().scope().tableRoot()), schema,
                     PaimonCatalogAppendSession.environment(input.loader(), null));
-            physicalStage.sdk = maintenance.openRetainedStage(table, attempt, spill, active);
+            physicalStage.sdk = openSdkStage(table, attempt, spill, active);
             if (cancellationRequested) physicalStage.requestCancellation();
             var executed = physicalStage.sdk.execute(active);
             physicalStage.closeSdk();
@@ -264,6 +281,15 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
                 publication.root().scope(), result.outputs()));
         requireActive(active);
         return result;
+    }
+
+    private PaimonAppendCompactionStage openSdkStage(FileStoreTable table, CompactionStage.Attempt attempt,
+            java.nio.file.Path spill, Runnable active) throws IOException {
+        if (!maintenance.fixedPrimaryKey()) return maintenance.openRetainedStage(table, attempt, spill, active);
+        if (workerReads == null || rowBound <= 0) {
+            throw new IOException("Fixed primary-key stage requires the original cumulative Worker grant");
+        }
+        return maintenance.openFixedKeyStage(table, attempt, spill, rowBound, active);
     }
 
     /**
@@ -298,9 +324,10 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
 
         PaimonSharedObjectFileIO open(PaimonStagedObject.Plan plan, PaimonRetainedObjects prior,
                 PaimonCompactionAuthority.StageReservations reservations, java.nio.file.Path drafts,
-                long fileBytes, long spoolBytes) throws IOException {
+                long fileBytes, long spoolBytes, Runnable active) throws IOException {
+            LongConsumer charge = workerReads == null ? ignored -> {} : workerReads;
             io = PaimonSharedObjectFileIO.staging(plan, input.loader(), Optional.of(prior), reservations,
-                    location, provider, drafts, fileBytes, spoolBytes);
+                    location, provider, drafts, fileBytes, spoolBytes, charge, active);
             provider = null; // FileIO now owns the original provider.
             return io;
         }

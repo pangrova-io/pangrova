@@ -10,6 +10,7 @@ import java.nio.ByteBuffer;
 import java.nio.channels.SeekableByteChannel;
 import java.util.HexFormat;
 import java.util.Objects;
+import java.util.function.LongConsumer;
 
 /**
  * Provider-neutral physical transfer of an already allocated, never-reused object reservation.
@@ -107,10 +108,17 @@ public final class ReservedObjectTransfer {
      */
     public static Verified verifyOriginal(ObjectStoreAccessor accessor, ObjectLocation location,
             String relativePath, Intent intent, ExactObjectRevision original, Runnable checkpoint) throws IOException {
+        return verifyOriginal(accessor, location, relativePath, intent, original, ignored -> {}, checkpoint);
+    }
+
+    /** Original readback with the caller's already owned cumulative physical range budget. */
+    public static Verified verifyOriginal(ObjectStoreAccessor accessor, ObjectLocation location,
+            String relativePath, Intent intent, ExactObjectRevision original, LongConsumer reserveRead,
+            Runnable checkpoint) throws IOException {
         requireLocalTarget(accessor, location, relativePath, intent.target());
         requireOriginal(intent.target(), original);
         String observed = ExactObjectRangeTransfer.digestReservedRevision(accessor, location, original, relativePath,
-                intent.target().sizeBytes(), checkpoint);
+                ExactObjectRangeTransfer.MAX_RANGE_BYTES, reserveRead, checkpoint);
         if (!Sha256Digests.equalSha256(intent.sha256(), observed)) {
             throw new IOException("Reserved object bytes differ from the original expected content");
         }

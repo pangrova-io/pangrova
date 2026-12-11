@@ -38,6 +38,7 @@ import java.util.Objects;
 import java.util.Iterator;
 import java.util.Optional;
 import java.util.function.Consumer;
+import java.util.function.LongConsumer;
 import java.util.function.Supplier;
 import org.pangrova.connector.paimon.enums.IssuedMode;
 
@@ -311,14 +312,27 @@ public final class PaimonCatalogAppendSession {
             Iterator<CatalogObjectMembership.Receipt> originalOrdinals,
             ObjectLocation location, Supplier<ObjectStoreAccessorProvider> stores, Runnable checkpoint)
             throws IOException {
+        return openOriginalCompact(accepted, originalOrdinals, location, stores, ignored -> {}, checkpoint);
+    }
+
+    static AcceptedInput openOriginalCompact(PaimonAcceptedRequest accepted,
+            Iterator<CatalogObjectMembership.Receipt> originalOrdinals,
+            ObjectLocation location, Supplier<ObjectStoreAccessorProvider> stores, LongConsumer reserveRead,
+            Runnable checkpoint) throws IOException {
         var proof = accepted.accepted();
-        return openAccepted(accepted, location, stores, checkpoint,
+        return openAccepted(accepted, location, stores, reserveRead, checkpoint,
                 () -> PaimonRetainedObjects.captureOrdered(proof.root().scope(), proof.memberCount(),
                         proof.membershipSha256(), location, checkpointed(originalOrdinals, checkpoint)));
     }
 
     private static AcceptedInput openAccepted(PaimonAcceptedRequest accepted, ObjectLocation location,
             Supplier<ObjectStoreAccessorProvider> stores, Runnable checkpoint,
+            Supplier<PaimonRetainedObjects> capture) throws IOException {
+        return openAccepted(accepted, location, stores, ignored -> {}, checkpoint, capture);
+    }
+
+    private static AcceptedInput openAccepted(PaimonAcceptedRequest accepted, ObjectLocation location,
+            Supplier<ObjectStoreAccessorProvider> stores, LongConsumer reserveRead, Runnable checkpoint,
             Supplier<PaimonRetainedObjects> capture) throws IOException {
         checkpoint.run();
         var proof = accepted.accepted();
@@ -329,7 +343,7 @@ public final class PaimonCatalogAppendSession {
         var inventory = capture.get();
         checkpoint.run();
         var io = owned(stores, owner -> PaimonSharedObjectFileIO.published(root.scope().tableRoot(), location,
-                owner, inventory, loader));
+                owner, inventory, loader, reserveRead, checkpoint));
         return new AcceptedInput(head, loader, io);
     }
 

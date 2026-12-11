@@ -12,6 +12,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
 import java.util.Objects;
+import java.util.function.LongConsumer;
 
 /** Private writer for the actual SDK-generated names. All durable actions are bound to one original execution. */
 final class PaimonReservedObjectWriter {
@@ -20,10 +21,19 @@ final class PaimonReservedObjectWriter {
     private final ObjectStoreAccessor storage;
     private final ObjectLocation location;
     private final String tableRoot;
+    private final LongConsumer reserveRead;
+    private final Runnable checkpoint;
 
     PaimonReservedObjectWriter(PaimonStagedObject.Plan plan, PaimonObjectReservationAuthority ledger,
             ObjectStoreAccessor storage,
             ObjectLocation location) {
+        this(plan, ledger, storage, location, ignored -> {}, () -> {});
+    }
+
+    PaimonReservedObjectWriter(PaimonStagedObject.Plan plan, PaimonObjectReservationAuthority ledger,
+            ObjectStoreAccessor storage, ObjectLocation location, LongConsumer reserveRead, Runnable checkpoint) {
+        this.reserveRead = Objects.requireNonNull(reserveRead);
+        this.checkpoint = Objects.requireNonNull(checkpoint);
         this.plan = Objects.requireNonNull(plan);
         this.ledger = Objects.requireNonNull(ledger);
         this.storage = Objects.requireNonNull(storage);
@@ -67,7 +77,7 @@ final class PaimonReservedObjectWriter {
         slot.requireRevision(version);
         var observed = ReservedObjectTransfer.verifyOriginal(storage, location, relative,
                 new ReservedObjectTransfer.Intent(location.exactTarget(relative, slot.bytes()), slot.sha256()),
-                version, () -> {});
+                version, reserveRead, checkpoint);
         var expected = slot.verified(version, observed.sha256());
         var confirmed = ledger.confirm(slot, version, observed.sha256());
         if (!expected.equals(confirmed)) throw new IllegalStateException("Paimon ledger changed verified receipt");
