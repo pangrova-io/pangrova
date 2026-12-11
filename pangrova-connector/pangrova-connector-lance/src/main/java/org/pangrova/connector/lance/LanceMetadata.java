@@ -536,6 +536,20 @@ public final class LanceMetadata implements ConnectorMetadata,
         }
     }
 
+    /** Resume the already selected immutable row deletion of this same protected execution only. */
+    Optional<SourceSnapshot> resumeQualifiedRowDeletion(ConnectorSession session, ConnectorTableHandle table,
+            byte[] originalAuthorizationScope) {
+        var selected = requireTable(session, table);
+        requireOrdinaryTable(selected);
+        var owner = session.getQueryAuthority().orElseThrow();
+        try (var ignored = owner.enterOperation()) {
+            var accepted = store.get().loadSnapshot(selected);
+            return nativeControl().resumeRowDeletion(session,
+                    new SourceSnapshot(LanceCatalogStore.state(accepted.table()), accepted.reference()),
+                    originalAuthorizationScope);
+        }
+    }
+
     /** The first private official BTree operation; no public SQL capability is opened by this method. */
     SourceSnapshot publishQualifiedScalarIndex(ConnectorSession session, ConnectorTableHandle table,
             int stableFieldId, String field, String index,

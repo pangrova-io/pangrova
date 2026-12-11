@@ -2165,6 +2165,36 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                         identity.admissionDomainId(), identity.incarnationId()));
     }
 
+    @Override
+    public Optional<SourceSnapshot> resumeRowDeletion(ConnectorSession session, SourceSnapshot originalBase,
+            byte[] originalAuthorizationScope) {
+        var query = session.getQueryAuthority().orElseThrow();
+        try (var ignored = query.enterOperation()) {
+            var principal = security(session);
+            if (!principal.getTenantId().equals(originalBase.table().key().tenant())) {
+                throw new IllegalArgumentException("Row recovery differs from its admitted execution");
+            }
+            var authority = rowMutationAuthority.orElseThrow();
+            var recovered = authority.reopenRowDeletionIntent(query.queryId(), originalBase,
+                    principal.getPrincipal(), originalAuthorizationScope);
+            if (recovered.isEmpty()) return Optional.empty();
+            var intent = recovered.orElseThrow();
+            var original = authority.reopenRowDeletion(intent).orElseThrow();
+            if (original.firstDispatch() || !principal.equals(original.request().getSecurity())) {
+                throw new IllegalStateException("Row recovery lacks the original durable request");
+            }
+            if (original.joined().isEmpty()) {
+                throw new IllegalStateException("Original row preparation outcome is unknown; no redispatch");
+            }
+            var dispatcher = new RowMutationDispatcher(authority, readReceiptAuthority.orElseThrow(), client);
+            return Optional.of(mutationStorage.orElseThrow().execute(catalog, originalBase.reference(),
+                    (accessor, location) -> dispatcher.complete(intent, original, accessor, location,
+                            () -> mutationLease(query, intent.executionId()), this::independentObservationEndpoint)));
+        } catch (java.io.IOException failure) {
+            throw new NativeDatasetControlRpcException("Row mutation recovery is unconfirmed", failure);
+        }
+    }
+
     /** Private hosted row publication; no connector or public SQL admission is registered here. */
     SourceSnapshot publishPrivateRowDeletion(ConnectorSession session, SourceRowDeletionIntent deletion,
             byte[] originalAuthorizationScope) {

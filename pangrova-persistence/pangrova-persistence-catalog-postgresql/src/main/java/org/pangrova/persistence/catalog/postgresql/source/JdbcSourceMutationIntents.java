@@ -228,6 +228,40 @@ final class JdbcSourceMutationIntents {
         return Optional.of(result);
     }
 
+    /** Recover the original ordered stable IDs and target, not a fresh row selection. */
+    static Optional<SourceRowDeletionIntent> reopenRows(Connection connection, String executionId,
+            SourceSnapshot base, ExecutionAnchor owner) throws SQLException {
+        var table = base.table();
+        SourceRowDeletionIntent result;
+        try (var statement = connection.prepareStatement("SELECT target_version,target_revision,target_schema_sha256,"
+                + "target_payload,target_row_count,selected_row_ids FROM managed_source_mutation_intents WHERE "
+                + BASE_MATCH + " AND operation='DELETE_ROWS' FOR SHARE")) {
+            bindBase(statement, executionId, base);
+            try (var row = statement.executeQuery()) {
+                if (!row.next()) {
+                    return Optional.empty();
+                }
+                var selected = row.getArray("selected_row_ids");
+                long targetRows = row.getLong("target_row_count");
+                if (row.wasNull() || selected == null) {
+                    throw new IllegalStateException("Original row deletion intent has no persisted selection");
+                }
+                List<Long> stableIds;
+                try {
+                    stableIds = List.of((Long[]) selected.getArray());
+                } finally {
+                    selected.free();
+                }
+                var target = new SourceTableState(table.key(), table.tableId(), table.datasetUri(), table.generation(),
+                        row.getLong("target_revision"), row.getLong("target_version"), targetRows,
+                        row.getBytes("target_schema_sha256"), row.getBytes("target_payload"));
+                result = new SourceRowDeletionIntent(executionId, base, target, stableIds);
+            }
+        }
+        requireRecorded(connection, result, owner);
+        return Optional.of(result);
+    }
+
     private static void record(Connection connection, Intent intent, ExecutionAnchor owner) throws SQLException {
         try (var statement = connection.prepareStatement("INSERT INTO managed_source_mutation_intents ("
                 + INSERT_COLUMNS + ") VALUES (" + VALUES + ") ON CONFLICT(execution_id) DO NOTHING")) {

@@ -1277,6 +1277,25 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                         .map(JdbcSourceMutationPreparations.RowDeletionStored::issued));
     }
 
+    /** Read the originally admitted selection under the same durable owner and authorization scope. */
+    @Override public Optional<SourceRowDeletionIntent> reopenRowDeletionIntent(String executionId, SourceSnapshot base,
+            String principal, byte[] originalAuthorizationScope) {
+        var expected = currentOwner.apply(executionId);
+        return sourceMutationTransaction(executionId, base, expected, connection -> {
+            guard.requireRowDeletionAuthority(connection, principal, base.table().key(), originalAuthorizationScope);
+            var intent = JdbcSourceMutationIntents.reopenRows(connection, executionId, base, expected);
+            if (intent.isEmpty()) return Optional.empty();
+            var recovered = intent.orElseThrow();
+            var stored = reopenRowDeletion(connection, recovered, expected).orElseThrow();
+            if (!stored.principal().equals(principal)
+                    || !java.security.MessageDigest.isEqual(stored.authorizationScope(), originalAuthorizationScope)) {
+                throw new IllegalArgumentException("Row recovery differs from its original durable authorization");
+            }
+            requireOriginalMutationSource(connection, base, stored.issued().request());
+            return intent;
+        });
+    }
+
     @Override public Issuance joinRow(SourceRowDeletionIntent intent,
             Issuance issued, Response result) {
         issued.request().requireResponse(result);

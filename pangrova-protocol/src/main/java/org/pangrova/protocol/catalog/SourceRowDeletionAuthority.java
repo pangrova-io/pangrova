@@ -34,6 +34,15 @@ public interface SourceRowDeletionAuthority {
     /** Reconstruct the same original request and outcome under the current owner. */
     Optional<Issued> reopenRowDeletion(SourceRowDeletionIntent intent);
 
+    /**
+     * Reopen only a selection already persisted by the original protected DELETE execution.
+     * This is not a grant to select rows, generate a new intent, or dispatch preparation again.
+     */
+    default Optional<SourceRowDeletionIntent> reopenRowDeletionIntent(String executionId, SourceSnapshot base,
+            String principal, byte[] originalAuthorizationScope) {
+        return Optional.empty();
+    }
+
     /** Retain the actual joined candidate bytes from the original invocation. */
     Issued joinRowDeletion(SourceRowDeletionIntent intent, Issued issued, PrepareRowDeleteResult result);
 

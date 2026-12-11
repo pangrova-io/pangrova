@@ -101,6 +101,12 @@ public interface NativeDatasetControlPlane {
         throw new UnsupportedOperationException("Published schema mutation is not qualified for this host");
     }
 
+    /** Recover an already persisted protected row deletion; this cannot create a selection or a new intent. */
+    default Optional<SourceSnapshot> resumeRowDeletion(ConnectorSession session, SourceSnapshot originalBase,
+            byte[] originalAuthorizationScope) {
+        return Optional.empty();
+    }
+
     /**
      * Private originally admitted IVF_FLAT L2 / BM25 publication; separate official qualification
      * is required and is not inferred from scalar or artifact availability.

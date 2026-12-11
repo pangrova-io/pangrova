@@ -111,7 +111,11 @@ class JdbcSourceMutationIssuanceIntegrationTest {
         var fixture = setup.fixture();
         var issued = setup.issued();
         fixture.moveOwner();
-        var recovered = fixture.catalog().reopenRowDeletion(setup.intent()).orElseThrow();
+        var retained = fixture.catalog().reopenRowDeletionIntent(setup.intent().executionId(),
+                setup.intent().base(), SECURITY.getPrincipal(), setup.authorization()).orElseThrow();
+        assertThat(retained.stableRowIds()).containsExactlyElementsOf(setup.intent().stableRowIds());
+        assertThat(retained.target().payload()).containsExactly(setup.intent().target().payload());
+        var recovered = fixture.catalog().reopenRowDeletion(retained).orElseThrow();
         assertThat(recovered.request()).isEqualTo(issued.request());
         assertThat(recovered.joined()).isEqualTo(issued.joined());
         assertThat(recovered.firstDispatch()).isFalse();
@@ -128,10 +132,11 @@ class JdbcSourceMutationIssuanceIntegrationTest {
     static void verifyRowPublication(DataSource source) throws Exception {
         var setup = prepareRow("row-publication", source);
         var fixture = setup.fixture();
-        var intent = setup.intent();
         var issued = setup.issued();
         var catalog = fixture.catalog();
         fixture.moveOwner();
+        var intent = catalog.reopenRowDeletionIntent(setup.intent().executionId(),
+                setup.intent().base(), SECURITY.getPrincipal(), setup.authorization()).orElseThrow();
         var recovered = catalog.reopenRowDeletion(intent).orElseThrow();
         var manifest = verifyFixtureOutput(catalog, intent, recovered, SourceMutationOutputKind.MANIFEST);
         var transaction = verifyFixtureOutput(catalog, intent, recovered, SourceMutationOutputKind.TRANSACTION);
@@ -214,7 +219,8 @@ class JdbcSourceMutationIssuanceIntegrationTest {
         assertThat(NativeDatasetReadReceiptCodec.decodeOriginalSelection(bound)).isEqualTo(decoded);
     }
 
-    private record RowFixture(Fixture fixture, SourceRowDeletionIntent intent, SourceRowDeletionAuthority.Issued issued) {}
+    private record RowFixture(Fixture fixture, SourceRowDeletionIntent intent,
+            SourceRowDeletionAuthority.Issued issued, byte[] authorization) {}
 
     private static RowFixture prepareRow(String execution) throws Exception {
         return prepareRow(execution, MigratedPostgres.create());
@@ -238,6 +244,8 @@ class JdbcSourceMutationIssuanceIntegrationTest {
                 new DeferredAuthorizationScope.TablePermission(TABLE, Set.of(), Privilege.DELETE,
                         AuthorizedReadMode.NONE, DeferredAuthorizationScope.PolicySnapshot.empty())),
                 Optional.of(new DeferredAuthorizationScope.DefinitionSnapshot(declaration, List.of()))));
+        assertThat(fixture.catalog().reopenRowDeletionIntent(intent.executionId(), base,
+                SECURITY.getPrincipal(), authorization)).isEmpty();
         var issued = fixture.catalog().issueRowDeletion(intent, request, "https://worker.fixture", authorization);
         assertThat(issued.firstDispatch()).isTrue();
         var reopened = fixture.catalog().reopenRowDeletion(intent).orElseThrow();
@@ -250,7 +258,7 @@ class JdbcSourceMutationIssuanceIntegrationTest {
                 .setSdkJoined(true).build();
         var joined = fixture.catalog().joinRowDeletion(intent, issued, result);
         assertThat(joined.joined()).contains(result);
-        return new RowFixture(fixture, intent, joined);
+        return new RowFixture(fixture, intent, joined, authorization);
     }
 
     private static List<ExactReceipt> members(JdbcManagedSourceCatalog catalog, AcceptedSourceSnapshot reference) {
