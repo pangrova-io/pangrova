@@ -2043,6 +2043,75 @@ fn exact_selected_sdk_scalar_count_consumes_real_index_receipts() {
     });
 }
 
+#[cfg(feature = "managed-dataset-abi")]
+#[test]
+fn exact_selected_sdk_stable_scalar_preserves_original_identity() {
+    runtime().block_on(async {
+        let fixtures_root = root("PANGROVA_LANCE_PARTITION_FIXTURE_ROOT");
+        for kind in ["stable-btree", "stable-bitmap"] {
+            let root = fixtures_root.join(kind);
+            let fixtures: Value = serde_json::from_slice(
+                &std::fs::read(root.join("index-inventory-fixtures.json")).unwrap(),
+            ).unwrap();
+            for fixture in [&fixtures[1], &fixtures[2]] {
+                let digest = hash(&fixture["manifest"]["sha256"]);
+                let directory = root.join(fixture["root"].as_str().unwrap());
+                let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
+                let declarations = open(input(&root, fixture, &store).await).await.unwrap();
+                assert!(declarations.manifest.uses_stable_row_ids());
+                let page = declarations.index_inventory_page(digest, 0, 2).await.unwrap();
+                let segment = page.segments.iter().find(|item| item.name == "key_idx").unwrap();
+                let field_id = segment.fields[0];
+                let mut accepted = input(&root, fixture, &store).await;
+                for file in segment.files.as_ref().unwrap() {
+                    let location = Path::from_absolute_path(directory.join("_indices")
+                        .join(segment.uuid.to_string()).join(&file.path)).unwrap();
+                    let observed = observe(store.as_ref(), &location, None).await.unwrap();
+                    assert_eq!(observed.size, file.size_bytes);
+                    let exact = ExactObject::new(store.clone(), observed, METADATA_BUDGET as usize).unwrap();
+                    assert!(accepted.objects.insert((None, location), exact).is_none());
+                }
+                let exact = open(accepted).await.unwrap();
+                let all_rows = fixture["index_match_rows"].as_array().unwrap();
+                assert!(all_rows.iter().any(|row| number(&row["_rowid"]) != number(&row["_rowaddr"])));
+                // Independent SDK flat read from the original pre-index
+                // version establishes both stable IDs and physical addresses.
+                for key in [42, 123, 456, -1] {
+                    let mut expected = all_rows.iter().filter(|row| row["key"].as_i64() == Some(key))
+                        .map(|row| (number(&row["_rowaddr"]), number(&row["_rowid"]),
+                            row["payload"].as_i64().unwrap())).collect::<Vec<_>>();
+                    expected.sort_unstable();
+                    assert_eq!(exact.count_indexed_i64(digest, field_id, key).await.unwrap(), expected.len() as u64);
+                    let selected = exact.indexed_i64_addresses(digest, field_id, key).await.unwrap();
+                    assert_eq!(selected.segment_uuid, segment.uuid);
+                    let mut offset = 0;
+                    let mut actual = Vec::new();
+                    loop {
+                        let identity = selected.page(digest, offset, 1).unwrap();
+                        let values = selected.read_page(digest, offset, 1, &["payload", "key"]).await.unwrap();
+                        assert_eq!(identity.total_matches, expected.len());
+                        assert_eq!(values.total_matches, expected.len());
+                        assert_eq!(identity.next_offset, values.next_offset);
+                        let ids = identity.stable_row_ids.unwrap();
+                        assert_eq!(ids.len(), values.batch.num_rows());
+                        let payload = values.batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+                        let keys = values.batch.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
+                        let addresses = values.batch.column(2).as_any().downcast_ref::<arrow_array::UInt64Array>().unwrap();
+                        for row in 0..ids.len() {
+                            assert_eq!(identity.addresses[row], addresses.value(row));
+                            assert_eq!(keys.value(row), key);
+                            actual.push((addresses.value(row), ids[row], payload.value(row)));
+                        }
+                        let Some(next) = identity.next_offset else { break; };
+                        offset = next;
+                    }
+                    assert_eq!(actual, expected);
+                }
+            }
+        }
+    });
+}
+
 #[test]
 fn actual_large_snapshot_uses_only_selected_partition_visibility_and_reuses_carriers() {
     runtime().block_on(async {

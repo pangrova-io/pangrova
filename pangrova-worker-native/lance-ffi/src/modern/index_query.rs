@@ -5,13 +5,17 @@ use super::*;
 
 use datafusion_common::ScalarValue;
 use arrow_array::UInt64Array;
-use lance::{dataset::{builder::DatasetBuilder, TakeBuilder}, index::DatasetIndexInternalExt, session::Session, Dataset};
-use lance_index::{metrics::NoOpMetricsCollector, scalar::{SargableQuery, SearchResult}};
+use lance::{dataset::{builder::DatasetBuilder, rowids::row_addrs_to_row_ids, TakeBuilder}, index::DatasetIndexInternalExt, session::Session, Dataset};
+use lance_index::{metrics::NoOpMetricsCollector, scalar::{SargableQuery, SearchResult}, IndexType};
 use lance_file::reader::FileReaderOptions;
 
 const MAX_QUERY_ROWS: u64 = 4096;
 const MAX_QUERY_FRAGMENTS: usize = 64;
 const SDK_IO_BYTES: u64 = 4 * 1024 * 1024;
+// Keep both bounded SDK row-domain conversion and the independently validated
+// stable scope within the caller's decoded reservation. A current physical
+// address is not itself the stable ID, even for one immutable snapshot.
+const STABLE_IDENTITY_ROW_BYTES: usize = 256;
 
 // Private row-address set is bound to exactly the selected immutable
 // generation. The bounded result may be paged without rediscovering or
@@ -21,6 +25,7 @@ pub(crate) struct IndexedRowAddresses {
     pub(crate) manifest_sha256: [u8; 32],
     pub(crate) segment_uuid: uuid::Uuid,
     addresses: Vec<u64>,
+    row_ids: Vec<u64>,
     scope: AcceptedScalarQuery,
     decoded_budget: usize,
 }
@@ -28,6 +33,8 @@ pub(crate) struct IndexedRowAddresses {
 pub(crate) struct IndexedRowAddressPage<'a> {
     pub(crate) total_matches: usize,
     pub(crate) addresses: &'a [u64],
+    // Internal private evidence; a logical SQL projection must not expose hidden row IDs implicitly.
+    pub(crate) stable_row_ids: Option<&'a [u64]>,
     pub(crate) next_offset: Option<usize>,
 }
 
@@ -59,6 +66,7 @@ impl IndexedRowAddresses {
         Ok(IndexedRowAddressPage {
             total_matches: self.addresses.len(),
             addresses: &self.addresses[offset..end],
+            stable_row_ids: self.scope.stable.then_some(&self.row_ids[offset..end]),
             next_offset: (end < self.addresses.len()).then_some(end),
         })
     }
@@ -102,7 +110,7 @@ impl IndexedRowAddresses {
         } else {
             let batch = TakeBuilder::try_new_from_ids(
                 Arc::new(self.scope.dataset.clone()),
-                page.addresses.to_vec(),
+                self.row_ids[offset..offset + page.addresses.len()].to_vec(),
                 projection.into(),
             )?.with_row_address(true).execute().await?;
             let actual = batch.column_by_name(lance_core::ROW_ADDR)
@@ -150,6 +158,8 @@ struct AcceptedScalarQuery {
     segment_uuid: uuid::Uuid,
     fragments: Vec<(u32, u64)>,
     rows: u64,
+    stable: bool,
+    segment_address_domain: bool,
 }
 
 impl AcceptedScalarQuery {
@@ -180,10 +190,15 @@ impl SnapshotReadSession {
                 manifest_sha256, offset, MAX_INDEX_PAGE_SEGMENTS,
             ).await?;
             for (relative, segment) in page.segments.iter().enumerate() {
+                // System remapping/visibility indices are an unqualified
+                // dependency of this first bounded stable scalar cohort.
+                if self.manifest.uses_stable_row_ids() && lance_index::is_system_index(segment) {
+                    return Err(invalid("Stable scalar query has unqualified system index dependencies"));
+                }
                 if !segment.fields.contains(&field_id) {
                     continue;
                 }
-                if segment.fields.as_slice() != [field_id] || selected.is_some() {
+                if segment.fields.as_slice() != [field_id] || !segment.covering_fields.is_empty() || selected.is_some() {
                     return Err(invalid("Selected scalar field does not have one unambiguous segment"));
                 }
                 selected = Some((offset + relative, segment));
@@ -225,15 +240,22 @@ impl SnapshotReadSession {
         if !self.manifest.base_paths.is_empty()
             || self.manifest.branch.is_some()
             || self.manifest.has_managed_blobs()
-            || self.manifest.uses_stable_row_ids()
             || self.manifest.fragments.is_empty()
             || self.manifest.fragments.len() > MAX_QUERY_FRAGMENTS
         {
             return Err(invalid("Selected scalar query requires its bounded ordinary snapshot"));
         }
+        let stable = self.manifest.uses_stable_row_ids();
+        if stable && (self.manifest.reader_feature_flags | self.manifest.writer_feature_flags)
+            & (lance_table::feature_flags::FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS
+                | lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX) != 0
+        {
+            return Err(invalid("Stable scalar query requires an ordinary unremapped snapshot"));
+        }
         let (segment_offset, segment) = self.select_single_field_segment(manifest_sha256, field_id).await?;
         if segment.base_id.is_some()
             || segment.dataset_version > self.manifest.version
+            || (stable && segment.index_details.is_none())
         {
             return Err(invalid("Selected index differs from the accepted scalar field"));
         }
@@ -270,6 +292,11 @@ impl SnapshotReadSession {
                 let receipt = self.objects.file(&self.manifest, file)?;
                 objects.insert(receipt.location().clone(), receipt);
             }
+        }
+        if stable && (rows as usize).checked_mul(STABLE_IDENTITY_ROW_BYTES)
+            .is_none_or(|bytes| bytes >= self.decoded_budget)
+        {
+            return Err(invalid("Stable scalar identity exceeds its original decoded reservation"));
         }
         let coverage = segment.fragment_bitmap.as_ref()
             .ok_or_else(|| invalid("Selected scalar segment has unknown coverage"))?;
@@ -341,7 +368,7 @@ impl SnapshotReadSession {
             segment_name: segment.name.clone(),
             segment_uuid: segment.uuid,
             fragments,
-            rows,
+            rows, stable, segment_address_domain: segment.results_are_row_addrs(),
         })
     }
 
@@ -352,6 +379,11 @@ impl SnapshotReadSession {
         field_id: i32,
         value: i64,
     ) -> Result<u64> {
+        if self.manifest.uses_stable_row_ids() {
+            // The stable count is the verified exact selected identity set,
+            // not an unqualified remapping or physical-address shortcut.
+            return Ok(self.indexed_i64_addresses(manifest_sha256, field_id, value).await?.addresses.len() as u64);
+        }
         let scope = self.open_indexed_i64(manifest_sha256, field_id).await?;
         let fragment_ids = scope.fragments.iter().map(|(id, _)| *id).collect::<Vec<_>>();
         // The only predicate inputs are the accepted simple field name and
@@ -381,6 +413,11 @@ impl SnapshotReadSession {
         let index = scope.dataset.open_scalar_index(
             &scope.field_name, &scope.segment_uuid, &NoOpMetricsCollector,
         ).await?;
+        if scope.stable && (!matches!(index.index_type(), IndexType::BTree | IndexType::Bitmap)
+            || index.results_are_row_addresses() != scope.segment_address_domain)
+        {
+            return Err(invalid("Stable scalar index lacks its qualified official row identity domain"));
+        }
         let query = SargableQuery::Equals(ScalarValue::Int64(Some(value)));
         let SearchResult::Exact(selection) = index.search(&query, &NoOpMetricsCollector).await?
         else {
@@ -390,38 +427,69 @@ impl SnapshotReadSession {
         let matches = selection.len()
             .filter(|count| *count <= scope.rows)
             .ok_or_else(|| invalid("Selected scalar result lacks a bounded exact cardinality"))?;
-        // Non-stable row IDs and physical addresses share the same domain.
-        // Enumerate the already bounded accepted fragments, not a potentially
-        // unbounded/full-fragment bitmap supplied by the index.
-        let mut addresses = Vec::with_capacity(matches as usize);
+        // Enumerate only the already bounded accepted physical population,
+        // not an arbitrary/full-fragment bitmap supplied by the index. Use the
+        // official row-domain conversion and independently match the accepted
+        // row-lineage owner before comparing a stable row-ID domain result.
+        let mut population = Vec::with_capacity(scope.rows as usize);
         for &(fragment, rows) in &scope.fragments {
             for offset in 0..rows {
-                let address = (u64::from(fragment) << 32) | offset;
-                if selection.selected(address) {
-                    addresses.push(address);
+                population.push((u64::from(fragment) << 32) | offset);
+            }
+        }
+        let row_ids = if scope.stable {
+            let official = row_addrs_to_row_ids(&scope.dataset, population.iter().copied().map(Some)).await?;
+            let exact = self.stable_scope().await?;
+            if exact.visible_rows() != scope.rows || official.len() != population.len() {
+                return Err(invalid("Stable index domain differs from the accepted physical population"));
+            }
+            official.into_iter().zip(&population).map(|(id, address)| {
+                let id = id.ok_or_else(|| invalid("Official index row lacks a stable identity"))?;
+                if u64::from(exact.resolve(id)?.address()) != *address {
+                    return Err(invalid("Official index row differs from its accepted stable identity"));
                 }
+                Ok(id)
+            }).collect::<Result<Vec<_>>>()?
+        } else {
+            population.clone()
+        };
+        let mut addresses = Vec::with_capacity(matches as usize);
+        let mut selected_ids = Vec::with_capacity(matches as usize);
+        for (address, id) in population.into_iter().zip(row_ids) {
+            let query_id = if scope.segment_address_domain { address } else { id };
+            if selection.selected(query_id) {
+                addresses.push(address);
+                selected_ids.push(id);
             }
         }
         if addresses.len() as u64 != matches {
             return Err(invalid("Selected scalar result differs from accepted physical rows"));
         }
+        let decoded_budget = if scope.stable {
+            self.decoded_budget - scope.rows as usize * STABLE_IDENTITY_ROW_BYTES
+        } else { self.decoded_budget };
 
         // Re-read the selected key values using the same exact SDK scope
         // before returning row addresses. The index is not an independent
         // data authority, even when its declared result is exact.
         if !addresses.is_empty() {
             let projection = select_schema(&self.manifest, &[scope.field_name.as_str()])?;
-            let read_rows = MAX_INDEX_PAGE_SEGMENTS.min(self.decoded_budget / std::mem::size_of::<i64>());
+            let read_rows = MAX_INDEX_PAGE_SEGMENTS.min(decoded_budget / (2 * std::mem::size_of::<i64>() + 2));
             if read_rows == 0 {
                 return Err(invalid("Selected scalar projection lacks a decoded byte budget"));
             }
-            for chunk in addresses.chunks(read_rows) {
-                let batch = scope.dataset.take_rows(chunk, projection.clone()).await?;
+            for (chunk, ids) in addresses.chunks(read_rows).zip(selected_ids.chunks(read_rows)) {
+                let batch = TakeBuilder::try_new_from_ids(Arc::new(scope.dataset.clone()),
+                    ids.to_vec(), projection.clone().into())?.with_row_address(true).execute().await?;
+                let actual = batch.column_by_name(lance_core::ROW_ADDR)
+                    .and_then(|column| column.as_any().downcast_ref::<UInt64Array>())
+                    .ok_or_else(|| invalid("Selected scalar key lacks its original physical address"))?;
                 let values = batch.column_by_name(&scope.field_name)
                     .and_then(|column| column.as_any().downcast_ref::<Int64Array>())
                     .ok_or_else(|| invalid("Selected scalar result lacks its integer projection"))?;
                 if batch.num_rows() != chunk.len()
-                    || batch.get_array_memory_size() > self.decoded_budget
+                    || batch.get_array_memory_size() > decoded_budget
+                    || actual.null_count() != 0 || actual.values().as_ref() != chunk
                     || (0..values.len()).any(|row| values.is_null(row) || values.value(row) != value)
                 {
                     return Err(invalid("Selected scalar values differ from the exact index result"));
@@ -433,8 +501,9 @@ impl SnapshotReadSession {
             manifest_sha256,
             segment_uuid: scope.segment_uuid,
             addresses,
+            row_ids: selected_ids,
             scope,
-            decoded_budget: self.decoded_budget,
+            decoded_budget,
         })
     }
 }

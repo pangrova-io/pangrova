@@ -217,6 +217,11 @@ jobs:
               --features qualification modern_read::tests::exact_selected_sdk_scalar_count_consumes_real_index_receipts \
               -- --exact --test-threads=1 2>&1 | tee "$work/official-scalar-index-query.log"
           grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/official-scalar-index-query.log"
+          PANGROVA_LANCE_PARTITION_FIXTURE_ROOT="$work/official-scalar-index" \
+            cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
+              --features qualification modern_read::tests::exact_selected_sdk_stable_scalar_preserves_original_identity \
+              -- --exact --test-threads=1 2>&1 | tee "$work/official-stable-scalar-index.log"
+          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/official-stable-scalar-index.log"
           for test in \
             managed_blob_write::tests::actual_sdk_managed_blob_create_closes_candidate_and_reads_only_original_members \
             managed_blob_lease_ffi::tests::original_mixed_media_arrow_stream_is_moved_into_one_readable_sealed_stage; do
@@ -314,6 +319,7 @@ jobs:
             ${{ runner.temp }}/lance-ordinary-dataset/official-media.log
             ${{ runner.temp }}/lance-ordinary-dataset/official-scalar-index.log
             ${{ runner.temp }}/lance-ordinary-dataset/official-scalar-index-query.log
+            ${{ runner.temp }}/lance-ordinary-dataset/official-stable-scalar-index.log
             ${{ runner.temp }}/lance-ordinary-dataset/ordinary-dataset-test.log
             ${{ runner.temp }}/lance-ordinary-dataset/shared-filesystem-range.log
             ${{ runner.temp }}/lance-ordinary-dataset/shared-filesystem-abi.log
