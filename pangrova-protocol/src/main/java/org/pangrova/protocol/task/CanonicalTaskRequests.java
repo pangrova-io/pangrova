@@ -35,7 +35,8 @@ public final class CanonicalTaskRequests {
     /** Private whole-source selections rely on the independently qualified original Worker.
      * Generic task cloning must not substitute another process without the original stage planner. */
     public static boolean requiresOriginalWorkerPlacement(TaskRequest task) {
-        return task.getSplitsList().stream().anyMatch(split -> split.hasFileDetail()
+        return org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification.containsCandidate(task)
+                || task.getSplitsList().stream().anyMatch(split -> split.hasFileDetail()
                 && (split.getFileDetail().hasLanceScalarIndex() || split.getFileDetail().hasLanceOfficialIndex()
                         || split.getFileDetail().hasLanceRealtimeHistory()));
     }

@@ -5,9 +5,11 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification;
 import org.pangrova.protocol.catalog.PaimonRetainedFileRead;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
+import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.storage.ObjectRevisionCodec;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.DataSplit;
@@ -23,10 +25,14 @@ import org.pangrova.protocol.v2.PaimonSplitDetail;
 import org.pangrova.protocol.v2.PhysicalFileReference;
 import org.pangrova.protocol.v2.PhysicalFileScanDetail;
 import org.pangrova.protocol.v2.SchemaEvolution;
+import org.pangrova.protocol.v2.SecurityContext;
+import org.pangrova.protocol.v2.StageResourceGrant;
 import org.pangrova.protocol.v2.TaskKind;
+import org.pangrova.protocol.v2.TaskRequest;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -60,17 +66,43 @@ class PaimonMowExactSourceFileContractTest {
         ExactSourceReadContract.requireTaskReaderSupported(split, TaskKind.TASK_KIND_READ);
     }
 
+    @Test
+    void independentOssLogicalCohortBindsTheOriginalDataAndVectorBudget() {
+        var split = fixture(FIXTURE_SCOPE, true, StorageType.OSS);
+        var task = TaskRequest.newBuilder().setTaskKind(TaskKind.TASK_KIND_READ).addSplits(split)
+                .setSecurity(SecurityContext.newBuilder().setTenantId("fixture"))
+                .setResourceGrant(StageResourceGrant.newBuilder().setNativeMemoryBytes(1024)
+                        .setObjectStoreReadBytes(264)).build();
+        var source = PaimonOssLogicalReadQualification.requireTask(task);
+        ExactSourceReadContract.requireTaskReadersSupported(task);
+        assertThat(org.pangrova.protocol.task.CanonicalTaskRequests.requiresOriginalWorkerPlacement(task)).isTrue();
+        assertThat(source.tableRoot()).isEqualTo("oss://bucket/warehouse/table");
+        assertThat(ExactSourceReadContract.memberRevisions(split)).extracting(ExactObjectRevision::provider)
+                .containsExactly(StorageType.OSS, StorageType.OSS);
+        var worker = new WorkerExecutionIdentity(new UUID(0, 1).toString(), new UUID(0, 2).toString());
+        var proof = new PaimonOssLogicalReadQualification(
+                Set.of(PaimonOssLogicalReadQualification.cohort(source, worker)), "1".repeat(64), "2".repeat(64));
+        assertThat(proof.supports(source, worker)).isTrue();
+    }
+
     static DataSplit fixture(String scopeSha, boolean hasVector) {
-        var primary = revision(scopeSha, DATA, "data-v5", 200);
-        var index = revision(scopeSha, VECTOR, "vector-v5", 64);
+        return fixture(scopeSha, hasVector, StorageType.S3);
+    }
+
+    private static DataSplit fixture(String scopeSha, boolean hasVector, StorageType provider) {
+        var rootUri = provider == StorageType.OSS ? "oss://bucket/warehouse/table" : ROOT;
+        var dataUri = rootUri + "/bucket-0/data.parquet";
+        var vectorUri = rootUri + "/bucket-0/deletion-vector";
+        var primary = revision(provider, scopeSha, dataUri, "data-v5", 200);
+        var index = revision(provider, scopeSha, vectorUri, "vector-v5", 64);
         var scan = PhysicalFileScanDetail.newBuilder().setPhysicalRows(5).setRowEnd(5).setFileSchemaId(0)
                 .setSchemaEvolution(SchemaEvolution.getDefaultInstance());
         if (hasVector) {
-            scan.setDeletionVector(DeletionVectorReference.newBuilder().setOpaqueLocation(VECTOR)
+            scan.setDeletionVector(DeletionVectorReference.newBuilder().setOpaqueLocation(vectorUri)
                     .setByteOffset(8).setByteLength(20).setPhysicalRows(5).setCardinality(2)
                     .setExactRevision(ObjectRevisionCodec.encode(index)));
         }
-        var physical = PhysicalFileReference.newBuilder().setOpaqueLocation(DATA).setFileSize(200)
+        var physical = PhysicalFileReference.newBuilder().setOpaqueLocation(dataUri).setFileSize(200)
                 .setFileFormat(FileFormat.FILE_FORMAT_PARQUET).setScan(scan).setMaxSequenceNumber(5)
                 .setExactRevision(ObjectRevisionCodec.encode(primary));
         var detail = FileSplitDetail.newBuilder().setFileFormat(FileFormat.FILE_FORMAT_PARQUET)
@@ -83,16 +115,16 @@ class PaimonMowExactSourceFileContractTest {
                         .addLsmLevels(LsmLevelDetail.newBuilder().setLevel(1).setTotalRecordCount(5)
                                 .addFiles(physical))).build();
         var raw = DataSplitProtoCodec.buildFileSplit(new DataSplitProtoCodec.FileSplitInput("paimon",
-                "lake.db.records", "5", DATA, DATA, 0, 200, Map.of(), detail)).toBuilder()
+                "lake.db.records", "5", dataUri, dataUri, 0, 200, Map.of(), detail)).toBuilder()
                 .setCatalog(CatalogExecutionBinding.newBuilder().setCatalogName("lake")
                         .setCatalogIncarnationId("instance").setCatalogRevision(1).setConnectorProvider("paimon")
                         .setConfigurationFingerprint(ProtocolChecksums.sha256(new byte[32]))).build();
         var privateSplit = ExactSourceReadContract.attach(raw, primary);
-        var scope = new CatalogObjectMembership.Scope(scopeSha, ROOT);
+        var scope = new CatalogObjectMembership.Scope(scopeSha, rootUri);
         var root = new PaimonRetainedPublication.Root(new SourceCatalogDeployment("lake", "instance", 1),
                 "fixture", new UUID(0, 1), "main", "db", "records", scope, 0, "fixture-schema");
-        var receipts = hasVector ? List.of(member(scopeSha, DATA, primary), member(scopeSha, VECTOR, index))
-                : List.of(member(scopeSha, DATA, primary));
+        var receipts = hasVector ? List.of(member(scopeSha, dataUri, primary), member(scopeSha, vectorUri, index))
+                : List.of(member(scopeSha, dataUri, primary));
         var publication = new PaimonRetainedPublication(root, new UUID(0, 5), 5,
                 "1".repeat(64), "2".repeat(64), "3".repeat(64), receipts.size());
         var candidate = new PaimonRetainedFileRead.Candidate(hasVector ? List.of(0L, 1L) : List.of(0L), privateSplit);
@@ -100,7 +132,12 @@ class PaimonMowExactSourceFileContractTest {
     }
 
     private static ExactObjectRevision revision(String scope, String location, String version, long length) {
-        return new ExactObjectRevision(StorageType.S3, scope, java.net.URI.create(location).getPath().substring(1),
+        return revision(StorageType.S3, scope, location, version, length);
+    }
+
+    private static ExactObjectRevision revision(StorageType provider, String scope, String location, String version,
+            long length) {
+        return new ExactObjectRevision(provider, scope, java.net.URI.create(location).getPath().substring(1),
                 version, length);
     }
 

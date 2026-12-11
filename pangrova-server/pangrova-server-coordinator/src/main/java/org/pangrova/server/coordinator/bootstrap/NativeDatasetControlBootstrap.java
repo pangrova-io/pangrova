@@ -109,6 +109,35 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
         externalRegistrations = java.util.Objects.requireNonNull(release);
     }
 
+    private org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification paimonOssLogicalRead;
+
+    /** Independently verified original catalog read role; neither Lance nor a write role is consulted. */
+    synchronized void installPaimonOssLogicalRead(
+            org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification qualification,
+            org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts receiptPorts) {
+        if (closed || paimonOssLogicalRead != null) {
+            throw new IllegalStateException("Original Paimon OSS logical release cannot be replaced");
+        }
+        var qualified = java.util.Objects.requireNonNull(qualification);
+        receiptPorts.bindPrivatePaimonOssLogicalRead(this::supportsPaimonOssLogicalWorker);
+        paimonOssLogicalRead = qualified;
+    }
+
+    private synchronized boolean supportsPaimonOssLogicalWorker(
+            org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification.Source source,
+            org.pangrova.coordinator.worker.WorkerInfo worker) {
+        var installed = paimonOssLogicalRead;
+        return !closed && installed != null && installed.supports(source, worker.workerExecutionIdentity())
+                && installed.inventoryMatches(worker.capabilityInventory());
+    }
+
+    private synchronized boolean supportsPaimonOssLogicalRoot(
+            org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification.Source source) {
+        return !closed && paimonOssLogicalRead != null
+                && dependencies.workers().get().stream()
+                        .anyMatch(worker -> supportsPaimonOssLogicalWorker(source, worker));
+    }
+
     /** Existing trusted release owner only: enroll the exact registered read process once. */
     synchronized void installOriginalOssBlobRead(WorkerNativeDatasetControl.OriginalOssBlobReader release) {
         if (closed || originalOssBlobReader != null) {
@@ -326,7 +355,8 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
                 executionId -> requireStarted(dependencies.fencer().get()).currentAnchor(executionId),
                 new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence(),
                         modelAuthority,
-                CoordinatorTableWriteAuthority.create()::requireCurrent, paimonMow);
+                CoordinatorTableWriteAuthority.create()::requireCurrent, paimonMow,
+                this::supportsPaimonOssLogicalRoot);
     }
 
     /** Separate original-task authority. Ordinary source catalog handles retain their disabled verifier. */

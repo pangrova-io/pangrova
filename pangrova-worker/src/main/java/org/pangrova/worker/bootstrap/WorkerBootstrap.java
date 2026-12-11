@@ -120,6 +120,22 @@ public final class WorkerBootstrap {
         }
     }
 
+    /** Independently accepted original Paimon OSS logical owner; storage configuration is not qualification. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedPaimonOssLogicalRead(
+            org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification qualification) {
+        lifecycle.beginConfiguration();
+        try {
+            if (config.transportSecurityConfig().fileCustodyTlsPort() == 0
+                    || !(refs.catalogResourceResolver() instanceof WorkerCatalogRuntime)) {
+                throw new IllegalStateException("Paimon OSS logical read requires the original catalog and mTLS");
+            }
+            refs.installPaimonOssLogicalRead(qualification);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
     /** Explicit independent original official index role injection; no inventory alone authorizes it. */
     @org.pangrova.common.api.annotation.Internal
     public void installQualifiedOfficialIndex(

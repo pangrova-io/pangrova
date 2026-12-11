@@ -843,6 +843,19 @@ public final class CoordinatorBootstrap {
         installOriginalOssBlobReadRelease(verifiedOriginalOssBlobReader(verified, worker));
     }
 
+    /** Independent verified Paimon OSS authority; default startup never supplies this read role. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installVerifiedPaimonOssLogicalRead(TrustedReleaseEvidence.VerifiedRole verified) {
+        if (!lifecycle.isRunning() || nativeDatasetControl == null
+                || verified.acceptance().role() != TrustedReleaseEvidence.Role.PAIMON_OSS_LOGICAL_READ) {
+            throw new IllegalStateException("Paimon OSS logical read requires the verified original Coordinator role");
+        }
+        var proof = new org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification(
+                verified.acceptance().cohorts(), verified.acceptance().acceptanceSha256(),
+                verified.observedArtifacts().inventorySha256());
+        nativeDatasetControl.installPaimonOssLogicalRead(proof, nativeReadReceiptPorts);
+    }
+
     /** Installs the independent signed roles using the original live registration and private query pin owner. */
     @org.pangrova.common.api.annotation.Internal
     public void installVerifiedOfficialIndexRoles(TrustedOfficialIndexCoordinatorRelease release) {

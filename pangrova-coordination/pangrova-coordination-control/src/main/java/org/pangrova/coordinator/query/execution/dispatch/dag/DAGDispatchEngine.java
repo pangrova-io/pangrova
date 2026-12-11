@@ -119,7 +119,8 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
                         dependencies.shuffleLifecycleManager()
                                 instanceof ShuffleTaskAccess grants
                                         ? new CoordinatorShuffleTaskGrantBinder(grants)::bind
-                                        : java.util.function.UnaryOperator.identity()));
+                                        : java.util.function.UnaryOperator.identity(),
+                        dependencies.nativeReadReceiptPorts()));
         this.durableControl = new org.pangrova.coordinator.query.execution.dispatch.dag.runtime.DurableDAGControl(
                 lifecycle, externalShuffle);
     }

@@ -96,10 +96,11 @@ final class PaimonRetainedMowScan {
     static ConnectorReadSelection inspect(PaimonAcceptedRequest accepted,
             Iterator<CatalogObjectMembership.Receipt> originalMembers, ObjectLocation location,
             Supplier<ObjectStoreAccessorProvider> stores, SourceCatalogDeclaration declaration,
-            Consumer<PaimonRetainedPublication> owner, Runnable checkpoint,
+            boolean qualifiedOss, Consumer<PaimonRetainedPublication> owner, Runnable checkpoint,
             Consumer<List<PaimonRetainedFileRead.Candidate>> visitor) throws IOException {
-        if (location.profile().type() != StorageType.S3) {
-            throw new IllegalArgumentException("Retained Paimon MOW requires its qualified original S3 reader");
+        if (location.profile().type() != StorageType.S3
+                && !(qualifiedOss && location.profile().type() == StorageType.OSS)) {
+            throw new IllegalArgumentException("Retained Paimon MOW requires its qualified original exact reader");
         }
         var publication = accepted.accepted();
         PaimonCatalogAppendSession.requireRetainedRoute(publication.root().scope(), location);

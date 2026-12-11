@@ -51,7 +51,8 @@ public final class TrustedReleaseEvidence {
         LANCE_GENERATED_SOURCE,
         LANCE_EXTERNAL_REGISTRATION,
         ICEBERG_EXTERNAL_METADATA,
-        PAIMON_EXTERNAL_METADATA
+        PAIMON_EXTERNAL_METADATA,
+        PAIMON_OSS_LOGICAL_READ
     }
 
     /** Release identity observed by the deployment owner, and included in independent acceptance. */
@@ -105,6 +106,7 @@ public final class TrustedReleaseEvidence {
                 case REALTIME_HISTORY_READ, REALTIME_EVENT_INITIALIZATION, REALTIME_EVENT_PUBLICATION,
                         OSS_RETAINED_BLOB_READ, LANCE_GENERATED_SOURCE, LANCE_EXTERNAL_REGISTRATION -> 1;
                 case OFFICIAL_INDEX_BUILD, OFFICIAL_INDEX_INDEPENDENT_OBSERVE, OFFICIAL_INDEX_SELECTED_READ -> 2;
+                case PAIMON_OSS_LOGICAL_READ -> 32;
                 case ICEBERG_EXTERNAL_METADATA, PAIMON_EXTERNAL_METADATA -> 1;
             };
             if (cohorts.isEmpty() || cohorts.size() > maximum || cohorts.stream().anyMatch(

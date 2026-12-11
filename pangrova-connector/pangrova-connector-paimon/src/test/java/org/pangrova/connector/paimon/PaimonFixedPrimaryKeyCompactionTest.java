@@ -264,7 +264,7 @@ class PaimonFixedPrimaryKeyCompactionTest {
             var candidates = new ArrayList<PaimonRetainedFileRead>();
             var selection = PaimonRetainedMergeScan.inspect(request, owner.retained.iterator(), route,
                     () -> new PaimonSharedObjectFileIOTest.Owner(StorageType.S3, fixture.owner().store),
-                    declaration, proof -> assertThat(proof).isEqualTo(publication), () -> {}, batch -> {
+                    declaration, false, proof -> assertThat(proof).isEqualTo(publication), () -> {}, batch -> {
                         for (var item : batch) {
                             var selected = item.ordinals().stream().map(i -> owner.retained.get(Math.toIntExact(i)))
                                     .toList();

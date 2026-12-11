@@ -758,8 +758,50 @@ void requireRetainedExportReadBudget(const proto::TaskRequest& request) {
   }
 }
 
+bool isPaimonOssLogicalRead(const proto::DataSplit& split) {
+  return split.has_paimon_exact_table_root() &&
+      split.exact_source_revision().provider() == proto::ExactObjectRevisionRef::PROVIDER_OSS &&
+      (pangrova::split::requiresPaimonExactMorReader(split) || pangrova::split::isPaimonMow(split));
+}
+
+bool qualifiedPaimonOssLogicalRead(const proto::TaskRequest& request, std::string_view originalAdmissionDigest) {
+  const auto& splits = request.splits();
+  const auto original = std::find_if(splits.begin(), splits.end(), isPaimonOssLogicalRead);
+  if (original == splits.end()) return false;
+  const auto& grant = request.resource_grant();
+  if (originalAdmissionDigest.size() != 32 || request.task_kind() != proto::TASK_KIND_READ ||
+      request.has_worker_local_copy_input() || request.has_cdc_ingest() || request.has_compaction_stage() ||
+      request.execution_options().has_write() || request.operator_bindings_size() != 0 ||
+      grant.native_memory_bytes() <= 0 || grant.object_store_read_bytes() <= 0) {
+    throw std::invalid_argument("Original Paimon OSS logical read requires the existing READ task grant");
+  }
+  const auto& catalog = original->catalog();
+  const auto& root = original->paimon_exact_table_root();
+  const auto& scope = original->exact_source_revision().scope_sha256();
+  const auto& local = pangrova::resource::requireWorkerLocalStorage(request.worker_local_storage_bindings(),
+      catalog, request.security().tenant_id(), root);
+  const auto& marker = local.qualified_paimon_oss_logical_read();
+  if (!local.has_oss() || local.has_s3() || !local.has_qualified_paimon_oss_logical_read() ||
+      local.has_ordinary_oss_write_policy() || local.has_qualified_lance_oss_blob_read() ||
+      local.has_qualified_lance_oss_blob_write() || local.has_qualified_lance_scalar_read() ||
+      local.has_qualified_lance_official_index_read() || local.has_qualified_lance_realtime_history_read() ||
+      !marker.GetReflection()->GetUnknownFields(marker).empty() || scope.size() != 32 ||
+      !constantTimeEqual(marker.scope_sha256(), scope) ||
+      !constantTimeEqual(marker.task_sha256(), std::string(originalAdmissionDigest))) {
+    throw std::invalid_argument("Paimon OSS logical read lacks its independent original Worker role");
+  }
+  const auto catalogWire = catalog.SerializeAsString();
+  for (const auto& split : splits) {
+    if (!isPaimonOssLogicalRead(split) || root != split.paimon_exact_table_root() ||
+        scope != split.exact_source_revision().scope_sha256() || catalogWire != split.catalog().SerializeAsString()) {
+      throw std::invalid_argument("Paimon OSS logical task differs from its one original retained scope");
+    }
+  }
+  return true;
+}
+
 SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& request,
-    std::string_view originalAdmissionDigest) {
+    std::string_view originalAdmissionDigest, bool paimonOssLogicalRead) {
   // Fixed-PK MOR and MOW are logical READs, not retained physical export/compute qualification.
   if ((pangrova::split::hasPaimonExactMembers(split) || pangrova::split::hasPaimonExactDeletionVector(split)
           || pangrova::split::requiresPaimonExactMorReader(split)
@@ -772,7 +814,8 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
   if (pangrova::split::requiresExactSourceReader(split) &&
       ((request.task_kind() != proto::TASK_KIND_READ && !retainedExportStage(request)) ||
        !(split.has_iceberg_exact_table_root() || split.has_paimon_exact_table_root()) ||
-       split.exact_source_revision().provider() != proto::ExactObjectRevisionRef::PROVIDER_S3)) {
+       (split.exact_source_revision().provider() != proto::ExactObjectRevisionRef::PROVIDER_S3 &&
+           !(paimonOssLogicalRead && isPaimonOssLogicalRead(split))))) {
     throw std::runtime_error("Exact source-file revision requires a qualified version-aware Native reader");
   }
   if (split.split_id().empty() || split.connector_id().empty() ||
@@ -2316,6 +2359,7 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request,
       request.substrait_plan().begin(), request.substrait_plan().end());
 
   requireRetainedExportReadBudget(request);
+  const bool paimonOssLogicalRead = qualifiedPaimonOssLogicalRead(request, originalAdmissionDigest);
   config.splits.reserve(request.splits_size());
   std::unordered_set<std::string> split_ids;
   std::unordered_set<std::string> manifest_partitions;
@@ -2327,7 +2371,7 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request,
     if (!split_ids.emplace(split.split_id()).second) {
       throw std::runtime_error("TaskRequest contains duplicate DataSplit split_id");
     }
-    auto parsed = parseSplit(split, request, originalAdmissionDigest);
+    auto parsed = parseSplit(split, request, originalAdmissionDigest, paimonOssLogicalRead);
     const auto& detail = split.file_detail();
     if (pangrova::split::requiresPaimonExactMorReader(split)) {
       const auto& tenant = request.security().tenant_id();

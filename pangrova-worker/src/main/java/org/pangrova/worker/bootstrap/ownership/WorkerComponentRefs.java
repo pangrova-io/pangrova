@@ -169,6 +169,21 @@ public final class WorkerComponentRefs {
         originalOssBlobReadQualification = java.util.Optional.of(qualification);
     }
 
+    private java.util.Optional<org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification> paimonOssLogicalRead =
+            java.util.Optional.empty();
+
+    public java.util.Optional<org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification> paimonOssLogicalRead() {
+        return paimonOssLogicalRead;
+    }
+
+    /** Installs an independent original read role before Native task admission. */
+    public void installPaimonOssLogicalRead(org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification role) {
+        if (paimonOssLogicalRead.isPresent()) {
+            throw new IllegalStateException("Original Paimon OSS logical read already qualified");
+        }
+        paimonOssLogicalRead = java.util.Optional.of(role);
+    }
+
     private java.util.Map<org.pangrova.protocol.catalog.LanceOfficialIndexQualification.Role,
             org.pangrova.protocol.catalog.LanceOfficialIndexQualification> officialIndexQualifications =
                     java.util.Map.of();

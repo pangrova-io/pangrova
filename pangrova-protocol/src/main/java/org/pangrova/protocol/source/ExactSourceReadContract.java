@@ -15,6 +15,7 @@ import org.pangrova.protocol.v2.IcebergReadMode;
 import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec;
+import org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification;
 
 import java.net.URI;
 import java.nio.ByteBuffer;
@@ -275,6 +276,12 @@ public final class ExactSourceReadContract {
 
     /** The full original task contract is required for retained export stages, never the task kind alone. */
     public static void requireTaskReadersSupported(TaskRequest request) {
+        if (PaimonOssLogicalReadQualification.containsCandidate(request)) {
+            // Only canonical shape is checked at the network boundary. The selected Worker
+            // independently verifies its installed release before lending any local credential.
+            PaimonOssLogicalReadQualification.requireTask(request);
+            return;
+        }
         boolean retained = (request.getTaskKind() == TaskKind.TASK_KIND_BACKGROUND_EXPORT
                 || request.getTaskKind() == TaskKind.TASK_KIND_SHUFFLE_WRITE)
                 && request.getSplitsList().stream().anyMatch(split ->

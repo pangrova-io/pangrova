@@ -272,6 +272,13 @@ message ObjectStoreExecutionBinding {
   // Its immutable source manifest and selection already passed original read
   // owner checks. This adds neither a stored grant nor a credential.
   QualifiedLanceRealtimeHistoryRead qualified_lance_realtime_history_read = 11;
+  // Worker-local only; binds the existing signed Paimon logical READ role to its original task and route.
+  QualifiedPaimonOssLogicalRead qualified_paimon_oss_logical_read = 12;
+}
+
+message QualifiedPaimonOssLogicalRead {
+  bytes task_sha256 = 1;
+  bytes scope_sha256 = 2;
 }
 
 message QualifiedLanceRealtimeHistoryRead {

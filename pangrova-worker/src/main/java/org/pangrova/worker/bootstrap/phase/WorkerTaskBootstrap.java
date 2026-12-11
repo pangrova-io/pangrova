@@ -121,9 +121,23 @@ public final class WorkerTaskBootstrap {
         ownership.publish(tm);
         refs.setTaskManager(tm);
         installOfficialIndexReadQualification(refs, ordinaryFileOwner, tm);
+        installPaimonOssLogicalReadQualification(refs, ordinaryFileOwner, tm);
         configureTaskManager(config, refs, tm, ownership);
         registerNativeWriter(refs);
         LOG.info("event=task_manager_initialized transport=native");
+    }
+
+    private static void installPaimonOssLogicalReadQualification(WorkerComponentRefs refs,
+            NativeTaskExecutor original, TaskManager tasks) {
+        refs.paimonOssLogicalRead().ifPresent(role -> {
+            if (original == null) {
+                throw new IllegalStateException("No original registered Native Paimon logical read owner");
+            }
+            var actual = org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec.decode(
+                    refs.nativeCapabilityInventory());
+            original.installPaimonOssLogicalRead(
+                    new org.pangrova.worker.catalog.NativePaimonOssLogicalReadQualification(tasks, role, actual));
+        });
     }
 
     private static void installOfficialIndexReadQualification(WorkerComponentRefs refs,

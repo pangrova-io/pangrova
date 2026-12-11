@@ -440,7 +440,8 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
             var members = publication.sdkMembers(start -> host.members(publication, owner, start, 256), checkpoint);
             var splits = new ArrayList<ConnectorSplit>();
             var checked = format.inspectServing(host.acceptedRequest(publication, owner), members.iterator(), config,
-                    selected.declaration(), selected.seed(), value -> host.validate(value, owner), checkpoint,
+                    selected.declaration(), selected.seed(), host::supportsOssLogicalRead,
+                    value -> host.validate(value, owner), checkpoint,
                     candidates -> {
                         checkpoint.run();
                         budget.check(Math.addExact(splits.size(), candidates.size()));

@@ -3338,6 +3338,12 @@ file {
     field { name: "qualified_lance_oss_blob_read" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.QualifiedLanceOssBlobRead" json_name: "qualifiedLanceOssBlobRead" }
     field { name: "qualified_lance_oss_blob_write" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.QualifiedLanceOssBlobWrite" json_name: "qualifiedLanceOssBlobWrite" }
     field { name: "qualified_lance_realtime_history_read" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.QualifiedLanceRealtimeHistoryRead" json_name: "qualifiedLanceRealtimeHistoryRead" }
+    field { name: "qualified_paimon_oss_logical_read" number: 12 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.QualifiedPaimonOssLogicalRead" json_name: "qualifiedPaimonOssLogicalRead" }
+  }
+  message_type {
+    name: "QualifiedPaimonOssLogicalRead"
+    field { name: "task_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "taskSha256" }
+    field { name: "scope_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "scopeSha256" }
   }
   message_type {
     name: "QualifiedLanceRealtimeHistoryRead"

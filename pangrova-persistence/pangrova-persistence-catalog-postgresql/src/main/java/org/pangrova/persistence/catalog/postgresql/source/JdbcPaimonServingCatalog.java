@@ -23,10 +23,29 @@ public final class JdbcPaimonServingCatalog implements PaimonServingCatalog {
     private final SourceCatalogDeployment deployment;
     private final JdbcPaimonRetainedPublications retained;
 
+    private final java.util.function.Predicate<org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification.Source>
+            paimonOssLogicalRead;
+
     public JdbcPaimonServingCatalog(DataSource db, SourceCatalogDeployment deployment) {
+        this(db, deployment, ignored -> false);
+    }
+
+    JdbcPaimonServingCatalog(DataSource db, SourceCatalogDeployment deployment,
+            java.util.function.Predicate<org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification.Source>
+                    paimonOssLogicalRead) {
+        this.paimonOssLogicalRead = Objects.requireNonNull(paimonOssLogicalRead);
         this.selection = new JdbcPaimonCatalogSelection(db, deployment);
         this.deployment = Objects.requireNonNull(deployment, "deployment");
         this.retained = new JdbcPaimonRetainedPublications(db);
+    }
+
+    @Override
+    public boolean supportsOssLogicalRead(
+            org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification.Source source) {
+        var declaration = source.catalog();
+        return declaration.getCatalogName().equals(deployment.catalog())
+                && declaration.getCatalogIncarnationId().equals(deployment.incarnation())
+                && declaration.getCatalogRevision() == deployment.revision() && paimonOssLogicalRead.test(source);
     }
 
     @Override public Optional<Selected> select(SourceTableKey key, OptionalLong snapshot) {

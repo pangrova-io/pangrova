@@ -105,11 +105,26 @@ public final class PangrovaWorkerMain {
             java.util.Optional<TrustedReleaseEvidence.VerifiedRole> realtimeHistoryAcceptance,
             java.util.Optional<TrustedReleaseEvidence.VerifiedRole> ossBlobReadAcceptance,
             TrustedOfficialIndexWorkerRelease officialIndex) {
+        installConfiguredRoles(configuration, bootstrap, originalPaimon, originalIceberg,
+                realtimeHistoryAcceptance, ossBlobReadAcceptance, officialIndex, java.util.Optional.empty());
+    }
+
+    /** Ordinary startup never supplies the independent original OSS Paimon logical release. */
+    @org.pangrova.common.api.annotation.Internal
+    public static void installConfiguredRoles(PangrovaConfiguration configuration, WorkerBootstrap bootstrap,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalPaimonRole> originalPaimon,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalIcebergRole> originalIceberg,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> realtimeHistoryAcceptance,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> ossBlobReadAcceptance,
+            TrustedOfficialIndexWorkerRelease officialIndex,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> paimonOssLogicalReadAcceptance) {
+        var paimonOssRead = paimonOssLogicalReadAcceptance.map(PangrovaWorkerMain::paimonOssLogicalReadQualification);
         var realtimeHistory = realtimeHistoryAcceptance.map(PangrovaWorkerMain::realtimeHistoryQualification);
         var ossBlobRead = ossBlobReadAcceptance.map(PangrovaWorkerMain::ossBlobReadQualification);
         var officialQualifications = officialIndex.qualifications();
         var proofs = java.util.stream.Stream.concat(
-                java.util.stream.Stream.of(realtimeHistoryAcceptance, ossBlobReadAcceptance)
+                java.util.stream.Stream.of(realtimeHistoryAcceptance, ossBlobReadAcceptance,
+                                paimonOssLogicalReadAcceptance)
                         .flatMap(java.util.Optional::stream), officialIndex.proofs().stream()).toList();
         if (!proofs.isEmpty()) proofs.forEach(proof -> requireSameWorkerRelease(proofs.get(0), proof));
         if (originalPaimon.isPresent() || originalIceberg.isPresent()) {
@@ -121,7 +136,18 @@ public final class PangrovaWorkerMain {
         CdcWorkerRuntimeBootstrap.install(configuration, bootstrap);
         realtimeHistory.ifPresent(bootstrap::installQualifiedRealtimeHistoryRead);
         ossBlobRead.ifPresent(bootstrap::installQualifiedOriginalOssBlobRead);
+        paimonOssRead.ifPresent(bootstrap::installQualifiedPaimonOssLogicalRead);
         if (!officialQualifications.isEmpty()) bootstrap.installQualifiedOfficialIndex(officialQualifications);
+    }
+
+    static org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification paimonOssLogicalReadQualification(
+            TrustedReleaseEvidence.VerifiedRole verified) {
+        var acceptance = verified.acceptance();
+        if (acceptance.role() != TrustedReleaseEvidence.Role.PAIMON_OSS_LOGICAL_READ) {
+            throw new IllegalArgumentException("Expected independent original Paimon OSS logical read acceptance");
+        }
+        return new org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification(acceptance.cohorts(),
+                acceptance.acceptanceSha256(), verified.observedArtifacts().inventorySha256());
     }
 
     static LanceOssBlobReadQualification ossBlobReadQualification(TrustedReleaseEvidence.VerifiedRole verified) {

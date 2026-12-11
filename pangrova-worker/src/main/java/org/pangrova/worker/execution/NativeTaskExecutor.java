@@ -56,6 +56,7 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
     private volatile org.pangrova.worker.catalog.NativeScalarReadTaskQualification scalarReadQualification;
     private volatile org.pangrova.worker.catalog.NativeOfficialReadTaskQualification officialReadQualification;
     private volatile org.pangrova.worker.catalog.NativeRealtimeHistoryReadTaskQualification historyReadQualification;
+    private volatile org.pangrova.worker.catalog.NativePaimonOssLogicalReadQualification paimonOssLogicalRead;
 
     /** Explicit private qualification only; ordinary bootstrap never installs this owner. */
     @org.pangrova.common.api.annotation.Internal
@@ -82,6 +83,16 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
             throw new IllegalStateException("Original retained event read already qualified");
         }
         historyReadQualification = java.util.Objects.requireNonNull(qualification);
+    }
+
+    /** Installs only the independently verified original Paimon OSS logical READ role. */
+    @org.pangrova.common.api.annotation.Internal
+    public synchronized void installPaimonOssLogicalRead(
+            org.pangrova.worker.catalog.NativePaimonOssLogicalReadQualification qualification) {
+        if (paimonOssLogicalRead != null) {
+            throw new IllegalStateException("Original Paimon OSS logical read already qualified");
+        }
+        paimonOssLogicalRead = java.util.Objects.requireNonNull(qualification);
     }
 
     /** Serializes only in-memory admission with close; never held during JNI. */
@@ -165,6 +176,31 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
         return createWithTaskControl(admission, new NativeMultipartCallbacks(control));
     }
 
+    private org.pangrova.protocol.v2.TaskRequest prepareLocalStorage(
+            org.pangrova.protocol.v2.TaskRequest request) {
+        if (org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification.containsCandidate(request)) {
+            return java.util.Optional.ofNullable(paimonOssLogicalRead).orElseThrow(() ->
+                    new IllegalStateException("No qualified original Paimon OSS logical READ task owner"))
+                    .prepare(request, catalogRuntime);
+        }
+        if (org.pangrova.worker.catalog.NativeRealtimeHistoryReadTaskQualification.containsHistory(request)) {
+            return java.util.Optional.ofNullable(historyReadQualification).orElseThrow(() ->
+                    new IllegalStateException("No qualified original retained event READ task owner"))
+                    .prepare(request, catalogRuntime);
+        }
+        if (org.pangrova.worker.catalog.NativeOfficialReadTaskQualification.containsOfficial(request)) {
+            return java.util.Optional.ofNullable(officialReadQualification).orElseThrow(() ->
+                    new IllegalStateException("No qualified original official ranked READ task owner"))
+                    .prepare(request, catalogRuntime);
+        }
+        if (org.pangrova.worker.catalog.NativeScalarReadTaskQualification.containsScalar(request)) {
+            return java.util.Optional.ofNullable(scalarReadQualification).orElseThrow(() ->
+                    new IllegalStateException("No qualified original scalar READ task owner"))
+                    .prepare(request, catalogRuntime);
+        }
+        return org.pangrova.worker.catalog.WorkerNativeStorageTasks.prepare(request, catalogRuntime);
+    }
+
     private long createWithTaskControl(ValidatedTaskSubmission admission, NativeMultipartCallbacks multipartCallbacks) {
         var envelope = admission.submission();
         var request = envelope.taskRequest();
@@ -175,19 +211,7 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
         }
         var owner = prepareCreation(request);
         try {
-            var local = org.pangrova.worker.catalog.NativeRealtimeHistoryReadTaskQualification.containsHistory(request)
-                    ? java.util.Optional.ofNullable(historyReadQualification).orElseThrow(() ->
-                            new IllegalStateException("No qualified original retained event READ task owner"))
-                            .prepare(request, catalogRuntime)
-                    : org.pangrova.worker.catalog.NativeOfficialReadTaskQualification.containsOfficial(request)
-                    ? java.util.Optional.ofNullable(officialReadQualification).orElseThrow(() ->
-                            new IllegalStateException("No qualified original official ranked READ task owner"))
-                            .prepare(request, catalogRuntime)
-                    : org.pangrova.worker.catalog.NativeScalarReadTaskQualification.containsScalar(request)
-                    ? java.util.Optional.ofNullable(scalarReadQualification).orElseThrow(() ->
-                            new IllegalStateException("No qualified original scalar READ task owner"))
-                            .prepare(request, catalogRuntime)
-                    : org.pangrova.worker.catalog.WorkerNativeStorageTasks.prepare(request, catalogRuntime);
+            var local = prepareLocalStorage(request);
             if (hasCopyInput) {
                 owner.copyReadBudget = new org.pangrova.worker.copy.CopyTaskReadBudget(
                         request.getResourceGrant().getObjectStoreReadBytes());

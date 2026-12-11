@@ -57,10 +57,17 @@ std::unique_ptr<ScopedObjectVersionReader> openScopedPaimonDeletionVectorReader(
   const auto& storage = *context.storage;
   const auto& tenant = storage.tenant_id();
   (void)split::requireExactSourceStorageRoute(source, storage, tenant);
-  if (source.provider != protocol::v2::ExactObjectRevisionRef::PROVIDER_S3) {
-    throw std::invalid_argument("Retained Paimon MOW vector provider is not qualified");
+  if (source.provider == protocol::v2::ExactObjectRevisionRef::PROVIDER_S3) {
+    return openScopedS3SourceReader(source, storage, tenant);
   }
-  return openScopedS3SourceReader(source, storage, tenant);
+#ifdef PANGROVA_LINK_OSS_READER
+  if (source.provider == protocol::v2::ExactObjectRevisionRef::PROVIDER_OSS &&
+      storage.has_qualified_paimon_oss_logical_read() &&
+      storage.qualified_paimon_oss_logical_read().scope_sha256() == source.scope_sha256) {
+    return openPrivateOssSourceReader(source, storage, tenant);
+  }
+#endif
+  throw std::invalid_argument("Retained Paimon MOW vector provider is not qualified");
 }
 
 }  // namespace pangrova::resource

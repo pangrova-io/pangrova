@@ -24,6 +24,24 @@ public final class NativeReadReceiptPorts {
     private volatile Function<CatalogDescriptor, Optional<NativeDatasetReadReceiptPort>> resolver;
     private volatile ScalarQualificationResolver scalarQualification;
     private volatile OfficialQualificationResolver officialQualification;
+    private volatile BiPredicate<org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification.Source,
+            org.pangrova.coordinator.worker.WorkerInfo> paimonOssLogicalRead;
+
+    /** Independent release placement over the registered Worker inventory, not a new read permission. */
+    public synchronized void bindPrivatePaimonOssLogicalRead(
+            BiPredicate<org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification.Source,
+                    org.pangrova.coordinator.worker.WorkerInfo> placement) {
+        if (paimonOssLogicalRead != null) {
+            throw new IllegalStateException("Original Paimon OSS logical placement is already installed");
+        }
+        paimonOssLogicalRead = Objects.requireNonNull(placement);
+    }
+
+    boolean supportsPaimonOssLogicalRead(org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification.Source source,
+            org.pangrova.coordinator.worker.WorkerInfo worker) {
+        var installed = paimonOssLogicalRead;
+        return installed != null && installed.test(source, worker);
+    }
 
     /** Actual private host proof, not a credential or a new retained snapshot lease. */
     public record ScalarQualification(ConnectorQueryAuthority owner, SourceRetentionIdentity publication,

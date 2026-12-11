@@ -66,6 +66,7 @@ final class LeafStageDispatcher {
     private final boolean remoteShuffle;
     private final boolean localShuffle;
     private final StagePartitionDispatcher partitions;
+    private final NativeReadReceiptPorts retainedReadPlacement;
 
     LeafStageDispatcher(org.pangrova.coordinator.scheduler.TaskDispatcher dispatcher,
                         QueryStateJournal stateJournal,
@@ -80,6 +81,7 @@ final class LeafStageDispatcher {
         this.descriptorEncoder = options.descriptorEncoder();
         this.remoteShuffle = options.remoteShuffle();
         this.localShuffle = options.localShuffle();
+        this.retainedReadPlacement = options.retainedReadPlacement();
         this.partitions = new StagePartitionDispatcher(dispatcher, canceller, options.taskAccessBinder(),
                 stateJournal == null ? null : stateJournal::appendTaskIssuancesSync);
     }
@@ -89,7 +91,15 @@ final class LeafStageDispatcher {
             boolean localShuffle,
             ExternalShuffleDescriptorEncoder descriptorEncoder,
             boolean remoteShuffle,
-            UnaryOperator<SubmitTaskRequest> taskAccessBinder) {}
+            UnaryOperator<SubmitTaskRequest> taskAccessBinder,
+            NativeReadReceiptPorts retainedReadPlacement) {
+        LeafDispatchOptions(PublishedGenerationBindingResolver artifactBindingResolver, boolean localShuffle,
+                ExternalShuffleDescriptorEncoder descriptorEncoder, boolean remoteShuffle,
+                UnaryOperator<SubmitTaskRequest> taskAccessBinder) {
+            this(artifactBindingResolver, localShuffle, descriptorEncoder, remoteShuffle, taskAccessBinder,
+                    new NativeReadReceiptPorts());
+        }
+    }
 
     record LeafDispatch(
             StageExecutionContext execution,
@@ -241,14 +251,7 @@ final class LeafStageDispatcher {
         var bindings = input.boundPlan().operatorBindings();
         for (int partition = 0; partition < prepared.taskCount(); partition++) {
             long work = prepared.partitionWork().get(partition);
-            var worker = input.indexReadWorker().isPresent()
-                    ? selectIndexReadWorker(input, prepared)
-                    : input.synchronousInsert().isPresent()
-                            ? prepared.placement().selectMatching(input.session().tenantId(),
-                                    input.synchronousInsert().orElseThrow()::supportsWorker)
-                            : prepared.placement().selectCohortWorker(input.session().tenantId(),
-                                    work > 0 ? prepared.partitionFilePaths().get(partition) : List.of(),
-                                    bindings, work, windowWork, assigned);
+            var worker = selectCohortWorker(input, prepared, partition, work, bindings, windowWork, assigned);
             selected.add(worker);
             assigned.merge(worker.workerExecutionIdentity(), 1, Integer::sum);
             if (work > 0) {
@@ -441,8 +444,47 @@ final class LeafStageDispatcher {
         return List.copyOf(result);
     }
 
+    private WorkerInfo selectCohortWorker(LeafDispatch input, PreparedDispatch prepared, int partition, long work,
+            List<OperatorBinding> bindings, Map<WorkerExecutionIdentity, Double> windowWork,
+            Map<WorkerExecutionIdentity, Integer> assigned) {
+        var retained = selectPaimonOssLogicalWorker(input, prepared, partition);
+        if (retained.isPresent()) return retained.orElseThrow();
+        if (input.indexReadWorker().isPresent()) return selectIndexReadWorker(input, prepared);
+        if (input.synchronousInsert().isPresent()) {
+            return prepared.placement().selectMatching(input.session().tenantId(),
+                    input.synchronousInsert().orElseThrow()::supportsWorker);
+        }
+        return prepared.placement().selectCohortWorker(input.session().tenantId(),
+                work > 0 ? prepared.partitionFilePaths().get(partition) : List.of(),
+                bindings, work, windowWork, assigned);
+    }
+
+    private Optional<WorkerInfo> selectPaimonOssLogicalWorker(LeafDispatch input, PreparedDispatch prepared,
+            int partition) {
+        var splits = prepared.partitionedSplits().get(partition);
+        if (splits.stream().noneMatch(
+                org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification::isCandidate)) {
+            return Optional.empty();
+        }
+        if (input.writeConfig() != null || input.indexReadWorker().isPresent()
+                || !input.boundPlan().operatorBindings().isEmpty()) {
+            throw new IllegalArgumentException("Paimon OSS logical placement requires its original READ stage");
+        }
+        var tenant = input.session().tenantId();
+        var source = org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification.source(splits.get(0), tenant);
+        for (var split : splits) {
+            if (!source.equals(org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification.source(split, tenant))) {
+                throw new IllegalArgumentException("Paimon OSS logical placement requires one original retained scope");
+            }
+        }
+        return Optional.of(prepared.placement().selectMatching(tenant,
+                worker -> retainedReadPlacement.supportsPaimonOssLogicalRead(source, worker)));
+    }
+
     private WorkerInfo selectWorker(LeafDispatch input, PreparedDispatch prepared, int partition, long work,
             Map<WorkerExecutionIdentity, Double> windowWork) {
+        var retained = selectPaimonOssLogicalWorker(input, prepared, partition);
+        if (retained.isPresent()) return retained.orElseThrow();
         if (input.indexReadWorker().isPresent()) return selectIndexReadWorker(input, prepared);
         String tenantId = input.session().tenantId();
         var bindings = input.boundPlan().operatorBindings();

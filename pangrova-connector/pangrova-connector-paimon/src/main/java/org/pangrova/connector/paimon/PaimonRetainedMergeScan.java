@@ -50,12 +50,13 @@ final class PaimonRetainedMergeScan {
     static ConnectorReadSelection inspect(PaimonAcceptedRequest accepted,
             Iterator<CatalogObjectMembership.Receipt> originalMembers, ObjectLocation location,
             Supplier<ObjectStoreAccessorProvider> stores, SourceCatalogDeclaration declaration,
-            Consumer<PaimonRetainedPublication> owner, Runnable checkpoint,
+            boolean qualifiedOss, Consumer<PaimonRetainedPublication> owner, Runnable checkpoint,
             Consumer<List<PaimonRetainedFileRead.Candidate>> visitor) throws IOException {
-        // Same existing qualified ordinary Native reader cohort. OSS and protected physical
+        // Original S3 or the independent qualified OSS logical Native reader. Protected physical
         // locators remain closed until their own full qualification.
-        if (location.profile().type() != StorageType.S3) {
-            throw new IllegalArgumentException("Paimon merge requires the original qualified S3 reader");
+        if (location.profile().type() != StorageType.S3
+                && !(qualifiedOss && location.profile().type() == StorageType.OSS)) {
+            throw new IllegalArgumentException("Paimon merge requires its qualified original exact reader");
         }
         var publication = accepted.accepted();
         PaimonCatalogAppendSession.requireRetainedRoute(publication.root().scope(), location);
