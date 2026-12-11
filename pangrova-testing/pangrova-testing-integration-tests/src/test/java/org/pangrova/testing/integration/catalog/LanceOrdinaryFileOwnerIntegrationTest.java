@@ -219,7 +219,7 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
                 try (var allocator = new RootAllocator();
                         var sdk = Dataset.open(allocator, sdkFile.getParent().getParent().toString(),
                                 new com.lancedb.lance.ReadOptions.Builder().build())) {
-                    reopenTerminalPublication(db, original, task, data, sidecar, sdk.countRows());
+                    reopenTerminalPublication(db, original, task, data, sidecar, sdk.countRows(), control);
                 }
             }
         }
@@ -294,7 +294,7 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
 
     /** The original terminal journal plus the unchanged durable write context, not a live Worker authorization. */
     private static void reopenTerminalPublication(DataSource db, Original original, TaskRequest task,
-            ExactReceipt data, ExactReceipt transaction, long rows) {
+            ExactReceipt data, ExactReceipt transaction, long rows, OrdinaryFileCustodyTestTransport control) {
         var attempt = task.getAttempt();
         var owner = attempt.getExecutionOwner();
         var binding = task.getExecutionOptions().getWrite().getOutputBinding().getLance();
@@ -345,6 +345,7 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
         });
         // Still only unpublished PREPARING: no Native final manifest or CAS has occurred.
         assertThat(original.catalog().reopenOrdinaryPublication(reservation)).isEqualTo(elected);
+        issueAndReopenPreparation(original, task, reservation, elected, fragment, control);
         try (var c = db.getConnection(); var read = c.prepareStatement("""
                 SELECT p.state,p.exact_revision_scope_sha256,o.ordinary_publication_fingerprint,
                     ordinary_final_transaction_relative(p.fingerprint) AS final_transaction,
@@ -372,6 +373,53 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
     private static org.pangrova.worker.jni.NativeOrdinaryFileCallbacks.StartReceipt start(
             org.pangrova.worker.jni.NativeOrdinaryFileCallbacks control, boolean data, long bytes, byte[] sha) {
         return data ? control.start(bytes, sha) : control.startTransaction(bytes, sha);
+    }
+
+    private static void issueAndReopenPreparation(Original original, TaskRequest task,
+            org.pangrova.connector.api.metadata.SourcePublicationReservation reservation,
+            org.pangrova.protocol.catalog.LanceOrdinaryPublication elected, LanceWriteFragment fragment,
+            OrdinaryFileCustodyTestTransport control) {
+        var originalOwner = task.getAttempt().getExecutionOwner();
+        var schema = com.google.protobuf.ByteString.copyFrom(HexFormat.of()
+                .parseHex(reservation.exactRevisionScopeSha256()));
+        var requestBuilder = org.pangrova.protocol.v2.PrepareDistributedWriteRequest.newBuilder()
+                .setSecurity(task.getSecurity()).setExecutionId(reservation.executionId())
+                .setCommitFingerprint(reservation.fingerprint()).setExecutionOwner(originalOwner)
+                .setIntentExecutionOwner(originalOwner).setControlEpoch(1).setDeadlineEpochMs(task.getDeadlineEpochMs())
+                .setOrdinaryTargetWorker(original.worker().identity()).setOrdinaryTargetWorkerId(original.worker().id())
+                .setObjectPageSize(org.pangrova.connector.api.metadata.SourceObjectPage.MAX_PAGE_OBJECTS)
+                .setReservation(org.pangrova.protocol.v2.SourcePublicationReservation.newBuilder()
+                        .setTableId(reservation.base().tableId()).setTableGeneration(reservation.base().generation())
+                        .setTenantId(reservation.base().key().tenant())
+                        .setManifestRelativePath(reservation.manifestRelativePath())
+                        .setExactRevisionScopeSha256(schema))
+                .addFragments(org.pangrova.protocol.v2.DistributedWriteFragment.newBuilder()
+                        .setTaskAttempt(fragment.getTaskAttempt()).setCommitMetadata(fragment.toByteString())
+                        .setSha256(ProtocolChecksums.sha256(fragment.toByteArray())));
+        try {
+            requestBuilder.setOutputBinding(WriteOutputBinding.parseFrom(original.task().logicalOutput()));
+        } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
+            throw new IllegalStateException("Malformed original fixture binding", malformed);
+        }
+        var request = requestBuilder.build();
+        var issuance = original.catalog().issueOrdinaryPreparation(reservation, request,
+                "http://worker:8081/v1/native-dataset/control");
+        var dispatched = request.toBuilder().setInvocationId(issuance.invocationId()).build();
+        var proof = original.catalog().reopenOrdinaryPreparation(dispatched,
+                org.pangrova.protocol.execution.identity.WorkerExecutionIdentity.from(original.worker().identity()));
+        var encoded = org.pangrova.protocol.rest.task.OrdinaryPublicationWire.encodeProof(proof);
+        var decoded = org.pangrova.protocol.rest.task.OrdinaryPublicationWire.decodeProof(dispatched, encoded);
+        assertThat(decoded.issuance().invocationId()).isEqualTo(issuance.invocationId());
+        assertThat(decoded.issuance().requestSha256()).containsExactly(issuance.requestSha256());
+        assertThat(decoded.publication().winners()).isEqualTo(elected.winners());
+        assertThat(decoded.publication().reservation().base().payload())
+                .containsExactly(elected.reservation().base().payload());
+        assertThat(decoded.publication().transactionRelativePath()).isEqualTo(elected.transactionRelativePath());
+        var authenticated = control.reopenPublication(dispatched);
+        assertThat(authenticated.invocation().invocationId()).isEqualTo(issuance.invocationId());
+        assertThat(authenticated.invocation().requestSha256()).containsExactly(issuance.requestSha256());
+        assertThat(authenticated.publication().winners()).isEqualTo(elected.winners());
+        assertThat(authenticated.publication().transactionRelativePath()).isEqualTo(elected.transactionRelativePath());
     }
 
     private static byte[] independentlyRead(ObjectLocation root, LanceOrdinaryFileAuthority.Output output,

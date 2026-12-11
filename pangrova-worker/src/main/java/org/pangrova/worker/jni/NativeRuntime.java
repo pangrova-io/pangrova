@@ -312,6 +312,40 @@ public final class NativeRuntime {
 
     // --- Internal native methods ---
     // JNI symbol names: Java_org_pangrova_worker_jni_NativeRuntime_nativeCreateTaskExecutor etc.
+    /** Original admitted ordinary publication; returns only joined official candidate bytes. */
+    public static byte[] prepareOrdinaryInitialCandidate(byte[] requestBytes, byte[] proofBytes, byte[] storage) {
+        requireInitialized();
+        try {
+            var request = org.pangrova.protocol.v2.PrepareDistributedWriteRequest.parseFrom(requestBytes);
+            var proof = org.pangrova.protocol.http.OriginalOrdinaryPublicationProof.parseFrom(proofBytes);
+            var confirmed = org.pangrova.protocol.rest.task.OrdinaryPublicationWire.decodeProof(request, proof);
+            int count = proof.getWinnersCount();
+            byte[][] data = new byte[count][];
+            byte[][] transaction = new byte[count][];
+            byte[][] attempts = new byte[count][];
+            long[] rows = new long[count];
+            for (int index = 0; index < count; index++) {
+                var winner = proof.getWinners(index);
+                data[index] = winner.getData().toByteArray();
+                transaction[index] = winner.getTransaction().toByteArray();
+                attempts[index] = winner.getAttempt().toByteArray();
+                rows[index] = winner.getRows();
+            }
+            byte[][] candidate = nativePrepareOrdinaryInitialCandidate0(requestBytes, storage,
+                    data, transaction, attempts, rows, confirmed.publication().timestampMs());
+            if (candidate == null || candidate.length != 2) {
+                throw new IllegalStateException("Original SDK returned no joined candidate");
+            }
+            return org.pangrova.protocol.rest.task.OrdinaryPublicationWire.encodeCandidate(
+                    candidate[0], candidate[1], confirmed.publication().rows()).toByteArray();
+        } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
+            throw new IllegalArgumentException("Malformed original ordinary publication proof", malformed);
+        }
+    }
+
+    private static native byte[][] nativePrepareOrdinaryInitialCandidate0(byte[] request, byte[] storage,
+            byte[][] data, byte[][] transaction, byte[][] attempts, long[] rows, long timestampMs);
+
     private static native long nativeCreateTaskExecutor0(byte[] taskRequestProto);
     private static native long nativeCreateTaskExecutorWithTrace0(byte[] taskRequestProto, String traceId);
     private static native long nativeCreateTaskExecutorWithTraceContext0(byte[] taskRequestProto, String traceId,

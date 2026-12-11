@@ -41,34 +41,46 @@ class LanceOriginalReadOwners final {
         !members.front()->has_revision() || members.front()->revision().size_bytes() != accepted.size_bytes()) {
       throw std::invalid_argument("Original Lance physical receipts require their admitted owner");
     }
-    const auto deadline = originalLease->exactReadDeadline(originalDeadlineEpochMs);
-    if (!deadline) throw resource::ScopedRangeReadError(resource::RangeStatus::DEADLINE);
-    originalLease->requireReadActive(*deadline, until);
-    const auto factory = std::make_shared<const Factory>(std::move(originalFactory));
-    // Local-only owner allocation. The provider reader is opened lazily by the
-    // first actual callback, only after the SDK validates its exact selection.
-    // No data-object transport is entered while assembling the cohort.
-    std::vector<std::unique_ptr<Object>> contexts;
-    contexts.reserve(members.size());
-    auto add = [&](const LanceReadObjectReceipt& receipt) {
-      if (!receipt.has_revision() || receipt.revision().provider() != ExactObjectRevisionRef::PROVIDER_S3 ||
-          receipt.revision().scope_sha256() != accepted.exact_revision_scope_sha256()) {
-        throw std::invalid_argument("Original Lance read differs from its qualified original source scope");
-      }
-      (void)resource::requireRetainedExactObjectRoute(receipt.revision(),
-          accepted.dataset_uri() + "/" + receipt.relative_path(), accepted.catalog(), accepted.dataset_uri(),
-          resource::ExactObjectRouteProfile::ManagedSource, storage, originalTenant);
-      contexts.push_back(std::make_unique<Object>(receipt, originalLease,
-          originalDeadlineEpochMs, until, factory));
-    };
-    for (const auto* receipt : members) add(*receipt);
-    // Until the complete table has been allocated, unique_ptr owns every
-    // context, including exceptional construction. Then the slots own them.
-    slots_.reserve(contexts.size());
-    for (const auto& context : contexts) {
-      slots_.push_back({context.get(), &stat, &read, &cancel, &close});
+    initialize(members, originalLease, originalDeadlineEpochMs, until, std::move(originalFactory),
+        [&](const LanceReadObjectReceipt& receipt) {
+          if (!receipt.has_revision() || receipt.revision().provider() != ExactObjectRevisionRef::PROVIDER_S3 ||
+              receipt.revision().scope_sha256() != accepted.exact_revision_scope_sha256()) {
+            throw std::invalid_argument("Original Lance read differs from its qualified original source scope");
+          }
+          (void)resource::requireRetainedExactObjectRoute(receipt.revision(),
+              accepted.dataset_uri() + "/" + receipt.relative_path(), accepted.catalog(), accepted.dataset_uri(),
+              resource::ExactObjectRouteProfile::ManagedSource, storage, originalTenant);
+        });
+  }
+
+  // Initial ordinary publication has no accepted manifest. Its existing
+  // original finalizer is the governing scope (not a fabricated accepted
+  // source or borrow of the maintenance authority).
+  LanceOriginalReadOwners(const protocol::v2::CatalogExecutionBinding& catalog, const std::string& root,
+      const std::string& scope, std::span<const protocol::v2::LanceReadObjectReceipt* const> members,
+      const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& originalTenant,
+      std::shared_ptr<Lease> originalLease, uint64_t originalDeadlineEpochMs, Lease::Deadline until,
+      Factory originalFactory) {
+    using namespace protocol::v2;
+    if (!originalLease || !originalFactory || !originalDeadlineEpochMs || members.empty() ||
+        members.size() > 512 || members.size() % 2 != 0 || scope.size() != 32 ||
+        !storage.has_ordinary_oss_write_policy() || storage.ordinary_oss_write_policy().scope_sha256() != scope ||
+        storage.tenant_id() != originalTenant || catalog.SerializeAsString() != storage.catalog().SerializeAsString() ||
+        std::any_of(members.begin(), members.end(), [](auto* receipt) { return !receipt; })) {
+      throw std::invalid_argument("Original initial publication requires its exact joined receipt cohort");
     }
-    for (auto& context : contexts) (void)context.release();
+    const auto originalCatalog = catalog.SerializeAsString();
+    initialize(members, originalLease, originalDeadlineEpochMs, until, std::move(originalFactory),
+        [&](const LanceReadObjectReceipt& receipt) {
+          const auto& revision = receipt.revision();
+          if (!receipt.has_revision() || revision.provider() != ExactObjectRevisionRef::PROVIDER_OSS ||
+              revision.scope_sha256() != scope || !resource::validExactObjectRevisionEnvelope(revision)) {
+            throw std::invalid_argument("Original ordinary receipt differs from its exact OSS write scope");
+          }
+          const auto uri = root + "/" + receipt.relative_path();
+          (void)resource::requireOrdinaryOssWriteRoute({revision.provider(), uri, revision.object_key(),
+              scope, originalCatalog, root, resource::ExactObjectRouteProfile::ManagedSource}, storage, originalTenant);
+        });
   }
 
   ~LanceOriginalReadOwners() {
@@ -84,6 +96,29 @@ class LanceOriginalReadOwners final {
   std::span<LanceCJoinedReadOwner> slots() noexcept { return slots_; }
 
  private:
+  using Validator = std::function<void(const protocol::v2::LanceReadObjectReceipt&)>;
+  void initialize(std::span<const protocol::v2::LanceReadObjectReceipt* const> members,
+      const std::shared_ptr<Lease>& originalLease, uint64_t originalDeadlineEpochMs, Lease::Deadline until,
+      Factory originalFactory, const Validator& validate) {
+    const auto deadline = originalLease->exactReadDeadline(originalDeadlineEpochMs);
+    if (!deadline) throw resource::ScopedRangeReadError(resource::RangeStatus::DEADLINE);
+    originalLease->requireReadActive(*deadline, until);
+    const auto factory = std::make_shared<const Factory>(std::move(originalFactory));
+    // Local-only owner allocation. Open each physical reader lazily after
+    // the SDK consumes the original exact selection, not at cohort assembly.
+    std::vector<std::unique_ptr<Object>> contexts;
+    contexts.reserve(members.size());
+    for (const auto* receipt : members) {
+      validate(*receipt);
+      contexts.push_back(std::make_unique<Object>(*receipt, originalLease, originalDeadlineEpochMs, until, factory));
+    }
+    slots_.reserve(contexts.size());
+    for (const auto& context : contexts) {
+      slots_.push_back({context.get(), &stat, &read, &cancel, &close});
+    }
+    for (auto& context : contexts) (void)context.release();
+  }
+
   using Status = resource::RangeStatus;
   static int32_t code(Status status) noexcept { return -static_cast<int32_t>(status); }
 

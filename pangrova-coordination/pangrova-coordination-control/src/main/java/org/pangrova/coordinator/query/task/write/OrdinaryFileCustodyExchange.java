@@ -12,6 +12,9 @@ import org.pangrova.protocol.http.FilePutPermission;
 import org.pangrova.protocol.http.FileStartedWithoutReceipt;
 import org.pangrova.protocol.http.TaskFileCustodyReply;
 import org.pangrova.protocol.http.TaskFileCustodyRequest;
+import org.pangrova.protocol.http.OrdinaryPublicationProofRequest;
+import org.pangrova.protocol.http.OriginalOrdinaryPublicationProof;
+import org.pangrova.protocol.rest.task.OrdinaryPublicationWire;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.storage.ObjectRevisionCodec;
 
@@ -92,6 +95,25 @@ public final class OrdinaryFileCustodyExchange {
             default -> throw new IllegalArgumentException("Missing original file operation");
         }
         return reply.build();
+    }
+
+    /** Only the existing registered Worker transport may reopen its exact original publication issue. */
+    public OriginalOrdinaryPublicationProof reopenPublication(WorkerExecutionIdentity authenticatedWorker,
+            OrdinaryPublicationProofRequest request) {
+        if (!request.getUnknownFields().asMap().isEmpty() || !request.hasOriginal()
+                || request.getSerializedSize() > OrdinaryPublicationWire.MAX_REQUEST_BYTES + 1024) {
+            throw new IllegalArgumentException("Malformed original publication callback");
+        }
+        var original = request.getOriginal();
+        if (!original.hasOutputBinding() || !original.getOutputBinding().hasLance()
+                || !original.getOutputBinding().getLance().hasCatalog()) {
+            throw new IllegalArgumentException("Original publication callback lacks its exact Catalog descriptor");
+        }
+        var catalog = original.getOutputBinding().getLance().getCatalog();
+        var deployment = new SourceCatalogDeployment(catalog.getCatalogName(), catalog.getCatalogIncarnationId(),
+                catalog.getCatalogRevision());
+        var confirmed = authorities.apply(deployment).reopenOrdinaryPreparation(original, authenticatedWorker);
+        return OrdinaryPublicationWire.encodeProof(confirmed);
     }
 
     private static void start(Session session, Output output, TaskFileCustodyReply.Builder reply) {

@@ -151,6 +151,8 @@ mod modern_selected_read_ffi;
 mod modern_ordinary_compaction_ffi;
 #[cfg(feature = "official-candidate")]
 mod modern_ordinary_file_ffi;
+#[cfg(feature = "official-candidate")]
+mod modern_initial_publication_ffi;
 #[cfg(feature = "native-read-abi")]
 #[path = "exact_s3_transport.rs"]
 mod exact_s3_transport;

@@ -326,6 +326,25 @@ typedef struct LanceCJoinedReadOwner {
   void (*close)(void*);
 } LanceCJoinedReadOwner;
 
+// Original ordinary initial candidate. The two joined slots for each input
+// are ordered DATA, TRANSACTION and no provider write is performed here.
+typedef struct LanceCOrdinaryInitialInput {
+  const uint8_t* data;
+  size_t data_len;
+  const uint8_t* transaction;
+  size_t transaction_len;
+  uint8_t attempt_sha256[32];
+  uint64_t rows;
+} LanceCOrdinaryInitialInput;
+
+int32_t lance_ffi_ordinary_initial_prepare(const char* dataset_uri,
+    const uint8_t* scope, const uint8_t* schema_fence, const char* fingerprint,
+    uint64_t timestamp_ms, uint64_t deadline, uint64_t metadata_budget,
+    const LanceCOrdinaryInitialInput* inputs, size_t count,
+    LanceCJoinedReadOwner* owners, size_t owner_count, LanceCBuffer* out_transaction,
+    LanceCBuffer* out_manifest, uint64_t* out_rows);
+
+
 // Distinct selected cursor on the same pinned official SDK and ABI. It
 // consumes the original frozen ScanPartitionDetail and its host-owned
 // exact object contexts, not an ordinary reader or a new task admission.

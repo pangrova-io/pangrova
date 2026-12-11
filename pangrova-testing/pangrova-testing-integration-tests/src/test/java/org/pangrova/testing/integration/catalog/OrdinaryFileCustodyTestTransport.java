@@ -63,6 +63,21 @@ final class OrdinaryFileCustodyTestTransport implements AutoCloseable {
                 message.getResponseBody().write(response);
             }
         });
+        server.createContext("/v1/task/ordinary-publication/proof", message -> {
+            try (message) {
+                var tls = ((HttpsExchange) message).getSSLSession();
+                var cert = (X509Certificate) tls.getPeerCertificates()[0];
+                if (!"POST".equals(message.getRequestMethod()) || !"Bearer fixture-task-service".equals(
+                        message.getRequestHeaders().getFirst("Authorization"))) {
+                    message.sendResponseHeaders(403, -1);
+                    return;
+                }
+                var response = receiver.reopenPublication(cert, message.getRequestBody()).toByteArray();
+                message.getResponseHeaders().set("Content-Type", "application/x-protobuf");
+                message.sendResponseHeaders(200, response.length);
+                message.getResponseBody().write(response);
+            }
+        });
         String origin = "https://localhost:" + server.getAddress().getPort();
         worker = new RemoteTaskStatusReporter(origin, new NoOpTracingProvider(), new NoOpMetricsProvider(),
                 "fixture-task-service", workerTls);
@@ -75,6 +90,11 @@ final class OrdinaryFileCustodyTestTransport implements AutoCloseable {
         return new org.pangrova.worker.jni.NativeOrdinaryFileCallbacks(
                 new org.pangrova.protocol.task.ValidatedTaskSubmission(
                         org.pangrova.protocol.rest.task.SubmitTaskRequest.from(original)), scope, worker);
+    }
+
+    org.pangrova.worker.dataset.OrdinaryPublicationControl.Confirmed reopenPublication(
+            org.pangrova.protocol.v2.PrepareDistributedWriteRequest dispatched) {
+        return worker.ordinaryPublicationTransport().orElseThrow().reopen(dispatched);
     }
 
     @Override

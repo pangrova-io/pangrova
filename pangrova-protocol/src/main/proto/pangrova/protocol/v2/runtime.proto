@@ -300,6 +300,10 @@ message PrepareDistributedWriteRequest {
   string after_object_path = 15;
   uint32 object_page_size = 16;
   string invocation_id = 17;
+  // Private initial ordinary publication: the actual registered target is
+  // frozen in the original issuance SHA before choosing its nonce.
+  WorkerExecutionIdentity ordinary_target_worker = 18;
+  string ordinary_target_worker_id = 19;
 }
 
 message SourcePublicationReservation {

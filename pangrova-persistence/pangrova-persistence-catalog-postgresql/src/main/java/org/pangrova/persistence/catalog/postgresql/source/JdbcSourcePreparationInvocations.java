@@ -50,6 +50,29 @@ final class JdbcSourcePreparationInvocations {
         return invocation;
     }
 
+    /** The callback can reopen only its original current owner's issued immutable request. */
+    static SourcePrepareInvocation requireIssuedOrdinary(Connection connection,
+            SourcePublicationReservation reservation, ExecutionAnchor owner, String invocationId,
+            String endpoint, byte[] requestSha256)
+            throws SQLException {
+        var invocation = new SourcePrepareInvocation(reservation.executionId(), reservation.fingerprint(),
+                invocationId, 0, "", endpoint, requestSha256);
+        try (var read = connection.prepareStatement("""
+                SELECT * FROM managed_source_prepare_invocations WHERE invocation_id=? FOR SHARE
+                """)) {
+            read.setString(1, invocationId);
+            try (var row = read.executeQuery()) {
+                if (!row.next() || !"ISSUED".equals(row.getString("state")) || !sameIssuance(invocation, row)
+                        || !owner.ownerId().equals(row.getString("issued_owner_id"))
+                        || !owner.ownerIncarnation().equals(row.getString("issued_owner_incarnation"))
+                        || owner.fencingToken() != row.getLong("issued_owner_token")) {
+                    throw new IllegalStateException("Ordinary preparation has no exact current original issuance");
+                }
+                return invocation;
+            }
+        }
+    }
+
     static void acknowledge(Connection connection, SourcePublicationReservation reservation,
         SourcePrepareInvocation invocation, byte[] responseSha256) throws SQLException {
         if (!reservation.executionId().equals(invocation.executionId())

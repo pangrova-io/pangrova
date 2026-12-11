@@ -89,6 +89,11 @@ class JniLocalFrameGuard {
 // Package: org.pangrova.worker.jni
 extern "C" {
 
+JNIEXPORT jobjectArray JNICALL
+Java_org_pangrova_worker_jni_NativeRuntime_nativePrepareOrdinaryInitialCandidate0(
+    JNIEnv*, jclass, jbyteArray, jbyteArray, jobjectArray, jobjectArray, jobjectArray,
+    jlongArray, jlong);
+
 JNIEXPORT void JNICALL
 Java_org_pangrova_worker_jni_NativeRuntime_nativeInitInternal(
     JNIEnv* env, jclass clazz, jbyteArray configProto, jobject allocationListener);

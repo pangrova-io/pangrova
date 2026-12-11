@@ -1,0 +1,177 @@
+//! Private original initial ordinary SDK producer. The actual Native host owns
+//! every joined V4 read, original invocation, resource grant and credentials.
+//! This command generates only bounded immutable candidate bytes, never PUTs
+//! or publishes a table.
+use std::{collections::HashSet, ffi::{c_char, CStr}, ptr, sync::Arc};
+use prost::Message;
+use crate::{
+    canonical::pangrova::protocol::v2::{LanceReadObjectReceipt, exact_object_revision_ref::Provider},
+    exact_object::ExactObject,
+    joined_owner::{native_owner::{take_joined_source, LanceCJoinedReadOwner}, JoinedReadTask, JOINED_RANGE_BYTES},
+    managed_reference::{exact_digest32, remaining_commit_time},
+    modern_read_ffi::{ffi, runtime},
+    modern_snapshot_change::{OriginalInitialWinner, prepare_initial_from_original_winners},
+    modern_storage_ffi::{LanceCBuffer, into_c_buffer},
+};
+
+type Result<T> = std::result::Result<T, String>;
+const MAX_METADATA: u64 = 8 * 1024 * 1024;
+const MAX_WIRE: usize = 2 * 1024 * 1024;
+const MAX_WINNERS: usize = 256;
+
+#[repr(C)]
+pub(crate) struct LanceCOrdinaryInitialInput {
+    pub(crate) data: *const u8,
+    pub(crate) data_len: usize,
+    pub(crate) transaction: *const u8,
+    pub(crate) transaction_len: usize,
+    pub(crate) attempt_sha256: [u8; 32],
+    pub(crate) rows: u64,
+}
+
+struct OriginalObject {
+    path: object_store::path::Path,
+    version: String,
+    size: u64,
+    digest: [u8; 32],
+}
+
+unsafe fn decode_receipt(root: &object_store::path::Path, scope: &[u8],
+        bytes: *const u8, len: usize) -> Result<OriginalObject> {
+    if bytes.is_null() || len == 0 || len > MAX_WIRE { return Err("Missing bounded original receipt".into()); }
+    let wire = unsafe { std::slice::from_raw_parts(bytes, len) };
+    let receipt = LanceReadObjectReceipt::decode(wire).map_err(|error| error.to_string())?;
+    if receipt.encode_to_vec().as_slice() != wire {
+        return Err("Noncanonical original ordinary receipt".into());
+    }
+    let path = receipt.relative_path.as_str();
+    if path.is_empty() || path.len() > 2048
+        || path.split('/').any(|part| part.is_empty() || part == "." || part == "..")
+        || !path.bytes().all(|byte| byte.is_ascii_alphanumeric()
+            || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'=')) {
+        return Err("Original receipt requires a canonical object key".into());
+    }
+    let relative = object_store::path::Path::parse(path).map_err(|error| error.to_string())?;
+    let path = object_store::path::Path::from_iter(root.parts().chain(relative.parts()));
+    let revision = receipt.revision.as_ref().ok_or("Missing original immutable object revision")?;
+    let size = revision.size_bytes.ok_or("Missing original immutable byte extent")?;
+    if revision.provider != Provider::Oss as i32 || revision.scope_sha256 != scope
+        || revision.object_key != path.as_ref() || size == 0
+        || !crate::source_version_ffi::valid_version(&revision.version_id) {
+        return Err("Original ordinary receipt differs from its exact OSS route".into());
+    }
+    Ok(OriginalObject { path, version: revision.version_id.clone(), size,
+        digest: exact_digest32(receipt.content_sha256.as_ref())? })
+}
+
+async fn open_original(joined: &Arc<JoinedReadTask>, original: &OriginalObject,
+        owner: &mut LanceCJoinedReadOwner) -> Result<ExactObject> {
+    let source = unsafe { take_joined_source(joined.clone(), owner.take_slot(), original.path.clone(),
+        original.version.clone(), original.size) }.map_err(|error| error.to_string())?;
+    ExactObject::from_joined(source, JOINED_RANGE_BYTES).await.map_err(|error| error.to_string())
+}
+
+fn uuid_from_digest(digest: &[u8]) -> Result<uuid::Uuid> {
+    let mut bytes: [u8; 16] = digest.get(..16).ok_or("Missing original UUID digest")?.try_into()
+        .map_err(|_| "Missing original UUID digest")?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Ok(uuid::Uuid::from_bytes(bytes))
+}
+
+#[no_mangle]
+pub(crate) unsafe extern "C" fn lance_ffi_ordinary_initial_prepare(
+    dataset_uri: *const c_char, scope: *const u8, schema_fence: *const u8,
+    fingerprint: *const c_char, timestamp_ms: u64, deadline: u64, metadata_budget: u64,
+    inputs: *const LanceCOrdinaryInitialInput, count: usize,
+    owners: *mut LanceCJoinedReadOwner, owner_count: usize,
+    out_transaction: *mut LanceCBuffer, out_manifest: *mut LanceCBuffer, out_rows: *mut u64,
+) -> i32 {
+    ffi(-1, || {
+        if dataset_uri.is_null() || scope.is_null() || schema_fence.is_null() || fingerprint.is_null()
+            || inputs.is_null() || owners.is_null() || out_transaction.is_null() || out_manifest.is_null()
+            || out_rows.is_null() || count == 0 || count > MAX_WINNERS || owner_count != 2 * count
+            || metadata_budget == 0 || metadata_budget > MAX_METADATA || timestamp_ms == 0 {
+            return Err("Missing bounded original ordinary final input".into());
+        }
+        remaining_commit_time(deadline)?;
+        let uri = unsafe { CStr::from_ptr(dataset_uri) }.to_str().map_err(|error| error.to_string())?;
+        let url = url::Url::parse(uri).map_err(|error| error.to_string())?;
+        if url.scheme() != "oss" || url.host_str().is_none() || url.port().is_some()
+                || !url.username().is_empty() || url.password().is_some() || url.query().is_some()
+                || url.fragment().is_some() || uri.ends_with('/') {
+            return Err("Expected original OSS Dataset root".into());
+        }
+        let root = object_store::path::Path::parse(url.path().trim_start_matches('/'))
+            .map_err(|error| error.to_string())?;
+        if root.as_ref().is_empty() { return Err("Missing original Dataset root key".into()); }
+        let scope = unsafe { std::slice::from_raw_parts(scope, 32) };
+        let schema_fence: [u8; 32] = unsafe { std::slice::from_raw_parts(schema_fence, 32) }.try_into()
+            .map_err(|_| "Missing original schema fence")?;
+        let fingerprint = unsafe { CStr::from_ptr(fingerprint) }.to_str()
+            .map_err(|error| error.to_string())?;
+        if fingerprint.len() != 64 || !fingerprint.bytes().all(|byte| byte.is_ascii_digit()
+            || (b'a'..=b'f').contains(&byte)) {
+            return Err("Original publication fingerprint is malformed".into());
+        }
+        let fingerprint_bytes = (0..64).step_by(2).map(|i| u8::from_str_radix(&fingerprint[i..i+2], 16))
+            .collect::<std::result::Result<Vec<_>, _>>().map_err(|error| error.to_string())?;
+        let final_uuid = uuid_from_digest(&fingerprint_bytes)?;
+        let inputs = unsafe { std::slice::from_raw_parts(inputs, count) };
+        let mut wire_bytes = 0usize;
+        let mut decoded = Vec::with_capacity(count);
+        let mut keys = HashSet::new();
+        for input in inputs {
+            wire_bytes = wire_bytes.checked_add(input.data_len).and_then(|sum| sum.checked_add(input.transaction_len))
+                .ok_or("Original ordinary descriptor byte overflow")?;
+            if wire_bytes > MAX_WIRE || input.rows == 0 {
+                return Err("Original ordinary descriptor exceeds its bounded cohort".into());
+            }
+            let data = unsafe { decode_receipt(&root, scope, input.data, input.data_len) }?;
+            let transaction = unsafe { decode_receipt(&root, scope, input.transaction, input.transaction_len) }?;
+            if !keys.insert(data.path.clone()) || !keys.insert(transaction.path.clone()) {
+                return Err("Original ordinary receipt cohort repeats a physical object".into());
+            }
+            decoded.push((input, data, transaction));
+        }
+        let slots = unsafe { std::slice::from_raw_parts_mut(owners, owner_count) };
+        let mut contexts = HashSet::new();
+        if slots.iter().any(|slot| slot.owner.is_null() || !contexts.insert(slot.owner) || slot.stat.is_none()
+            || slot.read.is_none() || slot.cancel.is_none() || slot.close.is_none()) {
+            return Err("Original ordinary candidate requires complete joined owners".into());
+        }
+        let joined = Arc::new(JoinedReadTask::default());
+        let runtime = runtime()?;
+        let result = runtime.block_on(async {
+            let mut winners = Vec::with_capacity(count);
+            let mut rows = 0u64;
+            for ((input, data, transaction), pair) in decoded.into_iter().zip(slots.chunks_exact_mut(2)) {
+                rows = rows.checked_add(input.rows).ok_or("Original row total overflow")?;
+                winners.push(OriginalInitialWinner {
+                    data: open_original(&joined, &data, &mut pair[0]).await?,
+                    transaction: open_original(&joined, &transaction, &mut pair[1]).await?,
+                    data_sha256: data.digest,
+                    transaction_sha256: transaction.digest,
+                    expected_uuid: uuid_from_digest(&input.attempt_sha256)?,
+                    rows: input.rows,
+                });
+            }
+            let prepared = prepare_initial_from_original_winners(&root, &winners, schema_fence, fingerprint,
+                final_uuid, u128::from(timestamp_ms) * 1_000_000, metadata_budget)
+                .await.map_err(|error| error.to_string())?;
+            let frozen = prepared.freeze_in_memory(metadata_budget).await.map_err(|error| error.to_string())?;
+            Ok::<_, String>((frozen, rows))
+        });
+        // No candidate bytes are returned until every entered SDK callback and
+        // its joined owner has actually finished. Failure is not join proof.
+        runtime.block_on(joined.close()).map_err(|error| error.to_string())?;
+        let (frozen, rows) = result?;
+        remaining_commit_time(deadline)?;
+        unsafe {
+            ptr::write(out_transaction, into_c_buffer(frozen.transaction_bytes));
+            ptr::write(out_manifest, into_c_buffer(frozen.manifest_bytes));
+            ptr::write(out_rows, rows);
+        }
+        Ok(0)
+    })
+}

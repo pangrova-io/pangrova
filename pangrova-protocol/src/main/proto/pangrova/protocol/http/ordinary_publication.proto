@@ -1,0 +1,62 @@
+syntax = "proto3";
+package pangrova.protocol.http;
+
+option java_package = "org.pangrova.protocol.http";
+option java_multiple_files = true;
+
+import "pangrova/protocol/v2/runtime.proto";
+import "pangrova/protocol/v2/connector.proto";
+import "pangrova/protocol/v2/common.proto";
+
+// The original already issued PREPARE, unchanged from dispatch. Neither a
+// target identity supplied by the body nor an invocation alone is credential.
+message OrdinaryPublicationProofRequest {
+  pangrova.protocol.v2.PrepareDistributedWriteRequest original = 1;
+}
+
+// Non-secret metadata resolved exclusively by the existing original catalog
+// authority over its authenticated registered-Worker callback. No data bytes
+// or credentials; DATA and TRANSACTION are actual retained version receipts.
+message OriginalOrdinaryPublicationProof {
+  string worker_endpoint = 1;
+  bytes original_request_sha256 = 2;
+  string invocation_id = 3;
+  string commit_fingerprint = 4;
+  string execution_id = 5;
+  string tenant_id = 6;
+  string schema_name = 7;
+  string table_name = 8;
+  string table_id = 9;
+  string dataset_uri = 10;
+  uint64 generation = 11;
+  uint64 base_revision = 12;
+  uint64 base_rows = 13;
+  bytes schema_sha256 = 14;
+  bytes source_payload = 15;
+  bytes exact_revision_scope_sha256 = 16;
+  uint64 timestamp_ms = 17;
+  repeated OriginalOrdinaryPublicationWinner winners = 18;
+}
+
+message OriginalOrdinaryPublicationWinner {
+  pangrova.protocol.v2.TaskAttemptId attempt = 1;
+  pangrova.protocol.v2.LanceReadObjectReceipt data = 2;
+  pangrova.protocol.v2.LanceReadObjectReceipt transaction = 3;
+  uint64 rows = 4;
+  uint64 input_bytes = 5;
+}
+
+// Actual official SDK output, only for the original publication owner. The
+// general HTTP Native control response is a join marker, never these bytes.
+message OrdinaryInitialCandidate {
+  bytes manifest = 1;
+  bytes transaction = 2;
+  bytes manifest_sha256 = 3;
+  bytes transaction_sha256 = 4;
+  uint64 rows = 5;
+}
+
+message OrdinaryPublicationCandidateSubmission {
+  pangrova.protocol.v2.PrepareDistributedWriteRequest original = 1;
+  OrdinaryInitialCandidate candidate = 2;
+}

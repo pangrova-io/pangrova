@@ -23,6 +23,9 @@ import org.pangrova.coordinator.query.task.write.OrdinaryFileCustodyExchange;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.http.TaskFileCustodyReply;
 import org.pangrova.protocol.http.TaskFileCustodyRequest;
+import org.pangrova.protocol.http.OrdinaryPublicationProofRequest;
+import org.pangrova.protocol.http.OriginalOrdinaryPublicationProof;
+import org.pangrova.protocol.rest.task.OrdinaryPublicationWire;
 import org.pangrova.protocol.http.TaskStatusAck;
 import org.pangrova.protocol.rest.task.TaskFileCustodyWire;
 import org.pangrova.protocol.rest.task.TaskStatusReport;
@@ -70,6 +73,19 @@ public final class CoordinatorTaskResource {
             }
             return exchange.apply(worker, TaskFileCustodyRequest.parseFrom(payload));
         }
+
+        /** The same trusted private listener supplies the actual registered process identity. */
+        public OriginalOrdinaryPublicationProof reopenPublication(X509Certificate peer, InputStream body)
+                throws IOException {
+            var worker = verifiedPeers.apply(Objects.requireNonNull(peer))
+                    .orElseThrow(jakarta.ws.rs.ForbiddenException::new);
+            int maximum = OrdinaryPublicationWire.MAX_REQUEST_BYTES + 1024;
+            var payload = body.readNBytes(maximum + 1);
+            if (payload.length > maximum) {
+                throw new jakarta.ws.rs.WebApplicationException(Response.Status.REQUEST_ENTITY_TOO_LARGE);
+            }
+            return exchange.reopenPublication(worker, OrdinaryPublicationProofRequest.parseFrom(payload));
+        }
     }
 
     public CoordinatorTaskResource(TaskStatusReceiver receiver) {
@@ -99,6 +115,29 @@ public final class CoordinatorTaskResource {
             return Response.ok(reply.toByteArray(), TaskStatusWire.MEDIA_TYPE).build();
         } catch (InvalidProtocolBufferException | IllegalArgumentException malformed) {
             return Response.status(Response.Status.BAD_REQUEST).build();
+        } catch (IllegalStateException unavailable) {
+            return Response.status(Response.Status.CONFLICT).build();
+        }
+    }
+
+    /** Existing mTLS registration and durable original invocation both have to agree. */
+    @POST
+    @Path("/ordinary-publication/proof")
+    public Response ordinaryPublicationProof(InputStream body, @Context ContainerRequestContext context,
+            @Context HttpServletRequest transport) throws IOException {
+        AuthenticationFilter.requireInternalServiceIdentity(context);
+        if (custody.isEmpty()) return Response.status(Response.Status.SERVICE_UNAVAILABLE).build();
+        if (!transport.isSecure() || !(transport.getAttribute("jakarta.servlet.request.X509Certificate")
+                instanceof X509Certificate[] chain) || chain.length == 0) {
+            return Response.status(Response.Status.FORBIDDEN).build();
+        }
+        try {
+            var reply = custody.orElseThrow().reopenPublication(chain[0], body);
+            return Response.ok(reply.toByteArray(), TaskStatusWire.MEDIA_TYPE).build();
+        } catch (InvalidProtocolBufferException | IllegalArgumentException malformed) {
+            return Response.status(Response.Status.BAD_REQUEST).build();
+        } catch (SecurityException denied) {
+            return Response.status(Response.Status.FORBIDDEN).build();
         } catch (IllegalStateException unavailable) {
             return Response.status(Response.Status.CONFLICT).build();
         }

@@ -10,6 +10,320 @@ use lance_table::{
 use prost::Message;
 use uuid::Uuid;
 
+/// Assemble one official initial transaction and manifest from independently
+/// verified SDK file descriptors in the original elected order. This function
+/// has no storage, catalog, publication, or provider-side operations.
+pub(crate) fn build_initial_snapshot(
+    schema: lance_core::datatypes::Schema,
+    fragments: Vec<lance_table::format::Fragment>,
+    rows: u64,
+    format: lance_file::version::ConcreteFileVersion,
+    intent_id: &str,
+    transaction_id: Uuid,
+    timestamp_nanos: u128,
+    metadata_budget: u64,
+) -> Result<(Transaction, Vec<u8>, Manifest)> {
+    use lance_table::format::DataStorageFormat;
+    if transaction_id.is_nil() || timestamp_nanos == 0
+        || intent_id.len() != 64
+        || !intent_id.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        || metadata_budget == 0 || metadata_budget > crate::physical_file::METADATA_BUDGET
+    {
+        return Err(invalid("Initial Dataset requires its durable intent and metadata bound"));
+    }
+    let operation = Operation::Overwrite {
+        fragments: fragments.clone(),
+        schema: schema.clone(),
+        config_upsert_values: None,
+        initial_bases: None,
+    };
+    validate_operation(None, &operation)?;
+    let uuid = transaction_id.hyphenated().to_string();
+    let transaction = TransactionBuilder::new(0, operation)
+        .uuid(uuid.clone()).tag(Some(intent_id.to_owned())).build();
+    let transaction_file = format!("0-{uuid}.txn");
+    let config = ManifestBuildConfig::new()
+        .with_timestamp_nanos(timestamp_nanos)
+        .with_use_stable_row_ids(true)
+        .with_activate_non_reusable_field_ids(true)
+        .with_storage_format(DataStorageFormat::new(format))
+        .with_disable_transaction_file(false);
+    let (manifest, indices) = transaction.build_manifest(None, vec![], &transaction_file, &config)?;
+    if !indices.is_empty()
+        || manifest.version != 1
+        || !manifest.uses_stable_row_ids()
+        || !manifest.uses_non_reusable_field_ids()
+        || manifest.next_row_id != rows
+        || manifest.schema.fields != schema.fields
+        || manifest.schema.metadata != schema.metadata
+        || manifest.data_storage_format.lance_file_format() != format
+        || manifest.timestamp_nanos != timestamp_nanos
+        || manifest.tag.as_deref() != Some(intent_id)
+        || manifest.transaction_file.as_deref() != Some(transaction_file.as_str())
+        || manifest.fragments.len() != fragments.len()
+        || !manifest.fragments.iter().zip(&fragments).enumerate().all(|(index, (actual, staged))| {
+            actual.id == index as u64 && actual.files == staged.files
+                && actual.physical_rows == staged.physical_rows
+                && actual.row_id_meta.is_some()
+                && actual.created_at_version_meta.is_some()
+                && actual.last_updated_at_version_meta.is_some()
+                && actual.deletion_file.is_none()
+        })
+    {
+        return Err(Error::invalid_input("SDK initial candidate differs from the completed stage"));
+    }
+    let transaction_bytes = pb::Transaction::try_from(&transaction)?.encode_to_vec();
+    if transaction_bytes.is_empty() || transaction_bytes.len() as u64 > metadata_budget {
+        return Err(Error::invalid_input("Initial transaction exceeds its metadata budget"));
+    }
+    Ok((transaction, transaction_bytes, manifest))
+}
+
+/// The original, independently selected DATA and TRANSACTION objects. The
+/// caller supplies the exact immutable handles from its joined storage owner,
+/// not a latest lookup. This is only SDK input metadata, not an authority.
+#[cfg(feature = "official-candidate")]
+pub(crate) struct OriginalInitialWinner {
+    pub(crate) data: crate::exact_object::ExactObject,
+    pub(crate) transaction: crate::exact_object::ExactObject,
+    pub(crate) data_sha256: [u8; 32],
+    pub(crate) transaction_sha256: [u8; 32],
+    pub(crate) expected_uuid: Uuid,
+    pub(crate) rows: u64,
+}
+
+#[cfg(feature = "official-candidate")]
+async fn read_original_initial_transaction(winner: &OriginalInitialWinner, max_bytes: u64)
+        -> Result<Transaction> {
+    use futures::TryStreamExt;
+    use sha2::{Digest, Sha256};
+    let size = winner.transaction.size();
+    if size == 0 || size > max_bytes || size > 1024 * 1024 {
+        return Err(invalid("Original initial transaction exceeds its issued extent"));
+    }
+    let mut bytes = Vec::with_capacity(size as usize);
+    let mut digest = Sha256::new();
+    let mut stream = winner.transaction.stream_range(0..size, 64 * 1024).await?;
+    while let Some(chunk) = stream.try_next().await? {
+        digest.update(&chunk);
+        bytes.extend_from_slice(&chunk);
+    }
+    if bytes.len() as u64 != size || <[u8; 32]>::from(digest.finalize()) != winner.transaction_sha256 {
+        return Err(invalid("Original initial transaction bytes differ from the retained receipt"));
+    }
+    let message = pb::Transaction::decode(bytes.as_slice())
+        .map_err(|error| Error::invalid_input(error.to_string()))?;
+    let transaction = Transaction::try_from(message)?;
+    if transaction.read_version != 0 || winner.expected_uuid.is_nil()
+        || transaction.uuid != winner.expected_uuid.hyphenated().to_string() || transaction.tag.is_some()
+    {
+        return Err(invalid("Original initial transaction identity differs from its elected attempt"));
+    }
+    Ok(transaction)
+}
+
+#[cfg(feature = "official-candidate")]
+async fn require_original_initial_data(
+    root: &object_store::path::Path,
+    winner: &OriginalInitialWinner,
+    schema: &lance_core::datatypes::Schema,
+    fragment: &lance_table::format::Fragment,
+    schema_fence: [u8; 32],
+    metadata_budget: u64,
+) -> Result<()> {
+    use futures::TryStreamExt;
+    use lance_file::{version::ConcreteFileVersion, versions};
+    use lance_table::format::{DataFile, Fragment};
+    use sha2::{Digest, Sha256};
+    let size = winner.data.size();
+    if size == 0 || size > 64 * 1024 * 1024 || winner.rows == 0 || fragment.files.len() != 1 {
+        return Err(invalid("Original initial DATA extent is missing or exceeds its grant"));
+    }
+    let name = object_store::path::Path::parse(&fragment.files[0].path)?;
+    if name.parts().count() != 1 || name.as_ref() != fragment.files[0].path
+        || !name.as_ref().ends_with(".lance")
+        || winner.data.location() != &root.clone().join("data").join(name.as_ref())
+    {
+        return Err(invalid("Original initial transaction does not reference its elected DATA object"));
+    }
+    let reader = crate::physical_file::open_exact_file(winner.data.clone(), ConcreteFileVersion::V2_0,
+        winner.rows, Some(schema_fence), metadata_budget).await?;
+    if reader.schema().fields != schema.fields || reader.schema().metadata != schema.metadata {
+        return Err(invalid("Original initial schema differs from the exact SDK DATA"));
+    }
+    let rows = usize::try_from(winner.rows)
+        .map_err(|_| invalid("Original initial row count exceeds the SDK domain"))?;
+    let bytes = std::num::NonZeroU64::new(size).ok_or_else(|| invalid("Missing initial DATA size"))?;
+    let (fields, columns) = versions::data_file_columns(ConcreteFileVersion::V2_0, schema);
+    let mut expected = Fragment::new(0).with_physical_rows(rows);
+    expected.files.push(DataFile::new(name.as_ref(), fields, columns, ConcreteFileVersion::V2_0,
+        Some(bytes), None));
+    if &expected != fragment {
+        return Err(invalid("Original initial fragment differs from the official file descriptor"));
+    }
+    // Receipts are re-observed independently, one bounded window at a time.
+    // The SDK metadata comparison alone is not proof of the actual bytes.
+    let mut digest = Sha256::new();
+    let mut stream = winner.data.stream_range(0..size, 64 * 1024).await?;
+    while let Some(chunk) = stream.try_next().await? {
+        digest.update(&chunk);
+    }
+    if <[u8; 32]>::from(digest.finalize()) != winner.data_sha256 {
+        return Err(invalid("Original initial DATA differs from its retained content digest"));
+    }
+    Ok(())
+}
+
+/// Official initial candidate construction from existing independently reopened
+/// winning file+transaction pairs; no new provider object is written here.
+#[cfg(feature = "official-candidate")]
+pub(crate) async fn prepare_initial_from_original_winners(
+    root: &object_store::path::Path,
+    winners: &[OriginalInitialWinner],
+    schema_fence: [u8; 32],
+    intent_id: &str,
+    transaction_id: Uuid,
+    timestamp_nanos: u128,
+    metadata_budget: u64,
+) -> Result<PreparedSnapshotChange> {
+    use lance_file::version::ConcreteFileVersion;
+    use std::collections::HashSet;
+    if winners.is_empty() || winners.len() > 256 || metadata_budget == 0 || metadata_budget > 8 * 1024 * 1024 {
+        return Err(invalid("Original initial cohort exceeds its bounded metadata grant"));
+    }
+    let mut schema = None;
+    let mut fragments = Vec::with_capacity(winners.len());
+    let mut names = HashSet::new();
+    let mut rows = 0u64;
+    let mut retained_transaction_bytes = 0u64;
+    for winner in winners {
+        retained_transaction_bytes = retained_transaction_bytes.checked_add(winner.transaction.size())
+            .ok_or_else(|| invalid("Original initial metadata size overflow"))?;
+        if retained_transaction_bytes > metadata_budget {
+            return Err(invalid("Original initial transactions exceed the original metadata budget"));
+        }
+        let original = read_original_initial_transaction(winner, metadata_budget).await?;
+        validate_operation(None, &original.operation)?;
+        let Operation::Overwrite { fragments: original_files, schema: original_schema,
+            config_upsert_values: None, initial_bases: None } = original.operation
+        else { return Err(invalid("Original initial winner is not its official one-file CREATE")); };
+        if original_files.len() != 1 {
+            return Err(invalid("Original initial winner must own exactly one ordinary DATA file"));
+        }
+        let fragment = &original_files[0];
+        require_original_initial_data(root, winner, &original_schema, fragment, schema_fence,
+            metadata_budget).await?;
+        if !names.insert(fragment.files[0].path.clone()) {
+            return Err(invalid("Original initial winners repeat a physical DATA file"));
+        }
+        if let Some(first) = &schema {
+            let first: &lance_core::datatypes::Schema = first;
+            if first.fields != original_schema.fields || first.metadata != original_schema.metadata {
+                return Err(invalid("Original initial winners differ in their official field identity"));
+            }
+        } else {
+            schema = Some(original_schema);
+        }
+        rows = rows.checked_add(winner.rows).ok_or_else(|| invalid("Original initial row count overflow"))?;
+        fragments.extend(original_files);
+    }
+    let (transaction, transaction_bytes, manifest) = build_initial_snapshot(
+        schema.ok_or_else(|| invalid("Original initial schema is unavailable"))?, fragments, rows,
+        ConcreteFileVersion::V2_0, intent_id, transaction_id, timestamp_nanos, metadata_budget,
+    )?;
+    Ok(PreparedSnapshotChange {
+        // Initial CREATE has no accepted parent. This private candidate
+        // explicitly carries no source manifest identity.
+        source_manifest_sha256: [0; 32],
+        transaction,
+        transaction_bytes,
+        manifest,
+        #[cfg(feature = "qualification")]
+        files: Vec::new(),
+    })
+}
+
+#[cfg(all(test, feature = "official-candidate"))]
+mod initial_ordinary_tests {
+    use super::*;
+    use arrow_array::{Int64Array, RecordBatch, StringArray};
+    use arrow_schema::{DataType, Field, Schema as ArrowSchema};
+    use object_store::{memory::InMemory, path::Path, ObjectStore, ObjectStoreExt};
+    use sha2::{Digest, Sha256};
+    use std::sync::Arc;
+
+    #[test]
+    fn official_v20_initial_candidate_reopens_original_two_file_transaction_cohort() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2).enable_all().build().unwrap();
+        runtime.block_on(async {
+            use crate::modern_staged_writer::ModernStagedWriter;
+            use lance_file::version::ConcreteFileVersion;
+            let arrow = Arc::new(ArrowSchema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("label", DataType::Utf8, true),
+            ]));
+            let schema = ModernStagedWriter::initial_dataset_schema(arrow.as_ref()).unwrap();
+            let schema_fence = crate::physical_file::legacy_digest(arrow.as_ref()).unwrap();
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let root = Path::from("original");
+            let mut winners = Vec::new();
+            for ordinal in 0..2 {
+                let mut writer = ModernStagedWriter::open_for_accepted_schema(&std::env::temp_dir(),
+                    1024 * 1024, 64 * 1024, ConcreteFileVersion::V2_0, &schema).unwrap();
+                let batch = RecordBatch::try_new(arrow.clone(), vec![
+                    Arc::new(Int64Array::from(vec![ordinal * 3 + 1, ordinal * 3 + 2, ordinal * 3 + 3])),
+                    Arc::new(StringArray::from(vec![Some("alpha"), None, Some("gamma")])),
+                ]).unwrap();
+                writer.write(&batch).await.unwrap();
+                writer.finish().await.unwrap().unwrap();
+                let mut bytes = Vec::new();
+                writer.closed_stage().unwrap().transfer_into(&mut bytes, &mut [0; 257]).unwrap();
+                let data_sha256: [u8; 32] = Sha256::digest(&bytes).into();
+                let name = format!("attempt-{ordinal}.lance");
+                let data_path = root.clone().join("data").join(name.as_str());
+                let fragment = writer.closed_facts().unwrap()
+                    .fragment_after_readback(&schema, ConcreteFileVersion::V2_0, &name, data_sha256).unwrap();
+                store.put(&data_path, bytes.into()).await.unwrap();
+                let data = crate::exact_object::ExactObject::new(store.clone(),
+                    crate::control_metadata::observe(store.as_ref(), &data_path, None).await.unwrap(),
+                    64 * 1024).unwrap();
+
+                let expected_uuid = Uuid::new_v4();
+                let transaction = TransactionBuilder::new(0, Operation::Overwrite {
+                    fragments: vec![fragment], schema: schema.clone(),
+                    config_upsert_values: None, initial_bases: None,
+                }).uuid(expected_uuid.hyphenated().to_string()).build();
+                let bytes = pb::Transaction::try_from(&transaction).unwrap().encode_to_vec();
+                let transaction_sha256: [u8; 32] = Sha256::digest(&bytes).into();
+                let transaction_path = root.clone().join(format!("original-{ordinal}.pb").as_str());
+                store.put(&transaction_path, bytes.into()).await.unwrap();
+                let transaction = crate::exact_object::ExactObject::new(store.clone(),
+                    crate::control_metadata::observe(store.as_ref(), &transaction_path, None).await.unwrap(),
+                    64 * 1024).unwrap();
+                writer.close_completed_stage().unwrap();
+                winners.push(OriginalInitialWinner { data, transaction, data_sha256, transaction_sha256,
+                    expected_uuid, rows: 3 });
+            }
+            let final_id = Uuid::new_v4();
+            let prepared = prepare_initial_from_original_winners(&root, &winners, schema_fence,
+                &"a".repeat(64), final_id, 1_765_000_000_000_000_000, 8 * 1024 * 1024).await.unwrap();
+            assert_eq!(prepared.manifest.version, 1);
+            assert_eq!(prepared.manifest.next_row_id, 6);
+            assert_eq!(prepared.manifest.fragments.len(), 2);
+            assert!(prepared.manifest.uses_stable_row_ids());
+            assert!(prepared.manifest.uses_non_reusable_field_ids());
+            assert_eq!(prepared.transaction.read_version, 0);
+            let frozen = prepared.freeze_in_memory(8 * 1024 * 1024).await.unwrap();
+            assert_eq!(frozen.transaction_uuid, final_id.hyphenated().to_string());
+            assert_eq!(frozen.transaction_file, format!("0-{final_id}.txn"));
+            assert_eq!(frozen.source_manifest_sha256, [0; 32]);
+            assert!(!frozen.manifest_bytes.is_empty());
+            assert!(!frozen.transaction_bytes.is_empty());
+        });
+    }
+}
+
 pub(crate) struct PreparedSnapshotChange {
     pub(crate) source_manifest_sha256: [u8; 32],
     pub(crate) transaction: Transaction,

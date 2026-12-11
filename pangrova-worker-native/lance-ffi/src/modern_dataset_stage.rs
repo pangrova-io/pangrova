@@ -8,10 +8,9 @@ use arrow_schema::SchemaRef;
 use lance_core::{datatypes::Schema, Error, Result};
 use lance_file::{version::ConcreteFileVersion, writer::FileWriteSummary};
 use lance_table::{
-    format::{pb, DataStorageFormat, Fragment, Manifest, ManifestBuildConfig},
+    format::{pb, Fragment, Manifest},
     transaction::{
-        canonicalize_non_reusable_field_ids, validate_operation, Operation, Transaction,
-        TransactionBuilder,
+        canonicalize_non_reusable_field_ids, Operation, Transaction,
     },
 };
 use object_store::path::Path;
@@ -174,56 +173,11 @@ impl DatasetOverwriteStage {
             return Err(Error::invalid_input("Initial Dataset requires its durable intent"));
         }
         let verified = collect_completed(stages, DatasetOrigin::Initial, None)?;
-        let format = ConcreteFileVersion::V2_2;
-        let fragments = verified.fragments;
         let files = verified.files;
-        let rows = verified.rows;
-        let schema = verified.schema;
-        let operation = Operation::Overwrite {
-            fragments: fragments.clone(),
-            schema: schema.clone(),
-            config_upsert_values: None,
-            initial_bases: None,
-        };
-        validate_operation(None, &operation)?;
-        let uuid = transaction_id.hyphenated().to_string();
-        let transaction = TransactionBuilder::new(0, operation)
-            .uuid(uuid.clone()).tag(Some(intent_id.to_owned())).build();
-        let transaction_file = format!("0-{uuid}.txn");
-        let config = ManifestBuildConfig::new()
-            .with_timestamp_nanos(timestamp_nanos)
-            .with_use_stable_row_ids(true)
-            .with_activate_non_reusable_field_ids(true)
-            .with_storage_format(DataStorageFormat::new(format))
-            .with_disable_transaction_file(false);
-        let (manifest, indices) = transaction.build_manifest(None, vec![], &transaction_file, &config)?;
-        if !indices.is_empty()
-            || manifest.version != 1
-            || !manifest.uses_stable_row_ids()
-            || !manifest.uses_non_reusable_field_ids()
-            || manifest.next_row_id != rows
-            || manifest.schema.fields != schema.fields
-            || manifest.schema.metadata != schema.metadata
-            || manifest.data_storage_format.lance_file_format() != format
-            || manifest.timestamp_nanos != timestamp_nanos
-            || manifest.tag.as_deref() != Some(intent_id)
-            || manifest.transaction_file.as_deref() != Some(transaction_file.as_str())
-            || manifest.fragments.len() != fragments.len()
-            || !manifest.fragments.iter().zip(&fragments).enumerate().all(|(index, (actual, staged))| {
-                actual.id == index as u64 && actual.files == staged.files
-                    && actual.physical_rows == staged.physical_rows
-                    && actual.row_id_meta.is_some()
-                    && actual.created_at_version_meta.is_some()
-                    && actual.last_updated_at_version_meta.is_some()
-                    && actual.deletion_file.is_none()
-            })
-        {
-            return Err(Error::invalid_input("SDK initial candidate differs from the completed stage"));
-        }
-        let transaction_bytes = pb::Transaction::try_from(&transaction)?.encode_to_vec();
-        if transaction_bytes.is_empty() || transaction_bytes.len() as u64 > metadata_budget {
-            return Err(Error::invalid_input("Initial transaction exceeds its metadata budget"));
-        }
+        let (transaction, transaction_bytes, manifest) = crate::modern_snapshot_change::build_initial_snapshot(
+            verified.schema, verified.fragments, verified.rows, ConcreteFileVersion::V2_2,
+            intent_id, transaction_id, timestamp_nanos, metadata_budget,
+        )?;
         Ok(PreparedInitialSnapshot { transaction, transaction_bytes, manifest, files })
     }
     /// Prepare the private ordinary whole-Dataset replacement candidate from

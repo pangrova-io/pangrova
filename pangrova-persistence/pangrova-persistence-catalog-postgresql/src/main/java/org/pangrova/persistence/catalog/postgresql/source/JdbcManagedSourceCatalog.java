@@ -91,6 +91,9 @@ import org.pangrova.protocol.catalog.CompactionStageRequest;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority;
 import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority;
 import org.pangrova.protocol.catalog.LanceOrdinaryPublication;
+import org.pangrova.protocol.catalog.LanceOrdinaryPublicationInvocation;
+import org.pangrova.protocol.rest.task.OrdinaryPublicationWire;
+import org.pangrova.protocol.v2.PrepareDistributedWriteRequest;
 
 /** Sole metadata authority for managed immutable source manifests and their durable write intents. */
 public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, SourceExactClosureAuthority,
@@ -1757,6 +1760,61 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             requireBase(head(connection, reservation.base().key(), true), reservation.base());
             var intent = JdbcWriteCommitJournal.lockIntent(connection, reservation.executionId());
             return JdbcLanceOrdinaryWinners.require(connection, intent, reservation);
+        });
+    }
+
+    @Override
+    public SourcePrepareInvocation issueOrdinaryPreparation(SourcePublicationReservation reservation,
+            PrepareDistributedWriteRequest original, String endpoint) {
+        var expected = currentOwner.apply(reservation.executionId());
+        return preparationTransaction(reservation, expected, c -> {
+            requireReservation(c, reservation, false);
+            requireScopedReservation(c, reservation);
+            requireBase(head(c, reservation.base().key(), true), reservation.base());
+            var intent = JdbcWriteCommitJournal.lockIntent(c, reservation.executionId());
+            JdbcLanceOrdinaryWinners.require(c, intent, reservation);
+            JdbcLanceOrdinaryPreparation.requirePublicationOwner(c, reservation);
+            JdbcLanceOrdinaryPreparation.requireOriginal(original, reservation, intent, expected);
+            if (!original.getInvocationId().isEmpty()
+                    || !endpoint.equals(JdbcLanceOrdinaryPreparation.registeredEndpoint(c, original))) {
+                throw new IllegalArgumentException("Ordinary preparation target differs from its registration");
+            }
+            return JdbcSourcePreparationInvocations.issue(c, reservation, expected, 0, "", endpoint,
+                    OrdinaryPublicationWire.requestDigest(original));
+        });
+    }
+
+    @Override
+    public LanceOrdinaryPublicationInvocation reopenOrdinaryPreparation(PrepareDistributedWriteRequest original,
+            org.pangrova.protocol.execution.identity.WorkerExecutionIdentity authenticated) {
+        if (!authenticated.toProto().equals(original.getOrdinaryTargetWorker())) {
+            throw new SecurityException("Ordinary preparation differs from its authenticated original Worker");
+        }
+        ExecutionAnchor expected = currentOwner.apply(original.getExecutionId());
+        return transaction(c -> {
+            AuthorizationTransactionGate.lockPublication(c);
+            requireExecutionOwner(c, expected);
+            var intent = JdbcWriteCommitJournal.lockIntent(c, original.getExecutionId());
+            var key = JdbcLanceOrdinaryPreparation.publicationKey(c, original);
+            var base = head(c, key, true);
+            var authority = JdbcSourceRevisionReceipts.requireAuthority(c, original.getCommitFingerprint());
+            var reservation = new SourcePublicationReservation(base, original.getExecutionId(),
+                    original.getCommitFingerprint(), "_pangrova/prepared/" + original.getCommitFingerprint()
+                        + ".manifest", Optional.empty(), authority.scope(), authority.protocol());
+            requireReservationIntent(reservation, intent);
+            requireProvenanceOwner(intent, expected);
+            guard.requireWriteAuthority(c, intent);
+            guard.requireCatalog(c, key.tenant());
+            requireReservation(c, reservation, false);
+            requireScopedReservation(c, reservation);
+            var publication = JdbcLanceOrdinaryWinners.require(c, intent, reservation);
+            JdbcLanceOrdinaryPreparation.requirePublicationOwner(c, reservation);
+            JdbcLanceOrdinaryPreparation.requireOriginal(original, reservation, intent, expected);
+            var issuance = JdbcSourcePreparationInvocations.requireIssuedOrdinary(c, reservation, expected,
+                    original.getInvocationId(), JdbcLanceOrdinaryPreparation.registeredEndpoint(c, original),
+                    OrdinaryPublicationWire.requestDigest(original));
+            requireExecutionOwner(c, expected);
+            return new LanceOrdinaryPublicationInvocation(issuance, publication);
         });
     }
 

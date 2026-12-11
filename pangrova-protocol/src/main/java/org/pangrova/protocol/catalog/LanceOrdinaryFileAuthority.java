@@ -34,6 +34,16 @@ public interface LanceOrdinaryFileAuthority {
     LanceOrdinaryPublication reopenOrdinaryPublication(
             org.pangrova.connector.api.metadata.SourcePublicationReservation reservation);
 
+    /** Persist the exact original request and its selected registered Worker before dispatch. */
+    org.pangrova.connector.api.metadata.SourcePrepareInvocation issueOrdinaryPreparation(
+            org.pangrova.connector.api.metadata.SourcePublicationReservation reservation,
+            org.pangrova.protocol.v2.PrepareDistributedWriteRequest original, String endpoint);
+
+    /** Reopen only that actual ISSUED invocation from the authenticated original Worker transport. */
+    LanceOrdinaryPublicationInvocation reopenOrdinaryPreparation(
+            org.pangrova.protocol.v2.PrepareDistributedWriteRequest original,
+            org.pangrova.protocol.execution.identity.WorkerExecutionIdentity authenticatedWorker);
+
     /** Canonical original source metadata and existing admitted write observation, retained by its host. */
     record Original(byte[] task, byte[] logicalOutput, SourceTableState source, WriteAuthorizationReceipt authority) {
         public Original {
