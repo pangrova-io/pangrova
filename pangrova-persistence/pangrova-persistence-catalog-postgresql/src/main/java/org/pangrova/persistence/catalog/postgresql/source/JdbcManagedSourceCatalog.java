@@ -140,6 +140,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     private final ExecutionTransactionFence executionFence;
     private final JdbcCatalogWriteGuard guard;
     private final IcebergCompactionAdmission.FinalPublicationVerifier icebergFinalVerifier;
+    private final org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification paimonMow;
     private static final IcebergCompactionAdmission.FinalPublicationVerifier NO_ICEBERG_FINAL_PUBLICATION =
             (source, settlements, request) -> {
                 throw new UnsupportedOperationException("Exact Iceberg final publication SDK is not installed");
@@ -158,6 +159,25 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             Function<String, ExecutionAnchor> currentOwner, ExecutionTransactionFence executionFence,
             CurrentModelAuthority modelAuthority, TableControlWriteAuthority writeAuthority,
             IcebergCompactionAdmission.FinalPublicationVerifier icebergFinalVerifier) {
+        this(dataSource, deployment, currentOwner, executionFence, modelAuthority, writeAuthority,
+                icebergFinalVerifier, org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification.NONE);
+    }
+
+    /** Supplies the independent retained MOW role without changing the original catalog or write authority. */
+    public JdbcManagedSourceCatalog(DataSource dataSource, SourceCatalogDeployment deployment,
+            Function<String, ExecutionAnchor> currentOwner, ExecutionTransactionFence executionFence,
+            CurrentModelAuthority modelAuthority, TableControlWriteAuthority writeAuthority,
+            org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification paimonMow) {
+        this(dataSource, deployment, currentOwner, executionFence, modelAuthority, writeAuthority,
+                NO_ICEBERG_FINAL_PUBLICATION, paimonMow);
+    }
+
+    private JdbcManagedSourceCatalog(DataSource dataSource, SourceCatalogDeployment deployment,
+            Function<String, ExecutionAnchor> currentOwner, ExecutionTransactionFence executionFence,
+            CurrentModelAuthority modelAuthority, TableControlWriteAuthority writeAuthority,
+            IcebergCompactionAdmission.FinalPublicationVerifier icebergFinalVerifier,
+            org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification paimonMow) {
+        this.paimonMow = Objects.requireNonNull(paimonMow);
         this.icebergFinalVerifier = Objects.requireNonNull(icebergFinalVerifier);
         this.dataSource = Objects.requireNonNull(dataSource);
         this.deployment = Objects.requireNonNull(deployment);
@@ -225,6 +245,12 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     @Override
     public org.pangrova.protocol.catalog.PaimonCompactionAuthority paimonCompactionAuthority() {
         return new JdbcPaimonCompactionAuthority(dataSource, deployment);
+    }
+
+    @Override public org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification
+            paimonMowCompactionQualification() {
+        return (declaration, tenant) -> deployment.equals(declaration.deployment())
+                && paimonMow.qualifies(declaration, tenant);
     }
 
     @Override

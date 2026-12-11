@@ -31,6 +31,16 @@ public interface PaimonCompactionAuthority {
     /** Exposes this private authority from the catalog assembly. */
     interface Provider {
         PaimonCompactionAuthority paimonCompactionAuthority();
+
+        /** Independently supplied exact deployment role; the ordinary catalog installs none. */
+        default MowQualification paimonMowCompactionQualification() { return MowQualification.NONE; }
+    }
+
+    @FunctionalInterface
+    interface MowQualification {
+        MowQualification NONE = (declaration, tenant) -> false;
+
+        boolean qualifies(SourceCatalogDeclaration declaration, String tenant);
     }
 
     /** Observe the exact retained head under the original RUNNING maintenance lease. */

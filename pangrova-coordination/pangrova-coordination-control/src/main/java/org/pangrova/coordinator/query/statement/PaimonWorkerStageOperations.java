@@ -120,6 +120,10 @@ public final class PaimonWorkerStageOperations implements AutoCloseable {
                 var slot = CompactionStageFrames.read(data, PaimonStageExchange.Reserve.class);
                 yield stage.reserve(slot.plan(), slot.uri(), slot.bytes(), slot.sha256());
             }
+            case RESERVE_MOW_INDEX -> {
+                var slot = CompactionStageFrames.read(data, PaimonStageExchange.Reserve.class);
+                yield stage.reserveMowIndex(slot.plan(), slot.uri(), slot.bytes(), slot.sha256());
+            }
             case START -> {
                 stage.start(CompactionStageFrames.read(data, PaimonStagedObject.class));
                 yield true;

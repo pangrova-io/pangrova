@@ -11,6 +11,12 @@ import org.pangrova.common.file.ExactObjectRevision;
 @Internal
 public interface PaimonObjectReservationAuthority {
     PaimonStagedObject reserve(PaimonStagedObject.Plan plan, String uri, long bytes, String sha256);
+
+    /** Independently typed original MOW compaction output; ordinary append and preparation never reserve it. */
+    default PaimonStagedObject reserveMowIndex(PaimonStagedObject.Plan plan, String uri, long bytes, String sha256) {
+        throw new UnsupportedOperationException("Original MOW index stage is not installed");
+    }
+
     void start(PaimonStagedObject slot);
     void acknowledge(PaimonStagedObject slot, ExactObjectRevision revision);
     ExactObjectRevision observed(PaimonStagedObject slot);

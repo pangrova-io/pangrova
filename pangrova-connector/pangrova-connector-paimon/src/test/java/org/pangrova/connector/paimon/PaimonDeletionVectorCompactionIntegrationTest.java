@@ -129,6 +129,7 @@ class PaimonDeletionVectorCompactionIntegrationTest {
                     .column("value", DataTypes.STRING()).primaryKey("id").option("bucket", "1")
                     .option("file.format", "parquet").option("deletion-vectors.enabled", "true")
                     .option("deletion-vectors.merge-on-read", "false").option("changelog-producer", "none")
+                    .option(org.apache.paimon.CoreOptions.INDEX_FILE_IN_DATA_FILE_DIR.key(), "false")
                     .option("lookup-wait", "true").option("compaction.min.file-num", "2")
                     .option("target-file-size", "16 kb").build(), false);
             Map<Integer, String> initial = new HashMap<>();
@@ -152,7 +153,40 @@ class PaimonDeletionVectorCompactionIntegrationTest {
             assertThat(selected.indexManifest()).isNotNull();
             verifyMowClosure(catalog, selected, updated, true);
             verifyMowClosure(catalog, original, initial, false);
+            verifyMowMaintenance(catalog, selected, updated);
+            verifyMowClosure(catalog, selected, updated, true);
+            verifyMowClosure(catalog, original, initial, false);
         }
+    }
+
+    private void verifyMowMaintenance(Catalog catalog, Snapshot parent, Map<Integer, String> expected)
+            throws Exception {
+        var table = reload(catalog);
+        var original = PaimonManifestClosure.inspectFixedMowSelection(table, parent, table.fileIO(),
+                PaimonManifestClosure.Budget.maximum(), () -> {});
+        var budget = new PaimonCompactionGroupBudget(64, 16L * 1024 * 1024, 64, 16L * 1024 * 1024);
+        var group = PaimonMowCompactionEffects.group(table, parent, original, 0,
+                budget.maxInputObjects(), budget.maxInputBytes(), () -> {});
+        assertThat(group.index()).isNotNull();
+        assertThat(group.inputs()).hasSize(group.files().size() + 1);
+        String user = "fixed-mow-compact-" + UUID.randomUUID();
+        PaimonAppendCompactionStage.Result result;
+        try (var stage = PaimonAppendCompactionStage.fixedMow(table, parent, original, 0,
+                user, directory.resolve("mow-stage-spill"), budget, 64 * 1024, () -> {})) {
+            result = stage.execute(() -> {});
+        }
+        var proof = result.message().mow().orElseThrow();
+        assertThat(proof.logicalRows().count()).isEqualTo(expected.size());
+        assertThat(result.input().physicalObjects()).isEqualTo(group.inputs().size());
+        assertThat(result.output().physicalObjects()).isEqualTo(proof.effect().physicalOutputs().size());
+        try (var commit = table.newCommit(user)) {
+            commit.withOperation(Snapshot.Operation.WRITE);
+            commit.commit(List.of(PaimonCommitMessageCodec.decode(result.message().wire())));
+        }
+        var compacted = reload(catalog).latestSnapshot().orElseThrow();
+        assertThat(compacted.id()).isGreaterThan(parent.id());
+        assertThat(compacted.commitKind()).isEqualTo(Snapshot.CommitKind.COMPACT);
+        verifyMowClosure(catalog, compacted, expected, !proof.effect().resultVectors().isEmpty());
     }
 
     private static void verifyMowClosure(Catalog catalog, Snapshot snapshot, Map<Integer, String> expected,

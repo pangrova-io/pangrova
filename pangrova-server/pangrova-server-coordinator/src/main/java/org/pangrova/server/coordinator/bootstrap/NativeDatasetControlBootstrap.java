@@ -37,6 +37,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
     private final WorkerNativeDatasetControl.Dependencies dependencies;
     private final javax.sql.DataSource metadataDataSource;
     private final CurrentModelAuthority modelAuthority;
+    private final org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification paimonMow;
     private final org.pangrova.security.api.secret.SecretResolver secrets;
     private boolean closed;
     private org.pangrova.coordinator.metadata.WorkerRealtimeEventPublisher realtimeEvents;
@@ -50,6 +51,15 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
                                  Supplier<HighAvailabilityCoordinationService> coordination,
                                  javax.sql.DataSource metadataDataSource, CurrentModelAuthority modelAuthority,
                                  org.pangrova.security.api.secret.SecretResolver secrets) {
+        this(secret, queries, coordination, metadataDataSource, modelAuthority, secrets,
+                org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification.NONE);
+    }
+
+    NativeDatasetControlBootstrap(String secret, Supplier<QueryBootstrap> queries,
+            Supplier<HighAvailabilityCoordinationService> coordination, javax.sql.DataSource metadataDataSource,
+            CurrentModelAuthority modelAuthority, org.pangrova.security.api.secret.SecretResolver secrets,
+            org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification paimonMow) {
+        this.paimonMow = java.util.Objects.requireNonNull(paimonMow);
         this.metadataDataSource = java.util.Objects.requireNonNull(metadataDataSource);
         this.modelAuthority = java.util.Objects.requireNonNull(modelAuthority, "modelAuthority");
         this.secrets = java.util.Objects.requireNonNull(secrets, "secrets");
@@ -301,7 +311,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
                 executionId -> requireStarted(dependencies.fencer().get()).currentAnchor(executionId),
                 new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence(),
                         modelAuthority,
-                CoordinatorTableWriteAuthority.create()::requireCurrent);
+                CoordinatorTableWriteAuthority.create()::requireCurrent, paimonMow);
     }
 
     /** Separate original-task authority. Ordinary source catalog handles retain their disabled verifier. */

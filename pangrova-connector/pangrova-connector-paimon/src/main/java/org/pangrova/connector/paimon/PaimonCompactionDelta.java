@@ -138,6 +138,60 @@ final class PaimonCompactionDelta {
                 sumBytes(changes.removed()), sumBytes(changes.produced()));
     }
 
+    /** Independently match the exact final SDK data and index metadata to the settled complete bucket effects. */
+    static void inspectMow(FileStoreTable table, Snapshot originalSnapshot,
+            PaimonManifestClosure.MowSelection original, Snapshot candidateSnapshot,
+            PaimonManifestClosure.MowSelection candidate, List<PaimonCompactionStageMessage.Verified> stages,
+            Runnable checkpoint) throws IOException {
+        requireSuccessor(originalSnapshot, candidateSnapshot);
+        original.requireOriginal(table, originalSnapshot);
+        candidate.requireOriginal(table, candidateSnapshot);
+        var data = normalized(original.sdkFiles());
+        var vectors = new HashMap<>(original.vectors());
+        var indexes = new HashMap<>(original.indexes());
+        var buckets = new java.util.HashSet<Integer>();
+        for (var stage : stages) {
+            checkpoint.run();
+            var message = (CommitMessageImpl) stage.message();
+            int bucket = message.bucket();
+            if (!buckets.add(bucket)) throw new IOException("MOW candidate repeats a settled complete bucket");
+            var effect = stage.mow().orElseThrow().effect();
+            var layout = table.store().pathFactory().createDataFilePathFactory(BinaryRow.EMPTY_ROW, bucket);
+            for (var removed : effect.removed()) {
+                checkpoint.run();
+                String uri = layout.toPath(removed).toString();
+                if (!removed.copyWithoutStats().equals(data.remove(uri))) {
+                    throw new IOException("MOW candidate removes a different original immutable descriptor");
+                }
+                vectors.remove(uri);
+            }
+            for (var added : effect.added()) {
+                checkpoint.run();
+                if (data.putIfAbsent(layout.toPath(added).toString(), added.copyWithoutStats()) != null) {
+                    throw new IOException("MOW candidate shares a final data file across complete buckets");
+                }
+            }
+            vectors.putAll(effect.resultVectors());
+            if (effect.removedIndex() != null && !effect.removedIndex().equals(indexes.remove(bucket))) {
+                throw new IOException("MOW candidate removes a different original immutable index");
+            }
+            if (effect.addedIndex() != null && indexes.putIfAbsent(bucket, effect.addedIndex()) != null) {
+                throw new IOException("MOW candidate repeats a final immutable index");
+            }
+        }
+        checkpoint.run();
+        if (!data.equals(normalized(candidate.sdkFiles())) || !vectors.equals(candidate.vectors())
+                || !indexes.equals(candidate.indexes())) {
+            throw new IOException("MOW candidate SDK data and DV index closure differs from its settled effects");
+        }
+    }
+
+    private static Map<String, DataFileMeta> normalized(Map<String, DataFileMeta> files) {
+        var result = new HashMap<String, DataFileMeta>();
+        files.forEach((uri, file) -> result.put(uri, file.copyWithoutStats()));
+        return result;
+    }
+
     private record FixedChanges(List<PaimonManifestClosure.DataFile> removed,
             List<PaimonManifestClosure.DataFile> produced, Map<String, String> removedMetadata,
             Map<String, String> producedMetadata) {}

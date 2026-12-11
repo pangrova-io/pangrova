@@ -769,10 +769,14 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
             throw new IllegalStateException("Paimon actual stage input differs from the original planned bytes");
         }
         var message = result.message();
-        String receiptReference = Base64.getEncoder().encodeToString(message.wire());
+        String receiptReference = message.mow().isPresent()
+                ? PaimonMowStageReceipt.encode(message)
+                : Base64.getEncoder().encodeToString(message.wire());
         String outputInventorySha256 = receiptDigest(receiptReference);
         long outputBytes = result.output().bytes();
         return new CompactionStage.Receipt(attempt.identity(), outputInventorySha256,
-                receiptReference, message.produced().size(), outputBytes);
+                receiptReference,
+                message.mow().isPresent() ? result.output().physicalObjects() : message.produced().size(),
+                outputBytes);
     }
 }

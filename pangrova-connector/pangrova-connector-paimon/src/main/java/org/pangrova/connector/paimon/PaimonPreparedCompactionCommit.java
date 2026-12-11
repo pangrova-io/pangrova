@@ -76,6 +76,23 @@ final class PaimonPreparedCompactionCommit implements SnapshotCommit {
                 });
     }
 
+    /** Independent candidate membership and SDK DV index effects share the original publication owner. */
+    static PaimonPreparedCompactionCommit fixedMow(PaimonStagedObject.Plan plan, String baseUuid,
+            Snapshot original, PaimonManifestClosure.MowSelection selection,
+            List<PaimonCompactionStageMessage.Verified> stages, PaimonCompactionAuthority.Preparation owner,
+            Candidate candidate, Runnable active) {
+        var settled = List.copyOf(stages);
+        return new PaimonPreparedCompactionCommit(plan, baseUuid, owner, candidate, active,
+                (head, snapshot, read, checkpoint) -> {
+                    var bound = PaimonRetainedSchema.open(head, plan.root().schemaFingerprint(), snapshot, read,
+                            PaimonManifestClosure.Budget.maximum());
+                    var mow = PaimonSnapshotCommitPolicy.mowReadMembership(head, snapshot, bound, read, checkpoint);
+                    PaimonCompactionDelta.inspectMow(mow.table(), original, selection,
+                            snapshot, mow.inventory(), settled, checkpoint);
+                    return mow.sealed();
+                });
+    }
+
     private static CandidateProof appendProof(String schemaFingerprint, Snapshot original,
             PaimonManifestClosure.Selection originalSelection,
             List<PaimonCompactionStageMessage.FileEffect> stages) {

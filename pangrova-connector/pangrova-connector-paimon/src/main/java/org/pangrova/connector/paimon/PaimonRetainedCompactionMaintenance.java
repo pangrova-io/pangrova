@@ -53,6 +53,7 @@ final class PaimonRetainedCompactionMaintenance implements CompactionMaintenance
     }
 
     private final Target target;
+    private final boolean mow;
     private final PaimonCompactionAuthority authority;
     private final ObjectLocation location;
     private final Path drafts;
@@ -66,6 +67,13 @@ final class PaimonRetainedCompactionMaintenance implements CompactionMaintenance
     PaimonRetainedCompactionMaintenance(Target target, PaimonCompactionAuthority authority,
             Map<String, String> resolvedCatalog, Path drafts,
             Function<StorageProfile, ObjectStoreAccessorProvider> providers) {
+        this(target, authority, resolvedCatalog, drafts, providers, false);
+    }
+
+    PaimonRetainedCompactionMaintenance(Target target, PaimonCompactionAuthority authority,
+            Map<String, String> resolvedCatalog, Path drafts,
+            Function<StorageProfile, ObjectStoreAccessorProvider> providers, boolean mow) {
+        this.mow = mow;
         this.target = Objects.requireNonNull(target);
         this.authority = Objects.requireNonNull(authority);
         this.drafts = Objects.requireNonNull(drafts);
@@ -284,6 +292,12 @@ final class PaimonRetainedCompactionMaintenance implements CompactionMaintenance
         var physical = new PaimonRetainedCompactionSession.PhysicalBudget(
                 PaimonManifestClosure.Budget.MAX_OBJECTS, budget.maxInputBytesPerGroup(),
                 PaimonManifestClosure.Budget.MAX_OBJECTS, budget.maxOutputBytesPerGroup());
+        if (mow) {
+            return PaimonRetainedCompactionPlanning.open(authority, owner, location,
+                    () -> providers.apply(location.profile()), new PaimonCompactionGroupBudget(
+                            physical.maxInputObjects(), physical.maxInputBytes(), physical.maxOutputObjects(),
+                            physical.maxOutputBytes()), PaimonManifestClosure.Budget.maximum(), true, checkpoint);
+        }
         return PaimonRetainedCompactionSession.open(authority, owner, location,
                 () -> providers.apply(location.profile()), physical, checkpoint);
     }

@@ -23,8 +23,15 @@ final class PaimonServingConnector implements Connector {
     PaimonServingConnector(String name, Map<String, String> config, Optional<PaimonServingCatalog> authority,
             Optional<PaimonCompactionAuthority> compaction,
             Function<StorageProfile, ObjectStoreAccessorProvider> providers) {
+        this(name, config, authority, compaction, providers, PaimonCompactionAuthority.MowQualification.NONE);
+    }
+
+    PaimonServingConnector(String name, Map<String, String> config, Optional<PaimonServingCatalog> authority,
+            Optional<PaimonCompactionAuthority> compaction,
+            Function<StorageProfile, ObjectStoreAccessorProvider> providers,
+            PaimonCompactionAuthority.MowQualification mow) {
         outputCodec = PaimonOutputHandleCodec.forServingCatalog(name);
-        reads = authority.map(host -> new PaimonServingReads(name, config, host, compaction, providers));
+        reads = authority.map(host -> new PaimonServingReads(name, config, host, compaction, providers, mow));
     }
 
     @Override public ConnectorMetadata getMetadata(ConnectorSession session) { return coordinator(); }

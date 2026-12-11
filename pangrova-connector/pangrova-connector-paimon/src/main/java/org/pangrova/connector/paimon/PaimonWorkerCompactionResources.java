@@ -33,6 +33,7 @@ import java.util.function.Function;
 @Internal
 public final class PaimonWorkerCompactionResources implements CompactionWorkerResources {
     private final SourceCatalogDeclaration declaration;
+    private final boolean mow;
     private final String tenant;
     private final Map<String, String> resolved;
     private final PaimonCompactionAuthority.WorkerAccess authority;
@@ -45,6 +46,15 @@ public final class PaimonWorkerCompactionResources implements CompactionWorkerRe
             Map<String, String> resolvedCatalog,
             PaimonCompactionAuthority.WorkerAccess authority, Path drafts, long fileLimit, long spoolLimit,
             Function<StorageProfile, ObjectStoreAccessorProvider> providers) {
+        this(declaration, tenant, resolvedCatalog, authority, drafts, fileLimit, spoolLimit, providers, false);
+    }
+
+    PaimonWorkerCompactionResources(SourceCatalogDeclaration declaration, String tenant,
+            Map<String, String> resolvedCatalog, PaimonCompactionAuthority.WorkerAccess authority,
+            Path drafts, long fileLimit, long spoolLimit,
+            Function<StorageProfile, ObjectStoreAccessorProvider> providers,
+            boolean mow) {
+        this.mow = mow;
         this.declaration = Objects.requireNonNull(declaration);
         this.tenant = Objects.requireNonNull(tenant);
         if (tenant.isBlank() || (!declaration.allowedTenants().isEmpty()
@@ -74,11 +84,16 @@ public final class PaimonWorkerCompactionResources implements CompactionWorkerRe
     @Override
     public boolean supports(TaskRequest request, CompactionStageCodec.Work work) {
         return tenant.equals(request.getSecurity().getTenantId())
-                && recognizes(declaration, request, work, host.spoolBytes());
+                && recognizes(declaration, request, work, host.spoolBytes(), mow);
     }
 
     static boolean recognizes(SourceCatalogDeclaration declaration, TaskRequest request, CompactionStageCodec.Work work,
             long spoolLimit) {
+        return recognizes(declaration, request, work, spoolLimit, false);
+    }
+
+    static boolean recognizes(SourceCatalogDeclaration declaration, TaskRequest request, CompactionStageCodec.Work work,
+            long spoolLimit, boolean mow) {
         CanonicalTaskRequests.validateForAdmission(request);
         if (!CompactionStageCodec.decodeTask(request).equals(work)) return false;
         var target = declaration.deployment();
@@ -94,7 +109,10 @@ public final class PaimonWorkerCompactionResources implements CompactionWorkerRe
                 && (declaration.allowedTenants().isEmpty()
                         || declaration.allowedTenants().contains(request.getSecurity().getTenantId()))
                 && "PAIMON".equals(plan.table().format())
-                && coversTask(work.attempt(), grant, spoolLimit);
+                && mow == org.pangrova.protocol.catalog.PaimonMowCompactionReference.fromOriginalGroup(
+                        work.attempt().group()).isPresent()
+                && coversTask(work.attempt(), grant, spoolLimit)
+                && (!mow || mowMetadataBytes(work.attempt(), grant.getObjectStoreReadBytes()) > 0);
     }
 
     /** The original input includes aligned SDK sidecars; each output is also independently read back. */
@@ -119,13 +137,28 @@ public final class PaimonWorkerCompactionResources implements CompactionWorkerRe
                 sdk.metadataOpens(), sdk.records(), sdk.uniqueObjects(), sdk.pathBytes());
     }
 
+    private static long mowMetadataBytes(CompactionStage.Attempt attempt, long readBytes) {
+        // SDK execution and independent logical readback each open the original input/output again.
+        // Require conservative preflight; actual streaming reads still share the original hard meter.
+        long input = attempt.group().inputBytes();
+        long output = attempt.plan().budget().maxOutputBytesPerGroup();
+        if (input > readBytes / 2 || output > (readBytes - 2 * input) / 2) return 0;
+        return readBytes - 2 * input - 2 * output;
+    }
+
     @Override
     public Lease open(TaskRequest request, CompactionStageCodec.Work work) {
         if (!supports(request, work)) {
             throw new IllegalArgumentException("Worker request differs from its enrolled Paimon deployment or budget");
         }
         var attempt = work.attempt();
-        var schemaBudget = schemaBudget(attempt, request.getResourceGrant().getObjectStoreReadBytes());
+        long readBytes = request.getResourceGrant().getObjectStoreReadBytes();
+        var schemaBudget = schemaBudget(attempt, readBytes);
+        if (mow) {
+            schemaBudget = new PaimonManifestClosure.Budget(Math.min(schemaBudget.metadataBytes(),
+                    mowMetadataBytes(attempt, readBytes)), schemaBudget.metadataOpens(), schemaBudget.records(),
+                    schemaBudget.uniqueObjects(), schemaBudget.pathBytes());
+        }
         // Only the existing original issuance can supply a source and reservation session.
         var reservation = authority.openIssuedStage(request);
         var recorded = reservation.recorded();
@@ -215,7 +248,7 @@ public final class PaimonWorkerCompactionResources implements CompactionWorkerRe
                 // partial opening or close failure cannot lose the original owner.
                 var session = opening.open(reservation, location,
                         () -> providers.apply(location.profile()), physical,
-                        schemaBudget, reads, rowBound, active);
+                        schemaBudget, reads, rowBound, mow, active);
                 var cursor = PaimonCompactionMaintenance.issuedCursor(attempt.plan(), work.pageOrdinal());
                 var page = session.nextPage(cursor, active);
                 local = Files.createTempDirectory(drafts, "compact-");

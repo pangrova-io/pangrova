@@ -120,6 +120,15 @@ public final class JdbcPaimonCompactionAuthority implements PaimonHostCompaction
     public Optional<PaimonRetainedPublication> recoverUnstartedPublication(SourceTableKey key, String principal,
             ConnectorMaintenanceRun original, PublicationRecoveryGrant grant, CompactionPlan.Budget budget,
             PaimonCatalogFormat format, Supplier<Map<String, String>> resolvedCatalog, Runnable checkpoint) {
+        return recoverUnstartedPublication(key, principal, original, grant, budget, format, resolvedCatalog,
+                PaimonCompactionAuthority.MowQualification.NONE, checkpoint);
+    }
+
+    /** Existing settled recovery owner additionally requires its independent original MOW format role. */
+    public Optional<PaimonRetainedPublication> recoverUnstartedPublication(SourceTableKey key, String principal,
+            ConnectorMaintenanceRun original, PublicationRecoveryGrant grant, CompactionPlan.Budget budget,
+            PaimonCatalogFormat format, Supplier<Map<String, String>> resolvedCatalog,
+            PaimonCompactionAuthority.MowQualification mow, Runnable checkpoint) {
         requireRecoveryGrant(original, grant);
         Objects.requireNonNull(format);
         Objects.requireNonNull(resolvedCatalog);
@@ -136,7 +145,8 @@ public final class JdbcPaimonCompactionAuthority implements PaimonHostCompaction
             checkpoint.run();
             source.requireActive();
             var result = format.prepareRecoveredCompaction(candidate.plan(), source, preparation,
-                    Map.copyOf(resolvedCatalog.get()), checkpoint);
+                    Map.copyOf(resolvedCatalog.get()), mow.qualifies(recorded.admission().declaration(), key.tenant()),
+                    checkpoint);
             if (published(recorded).filter(result::equals).isEmpty()) {
                 throw new IllegalStateException("Recovered Paimon SDK result has no exact accepted publication");
             }

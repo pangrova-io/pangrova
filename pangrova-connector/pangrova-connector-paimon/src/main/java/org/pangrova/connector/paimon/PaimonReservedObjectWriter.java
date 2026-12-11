@@ -49,14 +49,27 @@ final class PaimonReservedObjectWriter {
 
     PaimonStagedObject reserve(String uri, long bytes, String sha256) {
         // Validate before making a ledger mutation, then validate the returned durable slot as well.
-        requireWritableTarget(new PaimonStagedObject(new java.util.UUID(0, 0), plan, uri, bytes, sha256));
-        var reserved = ledger.reserve(plan, uri, bytes, sha256);
-        if (!reserved.uri().equals(uri) || reserved.bytes() != bytes
+        var candidate = draft(uri, bytes, sha256);
+        requireWritableTarget(candidate);
+        var reserved = candidate.kind() == PaimonStagedObject.Kind.MOW_DELETION_VECTOR
+                ? ledger.reserveMowIndex(plan, uri, bytes, sha256) : ledger.reserve(plan, uri, bytes, sha256);
+        if (reserved.kind() != candidate.kind() || !reserved.uri().equals(uri) || reserved.bytes() != bytes
                 || !Sha256Digests.equalSha256(reserved.sha256(), sha256)) {
             throw new IllegalStateException("Ledger did not reserve the intended SDK object");
         }
         requireWritableTarget(reserved);
         return reserved;
+    }
+
+    PaimonStagedObject draft(String uri, long bytes, String sha256) {
+        var kind = PaimonStagedObject.Kind.ORDINARY;
+        if (ledger instanceof org.pangrova.protocol.catalog.PaimonCompactionAuthority.StageReservations stage
+                && org.pangrova.protocol.catalog.PaimonMowCompactionReference.fromOriginalGroup(stage.attempt().group())
+                        .filter(reference -> reference.snapshot() == plan.parentSnapshot()).isPresent()
+                && PaimonStagedObject.isMowIndexUri(plan, uri)) {
+            kind = PaimonStagedObject.Kind.MOW_DELETION_VECTOR;
+        }
+        return new PaimonStagedObject(new java.util.UUID(0, 0), plan, uri, bytes, sha256, kind);
     }
 
     /** A single durable START precedes the physical PUT. The caller owns the input. Never retransmit on uncertainty. */

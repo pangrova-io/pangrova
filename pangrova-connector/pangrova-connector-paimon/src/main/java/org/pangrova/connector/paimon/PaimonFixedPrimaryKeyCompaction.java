@@ -245,10 +245,22 @@ final class PaimonFixedPrimaryKeyCompaction {
     private static LogicalRows logical(FileStoreTable table, long snapshot, BinaryRow partition, int bucket,
             List<DataFileMeta> files, IOManager io, long maxRows, long maxRowBytes, Runnable checkpoint)
             throws IOException {
+        return logical(table, snapshot, partition, bucket, files, null, io, maxRows, maxRowBytes, checkpoint);
+    }
+
+    /** Uses the official logical merge reader with aligned deletion vectors from the same immutable inventory. */
+    static LogicalRows logical(FileStoreTable table, long snapshot, BinaryRow partition, int bucket,
+            List<DataFileMeta> files, List<org.apache.paimon.table.source.DeletionFile> deletionVectors,
+            IOManager io, long maxRows, long maxRowBytes, Runnable checkpoint) throws IOException {
+        if (deletionVectors != null && deletionVectors.size() != files.size()) {
+            throw new IOException("Paimon logical proof requires a complete aligned deletion-vector roster");
+        }
         var path = table.store().pathFactory().createDataFilePathFactory(partition, bucket).parent();
-        var split = DataSplit.builder().withSnapshot(snapshot).withPartition(partition).withBucket(bucket)
+        var descriptor = DataSplit.builder().withSnapshot(snapshot).withPartition(partition).withBucket(bucket)
                 .withTotalBuckets(table.coreOptions().bucket()).withBucketPath(path.toString())
-                .withDataFiles(files).rawConvertible(false).isStreaming(false).build();
+                .withDataFiles(files).rawConvertible(false).isStreaming(false);
+        if (deletionVectors != null) descriptor.withDataDeletionFiles(deletionVectors);
+        var split = descriptor.build();
         var serializer = new InternalRowSerializer(table.rowType());
         var digest = Sha256Digests.sha256();
         long count = 0;
@@ -259,6 +271,13 @@ final class PaimonFixedPrimaryKeyCompaction {
                     for (var row = batch.next(); row != null; row = batch.next()) {
                         checkpoint.run();
                         var binary = serializer.toBinaryRow(row);
+                        if (deletionVectors != null) {
+                            if (!row.getRowKind().isAdd()) {
+                                throw new IOException("MOW logical proof returned a non-visible mutation row");
+                            }
+                            binary = binary.copy();
+                            binary.setRowKind(org.apache.paimon.types.RowKind.INSERT);
+                        }
                         if (count == maxRows || binary.getSizeInBytes() > maxRowBytes) {
                             throw new IOException("Fixed primary-key logical proof exceeds its original read bounds");
                         }

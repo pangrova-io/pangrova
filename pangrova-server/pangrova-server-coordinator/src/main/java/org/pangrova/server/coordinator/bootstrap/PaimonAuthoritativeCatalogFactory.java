@@ -72,6 +72,7 @@ public final class PaimonAuthoritativeCatalogFactory {
     private final DataSource data;
     private final SecretResolver secrets;
     private final PaimonCatalogFormat format;
+    private final org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification mow;
     private final JdbcPaimonCatalogAuthority.Security security;
     private final JdbcPaimonRetainedPublications retained;
     private final PostgresCatalogDeploymentRepository catalogs;
@@ -80,7 +81,9 @@ public final class PaimonAuthoritativeCatalogFactory {
 
     private PaimonAuthoritativeCatalogFactory(DataSource data, SecretResolver secrets,
             CurrentModelAuthority models, PaimonCatalogFormat format,
-            TableControlRegistrationTransaction registrations) {
+            TableControlRegistrationTransaction registrations,
+            org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification mow) {
+        this.mow = Objects.requireNonNull(mow);
         this.data = Objects.requireNonNull(data);
         this.secrets = Objects.requireNonNull(secrets);
         this.format = Objects.requireNonNull(format);
@@ -94,12 +97,19 @@ public final class PaimonAuthoritativeCatalogFactory {
     /** Compose the qualified bundled format selected by the Coordinator's role inventory. */
     public static Optional<PaimonAuthoritativeCatalogFactory> create(DataSource data, SecretResolver secrets,
             CurrentModelAuthority models, Optional<PaimonCatalogFormat> installed, TableControlStore control) {
+        return create(data, secrets, models, installed, control,
+                org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification.NONE);
+    }
+
+    static Optional<PaimonAuthoritativeCatalogFactory> create(DataSource data, SecretResolver secrets,
+            CurrentModelAuthority models, Optional<PaimonCatalogFormat> installed, TableControlStore control,
+            org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification mow) {
         if (installed.isEmpty()) return Optional.empty();
         if (!(control instanceof TableControlRegistrationTransaction registrations)) {
             throw new IllegalStateException("Authoritative Paimon requires the installed atomic table registry");
         }
         return Optional.of(new PaimonAuthoritativeCatalogFactory(data, secrets, models, installed.orElseThrow(),
-                registrations));
+                registrations, mow));
     }
 
     /** Compose ordinary serving handles with the actual installed private declaration verifier. */
@@ -280,7 +290,7 @@ public final class PaimonAuthoritativeCatalogFactory {
         return recoveryTarget(table, run, qualification, true).map(target ->
                 (claim, lease, checkpoint) -> target.authority().recoverUnstartedPublication(target.key(), run.actor(),
                         target.original(), recoveryGrant(claim, lease), target.admitted().budget(), format,
-                        () -> resolved(target.descriptor(), target.key().tenant()), checkpoint).isPresent());
+                        () -> resolved(target.descriptor(), target.key().tenant()), mow, checkpoint).isPresent());
     }
 
     private record RecoveryTarget(org.pangrova.connector.api.metadata.SourceTableKey key,

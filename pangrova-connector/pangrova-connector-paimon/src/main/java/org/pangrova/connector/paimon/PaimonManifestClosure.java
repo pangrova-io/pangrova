@@ -72,7 +72,7 @@ final class PaimonManifestClosure {
     private final TreeMap<String, DataFile> dataFiles = new TreeMap<>(PaimonManifestClosure::utf8Order);
     private final Map<String, DataFileMeta> fixedPrimaryKeyFiles = new LinkedHashMap<>();
     private final Map<String, org.apache.paimon.table.source.DeletionFile> mowVectors = new LinkedHashMap<>();
-    private final java.util.Set<Integer> mowVectorBuckets = new java.util.HashSet<>();
+    private final Map<Integer, org.apache.paimon.index.IndexFileMeta> mowIndexes = new LinkedHashMap<>();
     private long pathBytes;
     private long encoded;
     private int opens;
@@ -179,14 +179,51 @@ final class PaimonManifestClosure {
     }
 
     /** Independent original fixed MOW closure: data and official DV-index members are both mandatory. */
-    record MowSelection(Selection physical, Map<String, DataFileMeta> sdkFiles,
-            Map<String, org.apache.paimon.table.source.DeletionFile> vectors) {
+    record MowSelection(String tableRoot, long snapshotId, long schemaId, Selection physical,
+            Map<String, DataFileMeta> sdkFiles, Map<String, org.apache.paimon.table.source.DeletionFile> vectors,
+            Map<Integer, org.apache.paimon.index.IndexFileMeta> indexes,
+            Map<Integer, List<DataFile>> buckets, Map<String, CatalogObjectMembership.Required> objectsByUri) {
+        MowSelection(String tableRoot, long snapshotId, long schemaId, Selection physical,
+                Map<String, DataFileMeta> sdkFiles, Map<String, org.apache.paimon.table.source.DeletionFile> vectors,
+                Map<Integer, org.apache.paimon.index.IndexFileMeta> indexes) {
+            this(tableRoot, snapshotId, schemaId, physical, sdkFiles, vectors, indexes,
+                    groupBuckets(physical), indexObjects(physical));
+        }
+
         MowSelection {
             sdkFiles = Map.copyOf(sdkFiles);
             vectors = Map.copyOf(vectors);
+            indexes = Map.copyOf(indexes);
+            buckets = Map.copyOf(buckets);
+            objectsByUri = Map.copyOf(objectsByUri);
             if (!physical.dataFiles().keySet().equals(sdkFiles.keySet())
                     || !sdkFiles.keySet().containsAll(vectors.keySet())) {
                 throw new IllegalArgumentException("Fixed MOW inventory differs from its official manifest");
+            }
+        }
+
+        private static Map<Integer, List<DataFile>> groupBuckets(Selection physical) {
+            var result = new java.util.HashMap<Integer, List<DataFile>>();
+            physical.dataFiles().values().stream()
+                    .sorted(java.util.Comparator.comparing(DataFile::uri, PaimonManifestClosure::utf8Order))
+                    .forEach(file -> result.computeIfAbsent(file.bucket(), ignored -> new java.util.ArrayList<>())
+                            .add(file));
+            result.replaceAll((bucket, files) -> List.copyOf(files));
+            return Map.copyOf(result);
+        }
+
+        private static Map<String, CatalogObjectMembership.Required> indexObjects(Selection physical) {
+            var result = new java.util.HashMap<String, CatalogObjectMembership.Required>();
+            for (var object : physical.objects()) result.put(object.uri(), object);
+            return Map.copyOf(result);
+        }
+
+        List<DataFile> bucketFiles(int bucket) { return buckets.getOrDefault(bucket, List.of()); }
+
+        void requireOriginal(FileStoreTable table, Snapshot snapshot) throws IOException {
+            if (!tableRoot.equals(table.location().toString()) || snapshotId != snapshot.id()
+                    || schemaId != snapshot.schemaId() || schemaId != table.schema().id()) {
+                throw new IOException("Fixed MOW inventory differs from its original snapshot");
             }
         }
     }
@@ -199,7 +236,8 @@ final class PaimonManifestClosure {
             default -> throw new UnsupportedOperationException("Unsupported fixed MOW snapshot kind");
         };
         var closure = walk(table, snapshot, reader, budget, checkpoint, kind);
-        return new MowSelection(closure.selection(), closure.fixedPrimaryKeyFiles, closure.mowVectors);
+        return new MowSelection(table.location().toString(), snapshot.id(), snapshot.schemaId(),
+                closure.selection(), closure.fixedPrimaryKeyFiles, closure.mowVectors, closure.mowIndexes);
     }
 
     static Selection inspectAppendSelection(FileStoreTable table, Snapshot s, FileIO reader, Budget budget)
@@ -332,7 +370,7 @@ final class PaimonManifestClosure {
         var index = entry.indexFile();
         int bucket = entry.bucket();
         if (entry.kind() != FileKind.ADD || entry.partition().getFieldCount() != 0
-                || bucket < 0 || bucket >= table.coreOptions().bucket() || !mowVectorBuckets.add(bucket)
+                || bucket < 0 || bucket >= table.coreOptions().bucket() || mowIndexes.containsKey(bucket)
                 || !org.apache.paimon.deletionvectors.DeletionVectorsIndexFile.DELETION_VECTORS_INDEX
                         .equals(index.indexType())
                 || index.externalPath() != null || index.globalIndexMeta() != null || index.fileSize() <= 0
@@ -344,6 +382,9 @@ final class PaimonManifestClosure {
         if (indexPaths.isExternalPath()) throw unsupported();
         var path = indexPaths.toPath(index);
         if (!add(path, index.fileSize())) throw unsupported();
+        var detached = new org.apache.paimon.index.IndexFileMeta(index.indexType(), index.fileName(),
+                index.fileSize(), index.rowCount(), new LinkedHashMap<>(index.dvRanges()), null);
+        mowIndexes.put(bucket, detached);
         var dataPaths = paths.createDataFilePathFactory(entry.partition(), bucket);
         for (var range : index.dvRanges().entrySet()) {
             record();

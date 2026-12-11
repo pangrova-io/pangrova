@@ -5,6 +5,7 @@ import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
+import org.pangrova.protocol.catalog.PaimonMowCompactionReference;
 import org.pangrova.protocol.catalog.PaimonStageOutputCommitment;
 import org.pangrova.protocol.catalog.PaimonStagedObject;
 import org.pangrova.protocol.catalog.PaimonCompactionStageRequest;
@@ -77,7 +78,72 @@ final class JdbcPaimonCompactionStageReservations implements PaimonCompactionAut
 
     @Override public PaimonStagedObject reserve(PaimonStagedObject.Plan expected, String uri, long bytes, String digest) {
         if (!plan.equals(expected)) throw new IllegalArgumentException("Paimon object belongs to another stage plan");
+        var mow = PaimonMowCompactionReference.fromOriginalGroup(attempt().group());
+        if (mow.isPresent()) {
+            requireMowGroup();
+            if (!mow.orElseThrow().ownsDataOutput(plan, uri)) {
+                throw new IllegalArgumentException("MOW data output differs from its original fixed bucket");
+            }
+            return transaction(c -> {
+                requireMowOutputBudget(c, bytes, false);
+                return JdbcPaimonStagedObjects.reserve(c, plan, uri, bytes, digest, event());
+            });
+        }
         return transaction(c -> JdbcPaimonStagedObjects.reserve(c, plan, uri, bytes, digest, event()));
+    }
+
+    @Override public PaimonStagedObject reserveMowIndex(PaimonStagedObject.Plan expected, String uri, long bytes,
+            String digest) {
+        if (!plan.equals(expected)) throw new IllegalArgumentException("MOW index has another original plan");
+        requireMowGroup();
+        if (!PaimonStagedObject.isMowIndexUri(plan, uri)) {
+            throw new IllegalArgumentException("MOW index output differs from its original official layout");
+        }
+        // The original stage transaction verifies the exact registered Worker request and live lease.
+        return transaction(c -> {
+            requireMowOutputBudget(c, bytes, true);
+            return JdbcPaimonStagedObjects.reserveMowIndex(c, plan, uri, bytes, digest, event());
+        });
+    }
+
+    private void requireMowOutputBudget(Connection c, long bytes, boolean index) throws SQLException {
+        var budget = attempt().plan().budget();
+        if (bytes <= 0 || bytes > budget.maxOutputBytesPerGroup()) {
+            throw new IllegalArgumentException("MOW output exceeds its original stage byte limit");
+        }
+        try (var lock = c.prepareStatement("""
+                SELECT 1 FROM paimon_compaction_stage_executions
+                WHERE issuance_event=? AND fingerprint=? AND sealed_at IS NULL FOR UPDATE
+                """)) {
+            lock.setObject(1, event());
+            lock.setString(2, plan.fingerprint());
+            try (var rows = lock.executeQuery()) {
+                if (!rows.next()) throw new IllegalStateException("Original MOW stage is absent or sealed");
+            }
+        }
+        try (var slots = c.prepareStatement("""
+                SELECT count(*) AS objects,coalesce(sum(bytes),0) AS bytes,
+                    count(*) FILTER (WHERE starts_with(uri,?)) AS index_objects
+                FROM paimon_reserved_append_objects WHERE compaction_issuance_event=?
+                """)) {
+            slots.setString(1, plan.root().scope().tableRoot() + "/index/");
+            slots.setObject(2, event());
+            try (var rows = slots.executeQuery()) {
+                if (!rows.next() || rows.getLong("objects") >= budget.maxOutputFilesPerGroup()
+                        || rows.getLong("bytes") > budget.maxOutputBytesPerGroup() - bytes
+                        || index && rows.getLong("index_objects") != 0) {
+                    throw new IllegalStateException("MOW output exceeds its original physical reservation set");
+                }
+            }
+        }
+    }
+
+    private void requireMowGroup() {
+        var group = PaimonMowCompactionReference.fromOriginalGroup(attempt().group()).orElseThrow(
+                () -> new IllegalArgumentException("Original task is not the separately planned MOW group"));
+        if (group.snapshot() != recorded.admission().publication().snapshot()) {
+            throw new IllegalArgumentException("MOW index stage differs from its original snapshot");
+        }
     }
 
     @Override public void start(PaimonStagedObject slot) {
@@ -113,6 +179,7 @@ final class JdbcPaimonCompactionStageReservations implements PaimonCompactionAut
 
     private void requireSlot(Connection c, PaimonStagedObject slot) throws SQLException {
         if (!plan.equals(slot.plan())) throw new IllegalArgumentException("Paimon reservation has another owner plan");
+        if (slot.kind() == PaimonStagedObject.Kind.MOW_DELETION_VECTOR) requireMowGroup();
         try (var select = c.prepareStatement("""
                 SELECT 1 FROM paimon_reserved_append_objects
                 WHERE reservation=? AND compaction_issuance_event=? AND fingerprint=? FOR UPDATE

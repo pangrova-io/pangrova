@@ -211,6 +211,7 @@ final class QueryBootstrap {
         // it before stage operations, catalog or persistence can be closed.
         var policy = iceberg.map(catalogs -> catalogs.policy(deployment.policy())).orElse(deployment.policy());
         var grants = iceberg.map(catalogs -> catalogs.grants(deployment.grants())).orElse(deployment.grants());
+        grants = new PaimonMowPlacement(deployment.paimonMow()).grants(grants);
         installWorkerCompaction(policy, grants, deployment.maxActiveRuns(),
                 deployment.leaseTtl());
         if (compactionRecovery != null) compactionRecovery.enable();

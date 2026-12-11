@@ -560,6 +560,7 @@ public final class JdbcPaimonCatalogAuthority {
 
     /** Durable single-submission fence, which must succeed before issuing PUT. */
     public void beginStage(ExecutionAnchor owner, PaimonStagedObject slot) {
+        slot.requireOrdinary();
         stage(owner, slot.plan(), c -> {
             JdbcPaimonStagedObjects.start(c, slot);
             return null;
@@ -568,6 +569,7 @@ public final class JdbcPaimonCatalogAuthority {
 
     /** Retain the originating provider acknowledgement, never a latest-key observation. */
     public void acknowledgeStage(ExecutionAnchor owner, PaimonStagedObject slot, ExactObjectRevision revision) {
+        slot.requireOrdinary();
         receipt(owner, slot.plan(), c -> {
             JdbcPaimonStagedObjects.acknowledge(c, slot, revision);
             return null;
@@ -576,12 +578,14 @@ public final class JdbcPaimonCatalogAuthority {
 
     /** Recover only the exact acknowledgement already retained for this execution. */
     public ExactObjectRevision observedStage(ExecutionAnchor owner, PaimonStagedObject slot) {
+        slot.requireOrdinary();
         return receipt(owner, slot.plan(), c -> JdbcPaimonStagedObjects.observed(c, slot));
     }
 
     /** A trusted format staging verifier has read and hashed this acknowledgement. */
     public CatalogObjectMembership.Receipt confirmStage(ExecutionAnchor owner, PaimonStagedObject slot,
             ExactObjectRevision revision, String verifiedDigest) {
+        slot.requireOrdinary();
         return receipt(owner, slot.plan(), c -> JdbcPaimonStagedObjects.verify(c, slot, revision, verifiedDigest));
     }
 

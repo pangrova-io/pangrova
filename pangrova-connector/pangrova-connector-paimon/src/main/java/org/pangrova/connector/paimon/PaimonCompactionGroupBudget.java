@@ -53,6 +53,32 @@ record PaimonCompactionGroupBudget(int maxInputObjects, long maxInputBytes,
         return measure(files, maxOutputObjects, maxOutputBytes, requireActive, member -> size(reader, member));
     }
 
+    Inventory measureMowInput(FileIO reader, List<CatalogObjectMembership.Required> objects, Runnable active)
+            throws IOException {
+        return measureObjects(reader, objects, maxInputObjects, maxInputBytes, active);
+    }
+
+    Inventory measureMowOutput(FileIO reader, List<CatalogObjectMembership.Required> objects, Runnable active)
+            throws IOException {
+        return measureObjects(reader, objects, maxOutputObjects, maxOutputBytes, active);
+    }
+
+    private static Inventory measureObjects(FileIO reader, List<CatalogObjectMembership.Required> objects,
+            int maxObjects, long maxBytes, Runnable active) throws IOException {
+        if (objects.size() > maxObjects) throw new IOException("MOW compaction exceeds its original object bound");
+        long bytes = 0;
+        var seen = new java.util.HashSet<String>();
+        for (var object : objects) {
+            active.run();
+            long observed = size(reader, object);
+            if (!seen.add(object.uri()) || observed != object.expectedBytes() || observed > maxBytes - bytes) {
+                throw new IOException("MOW compaction differs from its admitted distinct physical bytes");
+            }
+            bytes += observed;
+        }
+        return new Inventory(objects.size(), bytes);
+    }
+
     @FunctionalInterface
     private interface ObjectSize {
         long size(CatalogObjectMembership.Required member) throws IOException;

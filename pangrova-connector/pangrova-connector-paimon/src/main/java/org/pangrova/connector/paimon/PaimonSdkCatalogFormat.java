@@ -59,6 +59,21 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
             4096, PaimonRetainedPublication.MAX_SDK_INVENTORY_OBJECTS,
             PaimonRetainedPublication.MAX_SDK_INVENTORY_OBJECTS, PaimonRetainedPublication.MAX_SDK_IDENTITY_BYTES);
 
+    private final boolean mowCompaction;
+
+    public PaimonSdkCatalogFormat() {
+        this(false);
+    }
+
+    private PaimonSdkCatalogFormat(boolean mowCompaction) {
+        this.mowCompaction = mowCompaction;
+    }
+
+    @Override public org.pangrova.protocol.maintenance.CompactionCatalogFormat<PaimonCompactionAuthority.WorkerAccess>
+            withMowCompaction() {
+        return new PaimonSdkCatalogFormat(true);
+    }
+
     @Override
     public void verifyCompactionProposal(PaimonCompactionAuthority.Recorded recorded, PaimonCatalogProposal proposal) {
         var admitted = recorded.admission();
@@ -75,7 +90,19 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
     public PaimonRetainedPublication prepareRecoveredCompaction(CompactionPlan plan,
             PaimonCompactionAuthority.OriginalSource source, PaimonCompactionAuthority.Preparation preparation,
             Map<String, String> resolvedCatalog, Runnable checkpoint) throws Exception {
+        return prepareRecoveredCompaction(plan, source, preparation, resolvedCatalog, false, checkpoint);
+    }
+
+    @Override
+    public PaimonRetainedPublication prepareRecoveredCompaction(CompactionPlan plan,
+            PaimonCompactionAuthority.OriginalSource source, PaimonCompactionAuthority.Preparation preparation,
+            Map<String, String> resolvedCatalog, boolean qualifiedMow, Runnable checkpoint) throws Exception {
         var recorded = source.recorded();
+        boolean mow = PaimonRetainedMowScan.supports(org.apache.paimon.schema.TableSchema.fromJson(
+                recorded.admission().seed().json()));
+        if (mow && !qualifiedMow) {
+            throw new UnsupportedOperationException("Original MOW metadata preparation lacks its independent role");
+        }
         if (!recorded.equals(preparation.completed().recorded()) || !plan.run().equals(recorded.admission().run())
                 || plan.budget().maxInputBytesPerGroup() == Long.MAX_VALUE
                 || plan.budget().maxWorkingSetBytesPerGroup() == Long.MAX_VALUE
@@ -94,7 +121,7 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
         var local = Files.createTempDirectory(drafts, "paimon-compact-recovery-");
         try (var opening = new PaimonRetainedCompactionPlanning.Opening()) {
             var session = opening.open(source, location, () -> ObjectStoreProviders.openExplicit(location.profile()),
-                    groupBudget, PaimonManifestClosure.Budget.maximum(), checkpoint);
+                    groupBudget, PaimonManifestClosure.Budget.maximum(), null, 0, mow, checkpoint);
             return session.publish(plan, preparation, local, PaimonSharedObjectFileIO.MAX_METADATA_BYTES,
                     PaimonWriteStage.MAX_SPOOL_BYTES, checkpoint);
         } finally {
@@ -105,7 +132,7 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
     @Override
     public boolean supportsWorkerCompaction(SourceCatalogDeclaration declaration, TaskRequest request,
             org.pangrova.protocol.maintenance.CompactionStageCodec.Work work, long spoolLimit) {
-        return PaimonWorkerCompactionResources.recognizes(declaration, request, work, spoolLimit);
+        return PaimonWorkerCompactionResources.recognizes(declaration, request, work, spoolLimit, mowCompaction);
     }
 
     @Override
@@ -113,7 +140,7 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
             String tenant, Map<String, String> resolvedCatalog, PaimonCompactionAuthority.WorkerAccess authority,
             Path drafts, long fileLimit, long spoolLimit) {
         return new PaimonWorkerCompactionResources(declaration, tenant, resolvedCatalog, authority, drafts,
-                fileLimit, spoolLimit, ObjectStoreProviders::openExplicit);
+                fileLimit, spoolLimit, ObjectStoreProviders::openExplicit, mowCompaction);
     }
 
     @Override public PaimonInitialSchema initialSchema(ConnectorTableMetadata definition, String tableRoot) {

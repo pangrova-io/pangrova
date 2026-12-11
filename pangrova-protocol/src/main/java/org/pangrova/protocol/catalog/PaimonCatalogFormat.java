@@ -31,6 +31,11 @@ public interface PaimonCatalogFormat extends CompactionCatalogFormat<PaimonCompa
         return false;
     }
 
+    /** Independent pre-qualified MOW maintenance role; never implied by the ordinary Paimon role. */
+    default CompactionCatalogFormat<PaimonCompactionAuthority.WorkerAccess> withMowCompaction() {
+        throw new UnsupportedOperationException("Paimon deployment has no qualified MOW maintenance role");
+    }
+
     /** Immutable projection of the already locked and authenticated journal, never client-supplied authority. */
     record JournalIntent(String tableName, String writeMode, long baseSnapshotId, byte[] outputWire,
             String commitFingerprint, boolean ordinary) {
@@ -65,6 +70,14 @@ public interface PaimonCatalogFormat extends CompactionCatalogFormat<PaimonCompa
     }
 
     /** Exact stage resources for a host-resolved catalog deployment. Does not grant dispatch or publication. */
+    /** Metadata recovery after the original settled Worker drain. Ordinary roles stay unchanged. */
+    default PaimonRetainedPublication prepareRecoveredCompaction(CompactionPlan plan,
+            PaimonCompactionAuthority.OriginalSource source, PaimonCompactionAuthority.Preparation preparation,
+            Map<String, String> resolvedCatalog, boolean qualifiedMow, Runnable checkpoint) throws Exception {
+        if (qualifiedMow) throw new UnsupportedOperationException("No independent MOW recovery format role");
+        return prepareRecoveredCompaction(plan, source, preparation, resolvedCatalog, checkpoint);
+    }
+
     @Override default CompactionWorkerResources workerCompactionResources(SourceCatalogDeclaration declaration,
             String tenant, Map<String, String> resolvedCatalog, PaimonCompactionAuthority.WorkerAccess authority,
             Path drafts, long fileLimit, long spoolLimit) {

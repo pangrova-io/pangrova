@@ -7,6 +7,7 @@ import org.pangrova.connector.api.compaction.CompactionPublicationMetrics;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
+import org.pangrova.protocol.catalog.PaimonMowCompactionReference;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.catalog.PaimonStagedObject;
 import org.pangrova.protocol.catalog.PaimonCompactionStageRequest;
@@ -182,9 +183,16 @@ final class JdbcPaimonCompletedStages implements PaimonCompactionAuthority.Compl
                 try (var rows = select.executeQuery()) {
                     while (rows.next()) {
                         if (result.size() >= count || !"VERIFIED".equals(rows.getString("state"))) throw mismatch();
+                        var uri = rows.getString("uri");
+                        var kind = PaimonStagedObject.Kind.ORDINARY;
+                        if (PaimonStagedObject.isMowIndexUri(plan, uri)) {
+                            var group = PaimonMowCompactionReference.fromOriginalGroup(attempt.group()).orElseThrow(
+                                    () -> new IllegalStateException("Original completed stage has no MOW index role"));
+                            if (group.snapshot() != recorded.admission().publication().snapshot()) throw mismatch();
+                            kind = PaimonStagedObject.Kind.MOW_DELETION_VECTOR;
+                        }
                         var row = new PaimonStagedObject(rows.getObject("reservation", UUID.class), plan,
-                                rows.getString("uri"), rows.getLong("bytes"),
-                                HexFormat.of().formatHex(rows.getBytes("sha256")));
+                                uri, rows.getLong("bytes"), HexFormat.of().formatHex(rows.getBytes("sha256")), kind);
                         if (!row.objectKey().equals(rows.getString("object_key"))
                                 || !row.scope().equals(rows.getString("storage_scope"))
                                 || !row.provider().name().equals(rows.getString("provider"))) throw mismatch();

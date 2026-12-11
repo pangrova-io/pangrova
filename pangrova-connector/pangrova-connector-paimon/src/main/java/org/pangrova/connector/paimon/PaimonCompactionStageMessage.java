@@ -38,11 +38,18 @@ final class PaimonCompactionStageMessage {
     private PaimonCompactionStageMessage() {}
 
     record Encoded(byte[] wire, String digest, List<PaimonManifestClosure.DataFile> removed,
-            List<PaimonManifestClosure.DataFile> produced) {
+            List<PaimonManifestClosure.DataFile> produced,
+            java.util.Optional<PaimonMowCompactionEffects.Verified> mow) {
+        Encoded(byte[] wire, String digest, List<PaimonManifestClosure.DataFile> removed,
+                List<PaimonManifestClosure.DataFile> produced) {
+            this(wire, digest, removed, produced, java.util.Optional.empty());
+        }
+
         Encoded {
             wire = wire.clone();
             removed = List.copyOf(removed);
             produced = List.copyOf(produced);
+            java.util.Objects.requireNonNull(mow);
         }
 
         @Override public byte[] wire() { return wire.clone(); }
@@ -60,7 +67,12 @@ final class PaimonCompactionStageMessage {
     }
 
     /** The original canonical wire is checked once; only its measured length and SDK message remain. */
-    record Verified(CommitMessage message, int wireBytes, String digest, FileEffect effect) {}
+    record Verified(CommitMessage message, int wireBytes, String digest, FileEffect effect,
+            java.util.Optional<PaimonMowCompactionEffects.Verified> mow) {
+        Verified(CommitMessage message, int wireBytes, String digest, FileEffect effect) {
+            this(message, wireBytes, digest, effect, java.util.Optional.empty());
+        }
+    }
 
     static Encoded encode(FileStoreTable table, Snapshot parent, List<PaimonManifestClosure.DataFile> expected,
             CommitMessage message) throws IOException {
@@ -80,6 +92,25 @@ final class PaimonCompactionStageMessage {
         return new Encoded(wire, Sha256Digests.sha256Hex(wire), effect.removed(), effect.produced());
     }
 
+    /** Actual official MOW effects distinguish surviving originals, new data and the independent DV index. */
+    static Encoded encodeMow(FileStoreTable table, Snapshot parent, PaimonMowCompactionEffects.Group group,
+            CommitMessage message, IOManager spill, long maxRowBytes, Runnable checkpoint) throws IOException {
+        var verified = PaimonMowCompactionEffects.verify(table, parent, group, message, spill,
+                maxRowBytes, checkpoint);
+        var effect = verified.effect();
+        int total = table.coreOptions().bucket();
+        int bucket = group.bucket();
+        var removed = effect.removed().stream().map(file -> PaimonCompactionMaintenance.buildDataFile(
+                table, BinaryRow.EMPTY_ROW, bucket, total, file)).toList();
+        var reused = effect.reused().stream().map(DataFileMeta::fileName).collect(java.util.stream.Collectors.toSet());
+        var produced = effect.added().stream().filter(file -> !reused.contains(file.fileName()))
+                .map(file -> PaimonCompactionMaintenance.buildDataFile(table, BinaryRow.EMPTY_ROW, bucket, total, file))
+                .toList();
+        byte[] wire = PaimonCommitMessageCodec.encode(message);
+        return new Encoded(wire, Sha256Digests.sha256Hex(wire), removed, produced,
+                java.util.Optional.of(verified));
+    }
+
     /** Original receipt message structure only; the executed stage and exact output receipts remain separate. */
     static Verified decodeFixedPrimaryKey(FileStoreTable table, Snapshot parent,
             PaimonManifestClosure.FixedPrimaryKeySelection selected, int bucket, byte[] wire, Runnable checkpoint)
@@ -92,6 +123,27 @@ final class PaimonCompactionStageMessage {
         }
         return new Verified(message, wire.length, Sha256Digests.sha256Hex(wire),
                 fixedPrimaryKeyEffect(table, bucket, inspected, checkpoint));
+    }
+
+    static Verified decodeMow(FileStoreTable table, Snapshot parent, PaimonMowCompactionEffects.Group group,
+            PaimonMowStageReceipt.Decoded receipt, Runnable active) throws IOException {
+        byte[] wire = receipt.wire();
+        var message = PaimonCommitMessageCodec.decode(wire);
+        if (!Arrays.equals(wire, PaimonCommitMessageCodec.encode(message))) {
+            throw new IOException("MOW compact message differs from its canonical SDK wire");
+        }
+        var inspected = PaimonMowCompactionEffects.inspect(table, parent, group, message, active);
+        int total = table.coreOptions().bucket();
+        int bucket = group.bucket();
+        var removed = inspected.removed().stream().map(file -> PaimonCompactionMaintenance.buildDataFile(
+                table, BinaryRow.EMPTY_ROW, bucket, total, file)).toList();
+        var reused = inspected.reused().stream().map(DataFileMeta::fileName)
+                .collect(java.util.stream.Collectors.toSet());
+        var produced = inspected.added().stream().filter(file -> !reused.contains(file.fileName()))
+                .map(file -> PaimonCompactionMaintenance.buildDataFile(table, BinaryRow.EMPTY_ROW, bucket, total, file))
+                .toList();
+        return new Verified(message, wire.length, Sha256Digests.sha256Hex(wire), new FileEffect(removed, produced),
+                java.util.Optional.of(new PaimonMowCompactionEffects.Verified(inspected, receipt.logicalRows())));
     }
 
     private static FileEffect fixedPrimaryKeyEffect(FileStoreTable table, int bucket,

@@ -22,17 +22,24 @@ final class JdbcPaimonStagedObjects {
 
     static PaimonStagedObject reserve(Connection c, PaimonStagedObject.Plan plan, String uri, long bytes,
             String sha, UUID compactionEvent) throws SQLException {
-        return reserve(c, plan, uri, bytes, sha, compactionEvent, false);
+        return reserve(c, plan, uri, bytes, sha, compactionEvent, false, PaimonStagedObject.Kind.ORDINARY);
     }
 
     static PaimonStagedObject reservePreparation(Connection c, PaimonStagedObject.Plan plan, String uri,
             long bytes, String sha) throws SQLException {
-        return reserve(c, plan, uri, bytes, sha, null, true);
+        return reserve(c, plan, uri, bytes, sha, null, true, PaimonStagedObject.Kind.ORDINARY);
+    }
+
+    static PaimonStagedObject reserveMowIndex(Connection c, PaimonStagedObject.Plan plan, String uri, long bytes,
+            String sha, UUID compactionEvent) throws SQLException {
+        if (compactionEvent == null) throw new IllegalArgumentException("MOW index requires its original stage");
+        return reserve(c, plan, uri, bytes, sha, compactionEvent, false, PaimonStagedObject.Kind.MOW_DELETION_VECTOR);
     }
 
     private static PaimonStagedObject reserve(Connection c, PaimonStagedObject.Plan plan, String uri,
-            long bytes, String sha, UUID compactionEvent, boolean preparation) throws SQLException {
-        var slot = new PaimonStagedObject(UUID.randomUUID(), plan, uri, bytes, sha);
+            long bytes, String sha, UUID compactionEvent, boolean preparation, PaimonStagedObject.Kind kind)
+            throws SQLException {
+        var slot = new PaimonStagedObject(UUID.randomUUID(), plan, uri, bytes, sha, kind);
         try (var query = c.prepareStatement("SELECT 1 FROM paimon_catalog_members WHERE md5(uri)=md5(?) AND uri=?")) {
             query.setString(1, uri);
             query.setString(2, uri);

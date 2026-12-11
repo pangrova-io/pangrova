@@ -15,7 +15,6 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.UUID;
 
 /**
  * Local SDK view of its verified new objects and exact admitted parent. Physical submission authority is V183,
@@ -71,7 +70,7 @@ final class PaimonWriteStage {
 
     private Draft begin(String uri, long capacity, boolean fileOutput) throws IOException {
         // Validate layout before allocating local disk or talking to a backend; no reservation has been created yet.
-        new PaimonStagedObject(new UUID(0, 0), plan, uri, 0, "0".repeat(64));
+        writer.draft(uri, 0, "0".repeat(64));
         if (uri.startsWith(schemaPath.getParent() + "/") && !schemaPath.toString().equals(uri)) {
             throw new IOException("Paimon append cannot create another schema revision");
         }

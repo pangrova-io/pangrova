@@ -483,7 +483,9 @@ public final class CoordinatorBootstrap {
             var tableStores = loadTableStores(cl, metadataDataSource);
             nativeDatasetControl = new NativeDatasetControlBootstrap(config.internalAuthSecret(),
                     () -> query, () -> ha == null ? null : ha.haService(), metadataDataSource,
-                    modelAuthority, secretResolver);
+                    modelAuthority, secretResolver,
+                    new PaimonMowPlacement(compactionDeployment == null ? java.util.List.of()
+                            : compactionDeployment.paimonMow()).catalogPolicy());
             releasePolicies.realtimeEvents().install(nativeDatasetControl);
             nativeReadReceiptPorts.bind(nativeDatasetControl::receiptPortForCatalog);
             connectorHandleFactory = new PluginConnectorHandleFactory(
@@ -503,7 +505,8 @@ public final class CoordinatorBootstrap {
             paimonCatalogFactory = PaimonAuthoritativeCatalogFactory.create(metadataDataSource, secretResolver,
                     modelAuthority, java.util.Optional.ofNullable(paimonFormatLease).map(
                             org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease::scopedService),
-                    tableStores.control());
+                    tableStores.control(), new PaimonMowPlacement(compactionDeployment == null ? java.util.List.of()
+                            : compactionDeployment.paimonMow()).catalogPolicy());
             jdbc.catalogSeedDirectory().ifPresent(directory ->
                     StartupCatalogs.install(directory, deployments, connectorHandleFactory));
             var cache = jdbc.cache().open(cl);

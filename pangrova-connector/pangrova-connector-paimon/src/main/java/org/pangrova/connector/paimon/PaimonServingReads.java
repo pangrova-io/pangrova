@@ -8,6 +8,7 @@ import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
@@ -61,6 +62,7 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
     private final Map<String, String> config;
     private final PaimonServingCatalog host;
     private final Optional<PaimonCompactionAuthority> compaction;
+    private final PaimonCompactionAuthority.MowQualification mowCompaction;
     private final Function<StorageProfile, ObjectStoreAccessorProvider> compactionProviders;
     private final PaimonSdkCatalogFormat format = new PaimonSdkCatalogFormat();
     private final Map<ConnectorQueryAuthority, Map<PaimonRetainedPublication, SnapshotPinOwner>> holds =
@@ -69,6 +71,14 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
     PaimonServingReads(String catalog, Map<String, String> config, PaimonServingCatalog host,
             Optional<PaimonCompactionAuthority> compaction,
             Function<StorageProfile, ObjectStoreAccessorProvider> compactionProviders) {
+        this(catalog, config, host, compaction, compactionProviders, PaimonCompactionAuthority.MowQualification.NONE);
+    }
+
+    PaimonServingReads(String catalog, Map<String, String> config, PaimonServingCatalog host,
+            Optional<PaimonCompactionAuthority> compaction,
+            Function<StorageProfile, ObjectStoreAccessorProvider> compactionProviders,
+            PaimonCompactionAuthority.MowQualification mowCompaction) {
+        this.mowCompaction = Objects.requireNonNull(mowCompaction);
         this.catalog = catalog;
         this.config = Map.copyOf(config);
         this.host = host;
@@ -245,16 +255,20 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
 
     @Override public Optional<CompactionMaintenance> compactionMaintenance(
             ConnectorSession session, ConnectorTableHandle table, ConnectorMaintenanceRun run) {
-        if (compaction.isEmpty() || table instanceof InitialHandle
-                || table instanceof Handle handle && isMow(handle)) return Optional.empty();
+        if (compaction.isEmpty() || table instanceof InitialHandle) return Optional.empty();
+        boolean mow = table instanceof Handle handle && isMow(handle);
+        if (mow && !mowCompaction.qualifies(((Handle) table).observed().declaration(), tenant(session))) {
+            return Optional.empty();
+        }
         var current = currentTarget(session, selected(session, table).observed());
         var root = current.publication().root();
+        if (mow && !mowCompaction.qualifies(current.declaration(), root.tenant())) return Optional.empty();
         var key = new SourceTableKey(root.tenant(), new SchemaTableName(root.schema(), root.table()));
         var target = new PaimonRetainedCompactionMaintenance.Target(key, session.getUser(), run, current);
         var drafts = java.nio.file.Path.of(config.getOrDefault("temp-dir", PaimonConnectorFactory.defaultTempDir()))
                 .toAbsolutePath().normalize();
         return Optional.of(new PaimonRetainedCompactionMaintenance(target, compaction.orElseThrow(), config, drafts,
-                compactionProviders));
+                compactionProviders, mow));
     }
 
     @Override public boolean supportsOriginalSdkInsert(ConnectorSession session, ConnectorTableHandle table) {
