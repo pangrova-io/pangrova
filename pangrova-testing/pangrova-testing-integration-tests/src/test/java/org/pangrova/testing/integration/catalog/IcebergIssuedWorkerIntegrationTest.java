@@ -304,10 +304,43 @@ public class IcebergIssuedWorkerIntegrationTest {
                         Files.createDirectory(directory.resolve("spool"))));
     }
 
+    @Test
+    @Timeout(180)
+    void acceptedPartialCdcDeleteThenOriginalDeleteAwareCompaction() throws Exception {
+        exerciseAcceptedPartialCdcDeleteThenCompaction(MigratedPostgres.create(), directory, StorageType.S3);
+    }
+
+    @Test
+    @Timeout(180)
+    void acceptedOssPartialCdcDeleteThenOriginalDeleteAwareCompaction() throws Exception {
+        exerciseAcceptedPartialCdcDeleteThenCompaction(MigratedPostgres.create(), directory, StorageType.OSS);
+    }
+
+    public static void exerciseAcceptedPartialCdcDeleteThenCompaction(DataSource db, Path directory,
+            StorageType provider) throws Exception {
+        if (provider == StorageType.S3) {
+            S3SdkWireFixture.exercise(directory, "fixture-bucket", wire -> exerciseAcceptedCdcDeleteThenCompaction(
+                    db, provider, wire.wire().endpoint(), wire::provider,
+                    IcebergRetainedCompactionWorkerFixture.WireSession.s3(wire),
+                    Files.createDirectory(directory.resolve("spool")), CdcCase.PARTIAL_DELETE));
+        } else {
+            OssSdkWireFixture.exerciseDefaultTrust(directory, "iceberg-partial-delete-oss",
+                    wire -> exerciseAcceptedCdcDeleteThenCompaction(db, provider, wire.wire().endpoint(),
+                            wire::provider, IcebergRetainedCompactionWorkerFixture.WireSession.oss(wire),
+                            Files.createDirectory(directory.resolve("spool")), CdcCase.PARTIAL_DELETE));
+        }
+    }
+
     private static void exerciseAcceptedCdcDeleteThenCompaction(DataSource db, StorageType provider, String endpoint,
             Supplier<ObjectStoreAccessorProvider> stores, IcebergRetainedCompactionWorkerFixture.WireSession wire,
             Path spool) throws Exception {
-        var accepted = exerciseOriginalCdcRole(db, provider, endpoint, stores, spool, CdcCase.DELETE);
+        exerciseAcceptedCdcDeleteThenCompaction(db, provider, endpoint, stores, wire, spool, CdcCase.DELETE);
+    }
+
+    private static void exerciseAcceptedCdcDeleteThenCompaction(DataSource db, StorageType provider, String endpoint,
+            Supplier<ObjectStoreAccessorProvider> stores, IcebergRetainedCompactionWorkerFixture.WireSession wire,
+            Path spool, CdcCase scenario) throws Exception {
+        var accepted = exerciseOriginalCdcRole(db, provider, endpoint, stores, spool, scenario);
         var first = accepted.fixture();
         var retained = retained(db, first, accepted.publication().publishedVersion());
         org.apache.iceberg.TableMetadata current;
@@ -317,20 +350,27 @@ public class IcebergIssuedWorkerIntegrationTest {
         var currentFixture = new IcebergWriteObjectAuthorityIntegrationTest.Fixture(first.owner(), first.intent(),
                 current, first.location(), first.plan(), first.authority(), first.declaration());
         var compacted = IcebergRetainedCompactionPlanningFixture.verifyDeleteAware(
-                db, currentFixture, retained, wire, spool);
+                db, currentFixture, retained, wire, spool, scenario.current);
         var finalVersion = retained(db, currentFixture, compacted.terminal().snapshotId());
         try (var io = fileIo(first, stores, spool, finalVersion.members()); var catalog = catalog(first, io)) {
             var table = catalog.loadTable(TABLE);
             assertThat(table.currentSnapshot().operation()).isEqualTo(DataOperations.REPLACE);
             assertThat(table.currentSnapshot().parentId()).isEqualTo(retained.snapshot());
-            assertCdcRows(table, finalVersion.snapshot());
+            assertCdcRows(table, finalVersion.snapshot(), scenario.current.toArray(Long[]::new));
             try (var tasks = table.newScan().planFiles()) {
-                assertThat(tasks).isEmpty();
+                if (scenario.current.isEmpty()) {
+                    assertThat(tasks).isEmpty();
+                } else {
+                    assertThat(tasks).singleElement().satisfies(task -> {
+                        assertThat(task.deletes()).isEmpty();
+                        assertThat(task.file().recordCount()).isEqualTo(scenario.current.size());
+                    });
+                }
             }
         }
         var historical = retained(db, first, first.metadata().currentSnapshot().snapshotId());
-        assertRetainedCdcRows(first, stores, spool, historical, 7L);
-        assertRetainedCdcRows(first, stores, spool, retained);
+        assertRetainedCdcRows(first, stores, spool, historical, scenario.parentRows());
+        assertRetainedCdcRows(first, stores, spool, retained, scenario.current.toArray(Long[]::new));
     }
 
     private static void assertRetainedCdcRows(IcebergWriteObjectAuthorityIntegrationTest.Fixture first,
@@ -367,6 +407,7 @@ public class IcebergIssuedWorkerIntegrationTest {
         EMPTY(List.of("UPDATE"), 0, null, List.of(7L)),
         DATA(List.of("INSERT", "UPDATE"), 1, DataOperations.APPEND, List.of(7L, 9L)),
         DELETE(List.of("DELETE"), 1, DataOperations.DELETE, List.of()),
+        PARTIAL_DELETE(List.of("DELETE"), 1, DataOperations.DELETE, List.of(9L)),
         INSERT_ONLY(List.of("INSERT"), 1, DataOperations.APPEND, List.of(7L, 9L)),
         EMPTY_INSERT(List.of("INSERT"), 0, null, List.of(7L));
 
@@ -381,6 +422,8 @@ public class IcebergIssuedWorkerIntegrationTest {
             this.operation = operation;
             this.current = current;
         }
+
+        private Long[] parentRows() { return this == PARTIAL_DELETE ? new Long[] {7L, 9L} : new Long[] {7L}; }
 
         private boolean appendOnly() { return this == INSERT_ONLY || this == EMPTY_INSERT; }
 
@@ -398,7 +441,8 @@ public class IcebergIssuedWorkerIntegrationTest {
                 case UPDATE -> allocation.uris();
                 case EMPTY, EMPTY_INSERT -> List.of();
                 case DATA, INSERT_ONLY -> List.of(allocation.uri());
-                case DELETE -> List.of(allocation.uri(org.pangrova.protocol.catalog.IcebergCdcIssuedWrite.Slot.POSITION_DELETE));
+                case DELETE, PARTIAL_DELETE -> List.of(
+                        allocation.uri(org.pangrova.protocol.catalog.IcebergCdcIssuedWrite.Slot.POSITION_DELETE));
             };
         }
 
@@ -417,7 +461,7 @@ public class IcebergIssuedWorkerIntegrationTest {
                 }
                 case DATA -> mutation.appendRow(TypedRow.builder().putLong("id", 9L).build(),
                         org.pangrova.connector.api.enums.CdcRowKind.INSERT);
-                case DELETE -> mutation.appendRow(TypedRow.builder().putLong("id", 7L).build(),
+                case DELETE, PARTIAL_DELETE -> mutation.appendRow(TypedRow.builder().putLong("id", 7L).build(),
                         org.pangrova.connector.api.enums.CdcRowKind.DELETE);
                 case EMPTY -> { }
                 default -> throw new AssertionError("Unexpected CDC test case");
@@ -429,7 +473,7 @@ public class IcebergIssuedWorkerIntegrationTest {
     private static CdcAccepted exerciseOriginalCdcRole(DataSource db, StorageType provider, String endpoint,
             Supplier<ObjectStoreAccessorProvider> stores, Path spool, CdcCase scenario) throws Exception {
         boolean empty = scenario.empty();
-        var parent = appendParent(db, provider, endpoint, stores, spool, null);
+        var parent = appendParent(db, provider, endpoint, stores, spool, null, scenario.parentRows());
         var planned = IcebergWriteObjectAuthorityIntegrationTest.planAppend(
                 db, parent.fixture(), parent.metadata(), stores);
         var meta = parent.metadata();
@@ -587,7 +631,7 @@ public class IcebergIssuedWorkerIntegrationTest {
         if (!empty) members.putAll(inventory(fixture));
         try (var io = fileIo(fixture, stores, spool, members); var catalog = catalog(fixture, io)) {
             var table = catalog.loadTable(TABLE);
-            assertCdcRows(table, handle.baseSnapshotId(), 7L);
+            assertCdcRows(table, handle.baseSnapshotId(), scenario.parentRows());
             if (empty) {
                 assertThat(published.get()).isNull();
                 assertThat(table.currentSnapshot().snapshotId()).isEqualTo(handle.baseSnapshotId());
@@ -824,6 +868,12 @@ public class IcebergIssuedWorkerIntegrationTest {
 
     private static Accepted appendParent(DataSource db, StorageType provider, String endpoint,
             Supplier<ObjectStoreAccessorProvider> stores, Path spool, Consumer<Boolean> missingAck) throws Exception {
+        return appendParent(db, provider, endpoint, stores, spool, missingAck, new Long[] {7L});
+    }
+
+    private static Accepted appendParent(DataSource db, StorageType provider, String endpoint,
+            Supplier<ObjectStoreAccessorProvider> stores, Path spool, Consumer<Boolean> missingAck, Long[] initialRows)
+            throws Exception {
         PaimonCatalogAuthorityIntegrationTest.installSecurity(db);
         var planned = IcebergWriteObjectAuthorityIntegrationTest.prepareInitial(db, provider, endpoint, stores);
         var journal = new JdbcWriteCommitJournal(db);
@@ -844,7 +894,7 @@ public class IcebergIssuedWorkerIntegrationTest {
             loser = issue(taskJournal, planned, binding, handle, 1);
             cancelled = issue(taskJournal, planned, binding, handle, 2);
             empty = issue(taskJournal, planned, binding, handle, 3);
-            selected = produce(planned, handle, winner, stores, spool, 7L);
+            selected = produce(planned, handle, winner, stores, spool, initialRows);
             byte[] losing = produce(planned, handle, loser, stores, spool, 11L);
             assertThat(IcebergWorkerWriteReceipt.decode(losing).object().uri()).isEqualTo(loser.allocation().uri());
             finish(taskJournal, planned, winner, "FINISHED");
@@ -911,7 +961,7 @@ public class IcebergIssuedWorkerIntegrationTest {
                 .doesNotContainKeys(loser.allocation().uri(), cancelled.allocation().uri(), empty.allocation().uri());
         if (uncertain != null) assertThat(inventory).doesNotContainKey(uncertain.allocation().uri());
         assertThat(issuedCount(db, planned.owner().executionId())).isEqualTo(originalAttempts);
-        var metadata = assertRows(fixture, stores, spool, inventory, null, 7L);
+        var metadata = assertRows(fixture, stores, spool, inventory, null, initialRows);
         // Reconcile the exact actual winner again; neither provider PUT nor SDK candidate creation is repeated.
         assertThat(fixture.authority().writeIssuedIceberg(fixture.owner(), fixture.plan(), base,
                 (authority, slot) -> { throw new AssertionError("Verified original ACK was reread"); },
@@ -1184,8 +1234,14 @@ public class IcebergIssuedWorkerIntegrationTest {
     private static byte[] produce(IcebergWriteObjectAuthorityIntegrationTest.Planned p,
             IcebergOutputTableHandle handle, Issued issued, Supplier<ObjectStoreAccessorProvider> stores, Path spool,
             long value) throws IOException {
+        return produce(p, handle, issued, stores, spool, new Long[] {value});
+    }
+
+    private static byte[] produce(IcebergWriteObjectAuthorityIntegrationTest.Planned p,
+            IcebergOutputTableHandle handle, Issued issued, Supplier<ObjectStoreAccessorProvider> stores, Path spool,
+            Long[] values) throws IOException {
         byte[] receipt = IssuedSdkWorkerTestDriver.produce(issued.request(), handle,
-                () -> sink(p, handle, issued, stores, spool), value);
+                () -> sink(p, handle, issued, stores, spool), values);
         assertThatThrownBy(() -> sink(p, handle, issued, stores, spool))
                 .hasMessageContaining("already opened");
         return receipt;

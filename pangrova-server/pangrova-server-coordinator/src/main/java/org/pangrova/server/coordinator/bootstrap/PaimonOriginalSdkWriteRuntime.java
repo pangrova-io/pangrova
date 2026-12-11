@@ -108,12 +108,10 @@ final class PaimonOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
 
     @Override public CommittedWrite commit(ExecutionAnchor owner, CatalogDescriptor descriptor,
             ConnectorOutputTableHandle handle, WriteCommitEntry intent) {
-        if (!sameOwner(owner, intent) || !handle.writeMode().equals(intent.writeMode())
-                || !java.util.List.of("INSERT", "DELETE", "MERGE").contains(intent.writeMode())
-                || intent.copyFile() != null
-                || intent.cdcSource() != null || !descriptor.name().equals(intent.catalogName())) {
+        if (!sameOwner(owner, intent)) {
             throw new IllegalStateException("Original Paimon publication differs from its admitted write owner");
         }
+        requireOrdinaryIntent(descriptor, handle, intent);
         try {
             var catalog = catalog(descriptor, intent.tenantId());
             if ("INSERT".equals(intent.writeMode()) && hasEmptyAppend(intent)) {
@@ -136,12 +134,34 @@ final class PaimonOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
     @Override public WriteRecoveryOutcome recover(CatalogDescriptor descriptor, ConnectorOutputTableHandle handle,
             WriteCommitEntry intent, long claimedToken) {
         var owner = owners.current(intent.queryId()).orElse(null);
-        // A claimed newer epoch is not a grant to synthesize the earlier original Worker closure.
-        if (owner == null || claimedToken != owner.fencingToken() || !sameOwner(owner, intent)) {
+        if (owner == null || claimedToken != owner.fencingToken()
+                || owner.fencingToken() < intent.executionFencingToken()) {
             return WriteRecoveryOutcome.DEFERRED;
         }
-        commit(owner, descriptor, handle, intent);
+        if (!sameOwner(owner, intent)) {
+            if (owner.fencingToken() == intent.executionFencingToken() || !"INSERT".equals(intent.writeMode())
+                    || !hasEmptyAppend(intent)) {
+                return WriteRecoveryOutcome.DEFERRED;
+            }
+            // Only the original explicitly elected zero-output cohort may finish under a newer
+            // current recovery fence. The catalog revalidates that same original durable intent,
+            // all issued finished attempts and the locked parent without authoring provider data.
+            requireOrdinaryIntent(descriptor, handle, intent);
+            catalog(descriptor, intent.tenantId()).finishEmptyAppend(owner, table(handle));
+        } else {
+            commit(owner, descriptor, handle, intent);
+        }
         return WriteRecoveryOutcome.COMMITTED;
+    }
+
+    private static void requireOrdinaryIntent(CatalogDescriptor descriptor, ConnectorOutputTableHandle handle,
+            WriteCommitEntry intent) {
+        if (!handle.writeMode().equals(intent.writeMode())
+                || !java.util.List.of("INSERT", "DELETE", "MERGE").contains(intent.writeMode())
+                || intent.copyFile() != null || intent.cdcSource() != null
+                || !descriptor.name().equals(intent.catalogName())) {
+            throw new IllegalStateException("Original Paimon publication differs from its admitted write intent");
+        }
     }
 
     private PaimonAuthoritativeCatalogFactory.Catalog catalog(CatalogDescriptor descriptor, String tenant) {

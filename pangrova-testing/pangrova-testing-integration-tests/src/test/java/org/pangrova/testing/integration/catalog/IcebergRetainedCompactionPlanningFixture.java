@@ -50,6 +50,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.UUID;
@@ -95,6 +96,13 @@ final class IcebergRetainedCompactionPlanningFixture {
             IcebergWriteObjectAuthorityIntegrationTest.Fixture first,
             IcebergCatalogPublication.Retained retained, IcebergRetainedCompactionWorkerFixture.WireSession wire,
             Path spool) throws Exception {
+        return verifyDeleteAware(db, first, retained, wire, spool, List.of());
+    }
+
+    static IcebergRetainedCompactionWorkerFixture.FinalRun verifyDeleteAware(DataSource db,
+            IcebergWriteObjectAuthorityIntegrationTest.Fixture first,
+            IcebergCatalogPublication.Retained retained, IcebergRetainedCompactionWorkerFixture.WireSession wire,
+            Path spool, List<Long> expectedRows) throws Exception {
         var inventory = new PluginConnectorHandleFactory(IcebergRetainedCompactionPlanningFixture.class.getClassLoader(),
                 secret -> "fixture", descriptor -> Optional.empty());
         var incarnation = org.pangrova.common.lifecycle.ProcessIncarnationStore.open(
@@ -143,7 +151,7 @@ final class IcebergRetainedCompactionPlanningFixture {
                 handedToWorker = true;
                 return IcebergRetainedCompactionWorkerFixture.verify(db, first, retained, wire, context, page,
                         resolved, Optional.empty(), Optional.of(new IcebergRetainedCompactionWorkerFixture.FinalizationCall(
-                                artifact, planner, catalogs)), Optional.of(incarnation)).orElseThrow();
+                                artifact, planner, catalogs, expectedRows)), Optional.of(incarnation)).orElseThrow();
             }
         } finally {
             if (!handedToWorker) incarnation.closeAfterDrain(() -> {});

@@ -117,7 +117,15 @@ final class IcebergRetainedCompactionWorkerFixture {
     }
 
     record FinalizationCall(IcebergCompactionFinalizationArtifact artifact, WorkerCompactionPlanningLease planner,
-            IcebergCompactionCatalogs catalogs) {}
+            IcebergCompactionCatalogs catalogs, List<Long> expectedDeleteRows) {
+        FinalizationCall(IcebergCompactionFinalizationArtifact artifact, WorkerCompactionPlanningLease planner,
+                IcebergCompactionCatalogs catalogs) {
+            this(artifact, planner, catalogs, List.of());
+        }
+        FinalizationCall {
+            expectedDeleteRows = List.copyOf(expectedDeleteRows);
+        }
+    }
 
     /** Provider-neutral test custody; the existing real S3 and OSS SDK fixtures keep their own TLS and object stores. */
     record WireSession(Supplier<ObjectStoreAccessorProvider> stores, LongSupplier puts) {
@@ -251,7 +259,8 @@ final class IcebergRetainedCompactionWorkerFixture {
                 assertThat(terminal.workerId()).isEqualTo(WORKER);
                 var report = terminal.terminalEvidence().report();
                 var receipt = CompactionStageCodec.requireStageReport(task, report);
-                assertThat(receipt.outputFiles()).isEqualTo(deleteAware ? 1 : 2);
+                var expectedRows = finalArtifact.map(FinalizationCall::expectedDeleteRows).orElse(List.of());
+                assertThat(receipt.outputFiles()).isEqualTo(deleteAware && expectedRows.isEmpty() ? 1 : 2);
                 assertThat(report.getExecutionDrainState()).isEqualTo(ExecutionDrainState.EXECUTION_DRAIN_STATE_UNSPECIFIED);
                 var exactOutputs = physicalReceipts(db, retained, context, exact);
                 var compact = joinedDrain(client, server.getPort(), secret, task);
@@ -273,7 +282,8 @@ final class IcebergRetainedCompactionWorkerFixture {
                 assertThat(finalSource.settlementSha256()).hasSize(64);
                 assertThat(context.host().openIcebergCompactionSettlements(finalInput, settledPages)
                         .settlementSha256()).isEqualTo(finalSource.settlementSha256());
-                verifyPhysical(first, retained, wire, context, attempt, settled, reopened, directory, sorted, deleteAware);
+                verifyPhysical(first, retained, wire, context, attempt, settled, reopened, directory,
+                        sorted, deleteAware, expectedRows);
                 if (finalArtifact.isPresent()) {
                     published = Optional.of(publish(db, retained, wire, context.host(), finalInput, settledPages,
                             finalArtifact.orElseThrow(), deleteAware));
@@ -322,7 +332,8 @@ final class IcebergRetainedCompactionWorkerFixture {
         // The actual existing CompactionMaintenance.publish bridge runs the original host-owned finalization.
         assertThat(finalization.planner().settlesDurableNoRewrite()).isTrue();
         var publication = finalization.planner().publish(input.plan(), settlements, source.settled().requireActive());
-        assertThat(publication).isEqualTo(new CompactionMaintenance.Publication(2, deleteAware ? 0 : 1, false));
+        int dataFiles = deleteAware && finalization.expectedDeleteRows().isEmpty() ? 0 : 1;
+        assertThat(publication).isEqualTo(new CompactionMaintenance.Publication(2, dataFiles, false));
         var terminal = prepared.terminal();
         assertThat(pointer(db)).isEqualTo(prepared.request().metadataUri());
         var result = new FinalRun(host, input, settlements, prepared.request(), terminal);
@@ -505,9 +516,9 @@ final class IcebergRetainedCompactionWorkerFixture {
             IcebergCatalogPublication.Retained retained, WireSession wire,
             IcebergRetainedCompactionPlanningFixture.PlanningContext context, CompactionStage.Attempt attempt,
             MaintenanceStageObjectAuthority.Settled settled, List<CatalogObjectMembership.ExactReceipt> outputs,
-            Path directory, boolean sorted, boolean deleteAware) throws Exception {
+            Path directory, boolean sorted, boolean deleteAware, List<Long> expectedDeleteRows) throws Exception {
         var receipt = settled.receipt();
-        assertThat(outputs).hasSize(deleteAware ? 1 : 2);
+        assertThat(outputs).hasSize(deleteAware && expectedDeleteRows.isEmpty() ? 1 : 2);
         var scope = retained.plan().scope();
         var location = IcebergReservedWritePlan.location(context.source().declaration(), scope.tableRoot());
         assertThat(CatalogObjectMembership.retained(scope, outputs.stream()
@@ -547,16 +558,27 @@ final class IcebergRetainedCompactionWorkerFixture {
             }
         }
         if (deleteAware) {
-            assertThat(values).isEmpty();
-            assertThat(data).isNull();
+            assertThat(values).containsExactlyElementsOf(expectedDeleteRows);
             assertThat(result).isNotNull();
             assertThat(descriptor).isNotNull();
             assertThat(settled.result()).isEqualTo(result);
-            assertThat(settled.data()).isEmpty();
-            assertThat(IcebergCompactionResult.reopen(attempt, scope, settled, descriptor,
-                    first.metadata().spec(), () -> {})).isEmpty();
+            var reopened = IcebergCompactionResult.reopen(attempt, scope, settled, descriptor,
+                    first.metadata().spec(), () -> {});
+            if (expectedDeleteRows.isEmpty()) {
+                assertThat(data).isNull();
+                assertThat(settled.data()).isEmpty();
+                assertThat(reopened).isEmpty();
+            } else {
+                assertThat(data).isNotNull();
+                assertThat(settled.data()).containsExactly(data);
+                assertThat(reopened).hasSize(1);
+                var output = reopened.get(0);
+                assertThat(output.location()).isEqualTo(data.uri());
+                assertThat(output.fileSizeInBytes()).isEqualTo(data.revision().sizeBytes());
+                assertThat(output.recordCount()).isEqualTo(expectedDeleteRows.size());
+            }
             var measured = new String(descriptor, StandardCharsets.UTF_8).lines().findFirst().orElseThrow();
-            assertThat(measured).endsWith("\t1\t0");
+            assertThat(measured).endsWith("\t" + (expectedDeleteRows.size() + 1) + "\t" + expectedDeleteRows.size());
             return;
         }
         if (sorted) {

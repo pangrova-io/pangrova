@@ -92,6 +92,11 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private String artifactRoot;
     private Path ossQualificationCa;
     private Path originalOssBlobTrustCa;
+    private boolean originalOssHeldMedia;
+    private int originalOssHeldCustodyPort;
+    private TestTlsAuthority.Identity originalOssHeldCustodyIdentity;
+    private org.pangrova.server.coordinator.bootstrap.ManagedBlobQualificationMain.OssHeldReadFixture
+            originalOssHeldRead;
 
     private record CoordinatorQualification(Class<?> launcher, String directoryProperty, Path directory,
             List<Class<?>> supportingFixtures) { }
@@ -324,6 +329,25 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 "original-oss-blob", org.pangrova.coordinator.metadata.ManagedBlobRetainedQualification.class);
     }
 
+    Path enableOriginalOssBlobHeldQualification(Path ca) throws Exception {
+        Path directory = enableOriginalOssBlobQualification(ca);
+        originalOssHeldMedia = true;
+        originalOssHeldCustodyPort = availablePort();
+        originalOssHeldCustodyIdentity = tls.issueForMappedEndpoint(nodeName + "-original-oss-held-custody",
+                "localhost", java.net.InetAddress.getByName("127.0.0.1"));
+        return directory;
+    }
+
+    org.pangrova.server.coordinator.bootstrap.ManagedBlobQualificationMain.OssHeldReadFixture originalOssHeldRead() {
+        if (originalOssHeldRead == null || !acceptedWorkers.containsKey(originalOssHeldRead.workerId())) {
+            throw new IllegalStateException("Original fixture read Worker did not register");
+        }
+        var actual = CapabilityInventoryCodec.decode(acceptedWorkers.get(originalOssHeldRead.workerId())
+                .request().capabilityInventory());
+        originalOssHeldRead.qualification().requireInventory(actual);
+        return originalOssHeldRead;
+    }
+
     org.pangrova.security.api.identity.UserIdentity authenticatedFixtureActor() {
         try (var directory = new org.pangrova.security.auth.ldap.LdapAuthenticator()) {
             directory.init(Map.of("ldapUrl", security.hostLdapUrl(), "baseDn", "dc=pangrova,dc=org",
@@ -489,6 +513,27 @@ final class IndependentLocalProcesses implements AutoCloseable {
         String mainClass = "org.pangrova.server.worker.bootstrap.PangrovaWorkerMain";
         if (ossQualificationCa != null) {
             var fixture = org.pangrova.server.worker.bootstrap.OssMaterializedQualificationWorkerMain.class;
+            classpath = ProcessFixtureClasspath.append(classpath, List.of(fixture));
+            mainClass = fixture.getName();
+        } else if (originalOssHeldMedia && id.equals(workerId(2))) {
+            var primary = Objects.requireNonNull(acceptedWorkers.get(workerId(1)), "actual first Worker");
+            var inventory = CapabilityInventoryCodec.decode(primary.request().capabilityInventory());
+            // Fixture evidence identifies only this isolated test; it is not completed release qualification.
+            var qualification = new org.pangrova.protocol.catalog.LanceOssBlobReadQualification(
+                    org.pangrova.common.crypto.Sha256Digests.sha256Hex(Files.readAllBytes(originalOssBlobTrustCa)),
+                    org.pangrova.common.crypto.Sha256Digests.sha256Hex(inventory.toByteArray()));
+            java.security.cert.X509Certificate peer;
+            try (var input = Files.newInputStream(workerIdentities.get(id).certificateChain())) {
+                peer = (java.security.cert.X509Certificate) java.security.cert.CertificateFactory
+                        .getInstance("X.509").generateCertificate(input);
+            }
+            originalOssHeldRead = new org.pangrova.server.coordinator.bootstrap.ManagedBlobQualificationMain
+                    .OssHeldReadFixture(id, qualification, originalOssHeldCustodyPort,
+                            org.pangrova.common.crypto.Sha256Digests.sha256Hex(peer.getEncoded()),
+                            workerIdentities.get(id).certificateChain().toString(),
+                            originalOssHeldCustodyIdentity.certificateChain().toString(),
+                            originalOssHeldCustodyIdentity.privateKey().toString(), tls.root().toString());
+            var fixture = org.pangrova.server.worker.bootstrap.OssRetainedMediaQualificationWorkerMain.class;
             classpath = ProcessFixtureClasspath.append(classpath, List.of(fixture));
             mainClass = fixture.getName();
         }
@@ -861,6 +906,12 @@ final class IndependentLocalProcesses implements AutoCloseable {
         List<String> command = new ArrayList<>();
         command.add(javaExecutable.toString());
         command.addAll(Arrays.asList(jvmArgs));
+        if (originalOssHeldRead != null && name.equals(originalOssHeldRead.workerId())) {
+            command.add("-D" + org.pangrova.server.worker.bootstrap.OssRetainedMediaQualificationWorkerMain
+                    .EVIDENCE_PROPERTY + "=" + originalOssHeldRead.qualification().acceptanceEvidenceSha256());
+            command.add("-D" + org.pangrova.server.worker.bootstrap.OssRetainedMediaQualificationWorkerMain
+                    .INVENTORY_PROPERTY + "=" + originalOssHeldRead.qualification().nativeInventorySha256());
+        }
         if ("coordinator".equals(name) && physicalDatasetQualification) {
             command.add("-Dpangrova.dataset.physical-qualification.enabled=true");
         }
@@ -1028,6 +1079,8 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 spill, shuffleMode, shuffleSpill, indexing,
                 workspace.resolve(id + "-artifact-cache"), cdcKafkaBootstrap != null)
                 + aiWorkerYaml() + stageStorageYaml(id)
+                + (originalOssHeldMedia && id.equals(workerId(2))
+                        ? "worker.task.file-custody.coordinator-tls-port: " + originalOssHeldCustodyPort + "\n" : "")
                 + (cdcKafkaBootstrap == null ? "" : "worker.cdc.kafka.bootstrap-servers: "
                         + JsonMapperFactory.shared().writeValueAsString(cdcKafkaBootstrap) + "\n");
     }

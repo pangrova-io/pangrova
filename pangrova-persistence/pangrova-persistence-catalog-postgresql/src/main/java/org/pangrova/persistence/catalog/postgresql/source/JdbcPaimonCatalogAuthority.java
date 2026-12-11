@@ -325,8 +325,8 @@ public final class JdbcPaimonCatalogAuthority {
     public void finishEmptyAppend(ExecutionAnchor owner, UUID table) {
         authorized(owner, (c, intent) -> {
             var fragments = intent.fragments();
-            if (!"INSERT".equals(intent.writeMode()) || !sameOwner(owner, intent)
-                    || owner.fencingToken() != intent.executionFencingToken() || intent.baseSnapshotId() < -1
+            if (!"INSERT".equals(intent.writeMode()) || !admittedOwner(owner, intent)
+                    || intent.baseSnapshotId() < -1
                     || intent.publication() != null || intent.state() == WriteCommitState.ABORTED
                     || fragments.isEmpty() || !fragments.stream().allMatch(
                             org.pangrova.protocol.catalog.PaimonEmptyAppendReceipt::isEnvelope)) {

@@ -260,6 +260,7 @@ def _open_snapshot_dataset(client: Client, manifest: SnapshotDatasetManifest,
     read_id = text(response.get("readId"), "dataset read ID")
     close_path = "/v1/training-datasets/reads/" + _component(read_id)
     primary = None
+    completed = False
     try:
         _remaining_timeout(deadline)  # The original read ID is already owned for cleanup.
         if response.get("manifestSha256") != manifest.manifest_sha256:
@@ -275,12 +276,19 @@ def _open_snapshot_dataset(client: Client, manifest: SnapshotDatasetManifest,
             if tuple(stream.schema.names) != manifest.columns:
                 raise ProtocolError("Snapshot result schema differs from the defined projection")
             yield stream
+            terminal = stream.terminal_status
+        completed = terminal is not None
     except BaseException as exc:
         primary = exc
         raise
     finally:
         try:
             client._request_json("DELETE", close_path, accepted=(204,))
+            if completed:
+                # A confirmed successful EOF still belongs to the original live
+                # lease through the accepted close, just like a materialized page.
+                _check_expiry(expires)
+                _remaining_timeout(deadline)
         except Exception as cleanup:
             if primary is None or isinstance(primary, GeneratorExit):
                 raise

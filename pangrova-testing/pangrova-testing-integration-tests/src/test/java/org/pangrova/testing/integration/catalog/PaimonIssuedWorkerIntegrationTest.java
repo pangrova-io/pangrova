@@ -696,6 +696,11 @@ public class PaimonIssuedWorkerIntegrationTest {
                 record(db, plan, owner, List.of(wire), issued.handle().writeMode());
                 var intent = new JdbcWriteCommitJournal(db).getEntry(owner.executionId()).orElseThrow();
                 int beforeCommit = providerRequests.getAsInt();
+                if (emptyAppend) {
+                    recoverEmptyAppend(db, original, descriptor, catalog, table, providerRequests,
+                            owner, issued, intent, round < 0 ? 0L : 4L);
+                    continue;
+                }
                 var committed = original.commit(owner, descriptor, issued.handle(), intent);
                 assertThat(committed.rowsWritten()).isEqualTo(empty ? 0L : merge ? 5L : delete ? 8L : 16L);
                 if (empty) {
@@ -708,13 +713,12 @@ public class PaimonIssuedWorkerIntegrationTest {
                 assertThat(original.recover(descriptor, issued.handle(), intent, owner.fencingToken()))
                         .isEqualTo(org.pangrova.coordinator.enums.WriteRecoveryOutcome.COMMITTED);
                 if (empty) {
-                    if (!emptyAppend) assertThat(receipt.emptyMutation()).isTrue();
+                    assertThat(receipt.emptyMutation()).isTrue();
                     assertThat(providerRequests.getAsInt()).isEqualTo(beforeCommit);
                     var terminal = new JdbcWriteCommitJournal(db).getEntry(owner.executionId()).orElseThrow();
                     assertThat(terminal.state()).isEqualTo(WriteCommitState.COMMITTED);
                     assertThat(terminal.publication()).isNull();
-                    long expectedSnapshot = emptyAppend ? (round < 0 ? 0L : 4L) : (merge ? 4L : 3L);
-                    assertThat(catalog.planAppend("tenant", table).snapshot()).isEqualTo(expectedSnapshot);
+                    assertThat(catalog.planAppend("tenant", table).snapshot()).isEqualTo(merge ? 4L : 3L);
                     continue;
                 }
                 var published = catalog.replay(owner, table);
@@ -754,6 +758,28 @@ public class PaimonIssuedWorkerIntegrationTest {
         try (var remaining = Files.list(drafts)) {
             assertThat(remaining).isEmpty();
         }
+    }
+
+    private static void recoverEmptyAppend(DataSource db,
+            org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime original, CatalogDescriptor descriptor,
+            Catalog catalog, UUID table, java.util.function.IntSupplier providerRequests, ExecutionAnchor owner,
+            Issued issued, WriteCommitEntry intent, long expectedSnapshot) throws Exception {
+        int before = providerRequests.getAsInt();
+        var anchors = new JdbcExecutionAnchorStore(db);
+        assertThat(anchors.yield(owner)).isTrue();
+        var recovery = anchors.claimExpired("recovery", UUID.randomUUID().toString(), Duration.ofMinutes(2), 16)
+                .stream().filter(value -> value.executionId().equals(owner.executionId())).findFirst().orElseThrow();
+        assertThat(recovery.fencingToken()).isGreaterThan(owner.fencingToken());
+        assertThat(original.recover(descriptor, issued.handle(), intent, recovery.fencingToken()))
+                .isEqualTo(org.pangrova.coordinator.enums.WriteRecoveryOutcome.COMMITTED);
+        assertThat(original.recover(descriptor, issued.handle(), intent, recovery.fencingToken()))
+                .isEqualTo(org.pangrova.coordinator.enums.WriteRecoveryOutcome.COMMITTED);
+        assertThat(providerRequests.getAsInt()).isEqualTo(before);
+        var terminal = new JdbcWriteCommitJournal(db).getEntry(owner.executionId()).orElseThrow();
+        assertThat(terminal.state()).isEqualTo(WriteCommitState.COMMITTED);
+        assertThat(terminal.publication()).isNull();
+        assertThat(catalog.planAppend("tenant", table).snapshot()).isEqualTo(expectedSnapshot);
+        assertNotAdopted(db, issued);
     }
 
     private static org.pangrova.coordination.api.membership.WorkerRegistrationIdentity registerOriginalReaderWorker(
