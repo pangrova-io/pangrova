@@ -16,6 +16,10 @@ import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
+import org.pangrova.connector.api.metadata.table.TableIdentity;
+import org.pangrova.connector.api.compaction.CompactionPlan;
+import org.pangrova.connector.api.compaction.CompactionPlanPage;
 import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
 import org.pangrova.protocol.catalog.PaimonCatalogProposal;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
@@ -26,6 +30,7 @@ import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -79,9 +84,24 @@ class PaimonFixedPrimaryKeyCompactionTest {
             var user = Sha256Digests.sha256Hex("fixed-compact-" + UUID.randomUUID());
             var physicalBudget = new PaimonCompactionGroupBudget(64, 16L * 1024 * 1024,
                     64, 16L * 1024 * 1024);
+            var maintenance = PaimonCompactionMaintenance.fixedPrimaryKey(() -> table, physicalBudget,
+                    () -> directory.resolve("spill"), null);
+            var identity = new TableIdentity("PAIMON", table.uuid(), table.location().toString(),
+                    PaimonTableIdentity.schemaFingerprint(table.schema()));
+            var run = new ConnectorMaintenanceRun(UUID.randomUUID(), UUID.randomUUID(), "leader", 1,
+                    PaimonReadBinder.version(table, parent).token());
+            var plan = maintenance.plan(run, identity, new CompactionPlan.Budget(4, 1_000_000, 16, 16_000_000,
+                    1_000_000_000L, 8, 16_000_000), () -> {});
+            var page = maintenance.nextPage(CompactionPlanPage.Cursor.start(plan), () -> {});
+            assertThat(page.groups()).hasSize(1);
+            assertThat(page.next()).isEmpty();
+            var group = page.groups().get(0);
+            assertThat(group.inputInventorySha256()).isEqualTo(encoded.sha256());
+            assertThat(Base64.getDecoder().decode(group.inputReference())).isEqualTo(encoded.bytes());
             PaimonAppendCompactionStage.Result result;
             try (var stage = PaimonAppendCompactionStage.fixedPrimaryKey(table, parent, reopened,
-                    encoded.bytes(), encoded.sha256(), user, Files.createDirectory(directory.resolve("spill")),
+                    Base64.getDecoder().decode(group.inputReference()), group.inputInventorySha256(), user,
+                    Files.createDirectory(directory.resolve("spill")),
                     physicalBudget, 1024 * 1024, () -> {})) {
                 result = stage.execute(() -> {});
                 assertThat(result.message().removed()).hasSize(decoded.files().size());
@@ -120,6 +140,70 @@ class PaimonFixedPrimaryKeyCompactionTest {
                     .doesNotContainAnyElementsOf(selected.physical().dataFiles().keySet());
             assertThat(rows(current.copy(Map.of("scan.snapshot-id", Long.toString(old)))))
                     .isEqualTo(expected(2L, "removed", 7L, "first"));
+        }
+    }
+
+    @Test
+    void stableTwoBucketPagesAndNonzeroRewritePreserveTheOtherOfficialBucket() throws Exception {
+        var local = new LocalFileIO();
+        try (var catalog = new FileSystemCatalog(local,
+                new org.apache.paimon.fs.Path(directory.resolve("multi-bucket-warehouse").toString()))) {
+            catalog.createDatabase("db", false);
+            catalog.createTable(TABLE, Schema.newBuilder().column("id", DataTypes.BIGINT())
+                    .column("value", DataTypes.STRING()).primaryKey("id")
+                    .option("bucket", "2").option("write-only", "true")
+                    .option("compaction.min.file-num", "2").build(), false);
+            var table = (FileStoreTable) catalog.getTable(TABLE);
+            for (int wave = 0; wave < 2; wave++) {
+                var rows = new GenericRow[12];
+                for (int i = 0; i < rows.length; i++) rows[i] = GenericRow.of((long) i, text("wave-" + wave));
+                write(table, rows);
+            }
+            var parent = table.latestSnapshot().orElseThrow();
+            var budget = PaimonManifestClosure.Budget.maximum();
+            var original = PaimonManifestClosure.inspectFixedPrimaryKeySelection(table, parent, local, budget, () -> {});
+            assertThat(original.bucketIds()).containsExactlyInAnyOrder(0, 1);
+            assertThat(original.completeBucket(0)).hasSize(2);
+            assertThat(original.completeBucket(1)).hasSize(2);
+            var previousRows = rows(table);
+            var groupBudget = new PaimonCompactionGroupBudget(16, 16_000_000, 8, 16_000_000);
+            var maintenance = PaimonCompactionMaintenance.fixedPrimaryKey(() -> table, groupBudget,
+                    () -> directory.resolve("multi-spill"), null);
+            var identity = new TableIdentity("PAIMON", table.uuid(), table.location().toString(),
+                    PaimonTableIdentity.schemaFingerprint(table.schema()));
+            var run = new ConnectorMaintenanceRun(UUID.randomUUID(), UUID.randomUUID(), "leader", 1,
+                    PaimonReadBinder.version(table, parent).token());
+            var plan = maintenance.plan(run, identity, new CompactionPlan.Budget(1, 1_000_000, 16, 16_000_000,
+                    1_000_000_000L, 8, 16_000_000), () -> {});
+            var first = maintenance.nextPage(CompactionPlanPage.Cursor.start(plan), () -> {});
+            var second = maintenance.nextPage(first.next().orElseThrow(), () -> {});
+            assertThat(first.groups().get(0).scope().bucket().orElseThrow()).isZero();
+            var group = second.groups().get(0);
+            assertThat(group.scope().bucket().orElseThrow()).isEqualTo(1);
+            assertThat(second.next()).isEmpty();
+            assertThat(maintenance.nextPage(first.next().orElseThrow(), () -> {})).isEqualTo(second);
+            String user = Sha256Digests.sha256Hex("fixed-bucket-one-" + UUID.randomUUID());
+            PaimonAppendCompactionStage.Result result;
+            try (var stage = PaimonAppendCompactionStage.fixedPrimaryKey(table, parent, original,
+                    Base64.getDecoder().decode(group.inputReference()), group.inputInventorySha256(), user,
+                    Files.createDirectory(directory.resolve("multi-spill")), groupBudget, 1024 * 1024, () -> {})) {
+                result = stage.execute(() -> {});
+            }
+            var settled = PaimonCompactionStageMessage.decodeFixedPrimaryKey(
+                    table, parent, original, 1, result.message().wire(), () -> {});
+            try (var commit = table.newCommit(user)) {
+                commit.withOperation(Snapshot.Operation.WRITE);
+                commit.commit(List.of(settled.message()));
+            }
+            table.snapshotManager().invalidateCache();
+            var current = table.latestSnapshot().orElseThrow();
+            var selected = PaimonManifestClosure.inspectFixedPrimaryKeySelection(table, current, local, budget, () -> {});
+            var delta = PaimonCompactionDelta.inspectFixedPrimaryKey(
+                    table, parent, original, current, selected, List.of(settled), () -> {});
+            assertThat(delta.removed()).allMatch(file -> file.bucket() == 1);
+            assertThat(delta.produced()).allMatch(file -> file.bucket() == 1);
+            assertThat(selected.completeBucket(0)).isEqualTo(original.completeBucket(0));
+            assertThat(rows(table)).isEqualTo(previousRows);
         }
     }
 

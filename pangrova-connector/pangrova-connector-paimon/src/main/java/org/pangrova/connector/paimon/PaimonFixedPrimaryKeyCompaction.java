@@ -50,6 +50,38 @@ final class PaimonFixedPrimaryKeyCompaction {
                 && PaimonManifestClosure.ordinarySchema(table.rowType());
     }
 
+    record PlannedSelection(PaimonManifestClosure.FixedPrimaryKeySelection inventory,
+            List<PaimonCompactionInputGroup> groups) {
+        PlannedSelection { groups = List.copyOf(groups); }
+    }
+
+    /** Metadata-only V2 complete group planning under the original append planner's unchanged hard bounds. */
+    static PlannedSelection plan(FileStoreTable table, Snapshot parent, Runnable checkpoint) throws IOException {
+        if (!supports(table)) throw new IOException("Fixed primary-key compaction lacks its original SDK cohort");
+        int limit = PaimonOrdinaryAppendCompactionPlan.maximumPlanningFiles(table);
+        var inventory = PaimonManifestClosure.inspectFixedPrimaryKeySelection(table, parent, table.fileIO(),
+                PaimonOrdinaryAppendCompactionPlan.manifestBudget(limit), checkpoint);
+        if (inventory.physical().dataFiles().size() > limit) {
+            throw new IOException("Fixed primary-key plan exceeds the original bounded SDK cohort");
+        }
+        var buckets = new java.util.TreeSet<>(inventory.bucketIds());
+        var groups = new java.util.ArrayList<PaimonCompactionInputGroup>();
+        for (int bucket : buckets) {
+            checkpoint.run();
+            var files = inventory.completeBucket(bucket);
+            if (files.size() < 2) continue;
+            long bytes = files.stream().mapToLong(DataFileMeta::fileSize).reduce(0, Math::addExact);
+            if (files.size() > PaimonCompactionStageMessage.MAX_FILES
+                    || bytes > table.coreOptions().compactionFileSize(false)) {
+                throw new IOException("Fixed primary-key bucket exceeds one original complete group");
+            }
+            groups.add(new PaimonCompactionInputGroup(
+                    BinaryRow.EMPTY_ROW, bucket, table.coreOptions().bucket(), files));
+        }
+        checkpoint.run();
+        return new PlannedSelection(inventory, groups);
+    }
+
     record LogicalRows(long count, String digest) {}
 
     record Effects(List<DataFileMeta> before, List<DataFileMeta> after) {

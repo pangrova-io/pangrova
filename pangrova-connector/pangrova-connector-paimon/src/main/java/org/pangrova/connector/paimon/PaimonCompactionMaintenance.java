@@ -63,9 +63,14 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
     private final Supplier<Path> spillDirectory;
     private final PaimonCompactionAuthority.Admission retained;
     private final PaimonCompactionPlanAlgorithm algorithm;
+    private final boolean fixedPrimaryKey;
+
+    private record PlannedGroups(List<PaimonCompactionInputGroup> groups,
+            Optional<PaimonManifestClosure.FixedPrimaryKeySelection> fixedKey) {}
+
     // Only the serialized, invocation-owned retained planning session uses
     // this bounded metadata cohort. Ordinary current SDK views never cache it.
-    private List<PaimonCompactionInputGroup> retainedGroups;
+    private PlannedGroups retainedGroups;
     // Only one complete, budget-checked page of the same immutable retained
     // session. Neither the caller's page nor any physical stage result enters this cache.
     private CompactionPlanPage retainedPage;
@@ -79,7 +84,7 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
     /** Explicit ordinary SDK algorithm session; never selected by a retained production owner. */
     PaimonCompactionMaintenance(Supplier<FileStoreTable> table, PaimonCompactionGroupBudget budget,
             Supplier<Path> spillDirectory, PaimonCompactionPlanAlgorithm algorithm) {
-        this(table, budget, spillDirectory, null, algorithm);
+        this(table, budget, spillDirectory, null, algorithm, false);
     }
 
     /** Private, retained catalog planner. Physical stage admission is deliberately separate. */
@@ -87,12 +92,13 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
             PaimonCompactionAuthority.Admission retained) {
         this(() -> table, budget, () -> {
             throw new UnsupportedOperationException("Retained planning has no Worker spool authority");
-        }, Objects.requireNonNull(retained), PaimonCompactionPlanAlgorithm.COMPLETE_GROUP);
+        }, Objects.requireNonNull(retained), PaimonCompactionPlanAlgorithm.COMPLETE_GROUP, false);
     }
 
     private PaimonCompactionMaintenance(Supplier<FileStoreTable> table, PaimonCompactionGroupBudget budget,
             Supplier<Path> spillDirectory, PaimonCompactionAuthority.Admission retained,
-            PaimonCompactionPlanAlgorithm algorithm) {
+            PaimonCompactionPlanAlgorithm algorithm, boolean fixedPrimaryKey) {
+        this.fixedPrimaryKey = fixedPrimaryKey;
         this.tableSupplier = Objects.requireNonNull(table, "table supplier");
         this.budget = Objects.requireNonNull(budget, "group budget");
         this.spillDirectory = Objects.requireNonNull(spillDirectory, "spill directory supplier");
@@ -101,6 +107,14 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
         if (retained != null && algorithm != PaimonCompactionPlanAlgorithm.COMPLETE_GROUP) {
             throw new IllegalArgumentException("Retained Paimon production planning requires complete groups");
         }
+    }
+
+    /** Explicit private complete fixed-key planner; does not install an accepted Worker role. */
+    static PaimonCompactionMaintenance fixedPrimaryKey(Supplier<FileStoreTable> table,
+            PaimonCompactionGroupBudget budget, Supplier<Path> spillDirectory,
+            PaimonCompactionAuthority.Admission retained) {
+        return new PaimonCompactionMaintenance(table, budget, spillDirectory, retained,
+                PaimonCompactionPlanAlgorithm.COMPLETE_GROUP, true);
     }
 
     @Override
@@ -114,6 +128,9 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
         requireRun(run);
         requireMatchingIdentity(admittedTable, identity);
         requireMatchingVersion(run, source);
+        if (fixedPrimaryKey && !PaimonFixedPrimaryKeyCompaction.supports(table)) {
+            throw new UnsupportedOperationException("Paimon fixed primary-key plan lacks its original SDK cohort");
+        }
         if (algorithm == PaimonCompactionPlanAlgorithm.FIXED_SEQUENCE
                 && table.bucketMode() != BucketMode.HASH_FIXED) {
             throw new UnsupportedOperationException("Paimon fixed sequence planning requires a fixed append bucket");
@@ -308,7 +325,7 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
 
     @Override
     public CompactionStage.Receipt stage(CompactionStage.Attempt attempt, Runnable requireActive) {
-        if (retained != null) {
+        if (retained != null || fixedPrimaryKey) {
             throw new UnsupportedOperationException("Retained COMPACT requires original Worker reservation authority");
         }
         try {
@@ -439,7 +456,7 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
      * snapshot plus FileIO. Each caller still checks that snapshot and its live
      * fence before and after using any page. Never share this across session reopen.
      */
-    private List<PaimonCompactionInputGroup> originalGroups(
+    private PlannedGroups originalGroups(
             FileStoreTable table, Snapshot snapshot, CompactionPlan.Budget spiBudget, Runnable checkpoint) {
         if (retained == null) {
             return planSdkGroups(table, snapshot, spiBudget, checkpoint);
@@ -460,12 +477,21 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
         retainedPage = null;
     }
 
-    private List<PaimonCompactionInputGroup> planSdkGroups(
+    private PlannedGroups planSdkGroups(
             FileStoreTable table, Snapshot snapshot, CompactionPlan.Budget spiBudget, Runnable checkpoint) {
+        if (fixedPrimaryKey) {
+            try {
+                var planned = PaimonFixedPrimaryKeyCompaction.plan(table, snapshot, checkpoint);
+                return new PlannedGroups(planned.groups(), Optional.of(planned.inventory()));
+            } catch (IOException failure) {
+                throw new UncheckedIOException("Cannot reconstruct original Paimon fixed primary-key group", failure);
+            }
+        }
         if (!table.primaryKeys().isEmpty()) {
             throw new UnsupportedOperationException("Paimon primary-key compaction requires its merge-effect proof");
         }
-        return PaimonOrdinaryAppendCompactionPlan.plan(table, snapshot, algorithm, spiBudget, budget, checkpoint);
+        return new PlannedGroups(PaimonOrdinaryAppendCompactionPlan.plan(
+                table, snapshot, algorithm, spiBudget, budget, checkpoint), Optional.empty());
     }
 
     static PaimonManifestClosure.DataFile buildDataFile(FileStoreTable table,
@@ -506,8 +532,9 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
         }
     }
 
-    private boolean planGroups(FileStoreTable table, Snapshot snapshot, List<PaimonCompactionInputGroup> tasks,
+    private boolean planGroups(FileStoreTable table, Snapshot snapshot, PlannedGroups planned,
             CompactionPlanPage.Cursor cursor, List<CompactionPlan.Group> collected, Runnable checkpoint) {
+        var tasks = planned.groups();
         var plan = cursor.plan();
         var spiBudget = plan.budget();
         if (cursor.ordinal() >= tasks.size()) return false;
@@ -518,7 +545,7 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
         long used = cursor.token().map(String::length).orElse(0);
         for (int i = Math.toIntExact(cursor.ordinal()); i < tasks.size(); i++) {
             if (collected.size() >= spiBudget.maxGroupsPerPage()) return true;
-            var group = toSpiGroup(i, table, snapshot, tasks.get(i), layout, checkpoint);
+            var group = toSpiGroup(i, table, snapshot, tasks.get(i), planned.fixedKey(), layout, checkpoint);
             int referenceBytes = group.inputReference().length();
             int nextTokenBytes = i + 1 < tasks.size() ? continuationToken(plan.fingerprint(), i + 1L).length() : 0;
             if (used + referenceBytes + nextTokenBytes > spiBudget.maxReferenceBytesPerPage()) {
@@ -535,15 +562,19 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
     }
 
     private CompactionPlan.Group toSpiGroup(long ordinal, FileStoreTable table, Snapshot snapshot,
-            PaimonCompactionInputGroup task, String layoutFingerprint, Runnable checkpoint) {
+            PaimonCompactionInputGroup task, Optional<PaimonManifestClosure.FixedPrimaryKeySelection> fixed,
+            String layoutFingerprint, Runnable checkpoint) {
         var partition = task.partition();
         var files = task.files();
         var expected = files.stream()
                 .map(file -> describeOrUncheck(table, task, file))
                 .toList();
         try {
-            var encoded = PaimonCompactionGroupCodec.encode(table, snapshot, expected, partition,
-                    task.bucket(), task.totalBuckets(), files);
+            var encoded = fixed.isPresent()
+                    ? PaimonCompactionGroupCodec.encodeFixedPrimaryKey(table, snapshot, fixed.orElseThrow(),
+                            task.bucket(), checkpoint)
+                    : PaimonCompactionGroupCodec.encode(table, snapshot, expected, partition,
+                            task.bucket(), task.totalBuckets(), files);
             String reference = Base64.getEncoder().encodeToString(encoded.bytes());
             var scope = scope(layoutFingerprint, partition, task.bucket(), task.totalBuckets());
             // Keep the primary file count for publication metrics, but charge

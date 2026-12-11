@@ -116,14 +116,40 @@ final class PaimonManifestClosure {
     }
 
     /** A private fixed-key cohort carries the actual detached SDK metadata as well as exact object membership. */
-    record FixedPrimaryKeySelection(String tableRoot, long snapshotId, long schemaId, Selection physical,
-            Map<String, DataFileMeta> sdkFiles) {
-        FixedPrimaryKeySelection {
-            sdkFiles = Map.copyOf(sdkFiles);
+    static final class FixedPrimaryKeySelection {
+        private final String tableRoot;
+        private final long snapshotId;
+        private final long schemaId;
+        private final Selection physical;
+        private final Map<String, DataFileMeta> sdkFiles;
+        private final Map<Integer, List<DataFileMeta>> buckets;
+
+        private FixedPrimaryKeySelection(String tableRoot, long snapshotId, long schemaId, Selection physical,
+                Map<String, DataFileMeta> sdkFiles) {
+            this.tableRoot = tableRoot;
+            this.snapshotId = snapshotId;
+            this.schemaId = schemaId;
+            this.physical = physical;
+            this.sdkFiles = Map.copyOf(sdkFiles);
             if (!physical.dataFiles().keySet().equals(sdkFiles.keySet())) {
                 throw new IllegalArgumentException("Fixed primary-key manifest metadata differs from its objects");
             }
+            // Index once under the same bounded snapshot inventory. Repeated page/group
+            // reconstruction must not rescan every file for every bucket.
+            var grouped = new java.util.HashMap<Integer, List<DataFileMeta>>();
+            physical.dataFiles().values().stream()
+                    .sorted(java.util.Comparator.comparing(DataFile::uri, PaimonManifestClosure::utf8Order))
+                    .forEach(file -> grouped.computeIfAbsent(file.bucket(), ignored -> new java.util.ArrayList<>())
+                            .add(this.sdkFiles.get(file.uri())));
+            grouped.replaceAll((bucket, files) -> List.copyOf(files));
+            buckets = Map.copyOf(grouped);
         }
+
+        Selection physical() { return physical; }
+
+        Map<String, DataFileMeta> sdkFiles() { return sdkFiles; }
+
+        java.util.Set<Integer> bucketIds() { return buckets.keySet(); }
 
         void requireOriginal(FileStoreTable table, Snapshot snapshot) throws IOException {
             if (!tableRoot.equals(table.location().toString()) || snapshotId != snapshot.id()
@@ -133,9 +159,7 @@ final class PaimonManifestClosure {
         }
 
         List<DataFileMeta> completeBucket(int bucket) {
-            return physical.dataFiles().values().stream().filter(file -> file.bucket() == bucket)
-                    .sorted(java.util.Comparator.comparing(DataFile::uri, PaimonManifestClosure::utf8Order))
-                    .map(file -> sdkFiles.get(file.uri())).toList();
+            return buckets.getOrDefault(bucket, List.of());
         }
     }
 

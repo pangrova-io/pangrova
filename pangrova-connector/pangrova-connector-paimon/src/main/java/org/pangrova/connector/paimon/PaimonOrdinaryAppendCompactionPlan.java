@@ -63,15 +63,23 @@ final class PaimonOrdinaryAppendCompactionPlan {
         }
     }
 
+    static int maximumPlanningFiles(FileStoreTable table) {
+        return Math.min(MAX_PLANNING_FILES, table.coreOptions().compactionFileNumLimit());
+    }
+
+    static PaimonManifestClosure.Budget manifestBudget(int limit) {
+        var maximum = PaimonManifestClosure.Budget.maximum();
+        return new PaimonManifestClosure.Budget(maximum.metadataBytes(), maximum.metadataOpens(),
+                Math.min(maximum.records(), Math.multiplyExact(limit, 4)),
+                maximum.uniqueObjects(), maximum.pathBytes());
+    }
+
     private static List<PaimonCompactionInputGroup> scan(FileStoreTable table, Snapshot snapshot,
             PaimonCompactionPlanAlgorithm algorithm, CompactionPlan.Budget spiBudget,
             PaimonCompactionGroupBudget physicalBudget, Runnable checkpoint)
             throws IOException {
-        var maximum = PaimonManifestClosure.Budget.maximum();
-        int limit = Math.min(MAX_PLANNING_FILES, table.coreOptions().compactionFileNumLimit());
-        var budget = new PaimonManifestClosure.Budget(maximum.metadataBytes(), maximum.metadataOpens(),
-                Math.min(maximum.records(), Math.multiplyExact(limit, 4)),
-                maximum.uniqueObjects(), maximum.pathBytes());
+        int limit = maximumPlanningFiles(table);
+        var budget = manifestBudget(limit);
         var selection = switch (snapshot.commitKind()) {
             case APPEND -> PaimonManifestClosure.inspectAppendCompactedBase(table, snapshot, table.fileIO(),
                     budget, checkpoint);
