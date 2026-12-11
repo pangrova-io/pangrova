@@ -18,6 +18,9 @@ import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.SourceTableState;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.coordinator.worker.TestWorkerInfoBuilder;
+import org.pangrova.coordinator.worker.WorkerManager;
+import org.pangrova.persistence.coordination.memory.membership.InMemoryWorkerRegistry;
 import org.pangrova.filesystem.api.object.FileStat;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
@@ -128,13 +131,28 @@ class RowMutationDispatcherTest {
         try (var client = new NativeDatasetControlClient("fixture-credential")) {
             URI original = endpoint(producer);
             URI independent = endpoint(observer);
+            var registry = new InMemoryWorkerRegistry();
+            var registration = new WorkerManager(registry);
+            registration.registerWorker(TestWorkerInfoBuilder.withLoad("original-producer", "127.0.0.1",
+                    original.getPort(), original.getPort(), 0));
+            registration.registerWorker(TestWorkerInfoBuilder.withLoad("independent-observer", "127.0.0.1",
+                    independent.getPort(), independent.getPort(), 2));
+            // Reopen the actual registered identities, rather than supplying a test-only observer endpoint.
+            var registered = new WorkerManager(registry);
+            registered.loadFromRegistry();
+            assertThat(registered.getActiveWorkers()).hasSize(2);
+            assertThat(registered.getWorker("original-producer").workerExecutionIdentity())
+                    .isNotEqualTo(registered.getWorker("independent-observer").workerExecutionIdentity());
             var issued = fixture.issue(original);
             var dispatcher = new RowMutationDispatcher(fixture.authority, fixture.sources, client);
             var lease = new SourceMutationLease(OWNER, 1, issued.request().getDeadlineEpochMs(), () -> {});
             var first = dispatcher.complete(fixture.intent, issued, fixture.storage, fixture.location,
                     () -> lease, recorded -> {
                         assertThat(recorded).isEqualTo(original);
-                        return independent;
+                        var selected = WorkerNativeDatasetControl.selectIndependentObserver(
+                                registered.getActiveWorkers(), recorded);
+                        assertThat(selected).isEqualTo(independent);
+                        return selected;
                     });
             assertThat(first.table().rows()).isOne();
             assertThat(fixture.writes).containsExactly(SourceMutationOutputKind.TRANSACTION,
@@ -142,7 +160,8 @@ class RowMutationDispatcherTest {
             assertThat(fixture.reads).isEqualTo(2);
             var recovered = fixture.authority.reopenRowDeletion(fixture.intent).orElseThrow();
             var second = dispatcher.complete(fixture.intent, recovered, fixture.storage, fixture.location,
-                    () -> lease, recorded -> independent);
+                    () -> lease, recorded -> WorkerNativeDatasetControl.selectIndependentObserver(
+                            registered.getActiveWorkers(), recorded));
             assertThat(second.reference().membershipId()).isEqualTo(first.reference().membershipId());
             assertThat(fixture.writes).hasSize(2);
             assertThat(fixture.reads).isEqualTo(4);

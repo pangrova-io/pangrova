@@ -1946,7 +1946,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             var original = issueRowDeletion(session, deletion, identity, authorizationScope);
             var dispatcher = new RowMutationDispatcher(authority, readReceiptAuthority.orElseThrow(), client);
             return dispatcher.complete(deletion, original, storage, location,
-                    () -> mutationLease(query, deletion.executionId()), this::observationEndpoint);
+                    () -> mutationLease(query, deletion.executionId()), this::independentObservationEndpoint);
         }
     }
 
@@ -1965,15 +1965,6 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 .setOwnerIncarnation(anchor.ownerIncarnation()).setFencingToken(anchor.fencingToken()).build();
         return new SourceMutationLease(owner, dependencies.controlEpoch().getAsLong(),
                 Math.min(deadline(), anchor.expiresAt().toEpochMilli()), current);
-    }
-
-    private URI observationEndpoint(URI originalEndpoint) {
-        return dependencies.workers().get().stream()
-                .min(Comparator.<WorkerInfo, Boolean>comparing(
-                        worker -> workerEndpoint(worker).equals(originalEndpoint))
-                        .thenComparingInt(WorkerInfo::inFlightTaskCount).thenComparing(WorkerInfo::workerId))
-                .map(WorkerNativeDatasetControl::workerEndpoint)
-                .orElseThrow(NativeDatasetWorkerUnavailableException::new);
     }
 
     private record MutationPreparation(LanceMutationSource source, SecurityContext security, String executionId,

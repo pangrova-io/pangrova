@@ -3,6 +3,7 @@ package org.pangrova.coordinator.metadata;
 import com.google.protobuf.Any;
 import org.pangrova.connector.api.metadata.SourceRowDeletionIntent;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
+import org.pangrova.coordinator.exception.NativeDatasetWorkerUnavailableException;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.protocol.catalog.NativeDatasetMutationCodec;
@@ -50,7 +51,12 @@ final class RowMutationDispatcher {
         var observation = NativeRowDeletionObservationCodec.bind(original.reservation(), original.request(),
                 original.joined().orElseThrow(), outputs.manifest(), outputs.transaction(), observationLease.owner(),
                 observationLease.epoch(), observationLease.deadline());
-        var response = client.call(observerEndpoint.apply(URI.create(original.invocation().workerEndpoint())),
+        var producer = URI.create(original.invocation().workerEndpoint());
+        var observer = observerEndpoint.apply(producer);
+        if (producer.equals(observer)) {
+            throw new NativeDatasetWorkerUnavailableException();
+        }
+        var response = client.call(observer,
                 command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_OBSERVE_ROW_DELETION, observation),
                 observationLease.deadline());
         var result = response.getPayload().unpack(ObserveRowDeletionResult.class);
