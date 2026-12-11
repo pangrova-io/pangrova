@@ -33,7 +33,8 @@ public record DatasetPhysicalMemberPage(String planSha256, List<DatasetPhysicalC
             }
             previous = member.memberId();
         }
-        if (next.isPresent() && (members.isEmpty() || !Sha256Digests.equalSha256(planSha256, next.orElseThrow().planSha256())
+        if (next.isPresent() && (members.isEmpty()
+                || !Sha256Digests.equalSha256(planSha256, next.orElseThrow().planSha256())
                 || !Sha256Digests.equalSha256(previous, next.orElseThrow().lastMemberId()))) {
             throw new IllegalArgumentException("Physical Dataset continuation differs from this immutable page");
         }
