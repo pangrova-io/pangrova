@@ -28,6 +28,20 @@ public final class GeneratedValueSnapshotPinLedger {
     private static final String SELECT = "SELECT " + COLUMNS + " FROM artifact_snapshot_pins "
             + "WHERE owner_kind='GENERATED_VALUE' AND tenant_id=? AND ";
 
+    private static final String CLEANUP = """
+            FROM artifact_snapshot_pins p JOIN artifact_build_jobs j
+              ON j.tenant_id=p.tenant_id AND j.job_id=p.job_id
+            WHERE p.owner_kind='GENERATED_VALUE' AND p.state IN ('PINNED','RELEASING')
+              AND j.state IN ('FAILED','CANCELLED') AND j.updated_at<=?
+              AND (p.cleanup_retry_at IS NULL OR p.cleanup_retry_at<=?)
+              AND NOT EXISTS (SELECT 1 FROM artifact_snapshot_pin_references r
+                  WHERE r.tenant_id=p.tenant_id AND r.pin_owner=p.pin_owner)
+              AND NOT EXISTS (SELECT 1 FROM artifact_execution_routes r JOIN execution_anchor a
+                    ON a.execution_id=r.execution_id
+                  WHERE r.tenant_id=p.tenant_id AND r.job_id=p.job_id)
+            """;
+    private static final java.time.Duration CLEANUP_RETRY = java.time.Duration.ofMinutes(15);
+
     private GeneratedValueSnapshotPinLedger() {}
 
     /** Caller has locked and reauthorized the actual COMMITTED original write. */
@@ -150,6 +164,119 @@ public final class GeneratedValueSnapshotPinLedger {
                 throw new IllegalStateException("Generated graph lost its original pinned owner");
             }
         }
+    }
+
+    /** Borrows the original immutable generated generation, including legitimate published history. */
+    public static void retainForExecution(Connection connection, String tenantId, String jobId, String artifactId,
+            String generation, String sourceId, String sourceSnapshot, String catalogDeploymentSha256,
+            GenerationDependencySet.NativeSourceIdentity expected, String executionId) throws SQLException {
+        GeneratedValueSnapshotPin held;
+        try (var statement = connection.prepareStatement(SELECT + "job_id=? FOR UPDATE")) {
+            statement.setString(1, tenantId);
+            statement.setString(2, jobId);
+            try (var row = statement.executeQuery()) {
+                if (!row.next()) throw new IllegalStateException("Generated read has no original source hold");
+                held = map(row);
+            }
+        }
+        var original = held.reservation();
+        if (held.state() != SnapshotPinState.PINNED || !jobId.equals(held.jobId())
+                || !artifactId.equals(original.artifactId()) || !generation.equals(original.generation())
+                || !sourceId.equals(original.sourceId()) || !sourceSnapshot.equals(original.sourceSnapshot())
+                || !expected.equals(original.source().proof())
+                || !org.pangrova.common.crypto.Sha256Digests.equalSha256(catalogDeploymentSha256,
+                        original.source().catalogDeploymentSha256())) {
+            throw new IllegalStateException("Generated read differs from its original fixed source hold");
+        }
+        try (var statement = connection.prepareStatement("""
+                SELECT 1 FROM artifact_build_jobs j JOIN execution_anchor a ON a.execution_id=?
+                WHERE a.expires_at>CURRENT_TIMESTAMP AND j.tenant_id=? AND j.job_id=?
+                  AND j.artifact_id=? AND j.staging_generation=?
+                  AND j.source_id=? AND j.source_snapshot=? AND j.state='PUBLISHED'
+                  AND j.artifact_type='GENERATED_COLUMN_VALUES'
+                """)) {
+            int parameter = 1;
+            statement.setString(parameter++, executionId);
+            statement.setString(parameter++, tenantId);
+            statement.setString(parameter++, jobId);
+            statement.setString(parameter++, artifactId);
+            statement.setString(parameter++, generation);
+            statement.setString(parameter++, sourceId);
+            statement.setString(parameter, sourceSnapshot);
+            try (var row = statement.executeQuery()) {
+                if (!row.next()) throw new IllegalStateException("Generated read lacks its original live execution");
+            }
+        }
+        try (var statement = connection.prepareStatement("INSERT INTO artifact_snapshot_pin_references "
+                + "(tenant_id,pin_owner,execution_id) VALUES (?,?,?) ON CONFLICT DO NOTHING")) {
+            statement.setString(1, tenantId);
+            statement.setString(2, original.pinOwner());
+            statement.setString(3, executionId);
+            statement.executeUpdate();
+        }
+    }
+
+    /** Bounded original terminal generation maintenance; PUBLISHED/RETIRED history is never eligible. */
+    public static java.util.List<GeneratedValueSnapshotPin> cleanupCandidates(Connection connection,
+            int limit, Instant cutoff, Instant now) throws SQLException {
+        if (limit <= 0 || limit > 100) throw new IllegalArgumentException("Invalid generated cleanup bound");
+        var result = new java.util.ArrayList<GeneratedValueSnapshotPin>();
+        String columns = java.util.Arrays.stream(COLUMNS.split(",")).map(column -> "p." + column)
+                .collect(java.util.stream.Collectors.joining(","));
+        try (var statement = connection.prepareStatement("SELECT " + columns + " " + CLEANUP
+                + " ORDER BY COALESCE(p.cleanup_retry_at,p.created_at),p.tenant_id,p.pin_owner LIMIT ?")) {
+            setInstant(statement, 1, cutoff);
+            setInstant(statement, 2, now);
+            statement.setInt(3, limit);
+            try (var row = statement.executeQuery()) {
+                while (row.next()) result.add(map(row));
+            }
+        }
+        return java.util.List.copyOf(result);
+    }
+
+    /** Rechecks current no-reader/no-execution eligibility under the original owner row lock. */
+    public static Optional<GeneratedValueSnapshotPin> claimCleanup(Connection connection,
+            String tenantId, String pinOwner, Instant cutoff, Instant now) throws SQLException {
+        if (find(connection, tenantId, pinOwner, true).isEmpty()) return Optional.empty();
+        try (var statement = connection.prepareStatement("SELECT 1 " + CLEANUP
+                + " AND p.tenant_id=? AND p.pin_owner=?")) {
+            setInstant(statement, 1, cutoff);
+            setInstant(statement, 2, now);
+            statement.setString(3, tenantId);
+            statement.setString(4, pinOwner);
+            try (var row = statement.executeQuery()) {
+                if (!row.next()) return Optional.empty();
+            }
+        }
+        try (var statement = connection.prepareStatement("UPDATE artifact_snapshot_pins "
+                + "SET state='RELEASING',updated_at=?,cleanup_retry_at=? "
+                + "WHERE owner_kind='GENERATED_VALUE' AND tenant_id=? AND pin_owner=? "
+                + "AND state IN ('PINNED','RELEASING')")) {
+            setInstant(statement, 1, now);
+            setInstant(statement, 2, now.plus(CLEANUP_RETRY));
+            statement.setString(3, tenantId);
+            statement.setString(4, pinOwner);
+            if (statement.executeUpdate() != 1) return Optional.empty();
+        }
+        return find(connection, tenantId, pinOwner, false);
+    }
+
+    /** Finalizes only the original claimed source release; uncertain provider results remain RELEASING. */
+    public static boolean markReleased(Connection connection, String tenantId, String pinOwner, Instant now)
+            throws SQLException {
+        try (var statement = connection.prepareStatement("UPDATE artifact_snapshot_pins "
+                + "SET state='RELEASED',released_at=COALESCE(released_at,?),updated_at=? "
+                + "WHERE owner_kind='GENERATED_VALUE' AND tenant_id=? AND pin_owner=? "
+                + "AND state='RELEASING'")) {
+            setInstant(statement, 1, now);
+            setInstant(statement, 2, now);
+            statement.setString(3, tenantId);
+            statement.setString(4, pinOwner);
+            statement.executeUpdate();
+        }
+        return find(connection, tenantId, pinOwner, true)
+                .map(held -> held.state() == SnapshotPinState.RELEASED).orElse(false);
     }
 
     public static Optional<GeneratedValueSnapshotPin> findForJob(Connection connection, String tenant, String job)

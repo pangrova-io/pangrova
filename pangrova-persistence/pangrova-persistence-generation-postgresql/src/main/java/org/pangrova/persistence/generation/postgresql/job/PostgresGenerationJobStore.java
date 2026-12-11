@@ -171,6 +171,40 @@ public final class PostgresGenerationJobStore extends PostgresGenerationJobStore
     }
 
     @Override
+    public void retainGeneratedValueSnapshotPinForExecution(String tenantId, String jobId, String artifactId,
+            String generation, String sourceId, String sourceSnapshot, String catalogDeploymentSha256,
+            org.pangrova.generation.api.dependency.GenerationDependencySet.NativeSourceIdentity expected,
+            String executionId) {
+        requireText(tenantId, "tenantId");
+        requireText(executionId, "executionId");
+        inTransaction("retain generated value source for execution", connection -> {
+            GeneratedValueSnapshotPinLedger.retainForExecution(connection, tenantId, jobId, artifactId,
+                    generation, sourceId, sourceSnapshot, catalogDeploymentSha256, expected, executionId);
+            return null;
+        });
+    }
+
+    @Override
+    public List<org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueSnapshotPin>
+            listGeneratedValueSnapshotPinCleanup(int limit, Instant cutoff, Instant now) {
+        return inTransaction("list drained generated value snapshot holds", connection ->
+                GeneratedValueSnapshotPinLedger.cleanupCandidates(connection, limit, cutoff, now));
+    }
+
+    @Override
+    public Optional<org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueSnapshotPin>
+            claimGeneratedValueSnapshotPinCleanup(String tenantId, String pinOwner, Instant cutoff, Instant now) {
+        return inTransaction("claim drained generated value snapshot hold", connection ->
+                GeneratedValueSnapshotPinLedger.claimCleanup(connection, tenantId, pinOwner, cutoff, now));
+    }
+
+    @Override
+    public boolean markGeneratedValueSnapshotPinReleased(String tenantId, String pinOwner, Instant now) {
+        return inTransaction("complete generated value source release", connection ->
+                GeneratedValueSnapshotPinLedger.markReleased(connection, tenantId, pinOwner, now));
+    }
+
+    @Override
     public void createSnapshotPinnedJob(
             GenerationJob job, GenerationDispatchSpec dispatchSpec,
             List<GenerationPage> pages, String pinOwner) {

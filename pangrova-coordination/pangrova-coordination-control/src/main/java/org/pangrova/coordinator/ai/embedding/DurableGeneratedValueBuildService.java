@@ -71,6 +71,11 @@ import static org.pangrova.common.validation.Preconditions.requireText;
  * serialization remain in the Native Worker data plane.</p>
  */
 public final class DurableGeneratedValueBuildService {
+    private static final org.slf4j.Logger LOG =
+            org.slf4j.LoggerFactory.getLogger(DurableGeneratedValueBuildService.class);
+    private static final int MAX_CLEANUP_PINS = 100;
+    private static final Duration TERMINAL_PIN_GRACE = Duration.ofHours(1);
+
     private final ExecutionTraceContextFactory traceContexts;
 
     private static final int DEFAULT_MAX_ATTEMPTS = 5;
@@ -166,6 +171,12 @@ public final class DurableGeneratedValueBuildService {
         var deployment = RetainedCatalogDeployment.open(catalogs, table.catalog(), write.tenantId());
         var metadata = deployment.queryCatalog(scoped).metadata();
         var selected = GeneratedValueRetainedSource.select(table, sourceSnapshot, scoped, metadata);
+        var declaration = org.pangrova.connector.api.commit.WriteDeclarationSnapshot.capture(table,
+                selected.declaration().requireExactDeclaration(), definitions.toByteArray(), true);
+        if (!declaration.equals(write.authorizationReceipt().declaration())) {
+            throw new org.pangrova.security.api.exception.AuthorizationDeniedException(
+                    "Generated fixed declaration differs from its original committed write");
+        }
         var source = GeneratedValueRetainedSource.source(write, deployment, selected);
         boolean empty = GenerationDependencySet.EMPTY_SOURCE_SNAPSHOT.equals(sourceSnapshot);
         var prepared = new ArrayList<PreparedDefinition>(definitions.getDefinitionsCount());
@@ -244,6 +255,32 @@ public final class DurableGeneratedValueBuildService {
                 tenantId(user),
                 artifactId(sourceId(table), targetColumn),
                 Objects.requireNonNull(now, "now must not be null"));
+    }
+
+    /** Existing leader maintenance owns only failed/cancelled and actually drained sources. */
+    public void cleanupDrainedSnapshotPins(java.util.function.BooleanSupplier stillLeader) {
+        Objects.requireNonNull(stillLeader);
+        Instant now = Instant.now();
+        Instant cutoff = now.minus(TERMINAL_PIN_GRACE);
+        for (var observed : store.listGeneratedValueSnapshotPinCleanup(MAX_CLEANUP_PINS, cutoff, now)) {
+            if (!stillLeader.getAsBoolean()) return;
+            var original = observed.reservation();
+            try {
+                var claim = store.claimGeneratedValueSnapshotPinCleanup(original.tenantId(),
+                        original.pinOwner(), cutoff, Instant.now());
+                if (claim.isEmpty()) continue;
+                // The durable RELEASING claim blocks future references; a claimed connector
+                // effect is allowed to drain even if the maintenance term stops.
+                GeneratedValueRetainedSource.release(claim.orElseThrow().reservation(), catalogs);
+                if (!store.markGeneratedValueSnapshotPinReleased(original.tenantId(),
+                        original.pinOwner(), Instant.now())) {
+                    throw new IllegalStateException("Generated retained release lost its original claim");
+                }
+            } catch (RuntimeException failure) {
+                LOG.warn("event=generated_snapshot_pin_release_deferred owner={} error={}",
+                        original.pinOwner(), failure.getMessage());
+            }
+        }
     }
 
     private PreparedDefinition prepareDefinition(

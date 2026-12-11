@@ -96,6 +96,7 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
     private StuckBuildRecovery stuckBuildRecovery;
     private ScheduledExecutorService stuckBuildRecoveryScheduler;
     private SnapshotPinRecoveryScheduler snapshotPinRecoveryScheduler;
+    private volatile java.util.function.Consumer<java.util.function.BooleanSupplier> generatedSnapshotCleanup;
     private org.pangrova.coordinator.indexing.ddl.DeferredSnapshotPinProvider scalarSnapshotPins;
     private org.pangrova.coordinator.indexing.ddl.DurableIndexBuildService nativeIndexBuildService;
 
@@ -428,6 +429,15 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
                 recoveryIntervalMinutes);
     }
 
+    /** The generated-value owner participates in the existing elected snapshot maintenance cycle. */
+    synchronized void registerGeneratedSnapshotCleanup(
+            java.util.function.Consumer<java.util.function.BooleanSupplier> cleanup) {
+        if (generatedSnapshotCleanup != null) {
+            throw new IllegalStateException("Generated snapshot cleanup owner is already installed");
+        }
+        generatedSnapshotCleanup = java.util.Objects.requireNonNull(cleanup);
+    }
+
     private void startSnapshotPinRecovery() {
         if ((nativeIndexBuildService == null && scalarSnapshotPins == null)
                 || snapshotPinRecoveryScheduler != null) {
@@ -458,6 +468,14 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
                         }
                         if (stillLeader.getAsBoolean()) {
                             nativeIndexBuildService.cleanupSnapshotPins(stillLeader);
+                        }
+                    }
+                    var generated = generatedSnapshotCleanup;
+                    if (generated != null && stillLeader.getAsBoolean()) {
+                        try {
+                            generated.accept(stillLeader);
+                        } catch (RuntimeException failure) {
+                            LOG.error("event=generated_snapshot_pin_maintenance_failed", failure);
                         }
                     }
                     observeNativePinPressure(epoch, stillLeader);

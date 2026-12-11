@@ -62,6 +62,31 @@ public interface GenerationJobStore {
         throw new UnsupportedOperationException("Generated value source retention is unavailable");
     }
 
+    /** Retains the exact published generated source for this original live read execution. */
+    default void retainGeneratedValueSnapshotPinForExecution(String tenantId, String jobId, String artifactId,
+            String generation, String sourceId, String sourceSnapshot, String catalogDeploymentSha256,
+            org.pangrova.generation.api.dependency.GenerationDependencySet.NativeSourceIdentity expected,
+            String executionId) {
+        throw new UnsupportedOperationException("Generated value read retention is unavailable");
+    }
+
+    /** Existing failed/cancelled generated job owner may be released only after every actual execution drains. */
+    default List<org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueSnapshotPin>
+            listGeneratedValueSnapshotPinCleanup(int limit, Instant cutoff, Instant now) {
+        throw new UnsupportedOperationException("Generated value retention cleanup is unavailable");
+    }
+
+    /** Claims only the same durable eligible owner, never merely a previously listed candidate. */
+    default Optional<org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueSnapshotPin>
+            claimGeneratedValueSnapshotPinCleanup(String tenantId, String pinOwner, Instant cutoff, Instant now) {
+        throw new UnsupportedOperationException("Generated value retention cleanup is unavailable");
+    }
+
+    /** Completes the existing RELEASING owner after actual connector release. */
+    default boolean markGeneratedValueSnapshotPinReleased(String tenantId, String pinOwner, Instant now) {
+        throw new UnsupportedOperationException("Generated value retention cleanup is unavailable");
+    }
+
     /** Lists orphaned, terminal, or dropped-generation pins whose durable read references have drained. */
     List<SnapshotPinIntent> listSnapshotPinCleanupCandidates(
             int limit, Instant orphanGraceCutoff, Instant droppedGraceCutoff);

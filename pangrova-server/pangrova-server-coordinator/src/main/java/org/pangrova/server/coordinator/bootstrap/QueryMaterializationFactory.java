@@ -72,11 +72,13 @@ final class QueryMaterializationFactory {
                         .orElseGet(SynchronousGeneratedWritePolicy::unavailable));
         var registeredCatalogs = indexing.registerDurableCommitProcessor(coordinator);
         coordinator.activateCatalogs(registeredCatalogs);
+        indexing.registerGeneratedSnapshotCleanup(service::cleanupDrainedSnapshotPins);
         LOG.info("event=generated_value_materialization_wired catalogs={}", registeredCatalogs);
         return coordinator;
     }
 
-    org.pangrova.coordinator.generation.read.GeneratedValueReadResolver createGeneratedValueReads() {
+    org.pangrova.coordinator.generation.read.GeneratedValueReadResolver createGeneratedValueReads(
+            java.util.function.Consumer<org.pangrova.generation.api.job.GenerationJob> sourceValidator) {
         if (dependencies.artifactBuildStore() == null) {
             return null;
         }
@@ -84,7 +86,7 @@ final class QueryMaterializationFactory {
                 "Published generation reads require their configured persistence provider");
         return new org.pangrova.coordinator.generation.read.GeneratedValueReadResolver(
                 dependencies.artifactBuildStore(),
-                artifactStores.generatedPublications(dependencies.metadataDataSource()));
+                artifactStores.generatedPublications(dependencies.metadataDataSource()), sourceValidator);
     }
 
     Function<FeatureSourceCompiler, FeatureViewStatementService> createFeatureView(CatalogRegistry catalog) {

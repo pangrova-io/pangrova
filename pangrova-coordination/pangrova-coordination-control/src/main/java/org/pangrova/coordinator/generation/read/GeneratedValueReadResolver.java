@@ -37,6 +37,12 @@ public final class GeneratedValueReadResolver {
         this.artifacts = new GeneratedValueGenerationBindingResolver(metadata, builds);
     }
 
+    /** Actual protected query read uses the original independent source snapshot validator. */
+    public GeneratedValueReadResolver(GenerationJobStore builds, GeneratedValueBuildMetadataStore metadata,
+            java.util.function.Consumer<org.pangrova.generation.api.job.GenerationJob> sourceValidator) {
+        this.artifacts = new GeneratedValueGenerationBindingResolver(metadata, builds, sourceValidator);
+    }
+
     /** Resolves unsigned read-local templates; Native consumes objects only after exact task partitioning. */
     public BoundExecutionPlan bindReadOverlays(Plan plan, QuerySession actor,
             List<DataSplit> stageSplits, List<SplitSourceDescriptor> sources) {
@@ -98,7 +104,7 @@ public final class GeneratedValueReadResolver {
         }
         var declaration = binding.declaration().requireExactDeclaration();
         var definitions = GeneratedColumnMetadataCodec.decode(declaration.properties());
-        return new ReadSource(table, splits, snapshot, declaration, definitions);
+        return new ReadSource(table, splits, snapshot, binding, declaration, definitions);
     }
 
     private void bindRead(QuerySession actor, ReadSite site, int ordinal, ReadSource source,
@@ -115,8 +121,8 @@ public final class GeneratedValueReadResolver {
             String node = actor.queryId() + ":generated-read:" + ordinal + ":" + definition.getTargetColumn();
             var publication = new PublicationRead(source.table, definition.getTargetColumn(), source.snapshot);
             var template = publications.computeIfAbsent(publication, key -> {
-                var resolved = artifacts.resolveTemplate(actor.tenantId(), key.table().toString(),
-                        key.column(), key.snapshot(), source.splits);
+                var resolved = artifacts.resolveRetainedTemplate(actor.tenantId(), key.table().toString(),
+                        key.column(), key.snapshot(), source.splits, source.selected, actor.queryId());
                 resolved.ifPresent(source::requirePublishedDeclaration);
                 return resolved;
             });
@@ -132,14 +138,16 @@ public final class GeneratedValueReadResolver {
         private final QualifiedTableName table;
         private final List<DataSplit> splits;
         private final String snapshot;
+        private final ConnectorReadSelection selected;
         private final ConnectorTableMetadata declaration;
         private final GeneratedColumnSet definitions;
         private final NamedStruct schema;
         private WriteDeclarationSnapshot digest;
 
         private ReadSource(QualifiedTableName table, List<DataSplit> splits, String snapshot,
-                ConnectorTableMetadata declaration, GeneratedColumnSet definitions) {
+                ConnectorReadSelection selected, ConnectorTableMetadata declaration, GeneratedColumnSet definitions) {
             this.table = table;
+            this.selected = selected;
             this.splits = splits;
             this.snapshot = snapshot;
             this.declaration = declaration;

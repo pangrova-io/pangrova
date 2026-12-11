@@ -89,6 +89,46 @@ public final class GeneratedValueRetainedSource {
         deployment.verifyCurrent();
     }
 
+    /** Releases exactly the independently claimed terminal generation's real connector owner. */
+    static void release(GeneratedValueSnapshotPin.Reservation request,
+            org.pangrova.metadata.catalog.registry.CatalogRegistry catalogs) {
+        var tables = request.authority().authorizationScope().permissions().stream()
+                .filter(permission -> permission.privilege() == org.pangrova.security.api.enums.Privilege.SELECT
+                        && permission.table().toString().equals(request.sourceId()))
+                .map(org.pangrova.security.api.authorization.DeferredAuthorizationScope.TablePermission::table)
+                .distinct().toList();
+        if (tables.size() != 1) throw new IllegalStateException("Generated retained cleanup source is ambiguous");
+        var table = tables.get(0);
+        var session = new ReleaseSession(table, request.authority().principal(), request.tenantId());
+        try (var compilation = new org.pangrova.coordinator.task.ConnectorMetadataCompilation()) {
+            compilation.execute(session, scoped -> {
+                var deployment = RetainedCatalogDeployment.open(catalogs, table.catalog(), request.tenantId())
+                        .requireExpected(request.source().catalogDeploymentSha256());
+                var metadata = deployment.queryCatalog(scoped).metadata();
+                var provider = metadata.getRetainedSnapshotPinProvider(scoped).orElseThrow(() ->
+                        new IllegalStateException("Generated retained owner has no physical release provider"));
+                provider.unpinRetainedSnapshot(table.catalog(), table.schema(), table.table(),
+                        request.sourceSnapshot(), SnapshotPinOwner.forGeneratedValueGeneration(request.ownerDigest()),
+                        identity(request.source()));
+                deployment.verifyCurrent();
+                return Boolean.TRUE;
+            });
+        }
+    }
+
+    private record ReleaseSession(QualifiedTableName table, String principal, String tenant)
+            implements ConnectorSession {
+        @Override public String getUser() { return principal; }
+        @Override public java.util.Optional<String> getCatalog() { return java.util.Optional.of(table.catalog()); }
+        @Override public java.util.Optional<String> getSchema() { return java.util.Optional.of(table.schema()); }
+        @Override public java.util.Map<String, String> getProperties() {
+            return java.util.Map.of("tenant_id", tenant);
+        }
+        @Override public java.util.Optional<org.pangrova.connector.api.query.ConnectorQueryAuthority> getQueryAuthority() {
+            return java.util.Optional.empty();
+        }
+    }
+
     private static TableIdentity identity(GeneratedValueSnapshotPin.Source source) {
         return new TableIdentity(source.format(), source.tableUuid(), source.location(), source.schemaFingerprint());
     }

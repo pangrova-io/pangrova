@@ -95,6 +95,10 @@ public final class GeneratedBuildTestConnectors {
             return enumerations.get();
         }
 
+        void evolveCurrentDeclaration(List<ConnectorTableMetadata.Column> fields) {
+            ((SnapshotConnectorMetadata) metadata).currentColumns = List.copyOf(fields);
+        }
+
         @Override
         public ConnectorPageSourceProvider getPageSourceProvider() {
             throw new UnsupportedOperationException();
@@ -107,12 +111,14 @@ public final class GeneratedBuildTestConnectors {
         private final Map<String, String> properties;
         private final String snapshot;
         private final List<ConnectorTableMetadata.Column> columns;
+        private volatile List<ConnectorTableMetadata.Column> currentColumns;
 
         private SnapshotConnectorMetadata(Map<String, String> properties, String snapshot,
                 List<ConnectorTableMetadata.Column> columns) {
             this.properties = Map.copyOf(properties);
             this.snapshot = snapshot;
-            this.columns = List.copyOf(columns);
+            this.columns = withFieldIds(columns);
+            this.currentColumns = this.columns;
         }
         @Override
         public ConnectorTableHandle getTableHandle(
@@ -123,11 +129,21 @@ public final class GeneratedBuildTestConnectors {
         @Override
         public ConnectorTableMetadata getTableMetadata(
                 ConnectorSession session, ConnectorTableHandle table) {
+            var selected = ((SnapshotTableHandle) table).snapshot().isBlank() ? currentColumns : columns;
             return new ConnectorTableMetadata(
                     new SchemaTableName("sales", "documents"),
-                    columns.stream().map(ConnectorTableMetadata.Column::name).toList(),
-                    columns,
-                    properties);
+                    selected.stream().map(ConnectorTableMetadata.Column::name).toList(),
+                    selected, properties);
+        }
+
+        private static List<ConnectorTableMetadata.Column> withFieldIds(
+                List<ConnectorTableMetadata.Column> original) {
+            return java.util.stream.IntStream.range(0, original.size()).mapToObj(i -> {
+                var field = original.get(i);
+                return new ConnectorTableMetadata.Column(field.name(), field.type(),
+                        field.fieldId().isPresent() ? field.fieldId() : OptionalInt.of(i + 1),
+                        field.parameterizedType(), field.writeDefault());
+            }).toList();
         }
 
         @Override
@@ -146,12 +162,7 @@ public final class GeneratedBuildTestConnectors {
             if (!selected.equals(snapshot)) {
                 throw new IllegalArgumentException("Fixture selected a different snapshot");
             }
-            var fields = java.util.stream.IntStream.range(0, columns.size()).mapToObj(i -> {
-                var field = columns.get(i);
-                return new ConnectorTableMetadata.Column(field.name(), field.type(),
-                        field.fieldId().isPresent() ? field.fieldId() : OptionalInt.of(i + 1),
-                        field.parameterizedType(), field.writeDefault());
-            }).toList();
+            var fields = columns;
             var declaration = new ConnectorTableReadMetadata(new ConnectorTableMetadata(
                     new SchemaTableName("sales", "documents"), fields.stream()
                     .map(ConnectorTableMetadata.Column::name).toList(), fields, properties),

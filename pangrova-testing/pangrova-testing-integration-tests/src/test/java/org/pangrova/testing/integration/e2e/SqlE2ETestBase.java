@@ -2341,6 +2341,16 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
     // Wiring helpers (each ≤ 20 lines, single responsibility)
     // -----------------------------------------------------------------------
 
+    private static void validateGeneratedReadSnapshot(org.pangrova.generation.api.job.GenerationJob job) {
+        var catalogs = metadataBootstrap.catalogRegistry();
+        var accessors = new org.pangrova.coordinator.indexing.connector.ConnectorAccessorResolver(catalogs);
+        try (var compilation = new org.pangrova.coordinator.task.ConnectorMetadataCompilation()) {
+            new org.pangrova.coordinator.indexing.ddl.ArtifactSnapshotPinValidator(sharedArtifactBuildStore,
+                    catalogs, session -> accessors.forSession(session).resolveSnapshotPinProvider(), compilation)
+                    .validate(job);
+        }
+    }
+
     private static QueryDispatcher buildQueryDispatcher() {
         // Match production DML routing: compile the parsed statement once and
         // preserve its write mode, partition binding, and execution ownership.
@@ -2402,7 +2412,8 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
                         sharedArtifactBuildStore),
                 new org.pangrova.coordinator.generation.read.GeneratedValueReadResolver(
                         sharedArtifactBuildStore,
-                        ModelAuthorityFixtures.artifacts().generatedPublications(stateStoreDataSource)));
+                        ModelAuthorityFixtures.artifacts().generatedPublications(stateStoreDataSource),
+                        SqlE2ETestBase::validateGeneratedReadSnapshot));
         var queryDispatcher = new QueryDispatcher(
                 deps, statementDispatcher, null, sharedWriteAuthoritySupplier);
         queryDispatcher.setWriteCommitTracker(writeCommitTracker);

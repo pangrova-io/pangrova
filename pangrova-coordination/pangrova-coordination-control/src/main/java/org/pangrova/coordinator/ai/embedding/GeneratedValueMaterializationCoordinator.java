@@ -9,7 +9,6 @@ import org.pangrova.persistence.security.api.tenant.DeferredTenantAuthority;
 
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
-import org.pangrova.metadata.api.catalog.CatalogHandle;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.generation.codec.column.GeneratedColumnMetadataCodec;
 import org.pangrova.protocol.v2.ExecutionMode;
@@ -254,26 +253,35 @@ public final class GeneratedValueMaterializationCoordinator implements CommitLis
             return;
         }
         ConnectorSession session = new MaterializationSession(table, entry.principal(), entry.tenantId());
-        CatalogHandle catalog = catalogRegistry.getCatalog(event.catalogName());
-        ConnectorMetadata metadata = catalog.getMetadata(session);
-        ConnectorTableHandle handle = metadata.getTableHandle(
-                session, new SchemaTableName(event.schemaName(), event.tableName()));
-        if (handle == null) {
-            throw new IllegalStateException(
-                    "Committed table disappeared before generated-value scheduling: " + table);
-        }
-        var currentMetadata = metadata.getTableMetadata(session, handle);
-        GeneratedColumnSet definitions = GeneratedColumnMetadataCodec.decode(currentMetadata.properties());
-        var currentDeclaration = WriteDeclarationSnapshot.capture(table, currentMetadata, definitions.toByteArray(),
-                definitions.getDefinitionsCount() != 0);
-        if (!currentDeclaration.equals(entry.authorizationReceipt().declaration())) {
-            throw new AuthorizationDeniedException("Connector declaration changed; securely resubmit maintenance");
+        // The redo belongs to the original committed snapshot. A later legal schema or
+        // generated definition change cannot replace the declaration used by this write.
+        GeneratedColumnSet definitions;
+        try (var compilation = new org.pangrova.coordinator.task.ConnectorMetadataCompilation()) {
+            definitions = compilation.execute(session, scoped -> committedDefinitions(entry, table,
+                    event.snapshotId(), scoped));
         }
         if (definitions.getDefinitionsList().stream().anyMatch(definition ->
                 definition.getExecutionMode() != ExecutionMode.EXECUTION_MODE_ASYNC)) {
             throw new IllegalStateException("Committed generated intent contains unsupported execution mode");
         }
         buildService.submitCommitted(entry, definitions, table, event.snapshotId(), session);
+    }
+
+    private GeneratedColumnSet committedDefinitions(WriteCommitEntry entry, QualifiedTableName table,
+            String sourceSnapshot, ConnectorSession scoped) {
+        var deployment = org.pangrova.coordinator.metadata.RetainedCatalogDeployment.open(
+                catalogRegistry, table.catalog(), entry.tenantId());
+        var metadata = deployment.queryCatalog(scoped).metadata();
+        var selected = GeneratedValueRetainedSource.select(table, sourceSnapshot, scoped, metadata);
+        var originalMetadata = selected.declaration().requireExactDeclaration();
+        var definitions = GeneratedColumnMetadataCodec.decode(originalMetadata.properties());
+        var originalDeclaration = WriteDeclarationSnapshot.capture(table, originalMetadata,
+                definitions.toByteArray(), definitions.getDefinitionsCount() != 0);
+        deployment.verifyCurrent();
+        if (!originalDeclaration.equals(entry.authorizationReceipt().declaration())) {
+            throw new AuthorizationDeniedException("Connector declaration changed; securely resubmit maintenance");
+        }
+        return definitions;
     }
 
     private static void requireMatchingCommit(CommitEvent event, WriteCommitEntry entry, QualifiedTableName table) {

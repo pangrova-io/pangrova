@@ -27,19 +27,32 @@ public final class GeneratedValueGenerationBindingResolver {
 
     private final GeneratedValueBuildMetadataStore metadataStore;
     private final PublishedGenerationBindingResolver artifactResolver;
+    private final org.pangrova.persistence.generation.api.job.GenerationJobStore buildStore;
+    private final java.util.function.Consumer<org.pangrova.generation.api.job.GenerationJob> sourceValidator;
 
     /** Resolves generated templates through the same immutable artifact metadata and partition reader. */
     public GeneratedValueGenerationBindingResolver(
             GeneratedValueBuildMetadataStore metadataStore,
             org.pangrova.persistence.generation.api.job.GenerationJobStore buildStore) {
+        this(metadataStore, buildStore, job -> {
+            throw new IllegalStateException("Generated retained source validator is unavailable");
+        });
+    }
+
+    /** The existing source validator independently reopens the real retained connector hold. */
+    public GeneratedValueGenerationBindingResolver(GeneratedValueBuildMetadataStore metadataStore,
+            org.pangrova.persistence.generation.api.job.GenerationJobStore buildStore,
+            java.util.function.Consumer<org.pangrova.generation.api.job.GenerationJob> sourceValidator) {
         this.metadataStore = Objects.requireNonNull(
                 metadataStore, "metadataStore must not be null");
+        this.buildStore = Objects.requireNonNull(buildStore);
         this.artifactResolver = new PublishedGenerationBindingResolver(buildStore);
+        this.sourceValidator = Objects.requireNonNull(sourceValidator);
     }
 
     /**
-     * Returns verified, object-free publication evidence for the exact source snapshot.
-     * The caller binds that evidence to each eligible read node.
+     * Projects immutable publication metadata for internal inspection only.
+     * The actual query path must use resolveRetainedTemplate to retain its source.
      */
     public Optional<ResolvedRead> resolveTemplate(
             String tenantId,
@@ -47,12 +60,41 @@ public final class GeneratedValueGenerationBindingResolver {
             String targetColumn,
             String sourceSnapshot,
             List<DataSplit> splits) {
-        requireText(tenantId, "tenantId");
-        GeneratedValueGenerationReference reference = metadataStore.findGeneration(
-                tenantId, sourceId, targetColumn, sourceSnapshot).orElse(null);
-        if (reference == null) {
-            return Optional.empty();
+        var reference = metadataStore.findGeneration(requireText(tenantId, "tenantId"),
+                sourceId, targetColumn, sourceSnapshot).orElse(null);
+        return reference == null ? Optional.empty() : resolve(reference, tenantId, sourceId, targetColumn,
+                sourceSnapshot, splits, Optional.empty(), null, null);
+    }
+
+    /** Actual query read route: exact selected physical source and its live durable execution reference. */
+    public Optional<ResolvedRead> resolveRetainedTemplate(String tenantId, String sourceId, String targetColumn,
+            String sourceSnapshot, List<DataSplit> splits,
+            org.pangrova.connector.api.metadata.table.ConnectorReadSelection selected, String executionId) {
+        var reference = metadataStore.findGeneration(requireText(tenantId, "tenantId"),
+                sourceId, targetColumn, sourceSnapshot).orElse(null);
+        if (reference == null) return Optional.empty();
+        var physicalOwner = selected.physicalOwner().orElseThrow(() ->
+                new IllegalStateException("Generated read has no selected physical source owner"));
+        var proof = new org.pangrova.generation.api.dependency.GenerationDependencySet.NativeSourceIdentity(
+                selected.sourceIdentity(), physicalOwner.identity());
+        var expected = org.pangrova.generation.api.dependency.GenerationDependencySet.nativeSourceSnapshot(
+                sourceId, sourceSnapshot, proof);
+        if (splits.isEmpty() || splits.stream().anyMatch(split -> !split.hasCatalog())) {
+            throw new IllegalStateException("Generated retained read has no exact source catalog deployment");
         }
+        var catalog = splits.get(0).getCatalog();
+        if (splits.stream().anyMatch(split -> !catalog.equals(split.getCatalog()))) {
+            throw new IllegalStateException("Generated retained read spans different source deployments");
+        }
+        String deploymentSha256 = org.pangrova.common.crypto.Sha256Digests.sha256Hex(catalog.toByteArray());
+        return resolve(reference, tenantId, sourceId, targetColumn, sourceSnapshot, splits, Optional.of(expected),
+                deploymentSha256, executionId);
+    }
+
+    private Optional<ResolvedRead> resolve(GeneratedValueGenerationReference reference,
+            String tenantId, String sourceId, String targetColumn, String sourceSnapshot, List<DataSplit> splits,
+            Optional<org.pangrova.generation.api.dependency.GenerationDependencySet> expected,
+            String deploymentSha256, String executionId) {
         if (!reference.tenantId().equals(tenantId) || !reference.sourceId().equals(sourceId)
                 || !reference.sourceSnapshot().equals(sourceSnapshot)
                 || !reference.targetColumn().equalsIgnoreCase(targetColumn)) {
@@ -65,12 +107,24 @@ public final class GeneratedValueGenerationBindingResolver {
                                 GenerationOutputTypeIds.GENERATED_COLUMN_VALUES,
                                 reference.generation(), reference.sourceId(),
                                 reference.sourceSnapshot(),
-                                GenerationSourceCoverage.QUERY_SOURCE_SUBSET, Optional.empty()),
+                                GenerationSourceCoverage.QUERY_SOURCE_SUBSET, expected),
                         splits)
                 .orElseThrow(() -> new IllegalStateException(
                         "Published generated values do not exactly cover the query source objects"));
         if (resolved.rowCount() <= 0 || resolved.totalBytes() <= 0) {
             throw new IllegalStateException("Generated publication has invalid source-row resource totals");
+        }
+        if (expected.isPresent()) {
+            var manifest = buildStore.findPublishedGeneration(reference.tenantId(), reference.artifactId(),
+                    reference.generation(), reference.sourceSnapshot()).orElseThrow(() ->
+                            new IllegalStateException("Generated retained publication disappeared"));
+            var job = buildStore.findJob(tenantId, manifest.jobId()).orElseThrow(() ->
+                    new IllegalStateException("Generated retained job disappeared"));
+            sourceValidator.accept(job);
+            var proof = expected.orElseThrow().nativeSourceIdentity(sourceId, sourceSnapshot).orElseThrow();
+            buildStore.retainGeneratedValueSnapshotPinForExecution(tenantId, manifest.jobId(), reference.artifactId(),
+                    reference.generation(), sourceId, sourceSnapshot, deploymentSha256, proof,
+                    requireText(executionId, "executionId"));
         }
         return Optional.of(new ResolvedRead(resolved.binding(), OperatorResourceRequirement.newBuilder()
                 .setFillKeys(resolved.rowCount()).setObjectStoreReadBytes(resolved.totalBytes()).build(),
