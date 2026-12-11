@@ -265,6 +265,12 @@ public final class CdcRangeIngestor {
         if (partitionCursors == null) {
             return false;
         }
+        // A later delivery proves an earlier offset was already traversed. A provider
+        // cannot subsequently return that earlier record as if it had been a compaction gap.
+        if (!partitionCursors.advanceDelivery(record.offset())) {
+            throw traversalFailure("CDC source returned a repeated or descending offset for "
+                    + record.topic() + "/" + record.partition());
+        }
         boolean progressed = false;
         for (Cursor cursor : partitionCursors.remaining(completed)) {
             if (completed.contains(cursor)) {
@@ -460,6 +466,13 @@ public final class CdcRangeIngestor {
     private static final class PartitionCursors {
         private final List<Cursor> ordered = new ArrayList<>();
         private int firstIncomplete;
+        private long lastDelivered = -1;
+
+        private boolean advanceDelivery(long offset) {
+            if (offset <= lastDelivered) return false;
+            lastDelivered = offset;
+            return true;
+        }
 
         private void add(Cursor cursor) {
             ordered.add(cursor);

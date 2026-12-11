@@ -48,6 +48,11 @@ perform no PostgreSQL stream discovery query. Batch admission, publication and
 offset acknowledgement still validate the current revision under their existing
 durable fences.
 
+Within one bounded read, Worker and coordinator ingestion accept sparse offsets
+and interleaved partitions, not reordered deliveries within a partition.
+A repeated or descending offset aborts staging without a successful range
+receipt or source acknowledgement. A new attempt starts at its own exact seek.
+
 The JDBC offset batch store owns one connection and commits the complete batch
 only after all writes succeed. SQL exceptions, runtime exceptions, and Errors
 trigger rollback; a rollback exception is suppressed on the original failure.

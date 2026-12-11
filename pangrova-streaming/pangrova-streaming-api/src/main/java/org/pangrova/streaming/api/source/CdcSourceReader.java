@@ -34,7 +34,9 @@ import java.util.OptionalLong;
 public interface CdcSourceReader extends AutoCloseable {
 
     /**
-     * Poll a batch of raw records from the source.
+     * Poll a batch of raw records from the source. Between seeks, records from each assigned
+     * partition must arrive in strictly increasing offset order within and across polls.
+     * Offset gaps and interleaving between different partitions are permitted.
      *
      * @param maxRecords maximum number of records to return
      * @param timeout    maximum time to wait for records

@@ -508,6 +508,43 @@ class CdcRangeIngestorTest {
     }
 
     @Test
+    void lateDeliveryWithinOnePollDoesNotBecomeASuccessfulCompactionGap() {
+        var reader = new BatchReader(List.of(List.of(record("orders", 0, 10),
+                record("orders", 0, 13), record("orders", 0, 11))));
+        var writer = new RecordingAppendWriter();
+        assertThatThrownBy(() -> new CdcRangeIngestor(oneRange(), reader, CONVERTER,
+                writer, () -> false).ingest()).isInstanceOf(SourceUnavailableException.class)
+                .hasMessageContaining("repeated or descending offset");
+        assertThat(writer.pages).isEmpty();
+        assertThat(reader.commits).isZero();
+    }
+
+    @Test
+    void repeatAcrossPollsAbortsAnOpenOrderedWriterWithoutARangeReceipt() {
+        var reader = new BatchReader(List.of(List.of(record("orders", 0, 10)),
+                List.of(record("orders", 0, 10)), List.of(record("orders", 0, 11))));
+        var writer = new RecordingOrderedWriter();
+        assertThatThrownBy(() -> new CdcRangeIngestor(orderedSpec(), reader, CONVERTER,
+                writer, () -> false).ingest()).isInstanceOf(SourceUnavailableException.class)
+                .hasMessageContaining("repeated or descending offset");
+        assertThat(writer.values).containsExactly("10");
+        assertThat(writer.finishes).isZero();
+        assertThat(writer.closes).isEqualTo(1);
+        assertThat(reader.commits).isZero();
+    }
+
+    @Test
+    void interleavedPartitionsWithOffsetGapsKeepIndependentOrdering() {
+        var reader = new BatchReader(List.of(List.of(record("orders", 1, 20), record("orders", 0, 10)),
+                List.of(record("orders", 1, 21), record("orders", 0, 13))));
+        var result = new CdcRangeIngestor(spec(), reader, CONVERTER,
+                rows -> List.of(new byte[]{1}), () -> false).ingest();
+        assertThat(result.consumedRecordCount()).isEqualTo(4);
+        assertThat(result.decodedEnvelopeCount()).isEqualTo(4);
+        assertThat(reader.commits).isZero();
+    }
+
+    @Test
     void sourceChangeAfterPrivateStagingCannotReturnAnAcceptedFragment() {
         var reader = new BatchReader(List.of(List.of(record("orders", 0, 10),
                 record("orders", 0, 13))));
