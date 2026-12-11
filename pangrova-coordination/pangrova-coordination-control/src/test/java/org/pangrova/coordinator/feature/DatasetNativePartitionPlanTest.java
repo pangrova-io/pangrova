@@ -218,6 +218,14 @@ class DatasetNativePartitionPlanTest {
         assertThat(task.getTaskKind()).isEqualTo(org.pangrova.protocol.v2.TaskKind.TASK_KIND_READ);
         assertThat(task.getSubstraitPlan().toByteArray()).isEqualTo(page);
         org.pangrova.protocol.task.CanonicalTaskRequests.validateForAdmission(task);
+        var queryState = new org.pangrova.query.lifecycle.QueryStateMachine();
+        DatasetReadLineage.bindPhysical(queryState, task);
+        var source = task.getSplits(0);
+        assertThat(queryState.lineageMetadata().inputs()).containsExactly(
+                new org.pangrova.query.api.lineage.QueryLineageMetadata.Dataset("pangrova", source.getSourceId(),
+                        List.of(), new org.pangrova.governance.api.lineage.SourceSnapshot(
+                                source.getConnectorId(), source.getSourceSnapshot())));
+        assertThat(queryState.lineageMetadata().outputs()).isEmpty();
     }
 
     @Test

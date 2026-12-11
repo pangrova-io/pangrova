@@ -681,6 +681,7 @@ public final class TrainingDatasetReadService {
     private CompletionStage<QueryDispatchOutcome> issuePhysicalPage(QueryStateMachine state,
             ReadRequest lease, WorkerInfo worker, SubmitTaskRequest exact) {
         if (!state.tryTransition(QueryState.SCHEDULING)) return cancelled();
+        DatasetReadLineage.bindPhysical(state, exact.taskRequest());
         state.markReadOnlyTaskExecution();
         var dispatcher = taskDispatch.get();
         var partitions = new StagePartitionDispatcher(dispatcher, dispatchCanceller.apply(dispatcher), bound -> {
@@ -761,6 +762,8 @@ public final class TrainingDatasetReadService {
                         .setOwnerIncarnation(anchor.ownerIncarnation())
                         .setFencingToken(anchor.fencingToken()))).build());
         if (!state.tryTransition(QueryState.SCHEDULING)) return cancelled();
+        DatasetReadLineage.bindMaterialized(state, publication.version().definition().key(),
+                publication.version().readManifestSha256().orElseThrow());
         state.markReadOnlyTaskExecution();
         var dispatcher = taskDispatch.get();
         var partitions = new StagePartitionDispatcher(dispatcher,
