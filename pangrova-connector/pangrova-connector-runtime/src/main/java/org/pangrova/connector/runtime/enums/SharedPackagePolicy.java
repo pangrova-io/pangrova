@@ -138,6 +138,19 @@ public enum SharedPackagePolicy {
             "org.pangrova.protocol.maintenance.CompactionStageCodec",
             "org.pangrova.protocol.maintenance.CompactionWorkerResources");
 
+    /** The exact same interface roots used when resolving parent-first signature dependencies. */
+    public static boolean isExplicitSpiType(String name) {
+        int nested = name.indexOf('$');
+        String topLevel = nested >= 0 ? name.substring(0, nested) : name;
+        return SPI_TYPES.contains(topLevel);
+    }
+
+    /** Existing parent-first SPI identity, also used to preserve host port capabilities. */
+    public static boolean isSpiType(String name) {
+        return isExplicitSpiType(name) || SPI_PACKAGES.stream()
+                .anyMatch(prefix -> name.startsWith(prefix.endsWith(".") ? prefix : prefix + "."));
+    }
+
     /** Packages shared by both BROAD and NARROW (engine data-plane essentials). */
     public static final Set<String> BASELINE_SHARED_PACKAGES = Set.of(
             "org.apache.arrow", "io.substrait", "org.slf4j");

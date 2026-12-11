@@ -132,8 +132,9 @@ public final class ConnectorPluginInventory implements ConnectorServiceAccess, A
 
         @Override
         public Connector create(String catalogName, Map<String, String> config, ConnectorContext context) {
+            var hostContext = ConnectorHostContext.capture(context, installation.loader());
             return installation.invoke(() -> {
-                Connector connector = delegate.create(catalogName, config, context);
+                Connector connector = delegate.create(catalogName, config, hostContext);
                 var scope = new ConnectorInvocationScope(installation.loader(), installation::releaseCatalog);
                 Connector scoped = scope.connector(connector);
                 installation.retainCatalog();
