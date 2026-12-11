@@ -150,7 +150,7 @@ final class KernelRetainedFullAllocationFixture {
                 fixture.registry(), catalog, new TenantId(tenant), runtime.access());
         var planner = exactPlanner(actualPlanner, runtime);
         var pinner = new CoordinatorSourceSnapshotPinner(fixture.registry(), Optional.of(
-                new CoordinatorSourceSnapshotPinner.OriginalFullAuthority(
+                new CoordinatorSourceSnapshotPinner.OriginalRetentionAuthority(
                         new CoordinatorRetainedReadHolds(fixture.registry(), runtime.holds()),
                         query -> runtime.anchors().current(query).orElseThrow())));
         var extensions = extensions(runtime);

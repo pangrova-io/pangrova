@@ -1,5 +1,6 @@
 package org.pangrova.materialization.usecase;
 
+import org.pangrova.materialization.api.enums.RetainedReadRole;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -106,7 +107,7 @@ final class MaterializationAttemptExecutor {
         MaterializationWriteCapability capability =
                 ports.authorizer().issueWriteCapability(attempt, generationId);
         SourceRetentionMode retention = selectRetention(attempt);
-        List<SourcePin> pins = retention == SourceRetentionMode.ORIGINAL_FULL_TARGET ? List.of()
+        List<SourcePin> pins = retention != SourceRetentionMode.ATTEMPT_SOURCE_PINS ? List.of()
                 : sourceVector.snapshots().entrySet().stream()
                     .map(entry -> SourcePin.acquired(attemptId, entry.getKey(), entry.getValue(),
                             now.plus(sourcePinTtl)))
@@ -121,11 +122,19 @@ final class MaterializationAttemptExecutor {
         ReaderId baseReader = kind.isIncremental() ? ReaderId.refreshAttempt(attemptId) : null;
         ExecutionRequest request;
         try {
-            if (retention == SourceRetentionMode.ORIGINAL_FULL_TARGET) {
+            if (retention != SourceRetentionMode.ATTEMPT_SOURCE_PINS) {
                 // V203 owns the role reservation only after the exact attempt is BUILDING.
                 // The existing V230 statement/owner fence closes pre-dispatch allocation.
                 attempt = markBuilding(attempt);
-                var acquired = ports.sourcePinning().acquireOriginalFull(attempt);
+                MaterializationRetainedReadHolds.Acquired acquired;
+                if (retention == SourceRetentionMode.ORIGINAL_INTERVAL_ROLES) {
+                    var base = resolution.base().orElseThrow();
+                    var reader = new ReaderPin(base.id(), baseReader,
+                            "materialization-attempt:" + attempt.id().value(), now.plus(sourcePinTtl), now);
+                    acquired = ports.sourcePinning().acquireOriginalInterval(attempt, base, reader);
+                } else {
+                    acquired = ports.sourcePinning().acquireOriginalFull(attempt);
+                }
                 var originalHeld = acquired.heldSources();
                 acquired.reservation().requireExecutionInput(attempt, originalHeld);
                 retained = Optional.of(acquired.reservation());
@@ -134,7 +143,7 @@ final class MaterializationAttemptExecutor {
                 acquireOrdinary(attempt, resolution, held, baseReader, now);
             }
             var plan = resolvePlan(definition, resolution, sourceVector, candidate, held,
-                    planned.partitionAlignment(), retained.flatMap(value -> value.scope().base()));
+                    planned.partitionAlignment(), retained);
             if (retention == SourceRetentionMode.ATTEMPT_SOURCE_PINS) {
                 attempt = markBuilding(attempt);
             }
@@ -191,6 +200,13 @@ final class MaterializationAttemptExecutor {
             throw MaterializationException.capabilityUnavailable(
                     "Original retained FULL requires one source without a base");
         }
+        if (retention == SourceRetentionMode.ORIGINAL_INTERVAL_ROLES && (attempt.baseGeneration().isEmpty()
+                || attempt.sourceVector().snapshots().size() != 1
+                || (attempt.refreshKind() != RefreshKind.INCREMENTAL_APPEND_ONLY
+                        && attempt.refreshKind() != RefreshKind.INCREMENTAL_PARTITION_REPLACE))) {
+            throw MaterializationException.capabilityUnavailable(
+                    "Original retained interval requires one source, its base and a proven strategy");
+        }
         return retention;
     }
 
@@ -242,7 +258,7 @@ final class MaterializationAttemptExecutor {
      */
     private RefreshPlan resolvePlan(DefinitionRevision definition, RefreshResolution resolution,
             SourceVector sourceVector, PhysicalTableRef candidate, List<PinnedSource> held,
-            PartitionAlignment alignment, Optional<MaterializationRetainedReadHolds.Base> retainedBase) {
+            PartitionAlignment alignment, Optional<MaterializationRetainedReadHolds> retained) {
         if (!resolution.kind().isIncremental()) {
             return resolution.strategy().plan(
                     new RefreshContext(definition, Optional.empty(), sourceVector, candidate));
@@ -263,8 +279,8 @@ final class MaterializationAttemptExecutor {
                         "source " + source.canonicalName()
                                 + " was materialized from an empty snapshot and has no change-set interval");
             }
-            PinnedSource fromPin = hold(held, source, from);
-            PinnedSource toPin = hold(held, source, entry.getValue());
+            PinnedSource fromPin = intervalHold(retained, RetainedReadRole.BEFORE, held, source, from);
+            PinnedSource toPin = intervalHold(retained, RetainedReadRole.TARGET, held, source, entry.getValue());
             ChangeSetPlan changeSet = planChangeSet(fromPin, toPin, mode, alignment);
             if (proof != null) {
                 throw MaterializationException.incrementalUnsupported(
@@ -278,7 +294,7 @@ final class MaterializationAttemptExecutor {
                     "incremental refresh resolved no source change set");
         }
         RefreshContext context = new RefreshContext(definition, Optional.of(base), sourceVector,
-                candidate, changeSets, Optional.of(proof), alignment, retainedBase);
+                candidate, changeSets, Optional.of(proof), alignment, retained.flatMap(value -> value.scope().base()));
         StrategyCompatibility compatibility = resolution.strategy().validate(context);
         if (!compatibility.compatible()) {
             throw MaterializationException.incrementalUnsupported(compatibility.reason());
@@ -343,6 +359,17 @@ final class MaterializationAttemptExecutor {
                             + plan.source().canonicalName());
         }
         return proof;
+    }
+
+    private static PinnedSource intervalHold(Optional<MaterializationRetainedReadHolds> retained,
+            RetainedReadRole role, List<PinnedSource> held, SourceRef source, SourceSnapshotRef expected) {
+        if (retained.isEmpty()) return hold(held, source, expected);
+        var set = retained.orElseThrow();
+        var pin = set.selection(role).expectedPin(set.scope());
+        if (!pin.source().equals(source) || !pin.snapshot().equals(expected) || !held.contains(pin)) {
+            throw MaterializationException.evidenceMismatch("Incremental refresh requires its original role hold");
+        }
+        return pin;
     }
 
     private static PinnedSource hold(List<PinnedSource> held, SourceRef source, SourceSnapshotRef expected) {

@@ -105,7 +105,7 @@ public final class MaterializationKernelFactory {
                                 coordination::requireExecutionAnchor, coordination::validateDurableExecutionToken,
                                 extensions, selected -> compiler.get().forSession(
                                         SessionContextConverter.toConnectorSession(selected)), accessControl)),
-                sourcePinning(),
+                sourcePinning(java.util.Optional.of(context)),
                 new CoordinatorMaterializationAuthorizer(context.session(), accessControl),
                 fence,
                 fence,
@@ -146,10 +146,29 @@ public final class MaterializationKernelFactory {
 
     /** Returns the shared ordinary and original retained FULL pinning strategy. */
     public org.pangrova.materialization.api.port.SourceSnapshotPinner sourcePinning() {
-        var authority = new CoordinatorSourceSnapshotPinner.OriginalFullAuthority(
+        return sourcePinning(java.util.Optional.empty());
+    }
+
+    private org.pangrova.materialization.api.port.SourceSnapshotPinner sourcePinning(
+            java.util.Optional<StatementExecutionContext> context) {
+        var authority = new CoordinatorSourceSnapshotPinner.OriginalRetentionAuthority(
                 new CoordinatorRetainedReadHolds(catalogs, retainedAuthority.holds()),
                 coordination::requireExecutionAnchor);
-        return new CoordinatorSourceSnapshotPinner(catalogs, java.util.Optional.of(authority));
+        return new CoordinatorSourceSnapshotPinner(catalogs, java.util.Optional.of(authority),
+                context.map(statement -> (attempt, base) -> {
+                    var actor = statement.session();
+                    var definition = repository.findDefinition(attempt.object(), attempt.definitionRevision())
+                            .orElseThrow();
+                    if (!actor.queryId().equals(attempt.fence().executionAnchor()) || actor.userIdentity() == null
+                            || !actor.tenantId().equals(attempt.object().tenant().value())
+                            || !actor.userIdentity().principal().equals(attempt.definer().name())
+                            || !actor.userIdentity().groups().equals(definition.definerGroups())) {
+                        throw MaterializationException.fenceRejected("Retained interval requires its original definer");
+                    }
+                    return PublishedMaterializationBaseRead.observe(base, actor, catalogs, commits,
+                            selected -> compiler.get().forSession(SessionContextConverter.toConnectorSession(selected)),
+                            accessControl);
+                }));
     }
 
     public Clock clock() {

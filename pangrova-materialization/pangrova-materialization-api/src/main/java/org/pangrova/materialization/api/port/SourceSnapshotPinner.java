@@ -1,5 +1,7 @@
 package org.pangrova.materialization.api.port;
 
+import org.pangrova.materialization.api.domain.ReaderPin;
+import org.pangrova.materialization.api.domain.Generation;
 import org.pangrova.materialization.api.enums.SourceRetentionMode;
 import org.pangrova.common.api.annotation.Experimental;
 
@@ -40,6 +42,12 @@ public interface SourceSnapshotPinner {
      */
     default MaterializationRetainedReadHolds.Acquired acquireOriginalFull(RefreshAttempt attempt) {
         throw MaterializationException.capabilityUnavailable("Original retained FULL acquisition is not qualified");
+    }
+
+    /** Acquires the complete retained interval from its original attempt and published input vector. */
+    default MaterializationRetainedReadHolds.Acquired acquireOriginalInterval(
+            RefreshAttempt attempt, Generation base, ReaderPin reader) {
+        throw MaterializationException.capabilityUnavailable("Original retained interval acquisition is not qualified");
     }
 
     /**

@@ -1,5 +1,6 @@
 package org.pangrova.persistence.materialization.api.lifecycle;
 
+import org.pangrova.materialization.api.domain.ReaderPin;
 import org.pangrova.persistence.materialization.api.enums.RetainedReadHoldOutcome;
 import org.pangrova.persistence.materialization.api.enums.RetainedReadHoldState;
 import org.pangrova.materialization.api.enums.RetainedReadRole;
@@ -27,6 +28,9 @@ public interface MaterializationRetainedReadHoldStore {
 
     /** Atomically reserves the complete original role set under the exact current attempt. */
     RetainedReadHoldOutcome reserve(MaterializationRetainedReadHolds reservation);
+
+    /** Reserves an original interval and its generation reader in the same transaction. */
+    MaterializationRetainedReadHolds reserveInterval(MaterializationRetainedReadHolds reservation, ReaderPin reader);
 
     /** Historical observation; this method never grants permission to acquire or dispatch. */
     Optional<Recorded> find(AttemptId attempt);

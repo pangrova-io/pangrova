@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.materialization;
 
+import org.pangrova.materialization.api.domain.ReaderPin;
+import org.pangrova.materialization.api.domain.Generation;
 import org.pangrova.materialization.api.enums.SourceRetentionMode;
 import org.pangrova.materialization.api.exception.MaterializationException;
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds;
@@ -25,24 +27,34 @@ import org.pangrova.materialization.api.domain.PartitionAlignment;
 import org.pangrova.materialization.api.enums.PartitionAlignmentShape;
 import java.util.Optional;
 import java.util.function.Function;
+import java.util.function.BiFunction;
 
 /** Resolves the owning connector of each source and delegates exact snapshot holds. */
 final class CoordinatorSourceSnapshotPinner implements SourceSnapshotPinner {
 
     private final CatalogRegistry catalogs;
-    private final Optional<OriginalFullAuthority> originalFull;
+    private final Optional<OriginalRetentionAuthority> originalRetention;
+
+    private final Optional<BiFunction<RefreshAttempt, Generation,
+            PublishedMaterializationBaseRead>> intervalBase;
 
     CoordinatorSourceSnapshotPinner(CatalogRegistry catalogs) {
         this(catalogs, Optional.empty());
     }
 
-    CoordinatorSourceSnapshotPinner(CatalogRegistry catalogs, Optional<OriginalFullAuthority> originalFull) {
-        this.catalogs = Objects.requireNonNull(catalogs, "catalogs");
-        this.originalFull = Objects.requireNonNull(originalFull, "originalFull");
+    CoordinatorSourceSnapshotPinner(CatalogRegistry catalogs, Optional<OriginalRetentionAuthority> originalRetention) {
+        this(catalogs, originalRetention, Optional.empty());
     }
 
-    record OriginalFullAuthority(CoordinatorRetainedReadHolds holds, Function<String, ExecutionAnchor> owner) {
-        OriginalFullAuthority {
+    CoordinatorSourceSnapshotPinner(CatalogRegistry catalogs, Optional<OriginalRetentionAuthority> originalRetention,
+            Optional<BiFunction<RefreshAttempt, Generation, PublishedMaterializationBaseRead>> base) {
+        this.intervalBase = Objects.requireNonNull(base, "base");
+        this.catalogs = Objects.requireNonNull(catalogs, "catalogs");
+        this.originalRetention = Objects.requireNonNull(originalRetention, "originalRetention");
+    }
+
+    record OriginalRetentionAuthority(CoordinatorRetainedReadHolds holds, Function<String, ExecutionAnchor> owner) {
+        OriginalRetentionAuthority {
             Objects.requireNonNull(holds, "holds");
             Objects.requireNonNull(owner, "owner");
         }
@@ -54,7 +66,16 @@ final class CoordinatorSourceSnapshotPinner implements SourceSnapshotPinner {
         boolean exact = members.entrySet().stream().anyMatch(member ->
                 provider(member.getKey()).recognizesExactReadToken(member.getValue()));
         if (!exact) return SourceRetentionMode.ATTEMPT_SOURCE_PINS;
-        if (originalFull.isEmpty() || attempt.refreshKind() != RefreshKind.FULL
+        if (originalRetention.isPresent() && intervalBase.isPresent() && members.size() == 1
+                && attempt.requesting().equals(attempt.definer()) && attempt.baseGeneration().isPresent()
+                && (attempt.refreshKind() == RefreshKind.INCREMENTAL_APPEND_ONLY
+                        || attempt.refreshKind() == RefreshKind.INCREMENTAL_PARTITION_REPLACE)) {
+            var selected = members.entrySet().iterator().next();
+            MaterializationSourceReadAdmission.requireOriginalRetainedCtas(
+                    selected.getKey(), selected.getValue(), provider(selected.getKey()));
+            return SourceRetentionMode.ORIGINAL_INTERVAL_ROLES;
+        }
+        if (originalRetention.isEmpty() || attempt.refreshKind() != RefreshKind.FULL
                 || attempt.baseGeneration().isPresent() || members.size() != 1
                 || !attempt.requesting().equals(attempt.definer())) {
             throw MaterializationException.capabilityUnavailable(
@@ -71,9 +92,21 @@ final class CoordinatorSourceSnapshotPinner implements SourceSnapshotPinner {
         if (selectRetention(attempt) != SourceRetentionMode.ORIGINAL_FULL_TARGET) {
             throw MaterializationException.capabilityUnavailable("Original retained FULL was not selected");
         }
-        var authority = originalFull.orElseThrow();
+        var authority = originalRetention.orElseThrow();
         return authority.holds().acquireOriginalFull(attempt,
                 authority.owner().apply(attempt.fence().executionAnchor()));
+    }
+
+    @Override
+    public MaterializationRetainedReadHolds.Acquired acquireOriginalInterval(
+            RefreshAttempt attempt, Generation base, ReaderPin reader) {
+        if (selectRetention(attempt) != SourceRetentionMode.ORIGINAL_INTERVAL_ROLES) {
+            throw MaterializationException.capabilityUnavailable("Original retained interval was not selected");
+        }
+        var authority = originalRetention.orElseThrow();
+        var published = intervalBase.orElseThrow().apply(attempt, base);
+        return authority.holds().acquireOriginalInterval(attempt, authority.owner().apply(
+                attempt.fence().executionAnchor()), base, published, reader);
     }
 
     @Override

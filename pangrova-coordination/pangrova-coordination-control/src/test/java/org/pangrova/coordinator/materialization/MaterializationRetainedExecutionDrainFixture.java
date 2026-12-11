@@ -139,22 +139,27 @@ final class MaterializationRetainedExecutionDrainFixture implements AutoCloseabl
         return receipt.pin();
     }
 
-    record SelectedInput(RetainedReadRole role, SourceRef source, SourceSnapshotRef snapshot, ConnectorReadSelection selected) {}
-
     java.util.Map<RetainedReadRole, PinnedSource> acquireInterval(AffectedKeyInsertReadFenceIntegrationTest.Fixture fixture,
-            AffectedKeyInsertReadFenceIntegrationTest.Reserved next, Generation published, List<SelectedInput> selected) {
+            AffectedKeyInsertReadFenceIntegrationTest.Reserved next, Generation published) {
         initialize(next, java.util.Optional.of(new Base(published.id(), published.producingAttempt())),
                 next.attempt().object().tenant().value());
         var store = new JdbcMaterializationRetainedReadHolds(db);
         var edge = new CoordinatorRetainedReadHolds(fixture.registry(), store);
-        var reservation = new MaterializationRetainedReadHolds(scope, selected.stream().map(input ->
-                edge.capture(scope, input.role(), input.source(), input.snapshot(), input.selected())).toList());
-        assertThat(edge.reserve(reservation)).isEqualTo(RetainedReadHoldOutcome.RESERVED);
+        var authority = new CoordinatorSourceSnapshotPinner.OriginalRetentionAuthority(edge, query -> next.anchor());
+        var pinner = new CoordinatorSourceSnapshotPinner(fixture.registry(), java.util.Optional.of(authority),
+                java.util.Optional.of((attempt, base) -> RetainedIncrementalReadFixture.originalBase(fixture, base)));
+        assertThat(pinner.selectRetention(next.attempt())).isEqualTo(
+                org.pangrova.materialization.api.enums.SourceRetentionMode.ORIGINAL_INTERVAL_ROLES);
+        var now = java.time.Instant.now();
+        var reader = new org.pangrova.materialization.api.domain.ReaderPin(published.id(),
+                org.pangrova.materialization.api.domain.ReaderId.refreshAttempt(next.attempt().id()),
+                "materialization-attempt:" + next.attempt().id().value(), now.plusSeconds(900), now);
+        var acquired = pinner.acquireOriginalInterval(next.attempt(), published, reader);
+        var replay = pinner.acquireOriginalInterval(next.attempt(), published, reader);
+        assertThat(replay).isEqualTo(acquired);
         var result = new java.util.EnumMap<RetainedReadRole, PinnedSource>(RetainedReadRole.class);
         for (var role : scope.roles()) {
-            var receipt = edge.acquire(scope, role);
-            assertThat(receipt.matches(scope, reservation.selection(role))).isTrue();
-            result.put(role, receipt.pin());
+            result.put(role, acquired.reservation().selection(role).expectedPin(scope));
         }
         openIssuance();
         return java.util.Map.copyOf(result);
