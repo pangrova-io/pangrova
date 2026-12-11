@@ -157,11 +157,14 @@ final class JdbcPaimonCompactionStageReservations implements PaimonCompactionAut
     }
 
     @Override public void acknowledge(PaimonStagedObject slot, ExactObjectRevision revision) {
-        transaction(c -> {
+        var acknowledged = new AtomicBoolean();
+        JdbcPaimonCommitAcknowledgement.confirm(() -> transaction(c -> {
             requireSlot(c, slot);
             JdbcPaimonStagedObjects.acknowledge(c, slot, revision);
-            return null;
-        });
+            acknowledged.set(true);
+            return Boolean.TRUE;
+        }), () -> acknowledged.get() && revision.equals(observed(slot))
+                ? Optional.of(Boolean.TRUE) : Optional.empty());
     }
 
     @Override public ExactObjectRevision observed(PaimonStagedObject slot) {

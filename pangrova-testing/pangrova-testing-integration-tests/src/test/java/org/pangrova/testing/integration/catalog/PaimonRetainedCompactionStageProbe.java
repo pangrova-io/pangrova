@@ -137,6 +137,7 @@ final class PaimonRetainedCompactionStageProbe {
             long expectedInput = 0;
             long expectedInputBytes = 0;
             long expectedOutput = 0;
+            int expectedObjectAcknowledgements = 0;
             for (var stage : staged) {
                 var settlement = stage.settlement();
                 var receipt = settlement.receipts().get(0);
@@ -144,12 +145,14 @@ final class PaimonRetainedCompactionStageProbe {
                 assertThat(recovered.receipts()).containsExactly(receipt);
                 var outputs = completed.outputs(stage.attempt(), receipt);
                 assertThat(outputs).isNotEmpty();
+                expectedObjectAcknowledgements = Math.addExact(expectedObjectAcknowledgements, outputs.size());
                 assertThat(outputs.stream().mapToLong(row -> row.receipt().revision().sizeBytes()).sum())
                         .isEqualTo(receipt.outputBytes());
                 expectedInput += settlement.page().groups().get(0).inputFiles();
                 expectedInputBytes += settlement.page().groups().get(0).inputBytes();
                 expectedOutput += receipt.outputFiles();
             }
+            if (worker == null) acknowledgement.requireStageObjectReplyLost(expectedObjectAcknowledgements);
             // This complete SDK fixture compacts every original data file. The
             // durable original membership includes aligned physical index files,
             // not just the SDK's primary data descriptors.
