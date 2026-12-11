@@ -631,8 +631,9 @@ source range and one SDK MERGE fragment. It requires a single source partition
 for mutation ordering; multiple polls of the range use one writer because
 separate writers based on the same snapshot cannot establish repeated-key
 order. Multi-partition MERGE remains unqualified. Iceberg stages CDC mutations for bounded unpartitioned or
-stable identity-partitioned v2 Parquet tables, including exact fixed-scale decimal and microsecond temporal
-images. The ordered range sink resolves visible row positions against
+stable identity-partitioned v2 Parquet tables, including exact fixed-scale decimal, microsecond temporal
+and byte images. FIXED data columns remain distinct from the unqualified FIXED partition manifests in the
+pinned SDK. The ordered range sink resolves visible row positions against
 the exact base, folds changes to earlier rows from the range, and returns one
 typed fragment. The Coordinator atomically publishes the position deletes and
 after-images under the existing catalog CAS and source-fingerprint fences.

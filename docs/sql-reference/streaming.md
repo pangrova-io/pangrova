@@ -58,7 +58,8 @@ snapshot cannot establish the order of repeated changes to the same key.
 Multi-partition MERGE is not qualified for publication. INSERT-only streams
 retain independent bounded append ranges. Iceberg mutations require a format v2 table that is
 unpartitioned or has one stable identity partition specification, whole Parquet files, Parquet position
-deletes, and boolean, integer, bigint, string, exact fixed-scale decimal, DATE, TIME or TIMESTAMP columns.
+deletes, and boolean, integer, bigint, string, exact fixed-scale decimal, DATE, TIME, TIMESTAMP,
+VARBINARY or non-partition FIXED columns.
 An update may change
 identity partition values; the delete uses the exact source file's partition and
 the after-image is written to its new partition. Transformed and evolved
@@ -74,6 +75,9 @@ SDK file pruning and before-image comparison use that same exact decimal domain.
 Temporal images preserve their declared units; Iceberg v2 TIME and TIMESTAMP require exact
 microsecond precision. A timestamp without time zone keeps its wall time, while a zoned
 timestamp is represented by the UTC instant. The SDK partition and before-image domains agree.
+Binary images keep their exact declared byte content (including empty, NUL and non-UTF-8 bytes),
+and FIXED data columns require the SDK-declared byte length. The official Iceberg 1.12 FIXED
+partition manifest limitation remains; a VARBINARY identity partition is supported.
 Use a single source partition to preserve that event order.
 The connector rejects a mutation scan above 1,024 files, 100,000 records, or
 64 MiB of file data. The ordered CDC range has a 16 MiB payload limit and at most 10,000 offsets.

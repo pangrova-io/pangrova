@@ -29,6 +29,7 @@ import org.pangrova.types.value.TypedRow;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -49,7 +50,7 @@ import java.util.function.Consumer;
 public final class IcebergCdcPageSink implements ConnectorCdcPageSink {
     private static final Set<TypeID> TYPES = Set.of(
             TypeID.BOOLEAN, TypeID.INTEGER, TypeID.LONG, TypeID.STRING, TypeID.DECIMAL,
-            TypeID.DATE, TypeID.TIME, TypeID.TIMESTAMP);
+            TypeID.DATE, TypeID.TIME, TypeID.TIMESTAMP, TypeID.BINARY, TypeID.FIXED);
     private static final long MAX_SCAN_BYTES = 64L * 1024 * 1024;
     private static final long MAX_SCAN_ROWS = 100_000;
     private static final int MAX_SCAN_FILES = 1_024;
@@ -77,7 +78,8 @@ public final class IcebergCdcPageSink implements ConnectorCdcPageSink {
                 || table.schema().columns().stream().anyMatch(field -> !TYPES.contains(field.type().typeId()))) {
             throw new UnsupportedOperationException(
                     "Iceberg CDC mutations require unpartitioned or stable identity-partitioned v2 tables "
-                            + "with boolean, integer, bigint, string, exact decimal or microsecond temporal columns");
+                            + "with boolean, integer, bigint, string, exact decimal, microsecond temporal "
+                            + "or byte columns");
         }
         if (!handle.schemaJson().equals(SchemaParser.toJson(table.schema()))
                 || !handle.partitionSpecJson().equals(org.apache.iceberg.PartitionSpecParser.toJson(table.spec()))) {
@@ -136,6 +138,7 @@ public final class IcebergCdcPageSink implements ConnectorCdcPageSink {
             case DATE -> dateImage(field, raw);
             case TIME -> timeImage(field, raw);
             case TIMESTAMP -> timestampImage(field, raw);
+            case BINARY, FIXED -> binaryImage(field, raw);
             default -> throw new IllegalStateException("Unsupported Iceberg CDC column: " + field.name());
         };
     }
@@ -183,6 +186,26 @@ public final class IcebergCdcPageSink implements ConnectorCdcPageSink {
             return DateTimeUtil.microsFromTimestamp(time);
         }
         return invalidValue(field.name());
+    }
+
+    // SDK generic records represent BINARY as ByteBuffer and FIXED as byte[];
+    // SDK predicate literals use ByteBuffer for both. Never compare array identity or borrow a reader's buffer.
+    private static Object binaryImage(NestedField field, Object raw) {
+        ByteBuffer view;
+        if (raw instanceof byte[] bytes) {
+            view = ByteBuffer.wrap(bytes);
+        } else if (raw instanceof ByteBuffer bytes) {
+            view = bytes.duplicate();
+        } else {
+            return invalidValue(field.name());
+        }
+        if (field.type().typeId() == TypeID.FIXED
+                && view.remaining() != ((org.apache.iceberg.types.Types.FixedType) field.type()).length()) {
+            return invalidValue(field.name());
+        }
+        byte[] owned = new byte[view.remaining()];
+        view.get(owned);
+        return ByteBuffer.wrap(owned).asReadOnlyBuffer();
     }
 
     private static Object invalidValue(String column) {

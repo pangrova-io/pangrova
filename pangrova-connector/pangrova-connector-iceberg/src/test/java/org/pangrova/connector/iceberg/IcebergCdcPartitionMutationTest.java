@@ -142,6 +142,10 @@ class IcebergCdcPartitionMutationTest {
             fixture.exactTemporalImagesKeepWallTimeAndInstantIdentity(false);
             fixture.coordinatorCatalog.dropTable(IDENTIFIER, true);
             fixture.exactTemporalImagesKeepWallTimeAndInstantIdentity(true);
+            fixture.coordinatorCatalog.dropTable(IDENTIFIER, true);
+            fixture.exactBinaryImagesPreserveByteContentAndReplay(false);
+            fixture.coordinatorCatalog.dropTable(IDENTIFIER, true);
+            fixture.exactBinaryImagesPreserveByteContentAndReplay(true);
         } finally {
             fixture.closeCatalogs();
         }
@@ -617,6 +621,86 @@ class IcebergCdcPartitionMutationTest {
         TypedRow typed() {
             return TypedRow.builder().putLong("id", id).putRaw("day", day).putRaw("clock", clock)
                     .putRaw("wall", wall).putRaw("event", instant).build();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void exactBinaryImagesPreserveByteContentAndReplay(boolean partitioned) throws IOException {
+        var schema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()),
+                Types.NestedField.optional(2, "payload", Types.BinaryType.get()),
+                Types.NestedField.optional(3, "digest", Types.FixedType.ofLength(3)));
+        var spec = partitioned ? PartitionSpec.builderFor(schema).identity("payload").build()
+                : PartitionSpec.unpartitioned();
+        var table = coordinatorCatalog.createTable(IDENTIFIER, schema, spec, Map.of("format-version", "2"));
+        var original = new BinaryRow(1, "00ff80", "010002");
+        var removed = new BinaryRow(2, "", "ffffff");
+        var retained = new BinaryRow(3, null, null);
+        var initial = List.of(original, removed, retained);
+        var insert = metadata.beginInsert(SESSION, metadata.getTableHandle(SESSION, NAME));
+        byte[] inserted;
+        try (var sink = worker.getPageSinkProvider().createPageSink(TX, SESSION, insert)) {
+            sink.appendPage(new Page(List.of("id", "payload", "digest"), initial.stream().map(BinaryRow::typed).toList()));
+            inserted = sink.finishWithMetadata();
+        }
+        metadata.finishDistributedWrite(SESSION, insert, List.of(inserted));
+        table.refresh();
+        long base = table.currentSnapshot().snapshotId();
+        assertThat(readBinary(table, base)).containsExactlyInAnyOrderElementsOf(initial);
+        var updated = new BinaryRow(1, "00ff8100", "010003");
+        var added = new BinaryRow(4, "c3a900", "000000");
+        var output = roundTrip(beginMerge());
+        byte[] fragment;
+        try (var sink = worker.getPageSinkProvider().createCdcPageSink(TX, SESSION, output)) {
+            sink.appendRow(original.typed(), CdcRowKind.UPDATE_BEFORE);
+            sink.appendRow(updated.typed(), CdcRowKind.UPDATE_AFTER);
+            sink.appendRow(removed.typed(), CdcRowKind.DELETE);
+            sink.appendRow(added.typed(), CdcRowKind.INSERT);
+            fragment = sink.finishWithMetadata();
+        }
+        var staged = IcebergFragmentParser.collectAllFragments(table, output, List.of(fragment));
+        assertDeleteFilePartitions(table, base, staged.deleteFiles(), 2);
+        var receipt = context(output, List.of(fragment), "binary-images", 0, 3);
+        metadata.finishDistributedWrite(SESSION, output, List.of(fragment), receipt);
+        table.refresh();
+        long published = table.currentSnapshot().snapshotId();
+        assertThat(table.currentSnapshot().parentId()).isEqualTo(base);
+        assertThat(readBinary(table, published)).containsExactlyInAnyOrder(updated, retained, added);
+        assertThat(readBinary(table, base)).containsExactlyInAnyOrderElementsOf(initial);
+        new IcebergMetadata(coordinatorCatalog, CATALOG).finishDistributedWrite(
+                SESSION, roundTrip(output), List.of(fragment), receipt);
+        table.refresh();
+        assertThat(table.currentSnapshot().snapshotId()).isEqualTo(published);
+        assertThat(readBinary(table, published)).containsExactlyInAnyOrder(updated, retained, added);
+    }
+
+    private static List<BinaryRow> readBinary(Table table, long snapshot) throws IOException {
+        var result = new ArrayList<BinaryRow>();
+        try (var records = IcebergGenerics.read(table).useSnapshot(snapshot).build()) {
+            for (var row : records) {
+                result.add(new BinaryRow(((Number) row.getField("id")).longValue(),
+                        hex(row.getField("payload")), hex(row.getField("digest"))));
+            }
+        }
+        return result;
+    }
+
+    private static String hex(Object raw) {
+        if (raw == null) return null;
+        if (raw instanceof byte[] bytes) return java.util.HexFormat.of().formatHex(bytes);
+        var view = ((java.nio.ByteBuffer) raw).duplicate();
+        byte[] bytes = new byte[view.remaining()];
+        view.get(bytes);
+        return java.util.HexFormat.of().formatHex(bytes);
+    }
+
+    private record BinaryRow(long id, String payloadHex, String digestHex) {
+        TypedRow typed() {
+            return TypedRow.builder().putLong("id", id).putRaw("payload", bytes(payloadHex))
+                    .putRaw("digest", bytes(digestHex)).build();
+        }
+        private static byte[] bytes(String hex) {
+            return hex == null ? null : java.util.HexFormat.of().parseHex(hex);
         }
     }
 
