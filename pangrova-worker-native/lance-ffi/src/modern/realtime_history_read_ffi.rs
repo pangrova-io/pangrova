@@ -214,6 +214,7 @@ pub(crate) unsafe extern "C" fn lance_ffi_realtime_history_observe(
         let request = LanceRealtimeHistoryObserveRequest::decode(bytes)
             .map_err(|_| "Malformed retained history observation")?;
         if request.encode_to_vec().as_slice() != bytes || request.deadline_epoch_ms != task.deadline
+            || request.retention_until_epoch_ms < task.deadline
             || request.metadata_bytes != task.metadata_bytes
             || request.native_memory_bytes != task.decoded_bytes as u64 {
             return Err("Retained history observation differs from its original task bounds".into());
@@ -303,8 +304,9 @@ pub(crate) unsafe extern "C" fn lance_ffi_selected_realtime_history_open(
         let bytes = unsafe { std::slice::from_raw_parts(bytes, len) };
         let request = LanceRealtimeHistoryReadSelection::decode(bytes)
             .map_err(|_| "Malformed original retained history selection")?;
-        if request.encode_to_vec().as_slice() != bytes {
-            return Err("Retained history selection bytes are not canonical".into());
+        if request.encode_to_vec().as_slice() != bytes
+            || request.immutable_retention_until_epoch_ms < task.deadline {
+            return Err("Retained history selection lacks canonical original retention evidence".into());
         }
         require_projection(&request.physical_projection)?;
         let stage = request.stage.as_ref().ok_or("Missing original stage selection")?;

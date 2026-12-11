@@ -2450,6 +2450,7 @@ file {
     field { name: "members" number: 3 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceRealtimeHistoryPhysicalMember" json_name: "members" }
     field { name: "physical_cohort_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "physicalCohortSha256" }
     field { name: "physical_projection" number: 5 label: LABEL_REPEATED type: TYPE_STRING json_name: "physicalProjection" }
+    field { name: "immutable_retention_until_epoch_ms" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "immutableRetentionUntilEpochMs" }
   }
   message_type {
     name: "PhysicalFileScanDetail"
@@ -3972,6 +3973,7 @@ file {
     field { name: "physical_read_bytes" number: 11 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "physicalReadBytes" }
     field { name: "native_memory_bytes" number: 12 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "nativeMemoryBytes" }
     field { name: "observed_members" number: 13 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceRealtimeHistoryPhysicalMember" json_name: "observedMembers" }
+    field { name: "retention_until_epoch_ms" number: 14 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "retentionUntilEpochMs" }
   }
   message_type {
     name: "LanceRealtimeHistoryRequirement"
@@ -3990,6 +3992,7 @@ file {
     field { name: "members" number: 4 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceRealtimeHistoryPhysicalMember" json_name: "members" }
     field { name: "physical_cohort_sha256" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "physicalCohortSha256" }
     field { name: "requested_physical_read_bytes" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "requestedPhysicalReadBytes" }
+    field { name: "immutable_retention_until_epoch_ms" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "immutableRetentionUntilEpochMs" }
   }
   options { java_package: "org.pangrova.protocol.v2" java_multiple_files: true }
   syntax: "proto3"

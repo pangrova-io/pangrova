@@ -70,6 +70,7 @@ pb::LanceRealtimeHistoryObserveRequest request(const pb::RuntimeCommand& command
       !value.execution_id().empty() && value.control_epoch() > 0 &&
       !value.target_worker_id().empty() && !value.target_worker().admission_domain_id().empty() &&
       !value.target_worker().incarnation_id().empty() && value.deadline_epoch_ms() > nowMillis() &&
+      value.retention_until_epoch_ms() >= value.deadline_epoch_ms() &&
       value.metadata_bytes() > 0 && value.metadata_bytes() <= kMetadataBytes &&
       value.native_memory_bytes() > 0 && value.native_memory_bytes() <= kDecodedBytes &&
       value.physical_read_bytes() > 0 && value.physical_read_bytes() <= kReadBytes &&
@@ -162,7 +163,7 @@ pb::RuntimeCommandResponse NativeRealtimeHistoryControl::observe(const pb::Runti
       }
       const auto bytes = output.bytes();
       require(result.ParseFromString(bytes) && known(result) && result.request_sha256() == digest(wire) &&
-          result.requested_physical_read_bytes() == 0);
+          result.requested_physical_read_bytes() == 0 && result.immutable_retention_until_epoch_ms() == 0);
       if (result.complete()) {
         require(result.requirements_size() == 0 && result.has_physical_cohort_sha256() &&
             result.members_size() == original.observed_members_size() && result.members_size() > 0);

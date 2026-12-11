@@ -194,7 +194,7 @@ public interface RealtimeEventHistoryAuthority {
         default Optional<FrozenStage> observeRetainedRealtimeEventStage(ConnectorSession session,
                 Selection selection, String afterStageSha256, List<String> physicalProjection,
                 NativeDatasetReadReceiptPort.ReadPlanningLimits limits, HistoryReadGrant grant,
-                HistoryReadTarget target) {
+                HistoryReadTarget target, long retentionUntilEpochMs) {
             throw new UnsupportedOperationException("No qualified original retained event data planner");
         }
     }

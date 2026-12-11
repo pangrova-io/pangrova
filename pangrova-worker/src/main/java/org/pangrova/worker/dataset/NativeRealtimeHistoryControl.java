@@ -34,6 +34,7 @@ import org.pangrova.worker.memory.AllocationListener;
 import org.pangrova.worker.task.TaskManager;
 
 import java.io.IOException;
+import java.time.Instant;
 import java.util.HexFormat;
 import java.util.Objects;
 import java.util.Optional;
@@ -64,6 +65,7 @@ public final class NativeRealtimeHistoryControl implements AutoCloseable {
             }
         }
 
+        /** Requires the exact independently accepted registered Native inventory. */
         public void requireInventory(String advertised) {
             var inventory = org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec.decode(advertised);
             if (!Sha256Digests.matchesSha256(inventory.toByteArray(), nativeInventorySha256)) {
@@ -151,7 +153,7 @@ public final class NativeRealtimeHistoryControl implements AutoCloseable {
             state.charge(result.getRequestedPhysicalReadBytes());
             requireCurrent(original);
             if (result.getComplete()) {
-                return complete(original, result, state);
+                return complete(original, request, result, state, lease, location, accessor);
             }
             for (var need : result.getRequirementsList()) {
                 var member = observeMember(original, source, need, lease, location, accessor, state);
@@ -179,11 +181,24 @@ public final class NativeRealtimeHistoryControl implements AutoCloseable {
         return response;
     }
 
-    private static byte[] complete(LanceRealtimeHistoryObserveRequest original,
-            LanceRealtimeHistoryObserveResult result, ReadState state) {
+    private byte[] complete(LanceRealtimeHistoryObserveRequest original, LanceRealtimeHistoryObserveRequest step,
+            LanceRealtimeHistoryObserveResult result, ReadState state, CatalogControlLease lease,
+            ObjectLocation location, ObjectStoreAccessor accessor) {
+        var through = Instant.ofEpochMilli(original.getRetentionUntilEpochMs());
+        Instant minimum = Instant.MAX;
+        for (var receipt : NativeRealtimeHistoryReadCodec.completedOriginalObjects(step, result)) {
+            requireCurrent(original);
+            lease.requireDatasetLocation(receipt.uri());
+            var retained = accessor.requireImmutableRetentionThrough(location, receipt.revision(), through);
+            if (retained.isBefore(through)) {
+                throw new IllegalStateException("Original history version does not cover its fixed retention");
+            }
+            if (retained.isBefore(minimum)) minimum = retained;
+        }
+        requireCurrent(original);
         var completed = result.toBuilder().setRequestSha256(ProtocolChecksums.sha256(original.toByteArray())
                 .getDigest()).setRequestedPhysicalReadBytes(original.getPhysicalReadBytes() - state.remaining)
-                .build();
+                .setImmutableRetentionUntilEpochMs(minimum.toEpochMilli()).build();
         return RuntimeCommandResponse.newBuilder().setSuccess(true).setPayload(Any.pack(completed))
                 .build().toByteArray();
     }

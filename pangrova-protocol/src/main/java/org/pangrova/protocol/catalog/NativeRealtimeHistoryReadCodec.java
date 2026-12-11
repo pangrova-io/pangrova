@@ -238,7 +238,9 @@ public final class NativeRealtimeHistoryReadCodec {
     }
 
     private static void requireObservationBudget(LanceRealtimeHistoryObserveRequest request, boolean workerLocal) {
-        if (request.getDeadlineEpochMs() <= 0 || request.getMetadataBytes() <= 0
+        if (request.getDeadlineEpochMs() <= 0
+                || request.getRetentionUntilEpochMs() < request.getDeadlineEpochMs()
+                || request.getMetadataBytes() <= 0
                 || request.getMetadataBytes() > MAX_METADATA_BYTES || request.getNativeMemoryBytes() <= 0
                 || request.getNativeMemoryBytes() > MAX_DECODED_BYTES
                 || request.getPhysicalReadBytes() <= 0 || request.getPhysicalReadBytes() > MAX_READ_BYTES
@@ -252,6 +254,7 @@ public final class NativeRealtimeHistoryReadCodec {
             LanceRealtimeHistoryObserveResult result) {
         var source = requireObservation(request, true);
         if (!result.getUnknownFields().asMap().isEmpty()
+                || result.getImmutableRetentionUntilEpochMs() != 0
                 || !result.getRequestSha256().equals(ProtocolChecksums.sha256(request.toByteArray()).getDigest())
                 || result.getRequestedPhysicalReadBytes() <= 0
                 || result.getRequestedPhysicalReadBytes() > request.getPhysicalReadBytes()) {
@@ -304,11 +307,35 @@ public final class NativeRealtimeHistoryReadCodec {
         }
     }
 
+    /** The complete Native roster is the sole set of exact versions for the independent provider proof. */
+    public static List<CatalogObjectMembership.ExactReceipt> completedOriginalObjects(
+            LanceRealtimeHistoryObserveRequest step, LanceRealtimeHistoryObserveResult complete) {
+        requireNativeResult(step, complete);
+        if (!complete.getComplete()) {
+            throw new IllegalArgumentException("Retained history has not completed its original physical roster");
+        }
+        var source = requireObservation(step, true);
+        var selected = new ArrayList<CatalogObjectMembership.ExactReceipt>();
+        selected.add(requireManifest(source, step.getManifest()));
+        selected.add(decode(source, step.getStage().getStagedFragment()));
+        selected.addAll(members(source, step.getStage(), complete.getMembersList()));
+        return List.copyOf(selected);
+    }
+
+    /** Existing manifest proof is not a grant; require the original Dataset or task horizon independently. */
+    public static void requireImmutableRetention(LanceRealtimeHistoryReadSelection selection, long horizonEpochMs) {
+        if (horizonEpochMs <= 0 || selection.getImmutableRetentionUntilEpochMs() < horizonEpochMs) {
+            throw new IllegalArgumentException("Retained event history lacks fixed exact-version retention evidence");
+        }
+    }
+
     /** Only the completed independent observation may be frozen by the existing Dataset manifest owner. */
     public static LanceRealtimeHistoryReadSelection freeze(LanceRealtimeHistoryObserveRequest original,
             LanceRealtimeHistoryObserveResult complete, List<String> physicalProjection) {
         requireObservation(original, false);
-        if (!complete.getComplete() || complete.getRequirementsCount() != 0
+        if (!complete.getComplete() || !complete.getUnknownFields().asMap().isEmpty()
+                || complete.getRequirementsCount() != 0
+                || complete.getImmutableRetentionUntilEpochMs() < original.getRetentionUntilEpochMs()
                 || !complete.getRequestSha256().equals(ProtocolChecksums.sha256(original.toByteArray()).getDigest())
                 || complete.getRequestedPhysicalReadBytes() <= 0
                 || complete.getRequestedPhysicalReadBytes() > original.getPhysicalReadBytes()) {
@@ -318,8 +345,10 @@ public final class NativeRealtimeHistoryReadCodec {
         var selected = LanceRealtimeHistoryReadSelection.newBuilder().setStage(original.getStage())
                 .setManifest(original.getManifest()).addAllMembers(complete.getMembersList())
                 .setPhysicalCohortSha256(complete.getPhysicalCohortSha256())
-                .addAllPhysicalProjection(physicalProjection).build();
+                .addAllPhysicalProjection(physicalProjection)
+                .setImmutableRetentionUntilEpochMs(complete.getImmutableRetentionUntilEpochMs()).build();
         requireSelection(selected, original.getStage().getAcceptedBase().getCatalog());
+        requireImmutableRetention(selected, original.getRetentionUntilEpochMs());
         return selected;
     }
 

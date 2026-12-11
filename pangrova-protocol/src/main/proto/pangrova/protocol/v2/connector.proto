@@ -367,6 +367,8 @@ message LanceRealtimeHistoryReadSelection {
   repeated LanceRealtimeHistoryPhysicalMember members = 3;
   Checksum physical_cohort_sha256 = 4;
   repeated string physical_projection = 5;
+  // Minimum independently observed fixed retention across every exact physical member.
+  uint64 immutable_retention_until_epoch_ms = 6;
 }
 
 message PhysicalFileScanDetail {

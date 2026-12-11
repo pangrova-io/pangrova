@@ -58,6 +58,7 @@ public final class NativeRealtimeHistoryReadTaskQualification {
         var split = original.getSplits(0);
         var history = split.getFileDetail().getLanceRealtimeHistory();
         var selected = NativeRealtimeHistoryReadCodec.requireSelection(history, split.getCatalog());
+        NativeRealtimeHistoryReadCodec.requireImmutableRetention(history, original.getDeadlineEpochMs());
         var accepted = history.getStage().getAcceptedBase();
         requireOriginalPlan(original, split, history);
         requireGrant(original, selected);

@@ -31,6 +31,7 @@ final class DatasetRealtimeHistoryManifest {
         var verifier = new DatasetPhysicalManifest.MemberVerifier(version, history.selector().exactScopeSha256(),
                 history.selector(), held);
         var projection = physicalProjection(history);
+        long horizon = version.definition().retentionUntil().toEpochMilli();
         var store = lifecycle.physicalManifests();
         read.validateOwner().accept(held);
         var manifest = DatasetStoredManifest.openOrSeal(lease.manifestSha256(), history.selector().exactScopeSha256(),
@@ -45,7 +46,7 @@ final class DatasetRealtimeHistoryManifest {
                         }
                         var limits = limits(lease);
                         var found = planner.observeRetainedRealtimeEventStage(history.connector(), history.selection(),
-                                after, projection, limits, grant, target);
+                                after, projection, limits, grant, target, horizon);
                         if (found.isEmpty()) break;
                         var stage = found.orElseThrow();
                         if (stage.original().stageSha256().compareTo(after) <= 0
@@ -53,6 +54,7 @@ final class DatasetRealtimeHistoryManifest {
                             throw new IllegalStateException(
                                     "Retained history stage traversal exceeds its original bound");
                         }
+                        NativeRealtimeHistoryReadCodec.requireImmutableRetention(stage.selection(), horizon);
                         var split = NativeRealtimeHistoryReadCodec.split(held.source().id(), stage.selection(),
                                 history.catalog());
                         visitor.accept(verifier.enroll(split));
@@ -60,7 +62,7 @@ final class DatasetRealtimeHistoryManifest {
                         after = stage.nextStageSha256();
                     }
                     if (count == 0) throw new IllegalStateException("Original retained history has no committed stage");
-                }, member -> decode(verifier, member));
+                }, member -> decode(verifier, member, horizon));
         read.validateOwner().accept(held);
         return new Stored(manifest, projection);
     }
@@ -73,9 +75,10 @@ final class DatasetRealtimeHistoryManifest {
         var verifier = new DatasetPhysicalManifest.MemberVerifier(read.version(), sourceScope,
                 history.selector(), hold);
         read.validateOwner().accept(hold);
+        long horizon = read.version().definition().retentionUntil().toEpochMilli();
         var manifest = DatasetStoredManifest.reopen(read.version().readManifestSha256().orElseThrow(), sourceScope,
                 lifecycle.physicalManifests(), read.version().definition().key(), read.intent(), clock,
-                member -> decode(verifier, member));
+                member -> decode(verifier, member, horizon));
         read.validateOwner().accept(hold);
         return new Stored(manifest, physicalProjection(history));
     }
@@ -91,11 +94,13 @@ final class DatasetRealtimeHistoryManifest {
     }
 
     private static DatasetStoredManifest.Decoded<DataSplit> decode(DatasetPhysicalManifest.MemberVerifier verifier,
-            DatasetPhysicalManifest.Member member) {
+            DatasetPhysicalManifest.Member member, long horizon) {
         var verified = verifier.verify(member);
         if (!(verified.locator() instanceof DatasetPhysicalLocator.RealtimeHistoryStage stage)) {
             throw new IllegalStateException("Stored member is not an original retained event stage");
         }
+        NativeRealtimeHistoryReadCodec.requireImmutableRetention(
+                verified.descriptor().getFileDetail().getLanceRealtimeHistory(), horizon);
         return new DatasetStoredManifest.Decoded<>(verified.descriptor(), stage.retainedBytes(member.split()));
     }
 

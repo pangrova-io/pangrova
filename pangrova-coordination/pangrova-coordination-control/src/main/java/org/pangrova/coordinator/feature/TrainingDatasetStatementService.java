@@ -1329,6 +1329,9 @@ public final class TrainingDatasetStatementService {
         if (!member.equals(original) || !verifier.verify(member).descriptor().equals(task.getSplits(0))) {
             throw invalid("Original history task differs from its retained immutable physical member");
         }
+        org.pangrova.protocol.catalog.NativeRealtimeHistoryReadCodec.requireImmutableRetention(
+                task.getSplits(0).getFileDetail().getLanceRealtimeHistory(),
+                version.definition().retentionUntil().toEpochMilli());
         retention.validate(version, members.get(0));
         return header.planSha256();
     }

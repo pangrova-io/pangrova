@@ -586,7 +586,9 @@ public final class TrainingDatasetReadService {
         return discoverRetainedMetadata(key, manifestSha256, caller, "DATASET RETAINED HISTORY SUCCESSOR", session -> {
             var history = statements.retainedHistoryRead(key, session, manifestSha256);
             var plan = DatasetRealtimeHistoryManifest.reopen(history, lifecycle, clock);
+            plan.manifest().requireCheckpoint(confirmedStage);
             var next = plan.manifest().resume(confirmedStage);
+            next.ifPresent(plan.manifest()::requireCheckpoint);
             return new PhysicalMember(manifestSha256, plan.manifest().sha256(),
                     next.map(DatasetPhysicalSplitPlan.Checkpoint::token).orElse(null), next.isEmpty());
         });

@@ -151,7 +151,8 @@ public sealed interface DatasetPhysicalLocator {
             }
             return new RealtimeHistoryStage(commit, hex.formatHex(stage.getStageSha256().toByteArray()),
                     NativeRealtimeHistoryReadCodec.selectionSha256(
-                            selection.toBuilder().clearPhysicalProjection().build()));
+                            selection.toBuilder().clearPhysicalProjection()
+                                    .clearImmutableRetentionUntilEpochMs().build()));
         };
     }
 

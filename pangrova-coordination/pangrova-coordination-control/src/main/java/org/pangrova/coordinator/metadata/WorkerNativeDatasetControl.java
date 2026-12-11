@@ -1376,7 +1376,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             ConnectorSession session, RealtimeEventHistoryAuthority.Selection selection, String afterStageSha256,
             List<String> physicalProjection, ReadPlanningLimits limits,
             RealtimeEventHistoryAuthority.HistoryReadGrant grant,
-            RealtimeEventHistoryAuthority.HistoryReadTarget target) {
+            RealtimeEventHistoryAuthority.HistoryReadTarget target, long retentionUntilEpochMs) {
         NativeDatasetReadPlanCodec.requireProjection(physicalProjection);
         if (limits.metadataBytes() > NativeRealtimeHistoryReadCodec.MAX_METADATA_BYTES) {
             throw new IllegalArgumentException("Original retained event metadata allocation exceeds its read grant");
@@ -1403,7 +1403,8 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                     .setTargetWorker(worker.workerExecutionIdentity().toProto())
                     .setDeadlineEpochMs(bounded.deadlineEpochMs())
                     .setMetadataBytes(bounded.metadataBytes()).setPhysicalReadBytes(grant.physicalReadBytes())
-                    .setNativeMemoryBytes(grant.nativeMemoryBytes()).build();
+                    .setNativeMemoryBytes(grant.nativeMemoryBytes())
+                    .setRetentionUntilEpochMs(retentionUntilEpochMs).build();
             NativeRealtimeHistoryReadCodec.requireObservation(request, false);
             requireOwner(context.fencer(), context.anchor(), query.queryId());
             var response = client.call(workerEndpoint(worker), command(

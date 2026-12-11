@@ -76,6 +76,8 @@ message LanceRealtimeHistoryObserveRequest {
   uint64 physical_read_bytes = 11;
   uint64 native_memory_bytes = 12;
   repeated LanceRealtimeHistoryPhysicalMember observed_members = 13;
+  // Original Dataset definition's immutable retention deadline, not the live task deadline.
+  uint64 retention_until_epoch_ms = 14;
 }
 
 // Derived solely from an exact official parent/shard/generation metadata
@@ -99,4 +101,7 @@ message LanceRealtimeHistoryObserveResult {
   // Actual joined host requested read bytes, accumulated by the existing owner.
   // No successful request may report more than its remaining admitted grant.
   uint64 requested_physical_read_bytes = 6;
+  // Only the registered read-only Worker host confirms all exact provider versions.
+  // Native planning steps must leave this field empty.
+  uint64 immutable_retention_until_epoch_ms = 7;
 }
