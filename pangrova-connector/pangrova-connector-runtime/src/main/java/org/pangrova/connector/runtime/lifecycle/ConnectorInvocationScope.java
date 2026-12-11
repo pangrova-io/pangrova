@@ -197,22 +197,15 @@ final class ConnectorInvocationScope {
     }
 
     private <T> T invokeDeferred(Supplier<T> call) {
-        lifetime.enter();
-        try {
-            return ConnectorServiceLease.withContext(loader, call);
-        } finally {
-            lifetime.exit();
-        }
+        return invokeInScope(loader, call);
     }
 
-    private static void inCallerContext(ClassLoader caller, Runnable call) {
-        Thread thread = Thread.currentThread();
-        ClassLoader previous = thread.getContextClassLoader();
-        thread.setContextClassLoader(caller);
+    private <T> T invokeInScope(ClassLoader context, Supplier<T> call) {
+        lifetime.enter();
         try {
-            call.run();
+            return ConnectorServiceLease.withContext(context, call);
         } finally {
-            thread.setContextClassLoader(previous);
+            lifetime.exit();
         }
     }
 
@@ -220,16 +213,16 @@ final class ConnectorInvocationScope {
             ConnectorTableHandle selector, Consumer<Optional<TableIdentity>> check) {
         ClassLoader caller = Thread.currentThread().getContextClassLoader();
         Consumer<Optional<TableIdentity>> scopedCheck = check == null ? null : identity ->
-                invokeHostCallback(caller, () -> check.accept(identity));
+                invokeCallback(caller, () -> check.accept(identity));
         return invokeDeferred(() -> discovery.binder().bind(session, selector, scopedCheck));
     }
 
     private CommitListener commitListener(CommitListener listener, ClassLoader caller) {
-        return event -> invokeHostCallback(caller, () -> listener.onCommit(event));
+        return event -> invokeCallback(caller, () -> listener.onCommit(event));
     }
 
     private <T> Consumer<T> hostVisitor(Consumer<T> visitor, ClassLoader caller) {
-        return page -> invokeHostCallback(caller, () -> visitor.accept(page));
+        return page -> invokeCallback(caller, () -> visitor.accept(page));
     }
 
     private Object scopedArgument(Method method, Object value, ClassLoader caller) {
@@ -237,8 +230,13 @@ final class ConnectorInvocationScope {
         if (delegate instanceof CommitListener listener && method.getName().equals("registerCommitListener")) {
             return commitListener(listener, caller);
         }
-        if (delegate instanceof Runnable checkpoint && usesPlanningCheckpoint(method)) {
-            return (Runnable) () -> invokeHostCallback(caller, checkpoint);
+        if (delegate instanceof Runnable checkpoint && usesScopedCheckpoint(method)) {
+            return (Runnable) () -> invokeCallback(caller, checkpoint);
+        }
+        if (delegate instanceof ClusteringMaintenance.StageDispatcher dispatcher
+                && method.getDeclaringClass() == ClusteringMaintenance.class
+                && method.getName().equals("rewrite")) {
+            return hostClusteringDispatcher(dispatcher, caller);
         }
         if (delegate instanceof Consumer<?> visitor
                 && method.getDeclaringClass() == CompactionMaintenance.PlanPageSource.class
@@ -248,10 +246,16 @@ final class ConnectorInvocationScope {
         return delegate;
     }
 
-    private static boolean usesPlanningCheckpoint(Method method) {
+    private static boolean usesScopedCheckpoint(Method method) {
         Class<?> owner = method.getDeclaringClass();
         if (owner == CompactionMaintenance.PlanPageCursor.class) {
             return method.getName().equals("next");
+        }
+        if (owner == ClusteringMaintenance.class) {
+            return switch (method.getName()) {
+                case "setOrder", "stage", "rewrite", "reconcile" -> true;
+                default -> false;
+            };
         }
         if (owner != CompactionMaintenance.class) return false;
         return switch (method.getName()) {
@@ -260,13 +264,19 @@ final class ConnectorInvocationScope {
         };
     }
 
-    private void invokeHostCallback(ClassLoader caller, Runnable call) {
-        lifetime.enter();
-        try {
-            inCallerContext(caller, call);
-        } finally {
-            lifetime.exit();
-        }
+    private ClusteringMaintenance.StageDispatcher hostClusteringDispatcher(
+            ClusteringMaintenance.StageDispatcher dispatcher, ClassLoader caller) {
+        // The host stages through its Worker transport, while the nested checkpoint
+        // originates in the format and must reenter the format's context.
+        return (revision, checkpoint) -> invokeInScope(caller, () -> dispatcher.stage(revision,
+                checkpoint == null ? null : () -> invokeCallback(loader, checkpoint)));
+    }
+
+    private void invokeCallback(ClassLoader context, Runnable call) {
+        invokeInScope(context, () -> {
+            call.run();
+            return null;
+        });
     }
 
     private Object argument(Object value) {

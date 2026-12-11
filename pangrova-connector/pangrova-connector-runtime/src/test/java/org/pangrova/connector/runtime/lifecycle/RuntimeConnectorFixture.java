@@ -2,6 +2,7 @@ package org.pangrova.connector.runtime.lifecycle;
 
 import org.pangrova.batch.api.page.Page;
 import org.pangrova.common.file.CopyFilePublication;
+import org.pangrova.connector.api.clustering.ClusteringMaintenance;
 import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.connector.api.compaction.CompactionMaintenanceProvider;
@@ -13,6 +14,7 @@ import org.pangrova.connector.api.data.ConnectorPageSinkProvider;
 import org.pangrova.connector.api.data.ConnectorPageSource;
 import org.pangrova.connector.api.data.ConnectorPageSourceProvider;
 import org.pangrova.connector.api.enums.IndexEvalResult;
+import org.pangrova.connector.api.enums.ClusteringMode;
 import org.pangrova.connector.api.index.NativeIndexEvaluator;
 import org.pangrova.connector.api.index.ColumnValueReader;
 import org.pangrova.connector.api.index.ConnectorIndexCapabilities;
@@ -54,6 +56,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.OptionalInt;
+import java.util.UUID;
 
 /** Connector service calls are executed from the packaged test plugin, not the host classpath. */
 final class RuntimeConnectorFixture implements Connector {
@@ -206,11 +209,66 @@ final class RuntimeConnectorFixture implements Connector {
         }
     }
 
+    private static final class MetadataClustering implements ClusteringMaintenance {
+        @Override public void setOrder(List<String> columns, ClusteringMode mode, Runnable checkpoint) {
+            requireOwner();
+            checkpoint.run();
+            requireOwner();
+        }
+
+        @Override public Status status() {
+            requireOwner();
+            return new Status(List.of("id"), ClusteringMode.LINEAR, 2, 1);
+        }
+
+        @Override public String revision() {
+            requireOwner();
+            return "revision";
+        }
+
+        @Override
+        public OptionalLong rewrite(UUID runId, String revision, StageDispatcher dispatcher, Runnable checkpoint) {
+            requireOwner();
+            checkpoint.run();
+            var staged = dispatcher.stage(revision, () -> {
+                // The dispatcher returns to the format if it invokes this format-owned checkpoint.
+                requireOwner();
+                checkpoint.run();
+                requireOwner();
+            });
+            requireOwner();
+            checkpoint.run();
+            requireOwner();
+            return OptionalLong.of(staged.files().size());
+        }
+
+        @Override public List<String> stage(String revision, UUID attemptId, Runnable checkpoint) {
+            requireOwner();
+            checkpoint.run();
+            requireOwner();
+            return List.of("file-1", "file-2");
+        }
+
+        @Override public Recovery reconcile(UUID runId, String revision, Runnable checkpoint) {
+            requireOwner();
+            checkpoint.run();
+            requireOwner();
+            return new Recovery(OptionalLong.of(2), false);
+        }
+    }
+
     private record Handle() implements ConnectorTableHandle {
     }
 
     private static final class Metadata implements ConnectorMetadata, ConnectorSplitManager,
             CopyFilePublicationMetadata, CompactionMaintenanceProvider {
+        @Override
+        public Optional<ClusteringMaintenance> clusteringMaintenance(ConnectorSession session,
+                ConnectorTableHandle table) {
+            requireOwner();
+            return Optional.of(new MetadataClustering());
+        }
+
         @Override
         public Optional<CompactionMaintenance> compactionMaintenance(ConnectorSession session,
                 ConnectorTableHandle table, ConnectorMaintenanceRun run) {

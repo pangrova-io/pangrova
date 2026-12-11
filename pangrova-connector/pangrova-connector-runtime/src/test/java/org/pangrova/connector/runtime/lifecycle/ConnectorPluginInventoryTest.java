@@ -3,10 +3,12 @@ package org.pangrova.connector.runtime.lifecycle;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.exception.ConfigurationException;
+import org.pangrova.connector.api.clustering.ClusteringMaintenance;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.connector.api.compaction.CompactionMaintenanceProvider;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
+import org.pangrova.connector.api.enums.ClusteringMode;
 import org.pangrova.connector.api.enums.ConnectorRole;
 import org.pangrova.connector.api.enums.IndexEvalResult;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
@@ -145,6 +147,46 @@ class ConnectorPluginInventoryTest {
                 verifyDeferredCompactionCursor(cursor, checkpoint, first, second);
                 assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(caller);
                 assertThat(checkpoints).hasValue(8);
+            } finally {
+                connector.shutdown();
+            }
+        }
+        assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(caller);
+    }
+
+    @Test
+    void clusteringDispatchRestoresHostAndNestedFormatContexts() throws Exception {
+        writePluginJar("runtime", true);
+        ClassLoader caller = Thread.currentThread().getContextClassLoader();
+        try (var plugins = open(ConnectorRole.COORDINATOR)) {
+            var connector = plugins.registry().require("test-plugin").create("runtime", Map.of(), null);
+            try {
+                var metadata = connector.getMetadata(null);
+                var handle = metadata.getTableHandle(null, new SchemaTableName("schema", "table"));
+                var maintenance = metadata.clusteringMaintenance(null, handle).orElseThrow();
+                var checkpoints = new AtomicInteger();
+                Runnable checkpoint = () -> {
+                    assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(caller);
+                    checkpoints.incrementAndGet();
+                };
+                maintenance.setOrder(List.of("id"), ClusteringMode.LINEAR, checkpoint);
+                var run = UUID.randomUUID();
+                var attempt = UUID.randomUUID();
+                var revision = maintenance.revision();
+                var result = maintenance.rewrite(run, revision, (expected, nested) -> {
+                    assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(caller);
+                    assertThat(expected).isEqualTo(revision);
+                    nested.run();
+                    assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(caller);
+                    var files = maintenance.stage(expected, attempt, nested);
+                    assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(caller);
+                    return new ClusteringMaintenance.StagedRewrite(attempt, files);
+                }, checkpoint);
+                assertThat(result).hasValue(2L);
+                assertThat(maintenance.reconcile(run, revision, checkpoint).snapshot()).isEqualTo(result);
+                assertThat(checkpoints).hasValue(6);
+                assertThat(maintenance.status()).isEqualTo(
+                        new ClusteringMaintenance.Status(List.of("id"), ClusteringMode.LINEAR, 2, 1));
             } finally {
                 connector.shutdown();
             }
