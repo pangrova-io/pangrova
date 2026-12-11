@@ -241,7 +241,8 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
             var executed = physicalStage.sdk.execute(active);
             physicalStage.closeSdk();
             active.run();
-            var physical = exactOutputs(publication.root().scope(), prior, io.freezeStagedMembers(), executed, active);
+            var scope = publication.root().scope();
+            var physical = exactOutputs(scope, prior, io.freezeStageOutputs(scope), executed, active);
             var receipt = PaimonCompactionMaintenance.receiptFor(attempt, executed);
             if (receipt.outputFiles() > attempt.plan().budget().maxOutputFilesPerGroup()
                     || receipt.outputBytes() > attempt.plan().budget().maxOutputBytesPerGroup()) {
@@ -454,11 +455,9 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
     }
 
     private static List<CatalogObjectMembership.ExactReceipt> exactOutputs(CatalogObjectMembership.Scope scope,
-            PaimonRetainedObjects prior, PaimonRetainedObjects staged, PaimonAppendCompactionStage.Result executed,
-            Runnable active) throws IOException {
-        staged.requireScope(scope);
+            PaimonRetainedObjects prior, java.util.Map<String, PaimonRetainedObjects.Member> inventory,
+            PaimonAppendCompactionStage.Result executed, Runnable active) throws IOException {
         var original = prior.members();
-        var inventory = staged.members();
         var seen = new HashSet<String>();
         var receipts = new ArrayList<CatalogObjectMembership.ExactReceipt>();
         long bytes = 0;
@@ -479,7 +478,7 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
                 receipts.add(receipt);
             }
         }
-        if (inventory.size() - original.size() != receipts.size()
+        if (inventory.size() != receipts.size()
                 || executed.output().physicalObjects() != receipts.size() || executed.output().bytes() != bytes) {
             throw new IOException("Retained Paimon stage has an unaccounted physical output");
         }

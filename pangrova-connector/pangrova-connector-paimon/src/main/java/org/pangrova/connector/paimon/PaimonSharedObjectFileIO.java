@@ -119,8 +119,7 @@ final class PaimonSharedObjectFileIO implements FileIO {
             throw new IllegalArgumentException("Paimon staging parent inventory missing");
         }
         PaimonCatalogSnapshotFile file = hasParent ? parent.history(previous.orElseThrow(), location, tableRoot) : null;
-        var config = new StageConfiguration(plan, ledger, previous.map(PaimonRetainedObjects::members)
-                .orElseGet(Map::of), spoolLimit);
+        var config = new StageConfiguration(plan, ledger, previous, spoolLimit);
         return new PaimonSharedObjectFileIO(tableRoot, location, owner, drafts, fileLimit,
                 null, file, config, PaimonFileIoMode.STAGED);
     }
@@ -129,6 +128,14 @@ final class PaimonSharedObjectFileIO implements FileIO {
         if (stage == null) throw new IllegalStateException("Not an original Paimon SDK staging view");
         try (Lease ignored = acquire()) {
             stage.admitVerified(slot, original);
+        }
+    }
+
+    Map<String, PaimonRetainedObjects.Member> freezeStageOutputs(CatalogObjectMembership.Scope scope)
+            throws IOException {
+        if (stage == null) throw new IllegalStateException("Not an original Paimon SDK staging view");
+        try (Lease ignored = acquire()) {
+            return stage.freezeOutputs(scope);
         }
     }
 
@@ -173,7 +180,7 @@ final class PaimonSharedObjectFileIO implements FileIO {
     }
 
     private record StageConfiguration(PaimonStagedObject.Plan plan,
-            PaimonObjectReservationAuthority ledger, Map<String, PaimonRetainedObjects.Member> admitted,
+            PaimonObjectReservationAuthority ledger, java.util.Optional<PaimonRetainedObjects> admitted,
             long spoolLimit) {}
 
     @Override public boolean isObjectStore() { return true; }

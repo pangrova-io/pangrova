@@ -95,6 +95,7 @@ class PaimonStagedFileIOTest {
         var second = append(catalog, schema, location, fixture, root, next,
                 Optional.of(new PaimonAcceptedRequest(published, first.proposal(), PaimonAcceptedRequestKind.APPEND)),
                 Optional.of(first.acceptedInventory(root.scope())), 202L);
+        verifyStageOutputDelta(location, fixture, root, next, published, first);
         var previousData = first.receipts().stream().filter(r -> r.uri().endsWith(".parquet")).toList();
         var currentData = second.receipts().stream().filter(r -> r.uri().endsWith(".parquet")).toList();
         assertThat(previousData).hasSize(1);
@@ -114,6 +115,28 @@ class PaimonStagedFileIOTest {
         assertThat(fixture.store.lists).isZero();
         assertThat(fixture.store.createCalls).isZero();
         assertThat(fixture.store.reservedPuts).isGreaterThan(0);
+    }
+
+    private void verifyStageOutputDelta(ObjectLocation location, PaimonSharedObjectFileIOTest.Owner fixture,
+            PaimonRetainedPublication.Root root, PaimonSnapshotCommitPolicy.Head head,
+            PaimonRetainedPublication published, PaimonSdkAppendFixture.Capture first) throws Exception {
+        var accepted = new PaimonAcceptedRequest(published, first.proposal(), PaimonAcceptedRequestKind.APPEND);
+        var parent = PaimonOriginalAppendParent.from(head, root, root.schemaFingerprint(), Optional.of(accepted));
+        var previous = first.acceptedInventory(root.scope());
+        var plan = new PaimonStagedObject.Plan(root, head.revision(), head.snapshotId(), "7".repeat(64));
+        var journal = new PaimonSharedObjectFileIOTest.StageJournal();
+        try (var io = PaimonSharedObjectFileIO.staging(plan, parent, Optional.of(previous), journal, location,
+                new PaimonSharedObjectFileIOTest.Owner(fixture.storageType(), fixture.store), scratch, 1024, 4096)) {
+            var output = new Path(root.scope().tableRoot() + "/manifest/delta-output");
+            try (var writer = io.newOutputStream(output, false)) {
+                writer.write(7);
+            }
+            var delta = io.freezeStageOutputs(root.scope());
+            assertThat(delta).containsOnlyKeys(output.toString());
+            var full = io.freezeStagedMembers().members();
+            assertThat(full).hasSize(previous.members().size() + 1).containsAllEntriesOf(previous.members())
+                    .containsAllEntriesOf(delta);
+        }
     }
 
     private static List<Long> readAccepted(FileStoreTable schema, ObjectLocation location,

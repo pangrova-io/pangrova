@@ -23,6 +23,7 @@ import org.pangrova.common.file.StorageObjectScope;
 final class PaimonRetainedObjects {
     private final CatalogObjectMembership.Scope scope;
     private final Map<String, Member> exact;
+    private final long identityBytes;
 
     PaimonRetainedObjects(CatalogObjectMembership.Scope scope, Map<String, Member> source) {
         this.scope = Objects.requireNonNull(scope);
@@ -47,6 +48,7 @@ final class PaimonRetainedObjects {
             copy.put(uri, item);
         }
         exact = Map.copyOf(copy);
+        identityBytes = bytes;
     }
 
     void requireScope(CatalogObjectMembership.Scope expected) {
@@ -93,6 +95,7 @@ final class PaimonRetainedObjects {
     }
 
     Map<String, Member> members() { return exact; }
+    long identityBytes() { return identityBytes; }
 
     Verified verify(ObjectStoreAccessor store, ObjectLocation location, Path path, String relative)
             throws IOException {
