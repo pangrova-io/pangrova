@@ -64,6 +64,12 @@ public final class CompactionStageRequest {
     public long deadlineEpochMs() { return deadlineEpochMs; }
     public String attemptSha256() { return attemptSha256; }
 
+    /** Durable lookup coordinates only; the host reopens issuance for the authenticated Worker independently. */
+    public CompactionStageLocator locator() {
+        return new CompactionStageLocator(attempt.plan().run().runId(), pageOrdinal, attempt.group().ordinal(),
+                attempt.attemptId(), Sha256Digests.sha256Hex(canonical));
+    }
+
     /** No credential or live permission is supplied by this immutable request. */
     public boolean matchesCanonicalBytes(byte[] retained) {
         return Arrays.equals(canonical, retained);

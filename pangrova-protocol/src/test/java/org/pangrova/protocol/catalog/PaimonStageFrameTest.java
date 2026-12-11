@@ -16,18 +16,18 @@ class PaimonStageFrameTest {
     void exactUtf8BudgetRoundTripsAcrossChunkBoundaries() throws IOException {
         String value = "界".repeat(1024);
         int limit = value.getBytes(java.nio.charset.StandardCharsets.UTF_8).length + 2;
-        var encoded = PaimonStageMessages.encode(value, limit);
+        var encoded = CompactionStageFrames.encode(value, limit);
         assertThat(encoded.size()).isEqualTo(limit);
         var wire = new ByteArrayOutputStream();
         encoded.writeTo(wire);
         byte[] payload = wire.toByteArray();
-        var receiver = new PaimonStageMessages.FrameBuffer(limit);
+        var receiver = new CompactionStageFrames.FrameBuffer(limit);
         receiver.write(payload, 0, 997);
         receiver.write(payload, 997, payload.length - 997);
         var complete = receiver.finish();
         assertThat(complete.read(String.class)).isEqualTo(value);
         assertThatThrownBy(() -> receiver.write(0)).isInstanceOf(IOException.class);
-        assertThatThrownBy(() -> PaimonStageMessages.encode(value, limit - 1)).isInstanceOf(IOException.class);
+        assertThatThrownBy(() -> CompactionStageFrames.encode(value, limit - 1)).isInstanceOf(IOException.class);
     }
 
     @Test
@@ -38,7 +38,7 @@ class PaimonStageFrameTest {
             visited.incrementAndGet();
             return "row-" + index;
         }).iterator();
-        assertThatThrownBy(() -> PaimonStageMessages.encode(page, 2_048)).isInstanceOf(IOException.class);
+        assertThatThrownBy(() -> CompactionStageFrames.encode(page, 2_048)).isInstanceOf(IOException.class);
         assertThat(visited.get()).isBetween(1, population - 1);
     }
 }

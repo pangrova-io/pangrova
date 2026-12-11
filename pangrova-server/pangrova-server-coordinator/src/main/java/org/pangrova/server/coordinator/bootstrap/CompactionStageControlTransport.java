@@ -7,9 +7,8 @@ import com.sun.net.httpserver.HttpsServer;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.concurrency.ExecutorDrain;
 import org.pangrova.common.concurrency.ManagedExecutorFactory;
-import org.pangrova.coordinator.query.statement.PaimonWorkerStageOperations;
-import org.pangrova.protocol.catalog.PaimonStageExchange;
-import org.pangrova.protocol.catalog.PaimonStageMessages;
+import org.pangrova.coordinator.query.statement.IssuedCompactionStages;
+import org.pangrova.protocol.catalog.CompactionStageFrames;
 
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSession;
@@ -17,23 +16,25 @@ import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.HttpURLConnection;
 import java.time.Duration;
+import java.util.List;
+import java.util.HashSet;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ExecutorService;
 
 /**
- * Dedicated HTTPS listener for the existing Paimon stage protocol. The deployment supplies
+ * Shared HTTPS listener for explicitly qualified original maintenance stages. The deployment supplies
  * TLS identity and a peer authenticator independent of ordinary cluster credentials.
  * This listener cannot infer any Worker identity from command data or dispatch a stage.
  */
 @Internal
-public final class PaimonStageControlTransport implements CoordinatorCompactionDeployment.StageControlLifetime {
+public final class CompactionStageControlTransport implements CoordinatorCompactionDeployment.StageControlLifetime {
     private final HttpsServer server;
     private final ExecutorService callbacks;
     private final long drainMillis;
     private boolean stopped;
 
-    private PaimonStageControlTransport(HttpsServer server, ExecutorService callbacks, long drainMillis) {
+    private CompactionStageControlTransport(HttpsServer server, ExecutorService callbacks, long drainMillis) {
         this.server = server;
         this.callbacks = callbacks;
         this.drainMillis = drainMillis;
@@ -42,7 +43,7 @@ public final class PaimonStageControlTransport implements CoordinatorCompactionD
     /** Exact peer authentication is owned by the trusted deployment's independently provisioned authority. */
     @FunctionalInterface
     public interface PeerAuthenticator {
-        Optional<PaimonWorkerStageOperations.Peer> authenticate(SSLSession session, String authorization);
+        Optional<IssuedCompactionStages.Peer> authenticate(SSLSession session, String authorization);
     }
 
     /** Explicit listener and execution capacity. No plaintext listener or default TLS is installed. */
@@ -59,23 +60,34 @@ public final class PaimonStageControlTransport implements CoordinatorCompactionD
         }
     }
 
-    public static PaimonStageControlTransport start(Settings settings, PeerAuthenticator peers,
-            PaimonWorkerStageOperations operations) {
-        return start(settings, peers, Objects.requireNonNull(operations, "stage authority")::execute);
+    /** A private format operation bound to a deployment-selected path and a fixed message type. */
+    public record Endpoint<C>(String path, Class<C> command, StageCalls<C> calls) {
+        public Endpoint {
+            Objects.requireNonNull(command);
+            Objects.requireNonNull(calls);
+            if (path == null || !path.matches("/v1/internal/[a-z0-9-]+")) {
+                throw new IllegalArgumentException("Expected an exact private stage path");
+            }
+        }
     }
 
     @FunctionalInterface
-    interface StageCalls {
-        PaimonStageMessages.Frame execute(PaimonWorkerStageOperations.Peer peer,
-                PaimonStageMessages.Call call) throws IOException;
+    public interface StageCalls<C> {
+        CompactionStageFrames.Frame execute(IssuedCompactionStages.Peer peer, C call) throws IOException;
     }
 
-    static PaimonStageControlTransport start(Settings settings, PeerAuthenticator peers, StageCalls calls) {
+    /** The existing task-stage listener authenticates once per call, then enters only the selected format SPI. */
+    public static CompactionStageControlTransport start(Settings settings, PeerAuthenticator peers,
+            List<Endpoint<?>> endpoints) {
         Objects.requireNonNull(settings, "stage listener settings");
         Objects.requireNonNull(peers, "deployment peer authentication");
-        Objects.requireNonNull(calls, "stage authority");
+        var routes = List.copyOf(endpoints);
+        var paths = new HashSet<String>();
+        if (routes.isEmpty() || routes.stream().anyMatch(route -> !paths.add(route.path()))) {
+            throw new IllegalArgumentException("Stage transport requires unique qualified routes");
+        }
         var callbacks = ManagedExecutorFactory.newBoundedThreadPool(
-                "paimon-stage-control", settings.threads(), settings.queue());
+                "compaction-stage-control", settings.threads(), settings.queue());
         final HttpsServer server;
         try {
             server = HttpsServer.create(settings.address(), settings.backlog());
@@ -86,12 +98,14 @@ public final class PaimonStageControlTransport implements CoordinatorCompactionD
             callbacks.shutdown();
             throw failure;
         }
-        var transport = new PaimonStageControlTransport(server, callbacks, settings.drainTimeout().toMillis());
+        var transport = new CompactionStageControlTransport(server, callbacks, settings.drainTimeout().toMillis());
         try {
             server.setHttpsConfigurator(new HttpsConfigurator(settings.tls()));
             server.setExecutor(callbacks);
-            server.createContext(PaimonStageExchange.PATH, exchange ->
-                    ExecutorDrain.runOwned(callbacks, () -> serve(exchange, peers, calls)));
+            for (var route : routes) {
+                server.createContext(route.path(), exchange ->
+                        ExecutorDrain.runOwned(callbacks, () -> serve(exchange, peers, route)));
+            }
             server.start();
             return transport;
         } catch (RuntimeException | Error failure) {
@@ -104,11 +118,11 @@ public final class PaimonStageControlTransport implements CoordinatorCompactionD
         }
     }
 
-    private static void serve(HttpExchange request, PeerAuthenticator peers, StageCalls calls) {
+    private static <C> void serve(HttpExchange request, PeerAuthenticator peers, Endpoint<C> route) {
         try (request) {
             if (!(request instanceof HttpsExchange secure)
                     || !"POST".equals(request.getRequestMethod())
-                    || !PaimonStageExchange.PATH.equals(request.getRequestURI().toASCIIString())) {
+                    || !route.path().equals(request.getRequestURI().toASCIIString())) {
                 request.sendResponseHeaders(HttpURLConnection.HTTP_FORBIDDEN, -1);
                 return;
             }
@@ -124,17 +138,17 @@ public final class PaimonStageControlTransport implements CoordinatorCompactionD
                 request.sendResponseHeaders(HttpURLConnection.HTTP_FORBIDDEN, -1);
                 return;
             }
-            PaimonStageMessages.Call call;
+            C call;
             try {
-                call = PaimonStageMessages.read(request.getRequestBody(), PaimonStageExchange.MAX_COMMAND_BYTES,
-                        PaimonStageMessages.Call.class);
+                call = CompactionStageFrames.read(request.getRequestBody(), CompactionStageFrames.MAX_COMMAND_BYTES,
+                        route.command());
             } catch (IOException | IllegalArgumentException invalid) {
                 request.sendResponseHeaders(HttpURLConnection.HTTP_BAD_REQUEST, -1);
                 return;
             }
-            final PaimonStageMessages.Frame response;
+            final CompactionStageFrames.Frame response;
             try {
-                response = calls.execute(peer.orElseThrow(), call);
+                response = route.calls().execute(peer.orElseThrow(), call);
             } catch (IOException | RuntimeException unavailable) {
                 // An unavailable original does not authorize replay or a different attempt.
                 request.sendResponseHeaders(HttpURLConnection.HTTP_CONFLICT, -1);

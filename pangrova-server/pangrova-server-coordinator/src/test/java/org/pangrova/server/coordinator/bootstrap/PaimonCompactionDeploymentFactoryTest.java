@@ -161,8 +161,8 @@ class PaimonCompactionDeploymentFactoryTest {
         try (var transport = deployment.stageControl().start(operations);
                 var client = new PaimonStageControlClient(URI.create("https://localhost:" + port),
                         peerCredential, 1, PemTlsTrust.context(trustRoot))) {
-            assertThat(transport).isInstanceOf(PaimonStageControlTransport.class);
-            assertThat(((PaimonStageControlTransport) transport).address().getPort()).isEqualTo(port);
+            assertThat(transport).isInstanceOf(CompactionStageControlTransport.class);
+            assertThat(((CompactionStageControlTransport) transport).address().getPort()).isEqualTo(port);
             var stage = client.access(original.declaration()).openIssuedStage(original.request());
             assertThat(stage.recorded()).isEqualTo(original.recorded());
             stage.requireActive();

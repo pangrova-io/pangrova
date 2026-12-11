@@ -5,7 +5,9 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.connector.api.compaction.CompactionPlan;
-import org.pangrova.coordinator.query.statement.PaimonWorkerStageOperations;
+import org.pangrova.coordinator.query.statement.IssuedCompactionStages;
+import org.pangrova.protocol.catalog.PaimonStageMessages;
+import org.pangrova.protocol.catalog.PaimonStageExchange;
 import org.pangrova.coordinator.query.statement.WorkerCompactionRunHost;
 import org.pangrova.transport.http.tls.PemMutualTls;
 
@@ -48,14 +50,16 @@ public final class PaimonCompactionDeploymentFactory implements CoordinatorCompa
                 manifest.run().maxActiveRuns(), millis(manifest.run().leaseTtlMs()), operations -> {
                     var peers = qualifiedPeers(manifest.workers(), credentials);
                     var listener = manifest.listener();
-                    var settings = new PaimonStageControlTransport.Settings(
+                    var settings = new CompactionStageControlTransport.Settings(
                             new InetSocketAddress(listener.host(), listener.port()),
                             PemMutualTls.context(path(listener.certificateChain()), path(listener.privateKey()),
                                     path(listener.rootCa())),
                             listener.backlog(), listener.threads(), listener.queue(),
                             millis(listener.drainTimeoutMs()));
-                    return PaimonStageControlTransport.start(settings, (session, authorization) ->
-                            authenticatedPeer(peers, authorization), operations);
+                    return CompactionStageControlTransport.start(settings, (session, authorization) ->
+                            authenticatedPeer(peers, authorization), java.util.List.of(
+                                new CompactionStageControlTransport.Endpoint<>(PaimonStageExchange.PATH,
+                                    PaimonStageMessages.Call.class, operations::execute)));
                 }, policy.preparedRecovery(manifest.preparedRecoveryCatalogs()));
     }
 
@@ -73,10 +77,10 @@ public final class PaimonCompactionDeploymentFactory implements CoordinatorCompa
         }
     }
 
-    private static Map<String, PaimonWorkerStageOperations.Peer> qualifiedPeers(
+    private static Map<String, IssuedCompactionStages.Peer> qualifiedPeers(
             List<PaimonCompactionDeploymentPolicy.PeerResources> workers,
             IndependentPeerCredentialPolicy credentials) {
-        var result = new HashMap<String, PaimonWorkerStageOperations.Peer>();
+        var result = new HashMap<String, IssuedCompactionStages.Peer>();
         for (var worker : workers) {
             try (var input = Files.newInputStream(path(worker.credentialFile()))) {
                 byte[] bytes = input.readNBytes(MAX_CREDENTIAL_BYTES + 1);
@@ -90,7 +94,7 @@ public final class PaimonCompactionDeploymentFactory implements CoordinatorCompa
                         throw new IllegalArgumentException("Invalid independently provisioned peer credential");
                     }
                     credentials.requireIndependent(credential);
-                    var peer = new PaimonWorkerStageOperations.Peer(
+                    var peer = new IssuedCompactionStages.Peer(
                             worker.workerId(), worker.key().identity().toProto());
                     if (result.putIfAbsent(Sha256Digests.sha256Hex(credential), peer) != null) {
                         throw new IllegalArgumentException("Peer credentials must be independent per exact Worker");
@@ -105,8 +109,8 @@ public final class PaimonCompactionDeploymentFactory implements CoordinatorCompa
         return Map.copyOf(result);
     }
 
-    private static Optional<PaimonWorkerStageOperations.Peer> authenticatedPeer(
-            Map<String, PaimonWorkerStageOperations.Peer> peers, String authorization) {
+    private static Optional<IssuedCompactionStages.Peer> authenticatedPeer(
+            Map<String, IssuedCompactionStages.Peer> peers, String authorization) {
         if (authorization == null || !authorization.startsWith("Bearer ")
                 || authorization.length() > MAX_CREDENTIAL_BYTES + 7) return Optional.empty();
         return Optional.ofNullable(peers.get(Sha256Digests.sha256Hex(authorization.substring(7))));

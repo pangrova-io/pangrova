@@ -12,35 +12,13 @@ import org.pangrova.protocol.v2.TaskRequest;
 
 import java.time.Instant;
 import java.util.Objects;
-import java.util.UUID;
 
 /** Private, bounded control messages. No credentials, publisher or arbitrary SQL cross the Worker boundary. */
 @Internal
 public final class PaimonStageExchange {
     public static final String PATH = "/v1/internal/paimon-compaction-stage";
-    public static final int MAX_COMMAND_BYTES = 2 * 1024 * 1024;
-    public static final int MAX_REPLY_BYTES = 16 * 1024 * 1024;
 
     private PaimonStageExchange() {}
-
-    /** A locator, never authority. The coordinator reopens the exact original assigned to the authenticated peer. */
-    public record Ref(UUID run, long page, long group, UUID attempt, String requestSha256) {
-        public Ref {
-            Objects.requireNonNull(run);
-            Objects.requireNonNull(attempt);
-            if (page < 0 || group < page || !Sha256Digests.isSha256Hex(requestSha256)) {
-                throw new IllegalArgumentException("Invalid original compaction locator");
-            }
-        }
-
-        /** Derive the durable locator from the original admitted command. */
-        public static Ref of(TaskRequest request) {
-            var work = CompactionStageCodec.decodeTask(request);
-            var attempt = work.attempt();
-            return new Ref(attempt.plan().run().runId(), work.pageOrdinal(), attempt.group().ordinal(),
-                    attempt.attemptId(), Sha256Digests.sha256Hex(request.toByteArray()));
-        }
-    }
 
     /** The original immutable accepted inputs only. Catalog credentials/configuration are never replicated. */
     public record Source(PaimonAcceptedRequest source, PaimonInitialSchema schema, Instant admittedAt,

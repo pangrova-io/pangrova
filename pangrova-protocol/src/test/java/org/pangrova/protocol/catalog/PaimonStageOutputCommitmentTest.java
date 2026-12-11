@@ -33,14 +33,14 @@ class PaimonStageOutputCommitmentTest {
             assertThat(commitment).isEqualTo(PaimonStageOutputCommitment.retained(scope, retained.iterator()));
             assertThat(commitment.objectCount()).isEqualTo(4_096);
             assertThat(commitment.bytes()).isEqualTo(4_096);
-            assertThat(commitment.identityBytes()).isGreaterThan(PaimonStageExchange.MAX_COMMAND_BYTES);
+            assertThat(commitment.identityBytes()).isGreaterThan(CompactionStageFrames.MAX_COMMAND_BYTES);
             assertThat(commitment.membershipSha256()).isEqualTo(
                     CatalogObjectMembership.retained(scope, retained.iterator()).digest(scope));
             var seal = new PaimonStageExchange.Seal(new byte[] {1, 2, 3}, commitment);
-            byte[] encoded = PaimonStageMessages.write(seal, PaimonStageExchange.MAX_COMMAND_BYTES);
+            byte[] encoded = CompactionStageFrames.write(seal, CompactionStageFrames.MAX_COMMAND_BYTES);
             assertThat(encoded.length).isLessThan(512);
-            var decoded = PaimonStageMessages.read(new java.io.ByteArrayInputStream(encoded),
-                    PaimonStageExchange.MAX_COMMAND_BYTES, PaimonStageExchange.Seal.class);
+            var decoded = CompactionStageFrames.read(new java.io.ByteArrayInputStream(encoded),
+                    CompactionStageFrames.MAX_COMMAND_BYTES, PaimonStageExchange.Seal.class);
             assertThat(decoded.receipt()).containsExactly((byte) 1, (byte) 2, (byte) 3);
             assertThat(decoded.outputs()).isEqualTo(commitment);
         }

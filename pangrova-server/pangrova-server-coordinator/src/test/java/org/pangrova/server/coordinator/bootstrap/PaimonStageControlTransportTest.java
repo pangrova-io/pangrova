@@ -2,8 +2,10 @@ package org.pangrova.server.coordinator.bootstrap;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import org.pangrova.coordinator.query.statement.PaimonWorkerStageOperations;
+import org.pangrova.coordinator.query.statement.IssuedCompactionStages;
+import org.pangrova.protocol.catalog.CompactionStageLocator;
 import org.pangrova.protocol.catalog.PaimonStageExchange;
+import org.pangrova.protocol.catalog.CompactionStageFrames;
 import org.pangrova.protocol.catalog.PaimonStageMessages;
 import org.pangrova.protocol.v2.WorkerExecutionIdentity;
 import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
@@ -40,21 +42,21 @@ class PaimonStageControlTransportTest {
             var credential = UUID.randomUUID().toString();
             var call = call();
             var actualCalls = new AtomicInteger();
-            try (var transport = PaimonStageControlTransport.start(settings,
+            try (var transport = start(settings,
                     (session, authorization) -> ("Bearer " + credential).equals(authorization)
                             ? Optional.of(peer) : Optional.empty(),
                     (authenticated, supplied) -> {
                         assertThat(authenticated).isEqualTo(peer);
                         assertThat(supplied).isEqualTo(call);
                         actualCalls.incrementAndGet();
-                        return PaimonStageMessages.encode(true, PaimonStageExchange.MAX_REPLY_BYTES);
+                        return CompactionStageFrames.encode(true, CompactionStageFrames.MAX_REPLY_BYTES);
                     })) {
                 var result = client(ca).send(request(transport, credential, call),
                         HttpResponse.BodyHandlers.ofByteArray());
                 assertThat(result.statusCode()).isEqualTo(200);
                 assertThat(result.headers().firstValue("Content-Type")).contains("application/json");
                 try (var input = new java.io.ByteArrayInputStream(result.body())) {
-                    assertThat(PaimonStageMessages.read(input, PaimonStageExchange.MAX_REPLY_BYTES, Boolean.class))
+                    assertThat(CompactionStageFrames.read(input, CompactionStageFrames.MAX_REPLY_BYTES, Boolean.class))
                             .isTrue();
                 }
                 assertThat(actualCalls).hasValue(1);
@@ -70,14 +72,14 @@ class PaimonStageControlTransportTest {
             var entered = new CountDownLatch(1);
             var release = new CountDownLatch(1);
             var peer = peer();
-            try (var transport = PaimonStageControlTransport.start(settings,
+            try (var transport = start(settings,
                     (session, authorization) -> ("Bearer " + credential).equals(authorization)
                             ? Optional.of(peer) : Optional.empty(),
                     (authenticated, supplied) -> {
                         entered.countDown();
                         try {
                             if (!release.await(5, TimeUnit.SECONDS)) throw new AssertionError("operation not joined");
-                            return PaimonStageMessages.encode(true, PaimonStageExchange.MAX_REPLY_BYTES);
+                            return CompactionStageFrames.encode(true, CompactionStageFrames.MAX_REPLY_BYTES);
                         } catch (InterruptedException interrupted) {
                             Thread.currentThread().interrupt();
                             throw new IllegalStateException(interrupted);
@@ -99,9 +101,17 @@ class PaimonStageControlTransportTest {
         }
     }
 
-    private static PaimonStageControlTransport.Settings settings(TestTlsAuthority ca,
+    private static CompactionStageControlTransport start(CompactionStageControlTransport.Settings settings,
+            CompactionStageControlTransport.PeerAuthenticator peers,
+            CompactionStageControlTransport.StageCalls<PaimonStageMessages.Call> calls) {
+        var route = new CompactionStageControlTransport.Endpoint<>(
+                PaimonStageExchange.PATH, PaimonStageMessages.Call.class, calls);
+        return CompactionStageControlTransport.start(settings, peers, java.util.List.of(route));
+    }
+
+    private static CompactionStageControlTransport.Settings settings(TestTlsAuthority ca,
             TestTlsAuthority.Identity identity, Duration drain) throws Exception {
-        return new PaimonStageControlTransport.Settings(new InetSocketAddress("localhost", 0),
+        return new CompactionStageControlTransport.Settings(new InetSocketAddress("localhost", 0),
                 TestHttpsEndpoint.serverContext(ca.root(), identity), 4, 2, 4, drain);
     }
 
@@ -110,23 +120,23 @@ class PaimonStageControlTransportTest {
                 .connectTimeout(Duration.ofSeconds(5)).build();
     }
 
-    private static HttpRequest request(PaimonStageControlTransport transport, String credential,
+    private static HttpRequest request(CompactionStageControlTransport transport, String credential,
             PaimonStageMessages.Call call) throws Exception {
         var uri = URI.create("https://localhost:" + transport.address().getPort() + PaimonStageExchange.PATH);
         return HttpRequest.newBuilder(uri).header("Content-Type", "application/json")
                 .header("Authorization", "Bearer " + credential).timeout(Duration.ofSeconds(10))
                 .POST(HttpRequest.BodyPublishers.ofByteArray(
-                        PaimonStageMessages.write(call, PaimonStageExchange.MAX_COMMAND_BYTES))).build();
+                        CompactionStageFrames.write(call, CompactionStageFrames.MAX_COMMAND_BYTES))).build();
     }
 
-    private static PaimonWorkerStageOperations.Peer peer() {
-        return new PaimonWorkerStageOperations.Peer("worker", WorkerExecutionIdentity.newBuilder()
+    private static IssuedCompactionStages.Peer peer() {
+        return new IssuedCompactionStages.Peer("worker", WorkerExecutionIdentity.newBuilder()
                 .setAdmissionDomainId(UUID.randomUUID().toString())
                 .setIncarnationId(UUID.randomUUID().toString()).build());
     }
 
     private static PaimonStageMessages.Call call() {
-        var ref = new PaimonStageExchange.Ref(UUID.randomUUID(), 0, 0, UUID.randomUUID(), "a".repeat(64));
-        return new PaimonStageMessages.Call(ref, PaimonStageOperation.ACTIVE, PaimonStageMessages.value(null));
+        var ref = new CompactionStageLocator(UUID.randomUUID(), 0, 0, UUID.randomUUID(), "a".repeat(64));
+        return new PaimonStageMessages.Call(ref, PaimonStageOperation.ACTIVE, CompactionStageFrames.value(null));
     }
 }

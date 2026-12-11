@@ -34,9 +34,12 @@ import org.pangrova.worker.task.TenantExecutionQuotaEnforcer;
 import org.pangrova.worker.task.TransportRefs;
 import org.pangrova.worker.task.memory.MemoryRefs;
 import org.pangrova.worker.task.report.RemoteTaskStatusReporter;
+import org.pangrova.coordinator.query.statement.IssuedCompactionStages;
+import org.pangrova.protocol.catalog.PaimonStageMessages;
+import org.pangrova.protocol.catalog.PaimonStageExchange;
 import org.pangrova.coordinator.query.statement.PaimonWorkerStageOperations;
 import org.pangrova.persistence.workflow.postgresql.maintenance.JdbcCompactionWorkerAuthority;
-import org.pangrova.server.coordinator.bootstrap.PaimonStageControlTransport;
+import org.pangrova.server.coordinator.bootstrap.CompactionStageControlTransport;
 
 import javax.sql.DataSource;
 import java.io.IOException;
@@ -126,7 +129,7 @@ final class PaimonIndependentCompactionWorker implements AutoCloseable {
                 exchange.getResponseBody().write(bytes);
             }
         });
-        var peer = new java.util.concurrent.atomic.AtomicReference<PaimonWorkerStageOperations.Peer>();
+        var peer = new java.util.concurrent.atomic.AtomicReference<IssuedCompactionStages.Peer>();
         String stageCredential = UUID.randomUUID().toString();
         StageControl stageControl = null;
         Process process = null;
@@ -157,7 +160,7 @@ final class PaimonIndependentCompactionWorker implements AutoCloseable {
                     .isNotEqualTo(ProcessHandle.current().pid());
             var identity = WorkerExecutionIdentity.newBuilder().setAdmissionDomainId(lines.get(1))
                     .setIncarnationId(lines.get(2)).build();
-            peer.set(new PaimonWorkerStageOperations.Peer(WORKER_ID, identity));
+            peer.set(new IssuedCompactionStages.Peer(WORKER_ID, identity));
             var endpoint = new PaimonRetainedCompactionStageProbe.Endpoint(WORKER_ID, "127.0.0.1",
                     Integer.parseInt(lines.get(0)), identity);
             return new PaimonIndependentCompactionWorker(directory, collector, stageControl,
@@ -180,18 +183,20 @@ final class PaimonIndependentCompactionWorker implements AutoCloseable {
     }
 
     private static StageControl startStageAuthority(HttpsServer collector, DataSource db,
-            java.util.concurrent.atomic.AtomicReference<PaimonWorkerStageOperations.Peer> peer,
+            java.util.concurrent.atomic.AtomicReference<IssuedCompactionStages.Peer> peer,
             String stageCredential) {
         var stages = new PaimonWorkerStageOperations(new JdbcCompactionWorkerAuthority(db),
                 revision -> new JdbcPaimonCompactionAuthority(db, revision)::openIssuedStage);
         try {
-            var settings = new PaimonStageControlTransport.Settings(
+            var settings = new CompactionStageControlTransport.Settings(
                     new java.net.InetSocketAddress("127.0.0.1", 0),
                     collector.getHttpsConfigurator().getSSLContext(),
                     4, 2, 4, TRANSPORT_TIMEOUT);
-            var transport = PaimonStageControlTransport.start(settings, (session, authorization) ->
+            var transport = CompactionStageControlTransport.start(settings, (session, authorization) ->
                     ("Bearer " + stageCredential).equals(authorization)
-                            ? java.util.Optional.ofNullable(peer.get()) : java.util.Optional.empty(), stages);
+                            ? java.util.Optional.ofNullable(peer.get()) : java.util.Optional.empty(), java.util.List.of(
+                                new CompactionStageControlTransport.Endpoint<>(PaimonStageExchange.PATH,
+                                    PaimonStageMessages.Call.class, stages::execute)));
             return new StageControl(transport, stages);
         } catch (RuntimeException | Error failure) {
             stages.close();
@@ -199,7 +204,7 @@ final class PaimonIndependentCompactionWorker implements AutoCloseable {
         }
     }
 
-    private record StageControl(PaimonStageControlTransport transport, PaimonWorkerStageOperations operations)
+    private record StageControl(CompactionStageControlTransport transport, PaimonWorkerStageOperations operations)
             implements AutoCloseable {
         @Override
         public void close() {

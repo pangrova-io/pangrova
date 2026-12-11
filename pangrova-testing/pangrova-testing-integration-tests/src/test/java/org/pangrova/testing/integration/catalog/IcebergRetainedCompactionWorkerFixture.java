@@ -121,6 +121,22 @@ final class IcebergRetainedCompactionWorkerFixture {
             Map<String, String> resolved, Optional<ActualNativeTaskFixture> nativeRuntime,
             Optional<FinalizationCall> finalArtifact)
             throws Exception {
+        if (nativeRuntime.isEmpty() && finalArtifact.isPresent()) {
+            try (var remote = IcebergOriginalStageTransportFixture.start(db, context, finalArtifact.orElseThrow())) {
+                return verifyOnWorker(db, first, retained, wire, context, page, resolved, nativeRuntime, finalArtifact,
+                        Optional.of(remote));
+            }
+        }
+        return verifyOnWorker(db, first, retained, wire, context, page, resolved, nativeRuntime, finalArtifact,
+                Optional.empty());
+    }
+
+    private static Optional<FinalRun> verifyOnWorker(DataSource db, IcebergWriteObjectAuthorityIntegrationTest.Fixture first,
+            IcebergCatalogPublication.Retained retained, S3SdkWireFixture.Session wire,
+            IcebergRetainedCompactionPlanningFixture.PlanningContext context, CompactionPlanPage page,
+            Map<String, String> resolved, Optional<ActualNativeTaskFixture> nativeRuntime,
+            Optional<FinalizationCall> finalArtifact, Optional<IcebergOriginalStageTransportFixture> remote)
+            throws Exception {
         Optional<FinalRun> published = Optional.empty();
         var original = context.source().request();
         var pages = new JdbcCompactionPageAuthority(db);
@@ -132,7 +148,9 @@ final class IcebergRetainedCompactionWorkerFixture {
         Path drafts = Files.createDirectory(directory.resolve("drafts"));
         boolean sorted = nativeRuntime.isPresent();
         var sortBudget = nativeRuntime.map(ignored -> NATIVE);
-        var stages = originalStages(context, sorted, finalArtifact);
+        IcebergCompactionAdmission.WorkerAccess stages = remote.map(
+                transport -> transport.access(context.source().declaration()))
+                .orElse(context.host()::openIcebergCompactionStage);
         var sdk = new IcebergCompactionWorkerResources(context.source().declaration(), original.tenant(), resolved,
                 stages, drafts, new IcebergReservedFileIO.Limits(2 * MIB, 4 * MIB, 4096, 4), sortBudget);
         var node = nativeRuntime.map(ActualNativeTaskFixture::nodePool)
@@ -168,6 +186,7 @@ final class IcebergRetainedCompactionWorkerFixture {
             try (AutoCloseable serverOwner = server::stop) {
                 var identity = manager.workerExecutionIdentity().toProto();
                 register(db, identity, server.getPort());
+                remote.ifPresent(transport -> transport.register(WORKER, identity));
                 var task = request(original, work, context, identity, sortBudget);
                 assertThat(manager.qualifiesCompactionStage(task)).isTrue();
                 assertThat(send(client, server.getPort(), secret, "POST", "/compaction-preflight", task.toByteArray())
@@ -187,6 +206,9 @@ final class IcebergRetainedCompactionWorkerFixture {
                         && report.terminalEvidence() != null).findFirst().orElseThrow();
                 assertThat(terminal.workerId()).isEqualTo(WORKER);
                 var report = terminal.terminalEvidence().report();
+                if (remote.isPresent() && remote.orElseThrow().hostFailure().get() != null) {
+                    throw new AssertionError("Original stage host failed", remote.orElseThrow().hostFailure().get());
+                }
                 var receipt = CompactionStageCodec.requireStageReport(task, report);
                 assertThat(receipt.outputFiles()).isEqualTo(2);
                 assertThat(report.getExecutionDrainState()).isEqualTo(ExecutionDrainState.EXECUTION_DRAIN_STATE_UNSPECIFIED);
@@ -224,25 +246,6 @@ final class IcebergRetainedCompactionWorkerFixture {
         assertThat(arbitrator.getUsedMemory()).isEqualTo(beforeShared);
         assertThat(tenants.getMemoryUsage(original.tenant())).isZero();
         return published;
-    }
-
-    private static IcebergCompactionAdmission.WorkerAccess originalStages(
-            IcebergRetainedCompactionPlanningFixture.PlanningContext context, boolean sorted,
-            Optional<FinalizationCall> finalArtifact) {
-        IcebergCompactionAdmission.WorkerAccess stages = context.host()::openIcebergCompactionStage;
-        if (!sorted && finalArtifact.isPresent()) {
-            stages = task -> {
-                var source = context.host().openIcebergCompactionStage(task);
-                return new IcebergCompactionAdmission.StageSource(source.original(), source.declaration(),
-                        source.request(), source.metadata(), source.requireActive(), workerSelection -> {
-                            var opened = finalArtifact.orElseThrow().stageInputs().open(source);
-                            assertThat(opened.members().keySet()).containsAll(workerSelection.stream()
-                                    .map(CatalogObjectMembership.Required::uri).toList());
-                            return opened;
-                        });
-            };
-        }
-        return stages;
     }
 
     private static FinalRun publish(DataSource db, IcebergCatalogPublication.Retained retained,
