@@ -1,5 +1,6 @@
 package org.pangrova.testing.integration.catalog;
 
+import org.pangrova.config.constants.WorkerOptions;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.compaction.CompactionMaintenanceProvider;
 import org.pangrova.connector.api.compaction.CompactionPlan;
@@ -281,7 +282,8 @@ final class PaimonRetainedCompactionStageProbe {
         var originalDeployment = recorded.admission().declaration();
         var resources = new PaimonWorkerCompactionResources(originalDeployment,
                 recorded.admission().key().tenant(), originalDeployment.properties(), authority::openIssuedStage, drafts,
-                16_000_000, 128_000_000L, ignored -> stores.get());
+                WorkerOptions.COMPACTION_STAGE_FILE_LIMIT.defaultValue(),
+                WorkerOptions.COMPACTION_STAGE_SPOOL_LIMIT.defaultValue(), ignored -> stores.get());
         assertThat(resources.supports(request, expected)).isTrue();
         var originalStage = authority.openIssuedStage(request);
         assertThat(originalStage.originalMembers(0, 1))

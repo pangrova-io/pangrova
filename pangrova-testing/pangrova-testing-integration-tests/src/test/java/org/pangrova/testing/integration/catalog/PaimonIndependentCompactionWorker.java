@@ -1,5 +1,6 @@
 package org.pangrova.testing.integration.catalog;
 
+import org.pangrova.config.constants.WorkerOptions;
 import com.sun.net.httpserver.HttpServer;
 import com.sun.net.httpserver.HttpsServer;
 import org.pangrova.common.enums.StorageType;
@@ -65,8 +66,8 @@ import static org.awaitility.Awaitility.await;
 final class PaimonIndependentCompactionWorker implements AutoCloseable {
     private static final String WORKER_ID = "paimon-compact-worker";
     private static final long JVM_HEADROOM = 512L * 1024 * 1024;
-    private static final long FILE_LIMIT = 16_000_000L;
-    private static final long SPOOL_LIMIT = 128_000_000L;
+    private static final long FILE_LIMIT = WorkerOptions.COMPACTION_STAGE_FILE_LIMIT.defaultValue();
+    private static final long SPOOL_LIMIT = WorkerOptions.COMPACTION_STAGE_SPOOL_LIMIT.defaultValue();
     private static final Duration START_TIMEOUT = Duration.ofSeconds(30);
     private static final Duration STAGE_TIMEOUT = Duration.ofSeconds(90);
     private static final Duration CHILD_TIMEOUT = Duration.ofSeconds(180);

@@ -35,8 +35,7 @@ public final class PaimonWorkerCompactionResources implements CompactionWorkerRe
     private final Map<String, String> resolved;
     private final PaimonCompactionAuthority.WorkerAccess authority;
     private final Path drafts;
-    private final long fileLimit;
-    private final long spoolLimit;
+    private final DraftBudget host;
     private final Function<StorageProfile, ObjectStoreAccessorProvider> providers;
 
     /** Builds the tenant-local resources from the already resolved immutable deployment. */
@@ -53,13 +52,10 @@ public final class PaimonWorkerCompactionResources implements CompactionWorkerRe
         this.resolved = Map.copyOf(resolvedCatalog);
         this.authority = Objects.requireNonNull(authority);
         this.drafts = Objects.requireNonNull(drafts);
-        if (!drafts.isAbsolute() || !Files.isDirectory(drafts)
-                || fileLimit <= 0 || fileLimit > PaimonSharedObjectFileIO.MAX_METADATA_BYTES
-                || spoolLimit < fileLimit || spoolLimit > PaimonWriteStage.MAX_SPOOL_BYTES) {
-            throw new IllegalArgumentException("Invalid Paimon Worker staging resource limits");
+        if (!drafts.isAbsolute() || !Files.isDirectory(drafts)) {
+            throw new IllegalArgumentException("Invalid Paimon Worker staging directory");
         }
-        this.fileLimit = fileLimit;
-        this.spoolLimit = spoolLimit;
+        this.host = DraftBudget.host(fileLimit, spoolLimit);
         this.providers = Objects.requireNonNull(providers);
         if (!"paimon".equals(declaration.provider()) || !"pangrova".equals(resolved.get("metastore"))
                 || !"pangrova".equals(declaration.properties().get("metastore"))) {
@@ -75,7 +71,8 @@ public final class PaimonWorkerCompactionResources implements CompactionWorkerRe
     /** Recognition is metadata-only. Membership, provider capability and lease are checked by open. */
     @Override
     public boolean supports(TaskRequest request, CompactionStageCodec.Work work) {
-        return tenant.equals(request.getSecurity().getTenantId()) && recognizes(declaration, request, work, spoolLimit);
+        return tenant.equals(request.getSecurity().getTenantId())
+                && recognizes(declaration, request, work, host.spoolBytes());
     }
 
     static boolean recognizes(SourceCatalogDeclaration declaration, TaskRequest request, CompactionStageCodec.Work work,
@@ -95,8 +92,8 @@ public final class PaimonWorkerCompactionResources implements CompactionWorkerRe
                 && (declaration.allowedTenants().isEmpty()
                         || declaration.allowedTenants().contains(request.getSecurity().getTenantId()))
                 && "PAIMON".equals(plan.table().format())
-                && grant.getSpillBytes() >= spoolLimit
-                && plan.budget().maxOutputBytesPerGroup() <= spoolLimit;
+                && plan.budget().maxOutputBytesPerGroup() <= DraftBudget.effectiveSpool(spoolLimit,
+                        grant.getSpillBytes());
     }
 
     @Override
@@ -118,7 +115,34 @@ public final class PaimonWorkerCompactionResources implements CompactionWorkerRe
         var physical = new PaimonCompactionGroupBudget(
                 PaimonManifestClosure.Budget.MAX_OBJECTS, budget.maxInputBytesPerGroup(),
                 PaimonManifestClosure.Budget.MAX_OBJECTS, budget.maxOutputBytesPerGroup());
-        return new StageLease(reservation, location, physical, work);
+        var task = host.forTask(request.getResourceGrant().getSpillBytes(), budget.maxOutputBytesPerGroup());
+        return new StageLease(reservation, location, physical, work, task);
+    }
+
+    /** Effective limits never exceed either the SDK's existing bounds or this original task's grant. */
+    record DraftBudget(long fileBytes, long spoolBytes) {
+        DraftBudget {
+            if (fileBytes <= 0 || fileBytes > PaimonSharedObjectFileIO.MAX_METADATA_BYTES
+                    || spoolBytes < fileBytes || spoolBytes > PaimonWriteStage.MAX_SPOOL_BYTES) {
+                throw new IllegalArgumentException("Invalid Paimon compaction draft limits");
+            }
+        }
+
+        static DraftBudget host(long file, long spool) {
+            if (file <= 0 || spool < file) throw new IllegalArgumentException("Invalid Worker draft ceilings");
+            return new DraftBudget(Math.min(file, PaimonSharedObjectFileIO.MAX_METADATA_BYTES),
+                    Math.min(spool, PaimonWriteStage.MAX_SPOOL_BYTES));
+        }
+
+        static long effectiveSpool(long host, long grant) {
+            return Math.min(Math.min(host, PaimonWriteStage.MAX_SPOOL_BYTES), grant);
+        }
+
+        DraftBudget forTask(long grant, long maxOutput) {
+            long spool = effectiveSpool(spoolBytes, grant);
+            if (maxOutput > spool) throw new IllegalArgumentException("Paimon original output exceeds its grant");
+            return new DraftBudget(Math.min(fileBytes, maxOutput), spool);
+        }
     }
 
     /** Scoped SDK session and already issued physical reservation. Never creates authority locally. */
@@ -127,11 +151,13 @@ public final class PaimonWorkerCompactionResources implements CompactionWorkerRe
         private final ObjectLocation location;
         private final PaimonCompactionGroupBudget physical;
         private final CompactionStageCodec.Work work;
+        private final DraftBudget task;
         private final PaimonRetainedCompactionPlanning.Opening opening = new PaimonRetainedCompactionPlanning.Opening();
         private Path local;
 
         StageLease(PaimonCompactionAuthority.StageReservations reservation, ObjectLocation location,
-                PaimonCompactionGroupBudget physical, CompactionStageCodec.Work work) {
+                PaimonCompactionGroupBudget physical, CompactionStageCodec.Work work, DraftBudget task) {
+            this.task = task;
             this.reservation = reservation;
             this.location = location;
             this.physical = physical;
@@ -161,7 +187,7 @@ public final class PaimonWorkerCompactionResources implements CompactionWorkerRe
                 local = Files.createTempDirectory(drafts, "compact-");
                 var spill = Files.createDirectory(local.resolve("spill"));
                 return session.stage(page, attempt, reservation, local, spill,
-                        Math.min(fileLimit, attempt.plan().budget().maxOutputBytesPerGroup()), spoolLimit,
+                        task.fileBytes(), task.spoolBytes(),
                         active).receipt();
             } catch (IOException failure) {
                 throw new UncheckedIOException("Cannot execute retained Paimon Worker stage", failure);
