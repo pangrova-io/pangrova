@@ -98,6 +98,7 @@ import org.pangrova.protocol.catalog.LanceOrdinaryFinalObjects;
 import org.pangrova.protocol.catalog.LanceScalarIndexAuthority;
 import org.pangrova.protocol.catalog.LanceScalarIndexEvidence;
 import org.pangrova.protocol.catalog.LanceScalarIndexProposal;
+import org.pangrova.protocol.catalog.LanceScalarIndexCommandProof;
 
 /** Sole metadata authority for managed immutable source manifests and their durable write intents. */
 public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, SourceExactClosureAuthority,
@@ -1443,6 +1444,96 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         JdbcSourceObjectRegistrar.register(connection, deployment, reservation, prepared,
                 new SourceObjectPage(0, "", objects, inventory, true));
         return prepared;
+    }
+
+    @Override public void requireIndexCommandProof(LanceScalarIndexCommandProof proof) {
+        var reference = proof.source();
+        if (!deployment.equals(reference.deployment())) {
+            throw new SecurityException("Scalar index command belongs to another deployment");
+        }
+        var owner = currentOwner.apply(proof.executionId());
+        transaction(connection -> {
+            AuthorizationTransactionGate.lockPublication(connection);
+            requireExecutionOwner(connection, owner);
+            requireIndexLease(proof.lease(), owner);
+            guard.requireCatalog(connection, reference.tenant());
+            var intent = JdbcSourceMutationIntents.indexTarget(connection, proof.executionId(), proof.fingerprint(),
+                    reference);
+            var target = intent.target();
+            requireStableIncarnation(head(connection, target.key(), true), target);
+            JdbcSourceNamespace.requireCurrent(connection, deployment, reference.datasetUri());
+            JdbcSourceNamespace.requireCurrentScope(connection, deployment, reference.datasetUri(),
+                    reference.exactRevisionScopeSha256());
+            var source = byFingerprint(connection, target, reference.membershipId()).orElseThrow();
+            if (!sameReference(source.reference(), reference)) {
+                throw new IllegalStateException("Scalar index command differs from its original accepted source");
+            }
+            var inventory = completeCompactionInventory(connection, source.reference());
+            var proposal = new LanceScalarIndexProposal(proof.executionId(), proof.principal(), source,
+                    target, inventory.closure(), inventory.data(), intent.fieldId(), intent.fieldName(),
+                    intent.indexName(), proof.budget());
+            var original = reopenIndex(connection, proposal, owner).orElseThrow().issued();
+            proof.requireOriginal(original);
+            if (proof.operation() != LanceScalarIndexCommandProof.Operation.RETIRE) {
+                requireCurrentMutationBase(connection, source);
+            }
+            requireIndexStageProof(connection, owner, original, proof);
+            requireExecutionOwner(connection, owner);
+            return null;
+        });
+    }
+
+    /** The original V194 and V192 owners independently retain the only eligible command states. */
+    private void requireIndexStageProof(Connection connection, ExecutionAnchor owner,
+            LanceScalarIndexAuthority.Issued original, LanceScalarIndexCommandProof proof) throws SQLException {
+        var reservation = original.request().reservation();
+        var state = requireReservation(connection, reservation, false);
+        requireScopedReservation(connection, reservation);
+        if (!(proof.operation() == LanceScalarIndexCommandProof.Operation.RETIRE
+                ? "ACCEPTED".equals(state) : "PREPARING".equals(state))) {
+            throw new IllegalStateException("Scalar index command is outside its original publication state");
+        }
+        switch (proof.operation()) {
+            case PREPARE -> {
+                if (original.joined().isPresent()) {
+                    throw new IllegalStateException("Original scalar index preparation has already joined");
+                }
+                JdbcSourcePreparationInvocations.requirePendingIndex(connection, original.invocation(), owner);
+            }
+            case MEMBER -> {
+                var prepared = original.joined().orElseThrow();
+                var retained = JdbcSourceIndexOutputs.memberForProof(connection, prepared, proof.slot(),
+                        proof.ordinal());
+                var required = proof.reopensAcknowledgement()
+                        ? org.pangrova.protocol.catalog.enums.CatalogWriteObjectState.ACKNOWLEDGED
+                        : org.pangrova.protocol.catalog.enums.CatalogWriteObjectState.STARTED;
+                if (retained.state() != required) {
+                    throw new IllegalStateException("Scalar index member lacks its original transfer state");
+                }
+                proof.requireMember(prepared, retained.revision());
+            }
+            case OBSERVE -> {
+                var observation = JdbcSourceMutationPreparations.readIndexObservation(connection, original,
+                        verifiedIndex(connection, original)).orElseThrow();
+                if (observation.joined().isPresent()) {
+                    throw new IllegalStateException("Original scalar index observation has already joined");
+                }
+                proof.requireObservation(observation);
+                JdbcSourcePreparationInvocations.requirePendingIndex(connection, observation.invocation(), owner);
+            }
+            case RETIRE -> {
+                var observation = JdbcSourceMutationPreparations.readIndexObservation(connection, original,
+                        verifiedIndex(connection, original)).orElseThrow();
+                proof.requireRetirement(observation);
+                var accepted = byFingerprint(connection, reservation.base(), reservation.fingerprint())
+                        .orElseThrow();
+                if (accepted.reference().version() != original.request().proposal().target().version()) {
+                    throw new IllegalStateException("Original scalar index retirement lacks accepted publication");
+                }
+                JdbcSourceExactClosures.accepted(connection, accepted.reference()).orElseThrow();
+            }
+            default -> throw new IllegalArgumentException("Missing original scalar index command phase");
+        }
     }
 
     @Override public LanceScalarIndexAuthority.Issued issueIndex(LanceScalarIndexEvidence.Request request,

@@ -229,7 +229,8 @@ public final class CoordinatorHttpServer {
                 boolean receipt = request instanceof jakarta.servlet.http.HttpServletRequest http
                         && ("/v1/task/file-custody".equals(http.getRequestURI())
                             || "/v1/task/ordinary-publication/proof".equals(http.getRequestURI())
-                            || "/v1/task/ordinary-publication/complete".equals(http.getRequestURI()));
+                            || "/v1/task/ordinary-publication/complete".equals(http.getRequestURI())
+                            || "/v1/task/scalar-index/proof".equals(http.getRequestURI()));
                 if ((privatePort != receipt) || (privatePort && (!request.isSecure()
                         || !"POST".equals(((jakarta.servlet.http.HttpServletRequest) request).getMethod())))) {
                     ((jakarta.servlet.http.HttpServletResponse) response)

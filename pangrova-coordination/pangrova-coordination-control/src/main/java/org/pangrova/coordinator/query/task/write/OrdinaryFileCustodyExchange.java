@@ -9,6 +9,11 @@ import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority;
 import org.pangrova.protocol.catalog.LanceOrdinaryAcknowledgement;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.protocol.catalog.LanceOrdinaryFinalObjects;
+import org.pangrova.protocol.catalog.LanceScalarIndexAuthority;
+import org.pangrova.protocol.catalog.LanceScalarIndexCommandProof;
+import org.pangrova.protocol.catalog.LanceScalarIndexEvidence;
+import org.pangrova.protocol.v2.RuntimeCommand;
+import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.protocol.http.OrdinaryPublicationCandidateSubmission;
 import org.pangrova.protocol.v2.PrepareDistributedWriteRequest;
 import org.pangrova.protocol.v2.PrepareDistributedWriteResult;
@@ -73,6 +78,17 @@ public final class OrdinaryFileCustodyExchange {
         this.authorities = Objects.requireNonNull(authorities);
         this.completion = Objects.requireNonNull(completion);
         this.acknowledgementRetention = acknowledgementRetention;
+    }
+
+    /** The existing original source authority confirms, but never creates, this command. */
+    public RuntimeCommand proveScalarIndex(LanceScalarIndexEvidence.Worker authenticated, RuntimeCommand command)
+            throws InvalidProtocolBufferException {
+        var proof = LanceScalarIndexCommandProof.from(command, authenticated);
+        if (!(authorities.apply(proof.source().deployment()) instanceof LanceScalarIndexAuthority original)) {
+            throw new IllegalStateException("Original scalar index authority is not installed");
+        }
+        original.requireIndexCommandProof(proof);
+        return command;
     }
 
     /** Resolve the retained original task and transact its one existing slot for this authenticated Worker. */

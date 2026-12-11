@@ -164,6 +164,15 @@ final class JdbcSourceIndexOutputs {
                 .findFirst().orElseThrow(() -> new IllegalArgumentException("Index slot differs from original roster"));
     }
 
+    /** Reopen the original member slot without modifying its transfer state. */
+    static Recorded memberForProof(Connection connection, Prepared prepared, UUID id, int ordinal)
+            throws SQLException {
+        if (ordinal < 0 || ordinal >= prepared.candidate().indexMembers().size()) {
+            throw new IllegalArgumentException("Index member exceeds its original closed roster");
+        }
+        return require(connection, prepared, new Slot(id, prepared.candidate().outputs().get(ordinal)));
+    }
+
     static void start(Connection connection, Prepared prepared, Slot slot) throws SQLException {
         if (require(connection, prepared, slot).state() != CatalogWriteObjectState.RESERVED) {
             throw new IllegalStateException("Only the original unsubmitted index output may start");

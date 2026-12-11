@@ -84,6 +84,9 @@ public interface LanceScalarIndexAuthority {
         }
     }
 
+    /** Read-only confirmation from the original enrolled command owner. */
+    void requireIndexCommandProof(LanceScalarIndexCommandProof proof);
+
     Issued issueIndex(Request request, String endpoint, byte[] authorizationScope);
     Optional<Issued> reopenIndex(LanceScalarIndexProposal proposal);
     Issued joinIndex(Issued issued, Prepared actual);

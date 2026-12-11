@@ -2,6 +2,9 @@ package org.pangrova.persistence.catalog.postgresql.source;
 
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.SourceSchemaEvolutionIntent;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.SourceRowDeletionIntent;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.connector.api.metadata.SourceTableState;
@@ -72,6 +75,53 @@ final class JdbcSourceMutationIntents {
     }
 
     private JdbcSourceMutationIntents() {}
+
+    record IndexTarget(SourceTableState target, int fieldId, String fieldName, String indexName) {}
+
+    /** The command may only reopen a target already retained by its original mutation owner. */
+    static IndexTarget indexTarget(Connection connection, String executionId, String fingerprint,
+            AcceptedSourceSnapshot source) throws SQLException {
+        try (var query = connection.prepareStatement("""
+                SELECT i.tenant_id,i.schema_name,i.table_name,i.table_id,i.dataset_uri,i.generation,
+                    i.target_revision,i.target_version,i.row_count,i.target_schema_sha256,i.target_payload,
+                    i.field_id,i.source_name,i.target_name
+                FROM managed_source_mutation_intents i
+                JOIN managed_source_mutation_preparations m ON m.execution_id=i.execution_id
+                WHERE i.execution_id=? AND m.fingerprint=? AND i.operation='CREATE_SCALAR_INDEX'
+                    AND i.catalog_name=? AND i.catalog_incarnation=? AND i.catalog_revision=?
+                    AND i.tenant_id=? AND i.table_id=? AND i.generation=? AND i.dataset_uri=?
+                    AND i.base_membership_id=? AND i.base_version=? AND i.base_revision_scope_sha256=?
+                FOR SHARE OF i
+                """)) {
+            int parameter = 1;
+            query.setString(parameter++, executionId);
+            query.setString(parameter++, fingerprint);
+            var deployment = source.deployment();
+            query.setString(parameter++, deployment.catalog());
+            query.setString(parameter++, deployment.incarnation());
+            query.setLong(parameter++, deployment.revision());
+            query.setString(parameter++, source.tenant());
+            query.setString(parameter++, source.tableId());
+            query.setLong(parameter++, source.generation());
+            query.setString(parameter++, source.datasetUri());
+            query.setString(parameter++, source.membershipId());
+            query.setLong(parameter++, source.version());
+            query.setString(parameter++, source.exactRevisionScopeSha256());
+            try (var row = query.executeQuery()) {
+                if (!row.next()) {
+                    throw new IllegalStateException("Original scalar index command has no retained intent");
+                }
+                var key = new SourceTableKey(row.getString("tenant_id"), new SchemaTableName(
+                        row.getString("schema_name"), row.getString("table_name")));
+                var target = new SourceTableState(key, row.getString("table_id"), row.getString("dataset_uri"),
+                        row.getLong("generation"), row.getLong("target_revision"), row.getLong("target_version"),
+                        row.getLong("row_count"), row.getBytes("target_schema_sha256"),
+                        row.getBytes("target_payload"));
+                return new IndexTarget(target, row.getInt("field_id"), row.getString("source_name"),
+                        row.getString("target_name"));
+            }
+        }
+    }
 
     static void record(Connection connection, SourceSchemaEvolutionIntent intent, ExecutionAnchor owner)
             throws SQLException {

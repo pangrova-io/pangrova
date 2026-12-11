@@ -33,6 +33,12 @@ final class RegisteredWorkerCertificates implements Function<X509Certificate, Op
     }
 
     @Override public Optional<WorkerExecutionIdentity> apply(X509Certificate peer) {
+        return registration(peer).map(identity ->
+                new WorkerExecutionIdentity(identity.admissionDomainId(), identity.incarnationId()));
+    }
+
+    /** The same enrolled leaf and live heartbeat identify the complete registered process. */
+    Optional<WorkerRegistrationIdentity> registration(X509Certificate peer) {
         final String pin;
         try {
             pin = Sha256Digests.sha256Hex(peer.getEncoded());
@@ -45,6 +51,6 @@ final class RegisteredWorkerCertificates implements Function<X509Certificate, Op
         return workers.getWorker(expected.workerId())
                 .filter(worker -> expected.equals(worker.registrationIdentity()))
                 .filter(worker -> worker.lastHeartbeatMs() > now - maxAgeMs && worker.lastHeartbeatMs() <= now)
-                .map(worker -> new WorkerExecutionIdentity(worker.admissionDomainId(), worker.incarnationId()));
+                .map(worker -> worker.registrationIdentity());
     }
 }

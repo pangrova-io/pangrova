@@ -114,6 +114,9 @@ public final class RequestLimitFilter implements ContainerRequestFilter {
         if (AuthenticationFilter.hasInternalServiceIdentity(requestContext)
                 && "POST".equals(requestContext.getMethod())) {
             String normalized = path.startsWith("/") ? path.substring(1) : path;
+            if ("v1/task/scalar-index/proof".equals(normalized)) {
+                return org.pangrova.protocol.catalog.LanceScalarIndexCommandProof.MAX_BODY_BYTES;
+            }
             if ("v1/task/ordinary-publication/proof".equals(normalized)) {
                 return org.pangrova.protocol.rest.task.OrdinaryPublicationWire.MAX_REQUEST_BYTES + 1024;
             }

@@ -184,6 +184,25 @@ final class JdbcSourcePreparationInvocations {
         }
     }
 
+    /** Only the retained original unjoined invocation may receive the authenticated command proof. */
+    static void requirePendingIndex(Connection connection, SourcePrepareInvocation invocation, ExecutionAnchor owner)
+            throws SQLException {
+        try (var query = connection.prepareStatement("""
+                SELECT * FROM managed_source_prepare_invocations WHERE invocation_id=? FOR SHARE
+                """)) {
+            query.setString(1, invocation.invocationId());
+            try (var row = query.executeQuery()) {
+                if (!row.next() || !"ISSUED".equals(row.getString("state")) || !sameIssuance(invocation, row)
+                        || row.getBytes("response_sha256") != null
+                        || !owner.ownerId().equals(row.getString("issued_owner_id"))
+                        || !owner.ownerIncarnation().equals(row.getString("issued_owner_incarnation"))
+                        || owner.fencingToken() != row.getLong("issued_owner_token")) {
+                    throw new IllegalStateException("Scalar index command lacks its original pending SDK invocation");
+                }
+            }
+        }
+    }
+
     private static boolean sameIssuance(SourcePrepareInvocation invocation, ResultSet row) throws SQLException {
         return invocation.fingerprint().equals(row.getString("fingerprint"))
                 && invocation.executionId().equals(row.getString("execution_id"))

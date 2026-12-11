@@ -332,6 +332,13 @@ class JdbcSourceMutationIssuanceIntegrationTest {
         var issued = catalog.issueIndex(request, "https://worker.fixture", scope);
         assertThat(issued.firstDispatch()).isTrue();
         assertThat(issued.joined()).isEmpty();
+        var command = org.pangrova.protocol.v2.RuntimeCommand.newBuilder()
+                .setProtocol(org.pangrova.protocol.descriptor.CanonicalProtocolIdentity.current())
+                .setCommandType(org.pangrova.protocol.v2.RuntimeCommandType
+                        .RUNTIME_COMMAND_TYPE_PREPARE_LANCE_SCALAR_INDEX)
+                .setPayload(com.google.protobuf.Any.pack(request.wire())).build();
+        catalog.requireIndexCommandProof(org.pangrova.protocol.catalog.LanceScalarIndexCommandProof.from(
+                command, worker));
         fixture.moveOwner();
         var recovered = newCatalog(source, fixture.owner()).reopenIndex(proposal).orElseThrow();
         assertThat(recovered.firstDispatch()).isFalse();

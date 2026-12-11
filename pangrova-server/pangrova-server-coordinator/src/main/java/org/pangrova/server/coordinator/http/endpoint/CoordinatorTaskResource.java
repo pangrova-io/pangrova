@@ -20,6 +20,9 @@ import jakarta.ws.rs.core.Context;
 import jakarta.ws.rs.core.Response;
 import org.pangrova.coordinator.query.task.TaskStatusReceiver;
 import org.pangrova.coordinator.query.task.write.OrdinaryFileCustodyExchange;
+import org.pangrova.protocol.catalog.LanceScalarIndexCommandProof;
+import org.pangrova.protocol.catalog.LanceScalarIndexEvidence;
+import org.pangrova.protocol.v2.RuntimeCommand;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.http.TaskFileCustodyReply;
 import org.pangrova.protocol.http.TaskFileCustodyRequest;
@@ -87,6 +90,26 @@ public final class CoordinatorTaskResource {
             return exchange.reopenPublication(worker, OrdinaryPublicationProofRequest.parseFrom(payload));
         }
 
+        /** Only the actual enrolled certificate may reopen an already issued scalar SDK command. */
+        public byte[] proveScalarIndex(X509Certificate peer, InputStream body) throws IOException {
+            if (!(verifiedPeers instanceof RegisteredWorkerCertificates registered)) {
+                throw new jakarta.ws.rs.ForbiddenException();
+            }
+            var identity = registered.registration(Objects.requireNonNull(peer))
+                    .orElseThrow(jakarta.ws.rs.ForbiddenException::new);
+            var payload = body.readNBytes(LanceScalarIndexCommandProof.MAX_BODY_BYTES + 1);
+            if (payload.length > LanceScalarIndexCommandProof.MAX_BODY_BYTES) {
+                throw new jakarta.ws.rs.WebApplicationException(Response.Status.REQUEST_ENTITY_TOO_LARGE);
+            }
+            var original = RuntimeCommand.parseFrom(payload);
+            if (!java.security.MessageDigest.isEqual(payload, original.toByteArray())) {
+                throw new IllegalArgumentException("Scalar index proof requires canonical command bytes");
+            }
+            var selected = new LanceScalarIndexEvidence.Worker(identity.workerId(),
+                    identity.admissionDomainId(), identity.incarnationId());
+            return exchange.proveScalarIndex(selected, original).toByteArray();
+        }
+
         /** Only original authenticated Worker joined candidate bytes reach the real final owner. */
         public org.pangrova.protocol.v2.PrepareDistributedWriteResult completePublication(
                 X509Certificate peer, InputStream body) throws IOException {
@@ -147,6 +170,29 @@ public final class CoordinatorTaskResource {
         try {
             var reply = custody.orElseThrow().reopenPublication(chain[0], body);
             return Response.ok(reply.toByteArray(), TaskStatusWire.MEDIA_TYPE).build();
+        } catch (InvalidProtocolBufferException | IllegalArgumentException malformed) {
+            return Response.status(Response.Status.BAD_REQUEST).build();
+        } catch (SecurityException denied) {
+            return Response.status(Response.Status.FORBIDDEN).build();
+        } catch (IllegalStateException unavailable) {
+            return Response.status(Response.Status.CONFLICT).build();
+        }
+    }
+
+    /** Read-only original scalar command proof on the existing private registered mTLS listener. */
+    @POST
+    @Path("/scalar-index/proof")
+    public Response scalarIndexProof(InputStream body, @Context ContainerRequestContext context,
+            @Context HttpServletRequest transport) throws IOException {
+        AuthenticationFilter.requireInternalServiceIdentity(context);
+        if (custody.isEmpty()) return Response.status(Response.Status.SERVICE_UNAVAILABLE).build();
+        if (!transport.isSecure() || !(transport.getAttribute("jakarta.servlet.request.X509Certificate")
+                instanceof X509Certificate[] chain) || chain.length == 0) {
+            return Response.status(Response.Status.FORBIDDEN).build();
+        }
+        try {
+            var reply = custody.orElseThrow().proveScalarIndex(chain[0], body);
+            return Response.ok(reply, TaskStatusWire.MEDIA_TYPE).build();
         } catch (InvalidProtocolBufferException | IllegalArgumentException malformed) {
             return Response.status(Response.Status.BAD_REQUEST).build();
         } catch (SecurityException denied) {
