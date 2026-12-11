@@ -184,10 +184,63 @@ class FeatureExportAllocationTest {
         });
     }
 
+    @Test
+    void independentUnionAllocatesTheActualProtectedFourPartitionPlan() {
+        var root = CalciteSchema.createRootSchema(false);
+        var schema = root.plus().add("lake", new AbstractSchema()).add("raw", new AbstractSchema());
+        var table = new AbstractTable() {
+            @Override public RelDataType getRowType(RelDataTypeFactory factory) {
+                return factory.builder().add("id", SqlTypeName.BIGINT).add("label", SqlTypeName.VARCHAR).build();
+            }
+        };
+        schema.add("source", table);
+        schema.add("other", table);
+        var planner = new PangrovaPlanner(root, List.of("lake", "raw"));
+        var compiler = new SqlCompiler(planner, new SubstraitConverter(), new SubstraitPlanSerializer());
+        var planned = planner.plan("SELECT id FROM lake.raw.source UNION ALL SELECT id FROM lake.raw.other")
+                .toPlannedQuery();
+        var graph = planned.serializeAuthorizedStageGraph(compiler, 4);
+        assertThat(graph.stages()).hasSize(1);
+        var stage = graph.stages().get(0);
+        assertThat(stage.parallelism()).isEqualTo(4);
+        String right = "lake.raw.other";
+        var sourceIds = Set.of(SOURCE, right);
+        var branches = IndependentUnionInputs.prove(stage.serializedPlan().planBytes(), sourceIds).orElseThrow();
+        assertThat(branches).extracting(IndependentUnionInputs.Branch::ordinal).containsExactly(0, 1);
+        assertThat(branches).extracting(IndependentUnionInputs.Branch::sourceId).containsExactly(SOURCE, right);
+        var leftSplits = List.of(partition(SOURCE, "left-0", 1200), partition(SOURCE, "left-1", 60));
+        var rightSplits = List.of(partition(right, "right-0", 300), partition(right, "right-1", 40));
+        var allocations = Map.of(SOURCE, leftSplits, right, rightSplits);
+        var allocation = FeatureExportStageGraph.fixedAllocation(graph, allocations);
+        assertThat(allocation.pages(stage.stageId())).hasSize(4);
+        assertThat(allocation.pages(stage.stageId()).stream().flatMap(List::stream))
+                .containsExactlyInAnyOrderElementsOf(List.of(
+                        leftSplits.get(0), leftSplits.get(1), rightSplits.get(0), rightSplits.get(1)));
+        var export = TabularExportPlanBuilder.build(stage.serializedPlan().planBytes());
+        var binding = OperatorBinding.newBuilder().setPlanNodeId(export.planNodeId())
+                .setCapability(export.capability()).build();
+        var prepared = FeatureExportStageGraph.prepare(graph, "independent-union", allocations,
+                binding, 2, Optional.empty(), Optional.of(allocation));
+        assertThat(prepared.graph().stages().get(0).parallelism()).isEqualTo(4);
+        assertThat(prepared.pages()).hasSize(4);
+        assertThat(prepared.pages().stream().flatMap(page -> page.splits().stream()))
+                .containsExactlyInAnyOrderElementsOf(List.of(
+                        leftSplits.get(0), leftSplits.get(1), rightSplits.get(0), rightSplits.get(1)));
+        assertThat(CompiledScanSchemas.occurrences(export.planBytes()))
+                .extracting(CompiledScanSchemas.ReadOccurrence::sourceId).containsExactly(SOURCE, right);
+        assertThat(FeatureExportStageGraph.fixedAllocation(graph,
+                Map.of(right, List.of(rightSplits.get(1), rightSplits.get(0)),
+                        SOURCE, List.of(leftSplits.get(1), leftSplits.get(0)))).sha256())
+                .isEqualTo(allocation.sha256());
+    }
+
     private static void requireOriginalAllocation(AuthorizedStageGraph graph, Set<String> sources) {
         var splits = new java.util.HashMap<String, List<GenerationSplit>>();
         sources.forEach(source -> splits.put(source, List.of(partition(source, source + "-object", 100))));
-        if (graph.stages().stream().anyMatch(stage -> stage.sources().size() > 1 && stage.parallelism() != 1)) {
+        if (graph.stages().stream().anyMatch(stage -> stage.sources().size() > 1 && stage.parallelism() != 1
+                && IndependentUnionInputs.prove(stage.serializedPlan().planBytes(), stage.sources().stream()
+                        .map(SplitSourceDescriptor::qualifiedName).collect(java.util.stream.Collectors.toSet()))
+                        .isEmpty())) {
             assertThatThrownBy(() -> FeatureExportStageGraph.fixedAllocation(graph, splits))
                     .hasMessageContaining("one proven partition");
             return;

@@ -96,7 +96,13 @@ final class FeatureExportStageGraph {
         // Simultaneous multiple local inputs require their compiled partitioning proof.
         // This fixed allocator must not independently scatter both sides of an unproven join.
         if (ids.size() > 1 && stage.parallelism() != 1) {
-            throw new IllegalArgumentException("Several local export inputs require one proven partition");
+            var branches = IndependentUnionInputs.prove(stage.serializedPlan().planBytes(), Set.copyOf(ids));
+            if (branches.isEmpty()) {
+                throw new IllegalArgumentException("Several local export inputs require one proven partition");
+            }
+            // A split belongs to exactly one original branch. Every stage task still evaluates the
+            // same protected UNION ALL, with its allocated subset of source-native split descriptors.
+            ids = branches.orElseThrow().stream().map(IndependentUnionInputs.Branch::sourceId).toList();
         }
         return ids.stream().flatMap(id -> sources.get(id).stream()).toList();
     }
