@@ -59,6 +59,7 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
     private volatile boolean closed = false;
     private volatile org.pangrova.worker.catalog.WorkerCatalogRuntime catalogRuntime;
     private volatile org.pangrova.worker.copy.CopyStageLeases copyInputs;
+    private volatile org.pangrova.worker.task.report.RemoteTaskStatusReporter ordinaryFileReporter;
 
     /** Resolves the Native owner for COPY-specific operations outside normal task routing. */
     public static Optional<NativeTaskExecutor> ownerOf(TaskExecutor executor) {
@@ -88,6 +89,15 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
             throw new IllegalStateException("Cannot replace catalogs with Native owners");
         }
         catalogRuntime = java.util.Objects.requireNonNull(runtime);
+    }
+
+    /** Install the Worker deployment's existing, qualified ordinary-file task receipt transport. */
+    @org.pangrova.common.api.annotation.Internal
+    public void setOrdinaryFileReporter(org.pangrova.worker.task.report.RemoteTaskStatusReporter reporter) {
+        if (!creationOwners.isEmpty()) {
+            throw new IllegalStateException("Cannot replace custody transport with Native owners");
+        }
+        ordinaryFileReporter = java.util.Objects.requireNonNull(reporter);
     }
 
     /** Creates an executor for the Native Worker-local data plane. */
@@ -151,12 +161,30 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
             }
             var trace = request.getTraceContext();
             byte[] localBytes = local.toByteArray();
-            owner.enteredNative = true;
-            owner.handle = multipartCallbacks == null
-                    ? NativeRuntime.nativeCreateTaskExecutorWithTraceContext(
-                            localBytes, trace.getTraceId(), trace.getSpanId())
-                    : NativeRuntime.nativeCreateTaskExecutorWithMultipartControl(
-                            localBytes, trace.getTraceId(), trace.getSpanId(), multipartCallbacks);
+            var lance = request.getExecutionOptions().getWrite().getOutputBinding().getLance();
+            if (lance.hasOrdinaryFile()) {
+                if (multipartCallbacks != null || ordinaryFileReporter == null) {
+                    throw new IllegalStateException("Original ordinary file control is unavailable");
+                }
+                var storage = local.getWorkerLocalStorageBindingsList().stream()
+                        .filter(candidate -> candidate.getCatalog().equals(lance.getCatalog())
+                                && candidate.hasOrdinaryOssWritePolicy())
+                        .reduce((first, second) -> {
+                            throw new IllegalStateException("Ambiguous original ordinary file storage policy");
+                        }).orElseThrow(() -> new IllegalStateException("Original ordinary file lease is unavailable"));
+                var callbacks = new org.pangrova.worker.jni.NativeOrdinaryFileCallbacks(
+                        admission, storage.getOrdinaryOssWritePolicy().getScopeSha256(), ordinaryFileReporter);
+                owner.enteredNative = true;
+                owner.handle = NativeRuntime.nativeCreateTaskExecutorWithOrdinaryFileControl(
+                        localBytes, trace.getTraceId(), trace.getSpanId(), callbacks);
+            } else {
+                owner.enteredNative = true;
+                owner.handle = multipartCallbacks == null
+                        ? NativeRuntime.nativeCreateTaskExecutorWithTraceContext(
+                                localBytes, trace.getTraceId(), trace.getSpanId())
+                        : NativeRuntime.nativeCreateTaskExecutorWithMultipartControl(
+                                localBytes, trace.getTraceId(), trace.getSpanId(), multipartCallbacks);
+            }
             if (owner.handle <= 0) {
                 throw new IllegalStateException("JNI creation returned no positive actual handle");
             }

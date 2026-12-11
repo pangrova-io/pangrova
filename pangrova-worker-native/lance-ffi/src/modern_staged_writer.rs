@@ -158,8 +158,32 @@ impl StagedFileFacts {
         allocated_name: &str,
         output: &crate::exact_object::ExactObject,
     ) -> Result<VerifiedStagedFile> {
-        use lance_table::format::{DataFile, Fragment};
         self.verify_allocated_output(root, allocated_name, output).await?;
+        let fragment = self.fragment_after_readback(schema, format, allocated_name, self.content_sha256)?;
+        Ok(VerifiedStagedFile {
+            fragment,
+            receipt: output.original_metadata().clone(),
+            content_sha256: self.content_sha256,
+        })
+    }
+
+    /// The actual original host may supply its independent exact-version
+    /// readback measurement. This still uses the sealed official writer's
+    /// field map and schema; it is not storage or publication authority.
+    pub(crate) fn fragment_after_readback(
+        &self,
+        schema: &Schema,
+        format: ConcreteFileVersion,
+        allocated_name: &str,
+        observed_sha256: [u8; 32],
+    ) -> Result<lance_table::format::Fragment> {
+        use lance_table::format::{DataFile, Fragment};
+        let name = object_store::path::Path::parse(allocated_name)?;
+        if name.as_ref() != allocated_name || name.parts().count() != 1
+            || !allocated_name.ends_with(".lance") || self.content_sha256 != observed_sha256
+        {
+            return Err(Error::invalid_input("Original independently read SDK data differs from the closed file"));
+        }
         if self.format != format
             || !self.semantic_schema.matches(&arrow_schema::Schema::from(schema))
         {
@@ -178,11 +202,7 @@ impl StagedFileFacts {
             .ok_or_else(|| Error::invalid_input("Closed SDK stage has no physical bytes"))?;
         let mut fragment = Fragment::new(0).with_physical_rows(rows);
         fragment.files.push(DataFile::new(allocated_name, fields, columns, format, Some(bytes), None));
-        Ok(VerifiedStagedFile {
-            fragment,
-            receipt: output.original_metadata().clone(),
-            content_sha256: self.content_sha256,
-        })
+        Ok(fragment)
     }
 }
 

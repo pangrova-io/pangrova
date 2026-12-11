@@ -10,6 +10,7 @@ import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority;
 import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority.Issued;
 import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority.Output;
 import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority.Recorded;
+import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority.Role;
 import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority.Slot;
 import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
 
@@ -112,12 +113,12 @@ final class JdbcLanceOrdinaryFileSlots implements LanceOrdinaryFileAuthority.Ses
 
     @Override
     public Recorded reserve(Output actual) {
-        if (actual.bytes() > original.maximumFileBytes()) {
+        if (actual.bytes() > original.maximumBytes(actual.role())) {
             throw new IllegalArgumentException("Ordinary data file exceeds its original staging grant");
         }
         return transactions.run(c -> {
             enrollOwner(c);
-            var retained = retained(c);
+            var retained = retained(c, actual.role());
             if (retained.isPresent()) {
                 var prior = retained.orElseThrow();
                 if (!prior.slot().output().equals(actual)) {
@@ -127,14 +128,15 @@ final class JdbcLanceOrdinaryFileSlots implements LanceOrdinaryFileAuthority.Ses
             }
             var slot = slot(UUID.randomUUID(), actual);
             insert(c, slot);
-            return retained(c).orElseThrow();
+            return retained(c, actual.role()).orElseThrow();
         });
     }
 
     @Override
     public Recorded retained(Output actual) {
         return transactions.run(c -> {
-            var record = retained(c).orElseThrow(() -> new IllegalStateException("No original data slot"));
+            var record = retained(c, actual.role())
+                    .orElseThrow(() -> new IllegalStateException("No original file slot"));
             if (!record.slot().output().equals(actual)) {
                 throw new IllegalStateException("Ordinary closed SDK output differs on replay");
             }
@@ -144,7 +146,7 @@ final class JdbcLanceOrdinaryFileSlots implements LanceOrdinaryFileAuthority.Ses
 
     private Slot slot(UUID id, Output output) {
         return new Slot(id, original.fingerprint(), output, new ExactObjectRevision.Target(StorageType.OSS,
-                context.scope().namespaceId(), URI.create(original.inventory().objectLocation()).getRawPath()
+                context.scope().namespaceId(), URI.create(original.objectUri(output)).getRawPath()
                         .substring(1), output.bytes()));
     }
 
@@ -190,8 +192,8 @@ final class JdbcLanceOrdinaryFileSlots implements LanceOrdinaryFileAuthority.Ses
                 INSERT INTO write_commit_reserved_objects
                 (reservation,fingerprint,execution_id,tenant_id,catalog_name,catalog_incarnation,catalog_revision,
                  schema_name,table_name,control_table_id,format_table_uuid,base_snapshot,provider,storage_scope,
-                 table_root,uri,object_key,bytes,sha256)
-                VALUES(?,?,?,?,?,?,?,?,?,?,NULL,NULL,'OSS',?,?,?,?,?,?)
+                 table_root,uri,object_key,bytes,sha256,ordinary_slot_role)
+                VALUES(?,?,?,?,?,?,?,?,?,?,NULL,NULL,'OSS',?,?,?,?,?,?,?)
                 """)) {
             var d = original.deployment();
             var key = original.source().key();
@@ -208,22 +210,25 @@ final class JdbcLanceOrdinaryFileSlots implements LanceOrdinaryFileAuthority.Ses
             insert.setObject(i++, context.controlTable());
             insert.setString(i++, context.scope().namespaceId());
             insert.setString(i++, context.scope().tableRoot());
-            insert.setString(i++, original.inventory().objectLocation());
+            insert.setString(i++, original.objectUri(slot.output()));
             insert.setString(i++, slot.target().objectKey());
             insert.setLong(i++, slot.output().bytes());
-            insert.setBytes(i, HexFormat.of().parseHex(slot.output().sha256()));
+            insert.setBytes(i++, HexFormat.of().parseHex(slot.output().sha256()));
+            insert.setString(i, slot.output().role().name());
             if (insert.executeUpdate() != 1) throw new IllegalStateException("Ordinary physical slot was not reserved");
         }
     }
 
-    private Optional<Recorded> retained(Connection c) throws SQLException {
+    private Optional<Recorded> retained(Connection c, Role role) throws SQLException {
         try (var read = c.prepareStatement(
-                "SELECT * FROM write_commit_reserved_objects WHERE fingerprint=? FOR UPDATE")) {
+                "SELECT * FROM write_commit_reserved_objects WHERE fingerprint=? "
+                        + "AND ordinary_slot_role=? FOR UPDATE")) {
             read.setString(1, original.fingerprint());
+            read.setString(2, role.name());
             try (var row = read.executeQuery()) {
                 if (!row.next()) return Optional.empty();
                 var slot = slot(row.getObject("reservation", UUID.class),
-                        new Output(row.getLong("bytes"), HexFormat.of().formatHex(row.getBytes("sha256"))));
+                        new Output(role, row.getLong("bytes"), HexFormat.of().formatHex(row.getBytes("sha256"))));
                 if (!matchesSlot(row, slot)) throw new IllegalStateException("Original physical slot differs");
                 var state = CatalogWriteObjectState.valueOf(row.getString("state"));
                 var version = Optional.ofNullable(row.getString("object_version")).map(slot.target()::acknowledged);
@@ -252,13 +257,14 @@ final class JdbcLanceOrdinaryFileSlots implements LanceOrdinaryFileAuthority.Ses
                 && row.getObject("issued_event") == null && "OSS".equals(row.getString("provider"))
                 && context.scope().namespaceId().equals(row.getString("storage_scope"))
                 && context.scope().tableRoot().equals(row.getString("table_root"))
-                && original.inventory().objectLocation().equals(row.getString("uri"))
+                && original.objectUri(slot.output()).equals(row.getString("uri"))
+                && slot.output().role().name().equals(row.getString("ordinary_slot_role"))
                 && slot.target().objectKey().equals(row.getString("object_key"));
     }
 
     private Recorded requireSlot(Connection c, Slot slot) throws SQLException {
         enrollOwner(c);
-        var current = retained(c).orElseThrow();
+        var current = retained(c, slot.output().role()).orElseThrow();
         if (!current.slot().equals(slot)) throw new IllegalArgumentException("Ordinary slot differs from its owner");
         return current;
     }
@@ -308,7 +314,7 @@ final class JdbcLanceOrdinaryFileSlots implements LanceOrdinaryFileAuthority.Ses
             if (current.state() == CatalogWriteObjectState.ACKNOWLEDGED) {
                 advance(c, slot, CatalogWriteObjectState.VERIFIED, originalRevision.versionId());
             }
-            return new CatalogObjectMembership.ExactReceipt(original.inventory().objectLocation(),
+            return new CatalogObjectMembership.ExactReceipt(original.objectUri(slot.output()),
                     originalRevision, digest);
         });
     }

@@ -145,6 +145,12 @@ message TaskStatusAck {
 // Synchronous metadata-only exchange, distinct from sequenced progress/terminal
 // reports. Neither the request nor the reply authenticates a Worker.
 message TaskFileCustodyRequest {
+  enum Role {
+    ROLE_UNSPECIFIED = 0;
+    DATA = 1;
+    TRANSACTION = 2;
+  }
+  Role role = 8;
   string task_id = 1;
   bytes original_seal_sha256 = 2;
   uint64 file_bytes = 3;

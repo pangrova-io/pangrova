@@ -242,6 +242,9 @@ void PlanExecutionDriver::drainWriteOutput(const std::shared_ptr<Execution>& exe
     drainOutputToPhysicalWriter(output_queue_, config_, execution->writeOutputType,
         pool, execution->spillPolicy, write_producer_outcome_,
         PhysicalWriterOwner{metrics_, physical_writer_});
+  } else if (config_.write_config.lance_output && config_.write_config.lance_output->ordinary_file) {
+    drainOutputToOrdinaryLance(output_queue_, config_, execution->writeOutputType, pool,
+        execution->spillPolicy, execution->artifactContext->read_budget, write_producer_outcome_, ordinary_writer_);
   } else if (config_.write_config.lance_output && config_.write_config.lance_output->original_input) {
     drainOutputToRetainedLanceInput(output_queue_, config_, execution->writeOutputType,
         pool, execution->spillPolicy, write_producer_outcome_);

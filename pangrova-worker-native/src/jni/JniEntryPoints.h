@@ -124,6 +124,10 @@ JNIEXPORT jlong JNICALL
 Java_org_pangrova_worker_jni_NativeRuntime_nativeCreateTaskExecutorWithMultipartControl0(
     JNIEnv* env, jclass clazz, jbyteArray taskRequestProto, jstring traceId, jstring spanId, jobject callbacks);
 
+JNIEXPORT jlong JNICALL
+Java_org_pangrova_worker_jni_NativeRuntime_nativeCreateTaskExecutorWithOrdinaryFileControl0(
+    JNIEnv* env, jclass clazz, jbyteArray taskRequestProto, jstring traceId, jstring spanId, jobject callbacks);
+
 JNIEXPORT void JNICALL
 Java_org_pangrova_worker_jni_NativeRuntime_nativeStartTask0(
     JNIEnv* env, jclass clazz, jlong executorHandle);

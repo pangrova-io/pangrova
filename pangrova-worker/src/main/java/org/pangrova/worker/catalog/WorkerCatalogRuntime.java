@@ -42,6 +42,7 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
     private final ConnectorPluginInventory plugins;
     private final Optional<PaimonIssuedTaskRuntime> issuedPaimon;
     private final boolean trainingArtifactQualification;
+    private final boolean ordinaryFileTransport;
     private final ConcurrentHashMap<String, TaskCatalogResources> taskBindings = new ConcurrentHashMap<>();
 
     /** Creates a runtime from trusted deployment and plugin inventories. */
@@ -49,10 +50,11 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
             CatalogDeploymentClient deployments,
             ConnectorPluginInventory plugins,
             SecretResolver secrets, Optional<PaimonIssuedTaskRuntime> issuedPaimon,
-            boolean trainingArtifactQualification) {
+            boolean trainingArtifactQualification, boolean ordinaryFileTransport) {
         this.plugins = plugins;
         this.issuedPaimon = issuedPaimon;
         this.trainingArtifactQualification = trainingArtifactQualification;
+        this.ordinaryFileTransport = ordinaryFileTransport;
         catalogs = new WorkerCatalogRegistry(deployments, plugins, secrets);
     }
 
@@ -65,8 +67,14 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
     /** Opens a role-scoped inventory with separately deployed connector plugin JARs. */
     public static WorkerCatalogRuntime discover(String coordinatorUrl, String internalAuthSecret,
             ClassLoader classLoader, Optional<Path> pluginDirectory) {
+        return discover(coordinatorUrl, internalAuthSecret, classLoader, pluginDirectory, false);
+    }
+
+    /** Enables task-local initial OSS CREATE only in the explicitly enrolled mTLS deployment. */
+    public static WorkerCatalogRuntime discover(String coordinatorUrl, String internalAuthSecret,
+            ClassLoader classLoader, Optional<Path> pluginDirectory, boolean ordinaryFileTransport) {
         return open(coordinatorUrl, internalAuthSecret, classLoader, pluginDirectory,
-                plugins -> Optional.empty(), false);
+                plugins -> Optional.empty(), false, ordinaryFileTransport);
     }
 
     /** Explicitly trusted in-process qualification only; ordinary Worker bootstrap never installs this authority. */
@@ -76,7 +84,7 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
             Path drafts, long spoolLimit) {
         return open(coordinatorUrl, internalAuthSecret, classLoader, Optional.empty(),
                 plugins -> Optional.of(PaimonIssuedTaskRuntime.discover(plugins, authority, drafts, spoolLimit)),
-                false);
+                false, false);
     }
 
     /** Trusted, in-process qualification only. Normal Worker bootstrap never installs this owner. */
@@ -84,7 +92,7 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
     public static WorkerCatalogRuntime discoverTrainingArtifactQualification(String coordinatorUrl,
             String internalAuthSecret, ClassLoader classLoader, Optional<Path> pluginDirectory) {
         return open(coordinatorUrl, internalAuthSecret, classLoader, pluginDirectory,
-                plugins -> Optional.empty(), true);
+                plugins -> Optional.empty(), true, false);
     }
 
     boolean trainingArtifactQualification() {
@@ -94,14 +102,15 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
     private static WorkerCatalogRuntime open(String coordinatorUrl, String internalAuthSecret,
             ClassLoader classLoader, Optional<Path> pluginDirectory,
             Function<ConnectorPluginInventory, Optional<PaimonIssuedTaskRuntime>> issuedPaimon,
-            boolean trainingArtifactQualification) {
+            boolean trainingArtifactQualification, boolean ordinaryFileTransport) {
         var client = new CatalogDeploymentClient(coordinatorUrl, internalAuthSecret);
         var secrets = SecretResolverRegistry.discover(classLoader);
         var plugins = ConnectorPluginInventory.open(classLoader, ConnectorRole.WORKER, pluginDirectory);
         Optional<PaimonIssuedTaskRuntime> issued = Optional.empty();
         try {
             issued = issuedPaimon.apply(plugins);
-            return new WorkerCatalogRuntime(client, plugins, secrets, issued, trainingArtifactQualification);
+            return new WorkerCatalogRuntime(client, plugins, secrets, issued, trainingArtifactQualification,
+                    ordinaryFileTransport);
         } catch (RuntimeException | Error failure) {
             var admitted = issued;
             org.pangrova.common.lifecycle.ResourceCloser.closeAll(failure,
@@ -130,6 +139,10 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
         if (!cdc && !nativeSink && issuedPaimon.isPresent()
                 && issuedPaimon.orElseThrow().recognizes(request)) {
             bindIssuedPaimon(taskId, request, catalogBinding, tenantId);
+            return;
+        }
+        if (output.hasLance() && output.getLance().hasOrdinaryFile()) {
+            bindOrdinaryFile(taskId, request, catalogBinding, tenantId);
             return;
         }
         // Connector instances hold locally resolved credentials. A deployment
@@ -165,6 +178,34 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
         }
     }
 
+    private void bindOrdinaryFile(String taskId, TaskRequest original, CatalogExecutionBinding catalog, String tenant) {
+        if (!ordinaryFileTransport) throw new IllegalStateException("No enrolled ordinary-file Worker transport");
+        OrdinaryFileTaskLease.requireInitialCreate(original);
+        var entry = catalogs.acquireCatalog(catalog, tenant, true);
+        boolean bound = false;
+        try {
+            var runtime = WorkerCatalogRegistry.awaitCatalog(entry);
+            var serialized = original.getExecutionOptions().getWrite().getOutputBinding().getLance().getOutputHandle();
+            var codec = runtime.connector().getOutputHandleCodec();
+            var handle = decodeHandle(codec, serialized);
+            if (!codec.writeColumnNames(handle).equals(requireWriteColumns(serialized))) {
+                throw new IllegalArgumentException("Original file columns differ from the pinned handle");
+            }
+            var lease = OrdinaryFileTaskLease.bind(original, handle, runtime.ordinaryFile());
+            var task = new TaskCatalogResources(() -> catalogs.releaseCatalog(entry), null, lease);
+            publish(taskId, task);
+            bound = true;
+        } finally {
+            if (!bound) catalogs.releaseCatalog(entry);
+        }
+    }
+
+    TaskRequest prepareOrdinaryFile(TaskRequest original) {
+        var task = taskBindings.get(original.getAttempt().getTaskId());
+        if (task == null || task.ordinaryFile() == null) throw new IllegalStateException("No bound original CREATE");
+        return task.ordinaryFile().prepare(original);
+    }
+
     private void bindIssuedPaimon(String taskId, TaskRequest request, CatalogExecutionBinding catalog, String tenant) {
         var lease = catalogs.acquirePrivateDeclaration(catalog, tenant);
         boolean bound = false;
@@ -180,8 +221,12 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
     }
 
     private void publish(String taskId, CatalogResources resources, Runnable release) {
+        publish(taskId, new TaskCatalogResources(release, resources, null));
+    }
+
+    private void publish(String taskId, TaskCatalogResources task) {
         catalogs.publish(() -> {
-            if (taskBindings.putIfAbsent(taskId, new TaskCatalogResources(release, resources)) != null) {
+            if (taskBindings.putIfAbsent(taskId, task) != null) {
                 throw new IllegalStateException("Task connector binding already exists: " + taskId);
             }
         });
@@ -426,5 +471,6 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
         }
     }
 
-    private record TaskCatalogResources(Runnable release, CatalogResources resources) {}
+    private record TaskCatalogResources(Runnable release, CatalogResources resources,
+            OrdinaryFileTaskLease ordinaryFile) {}
 }

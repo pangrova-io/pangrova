@@ -74,6 +74,10 @@ final class NativeOutputAllocationValidation {
 
     static void validate(LanceWriteBinding binding, ConnectorOutputTableHandle handle) {
         requireQualifiedInput(binding, handle);
+        validateLanceAllocation(binding, handle);
+    }
+
+    static void validateLanceAllocation(LanceWriteBinding binding, ConnectorOutputTableHandle handle) {
         var allocation =
                 handle.nativeWriteAllocation()
                         .orElseThrow(

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "lance_c_ffi.h"
+#include "engine/resource/FileContentIdentity.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -10,6 +11,7 @@
 #include <stdexcept>
 #include <streambuf>
 #include <string>
+#include <string_view>
 
 // Private ordinary Dataset encoder. The governing Worker retains this owner
 // through explicit successful close, alongside its real admission, grants,
@@ -19,12 +21,19 @@ namespace pangrova::lance {
 class LanceOrdinaryFileStage final {
  public:
   LanceOrdinaryFileStage(const LanceCOrdinaryFileOptions& options, const ArrowSchema& schema)
-      : stage_(lance_ffi_ordinary_file_open(&options, &schema)) {
+      : originalBinding_(bindingDigest(options.binding, options.binding_len)),
+        stage_(lance_ffi_ordinary_file_open(&options, &schema)) {
     if (!stage_) fail("Open original ordinary Dataset stage");
   }
 
   LanceOrdinaryFileStage(const LanceOrdinaryFileStage&) = delete;
   LanceOrdinaryFileStage& operator=(const LanceOrdinaryFileStage&) = delete;
+
+  // Exact immutable binding bytes used by this SDK encoder; the delivery
+  // owner must not accept an unrelated task's staged bytes.
+  bool matchesOriginalBinding(std::string_view binding) const {
+    return bindingDigest(reinterpret_cast<const uint8_t*>(binding.data()), binding.size()) == originalBinding_;
+  }
 
   void write(ArrowArray& array, const ArrowSchema& schema) {
     if (lance_ffi_ordinary_file_write(stage_, &array, &schema) != 0) {
@@ -43,6 +52,26 @@ class LanceOrdinaryFileStage final {
       stream_->exceptions(std::ios::badbit);
     }
     return facts;
+  }
+
+  // Retain the official SDK transaction only after the governing host's
+  // separate exact DATA readback and durable confirmation. No provider I/O.
+  std::string prepareTransaction(std::string_view exactRevision, std::string_view observedSha256) {
+    if (observedSha256.size() != 32) throw std::invalid_argument("Expected independent SHA-256 evidence");
+    LanceCBuffer buffer{};
+    if (lance_ffi_ordinary_file_prepare_transaction(stage_,
+          reinterpret_cast<const uint8_t*>(exactRevision.data()), exactRevision.size(),
+          reinterpret_cast<const uint8_t*>(observedSha256.data()), &buffer) != 0) {
+      fail("Prepare original ordinary SDK transaction");
+    }
+    struct Release {
+      LanceCBuffer value;
+      ~Release() { lance_ffi_buffer_free(value); }
+    } release{buffer};
+    if (!buffer.data || !buffer.len || buffer.len > 1024 * 1024) {
+      throw std::runtime_error("Ordinary SDK returned an invalid transaction extent");
+    }
+    return {reinterpret_cast<const char*>(buffer.data), buffer.len};
   }
 
   // One opened original stage, with no additional file-sized spill or
@@ -145,6 +174,17 @@ class LanceOrdinaryFileStage final {
     char peek_ = 0;
   };
 
+  static std::string bindingDigest(const uint8_t* bytes, size_t size) {
+    constexpr size_t kMaximumBindingBytes = 64ULL * 1024 * 1024;
+    if (!bytes || !size || size > kMaximumBindingBytes) {
+      throw std::invalid_argument("Invalid original ordinary stage allocation");
+    }
+    resource::FileContentDigest digest;
+    digest.append({reinterpret_cast<const char*>(bytes), size});
+    return digest.finish().sha256;
+  }
+
+  const std::string originalBinding_;
   LanceCOrdinaryFileStage* stage_;
   std::unique_ptr<StageBuffer> buffer_;
   std::unique_ptr<std::istream> stream_;

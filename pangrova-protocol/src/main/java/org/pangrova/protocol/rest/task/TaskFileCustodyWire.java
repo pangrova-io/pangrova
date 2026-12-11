@@ -24,15 +24,30 @@ public final class TaskFileCustodyWire {
     private final ExactObjectRevision.Target target;
 
     /** Bind the closed file facts to the exact target in this retained task. */
-    public TaskFileCustodyWire(TaskRequest original, ExactObjectRevision.Target target, String fileSha256) {
+    public TaskFileCustodyWire(TaskRequest original, TaskFileCustodyRequest.Role role,
+            ExactObjectRevision.Target target, String fileSha256) {
         this.target = Objects.requireNonNull(target);
         var issuance = LanceOrdinaryFilePlan.require(original);
+        var inventory = LanceOrdinaryFilePlan.inventory(original);
+        final long maximum;
+        final String uri;
+        switch (role) {
+            case DATA -> {
+                maximum = issuance.getMaximumFileBytes();
+                uri = issuance.getDataUri();
+            }
+            case TRANSACTION -> {
+                maximum = issuance.getMaximumTransactionBytes();
+                uri = inventory.ordinaryTransaction().prefix() + "/transaction-" + fileSha256 + ".pb";
+            }
+            default -> throw new IllegalArgumentException("Missing original file role");
+        }
         if (target.provider() != org.pangrova.common.enums.StorageType.OSS || target.sizeBytes() <= 0
-                || target.sizeBytes() > issuance.getMaximumFileBytes()
-                || !java.net.URI.create(issuance.getDataUri()).getRawPath().equals("/" + target.objectKey())) {
+                || target.sizeBytes() > maximum
+                || !java.net.URI.create(uri).getRawPath().equals("/" + target.objectKey())) {
             throw new IllegalArgumentException("Closed file does not match the original target");
         }
-        facts = TaskFileCustodyRequest.newBuilder().setTaskId(original.getAttempt().getTaskId())
+        facts = TaskFileCustodyRequest.newBuilder().setRole(role).setTaskId(original.getAttempt().getTaskId())
                 .setOriginalSealSha256(ProtocolChecksums.sha256(
                         CanonicalTaskAdmissionSeals.create(original).toByteArray()).getDigest())
                 .setFileBytes(target.sizeBytes()).setFileSha256(digest(fileSha256)).build();

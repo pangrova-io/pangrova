@@ -33,8 +33,10 @@ final class WorkerCatalogRegistry implements AutoCloseable {
     private final int maxCachedCatalogRevisions;
     private final Object catalogLock = new Object();
 
+    private record CacheKey(CatalogRevisionKey revision, boolean ordinaryFileOutput) {}
+
     /** Access-ordered cache; all accesses are guarded by catalogLock. */
-    private final LinkedHashMap<CatalogRevisionKey, CatalogEntry> catalogs =
+    private final LinkedHashMap<CacheKey, CatalogEntry> catalogs =
             new LinkedHashMap<>(16, 0.75f, true);
 
     /** Eviction transfers ownership here until shutdown actually completes. */
@@ -124,7 +126,12 @@ final class WorkerCatalogRegistry implements AutoCloseable {
     }
 
     CatalogEntry acquireCatalog(CatalogExecutionBinding binding, String tenantId) {
-        CatalogRevisionKey key = CatalogRevisionKey.from(binding, tenantId);
+        return acquireCatalog(binding, tenantId, false);
+    }
+
+    // Metadata-only output connectors must never become ordinary scan/control entries in the LRU.
+    CatalogEntry acquireCatalog(CatalogExecutionBinding binding, String tenantId, boolean ordinaryFileOutput) {
+        var key = new CacheKey(CatalogRevisionKey.from(binding, tenantId), ordinaryFileOutput);
         CatalogEntry entry;
         CatalogEntry evicted = null;
         boolean retried = false;
@@ -200,7 +207,7 @@ final class WorkerCatalogRegistry implements AutoCloseable {
     }
 
     private void initializeCatalog(
-            CatalogRevisionKey key,
+            CacheKey key,
             CatalogEntry entry,
             CatalogEntry evicted,
             CatalogExecutionBinding binding,
@@ -209,7 +216,7 @@ final class WorkerCatalogRegistry implements AutoCloseable {
             if (evicted != null) {
                 retireCatalog(evicted);
             }
-            CatalogRuntime runtime = loadCatalog(entry, binding, tenantId);
+            CatalogRuntime runtime = loadCatalog(entry, binding, tenantId, key.ordinaryFileOutput());
             entry.shutdown.initializationComplete();
             entry.ready.complete(runtime);
         } catch (RuntimeException | Error failure) {
@@ -255,8 +262,16 @@ final class WorkerCatalogRegistry implements AutoCloseable {
     }
 
     private CatalogRuntime loadCatalog(
-            CatalogEntry entry, CatalogExecutionBinding binding, String tenantId) {
-        ResolvedDeclaration selected = resolveDeclaration(binding, tenantId);
+            CatalogEntry entry, CatalogExecutionBinding binding, String tenantId, boolean ordinaryFileOutput) {
+        var verified = verifyDeclaration(binding, tenantId);
+        if (ordinaryFileOutput) {
+            var raw = verified.declaration().properties();
+            if (!CatalogStorageRoutingContract.requiresNativeExecutionBinding(verified.storageContract(), raw)) {
+                throw new IllegalArgumentException("The installed catalog does not require a Native storage route");
+            }
+            CatalogStorageRoutingContract.ordinaryOssWriteOptions(raw);
+        }
+        var selected = resolveDeclaration(verified, tenantId);
         var deployment = selected.declaration().deployment();
         ConnectorFactory factory = selected.factory();
         Map<String, String> resolved = selected.resolved();
@@ -265,10 +280,14 @@ final class WorkerCatalogRegistry implements AutoCloseable {
                 factory.create(deployment.catalog(), resolved, new WorkerConnectorContext());
         entry.shutdown.attach(connector);
         var declaration = selected.declaration();
+        if (ordinaryFileOutput) {
+            return new CatalogRuntime(connector, null, dataset -> NativeStorageScopeResolver.ordinaryOssWrite(
+                    binding, tenantId, dataset, declaration.properties(), resolved));
+        }
         boolean nativeStorage = CatalogStorageRoutingContract.requiresNativeExecutionBinding(
                 selected.storageContract(), declaration.properties());
         var storage = nativeStorage ? NativeStorageScopeResolver.create(binding, tenantId, resolved) : null;
-        return new CatalogRuntime(connector, storage);
+        return new CatalogRuntime(connector, storage, null);
     }
 
     /** Borrow the exact current request declaration without opening a mutable connector. */
@@ -297,10 +316,6 @@ final class WorkerCatalogRegistry implements AutoCloseable {
         synchronized (catalogLock) {
             privateDeclarations--;
         }
-    }
-
-    private ResolvedDeclaration resolveDeclaration(CatalogExecutionBinding binding, String tenantId) {
-        return resolveDeclaration(verifyDeclaration(binding, tenantId), tenantId);
     }
 
     private ResolvedDeclaration resolveDeclaration(VerifiedDeclaration accepted, String tenantId) {
@@ -393,7 +408,10 @@ final class WorkerCatalogRegistry implements AutoCloseable {
 
     record CatalogRuntime(
             Connector connector,
-            org.pangrova.protocol.v2.ObjectStoreExecutionBinding storage) {}
+            org.pangrova.protocol.v2.ObjectStoreExecutionBinding storage,
+            java.util.function.Function<String, org.pangrova.protocol.v2.ObjectStoreExecutionBinding> ordinaryFile) {
+        @Override public String toString() { return "CatalogRuntime[credentials omitted]"; }
+    }
 
     static final class CatalogEntry {
         private final CompletableFuture<CatalogRuntime> ready = new CompletableFuture<>();

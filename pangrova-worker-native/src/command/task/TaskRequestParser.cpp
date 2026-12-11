@@ -1854,6 +1854,19 @@ executor::WriteConfigInfo parseWriteOptions(
           "/attempt-" + hex(sha256(serialized_attempt.data(), serialized_attempt.size()))) {
     throw std::runtime_error("Lance staging prefix does not match the exact task attempt");
   }
+  if (lance.has_ordinary_file()) {
+    const auto& file = lance.ordinary_file();
+    const auto name = "attempt-" + hex(sha256(serialized_attempt.data(), serialized_attempt.size()));
+    if (originalInput || !create || !lance.dataset_uri().starts_with("oss://")
+        || !file.has_task_attempt() || file.task_attempt().SerializeAsString() != serialized_attempt
+        || file.data_uri() != lance.dataset_uri() + "/data/" + name + ".lance"
+        || !file.maximum_file_bytes() || file.maximum_file_bytes() > 64ULL * 1024 * 1024
+        || !file.maximum_transaction_bytes() || file.maximum_transaction_bytes() > 1024 * 1024
+        || !file.writer_cache_bytes() || file.writer_cache_bytes() > file.maximum_file_bytes()) {
+      throw std::invalid_argument("Ordinary initial write requires its exact original bounded allocation");
+    }
+    binding.ordinary_file = lance.SerializeAsString();
+  }
   if (originalInput) {
     const auto& input = lance.original_input_allocation();
     const auto& issued = lance.original_input_task();
@@ -2182,6 +2195,27 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request) {
         output.storage_binding = pangrova::resource::workerLocalStorage(
             request.worker_local_storage_bindings(), binding.catalog(), request.security().tenant_id(),
             binding.dataset_uri());
+        if (output.ordinary_file) {
+          const auto& file = binding.ordinary_file();
+          const auto total = file.maximum_file_bytes() + file.maximum_transaction_bytes();
+          // The cache has drained before metadata construction. Bound the
+          // two small SDK/control buffers and one verification window by the
+          // same existing task grant as the encoder.
+          const auto metadataMemory = 2 * file.maximum_transaction_bytes() + 64 * 1024;
+          proto::ObjectStoreExecutionBinding storage;
+          if (request.task_kind() != proto::TASK_KIND_WRITE ||
+              config.resource_limit.max_spill_bytes <= 0 || config.resource_limit.max_memory_bytes <= 0 ||
+              config.resource_limit.max_object_store_read_bytes <= 0 ||
+              config.resource_limit.max_object_store_write_bytes <= 0 ||
+              static_cast<uint64_t>(config.resource_limit.max_spill_bytes) < file.maximum_file_bytes() ||
+              static_cast<uint64_t>(config.resource_limit.max_memory_bytes) <
+                  std::max(file.writer_cache_bytes(), metadataMemory) ||
+              static_cast<uint64_t>(config.resource_limit.max_object_store_read_bytes) < total ||
+              static_cast<uint64_t>(config.resource_limit.max_object_store_write_bytes) < total ||
+              !storage.ParseFromString(output.storage_binding) || !storage.has_ordinary_oss_write_policy()) {
+            throw std::invalid_argument("Ordinary initial output lacks its original Worker-local write grant");
+          }
+        }
         if (output.original_input) {
           const auto& original = *output.original_input;
           const auto& input = original.original_input_allocation();

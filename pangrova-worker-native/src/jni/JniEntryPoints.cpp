@@ -18,6 +18,7 @@
 #include "jni/callback/GlobalEgressRegistry.h"
 #include "jni/callback/GlobalWriterRegistry.h"
 #include "jni/callback/JniNativeMultipartJournal.h"
+#include "jni/callback/JniOrdinaryFileCustody.h"
 #include "command/flight/FlightServerRegistry.h"
 #include "command/NativeCommandDispatcher.h"
 #include "command/StatusSerializer.h"
@@ -125,7 +126,7 @@ std::shared_ptr<pangrova::executor::TaskExecutor> constructTaskExecutor(
 
 int64_t createTaskExecutor(JNIEnv* env, protocol::v2::TaskRequest request,
                           const std::string& trace_id = {}, const std::string& span_id = {},
-                          jobject multipart_callbacks = nullptr) {
+                          jobject multipart_callbacks = nullptr, jobject ordinary_callbacks = nullptr) {
   auto& registry = HandleRegistry::instance();
   const auto handle = registry.reserveCreation(creationIdentity(request));
   try {
@@ -137,6 +138,14 @@ int64_t createTaskExecutor(JNIEnv* env, protocol::v2::TaskRequest request,
     config.span_id = span_id;
     if (multipart_callbacks) {
       config.multipart_journals = std::make_shared<JniNativeMultipartJournalFactory>(env, multipart_callbacks);
+    }
+    const bool ordinary = config.write_config.lance_output &&
+        config.write_config.lance_output->ordinary_file.has_value();
+    if (ordinary != (ordinary_callbacks != nullptr) || (ordinary_callbacks && multipart_callbacks)) {
+      throw std::invalid_argument("Original ordinary output requires its own exact task custody owner");
+    }
+    if (ordinary_callbacks) {
+      config.ordinary_file_custody = std::make_shared<JniOrdinaryFileCustody>(env, ordinary_callbacks);
     }
     registry.attachCreation(handle, constructTaskExecutor(env, std::move(config)));
   } catch (...) {
@@ -602,6 +611,22 @@ Java_org_pangrova_worker_jni_NativeRuntime_nativeCreateTaskExecutorWithMultipart
     if (!callbacks) throw std::invalid_argument("Native multipart task control is absent");
     return pangrova::jni::createTaskExecutor(env, pangrova::jni::parseTaskRequest(toVector(env, taskRequestProto)),
                                            toString(env, traceId), toString(env, spanId), callbacks);
+  } JNI_CATCH_AND_THROW(env)
+  return 0;
+}
+
+JNIEXPORT jlong JNICALL
+Java_org_pangrova_worker_jni_NativeRuntime_nativeCreateTaskExecutorWithOrdinaryFileControl0(
+    JNIEnv* env, jclass, jbyteArray taskRequestProto, jstring traceId, jstring spanId, jobject callbacks) {
+  pangrova::jni::JniLocalFrameGuard frame(env, 8);
+  if (!frame.valid()) {
+    pangrova::jni::throwJniCallException(env, "No original ordinary task creation frame");
+    return 0;
+  }
+  try {
+    if (!callbacks) throw std::invalid_argument("Missing original ordinary task custody callback");
+    return pangrova::jni::createTaskExecutor(env, pangrova::jni::parseTaskRequest(toVector(env, taskRequestProto)),
+                                           toString(env, traceId), toString(env, spanId), nullptr, callbacks);
   } JNI_CATCH_AND_THROW(env)
   return 0;
 }

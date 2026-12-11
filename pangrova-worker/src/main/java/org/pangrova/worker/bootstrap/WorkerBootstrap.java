@@ -55,7 +55,8 @@ public final class WorkerBootstrap {
                     org.pangrova.worker.catalog.WorkerCatalogRuntime.discover(
                             config.coordinatorUrl(),
                             config.internalAuthSecret(),
-                            Thread.currentThread().getContextClassLoader(), config.pluginDirectory()));
+                            Thread.currentThread().getContextClassLoader(), config.pluginDirectory(),
+                            config.transportSecurityConfig().fileCustodyTlsPort() != 0));
         } finally {
             lifecycle.configured();
         }

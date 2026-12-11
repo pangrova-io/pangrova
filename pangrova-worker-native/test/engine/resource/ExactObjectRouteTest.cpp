@@ -160,6 +160,40 @@ TEST(ExactObjectRouteTest, PreservesTheSharedManagedRootScopeForBothProviders) {
 
 // Independent canonical eleven-field framing with the artifact-generation-v2
 // profile. This is identity arithmetic, not a provider or publication grant.
+TEST(ExactObjectRouteTest, PreservesOriginalOrdinaryOssWriteEncryptionScope) {
+  namespace pb = pangrova::protocol::v2;
+  pb::ObjectStoreExecutionBinding storage;
+  storage.mutable_catalog()->set_catalog_name("lake");
+  storage.mutable_catalog()->set_connector_provider("lance");
+  storage.set_tenant_id("tenant");
+  storage.set_warehouse_uri("oss://bucket/warehouse");
+  auto* oss = storage.mutable_oss();
+  oss->set_endpoint("https://oss.example.test");
+  oss->set_region("cn-hangzhou");
+  oss->set_path_style_access(true);
+  oss->set_tls_enabled(true);
+  const std::string catalog = storage.catalog().SerializeAsString();
+  const std::string root = "oss://bucket/warehouse/table.lance";
+  const std::string uri = root + "/data/member.lance";
+  auto* policy = storage.mutable_ordinary_oss_write_policy();
+  const auto check = [&](pb::OrdinaryOssWritePolicy::ServerSideEncryption algorithm,
+      const std::string& kmsKey, const std::string& digest) {
+    policy->set_server_side_encryption(algorithm);
+    policy->set_kms_key_id(kmsKey);
+    policy->set_scope_sha256(digest);
+    const auto route = requireOrdinaryOssWriteRoute({pb::ExactObjectRevisionRef::PROVIDER_OSS,
+        uri, "warehouse/table.lance/data/member.lance", digest, catalog, root,
+        ExactObjectRouteProfile::ManagedSource}, storage, "tenant");
+    EXPECT_EQ(route.bucket, "bucket");
+    EXPECT_EQ(route.endpoint, "https://oss.example.test");
+    EXPECT_EQ(route.region, "cn-hangzhou");
+    EXPECT_TRUE(route.tls);
+    EXPECT_TRUE(route.pathStyle());
+  };
+  check(pb::OrdinaryOssWritePolicy::AES256, "", fixture::unhex("ad9885718f1befa2b30d5da572122a67a47a5840dbacfbe33ccfe679ddc0196c"));
+  check(pb::OrdinaryOssWritePolicy::KMS, "fixture-managed-key", fixture::unhex("e4e081d7322f23a2f87f607ecfb91b1ec19e9e13453336e5ae094f0c7d9d9e4e"));
+}
+
 TEST(ExactObjectRouteTest, PreservesArtifactRootIdentityAcrossQualifiedAddressingModes) {
   ObjectStoreExecutionBinding storage;
   *storage.mutable_catalog() = fixture::qualifiedOss().catalog();

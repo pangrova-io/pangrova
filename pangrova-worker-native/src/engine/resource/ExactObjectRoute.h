@@ -71,6 +71,12 @@ std::pair<std::string_view, std::string_view> requireExactObjectLocation(
 ExactObjectRoute requireExactObjectRoute(const ExactObjectRouteIdentity& original,
     const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& tenant);
 
+// Original ordinary managed output includes the frozen explicit SSE policy
+// in the same existing object scope digest. Never use the read profile's
+// empty encryption fields to authorize this write.
+ExactObjectRoute requireOrdinaryOssWriteRoute(const ExactObjectRouteIdentity& original,
+    const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& tenant);
+
 // Verify the explicit OSS generation scope against the actual resolved storage
 // before opening a provider or accepting a cached original object. URI must
 // name a real child of the frozen generation root.

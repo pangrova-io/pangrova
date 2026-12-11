@@ -490,7 +490,10 @@ if(PANGROVA_LINK_OSS_READER)
     APPEND PROPERTY COMPILE_DEFINITIONS PANGROVA_LINK_OSS_READER=1)
   set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/resource/WorkerStorageAuthority.cpp"
     APPEND PROPERTY COMPILE_DEFINITIONS PANGROVA_LINK_OSS_READER=1)
+  set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/lance/LanceOrdinaryFileDelivery.cpp"
+    APPEND PROPERTY COMPILE_DEFINITIONS PANGROVA_LINK_OSS_READER=1)
   add_dependencies(pangrova_native_core_objects pangrova_oss_sdk_qualification)
+  add_dependencies(pangrova_native_lance_objects pangrova_oss_sdk_qualification)
   target_link_libraries(pangrova_native_deps INTERFACE
     pangrova_oss_qualified_sdk CURL::libcurl OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
 endif()

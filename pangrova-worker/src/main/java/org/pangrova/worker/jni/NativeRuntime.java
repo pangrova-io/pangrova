@@ -148,6 +148,14 @@ public final class NativeRuntime {
                 java.util.Objects.requireNonNull(callbacks, "callbacks"));
     }
 
+    /** Original task-scoped synchronous custody callback, never a network routing credential. */
+    public static long nativeCreateTaskExecutorWithOrdinaryFileControl(byte[] taskRequestProto,
+            String traceId, String spanId, NativeOrdinaryFileCallbacks callbacks) {
+        requireInitialized();
+        return nativeCreateTaskExecutorWithOrdinaryFileControl0(taskRequestProto, traceId, spanId,
+                java.util.Objects.requireNonNull(callbacks, "callbacks"));
+    }
+
     public static void nativeStartTask(long executorHandle) {
         requireInitialized();
         nativeStartTask0(executorHandle);
@@ -310,6 +318,8 @@ public final class NativeRuntime {
             String spanId);
     private static native long nativeCreateTaskExecutorWithMultipartControl0(
             byte[] taskRequestProto, String traceId, String spanId, NativeMultipartCallbacks callbacks);
+    private static native long nativeCreateTaskExecutorWithOrdinaryFileControl0(
+            byte[] taskRequestProto, String traceId, String spanId, NativeOrdinaryFileCallbacks callbacks);
     private static native void nativeStartTask0(long executorHandle);
     private static native void nativeStartTaskWithReadiness0(
             long executorHandle, String traceId, Runnable onResultReady);

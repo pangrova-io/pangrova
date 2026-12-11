@@ -8,6 +8,7 @@
 #include "engine/resource/TaskObjectReadBudget.h"
 #include "jni/RuntimeInitializer.h"
 #include "lance/LanceBatchWriter.h"
+#include "lance/LanceOrdinaryFileStage.h"
 #include "lance/LancePhysicalBatchWriter.h"
 #include "pangrova/protocol/v2/runtime.pb.h"
 #include "engine/velox/filter/DynamicFilterConverter.h"
@@ -104,6 +105,10 @@ void PlanExecutionDriver::release() {
   join();
   closePhysicalWriter();
   closeDatasetWriter();
+  if (ordinary_writer_) {
+    ordinary_writer_->close();
+    ordinary_writer_.reset();
+  }
   std::shared_ptr<velox::VeloxTaskRunner> runner;
   {
     std::lock_guard<std::mutex> lock(runner_mutex_);

@@ -10,7 +10,8 @@
 #include "velox/type/Type.h"
 
 namespace facebook::velox::memory { class MemoryPool; }
-namespace pangrova::lance { class LanceBatchWriter; class LancePhysicalBatchWriter; class LanceBlobInputWriter; }
+namespace pangrova::lance { class LanceBatchWriter; class LancePhysicalBatchWriter; class LanceBlobInputWriter; class LanceOrdinaryFileStage; }
+namespace pangrova::resource { class TaskObjectReadBudget; }
 namespace pangrova::observability { class NativeMetricsCollector; }
 namespace pangrova::shuffle { class SerializedShuffleQueue; }
 
@@ -34,6 +35,14 @@ void drainOutputToLance(OutputQueue* queue, const WriteConfigInfo& config,
     std::shared_ptr<facebook::velox::memory::MemoryPool> pool,
     const WriteProducerOutcomeRef& outcome,
     std::shared_ptr<lance::LanceBatchWriter>& taskWriter);
+// Original nonempty ordinary producer: both DATA and official TRANSACTION
+// are durably verified before emitting its uncommitted fragment.
+void drainOutputToOrdinaryLance(OutputQueue* queue, const TaskExecutorConfig& task,
+    const facebook::velox::RowTypePtr& outputType,
+    std::shared_ptr<facebook::velox::memory::MemoryPool> pool,
+    const WorkerLocalSpillPolicy& spillPolicy,
+    const std::shared_ptr<resource::TaskObjectReadBudget>& readBudget,
+    const WriteProducerOutcomeRef& outcome, std::shared_ptr<lance::LanceOrdinaryFileStage>& stageOwner);
 // Private producer sink, not a public write route or a provider receipt.
 // The allocation owner retains the local files, chooses a winner and persists
 // its actual object receipts before any independent Blob stage publication.

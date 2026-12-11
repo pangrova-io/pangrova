@@ -34,6 +34,7 @@ class VeloxMemoryGovernor;
 namespace pangrova::lance {
 class LanceBatchWriter;
 class LancePhysicalBatchWriter;
+class LanceOrdinaryFileStage;
 }
 namespace pangrova::observability { class SpanScope; }
 
@@ -192,6 +193,7 @@ class PlanExecutionDriver {
   // This owner must outlive failed SDK drain/private-stage cleanup for retry.
   std::shared_ptr<lance::LancePhysicalBatchWriter> physical_writer_;
   std::shared_ptr<lance::LanceBatchWriter> dataset_writer_;
+  std::shared_ptr<lance::LanceOrdinaryFileStage> ordinary_writer_;
   // @GuardedBy: runner_mutex_; snapshot before actual Task deletion.
   std::optional<protocol::v2::NativeTaskStats> final_task_stats_;
 

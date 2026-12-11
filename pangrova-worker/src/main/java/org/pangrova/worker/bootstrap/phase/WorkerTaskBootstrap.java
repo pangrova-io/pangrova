@@ -56,6 +56,11 @@ public final class WorkerTaskBootstrap {
                         org.pangrova.worker.catalog.WorkerCatalogRuntime catalogs) {
             nativeExecutor.setCatalogRuntime(catalogs);
         }
+        // Keep the concrete native owner before optional execution backends wrap it.
+        var ordinaryFileOwner = config.transportSecurityConfig().fileCustodyTlsPort() != 0
+                && executor instanceof NativeTaskExecutor nativeExecutor
+                && refs.catalogResourceResolver() instanceof org.pangrova.worker.catalog.WorkerCatalogRuntime
+                ? nativeExecutor : null;
         var workerBackends = refs.workerExecutedTaskBackends();
         if (!workerBackends.isEmpty()) {
             var composite = new org.pangrova.worker.execution.CompositeTaskExecutor(executor, workerBackends);
@@ -66,6 +71,10 @@ public final class WorkerTaskBootstrap {
         injectShuffleHmacKey(refs);
         RemoteTaskStatusReporter reporter = createStatusReporter(config, observability);
         refs.retainStatusReporter(reporter);
+        if (config.transportSecurityConfig().fileCustodyTlsPort() != 0) {
+            if (ordinaryFileOwner == null) throw new IllegalStateException("No Native original-file catalog owner");
+            ordinaryFileOwner.setOrdinaryFileReporter(reporter);
+        }
         MemoryRefs memoryDeps =
                 new MemoryRefs(
                         refs.resourceManager(),

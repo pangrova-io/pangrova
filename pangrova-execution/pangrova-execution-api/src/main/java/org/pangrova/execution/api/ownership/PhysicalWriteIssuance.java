@@ -16,7 +16,8 @@ import static org.pangrova.common.validation.Preconditions.requireText;
 public record PhysicalWriteIssuance(String tenantId, String provider, String catalogName,
         String catalogIncarnation, long catalogRevision, String targetTable, String outputHandleSha256,
         long baseSnapshotId, String writeId, String generation, String objectLocation, String allocationSha256,
-        @JsonInclude(JsonInclude.Include.NON_EMPTY) List<String> outputLocations) {
+        @JsonInclude(JsonInclude.Include.NON_EMPTY) List<String> outputLocations,
+        @JsonInclude(JsonInclude.Include.NON_NULL) OrdinaryTransaction ordinaryTransaction) {
     private static final int MAX_STORAGE_LOCATION = 8192;
     private static final int MAX_OUTPUT_LOCATIONS = 256;
     private static final Pattern SHA256 = Pattern.compile("[0-9a-f]{64}");
@@ -25,7 +26,26 @@ public record PhysicalWriteIssuance(String tenantId, String provider, String cat
             long catalogRevision, String targetTable, String outputHandleSha256, long baseSnapshotId, String writeId,
             String generation, String objectLocation, String allocationSha256) {
         this(tenantId, provider, catalogName, catalogIncarnation, catalogRevision, targetTable, outputHandleSha256,
-                baseSnapshotId, writeId, generation, objectLocation, allocationSha256, List.of());
+                baseSnapshotId, writeId, generation, objectLocation, allocationSha256, List.of(), null);
+    }
+
+    /** Other formats keep exactly their existing location inventory. */
+    public PhysicalWriteIssuance(String tenantId, String provider, String catalogName, String catalogIncarnation,
+            long catalogRevision, String targetTable, String outputHandleSha256, long baseSnapshotId, String writeId,
+            String generation, String objectLocation, String allocationSha256, List<String> outputLocations) {
+        this(tenantId, provider, catalogName, catalogIncarnation, catalogRevision, targetTable, outputHandleSha256,
+                baseSnapshotId, writeId, generation, objectLocation, allocationSha256, outputLocations, null);
+    }
+
+    /** Original same-attempt content-addressed official metadata extent, not an arbitrary object list. */
+    public record OrdinaryTransaction(String prefix, long maximumBytes) {
+        public OrdinaryTransaction {
+            requireStorageLocation(prefix);
+            if (maximumBytes <= 0 || maximumBytes > 1024L * 1024
+                    || !prefix.matches("oss://[^/]+/.+/attempt-[0-9a-f]{64}")) {
+                throw new IllegalArgumentException("Invalid original ordinary transaction extent");
+            }
+        }
     }
 
     public PhysicalWriteIssuance {
@@ -44,6 +64,15 @@ public record PhysicalWriteIssuance(String tenantId, String provider, String cat
         }
         requireStorageLocation(objectLocation);
         outputLocations = outputLocations == null ? List.of() : List.copyOf(outputLocations);
+        if (ordinaryTransaction != null) {
+            String attempt = ordinaryTransaction.prefix().substring(ordinaryTransaction.prefix().lastIndexOf('/') + 1);
+            int data = objectLocation.lastIndexOf("/data/");
+            if (!"lance".equals(provider) || !outputLocations.isEmpty() || data < 0
+                    || !objectLocation.substring(data + 6).equals(attempt + ".lance")
+                    || !ordinaryTransaction.prefix().startsWith(objectLocation.substring(0, data) + "/")) {
+                throw new IllegalArgumentException("Ordinary transaction must belong to the original data attempt");
+            }
+        }
         if (!outputLocations.isEmpty()) {
             if (outputLocations.size() < 2 || outputLocations.size() > MAX_OUTPUT_LOCATIONS
                     || !objectLocation.equals(outputLocations.get(0))

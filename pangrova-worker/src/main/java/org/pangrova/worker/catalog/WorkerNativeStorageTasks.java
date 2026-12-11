@@ -30,6 +30,10 @@ public final class WorkerNativeStorageTasks {
         if (request.getWorkerLocalStorageBindingsCount() != 0 || request.hasWorkerLocalCopyInput()) {
             throw new SecurityException("Network TaskRequest must not contain Worker-local storage settings");
         }
+        if (request.getExecutionOptions().getWrite().getOutputBinding().getLance().hasOrdinaryFile()) {
+            if (catalogs == null) throw new IllegalStateException("No original CREATE admission");
+            return catalogs.prepareOrdinaryFile(request);
+        }
         request.getSplitsList().forEach(split ->
                 ExactSourceReadContract.requireTaskReaderSupported(split, request.getTaskKind()));
         boolean qualification = catalogs != null && catalogs.trainingArtifactQualification();

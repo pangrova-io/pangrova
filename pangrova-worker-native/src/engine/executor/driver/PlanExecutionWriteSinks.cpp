@@ -4,6 +4,7 @@
 #include <array>
 #include <chrono>
 #include <filesystem>
+#include <limits>
 #include <stdexcept>
 #include <unordered_set>
 #include <arrow/c/bridge.h>
@@ -20,6 +21,9 @@
 #include "jni/JniEntryPoints.h"
 #include "jni/RuntimeInitializer.h"
 #include "lance/LanceBatchWriter.h"
+#include "lance/LanceOrdinaryFileStage.h"
+#include "lance/LanceOrdinaryFileDelivery.h"
+#include "engine/resource/TaskObjectReadBudget.h"
 #include "lance/LanceBlobInputWriter.h"
 #include "lance/LanceBlobInputLimits.h"
 #include "lance/LanceBlobInputRetention.h"
@@ -333,6 +337,100 @@ void drainOutputToWriter(
     }
   }
   if (operationFailure) std::rethrow_exception(operationFailure);
+}
+
+void drainOutputToOrdinaryLance(OutputQueue* queue, const TaskExecutorConfig& task,
+    const facebook::velox::RowTypePtr& outputType,
+    std::shared_ptr<facebook::velox::memory::MemoryPool> pool,
+    const WorkerLocalSpillPolicy& spillPolicy,
+    const std::shared_ptr<resource::TaskObjectReadBudget>& readBudget,
+    const WriteProducerOutcomeRef& outcome, std::shared_ptr<lance::LanceOrdinaryFileStage>& stageOwner) {
+  namespace pb = protocol::v2;
+  if (!queue || !outcome || !task.write_config.lance_output || !task.ordinary_file_custody
+      || !pool || !outputType || !readBudget || !spillPolicy.enabled || spillPolicy.max_bytes <= 0
+      || task.deadline_epoch_ms <= 0 || task.resource_limit.max_memory_bytes <= 0
+      || task.resource_limit.max_object_store_read_bytes <= 0
+      || task.resource_limit.max_object_store_write_bytes <= 0) {
+    throw std::invalid_argument("Ordinary writer requires its original task-local custody and resource grant");
+  }
+  const auto& output = *task.write_config.lance_output;
+  pb::ObjectStoreExecutionBinding storage;
+  if (!output.ordinary_file || !storage.ParseFromString(output.storage_binding)
+      || !storage.has_ordinary_oss_write_policy()
+      || output.write_column_names.size() != outputType->size() || stageOwner) {
+    throw std::invalid_argument("Original ordinary allocated writer is unavailable");
+  }
+  // Same task metadata result channel as the established writer; the
+  // irreversible object operations below use only the exact task callback.
+  auto writer = jni::GlobalWriterRegistry::instance().writerForTask(task.task_id);
+  if (!writer) throw std::runtime_error("Original ordinary writer has no task metadata channel");
+  auto [env, detach] = acquireJniEnv();
+  JniDetachGuard guard{jni::globalJavaVM(), detach};
+  write::NativeWriteExecutor channel(env, writer.get());
+  auto type = facebook::velox::ROW(output.write_column_names, outputType->children());
+  auto empty = std::dynamic_pointer_cast<facebook::velox::RowVector>(
+      facebook::velox::BaseVector::create(type, 0, pool.get()));
+  columnar::ArrowCData schema;
+  write::exportWriteArrowCData(empty, pool.get(), schema);
+  const auto& binding = *output.ordinary_file;
+  LanceCOrdinaryFileOptions options{};
+  options.binding = reinterpret_cast<const uint8_t*>(binding.data());
+  options.binding_len = binding.size();
+  options.task_attempt = output.task_attempt.data();
+  options.task_attempt_len = output.task_attempt.size();
+  options.spill_directory = spillPolicy.directory.c_str();
+  options.spill_bytes = static_cast<uint64_t>(spillPolicy.max_bytes);
+  options.native_memory_bytes = static_cast<uint64_t>(task.resource_limit.max_memory_bytes);
+  options.object_read_bytes = static_cast<uint64_t>(task.resource_limit.max_object_store_read_bytes);
+  options.object_write_bytes = static_cast<uint64_t>(task.resource_limit.max_object_store_write_bytes);
+  options.deadline_epoch_ms = static_cast<uint64_t>(task.deadline_epoch_ms);
+  stageOwner = std::make_shared<lance::LanceOrdinaryFileStage>(options, schema.schema);
+
+  const auto checkpoint = [&] {
+    if (outcome->load(std::memory_order_acquire) != WriteProducerOutcome::FINALIZING
+        || readBudget->stopped()) {
+      throw std::runtime_error("Original ordinary writer no longer owns its finalization");
+    }
+  };
+  uint64_t rows = 0, inputBytes = 0;
+  std::exception_ptr failure;
+  try {
+    drainWriteOutput(queue, outcome, std::chrono::milliseconds(100),
+        [&](const facebook::velox::RowVectorPtr& batch) {
+          if (!batch || batch->size() == 0) return;
+          if (!batch->type()->equivalent(*outputType)) {
+            throw std::runtime_error("Ordinary writer batch differs from original output schema");
+          }
+          auto renamed = std::make_shared<facebook::velox::RowVector>(
+              pool.get(), type, batch->nulls(), batch->size(), batch->children());
+          facebook::velox::LazyVector::ensureLoadedRows(renamed,
+              facebook::velox::SelectivityVector(renamed->size()));
+          columnar::ArrowCData data;
+          write::exportWriteArrowCData(renamed, pool.get(), data);
+          const auto bytes = static_cast<uint64_t>(renamed->estimateFlatSize());
+          if (rows > std::numeric_limits<uint64_t>::max() - static_cast<uint64_t>(renamed->size())
+              || inputBytes > std::numeric_limits<uint64_t>::max() - bytes) {
+            throw std::overflow_error("Ordinary writer observations exceed their bounds");
+          }
+          stageOwner->write(data.array, data.schema);
+          rows += renamed->size();
+          inputBytes += bytes;
+        }, [&] {
+          const auto fragment = lance::deliverOriginalOrdinaryWrite(*stageOwner, binding, storage, task.tenant_id,
+              *task.ordinary_file_custody, pool, readBudget, inputBytes, options.object_write_bytes,
+              options.deadline_epoch_ms, checkpoint);
+          if (fragment.rows_written() != rows) throw std::runtime_error("Ordinary writer row observation differs");
+          // Only complete local retirement plus two verified immutable
+          // receipts may leave a normal uncommitted producer result.
+          stageOwner->close();
+          const auto metadata = fragment.SerializeAsString();
+          channel.publishCommitMetadataForTask(task.task_id,
+              std::vector<uint8_t>(metadata.begin(), metadata.end()));
+        });
+  } catch (...) {
+    failure = std::current_exception();
+  }
+  closeSinkAfterOperation(*stageOwner, failure, "Original ordinary Dataset sink");
 }
 
 void drainOutputToLance(

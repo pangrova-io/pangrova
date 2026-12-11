@@ -789,8 +789,19 @@ second PUT. Acknowledgement retains the exact original version. Verification
 compares the digest from a separate read of that specific version to the digest
 of the closed file. Neither receipt publishes the table.
 
+For the qualified initial nonempty ordinary producer, the same immutable task
+inventory also bounds the official transaction sidecar. Its content-addressed
+path is derived from the original attempt's staging prefix and the SDK
+transaction SHA-256. The data and transaction roles share the existing original
+owner and each retain their own physical receipt. The transaction can start
+only after the original data is verified. The Native producer finishes the
+official local SDK stage, retains the data version, verifies a separate exact
+readback, obtains the official uncommitted transaction and independently repeats
+the receipt lifecycle for that metadata. Only then may the producer return the
+bounded uncommitted fragment. The Catalog remains the sole publisher.
+
 This private task RPC requires a deployment-authenticated Worker identity bound
-to the original issuance. The normal Coordinator has no such ordinary-write
-peer mapping installed and keeps the route closed. The cluster service token,
-a claimed Worker ID, a progress report and a terminal status are not substitutes.
-This does not change S3 writes or qualify public OSS table creation.
+to the original issuance and the explicit original storage encryption policy.
+Absent that qualified deployment, the route stays closed. The cluster service
+token, a claimed Worker ID, a progress report and a terminal status are not
+substitutes. This does not change S3 writes or qualify public OSS table creation.

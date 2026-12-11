@@ -45,7 +45,7 @@ class ShuffleEgressExecutor;
 }  // namespace pangrova::shuffle
 
 namespace pangrova::capability { class FunctionCatalogPublication; }
-namespace pangrova::resource { class NativeMultipartJournalFactory; }
+namespace pangrova::resource { class NativeMultipartJournalFactory; class OrdinaryFileCustody; }
 
 namespace pangrova::executor {
 
@@ -87,6 +87,8 @@ struct WriteConfigInfo {
     std::string storage_binding;
     // A private typed producer host, never an ordinary SDK Dataset sink.
     std::optional<pangrova::protocol::v2::LanceWriteBinding> original_input;
+    // Serialized exact initial ordinary binding, reused by the original SDK stage.
+    std::optional<std::string> ordinary_file;
   };
 
   struct PhysicalFileWriteTarget {
@@ -213,6 +215,7 @@ struct TaskExecutorConfig {
   int flight_shuffle_port = 0;
   // Process-local callback from the already issued task, never a serialized plan property.
   std::shared_ptr<const resource::NativeMultipartJournalFactory> multipart_journals;
+  std::shared_ptr<resource::OrdinaryFileCustody> ordinary_file_custody;
 };
 
 // Orchestrator: composes lifecycle, execution driver, and output routing.

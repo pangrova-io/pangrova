@@ -58,7 +58,10 @@ public final class LanceOrdinaryFilePlan {
                 write.getTargetTable(), hex.formatHex(lance.getOutputHandle().getPayloadChecksum()
                         .getDigest().toByteArray()), lance.getExpectedReadVersion(), lance.getWriteId(),
                 lance.getGeneration(), issued.getDataUri(),
-                hex.formatHex(ProtocolChecksums.sha256(issued.toByteArray()).getDigest().toByteArray()));
+                hex.formatHex(ProtocolChecksums.sha256(issued.toByteArray()).getDigest().toByteArray()),
+                java.util.List.of(), new PhysicalWriteIssuance.OrdinaryTransaction(
+                        lance.getDatasetUri() + "/" + lance.getTransactionStagingPrefix(),
+                        issued.getMaximumTransactionBytes()));
     }
 
     /** Reopen only the original metadata; no provider lookup or authorization is performed. */

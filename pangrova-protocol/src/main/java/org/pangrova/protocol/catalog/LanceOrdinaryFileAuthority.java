@@ -130,6 +130,19 @@ public interface LanceOrdinaryFileAuthority {
             return seal.getAttempt().getWorkerExecutionIdentity().getIncarnationId();
         }
         public long deadlineEpochMs() { return seal.getDeadlineEpochMs(); }
+        /** Both objects are within the same original task; the transaction path is official SDK content-addressed. */
+        public String objectUri(Output output) {
+            return switch (output.role()) {
+                case DATA -> inventory.objectLocation();
+                case TRANSACTION -> inventory.ordinaryTransaction().prefix()
+                        + "/transaction-" + output.sha256() + ".pb";
+            };
+        }
+
+        public long maximumBytes(Role role) {
+            return role == Role.DATA ? maximumFileBytes : inventory.ordinaryTransaction().maximumBytes();
+        }
+
         public long maximumFileBytes() { return maximumFileBytes; }
         public byte[] seal() { return seal.toByteArray(); }
         public String fingerprint() { return Sha256Digests.sha256Hex(seal()); }
@@ -137,10 +150,12 @@ public interface LanceOrdinaryFileAuthority {
         public String authorizationSha256() { return Sha256Digests.sha256Hex(authority.authorizationScope()); }
     }
 
+    enum Role { DATA, TRANSACTION }
+
     /** Actual SDK-closed file facts, before the original provider submission. */
-    record Output(long bytes, String sha256) {
+    record Output(Role role, long bytes, String sha256) {
         public Output {
-            if (bytes <= 0 || !Sha256Digests.isSha256Hex(sha256)) {
+            if (role == null || bytes <= 0 || !Sha256Digests.isSha256Hex(sha256)) {
                 throw new IllegalArgumentException("Ordinary file requires closed positive encoding facts");
             }
         }

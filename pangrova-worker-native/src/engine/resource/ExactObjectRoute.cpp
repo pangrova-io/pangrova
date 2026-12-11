@@ -203,8 +203,9 @@ void projectArtifactOriginalRevision(const ArtifactStorageAuthority& authority,
   }
 }
 
-ExactObjectRoute requireExactObjectRoute(const ExactObjectRouteIdentity& source,
-    const ObjectStoreExecutionBinding& storage, const std::string& tenant) {
+static ExactObjectRoute requireExactObjectRouteImpl(const ExactObjectRouteIdentity& source,
+    const ObjectStoreExecutionBinding& storage, const std::string& tenant,
+    std::string_view encryption, std::string_view kmsKey) {
   if ((source.profile == ExactObjectRouteProfile::OrdinarySource) != source.root_uri.empty()) {
     throw std::invalid_argument("Exact object profile requires its original root");
   }
@@ -268,7 +269,7 @@ ExactObjectRoute requireExactObjectRoute(const ExactObjectRouteIdentity& source,
       profileName(source.profile),
       exactObjectProviderName(source.provider), bucket, prefix,
       route.endpoint, route.region, prefix, route.cname() ? "cname" : (route.pathStyle() ? "true" : "false"),
-      "", ""}) {
+      encryption, kmsKey}) {
     frame(framed, field);
   }
   const auto expected = digest(framed);
@@ -277,6 +278,43 @@ ExactObjectRoute requireExactObjectRoute(const ExactObjectRouteIdentity& source,
     throw std::invalid_argument("Exact source original scope differs from actual storage authority");
   }
   return route;
+}
+
+ExactObjectRoute requireExactObjectRoute(const ExactObjectRouteIdentity& source,
+    const ObjectStoreExecutionBinding& storage, const std::string& tenant) {
+  return requireExactObjectRouteImpl(source, storage, tenant, {}, {});
+}
+
+ExactObjectRoute requireOrdinaryOssWriteRoute(const ExactObjectRouteIdentity& source,
+    const ObjectStoreExecutionBinding& storage, const std::string& tenant) {
+  if (!storage.has_ordinary_oss_write_policy() || !storage.has_oss() || storage.has_s3()
+      || source.provider != ExactObjectRevisionRef::PROVIDER_OSS
+      || source.profile != ExactObjectRouteProfile::ManagedSource) {
+    throw std::invalid_argument("Ordinary OSS output requires its original managed write policy");
+  }
+  const auto& policy = storage.ordinary_oss_write_policy();
+  if (!known(policy) || policy.scope_sha256() != source.scope_sha256) {
+    throw std::invalid_argument("Ordinary OSS write policy differs from its retained scope");
+  }
+  std::string_view encryption;
+  switch (policy.server_side_encryption()) {
+    case protocol::v2::OrdinaryOssWritePolicy::AES256:
+      if (!policy.kms_key_id().empty()) {
+        throw std::invalid_argument("Unexpected KMS key on original AES256 policy");
+      }
+      encryption = "AES256";
+      break;
+    case protocol::v2::OrdinaryOssWritePolicy::KMS:
+      if (!boundedExactObjectField(policy.kms_key_id(), 1024)
+          || policy.kms_key_id().find(' ') != std::string::npos) {
+        throw std::invalid_argument("Original OSS KMS key policy is incomplete");
+      }
+      encryption = "KMS";
+      break;
+    default:
+      throw std::invalid_argument("Missing original OSS encryption policy");
+  }
+  return requireExactObjectRouteImpl(source, storage, tenant, encryption, policy.kms_key_id());
 }
 
 ExactObjectRoute requireQualifiedOssArtifactRoute(const ArtifactStorageAuthority& authority,

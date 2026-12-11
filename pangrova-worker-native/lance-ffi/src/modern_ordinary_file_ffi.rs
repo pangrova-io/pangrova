@@ -17,9 +17,11 @@ use sha2::{Digest, Sha256};
 use tokio::runtime::Runtime;
 
 use crate::{
-    canonical::pangrova::protocol::v2::{checksum, LanceWriteBinding, LanceWriteOperation},
+    canonical::pangrova::protocol::v2::{checksum, exact_object_revision_ref::Provider,
+        ExactObjectRevisionRef, LanceWriteBinding, LanceWriteOperation},
     modern_read_ffi::{ffi, runtime},
     modern_staged_writer::ModernStagedWriter,
+    modern_storage_ffi::{into_c_buffer, LanceCBuffer},
     physical_schema::{import_native_rows, take_native_array},
     write_identity::{parse_required_string, parse_task_attempt},
 };
@@ -57,6 +59,8 @@ pub(crate) struct LanceCOrdinaryFileFacts {
 pub(crate) struct LanceCOrdinaryFileStage {
     runtime: Arc<Runtime>,
     writer: ModernStagedWriter,
+    binding: LanceWriteBinding,
+    schema: lance_core::datatypes::Schema,
     reader: Option<File>,
     facts: Option<LanceCOrdinaryFileFacts>,
     deadline: u64,
@@ -138,7 +142,8 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_file_open(
             file.maximum_file_bytes, file.writer_cache_bytes, ConcreteFileVersion::V2_0, &lance)
             .map_err(|error| error.to_string())?;
         Ok(Box::into_raw(Box::new(LanceCOrdinaryFileStage {
-            runtime, writer, reader: None, facts: None, deadline: options.deadline_epoch_ms, failed: false,
+            runtime, writer, binding, schema: lance, reader: None, facts: None,
+            deadline: options.deadline_epoch_ms, failed: false,
         })))
     })
 }
@@ -202,6 +207,73 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_file_finish(
         stage.facts = Some(facts);
         stage.failed = false;
         *output = facts;
+        Ok(0)
+    })
+}
+
+/// Prepare only the SDK's uncommitted initial transaction after the actual
+/// original Native owner independently read the exact provider DATA version.
+/// The same worker's synchronous durable data receipt must already have
+/// returned; this ABI never submits or publishes the sidecar.
+#[no_mangle]
+pub(crate) unsafe extern "C" fn lance_ffi_ordinary_file_prepare_transaction(
+    stage: *mut LanceCOrdinaryFileStage,
+    exact_revision: *const u8,
+    revision_len: usize,
+    observed_sha256: *const u8,
+    out: *mut LanceCBuffer,
+) -> i32 {
+    ffi(-1, || {
+        if out.is_null() { return Err("Missing ordinary transaction output".into()); }
+        unsafe { ptr::write(out, LanceCBuffer::empty()); }
+        if exact_revision.is_null() || revision_len == 0 || revision_len > 16 * 1024
+            || observed_sha256.is_null() {
+            return Err("Missing bounded independent ordinary file evidence".into());
+        }
+        let stage = unsafe { stage.as_mut() }.ok_or("Missing original ordinary stage")?;
+        stage.permitted()?;
+        let facts = stage.facts.ok_or("Original ordinary file has not completed")?;
+        let file = stage.binding.ordinary_file.as_ref().ok_or("Missing original ordinary extent")?;
+        let revision = ExactObjectRevisionRef::decode(unsafe {
+            std::slice::from_raw_parts(exact_revision, revision_len)
+        }).map_err(|_| "Invalid original ordinary file receipt")?;
+        let uri = url::Url::parse(&file.data_uri).map_err(|_| "Invalid original ordinary data URI")?;
+        if revision.provider != Provider::Oss as i32 || revision.scope_sha256.len() != 32
+            || revision.object_key != uri.path().trim_start_matches('/')
+            || revision.size_bytes != Some(facts.bytes) || facts.rows == 0 || facts.bytes == 0
+            || !crate::source_version_ffi::valid_version(&revision.version_id) {
+            return Err("Original ordinary provider receipt differs from the closed SDK extent".into());
+        }
+        let observed: [u8; 32] = unsafe { std::slice::from_raw_parts(observed_sha256, 32) }
+            .try_into().map_err(|_| "Expected original independent SHA-256")?;
+        let name = file.data_uri.rsplit('/').next().ok_or("Missing original allocated filename")?;
+        let fragment = stage.writer.closed_facts().map_err(|error| error.to_string())?
+            .fragment_after_readback(&stage.schema, ConcreteFileVersion::V2_0, name, observed)
+            .map_err(|error| error.to_string())?;
+
+        // The pinned SDK allocates the ordinary initial operation metadata, not a
+        // reconstructed Arrow field map. The unchanged original attempt selects
+        // one deterministic transaction id so recovery cannot reserve another key.
+        use lance_table::transaction::{Operation, TransactionBuilder, validate_operation};
+        let operation = Operation::Overwrite {
+            fragments: vec![fragment], schema: stage.schema.clone(),
+            config_upsert_values: None, initial_bases: None,
+        };
+        validate_operation(None, &operation).map_err(|error| error.to_string())?;
+        let attempt = file.task_attempt.as_ref().ok_or("Missing original ordinary attempt")?;
+        let hash = Sha256::digest(attempt.encode_to_vec());
+        let mut uuid_bytes: [u8; 16] = hash[..16].try_into().map_err(|_| "Missing attempt identity")?;
+        uuid_bytes[6] = (uuid_bytes[6] & 0x0f) | 0x40;
+        uuid_bytes[8] = (uuid_bytes[8] & 0x3f) | 0x80;
+        let transaction = TransactionBuilder::new(0, operation)
+            .uuid(uuid::Uuid::from_bytes(uuid_bytes).hyphenated().to_string()).build();
+        let bytes = lance_table::format::pb::Transaction::try_from(&transaction)
+            .map_err(|error| error.to_string())?.encode_to_vec();
+        if bytes.is_empty() || bytes.len() as u64 > file.maximum_transaction_bytes {
+            return Err("Official ordinary transaction exceeds its original extent".into());
+        }
+        stage.active()?;
+        unsafe { ptr::write(out, into_c_buffer(bytes)); }
         Ok(0)
     })
 }

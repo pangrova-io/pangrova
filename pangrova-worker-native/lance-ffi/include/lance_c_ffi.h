@@ -135,6 +135,12 @@ typedef enum LanceWriteOperation {
 
 /** Owned bytes returned by the FFI. Release exactly once with buffer_free. */
 typedef PangrovaFsBuffer LanceCBuffer;
+/** Bounded official metadata of an independently read and durably retained DATA version.
+ * Does not write the sidecar or publish a Dataset. Caller owns the returned buffer. */
+int32_t lance_ffi_ordinary_file_prepare_transaction(LanceCOrdinaryFileStage* stage,
+    const uint8_t* exact_revision, size_t revision_len, const uint8_t observed_sha256[32],
+    LanceCBuffer* out);
+
 
 /** Exact Native pool allocation from the shared filesystem ABI. */
 typedef PangrovaFsNativePayload LanceCNativePayload;

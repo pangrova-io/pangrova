@@ -54,8 +54,13 @@ public final class OrdinaryFileCustodyExchange {
                 || !request.getUnknownFields().asMap().isEmpty()) {
             throw new IllegalArgumentException("Receipt does not match the original task and Worker");
         }
-        var output = new Output(request.getFileBytes(), digest(request.getFileSha256()));
-        if (output.bytes() > issued.maximumFileBytes()) {
+        var role = switch (request.getRole()) {
+            case DATA -> LanceOrdinaryFileAuthority.Role.DATA;
+            case TRANSACTION -> LanceOrdinaryFileAuthority.Role.TRANSACTION;
+            default -> throw new IllegalArgumentException("Missing original file role");
+        };
+        var output = new Output(role, request.getFileBytes(), digest(request.getFileSha256()));
+        if (output.bytes() > issued.maximumBytes(role)) {
             throw new IllegalArgumentException("File exceeds the original grant");
         }
         var session = authorities.apply(issued.deployment()).openOrdinaryFile(original);
