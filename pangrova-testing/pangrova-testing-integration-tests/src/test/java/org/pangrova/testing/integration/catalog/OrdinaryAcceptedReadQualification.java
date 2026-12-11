@@ -5,6 +5,7 @@ import com.lancedb.lance.ReadOptions;
 import com.lancedb.lance.ipc.ScanOptions;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.IntVector;
+import org.apache.arrow.vector.BigIntVector;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.filesystem.api.object.ObjectLocation;
@@ -36,6 +37,15 @@ final class OrdinaryAcceptedReadQualification {
             Path oracleDirectory, List<Integer> expectedRows) throws Exception {
         var root = reopen(authority, accepted, originalWinners, location, objects, oracleDirectory);
         assertThat(readOfficialRows(root, accepted.version())).containsExactlyInAnyOrderElementsOf(expectedRows);
+    }
+
+    /** Actual Int64 physical type for the independent scalar index cohort. */
+    static void verifyI64(SourceExactClosureAuthority authority, AcceptedSourceSnapshot accepted,
+            List<ExactReceipt> originalWinners, ObjectLocation location, ObjectStoreAccessor objects,
+            Path oracleDirectory, List<Integer> expectedRows) throws Exception {
+        var root = reopen(authority, accepted, originalWinners, location, objects, oracleDirectory);
+        var expected = expectedRows.stream().map(Integer::longValue).toList();
+        assertThat(readOfficialI64Rows(root, accepted.version())).containsExactlyInAnyOrderElementsOf(expected);
     }
 
     static void verifyText(SourceExactClosureAuthority authority, AcceptedSourceSnapshot accepted,
@@ -121,6 +131,24 @@ final class OrdinaryAcceptedReadQualification {
         }
         return rows;
     }
+    static List<Long> readOfficialI64Rows(Path root, long version) throws Exception {
+        var rows = new ArrayList<Long>();
+        try (var allocator = new RootAllocator(16 * MIB);
+                var sdk = Dataset.open(allocator, root.toString(), new ReadOptions.Builder()
+                        .setVersion(Math.toIntExact(version)).build());
+                var scan = sdk.newScan(new ScanOptions.Builder().columns(List.of("id")).batchSize(2).build());
+                var batches = scan.scanBatches()) {
+            while (batches.loadNextBatch()) {
+                var batch = batches.getVectorSchemaRoot();
+                assertThat(batch.getVector("id")).isInstanceOf(BigIntVector.class);
+                var values = (BigIntVector) batch.getVector("id");
+                for (int row = 0; row < batch.getRowCount(); row++) rows.add(values.get(row));
+            }
+            assertThat(sdk.countRows()).isEqualTo(rows.size());
+        }
+        return rows;
+    }
+
     static List<OrdinaryPublicationNativeProducer.TextRow> readOfficialTextRows(Path root, long version)
             throws Exception {
         var rows = new ArrayList<OrdinaryPublicationNativeProducer.TextRow>();

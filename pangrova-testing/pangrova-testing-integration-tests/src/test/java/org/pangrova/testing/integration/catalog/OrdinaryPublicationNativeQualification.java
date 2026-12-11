@@ -475,9 +475,10 @@ public final class OrdinaryPublicationNativeQualification {
         private final HttpServer server;
         private final WorkerCatalogRuntime catalogs;
         private final NativeWriteExecutor writer;
+        private final String token;
 
         Deployment(CatalogDescriptor descriptor) throws Exception {
-            String token = UUID.randomUUID().toString();
+            token = UUID.randomUUID().toString();
             var response = new CatalogDeploymentResponse(descriptor.name(), descriptor.provider(),
                     descriptor.incarnationId(), descriptor.revision(), descriptor.properties(),
                     descriptor.allowedTenants(), descriptor.storageContract());
@@ -512,6 +513,9 @@ public final class OrdinaryPublicationNativeQualification {
                 throw failure;
             }
         }
+
+        String origin() { return "http://localhost:" + server.getAddress().getPort(); }
+        String token() { return token; }
 
         WorkerCatalogRuntime catalogs() { return catalogs; }
         NativeWriteExecutor writer() { return writer; }

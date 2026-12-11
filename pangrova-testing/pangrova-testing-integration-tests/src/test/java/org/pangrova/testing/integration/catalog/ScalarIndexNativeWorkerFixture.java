@@ -1,0 +1,150 @@
+package org.pangrova.testing.integration.catalog;
+
+import com.sun.net.httpserver.HttpServer;
+import org.pangrova.observability.noop.NoOpMetricsProvider;
+import org.pangrova.observability.noop.NoOpTracingProvider;
+import org.pangrova.testing.nativefixture.ActualNativeTaskFixture;
+import org.pangrova.transport.http.tls.PemMutualTls;
+import org.pangrova.worker.catalog.WorkerCatalogRuntime;
+import org.pangrova.worker.dataset.NativeDatasetControlService;
+import org.pangrova.worker.dataset.NativeScalarIndexControl;
+import org.pangrova.worker.function.NativeFunctionConfig;
+import org.pangrova.worker.jni.NativeRuntime;
+import org.pangrova.worker.resource.ResourceManager;
+import org.pangrova.worker.resource.spill.SpillManager;
+import org.pangrova.worker.resource.thread.ThreadBudgetTracker;
+import org.pangrova.worker.task.TaskLifecycleMetrics;
+import org.pangrova.worker.task.TaskManager;
+import org.pangrova.worker.task.TaskManagerContext;
+import org.pangrova.worker.task.memory.MemoryRefs;
+import org.pangrova.worker.task.report.RemoteTaskStatusReporter;
+import org.pangrova.worker.write.NativeWriteExecutor;
+
+import java.net.InetSocketAddress;
+import java.net.URI;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.time.Duration;
+import java.util.Optional;
+import java.util.Properties;
+import java.util.concurrent.Executors;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/** Existing Native control service using real process-local ownership and the original mTLS callback. */
+public final class ScalarIndexNativeWorkerFixture implements AutoCloseable {
+    private final HttpServer server;
+    private NativeDatasetControlService service;
+    private boolean closed;
+
+    ScalarIndexNativeWorkerFixture() throws Exception {
+        server = HttpServer.create(new InetSocketAddress("localhost", 0), 8);
+    }
+
+    URI endpoint() {
+        return URI.create("http://localhost:" + server.getAddress().getPort() + "/v1/native-dataset/control");
+    }
+
+    void start(String workerId, TaskManager tasks, WorkerCatalogRuntime catalogs,
+            RemoteTaskStatusReporter reporter, String secret) {
+        var memory = NativeRuntime.activeAllocationListener();
+        var scalar = new NativeScalarIndexControl(workerId, tasks, catalogs, memory,
+                reporter.scalarIndexProof().orElseThrow());
+        service = new NativeDatasetControlService(tasks, catalogs, memory, null, scalar);
+        server.createContext("/v1/native-dataset/control", exchange -> {
+            try (exchange) {
+                if (!"POST".equals(exchange.getRequestMethod())
+                        || !secret.equals(exchange.getRequestHeaders().getFirst("X-Internal-Auth"))) {
+                    exchange.sendResponseHeaders(403, -1);
+                    return;
+                }
+                var response = service.execute(exchange.getRequestBody());
+                exchange.getResponseHeaders().set("Content-Type", "application/octet-stream");
+                exchange.sendResponseHeaders(200, response.length);
+                exchange.getResponseBody().write(response);
+            } catch (RuntimeException | java.io.IOException failure) {
+                // The original client regards a closed incomplete response as an unknown outcome.
+                failure.printStackTrace();
+            }
+        });
+        server.start();
+    }
+
+    @Override public void close() {
+        if (closed) return;
+        closed = true;
+        server.stop(0);
+        if (service != null) service.close();
+    }
+
+    static void writeProperties(Path destination, Properties properties) throws Exception {
+        var staging = destination.resolveSibling(destination.getFileName() + ".tmp");
+        try (var output = Files.newOutputStream(staging)) {
+            properties.store(output, null);
+        }
+        Files.move(staging, destination, StandardCopyOption.ATOMIC_MOVE);
+    }
+
+    static Properties readProperties(Path file) throws Exception {
+        var properties = new Properties();
+        try (var input = Files.newInputStream(file)) {
+            properties.load(input);
+        }
+        return properties;
+    }
+
+    static void await(Path path, Duration limit, Process process) throws Exception {
+        long deadline = System.nanoTime() + limit.toNanos();
+        while (!Files.isRegularFile(path)) {
+            if ((process != null && !process.isAlive()) || System.nanoTime() >= deadline) {
+                throw new IllegalStateException("Original independent Worker did not reach " + path.getFileName());
+            }
+            Thread.sleep(50);
+        }
+    }
+
+    /** Separate actual native Worker JVM; no second identity is manufactured inside the producer process. */
+    public static void main(String[] args) throws Exception {
+        Path directory = Path.of(args[0]);
+        String workerId = args[1];
+        try (var nativeWorker = new ActualNativeTaskFixture(NativeFunctionConfig.DISABLED,
+                    directory.resolve("native-admission"), Files.createDirectory(directory.resolve("native-spill")));
+                var worker = new ScalarIndexNativeWorkerFixture()) {
+            var process = nativeWorker.admissionIncarnation().identity();
+            var readiness = new Properties();
+            readiness.setProperty("worker", workerId);
+            readiness.setProperty("domain", process.ownershipDomainId());
+            readiness.setProperty("incarnation", process.incarnationId());
+            readiness.setProperty("endpoint", worker.endpoint().toString());
+            writeProperties(directory.resolve("identity.properties"), readiness);
+            await(directory.resolve("proof.properties"), Duration.ofMinutes(2), null);
+            var proof = readProperties(directory.resolve("proof.properties"));
+            var tls = PemMutualTls.context(Path.of(proof.getProperty("certificate")),
+                    Path.of(proof.getProperty("key")), Path.of(proof.getProperty("trust")));
+            String origin = proof.getProperty("origin");
+            var catalogs = WorkerCatalogRuntime.discover(args[2], args[3],
+                    ScalarIndexNativeWorkerFixture.class.getClassLoader(), Optional.empty(), true);
+            try (var writer = new NativeWriteExecutor(catalogs);
+                    var reporter = new RemoteTaskStatusReporter(origin, new NoOpTracingProvider(),
+                            new NoOpMetricsProvider(), "fixture-task-service", tls)) {
+                reporter.installFileTransport(origin, tls);
+                NativeRuntime.nativeRegisterWriter(writer);
+                var resources = new ResourceManager(nativeWorker.arbitrator(), new ThreadBudgetTracker(4, 2, 1),
+                        new SpillManager());
+                try (var manager = new TaskManager(new TaskManagerContext(reporter, nativeWorker.executor(),
+                        new MemoryRefs(resources, nativeWorker.nodePool(), null), nativeWorker.transports(),
+                        Executors.newSingleThreadExecutor()), workerId, 0.0,
+                        nativeWorker.admissionIncarnation(), TaskLifecycleMetrics.disabled())) {
+                    manager.requireControlEpochHandshake();
+                    manager.observeControlEpoch(1);
+                    worker.start(workerId, manager, catalogs, reporter, args[4]);
+                    Files.createFile(directory.resolve("running"));
+                    await(directory.resolve("stop"), Duration.ofMinutes(8), null);
+                    worker.close();
+                }
+            }
+            assertThat(Files.isRegularFile(directory.resolve("stop"))).isTrue();
+        }
+    }
+}

@@ -26,11 +26,16 @@ import java.util.Map;
 final class OrdinaryFileCustodyTestTransport implements AutoCloseable {
     private final RemoteTaskStatusReporter worker;
     private final HttpsServer server;
+    private final TestTlsAuthority.Identity clientIdentity;
+    private final java.nio.file.Path trustAnchor;
+    private final String origin;
 
     OrdinaryFileCustodyTestTransport(TestTlsAuthority ca, WorkerRegistry registry,
             WorkerRegistrationIdentity assignment, OrdinaryFileCustodyExchange exchange) throws Exception {
         var coordinator = ca.issue("custody-coordinator", "localhost", false);
         var client = ca.issue("custody-worker", "localhost", false);
+        clientIdentity = client;
+        trustAnchor = ca.root();
         var coordinatorTls = PemMutualTls.context(coordinator.certificateChain(), coordinator.privateKey(), ca.root());
         var workerTls = PemMutualTls.context(client.certificateChain(), client.privateKey(), ca.root());
         final java.security.cert.Certificate expected;
@@ -70,7 +75,7 @@ final class OrdinaryFileCustodyTestTransport implements AutoCloseable {
         server.createContext("/v1/task/scalar-index/proof", message -> publication(message,
                 (peer, body) -> org.pangrova.protocol.v2.RuntimeCommand.parseFrom(
                         receiver.proveScalarIndex(peer, body))));
-        String origin = "https://localhost:" + server.getAddress().getPort();
+        origin = "https://localhost:" + server.getAddress().getPort();
         worker = new RemoteTaskStatusReporter(origin, new NoOpTracingProvider(), new NoOpMetricsProvider(),
                 "fixture-task-service", workerTls);
         worker.installFileTransport(origin, workerTls);
@@ -96,6 +101,18 @@ final class OrdinaryFileCustodyTestTransport implements AutoCloseable {
             message.getResponseHeaders().set("Content-Type", "application/x-protobuf");
             message.sendResponseHeaders(200, response.length);
             message.getResponseBody().write(response);
+        }
+    }
+
+    /** The independent actual Worker process receives only the existing isolated fixture's enrolled TLS files. */
+    void writePeerConfig(java.nio.file.Path destination) throws java.io.IOException {
+        var properties = new java.util.Properties();
+        properties.setProperty("origin", origin);
+        properties.setProperty("certificate", clientIdentity.certificateChain().toString());
+        properties.setProperty("key", clientIdentity.privateKey().toString());
+        properties.setProperty("trust", trustAnchor.toString());
+        try (var out = Files.newOutputStream(destination)) {
+            properties.store(out, null);
         }
     }
 

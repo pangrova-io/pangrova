@@ -38,6 +38,11 @@ final class OrdinaryPublicationNativeProducer {
                     .addTypes(Type.newBuilder().setI32(Type.I32.newBuilder()
                             .setNullability(Type.Nullability.NULLABILITY_NULLABLE)))).build();
 
+    private static final NamedStruct I64_SCHEMA = SCHEMA.toBuilder()
+            .setStruct(SCHEMA.getStruct().toBuilder().setTypes(0, Type.newBuilder()
+                    .setI64(Type.I64.newBuilder().setNullability(Type.Nullability.NULLABILITY_NULLABLE)).build()))
+            .build();
+
     private static final NamedStruct TEXT_SCHEMA = SCHEMA.toBuilder().addNames("payload")
             .setStruct(SCHEMA.getStruct().toBuilder().addTypes(Type.newBuilder().setString(Type.String.newBuilder()
                     .setNullability(Type.Nullability.NULLABILITY_NULLABLE)))).build();
@@ -87,6 +92,15 @@ final class OrdinaryPublicationNativeProducer {
         return plan.build();
     }
 
+    /** The first official scalar cohort stores BIGINT values, never a cast of an Int32 file. */
+    static Plan i64InputPlan(java.util.List<Integer> rows) {
+        var plan = Plan.newBuilder().setVersion(SubstraitProtocolVersion.build());
+        var root = plan.addRelationsBuilder().getRootBuilder().addNames("id");
+        var values = root.getInputBuilder().getReadBuilder().setBaseSchema(I64_SCHEMA).getVirtualTableBuilder();
+        for (int id : rows) values.addExpressionsBuilder().addFieldsBuilder().getLiteralBuilder().setI64(id);
+        return plan.build();
+    }
+
     static Plan textPlan(java.util.List<TextRow> rows) {
         var plan = Plan.newBuilder().setVersion(SubstraitProtocolVersion.build());
         var root = plan.addRelationsBuilder().getRootBuilder().addAllNames(TEXT_SCHEMA.getNamesList());
@@ -103,6 +117,10 @@ final class OrdinaryPublicationNativeProducer {
 
     static byte[] physicalFence(CatalogDescriptor descriptor) {
         return physicalFence(descriptor, SCHEMA, java.util.List.of("INTEGER"));
+    }
+
+    static byte[] i64PhysicalFence(CatalogDescriptor descriptor) {
+        return physicalFence(descriptor, I64_SCHEMA, java.util.List.of("BIGINT"));
     }
 
     static byte[] textPhysicalFence(CatalogDescriptor descriptor) {

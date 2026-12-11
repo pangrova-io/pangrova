@@ -42,6 +42,11 @@ class IndependentLanceOrdinaryPublicationE2ETest {
         run(directory, "s3");
     }
 
+    @Test void actualIndependentNativeWorkersBuildAndObserveOriginalScalarIndex(@TempDir Path directory)
+            throws Exception {
+        run(directory, "s3-index");
+    }
+
     private static void run(Path directory, String scenario) throws Exception {
         var roles = LocalRuntimeArtifacts.fromRequiredProperties();
         String test = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
@@ -51,10 +56,10 @@ class IndependentLanceOrdinaryPublicationE2ETest {
                 "--add-opens=java.base/java.nio=ALL-UNNAMED", "--add-opens=java.base/java.lang=ALL-UNNAMED",
                 "--add-opens=java.base/java.util=ALL-UNNAMED", "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED",
                 "-cp", roles.workerClasspath() + File.pathSeparator + test,
-                ("s3".equals(scenario) ? S3OrdinaryPublicationNativeQualification.class
+                (scenario.startsWith("s3") ? S3OrdinaryPublicationNativeQualification.class
                         : OrdinaryPublicationNativeQualification.class).getName(), directory.toRealPath().toString(),
                 roles.nativeSha256(), scenario).redirectErrorStream(true).redirectOutput(log.toFile());
-        if ("s3".equals(scenario)) {
+        if (scenario.startsWith("s3")) {
             // Official rustls native-certs on the isolated Linux Worker; keep standard TLS verification enabled.
             child.environment().put("SSL_CERT_FILE", directory.resolve("s3-test-ca.pem").toString());
         } else {

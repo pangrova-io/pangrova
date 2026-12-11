@@ -518,6 +518,7 @@
                             <classifier>query-fixtures</classifier>
                             <includes>
                                 <include>org/pangrova/coordinator/metadata/TestMetadataBootstrap.class</include>
+                                <include>org/pangrova/coordinator/metadata/ScalarIndexNativeAcceptanceProbe.class</include>
                                 <include>org/pangrova/coordinator/metadata/ManagedBlobRetainedQualification*.class</include>
                                 <include>org/pangrova/coordinator/testinfra/QueryManagerTestContexts.class</include>
                                 <include>org/pangrova/coordinator/feature/DatasetSnapshotReadAssertions.class</include>
