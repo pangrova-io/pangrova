@@ -15,6 +15,14 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
+import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.protocol.catalog.PaimonAcceptedRequest;
+import org.pangrova.protocol.catalog.PaimonRetainedFileRead;
+import org.pangrova.protocol.catalog.enums.PaimonAcceptedRequestKind;
+import org.pangrova.protocol.source.ExactSourceReadContract;
+import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
@@ -37,6 +45,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -213,14 +222,18 @@ class PaimonFixedPrimaryKeyCompactionTest {
     /** Original catalog callback using SDK-produced files and the exact-version provider fixture. */
     private static void verifyCatalogCallback(FileStoreTable local, Snapshot parent, Snapshot candidate,
             PaimonManifestClosure.Budget budget, byte[] stageWire) throws Exception {
+        var route = ObjectLocation.forRoot(ExactSourceReadContract.PAIMON_REVISION_PROFILE, StorageType.S3,
+                "s3://bucket/root/events", "https://storage.example", "region",
+                Map.of("access-key-id", "fixture", "secret-access-key", "fixture"),
+                Map.of("path-style-access", "false"));
         var head = new PaimonSnapshotCommitPolicy.Head(UUID.randomUUID(), "main", "s3://bucket/root/events",
-                Sha256Digests.sha256Hex("fixed-key-closure"), UUID.randomUUID(), parent.id());
+                route.revisionScopeSha256(), UUID.randomUUID(), parent.id());
         String fingerprint = PaimonTableIdentity.schemaFingerprint(local.schema());
         var root = new PaimonRetainedPublication.Root(new SourceCatalogDeployment("lake", "installed", 1),
                 "tenant", head.tableId(), head.branch(), "db", "events", head.scope(), parent.schemaId(), fingerprint);
         var plan = new PaimonStagedObject.Plan(root, head.revision(), parent.id(), candidate.commitUser());
         var owner = new CapturedPreparation(root, candidate);
-        try (var originalIo = fixedInput(local, parent, head, budget)) {
+        try (var originalIo = fixedInput(local, parent, head, budget, route).io()) {
             var bound = PaimonRetainedSchema.open(head, fingerprint, parent, originalIo, budget);
             var exact = PaimonManifestClosure.inspectFixedPrimaryKeySelection(
                     bound.table(), parent, originalIo, bound.remaining(), () -> {});
@@ -228,22 +241,71 @@ class PaimonFixedPrimaryKeyCompactionTest {
                     bound.table(), parent, exact, 0, stageWire, () -> {});
             try (var callback = PaimonPreparedCompactionCommit.fixedPrimaryKey(plan, parent.uuid(), parent,
                     exact, List.of(settled), owner,
-                    snapshot -> fixedInput(local, snapshot, head, budget),
+                    snapshot -> fixedInput(local, snapshot, head, budget, route).io(),
                     () -> {})) {
                 assertThat(callback.commit(parent.uuid(), candidate, head.branch(), List.of())).isTrue();
                 assertThat(callback.result().snapshot()).isEqualTo(candidate.id());
                 assertThat(owner.retained).isNotEmpty();
                 assertThat(callback.result().memberCount()).isEqualTo(owner.retained.size());
                 PaimonPreparedCompactionCommit.requireProposal(plan, parent.uuid(), owner.proposal);
+                verifyRetainedMerge(local, candidate, head, budget, route, callback.result(), owner);
             }
         }
     }
 
-    private static PaimonSharedObjectFileIO fixedInput(FileStoreTable local, Snapshot snapshot,
-            PaimonSnapshotCommitPolicy.Head head, PaimonManifestClosure.Budget budget) throws java.io.IOException {
+    private static void verifyRetainedMerge(FileStoreTable local, Snapshot snapshot,
+            PaimonSnapshotCommitPolicy.Head head, PaimonManifestClosure.Budget budget, ObjectLocation route,
+            PaimonRetainedPublication publication, CapturedPreparation owner) throws Exception {
+        var fixture = fixedInput(local, snapshot, head, budget, route);
+        try (var ignored = fixture.io()) {
+            var request = new PaimonAcceptedRequest(publication, owner.proposal, PaimonAcceptedRequestKind.COMPACT);
+            var declaration = new SourceCatalogDeclaration(publication.root().deployment(), "paimon",
+                    Map.of("warehouse", "s3://bucket/root"), Set.of("tenant"));
+            var candidates = new ArrayList<PaimonRetainedFileRead>();
+            var selection = PaimonRetainedMergeScan.inspect(request, owner.retained.iterator(), route,
+                    () -> new PaimonSharedObjectFileIOTest.Owner(StorageType.S3, fixture.owner().store),
+                    declaration, proof -> assertThat(proof).isEqualTo(publication), () -> {}, batch -> {
+                        for (var item : batch) {
+                            var selected = item.ordinals().stream().map(i -> owner.retained.get(Math.toIntExact(i)))
+                                    .toList();
+                            candidates.add(new PaimonRetainedFileRead(publication, item, selected));
+                        }
+                    });
+            assertThat(selection.snapshotId()).hasValue(snapshot.id());
+            assertThat(candidates).isNotEmpty();
+            for (var read : candidates) {
+                var split = read.submissionSplit();
+                assertThat(ExactSourceReadContract.isPaimonMerge(split)).isTrue();
+                assertThat(ExactSourceReadContract.memberRevisions(split)).hasSize(read.members().size());
+                assertThat(ExactSourceReadContract.publicationRoot(split)).contains(head.tableRoot());
+                ExactSourceReadContract.requireTaskReaderSupported(split, TaskKind.TASK_KIND_READ);
+            }
+            assertThat(fixture.owner().store.heads).isZero();
+            assertThat(fixture.owner().store.lists).isZero();
+        }
+    }
+
+    private record FixedInput(PaimonSharedObjectFileIO io, PaimonSharedObjectFileIOTest.Owner owner) {}
+
+    private static FixedInput fixedInput(FileStoreTable local, Snapshot snapshot,
+            PaimonSnapshotCommitPolicy.Head head, PaimonManifestClosure.Budget budget,
+            ObjectLocation route) throws java.io.IOException {
         var selected = PaimonManifestClosure.inspectFixedPrimaryKeySelection(
                 local, snapshot, local.fileIO(), budget, () -> {});
-        return PaimonSharedObjectFileIOTest.snapshotInput(local, head, selected.physical());
+        var owner = new PaimonSharedObjectFileIOTest.Owner(StorageType.S3, false);
+        var inventory = new HashMap<String, PaimonRetainedObjects.Member>();
+        for (var member : selected.physical().objects()) {
+            var localFile = Path.of(member.uri());
+            String relative = Path.of(local.location().toString()).relativize(localFile).toString();
+            byte[] bytes = Files.readAllBytes(localFile);
+            String version = "exact-" + Sha256Digests.sha256Hex(relative);
+            owner.store.replace(relative, version, bytes);
+            inventory.put(head.tableRoot() + "/" + relative, new PaimonRetainedObjects.Member(
+                    head.namespaceId(), route.exactRevision(relative, version, bytes.length),
+                    Sha256Digests.sha256Hex(bytes)));
+        }
+        return new FixedInput(PaimonSharedObjectFileIO.retained(head.tableRoot(), route, owner,
+                new PaimonRetainedObjects(head.scope(), inventory)), owner);
     }
 
     private static final class CapturedPreparation implements PaimonCompactionAuthority.Preparation {

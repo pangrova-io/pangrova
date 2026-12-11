@@ -2249,6 +2249,7 @@ file {
     field { name: "scan" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.PhysicalFileScanDetail" json_name: "scan" }
     field { name: "min_sequence_number" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "minSequenceNumber" }
     field { name: "max_sequence_number" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "maxSequenceNumber" }
+    field { name: "exact_revision" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExactObjectRevisionRef" json_name: "exactRevision" }
   }
   message_type {
     name: "PaimonSplitDetail"

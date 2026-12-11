@@ -77,7 +77,11 @@ class S3ScopedObjectVersionReader final : public ScopedObjectVersionReader {
 std::unique_ptr<ScopedObjectVersionReader> openScopedS3SourceReader(
     const protocol::v2::DataSplit& selected,
     const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& tenant) {
-  const auto source = split::requireExactSourceIdentity(selected);
+  return openScopedS3SourceReader(split::requireExactSourceIdentity(selected), storage, tenant);
+}
+std::unique_ptr<ScopedObjectVersionReader> openScopedS3SourceReader(
+    const split::ExactSourceIdentity& source,
+    const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& tenant) {
   (void)split::requireExactSourceStorageRoute(source, storage, tenant);
   if (source.provider != protocol::v2::ExactObjectRevisionRef::PROVIDER_S3) {
     throw std::invalid_argument("Invalid exact scoped source authority");

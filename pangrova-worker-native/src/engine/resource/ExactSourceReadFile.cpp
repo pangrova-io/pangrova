@@ -32,7 +32,25 @@ std::shared_ptr<ExactSourceReadFile> ExactSourceReadFile::open(const protocol::v
   if (!budget || !pool || tenant.empty() || cancellation.isCancellationRequested()) {
     throw std::invalid_argument("Exact source requires an admitted, live task owner");
   }
-  auto source = split::requireExactSourceIdentity(selected);
+  const auto source = split::requireExactSourceIdentity(selected);
+  return openOriginal(source, deadlineEpochMs, std::move(budget), std::move(pool), std::move(cancellation),
+      [&] { return openScopedSourceReader(selected, storage, tenant, ossProvider); });
+}
+
+std::shared_ptr<ExactSourceReadFile> ExactSourceReadFile::openPaimonMorMember(
+    const split::ExactPaimonMorReadContext& group, size_t ordinal, std::shared_ptr<TaskObjectReadBudget> budget,
+    std::shared_ptr<facebook::velox::memory::MemoryPool> pool, folly::CancellationToken cancellation) {
+  return openOriginal(group.member(ordinal), group.deadlineEpochMs(), std::move(budget), std::move(pool),
+      std::move(cancellation), [&] { return openScopedPaimonMorSourceReader(group, ordinal); });
+}
+
+std::shared_ptr<ExactSourceReadFile> ExactSourceReadFile::openOriginal(const split::ExactSourceIdentity& source,
+    uint64_t deadlineEpochMs, std::shared_ptr<TaskObjectReadBudget> budget,
+    std::shared_ptr<facebook::velox::memory::MemoryPool> pool, folly::CancellationToken cancellation,
+    const OriginalReader& readerFactory) {
+  if (!budget || !pool || cancellation.isCancellationRequested()) {
+    throw std::invalid_argument("Exact source requires an admitted, live task owner");
+  }
   auto deadline = budget->exactReadDeadline(deadlineEpochMs);
   if (!deadline || !deadline->callDeadline()) throw ScopedRangeReadError(RangeStatus::DEADLINE);
   // No network call at opening; keep the same task's drain fence through
@@ -42,9 +60,9 @@ std::shared_ptr<ExactSourceReadFile> ExactSourceReadFile::open(const protocol::v
     throw ScopedRangeReadError(RangeStatus::REVOKED);
   }
   if (!deadline->callDeadline()) throw ScopedRangeReadError(RangeStatus::DEADLINE);
-  auto reader = openScopedSourceReader(selected, storage, tenant, ossProvider);
+  auto reader = readerFactory();
   auto result = std::shared_ptr<ExactSourceReadFile>(new ExactSourceReadFile(
-      std::move(reader), std::move(source.read_name), source.size, std::move(budget), std::move(pool),
+      std::move(reader), source.read_name, source.size, std::move(budget), std::move(pool),
       std::move(cancellation), std::move(deadline)));
   result->checkpoint();
   return result;

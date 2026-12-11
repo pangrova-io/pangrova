@@ -6,6 +6,8 @@
 #include <limits>
 #include <stdexcept>
 #include <string_view>
+#include <unordered_set>
+#include <utility>
 
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
@@ -70,7 +72,8 @@ std::string identity(const DataSplit& split, const ExactObjectRevisionRef& recei
     frame(input, split.paimon_exact_table_root());
   }
   if (split.connector_id() == "paimon") {
-    frame(input, "paimon-append-whole-file-v1");
+    frame(input, requiresPaimonExactMorReader(split)
+        ? "paimon-primary-key-mor-v1" : "paimon-append-whole-file-v1");
     frame(input, split.file_detail().SerializeAsString());
     frame(input, std::to_string(split.partition_values_size()));
     for (const auto& value : split.partition_values()) frame(input, value.SerializeAsString());
@@ -234,6 +237,138 @@ void requirePaimonShape(const DataSplit& split, const ExactObjectRevisionRef& re
   requirePaimonFile(split, detail.physical_file_scan(), detail.paimon().lsm_levels(0));
   requirePaimonPartitions(split);
 }
+
+[[noreturn]] void unsupportedPaimonMor() {
+  throw std::invalid_argument("Exact Paimon MOR requires its original fixed-bucket primary-key group");
+}
+
+void requirePaimonMorDetail(const DataSplit& split, const ExactObjectRevisionRef& primary) {
+  const auto& detail = split.file_detail();
+  const auto& paimon = detail.paimon();
+  if (!requiresPaimonExactMorReader(split) || split.has_iceberg_exact_table_root()
+      || split.paimon_exact_table_root().empty() || split.paimon_exact_table_root().ends_with('/')
+      || !detail.has_physical_file_scan() || split.partition_values_size() != 0
+      || split.start_offset() != 0 || split.length() == 0 || split.length() != primary.size_bytes()
+      || split.length() > INT64_MAX || split.data_object_id() != split.opaque_location()
+      || paimon.snapshot_id() <= 0 || split.source_snapshot() != std::to_string(paimon.snapshot_id())
+      || paimon.bucket_id() < 0 || paimon.primary_keys().empty() || paimon.lsm_levels().empty()) {
+    unsupportedPaimonMor();
+  }
+  FileSplitDetail expected;
+  expected.set_file_format(FILE_FORMAT_PARQUET);
+  *expected.mutable_paimon() = paimon;
+  *expected.mutable_physical_file_scan() = detail.physical_file_scan();
+  if (!sameShape(detail, expected)) unsupportedPaimonMor();
+  requirePaimonScan(detail.physical_file_scan());
+
+  PaimonSplitDetail expectedPaimon;
+  expectedPaimon.set_read_mode(PAIMON_READ_MODE_PRIMARY_KEY);
+  expectedPaimon.set_bucket_id(paimon.bucket_id());
+  expectedPaimon.set_snapshot_id(paimon.snapshot_id());
+  expectedPaimon.set_merge_engine(PAIMON_MERGE_ENGINE_DEDUPLICATE);
+  expectedPaimon.set_changelog_producer(PAIMON_CHANGELOG_PRODUCER_NONE);
+  expectedPaimon.set_needs_merge(true);
+  expectedPaimon.mutable_merge_policy();
+  std::unordered_set<std::string> keys;
+  for (const auto& key : paimon.primary_keys()) {
+    if (javaBlank(key) || !keys.emplace(key).second) unsupportedPaimonMor();
+    expectedPaimon.add_primary_keys(key);
+  }
+  *expectedPaimon.mutable_lsm_levels() = paimon.lsm_levels();
+  if (!sameShape(paimon, expectedPaimon)) unsupportedPaimonMor();
+}
+
+bool unsignedUriBefore(std::string_view left, std::string_view right) {
+  return std::lexicographical_compare(left.begin(), left.end(), right.begin(), right.end(),
+      [](unsigned char a, unsigned char b) { return a < b; });
+}
+bool canonicalMorFileBefore(const PhysicalFileReference& previous, const PhysicalFileReference& current) {
+  if (previous.min_sequence_number() != current.min_sequence_number()) {
+    return previous.min_sequence_number() < current.min_sequence_number();
+  }
+  if (previous.max_sequence_number() != current.max_sequence_number()) {
+    return previous.max_sequence_number() < current.max_sequence_number();
+  }
+  return unsignedUriBefore(previous.opaque_location(), current.opaque_location());
+}
+
+void requireMorFileShape(const PhysicalFileReference& file, const ExactObjectRevisionRef& primary,
+    uint64_t schemaId) {
+  const auto& receipt = file.exact_revision();
+  if (!file.has_exact_revision() || !resource::validExactObjectRevisionEnvelope(receipt)
+      || receipt.provider() != primary.provider()
+      || CRYPTO_memcmp(receipt.scope_sha256().data(), primary.scope_sha256().data(), 32) != 0
+      || !file.has_scan() || file.scan().file_schema_id() != schemaId
+      || file.file_size() == 0 || file.file_size() > INT64_MAX || file.file_size() != receipt.size_bytes()
+      || file.min_sequence_number() > INT64_MAX || file.max_sequence_number() > INT64_MAX
+      || file.max_sequence_number() < file.min_sequence_number()) {
+    unsupportedPaimonMor();
+  }
+  requirePaimonScan(file.scan());
+  const auto [bucket, key] = resource::requireExactObjectLocation(receipt.provider(), file.opaque_location(), false);
+  (void)bucket;
+  if (key != receipt.object_key()) unsupportedPaimonMor();
+  PhysicalFileReference expected;
+  expected.set_opaque_location(file.opaque_location());
+  expected.set_file_format(FILE_FORMAT_PARQUET);
+  expected.set_file_size(file.file_size());
+  *expected.mutable_scan() = file.scan();
+  expected.set_min_sequence_number(file.min_sequence_number());
+  expected.set_max_sequence_number(file.max_sequence_number());
+  *expected.mutable_exact_revision() = receipt;
+  if (!sameShape(file, expected)) unsupportedPaimonMor();
+}
+
+std::vector<ExactSourceIdentity> requirePaimonMorMembers(const DataSplit& split) {
+  constexpr size_t kMaximumGroupMembers = 256; // PaimonRetainedFileRead.MAX_BATCH
+  const auto& primary = requireSourceReceipt(split, "paimon",
+      "Exact Paimon MOR source requires its original catalog and publication");
+  if (javaBlank(split.catalog().catalog_name()) || javaBlank(split.catalog().catalog_incarnation_id())
+      || javaBlank(split.source_id()) || javaBlank(primary.version_id()) || javaBlank(primary.object_key())) {
+    unsupportedPaimonMor();
+  }
+  requirePaimonMorDetail(split, primary);
+  const auto& detail = split.file_detail();
+  if (detail.paimon().lsm_levels_size() > kMaximumGroupMembers) unsupportedPaimonMor();
+  const auto& first = detail.paimon().lsm_levels(0);
+  if (first.files().empty()) unsupportedPaimonMor();
+  const auto& primaryFile = first.files(0);
+  if (primaryFile.opaque_location() != split.opaque_location()
+      || !sameShape(primaryFile.exact_revision(), primary)
+      || !sameShape(primaryFile.scan(), detail.physical_file_scan())) unsupportedPaimonMor();
+
+  const auto catalog = split.catalog().SerializeAsString();
+  std::vector<ExactSourceIdentity> members;
+  std::unordered_set<std::string> files;
+  int64_t previousLevel = std::numeric_limits<int64_t>::max();
+  for (const auto& level : detail.paimon().lsm_levels()) {
+    if (level.level() < 0 || level.level() >= previousLevel || level.files().empty()) unsupportedPaimonMor();
+    previousLevel = level.level();
+    const PhysicalFileReference* previousFile = nullptr;
+    uint64_t rows = 0;
+    for (const auto& file : level.files()) {
+      if (members.size() >= kMaximumGroupMembers || !files.emplace(file.opaque_location()).second
+          || (previousFile && !canonicalMorFileBefore(*previousFile, file))) unsupportedPaimonMor();
+      requireMorFileShape(file, primary, detail.physical_file_scan().file_schema_id());
+      if (file.scan().physical_rows() > static_cast<uint64_t>(INT64_MAX) - rows) unsupportedPaimonMor();
+      rows += file.scan().physical_rows();
+      const auto& receipt = file.exact_revision();
+      members.push_back({receipt.provider(), file.opaque_location(), receipt.object_key(), receipt.version_id(),
+          receipt.scope_sha256(), catalog, {}, receipt.size_bytes(), split.paimon_exact_table_root(), true});
+      previousFile = &file;
+    }
+    LsmLevelDetail expectedLevel;
+    expectedLevel.set_level(level.level());
+    expectedLevel.set_total_record_count(static_cast<int64_t>(rows));
+    *expectedLevel.mutable_files() = level.files();
+    if (!sameShape(level, expectedLevel)) unsupportedPaimonMor();
+  }
+  const auto group = requireReceiptIdentity(split, primary);
+  for (size_t ordinal = 0; ordinal < members.size(); ++ordinal) {
+    members[ordinal].read_name = group + ":member:" + std::to_string(ordinal);
+  }
+  return members;
+}
 }  // namespace
 
 ExactSourceIdentity requireExactSourceIdentity(const DataSplit& split) {
@@ -278,6 +413,24 @@ std::string inspectPaimonExactSourceIdentity(const DataSplit& split) {
   requirePaimonShape(split, receipt);
   return requireReceiptIdentity(split, receipt);
 }
+
+std::shared_ptr<const ExactPaimonMorReadContext> ExactPaimonMorReadContext::fromOriginal(
+    const DataSplit& split, std::shared_ptr<const ObjectStoreExecutionBinding> storage,
+    const std::string& tenant, uint64_t deadlineEpochMs) {
+  if (!storage || deadlineEpochMs == 0) unsupportedPaimonMor();
+  auto members = requirePaimonMorMembers(split);
+  // The exact original member set is validated against the same local
+  // storage binding before any provider is constructed.
+  for (const auto& member : members) {
+    (void)requireExactSourceStorageRoute(member, *storage, tenant);
+  }
+  return std::shared_ptr<const ExactPaimonMorReadContext>(
+      new ExactPaimonMorReadContext(std::move(members), std::move(storage), deadlineEpochMs));
+}
+
+ExactPaimonMorReadContext::ExactPaimonMorReadContext(std::vector<ExactSourceIdentity> members,
+    std::shared_ptr<const ObjectStoreExecutionBinding> storage, uint64_t deadlineEpochMs)
+    : members_(std::move(members)), storage_(std::move(storage)), deadline_epoch_ms_(deadlineEpochMs) {}
 
 resource::ExactObjectRoute requireExactSourceStorageRoute(const ExactSourceIdentity& source,
     const ObjectStoreExecutionBinding& storage, const std::string& tenant) {

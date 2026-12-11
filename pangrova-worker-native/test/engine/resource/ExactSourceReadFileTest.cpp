@@ -126,6 +126,38 @@ TEST(ExactSourceReadFileTest, PrivateLeaseExposesExactIdentityAndRejectsInvalidR
   budget->stopAndDrain();
 }
 
+TEST(ExactSourceReadFileTest, OfficialPaimonS3GroupOpensEachExactMemberUnderOneTaskOwner) {
+  const auto groups = actualPaimonMorGroups();
+  const auto multiFile = std::find_if(groups.begin(), groups.end(), [](const auto& group) {
+    return group.expected_provider == "s3" && group.expected_members > 1;
+  });
+  ASSERT_NE(multiFile, groups.end());
+  const auto binding = std::make_shared<const ObjectStoreExecutionBinding>(multiFile->binding);
+  const auto group = split::ExactPaimonMorReadContext::fromOriginal(
+      multiFile->source, binding, binding->tenant_id(), epochMillis() + 30000);
+  auto budget = std::make_shared<TaskObjectReadBudget>(8);
+  auto pool = pangrova::test::testLeafPool("paimon-exact-mor-read-file");
+  folly::CancellationSource cancelled;
+  std::vector<std::shared_ptr<ExactSourceReadFile>> readers;
+  // Real S3 provider handles are built without contacting the data endpoint.
+  // Payload transfer/reopening is measured separately by the actual SDK corpus.
+  for (size_t ordinal = 0; ordinal < group->size(); ++ordinal) {
+    auto reader = ExactSourceReadFile::openPaimonMorMember(
+        *group, ordinal, budget, pool, cancelled.getToken());
+    const auto& member = group->member(ordinal);
+    EXPECT_EQ(reader->size(), member.size);
+    EXPECT_EQ(reader->getName(), member.read_name);
+    EXPECT_FALSE(reader->hasPreadvAsync());
+    EXPECT_FALSE(reader->shouldCoalesce());
+    readers.push_back(std::move(reader));
+  }
+  EXPECT_EQ(readers.size(), multiFile->expected_members);
+  EXPECT_EQ(budget->snapshot().payload_calls, 0);
+  EXPECT_EQ(budget->activeReads(), 0);
+  readers.clear();
+  budget->stopAndDrain();
+}
+
 TEST(ExactSourceReadFileTest, NativeAuthorityCannotSubstituteTenantStorageRouteOrProvider) {
   auto split = qualified();
   auto storage = authority(split);

@@ -72,3 +72,29 @@ codec, and exact Parquet header read before capture. No fixture was synthesized
 from the expected split ID. The table-root retained scope is not a Native reader
 admission grant. Native independently checks all twelve identities and rejects
 admission through the still Iceberg-only ordinary reader gate.
+
+## Exact fixed-primary-key merge groups (Paimon 2.1.1)
+
+`exact-mor-sdk-2.1.1.tsv` freezes the actual official SDK corpus from
+immutable snapshots 1 (historical), 3 (before COMPACT) and 4 (after COMPACT).
+The source uses fixed two buckets, `id` as primary key, Parquet,
+DEDUPLICATE and no deletion vectors or changelog. The SDK reads six historical
+rows and nine visible rows before and after compaction. Snapshot 3 contains
+six files and eighteen physical rows; snapshot 4 contains two files and nine
+physical rows. Each of the eight distinct original files was separately
+written and reopened by official S3/OSS SDK fixtures, with the exact version
+and byte size confirmed by independent reads.
+
+The production Java `DataSplitProtoCodec` and `ExactSourceReadContract`
+encode those SDK member facts and provider receipts into twelve original
+canonical groups (three snapshots × two buckets × two providers). The fixture
+is textual, with capture, provider, snapshot, original split ID, member count,
+serialized DataSplit, and serialized Worker-local storage binding in each row.
+The bindings use only inert test credentials and local fixture endpoints.
+Native tests check full member identities, ordering, and original task
+integration for S3, and private identity/route handling for OSS. No provider
+endpoint is contacted by these descriptor/reader-construction tests. These
+fixtures alone do not establish a running Native MOR merge or production
+qualification.
+
+SHA-256: `f8b1990c35198be0456b66fefd10f50c69e3c33c25dc16f4d480fd9fadf75bd7`.

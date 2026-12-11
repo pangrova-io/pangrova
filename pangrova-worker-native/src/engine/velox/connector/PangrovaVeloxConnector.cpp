@@ -491,12 +491,24 @@ void PangrovaVeloxDataSource::createReaderPair(
   const auto& target_type = requestedType ? requestedType : output_type_;
   // Exact sources are opened exclusively by the scoped provider SPI. The
   // legacy path converter applies only to the ambient Velox filesystem.
-  const auto cleanPath = splitConfig.exact_source ? splitConfig.file_path
+  const bool exactSource = splitConfig.exact_source || splitConfig.exact_paimon_mor;
+  const auto cleanPath = exactSource ? splitConfig.file_path
       : split::normalizeToS3Uri(split::stripFilePrefix(splitConfig.file_path));
   const auto format = resolveFileFormat(splitConfig.file_format);
 
   std::shared_ptr<facebook::velox::ReadFile> readFile;
-  if (splitConfig.exact_source) {
+  if (splitConfig.exact_paimon_mor) {
+    if (!splitConfig.exact_paimon_member || splitConfig.exact_source) {
+      throw std::invalid_argument("Exact Paimon MOR requires one original member reader");
+    }
+    const auto& group = *splitConfig.exact_paimon_mor;
+    const auto& member = group.member(*splitConfig.exact_paimon_member);
+    if (member.uri != splitConfig.file_path || member.size != static_cast<uint64_t>(splitConfig.length)) {
+      throw std::invalid_argument("Paimon merge member differs from its original exact identity");
+    }
+    readFile = resource::ExactSourceReadFile::openPaimonMorMember(group, *splitConfig.exact_paimon_member,
+        read_budget_, pool_ ? pool_->shared_from_this() : nullptr, cancellation_token_);
+  } else if (splitConfig.exact_source) {
     const auto& exact = *splitConfig.exact_source;
     readFile = resource::ExactSourceReadFile::open(exact.split, *exact.storage,
         exact.storage->tenant_id(), exact.deadline_epoch_ms, read_budget_,
@@ -550,7 +562,7 @@ void PangrovaVeloxDataSource::createReaderPair(
   static constexpr uint64_t kProjectedParquetFooterBytes = 64L * 1024;
   const bool sparseParquet = format == facebook::velox::dwio::common::FileFormat::PARQUET
       && target_type->size() <= scan_schema_->size() / 2;
-  if (partialRange || splitConfig.exact_source) {
+  if (partialRange || exactSource) {
     // Fetch the footer separately for a bounded read or a task-owned version lease.
     readerOpts.setFilePreloadThreshold(0);
     readerOpts.setFooterSpeculativeIoSize(
@@ -565,7 +577,7 @@ void PangrovaVeloxDataSource::createReaderPair(
   // group is prefetched in the background.
   auto ioExecutor =
       pangrova::jni::NativeEngineLifecycle::instance().ioExecutor();
-  if (ioExecutor && !splitConfig.exact_source) {
+  if (ioExecutor && !exactSource) {
     readerOpts.setIOExecutor(std::move(ioExecutor));
   }
 
@@ -578,13 +590,13 @@ void PangrovaVeloxDataSource::createReaderPair(
   // - maxCoalesceBytes: single coalesced read up to 8MB
   static constexpr int64_t kMaxCoalesceDistance = 512L * 1024;   // 512KB
   static constexpr int64_t kMaxCoalesceBytes = 8L * 1024 * 1024; // 8MB
-  readerOpts.setMaxCoalesceDistance(splitConfig.exact_source ? 0 : kMaxCoalesceDistance);
+  readerOpts.setMaxCoalesceDistance(exactSource ? 0 : kMaxCoalesceDistance);
   readerOpts.setMaxCoalesceBytes(kMaxCoalesceBytes);
 
   std::unique_ptr<facebook::velox::dwio::common::BufferedInput> input;
 #if PANGROVA_HAS_CACHED_BUFFERED_INPUT && PANGROVA_HAS_VELOX_ASYNC_CACHE
   auto* cache = facebook::velox::cache::AsyncDataCache::getInstance();
-  if (cache && !splitConfig.exact_source) {
+  if (cache && !exactSource) {
     // CachedBufferedInput uses these IDs as actual cache keys. Empty leases
     // carry kNoId and fail when a coalesced load retains the file reference.
     // Match Velox FileHandle's path and directory identity for the full reader
@@ -1098,9 +1110,14 @@ void PangrovaVeloxDataSource::initializeMergeReader(
   // Evaluate value predicates after primary-key merge so filtering a newer
   // value cannot resurrect an older version from another level.
   std::vector<std::unique_ptr<merge::RowReaderWrapper>> readers;
+  size_t ordinal = 0;
   for (const auto& level : paimon.lsm_levels) {
     for (const auto& file : level.files) {
+      const auto member = ordinal++;
       const auto& path = file.file_path;
+      if (split.exact_paimon_mor && file.file_format != split::FileFormatType::PARQUET) {
+        throw std::invalid_argument("Exact Paimon MOR group requires original Parquet members");
+      }
       try {
         PhysicalFileSchema schema(merge_reader_output_type_, file.column_mappings, file.type_promotions);
         const auto& physical_type = schema.physicalType();
@@ -1125,6 +1142,11 @@ void PangrovaVeloxDataSource::initializeMergeReader(
         fileConfig.file_path = path;
         fileConfig.file_format = file.file_format;
         fileConfig.file_system_config = split.file_system_config;
+        if (split.exact_paimon_mor) {
+          fileConfig.exact_paimon_mor = split.exact_paimon_mor;
+          fileConfig.exact_paimon_member = member;
+          fileConfig.length = static_cast<int64_t>(file.file_size);
+        }
         createReaderPair(fileConfig, reader, rowReader, physical_type, &uuidPlan);
         // Filtering an update before primary-key merge can resurrect older rows.
         // Keep non-key predicates in the relational FilterNode after the merge.
@@ -1144,6 +1166,9 @@ void PangrovaVeloxDataSource::initializeMergeReader(
     }
   }
 
+  if (split.exact_paimon_mor && ordinal != split.exact_paimon_mor->size()) {
+    throw std::invalid_argument("Paimon merge readers differ from their complete original group");
+  }
   if (readers.empty()) {
     merge_reader_.reset();
     reader_exhausted_ = true;

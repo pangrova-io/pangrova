@@ -371,7 +371,7 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
             PaimonInitialSchema seed) {
         var root = publication.root();
         var schema = TableSchema.fromJson(seed.json());
-        requireInitial(schema);
+        if (!PaimonFixedPrimaryKeyCompaction.supports(schema)) requireInitial(schema);
         String expectedUri = new org.apache.paimon.schema.FileSystemSchemaManager(null,
                 new org.apache.paimon.fs.Path(root.scope().tableRoot()), root.branch())
                 .toSchemaPath(schema.id()).toString();
@@ -394,6 +394,22 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
             checkpoint.run();
             return selection;
         }
+    }
+
+    /** Ordinary query serving only; protected physical-locator/export inspection remains unchanged. */
+    ConnectorReadSelection inspectServing(PaimonAcceptedRequest accepted,
+            Iterator<CatalogObjectMembership.Receipt> members, Map<String, String> resolvedCatalog,
+            SourceCatalogDeclaration declaration, PaimonInitialSchema seed,
+            Consumer<PaimonRetainedPublication> requireOwner, Runnable checkpoint,
+            Consumer<List<PaimonRetainedFileRead.Candidate>> visitor) throws Exception {
+        if (!PaimonFixedPrimaryKeyCompaction.supports(TableSchema.fromJson(seed.json()))) {
+            return inspect(accepted, members, resolvedCatalog, declaration, requireOwner, checkpoint, visitor);
+        }
+        var location = PaimonObjectStoreCatalog.retainedRoute(resolvedCatalog,
+                accepted.accepted().root().scope().tableRoot());
+        return PaimonRetainedMergeScan.inspect(accepted, members, location,
+                () -> ObjectStoreProviders.openExplicit(location.profile()), declaration, requireOwner, checkpoint,
+                visitor);
     }
 
     private PaimonRetainedFileScan retainedScan(PaimonAcceptedRequest accepted,

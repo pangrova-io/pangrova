@@ -201,6 +201,9 @@ message PhysicalFileReference {
   PhysicalFileScanDetail scan = 4;
   uint64 min_sequence_number = 5;
   uint64 max_sequence_number = 6;
+  // Present for every LSM member of a qualified retained Paimon MOR split.
+  // Ordinary and single-file append descriptors leave this field absent.
+  ExactObjectRevisionRef exact_revision = 7;
 }
 
 message PaimonSplitDetail {

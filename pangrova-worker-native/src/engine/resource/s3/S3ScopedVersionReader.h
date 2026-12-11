@@ -10,12 +10,20 @@
 
 struct LanceCStorage;
 
+namespace pangrova::split { struct ExactSourceIdentity; }
+
 namespace pangrova::resource {
 
 // Private provider implementation; opening independently validates the
 // original route as does the shared exact-source factory.
 std::unique_ptr<ScopedObjectVersionReader> openScopedS3SourceReader(
     const protocol::v2::DataSplit& selected,
+    const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& tenant);
+
+// Internal positive identity already proved by the original source/merge-group
+// owner. The provider still checks its exact scope and opens the same ABI.
+std::unique_ptr<ScopedObjectVersionReader> openScopedS3SourceReader(
+    const split::ExactSourceIdentity& source,
     const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& tenant);
 
 // Original managed Lance member. The caller retains the actual admitted

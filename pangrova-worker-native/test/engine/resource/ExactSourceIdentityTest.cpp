@@ -184,6 +184,57 @@ TEST(ExactSourceIdentityTest, InspectsActualPaimonRetainedSdkDescriptorsWithoutA
   EXPECT_EQ(oss, size_t{6});
 }
 
+TEST(ExactSourceIdentityTest, PreservesOfficialPaimonPrimaryKeyGroupsAndEveryOriginalVersion) {
+  const auto groups = actualPaimonMorGroups();
+  ASSERT_FALSE(groups.empty());
+  size_t s3Groups = 0;
+  size_t ossGroups = 0;
+  size_t multipleMemberGroups = 0;
+  constexpr uint64_t deadline = 4102444800000ULL;
+  for (const auto& original : groups) {
+    SCOPED_TRACE(original.capture);
+    const auto& source = original.source;
+    EXPECT_EQ(source.split_id(), original.expected_id);
+    EXPECT_EQ(source.source_snapshot(), original.expected_snapshot);
+    const auto provider = source.exact_source_revision().provider();
+    if (original.expected_provider == "s3") {
+      EXPECT_EQ(provider, ExactObjectRevisionRef::PROVIDER_S3);
+      ++s3Groups;
+    } else {
+      ASSERT_EQ(original.expected_provider, "oss");
+      EXPECT_EQ(provider, ExactObjectRevisionRef::PROVIDER_OSS);
+      ++ossGroups;
+    }
+    const auto binding = std::make_shared<const ObjectStoreExecutionBinding>(original.binding);
+    const auto group = split::ExactPaimonMorReadContext::fromOriginal(
+        source, binding, binding->tenant_id(), deadline);
+    ASSERT_EQ(group->size(), original.expected_members);
+    EXPECT_EQ(group->deadlineEpochMs(), deadline);
+    EXPECT_EQ(group->storage().SerializeAsString(), binding->SerializeAsString());
+    if (group->size() > 1) ++multipleMemberGroups;
+    size_t ordinal = 0;
+    for (const auto& level : source.file_detail().paimon().lsm_levels()) {
+      for (const auto& file : level.files()) {
+        ASSERT_LT(ordinal, group->size());
+        const auto& identity = group->member(ordinal);
+        const auto& exact = file.exact_revision();
+        EXPECT_EQ(identity.provider, provider);
+        EXPECT_EQ(identity.uri, file.opaque_location());
+        EXPECT_EQ(identity.object_key, exact.object_key());
+        EXPECT_EQ(identity.provider_version, exact.version_id());
+        EXPECT_EQ(identity.size, file.file_size());
+        EXPECT_EQ(identity.scope_sha256, exact.scope_sha256());
+        EXPECT_EQ(identity.read_name, original.expected_id + ":member:" + std::to_string(ordinal));
+        ++ordinal;
+      }
+    }
+    EXPECT_EQ(ordinal, group->size());
+  }
+  EXPECT_EQ(s3Groups, 6U);
+  EXPECT_EQ(ossGroups, 6U);
+  EXPECT_GT(multipleMemberGroups, 0U);
+}
+
 TEST(ExactSourceIdentityTest, RangePlanningBoundsEachBackendCallWithoutOverflow) {
   const uint64_t start = 8ULL * 1024 * 1024 * 1024 + 17;
   std::vector<std::pair<uint64_t, uint64_t>> ranges;

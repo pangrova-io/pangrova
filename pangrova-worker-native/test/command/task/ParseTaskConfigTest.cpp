@@ -876,6 +876,43 @@ TEST(ParseTaskConfigTest, RetainedIcebergS3ReadPreservesTheTableMemberAndTaskBin
   EXPECT_THROW(parseTaskConfig(serializeRaw(request)), std::invalid_argument);
 }
 
+TEST(ParseTaskConfigTest, OfficialPaimonS3PrimaryKeyReadsPreserveOneTaskAndEveryExactMember) {
+  size_t admitted = 0;
+  for (const auto& original : resource::test::fixture::actualPaimonMorGroups()) {
+    if (original.expected_provider != "s3") continue;
+    ++admitted;
+    SCOPED_TRACE(original.capture);
+    auto request = validRequest();
+    request.mutable_security()->set_tenant_id(original.binding.tenant_id());
+    *request.add_splits() = original.source;
+    *request.add_worker_local_storage_bindings() = original.binding;
+    const auto config = parseTaskConfig(serializeRaw(request));
+    ASSERT_EQ(config.splits.size(), 1U);
+    const auto& parsed = config.splits.front();
+    EXPECT_EQ(parsed.split_id, original.expected_id);
+    EXPECT_FALSE(parsed.exact_source);
+    EXPECT_FALSE(parsed.file_system_config);
+    ASSERT_TRUE(parsed.exact_paimon_mor);
+    EXPECT_FALSE(parsed.exact_paimon_member);
+    EXPECT_EQ(parsed.exact_paimon_mor->size(), original.expected_members);
+    EXPECT_EQ(parsed.exact_paimon_mor->deadlineEpochMs(), request.deadline_epoch_ms());
+    EXPECT_EQ(parsed.exact_paimon_mor->storage().SerializeAsString(), original.binding.SerializeAsString());
+    ASSERT_TRUE(parsed.paimon);
+    EXPECT_TRUE(parsed.paimon->needs_merge);
+    size_t ordinal = 0;
+    for (const auto& level : parsed.paimon->lsm_levels) {
+      for (const auto& file : level.files) {
+        ASSERT_LT(ordinal, parsed.exact_paimon_mor->size());
+        const auto& member = parsed.exact_paimon_mor->member(ordinal++);
+        EXPECT_EQ(member.uri, file.file_path);
+        EXPECT_EQ(member.size, file.file_size);
+      }
+    }
+    EXPECT_EQ(ordinal, original.expected_members);
+  }
+  EXPECT_EQ(admitted, 6U);
+}
+
 TEST(ParseTaskConfigTest, RejectsDataSplitWithoutTypedFileDetail) {
   auto request = validRequest();
   addFileSplit(request)->clear_file_detail();

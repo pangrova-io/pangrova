@@ -759,6 +759,13 @@ void requireRetainedExportReadBudget(const proto::TaskRequest& request) {
 }
 
 SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& request) {
+  // The new fixed-PK group is an ordinary logical READ, not a physical
+  // row locator or a retained export/compute qualification.
+  if ((pangrova::split::hasPaimonExactMembers(split)
+          || pangrova::split::requiresPaimonExactMorReader(split))
+      && request.task_kind() != proto::TASK_KIND_READ) {
+    throw std::runtime_error("Exact Paimon MOR group requires the original logical READ task");
+  }
   // The ordinary DWIO path opens current keys and caches by path. It cannot
   // honor an exact provider revision, even if the file length still matches.
   if (pangrova::split::requiresExactSourceReader(split) &&
@@ -2191,7 +2198,15 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request) {
     }
     auto parsed = parseSplit(split, request);
     const auto& detail = split.file_detail();
-    if (split.has_iceberg_exact_table_root() || split.has_paimon_exact_table_root()) {
+    if (pangrova::split::requiresPaimonExactMorReader(split)) {
+      const auto& tenant = request.security().tenant_id();
+      const auto& storage = resource::requireWorkerLocalStorage(request.worker_local_storage_bindings(),
+          split.catalog(), tenant, split.paimon_exact_table_root());
+      auto [binding, inserted] = exact_storage.try_emplace(&storage);
+      if (inserted) binding->second = std::make_shared<const proto::ObjectStoreExecutionBinding>(storage);
+      parsed.exact_paimon_mor = pangrova::split::ExactPaimonMorReadContext::fromOriginal(
+          split, binding->second, tenant, request.deadline_epoch_ms());
+    } else if (split.has_iceberg_exact_table_root() || split.has_paimon_exact_table_root()) {
       const auto source = pangrova::split::requireExactSourceIdentity(split);
       const auto& tenant = request.security().tenant_id();
       const auto& storage = resource::requireWorkerLocalStorage(request.worker_local_storage_bindings(),

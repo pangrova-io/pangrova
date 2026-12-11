@@ -2,6 +2,7 @@
 
 #include "engine/split/RetrievalCandidateRows.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -23,6 +24,7 @@ namespace pangrova::lance { struct SelectedLanceReadUnit; }
 namespace pangrova::split {
 
 struct ExactSourceReadContext;
+class ExactPaimonMorReadContext;
 
 // File format for data files. Mirrors proto FileFormat enum.
 enum class FileFormatType : uint8_t {
@@ -176,6 +178,10 @@ struct SplitConfig {
   std::string data_object_id;   // Stable object identity within source_snapshot.
   // Original snapshot member and the Worker-local lease chosen during admission.
   std::shared_ptr<const ExactSourceReadContext> exact_source;
+  // Whole original merge-group context is shared across its actual members.
+  // Only the merge reader selects a process-local ordinal of that group.
+  std::shared_ptr<const ExactPaimonMorReadContext> exact_paimon_mor;
+  std::optional<size_t> exact_paimon_member;
   // JNI-local catalog credentials.
   std::string storage_binding;
   std::shared_ptr<const facebook::velox::config::ConfigBase> file_system_config;

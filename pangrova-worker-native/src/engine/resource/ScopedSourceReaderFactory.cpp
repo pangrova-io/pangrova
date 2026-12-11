@@ -33,4 +33,21 @@ std::unique_ptr<ScopedObjectVersionReader> openScopedSourceReader(
   return openScopedS3SourceReader(selected, storage, tenant);
 }
 
+std::unique_ptr<ScopedObjectVersionReader> openScopedPaimonMorSourceReader(
+    const split::ExactPaimonMorReadContext& group, size_t ordinal) {
+  const auto& source = group.member(ordinal);
+  const auto& storage = group.storage();
+  const auto& tenant = storage.tenant_id();
+  (void)split::requireExactSourceStorageRoute(source, storage, tenant);
+  if (source.provider == protocol::v2::ExactObjectRevisionRef::PROVIDER_S3) {
+    return openScopedS3SourceReader(source, storage, tenant);
+  }
+#ifdef PANGROVA_LINK_OSS_READER
+  if (source.provider == protocol::v2::ExactObjectRevisionRef::PROVIDER_OSS) {
+    return openPrivateOssSourceReader(source, storage, tenant);
+  }
+#endif
+  throw std::invalid_argument("Native retained Paimon member provider is unavailable");
+}
+
 }  // namespace pangrova::resource

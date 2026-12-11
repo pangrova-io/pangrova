@@ -168,6 +168,18 @@ public final class PaimonSnapshotCommitPolicy {
                 sealSelection(head, snapshot, fixed.physical(), historical, checkpoint));
     }
 
+    /** Read the same exact accepted fixed-key closure under the original publication owner. */
+    static FixedKeyVerified fixedPrimaryKeyReadMembership(Head head, Snapshot snapshot,
+            PaimonRetainedSchema.Bound bound, PaimonSharedObjectFileIO historical, Runnable checkpoint)
+            throws IOException {
+        checkpoint.run();
+        historical.requireRetainedScope(head.scope());
+        var fixed = PaimonManifestClosure.inspectFixedPrimaryKeySelection(
+                bound.table(), snapshot, historical, bound.remaining(), checkpoint);
+        return new FixedKeyVerified(bound.table(), fixed,
+                sealSelection(head, snapshot, fixed.physical(), historical, checkpoint));
+    }
+
     private static VerifiedSelection sealSelection(Head head, Snapshot snapshot,
             PaimonManifestClosure.Selection selected, PaimonSharedObjectFileIO historical, Runnable checkpoint)
             throws IOException {

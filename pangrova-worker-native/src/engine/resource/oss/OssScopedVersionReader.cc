@@ -627,7 +627,12 @@ std::string OssProviderSession::putVersionedImpl(
 std::unique_ptr<ScopedObjectVersionReader> openPrivateOssSourceReader(
     const pb::DataSplit& split, const pb::ObjectStoreExecutionBinding& storage,
     const std::string& tenant, const std::string& workerCaBundle) {
-  const auto source = pangrova::split::requireExactSourceIdentity(split);
+  return openPrivateOssSourceReader(pangrova::split::requireExactSourceIdentity(split), storage, tenant,
+      workerCaBundle);
+}
+std::unique_ptr<ScopedObjectVersionReader> openPrivateOssSourceReader(
+    const split::ExactSourceIdentity& source, const pb::ObjectStoreExecutionBinding& storage,
+    const std::string& tenant, const std::string& workerCaBundle) {
   if (source.provider != pb::ExactObjectRevisionRef::PROVIDER_OSS) invalidScope();
   auto route = pangrova::split::requireExactSourceStorageRoute(source, storage, tenant);
   return openOssReader(source.object_key, source.provider_version, source.size,

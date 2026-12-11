@@ -133,9 +133,12 @@ public final class JdbcPaimonRetainedPublications implements PaimonTaskReadAcces
         }
         var ordinals = new java.util.HashSet<Long>();
         for (var candidate : batch) {
-            if (candidate.ordinal() >= expected.memberCount() || !ordinals.add(candidate.ordinal())) {
-                throw new IllegalArgumentException(
-                        "Paimon selected file ordinal is outside or repeats the publication");
+            for (long ordinal : candidate.ordinals()) {
+                if (ordinal >= expected.memberCount() || !ordinals.add(ordinal)
+                        || ordinals.size() > PaimonRetainedFileRead.MAX_BATCH) {
+                    throw new IllegalArgumentException(
+                            "Paimon selected file ordinal is outside, repeats or exceeds the publication batch");
+                }
             }
         }
         return transaction(c -> {
@@ -150,7 +153,8 @@ public final class JdbcPaimonRetainedPublications implements PaimonTaskReadAcces
             }
             var members = JdbcPaimonAcceptedRequests.selectedMembers(c, expected, ordinals);
             return batch.stream().map(candidate ->
-                    new PaimonRetainedFileRead(expected, candidate, members.get(candidate.ordinal()))).toList();
+                    new PaimonRetainedFileRead(expected, candidate,
+                            candidate.ordinals().stream().map(members::get).toList())).toList();
         });
     }
 

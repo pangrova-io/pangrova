@@ -284,13 +284,24 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
             };
             var members = publication.sdkMembers(start -> host.members(publication, owner, start, 256), checkpoint);
             var splits = new ArrayList<ConnectorSplit>();
-            var checked = format.inspect(host.acceptedRequest(publication, owner), members.iterator(), config,
-                    selected.declaration(), value -> host.validate(value, owner), checkpoint, candidates -> {
+            var checked = format.inspectServing(host.acceptedRequest(publication, owner), members.iterator(), config,
+                    selected.declaration(), selected.seed(), value -> host.validate(value, owner), checkpoint,
+                    candidates -> {
                         checkpoint.run();
                         budget.check(Math.addExact(splits.size(), candidates.size()));
                         for (var file : host.requireFiles(publication, owner, candidates)) {
                             checkpoint.run();
-                            splits.add(new Split(file.submissionSplit()));
+                            var descriptor = file.submissionSplit();
+                            if (org.pangrova.protocol.source.ExactSourceReadContract.isPaimonMerge(descriptor)) {
+                                int size = descriptor.getSerializedSize();
+                                int granted = budget.encodedMetadata().reserve(size);
+                                if (granted != size) {
+                                    budget.encodedMetadata().refund(granted);
+                                    throw new IllegalStateException(
+                                            "Paimon merge split exceeds the original metadata grant");
+                                }
+                            }
+                            splits.add(new Split(descriptor));
                         }
                     });
             if (!binding.sourceIdentity().equals(checked.sourceIdentity())
@@ -308,9 +319,21 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
     }
 
     private record Split(DataSplit toDataSplit) implements CanonicalConnectorSplit {
-        @Override public long estimatedScanBytes() { return toDataSplit.getLength(); }
+        @Override public long estimatedScanBytes() {
+            if (!org.pangrova.protocol.source.ExactSourceReadContract.isPaimonMerge(toDataSplit)) {
+                return toDataSplit.getLength();
+            }
+            return toDataSplit.getFileDetail().getPaimon().getLsmLevelsList().stream()
+                    .flatMap(level -> level.getFilesList().stream())
+                    .mapToLong(file -> file.getFileSize()).reduce(0, Math::addExact);
+        }
+
         @Override public long estimatedScanRows() {
-            return toDataSplit.getFileDetail().getPhysicalFileScan().getPhysicalRows();
+            if (!org.pangrova.protocol.source.ExactSourceReadContract.isPaimonMerge(toDataSplit)) {
+                return toDataSplit.getFileDetail().getPhysicalFileScan().getPhysicalRows();
+            }
+            return toDataSplit.getFileDetail().getPaimon().getLsmLevelsList().stream()
+                    .mapToLong(level -> level.getTotalRecordCount()).reduce(0, Math::addExact);
         }
     }
 }

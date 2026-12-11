@@ -17,6 +17,7 @@ import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.utils.SerializationUtils;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.protocol.catalog.PaimonFixedIssuedOutputs;
 
 import java.io.DataOutputStream;
 import java.io.IOException;
@@ -39,15 +40,21 @@ final class PaimonFixedPrimaryKeyCompaction {
     private PaimonFixedPrimaryKeyCompaction() {}
 
     static boolean supports(FileStoreTable table) {
-        var options = table.coreOptions();
-        return table.bucketMode() == BucketMode.HASH_FIXED && options.bucket() > 0
-                && table.partitionKeys().isEmpty() && !table.primaryKeys().isEmpty()
+        return table.bucketMode() == BucketMode.HASH_FIXED && supports(table.schema());
+    }
+
+    static boolean supports(org.apache.paimon.schema.TableSchema schema) {
+        org.apache.paimon.schema.SchemaValidation.validateTableSchema(schema);
+        var options = new CoreOptions(org.apache.paimon.options.Options.fromMap(schema.options()));
+        return schema.id() == 0 && options.bucket() > 0
+                && options.bucket() <= PaimonFixedIssuedOutputs.MAX_SLOTS
+                && schema.partitionKeys().isEmpty() && !schema.primaryKeys().isEmpty()
                 && options.mergeEngine() == CoreOptions.MergeEngine.DEDUPLICATE
                 && options.sequenceField().isEmpty() && !options.snapshotSequenceOrdering() && !options.ignoreDelete()
-                && "parquet".equals(table.options().getOrDefault("file.format", "parquet"))
+                && "parquet".equals(schema.options().getOrDefault("file.format", "parquet"))
                 && PaimonManifestClosure.ordinaryCompaction(options)
                 && PaimonManifestClosure.ordinaryStorage(options)
-                && PaimonManifestClosure.ordinarySchema(table.rowType());
+                && PaimonManifestClosure.ordinarySchema(schema.logicalRowType());
     }
 
     record PlannedSelection(PaimonManifestClosure.FixedPrimaryKeySelection inventory,

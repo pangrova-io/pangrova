@@ -46,13 +46,17 @@ public final class SplitPlacementWeight {
     }
 
     private static long mergeWork(long scanBytes, PaimonSplitDetail paimon) {
-        long work = scanBytes;
+        long physicalBytes = 0;
+        long overhead = 0;
         for (var level : paimon.getLsmLevelsList()) {
             for (var file : level.getFilesList()) {
-                work = add(work, add(FILE_OPEN_BYTES, physicalFileWork(file.getScan(), MERGE_BYTES_PER_ROW)));
+                // Restored merge splits retain each member size, not just the top primary range.
+                physicalBytes = add(physicalBytes, Math.max(0L, file.getFileSize()));
+                overhead = add(overhead, add(FILE_OPEN_BYTES, physicalFileWork(file.getScan(), MERGE_BYTES_PER_ROW)));
             }
         }
-        return Math.max(FILE_OPEN_BYTES, work);
+        // The live connector may already estimate the complete physical cohort; never count it twice.
+        return Math.max(FILE_OPEN_BYTES, add(Math.max(scanBytes, physicalBytes), overhead));
     }
 
     private static long physicalFileWork(PhysicalFileScanDetail file, long bytesPerRow) {

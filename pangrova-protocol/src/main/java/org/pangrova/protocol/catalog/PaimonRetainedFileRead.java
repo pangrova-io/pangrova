@@ -9,6 +9,8 @@ import org.pangrova.protocol.v2.DataSplit;
 
 import java.net.URI;
 import java.util.Objects;
+import java.util.List;
+import java.util.HashSet;
 
 /**
  * Private original publication and selected immutable object receipt; this is neither a query
@@ -17,35 +19,79 @@ import java.util.Objects;
  */
 @Internal
 public record PaimonRetainedFileRead(PaimonRetainedPublication publication, Candidate candidate,
-        CatalogObjectMembership.Receipt member) {
+        List<CatalogObjectMembership.Receipt> members) {
 
     /** One exact membership transaction and one SDK metadata callback at most. */
     public static final int MAX_BATCH = 256;
 
     /** Prepared by the retained SDK file scan, not by a mutable name or client-supplied locator. */
-    public record Candidate(long ordinal, DataSplit descriptor) {
+    public record Candidate(List<Long> ordinals, DataSplit descriptor) {
+        public Candidate(long ordinal, DataSplit descriptor) {
+            this(List.of(ordinal), descriptor);
+        }
+
         public Candidate {
-            if (ordinal < 0 || !"paimon".equals(Objects.requireNonNull(descriptor).getConnectorId())) {
+            ordinals = List.copyOf(ordinals);
+            if (!"paimon".equals(Objects.requireNonNull(descriptor).getConnectorId())
+                    || ordinals.isEmpty() || ordinals.size() > MAX_BATCH || ordinals.stream().anyMatch(i -> i < 0)
+                    || new HashSet<>(ordinals).size() != ordinals.size()
+                    || ExactSourceReadContract.memberRevisions(descriptor).size() != ordinals.size()) {
                 throw new IllegalArgumentException("Invalid Paimon retained file candidate");
             }
-            ExactSourceReadContract.require(descriptor);
         }
+
+        /** Raw physical file callers cannot reinterpret a logical merge as one physical locator. */
+        public long ordinal() {
+            if (ExactSourceReadContract.isPaimonMerge(descriptor)) {
+                throw new IllegalArgumentException("Paimon merge has multiple logical input members");
+            }
+            return ordinals.get(0);
+        }
+    }
+
+    public PaimonRetainedFileRead(PaimonRetainedPublication publication, Candidate candidate,
+            CatalogObjectMembership.Receipt member) {
+        this(publication, candidate, List.of(member));
     }
 
     public PaimonRetainedFileRead {
         Objects.requireNonNull(publication);
         Objects.requireNonNull(candidate);
-        Objects.requireNonNull(member);
-        var root = publication.root();
+        members = List.copyOf(members);
         var split = candidate.descriptor();
-        var exact = ExactSourceReadContract.require(split);
+        var exacts = ExactSourceReadContract.memberRevisions(split);
         requirePublication(publication, candidate);
-        StorageObjectScope.object(URI.create(root.scope().tableRoot()).getScheme(),
-                root.scope().tableRoot(), split.getOpaqueLocation());
-        if (!member.uri().equals(split.getOpaqueLocation())
-                || !root.scope().namespaceId().equals(member.namespaceId())
+        if (exacts.size() != members.size()) {
+            throw new IllegalArgumentException("Paimon selected members differ from accepted immutable membership");
+        }
+        var locations = ExactSourceReadContract.isPaimonMerge(split)
+                ? split.getFileDetail().getPaimon().getLsmLevelsList().stream()
+                        .flatMap(level -> level.getFilesList().stream())
+                        .map(org.pangrova.protocol.v2.PhysicalFileReference::getOpaqueLocation).toList()
+                : List.of(split.getOpaqueLocation());
+        for (int i = 0; i < members.size(); i++) {
+            requireMember(publication, members.get(i), exacts.get(i), locations.get(i));
+        }
+    }
+
+    /** Existing physical file operations still require one independent whole-file receipt. */
+    public CatalogObjectMembership.Receipt member() {
+        if (ExactSourceReadContract.isPaimonMerge(candidate.descriptor())) {
+            throw new IllegalArgumentException("Paimon logical merge has no independent physical row locator");
+        }
+        return members.get(0);
+    }
+
+    private static void requireMember(PaimonRetainedPublication publication, CatalogObjectMembership.Receipt member,
+            org.pangrova.common.file.ExactObjectRevision exact, String uri) {
+        var scope = publication.root().scope();
+        String scheme = URI.create(scope.tableRoot()).getScheme();
+        StorageObjectScope.object(scheme, scope.tableRoot(), uri);
+        if (!member.uri().equals(uri)
+                || !scope.namespaceId().equals(member.namespaceId())
                 || !Sha256Digests.equalSha256(member.namespaceId(), exact.scopeSha256())
-                || !member.version().equals(exact.versionId()) || member.bytes() != exact.sizeBytes()) {
+                || !member.version().equals(exact.versionId()) || member.bytes() != exact.sizeBytes()
+                || !scheme.equals(exact.provider().name().toLowerCase(java.util.Locale.ROOT))) {
             throw new IllegalArgumentException("Paimon selected file differs from accepted immutable membership");
         }
     }
@@ -67,7 +113,7 @@ public record PaimonRetainedFileRead(PaimonRetainedPublication publication, Cand
         var split = candidate.descriptor();
         var catalog = split.getCatalog();
         var source = new QualifiedTableName(deployment.catalog(), root.schema(), root.table()).toString();
-        if (candidate.ordinal() >= publication.memberCount()
+        if (candidate.ordinals().stream().anyMatch(ordinal -> ordinal >= publication.memberCount())
                 || !deployment.catalog().equals(catalog.getCatalogName())
                 || !deployment.incarnation().equals(catalog.getCatalogIncarnationId())
                 || deployment.revision() != catalog.getCatalogRevision() || !source.equals(split.getSourceId())
