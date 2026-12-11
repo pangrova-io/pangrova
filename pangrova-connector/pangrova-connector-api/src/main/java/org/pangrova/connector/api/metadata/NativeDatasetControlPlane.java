@@ -60,4 +60,13 @@ public interface NativeDatasetControlPlane {
         throw new UnsupportedOperationException("Published schema mutation is not qualified for this host");
     }
 
+    /**
+     * Private, already admitted exact scalar index operation. This port grants no public index DDL capability;
+     * the host must retain the original producer and independent observation evidence before source adoption.
+     */
+    default SourceSnapshot publishScalarIndex(ConnectorSession session, SourceScalarIndexIntent intent,
+            byte[] originalAuthorizationScope) {
+        throw new UnsupportedOperationException("Published scalar index is not qualified for this host");
+    }
+
 }

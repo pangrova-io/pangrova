@@ -17,6 +17,7 @@ import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
 import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
 import org.pangrova.connector.api.metadata.SourceSchemaEvolutionIntent;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
+import org.pangrova.connector.api.metadata.SourceScalarIndexIntent;
 import org.pangrova.connector.api.metadata.NativeWriteAllocation;
 import org.pangrova.connector.api.commit.NativeWriteFinalization;
 import org.pangrova.connector.api.index.CommitListener;
@@ -399,6 +400,31 @@ public final class LanceMetadata implements ConnectorMetadata {
                 throw new IllegalArgumentException("Unsupported exact published schema operation");
             }
             return control.publishSchemaEvolution(session, intent, originalAuthorizationScope);
+        }
+    }
+
+    /** The first private official BTree operation; no public SQL capability is opened by this method. */
+    SourceSnapshot publishQualifiedScalarIndex(ConnectorSession session, ConnectorTableHandle table,
+            int stableFieldId, String field, String index,
+            SourceScalarIndexIntent.Budget budget,
+            byte[] originalAuthorizationScope) {
+        var selected = requireTable(session, table);
+        var owner = session.getQueryAuthority().orElseThrow();
+        try (var ignored = owner.enterOperation()) {
+            var accepted = store.get().loadSnapshot(selected);
+            var original = accepted.table();
+            if (original.columns().stream().noneMatch(column -> column.name().equals(field))) {
+                throw new IllegalArgumentException("Scalar index differs from its original declared field");
+            }
+            var next = new LanceTableHandle(original.catalog(), original.tenantId(), original.table(),
+                    original.tableId(), original.datasetUri(), original.columns(), original.properties(),
+                    original.schemaFence(), Math.addExact(original.version(), 1),
+                    Math.addExact(original.revision(), 1), original.rowCount());
+            var intent = new SourceScalarIndexIntent(
+                    owner.queryId(), new SourceSnapshot(LanceCatalogStore.state(original), accepted.reference()),
+                    LanceCatalogStore.state(next), stableFieldId, field, index,
+                    SourceScalarIndexIntent.Kind.BTREE, budget);
+            return nativeControl().publishScalarIndex(session, intent, originalAuthorizationScope);
         }
     }
 

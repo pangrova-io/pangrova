@@ -1640,8 +1640,9 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     @Override public Optional<LanceScalarIndexAuthority.ObservationIssued> reopenIndexObservation(
             LanceScalarIndexAuthority.Issued issued) {
         return indexTransaction(issued, (connection, original, owner) ->
-                JdbcSourceMutationPreparations.readIndexObservation(connection, original,
-                        verifiedIndex(connection, original)));
+                JdbcSourceMutationPreparations.hasIndexObservation(connection, original)
+                        ? JdbcSourceMutationPreparations.readIndexObservation(connection, original,
+                                verifiedIndex(connection, original)) : Optional.empty());
     }
 
     private static LanceScalarIndexAuthority.ObservationIssued requireIndexObservation(Connection connection,

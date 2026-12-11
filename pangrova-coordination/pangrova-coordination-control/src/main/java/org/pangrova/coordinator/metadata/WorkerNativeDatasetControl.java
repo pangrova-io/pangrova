@@ -24,6 +24,11 @@ import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.protocol.catalog.SourceSchemaMutationAuthority;
 import org.pangrova.protocol.catalog.SourceRowDeletionAuthority;
 import org.pangrova.connector.api.metadata.SourceRowDeletionIntent;
+import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
+import org.pangrova.protocol.catalog.LanceScalarIndexProposal;
+import org.pangrova.protocol.catalog.LanceScalarIndexEvidence;
+import org.pangrova.protocol.catalog.LanceScalarIndexAuthority;
+import org.pangrova.connector.api.metadata.SourceScalarIndexIntent;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.protocol.catalog.SourceExactClosureAuthority;
@@ -92,6 +97,7 @@ import org.pangrova.persistence.query.api.commit.WriteCommitJournal;
 
 import java.net.URI;
 import java.util.Arrays;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
@@ -1043,6 +1049,109 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             return dispatcher.complete(change, original, storage, location,
                     () -> mutationLease(query, change.executionId()), this::independentObservationEndpoint);
         }
+    }
+
+    @Override
+    public SourceSnapshot publishScalarIndex(ConnectorSession session,
+            SourceScalarIndexIntent intent, byte[] originalAuthorizationScope) {
+        var query = session.getQueryAuthority().orElseThrow();
+        try (var ignored = query.enterOperation()) {
+            var principal = security(session);
+            if (query.isClosed() || !query.queryId().equals(intent.executionId())
+                    || !principal.getTenantId().equals(intent.base().table().key().tenant())) {
+                throw new IllegalArgumentException("Scalar index differs from the original admitted query");
+            }
+            if (!(sourceCatalog instanceof LanceScalarIndexAuthority authority)) {
+                throw new IllegalStateException("Original scalar index publication authority is unavailable");
+            }
+            var sources = readReceiptAuthority.orElseThrow();
+            var proposal = scalarIndexProposal(intent, principal.getPrincipal(), sources);
+            var existing = authority.reopenIndex(proposal);
+            LanceScalarIndexAuthority.Issued issued;
+            if (existing.isPresent()) {
+                issued = existing.orElseThrow();
+                if (!principal.equals(issued.request().wire().getSecurity())) {
+                    throw new IllegalArgumentException("Scalar index retry differs from its original principal");
+                }
+            } else {
+                var selected = selectScalarIndexWorker(Optional.empty());
+                var lease = mutationLease(query, intent.executionId());
+                var now = java.time.Instant.now();
+                long timestamp = Math.addExact(Math.multiplyExact(now.getEpochSecond(), NANOS_PER_SECOND),
+                        now.getNano());
+                var request = LanceScalarIndexEvidence.request(proposal,
+                        catalogBinding(), principal, ScalarIndexDispatcher.evidenceLease(lease),
+                        selected.worker(), timestamp);
+                issued = authority.issueIndex(request, selected.endpoint().toString(), originalAuthorizationScope);
+            }
+            var original = issued.request().worker();
+            return mutationStorage.orElseThrow().execute(catalog, intent.base().reference(),
+                    (accessor, location) -> new ScalarIndexDispatcher(authority, client).complete(issued,
+                            accessor, location, () -> mutationLease(query, intent.executionId()),
+                            this::resolveOriginalScalarIndexWorker,
+                            () -> selectScalarIndexWorker(Optional.of(original)), intent.budget().observerReadBytes()));
+        } catch (java.io.IOException failure) {
+            throw new NativeDatasetControlRpcException("Scalar index publication or stage retirement is unconfirmed",
+                    failure);
+        }
+    }
+
+    private static LanceScalarIndexProposal scalarIndexProposal(
+            SourceScalarIndexIntent intent, String principal,
+            SourceExactClosureAuthority sources) {
+        var closure = sources.acceptedExactClosure(intent.base().reference()).orElseThrow(() ->
+                new IllegalStateException("Scalar index requires its original accepted exact closure"));
+        if (closure.dataObjects() <= 0 || closure.dataObjects() > SourceExactClosureAuthority.MAX_SELECTED_MEMBERS) {
+            throw new IllegalArgumentException("First scalar index cohort exceeds its original member bound");
+        }
+        var members = new ArrayList<ExactReceipt>();
+        sources.visitAcceptedExactMembers(intent.base().reference(), member -> {
+            if (members.size() >= closure.dataObjects()) {
+                throw new IllegalStateException("Original scalar index source exceeds its retained seal");
+            }
+            members.add(member);
+        });
+        var budget = intent.budget();
+        return new LanceScalarIndexProposal(intent.executionId(), principal,
+                intent.base(), intent.target(), closure, members, intent.fieldId(), intent.fieldName(),
+                intent.indexName(), new LanceScalarIndexProposal.Budget(
+                        budget.sourceReadBytes(), budget.indexWriteBytes(), budget.maximumIndexMembers(),
+                        budget.metadataBytes()));
+    }
+
+    private ScalarIndexDispatcher.Target selectScalarIndexWorker(
+            Optional<LanceScalarIndexEvidence.Worker> exclude) {
+        return dependencies.workers().get().stream().filter(WorkerNativeDatasetControl::activeScalarIndexWorker)
+                .filter(worker -> exclude.filter(original -> worker.workerId().equals(original.id())
+                        || sameScalarIndexProcess(worker, original)).isEmpty())
+                .min(Comparator.comparingInt(WorkerInfo::inFlightTaskCount).thenComparing(WorkerInfo::workerId))
+                .map(WorkerNativeDatasetControl::scalarIndexTarget)
+                .orElseThrow(NativeDatasetWorkerUnavailableException::new);
+    }
+
+    private ScalarIndexDispatcher.Target resolveOriginalScalarIndexWorker(
+            LanceScalarIndexEvidence.Worker original) {
+        return dependencies.workers().get().stream().filter(WorkerNativeDatasetControl::activeScalarIndexWorker)
+                .filter(worker -> worker.workerId().equals(original.id()) && sameScalarIndexProcess(worker, original))
+                .findFirst().map(WorkerNativeDatasetControl::scalarIndexTarget)
+                .orElseThrow(NativeDatasetWorkerUnavailableException::new);
+    }
+
+    private static boolean activeScalarIndexWorker(WorkerInfo worker) {
+        return worker.healthState() == HealthState.ACTIVE && worker.workerExecutionIdentity() != null;
+    }
+
+    private static boolean sameScalarIndexProcess(WorkerInfo worker,
+            LanceScalarIndexEvidence.Worker original) {
+        return worker.workerExecutionIdentity().admissionDomainId().equals(original.admissionDomainId())
+                && worker.workerExecutionIdentity().incarnationId().equals(original.incarnationId());
+    }
+
+    private static ScalarIndexDispatcher.Target scalarIndexTarget(WorkerInfo worker) {
+        var identity = worker.workerExecutionIdentity();
+        return new ScalarIndexDispatcher.Target(workerEndpoint(worker),
+                new LanceScalarIndexEvidence.Worker(worker.workerId(),
+                        identity.admissionDomainId(), identity.incarnationId()));
     }
 
     /** Private hosted row publication; no connector or public SQL admission is registered here. */

@@ -192,6 +192,21 @@ final class JdbcSourceMutationPreparations {
         }
     }
 
+    static boolean hasIndexObservation(Connection connection, LanceScalarIndexAuthority.Issued issued)
+            throws SQLException {
+        try (var query = connection.prepareStatement("""
+                SELECT index_observation_invocation_id FROM managed_source_mutation_preparations
+                WHERE fingerprint=? AND invocation_id=?
+                """)) {
+            query.setString(1, issued.request().reservation().fingerprint());
+            query.setString(2, issued.invocation().invocationId());
+            try (var row = query.executeQuery()) {
+                if (!row.next()) throw new IllegalStateException("Original index preparation is absent");
+                return row.getString(1) != null;
+            }
+        }
+    }
+
     static Optional<LanceScalarIndexAuthority.ObservationIssued> readIndexObservation(Connection connection,
             LanceScalarIndexAuthority.Issued issued, LanceScalarIndexEvidence.Verified verified) throws SQLException {
         var reservation = issued.request().reservation();
