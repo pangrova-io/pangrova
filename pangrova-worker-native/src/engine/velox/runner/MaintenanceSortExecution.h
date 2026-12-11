@@ -1,8 +1,10 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
+#include <string>
 
 #include "engine/executor/queue/OutputQueue.h"
 #include "engine/velox/plan/MaintenanceSortInput.h"
@@ -23,6 +25,16 @@ class MaintenanceSortExecution {
   // The output callback borrows each vector synchronously. It must not retain
   // the vector beyond this call: its pool belongs to the original Native task.
   void run(const std::function<void(const facebook::velox::RowVectorPtr&)>& output);
+  struct Statistics {
+    std::string task_id;
+    protocol::v2::NativeTaskStats native;
+    uint64_t spill_runs;
+    uint64_t task_peak_bytes;
+  };
+
+  // Observation only: the successful original task still owns its actual
+  // Velox counters. It is not a stage receipt or a publication decision.
+  Statistics statistics() const;
   void close();
 
  private:
@@ -32,6 +44,7 @@ class MaintenanceSortExecution {
   std::shared_ptr<VeloxTaskRunner> runner_;
   std::optional<folly::Future<bool>> completion_;
   bool started_{false};
+  bool succeeded_{false};
   bool closed_{false};
 };
 

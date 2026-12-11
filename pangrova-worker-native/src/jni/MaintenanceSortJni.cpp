@@ -15,6 +15,7 @@
 #include "engine/columnar/CanonicalArrowValidation.h"
 #include "engine/columnar/OwnedArrowImport.h"
 #include "engine/velox/runner/MaintenanceSortExecution.h"
+#include "engine/observability/PangrovaLog.h"
 #include "engine/velox/serde/CanonicalArrowBatchBridge.h"
 #include "engine/velox/serde/CanonicalArrowSchema.h"
 #include "jni/JniAttachedEnv.h"
@@ -301,18 +302,35 @@ Java_org_pangrova_worker_maintenance_WorkerCompactionNativeResources_nativeCreat
   return 0;
 }
 
-JNIEXPORT void JNICALL
+JNIEXPORT jbyteArray JNICALL
 Java_org_pangrova_worker_maintenance_WorkerCompactionNativeResources_nativeRunSort0(
     JNIEnv* env, jclass, jlong handle) {
   using namespace pangrova::jni;
   try {
     auto& scope = owner(handle);
     scope.execution.run([&](const facebook::velox::RowVectorPtr& output) { scope.callbacks->output(output); });
+    try {
+      const auto stats = scope.execution.statistics();
+      PANGROVA_LOG_INFO << "event=maintenance_native_sort_metrics task_id=" << stats.task_id
+          << " spill_bytes=" << stats.native.spill_bytes() << " spill_runs=" << stats.spill_runs
+          << " task_peak_bytes=" << stats.task_peak_bytes;
+      const auto bytes = stats.native.SerializeAsString();
+      const auto result = env->NewByteArray(static_cast<jsize>(bytes.size()));
+      if (result && !bytes.empty()) {
+        env->SetByteArrayRegion(result, 0, static_cast<jsize>(bytes.size()),
+            reinterpret_cast<const jbyte*>(bytes.data()));
+      }
+      return result;
+    } catch (const std::exception& failure) {
+      PANGROVA_LOG(WARNING) << "event=maintenance_native_sort_metrics_unavailable " << failure.what();
+      return env->NewByteArray(0);
+    }
   } catch (const std::exception& failure) {
     throwFailure(env, failure.what());
   } catch (...) {
     throwFailure(env, "Native maintenance sort execution failed");
   }
+  return nullptr;
 }
 
 JNIEXPORT void JNICALL

@@ -7,6 +7,9 @@
 #include <utility>
 
 #include "engine/velox/runtime/NativeEngineLifecycle.h"
+#include "engine/velox/runner/TaskStatsEncoding.h"
+#include "velox/exec/Operator.h"
+#include "velox/exec/Task.h"
 
 namespace pangrova::velox {
 
@@ -61,6 +64,26 @@ void MaintenanceSortExecution::run(
   if (!success) throw std::runtime_error("Maintenance sort Native task did not finish successfully");
   if (rows != expected_rows_) throw std::runtime_error("Maintenance sort output lost original rows");
   require_active_();
+  succeeded_ = true;
+}
+
+MaintenanceSortExecution::Statistics MaintenanceSortExecution::statistics() const {
+  if (!succeeded_ || closed_) {
+    throw std::logic_error("Maintenance sort statistics require its actual successful task");
+  }
+  auto* task = runner_->veloxTask();
+  if (!task) throw std::logic_error("Maintenance sort lost its original Native task");
+  const auto snapshot = task->taskStats();
+  uint64_t runs = 0;
+  for (const auto& pipeline : snapshot.pipelineStats) {
+    for (const auto& op : pipeline.operatorStats) {
+      const auto found = op.runtimeStats.find(std::string(facebook::velox::exec::Operator::kSpillRuns));
+      if (found != op.runtimeStats.end() && found->second.sum > 0) {
+        runs += static_cast<uint64_t>(found->second.sum);
+      }
+    }
+  }
+  return {task->taskId(), encodeNativeTaskStats(snapshot), runs, task->pool()->root()->stats().peakBytes};
 }
 
 void MaintenanceSortExecution::close() {

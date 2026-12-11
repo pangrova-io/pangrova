@@ -13,6 +13,7 @@ import org.pangrova.protocol.maintenance.CompactionWorkerResources.NativeSortInp
 import org.pangrova.protocol.maintenance.CompactionWorkerResources.NativeSortLayout;
 import org.pangrova.protocol.maintenance.CompactionWorkerResources.NativeSortResources;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
+import org.pangrova.protocol.v2.NativeTaskStats;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.worker.resource.memory.MemoryArbitrator;
 import org.pangrova.worker.resource.memory.NodeMemoryPool;
@@ -35,6 +36,7 @@ final class WorkerCompactionNativeResources implements NativeSortResources, Auto
     private boolean sortEntered;
     private boolean closingNative;
     private long nativeHandle;
+    private NativeTaskStats stats;
 
     private WorkerCompactionNativeResources(NativeSortBudget budget, TaskRequest original, String spillDirectory,
             RootAllocator allocator, NodeMemoryPool node, MemoryArbitrator arbitrator) {
@@ -139,7 +141,7 @@ final class WorkerCompactionNativeResources implements NativeSortResources, Auto
         }
         try {
             // Run borrows the exact created child; only the lifecycle owner accesses its retained handle.
-            nativeRunSort0(handle);
+            captureStats(nativeRunSort0(handle));
         } catch (RuntimeException | Error failure) {
             try {
                 joinNative();
@@ -239,7 +241,21 @@ final class WorkerCompactionNativeResources implements NativeSortResources, Auto
     private static native long nativeCreateSort0(byte[] original, long schemaAddress, byte[] spillDirectory,
             NativeSortBudget budget, NativeSortLayout layout, int[] keys, int[] directions, SortCallbacks callbacks);
 
-    private static native void nativeRunSort0(long handle);
+    private void captureStats(byte[] encoded) {
+        if (encoded == null || encoded.length == 0) return;
+        try {
+            var observed = NativeTaskStats.parseFrom(encoded);
+            if (observed.getUnknownFields().asMap().isEmpty()) stats = observed;
+        } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
+            // Optional telemetry must not become a publication decision.
+            org.slf4j.LoggerFactory.getLogger(WorkerCompactionNativeResources.class)
+                    .warn("event=maintenance_native_sort_stats_unavailable", malformed);
+        }
+    }
+
+    NativeTaskStats statistics() { return stats; }
+
+    private static native byte[] nativeRunSort0(long handle);
     private static native void nativeCloseSort0(long handle);
 
     @Override public void close() {

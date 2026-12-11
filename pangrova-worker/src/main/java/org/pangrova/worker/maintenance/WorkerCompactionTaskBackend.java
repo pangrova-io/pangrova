@@ -9,6 +9,7 @@ import org.pangrova.protocol.task.CanonicalTaskRequests;
 import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.task.WorkerTerminalTaskReports;
 import org.pangrova.protocol.v2.ErrorClass;
+import org.pangrova.protocol.v2.NativeTaskStats;
 import org.pangrova.protocol.v2.ExecutionDrainState;
 import org.pangrova.protocol.v2.ExecutionError;
 import org.pangrova.protocol.v2.TaskKind;
@@ -164,6 +165,17 @@ public final class WorkerCompactionTaskBackend implements WorkerExecutedTaskBack
         return requireSession(handle).requireStatus().toByteArray();
     }
 
+    /** Optional host-local telemetry of the exact Native child, never stage or drain evidence. */
+    @Override public byte[] getTaskStats(long handle) {
+        var session = requireSession(handle);
+        session.requireStatus();
+        var observed = session.nativeSortStats;
+        if (observed == null) {
+            throw new UnsupportedOperationException("Compaction stage has no observed Native sort statistics");
+        }
+        return observed.toByteArray();
+    }
+
     @Override public void cancel(long handle) { requireSession(handle).cancel(); }
 
     @Override public List<byte[]> getCommitFragments(long handle) {
@@ -262,6 +274,10 @@ public final class WorkerCompactionTaskBackend implements WorkerExecutedTaskBack
             return physical.stage(attempt, requireActive, nativeResources);
         }
 
+        private NativeTaskStats nativeSortStats() {
+            return nativeResources == null ? null : nativeResources.statistics();
+        }
+
         @Override public void close() {
             if (nativeResources != null) nativeResources.joinNative();
             if (nativeRewrite != null) nativeRewrite.joinNative();
@@ -294,6 +310,7 @@ public final class WorkerCompactionTaskBackend implements WorkerExecutedTaskBack
         private CompactionWorkerResources.Lease retainedLease;
         private TaskReport pending;
         private volatile TaskReport status;
+        private NativeTaskStats nativeSortStats;
 
         private Session(TaskRequest request, CompactionStageCodec.Work work, CompactionWorkerResources resources) {
             this.request = request;
@@ -377,12 +394,14 @@ public final class WorkerCompactionTaskBackend implements WorkerExecutedTaskBack
             TaskReport candidate;
             try {
                 requireActive();
-                opened = new ScopedLease(request,
+                var scoped = new ScopedLease(request,
                         Objects.requireNonNull(resources.open(request, work), "compaction stage lease"));
+                opened = scoped;
                 // Published before staging so a cancellation that arrives mid-provider reaches the lease;
                 // the monitor below drops the reference once no runner can observe it.
                 activeLease = opened;
                 var receipt = WorkerCompactionStage.executeLeased(work, opened, this::requireActive);
+                nativeSortStats = scoped.nativeSortStats();
                 candidate = CompactionStageCodec.stageReport(request, receipt);
             } catch (RuntimeException | Error failure) {
                 candidate = failed(failure);
