@@ -3632,6 +3632,7 @@ file {
     field { name: "writer_cache_bytes" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "writerCacheBytes" }
     field { name: "task_attempt" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.TaskAttemptId" json_name: "taskAttempt" }
     field { name: "data_uri" number: 5 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "dataUri" }
+    field { name: "base_manifest" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "baseManifest" }
   }
   message_type {
     name: "OriginalArrowInputAllocation"
