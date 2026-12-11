@@ -131,6 +131,28 @@ final class DurableTabularExportPlanner {
                 baseArtifactUri + "/v2", true);
     }
 
+    void validatePublicMaterializedCompilation(AuthorizedRelation compiled) {
+        if (hasLocalComputeReads(compiled) && retainedComputeSourceReadBytesPerTask == 0) {
+            throw validation("Public materialized compute source read budget must be explicitly configured");
+        }
+    }
+
+    private static boolean hasLocalComputeReads(AuthorizedRelation compiled) {
+        return compiled.stageGraph().stages().stream().anyMatch(stage ->
+                !"OUTPUT".equals(stage.taskType()) && !stage.sources().isEmpty());
+    }
+
+    void validatePublicMaterializedDestination(String catalog, String tenant) {
+        requirePublicMaterializedDestination(TrainingDatasetStorageAuthority.bindDeployment(
+                RetainedCatalogDeployment.open(catalogs, catalog, tenant), baseArtifactUri + "/v2", false));
+    }
+
+    private static void requirePublicMaterializedDestination(ArtifactStorageAuthority storage) {
+        if (!storage.getRequireS3Version() || storage.getExactRevisionScopeSha256().size() != 32) {
+            throw validation("Public materialized Dataset requires an exact S3 output destination");
+        }
+    }
+
     /** Creates or reuses one exact immutable export job. */
     Prepared prepare(
             ExportDefinition feature,
@@ -141,7 +163,7 @@ final class DurableTabularExportPlanner {
         if (feature.kind() != CatalogExportKind.FEATURE_VIEW) {
             throw validation("Training export requires exact retained inputs");
         }
-        return prepare(feature, sourceSnapshot, connectorSession, requestedBy, compiled, List.of(), false);
+        return prepare(feature, sourceSnapshot, connectorSession, requestedBy, compiled, List.of(), false, false);
     }
 
     /** Restricted training path: callers must validate every retained owner before and after preparation. */
@@ -152,8 +174,14 @@ final class DurableTabularExportPlanner {
 
     Prepared prepareRetained(ExportDefinition feature, String requestedBy, AuthorizedRelation compiled,
             List<RetainedTrainingExportSources.Member> members, boolean privateMaterialized) {
+        return prepareRetained(feature, requestedBy, compiled, members, privateMaterialized, privateMaterialized);
+    }
+
+    Prepared prepareRetained(ExportDefinition feature, String requestedBy, AuthorizedRelation compiled,
+            List<RetainedTrainingExportSources.Member> members, boolean materializedVector,
+            boolean privateMaterialized) {
         if (feature.kind() != CatalogExportKind.TRAINING_DATASET || members.isEmpty()
-                || (privateMaterialized && members.size() < 2)
+                || (materializedVector && members.size() < 2) || (privateMaterialized && !materializedVector)
                 || members.size() > DatasetSourceHold.MAX_SOURCES) {
             throw validation("Training export requires its canonical retained input cohort");
         }
@@ -164,12 +192,12 @@ final class DurableTabularExportPlanner {
             throw validation("Training export primary differs from its canonical source vector");
         }
         return prepare(feature, primary.hold().source().snapshot(), primary.session(), requestedBy, compiled, members,
-                privateMaterialized);
+                materializedVector, privateMaterialized);
     }
 
     private Prepared prepare(ExportDefinition feature, String sourceSnapshot, ConnectorSession connectorSession,
             String requestedBy, AuthorizedRelation compiled, List<RetainedTrainingExportSources.Member> members,
-            boolean privateMaterialized) {
+            boolean materializedVector, boolean privateMaterialized) {
         Objects.requireNonNull(feature, "feature must not be null");
         Objects.requireNonNull(connectorSession, "connectorSession must not be null");
         requireText(sourceSnapshot, "sourceSnapshot");
@@ -182,15 +210,20 @@ final class DurableTabularExportPlanner {
             throw new org.pangrova.security.api.exception.AccessDeniedException(
                     "Tabular export must bind the current authenticated principal, tenant and exact compiled source");
         }
-        // Output ownership is independent of source ordering for private materialized vectors.
+        // Output ownership is independent of source ordering for retained materialized vectors.
         // The actual target ALTER is part of the immutable deferred authorization scope below.
-        var destination = members.isEmpty() ? null : privateMaterialized
+        var destination = members.isEmpty() ? null : materializedVector
                 ? RetainedCatalogDeployment.open(catalogs, feature.catalog(), feature.tenantId())
                 : members.get(0).deployment();
         var storageScope = destination == null ? null : TrainingDatasetStorageAuthority.bindDeployment(
                 destination, baseArtifactUri + "/v2", privateMaterialized);
+        if (materializedVector && !privateMaterialized) requirePublicMaterializedDestination(storageScope);
         var sourcePlan = members.isEmpty() ? planFeatureSource(source, sourceSnapshot, connectorSession, compiled)
                 : RetainedTrainingExportSources.plan(feature.tenantId(), requestedBy, compiled, members, splitPlanner);
+        if (materializedVector && !privateMaterialized) {
+            validatePublicMaterializedCompilation(compiled);
+            RetainedTrainingExportSources.requireExactPublicReaders(feature.tenantId(), members, sourcePlan);
+        }
         var splits = sourcePlan.splits();
         String storageScopeDigest = storageScope == null ? "" : Sha256Digests.sha256Hex(storageScope.toByteArray());
         var allocation = storageScope == null || splits.size() != 1
@@ -205,9 +238,8 @@ final class DurableTabularExportPlanner {
         String allocationDigest = fixedAllocation.map(FeatureExportStageGraph.FixedAllocation::sha256)
                 .orElseGet(() -> allocation.map(TrainingExportPartitionPlanner.Allocation::sha256)
                         .orElse("fixed-topology"));
-        long sourceReadBudget = members.size() > 1 && compiled.stageGraph().stages().stream()
-                .anyMatch(stage -> !"OUTPUT".equals(stage.taskType()) && !stage.sources().isEmpty())
-                        ? retainedComputeSourceReadBytesPerTask : 0;
+        long sourceReadBudget = members.size() > 1 && hasLocalComputeReads(compiled)
+                ? retainedComputeSourceReadBytesPerTask : 0;
         if (sourceReadBudget > 0) {
             var digest = Sha256Digests.sha256();
             Sha256Digests.updateUtf8Frame(digest, "retained-source-read-budget-v1");

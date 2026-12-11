@@ -92,6 +92,14 @@ final class JdbcTrainingReadLeases implements SnapshotQualifications {
             }
             if (purpose == TrainingReadLeasePurpose.MATERIALIZED_QUALIFICATION) {
                 requireMaterializedQualification(connection, version, request.key());
+            } else if (definition.publicSourceVector()
+                    && definition.strategy() == TrainingDatasetReadStrategy.MATERIALIZED) {
+                var members = JdbcDatasetSourceHolds.find(connection, request.key());
+                if (!definition.publicMaterializedVector(members.size())
+                        || members.stream().anyMatch(member -> member.state()
+                                != org.pangrova.ai.control.enums.TrainingDatasetPinState.PINNED)) {
+                    throw new IllegalStateException("Public materialized read requires every pinned retained member");
+                }
             }
             String generation = version.export().map(value -> value.generation()).orElse(null);
             var existing = find(connection, tenant, request.readId(), true, purpose);

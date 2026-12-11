@@ -19,6 +19,7 @@
 package org.pangrova.coordinator.feature;
 
 import org.pangrova.ai.control.feature.DatasetSourceHold;
+import org.pangrova.ai.control.feature.DatasetPhysicalLocator;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
@@ -31,6 +32,10 @@ import org.pangrova.metadata.api.enums.CatalogDeploymentUse;
 import org.pangrova.planner.analysis.AuthorizedRelation;
 import org.pangrova.planner.analysis.SplitSourceDescriptor;
 import org.pangrova.planner.substrait.CompiledScanSchemas;
+import org.pangrova.protocol.source.SourceSnapshotCodec;
+import org.pangrova.protocol.source.ExactSourceReadContract;
+import org.pangrova.protocol.v2.DataSplit;
+import org.pangrova.protocol.v2.TaskKind;
 import io.substrait.proto.NamedStruct;
 import com.google.protobuf.InvalidProtocolBufferException;
 
@@ -133,6 +138,42 @@ final class RetainedTrainingExportSources {
         }
         if (!observedSources.equals(expectedSources)) {
             throw invalid("Retained export stage occurrences differ from the complete source vector");
+        }
+    }
+
+    /** Public materialized dispatch must not silently fall back to an ordinary current-object scan. */
+    static void requireExactPublicReaders(String tenant, List<Member> members, Selection selected) {
+        for (var member : members) {
+            var hold = member.hold();
+            var source = hold.source();
+            for (var generation : selected.splits().get(source.id())) {
+                try {
+                    var split = DataSplit.parseFrom(generation.canonicalSplitBytes());
+                    DatasetSelectedSourceEvidence.requireSplit(hold, split);
+                    switch (ExactSourceReadContract.locatorKind(source.format())) {
+                        case OBJECT_REVISION -> {
+                            ExactSourceReadContract.requireTaskReaderSupported(split, TaskKind.TASK_KIND_READ);
+                            if (!ExactSourceReadContract.publicationRoot(split).filter(source.location()::equals)
+                                    .isPresent() || ExactSourceReadContract.require(split).provider()
+                                            != org.pangrova.common.enums.StorageType.S3) {
+                                throw invalid("Public retained reader lacks its exact S3 object publication");
+                            }
+                        }
+                        case MANIFEST_PARTITION -> {
+                            var partition = split.getFileDetail().getScanPartition();
+                            var proof = SourceSnapshotCodec.publication(
+                                    partition.getAcceptedSnapshot(), split.getCatalog());
+                            // This is the selected immutable metadata; the original provider scope is
+                            // independently reopened by the existing receipt planner before task admission.
+                            DatasetPhysicalLocator.requireHeldPartition(
+                                    tenant, hold, proof.exactRevisionScopeSha256(), split);
+                        }
+                        default -> throw invalid("Public retained source has no exact reader");
+                    }
+                } catch (InvalidProtocolBufferException failure) {
+                    throw invalid("Public retained reader lacks its canonical split receipt");
+                }
+            }
         }
     }
 

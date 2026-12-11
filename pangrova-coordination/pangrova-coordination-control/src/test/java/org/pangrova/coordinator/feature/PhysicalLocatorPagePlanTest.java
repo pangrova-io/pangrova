@@ -220,6 +220,30 @@ class PhysicalLocatorPagePlanTest {
         assertThat(policy.supports(inventory)).isTrue();
     }
 
+    @Test
+    void publicMaterializedReleaseUsesIndependentComputeTerminalAndReadEvidence() {
+        var sources = List.of(new TrainingDatasetStatementService.SourceVersion("lake.raw.events", "PAIMON", "4"),
+                new TrainingDatasetStatementService.SourceVersion("media.raw.events", "LANCE", "7"));
+        var cohort = Set.of(org.pangrova.connector.api.enums.ConnectorFormat.PAIMON,
+                org.pangrova.connector.api.enums.ConnectorFormat.LANCE);
+        String artifact = "a".repeat(64);
+        var compute = new DatasetPhysicalServingPolicy.Qualification(artifact, "b".repeat(64),
+                "c".repeat(64), Set.of(cohort));
+        var terminal = new DatasetPhysicalServingPolicy.Qualification(artifact, "d".repeat(64),
+                "e".repeat(64), Set.of(cohort));
+        var read = new DatasetPhysicalServingPolicy.Qualification(artifact, "f".repeat(64),
+                "1".repeat(64), Set.of(cohort));
+        var policy = DatasetPhysicalServingPolicy.unavailable()
+                .withQualifiedComputeExport(artifact, compute)
+                .withQualifiedTerminalExport(artifact, terminal)
+                .withQualifiedPublicMaterialized(artifact, read);
+        assertThat(policy.publicMaterializedEnabled()).isTrue();
+        assertThat(policy.computeExportInventory(sources)).contains(compute.nativeInventorySha256());
+        assertThat(policy.terminalExportInventory(sources)).contains(terminal.nativeInventorySha256());
+        assertThat(policy.publicMaterializedInventory(sources)).contains(read.nativeInventorySha256());
+        assertThat(policy.enabled()).isFalse(); // Physical SNAPSHOT serving is independent.
+    }
+
     private static Plan compile(String sql) throws Exception {
         return compile(sql, false);
     }

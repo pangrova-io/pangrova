@@ -101,6 +101,8 @@ class TrainingDatasetDefinitionValidatorTest {
         var candidate = validator.validateMaterializedQualification(multi.replace("SNAPSHOT", "MATERIALIZED"));
         assertThat(candidate.sourceSnapshots()).isEqualTo(definition.sourceSnapshots());
         assertThat(candidate.strategy().name()).isEqualTo("MATERIALIZED");
+        var ordinaryQualified = validator.validatePublic(multi.replace("SNAPSHOT", "MATERIALIZED"), true);
+        assertThat(ordinaryQualified).isEqualTo(candidate);
 
         assertThatThrownBy(() -> validator.validate(DEFINITION.replace("\"42\"", "\"042\"")))
                 .hasMessageContaining("canonical positive decimal");

@@ -80,6 +80,11 @@ final class TrainingDatasetDefinitionValidator {
         return definition;
     }
 
+    /** The ordinary public materialized syntax remains absent until the deployment release owner qualifies it. */
+    Definition validatePublic(String raw, boolean materializedQualified) {
+        return validate(raw, materializedQualified);
+    }
+
     private Definition validate(String raw, boolean materializedQualification) {
         if (raw == null || raw.isBlank() || raw.getBytes(StandardCharsets.UTF_8).length > MAX_BYTES) {
             throw invalid("Training Dataset definition must be non-empty and at most 1 MiB");

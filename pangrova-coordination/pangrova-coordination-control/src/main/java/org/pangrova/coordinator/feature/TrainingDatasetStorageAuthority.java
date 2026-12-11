@@ -108,9 +108,14 @@ final class TrainingDatasetStorageAuthority {
             String storageCatalog = stored.getCatalog().getCatalogName();
             // New private publications are bound to the Dataset destination. Preserve an already
             // issued source-bound authority only for its original reclamation/replay obligation.
-            String expectedStorageCatalog = definition.retainedMaterializedVector(memberCount)
-                    && target.catalogName().equals(storageCatalog)
-                    ? target.catalogName() : primary.catalog();
+            boolean publicMaterialized = definition.publicMaterializedVector(memberCount);
+            String expectedStorageCatalog = publicMaterialized ? target.catalogName()
+                    : definition.retainedMaterializedVector(memberCount) && target.catalogName().equals(storageCatalog)
+                            ? target.catalogName() : primary.catalog();
+            if (publicMaterialized && (!stored.getRequireS3Version()
+                    || stored.getExactRevisionScopeSha256().size() != 32)) {
+                throw new IllegalStateException("Public materialized Dataset lacks its exact S3 destination");
+            }
             if (!expectedStorageCatalog.equals(storageCatalog)) {
                 throw new IllegalStateException("Dataset artifact destination differs from its frozen owner");
             }

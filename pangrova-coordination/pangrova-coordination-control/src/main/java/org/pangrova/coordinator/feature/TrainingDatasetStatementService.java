@@ -258,7 +258,10 @@ public final class TrainingDatasetStatementService {
         access.checkCanCreateTable(session.userIdentity(), id.catalogName(), id.schemaName(), id.datasetName());
         var definition = mode == DatasetCreationMode.MATERIALIZED_QUALIFICATION
                 ? validator.validateMaterializedQualification(statement.definitionJson())
-                : validator.validate(statement.definitionJson());
+                : mode == DatasetCreationMode.PUBLIC
+                        ? validator.validatePublic(statement.definitionJson(),
+                                servingPolicy.publicMaterializedEnabled())
+                        : validator.validate(statement.definitionJson());
         if (mode.metadataQualification() && definition.strategy() != TrainingDatasetReadStrategy.SNAPSHOT) {
             throw invalid("Dataset qualification requires a snapshot definition");
         }
@@ -275,6 +278,12 @@ public final class TrainingDatasetStatementService {
         var output = validator.verifyCompiled(definition, compiled);
         String versionOwner = SnapshotPinOwner.forTrainingDataset(keyDigest(key)).id();
         var members = enrollMembers(definition.strategy(), compiled, contexts, versionOwner);
+        if (mode == DatasetCreationMode.PUBLIC && members.size() > 1
+                && definition.strategy() == TrainingDatasetReadStrategy.MATERIALIZED) {
+            requirePublicMaterializedSources(members.stream().map(DatasetSourceHold::source).toList());
+            planner.validatePublicMaterializedCompilation(compiled);
+            planner.validatePublicMaterializedDestination(id.catalogName(), id.tenantId());
+        }
         var primary = members.get(0);
         var candidate = new TrainingDatasetVersion(id, key.version(), principal(session),
                 definition.sourceSnapshots(), Map.of(), null, compiled.planBytes(),
@@ -402,6 +411,7 @@ public final class TrainingDatasetStatementService {
         }
         var prepared = planner.prepareRetained(
                 publication.exportDefinition(), principal, publication.relation(), inputs,
+                version.definition().retainedMaterializedVector(statuses.size()),
                 version.definition().privateMaterializedVector(statuses.size()));
         statuses.forEach(member -> retention.validate(version, member));
         if (prepared.declaredProfile().isPresent()) {
@@ -553,7 +563,9 @@ public final class TrainingDatasetStatementService {
         var mode = storedCreationMode(version.definition(), stored.size());
         var definition = mode == DatasetCreationMode.MATERIALIZED_QUALIFICATION
                 ? validator.validateMaterializedQualification(candidate.definitionJson())
-                : validator.validate(candidate.definitionJson());
+                : validator.validatePublic(candidate.definitionJson(),
+                        version.definition().publicMaterializedVector(stored.size())
+                                && servingPolicy.publicMaterializedEnabled());
         requirePersistedDefinition(candidate, version, definition);
         var selectedSession = sourceSession(session, definition);
         var contexts = definition.sources().stream()
@@ -564,6 +576,9 @@ public final class TrainingDatasetStatementService {
             if (mode == DatasetCreationMode.MATERIALIZED_QUALIFICATION) {
                 var target = version.definition().key().id();
                 planner.validateMaterializedDestination(target.catalogName(), target.tenantId());
+            } else if (version.definition().publicMaterializedVector(stored.size())) {
+                var target = version.definition().key().id();
+                planner.validatePublicMaterializedDestination(target.catalogName(), target.tenantId());
             } else {
                 planner.validateTrainingStorage(definition.primary().name(), contexts.get(0).connector());
             }
@@ -594,7 +609,7 @@ public final class TrainingDatasetStatementService {
         if (definition.privateMaterializedVector(memberCount)) {
             return DatasetCreationMode.MATERIALIZED_QUALIFICATION;
         }
-        if (definition.privateSingletonQualification() || (memberCount > 1 && !definition.publicSnapshotVector())) {
+        if (definition.privateSingletonQualification() || (memberCount > 1 && !definition.publicSourceVector())) {
             return DatasetCreationMode.QUALIFICATION;
         }
         return DatasetCreationMode.PUBLIC;
@@ -704,7 +719,10 @@ public final class TrainingDatasetStatementService {
         authorizeTarget(key, session);
         boolean qualifiedCandidate = version.definition().privateMaterializedVector(members.size());
         if (version.definition().publicMaterializedVector(members.size())) {
-            throw invalid("Public materialized Dataset requires a qualified release deployment");
+            if (admission != MaterializedReadAdmission.ORDINARY) {
+                throw invalid("Public materialized Dataset does not use a private qualification lease");
+            }
+            requirePublicMaterializedSources(sources(members));
         }
         if (admission == MaterializedReadAdmission.ORDINARY && qualifiedCandidate) {
             throw invalid("Private materialized Dataset qualification has no public description or read route");
@@ -781,7 +799,9 @@ public final class TrainingDatasetStatementService {
         if (!storage.getRequireS3Version() || storage.getExactRevisionScopeSha256().size() != 32) {
             return Optional.empty();
         }
-        var sources = members.stream().map(member -> member.hold().source()).toList();
+        var sources = sources(members);
+        if (version.definition().publicMaterializedVector(members.size())
+                && publicMaterializedInventory(sources).isEmpty()) return Optional.empty();
         // Only independently qualified S3 source cohorts use the existing exact file/partition owners.
         if (sources.stream().anyMatch(source -> !"s3".equals(java.net.URI.create(source.location()).getScheme()))) {
             return Optional.empty();
@@ -922,13 +942,25 @@ public final class TrainingDatasetStatementService {
         }
         var snapshots = description.sourceVersions().stream().collect(java.util.stream.Collectors.toUnmodifiableMap(
                 SourceVersion::sourceId, SourceVersion::snapshot));
-        return new PublishedPage(version, manifest, page, snapshots);
+        var inventory = version.definition().publicMaterializedVector(snapshots.size())
+                ? servingPolicy.publicMaterializedInventory(description.sourceVersions()) : Optional.<String>empty();
+        if (version.definition().publicMaterializedVector(snapshots.size()) && inventory.isEmpty()) {
+            throw invalid("Public materialized Dataset requires its qualified release deployment");
+        }
+        return new PublishedPage(version, manifest, page, snapshots, inventory);
     }
 
     public record PublishedPage(Version version, GenerationManifest manifest,
-                                TrainingDatasetLifecycleStore.IndexedPage page, Map<String, String> sourceSnapshots) {
+                                TrainingDatasetLifecycleStore.IndexedPage page, Map<String, String> sourceSnapshots,
+                                Optional<String> qualifiedNativeInventory) {
+        public PublishedPage(Version version, GenerationManifest manifest,
+                TrainingDatasetLifecycleStore.IndexedPage page, Map<String, String> sourceSnapshots) {
+            this(version, manifest, page, sourceSnapshots, Optional.empty());
+        }
+
         public PublishedPage {
             sourceSnapshots = Map.copyOf(sourceSnapshots);
+            Objects.requireNonNull(qualifiedNativeInventory);
         }
     }
 
@@ -1131,10 +1163,29 @@ public final class TrainingDatasetStatementService {
         if (version.definition().privateSingletonQualification()) {
             throw invalid("Private singleton Dataset qualification has no public publication or read route");
         }
-        if (members.size() > 1 && !version.definition().publicSnapshotVector()) {
+        if (version.definition().publicMaterializedVector(members.size())) {
+            requirePublicMaterializedSources(sources(members));
+        } else if (members.size() > 1 && !version.definition().publicSnapshotVector()) {
             throw invalid("Multi-source Dataset reads are not yet qualified for this private definition");
         }
         return members;
+    }
+
+    private static List<Source> sources(List<SourceHoldStatus> members) {
+        return members.stream().map(member -> member.hold().source()).toList();
+    }
+
+    private Optional<String> publicMaterializedInventory(List<Source> sources) {
+        if (sources.stream().anyMatch(source -> !"s3".equals(java.net.URI.create(source.location()).getScheme()))) {
+            return Optional.empty();
+        }
+        return servingPolicy.publicMaterializedInventory(sources.stream().map(SourceVersion::from).toList());
+    }
+
+    private void requirePublicMaterializedSources(List<Source> sources) {
+        if (publicMaterializedInventory(sources).isEmpty()) {
+            throw invalid("Public materialized Dataset requires its qualified exact S3 release deployment");
+        }
     }
 
     private List<TrainingDatasetLifecycleStore.SourceHoldStatus> authorizeSource(Version version,

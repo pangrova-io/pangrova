@@ -736,7 +736,9 @@ public final class TrainingDatasetReadService {
         // immutable inventory. This is not free bytes or a reservation; Worker
         // runtime cache admission remains authoritative under concurrent reads.
         var placement = selectPageWorker(selector, session.tenantId(), plan.objectBytes(),
-                inventory -> canReadPage(inventory, plan.objectBytes()));
+                inventory -> canReadPage(inventory, plan.objectBytes())
+                        && publication.qualifiedNativeInventory().map(digest ->
+                                Sha256Digests.matchesSha256(inventory.toByteArray(), digest)).orElse(true));
         var worker = placement.worker();
         var grant = placement.grant().toBuilder().setObjectStoreReadBytes(plan.objectBytes()).build();
         Instant now = clock.instant();

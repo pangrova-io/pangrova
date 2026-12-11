@@ -138,6 +138,34 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
         verifyRetainedInputPlan(MigratedPostgres.create());
     }
 
+    @Test
+    void publicQualifiedMaterializedDatasetUsesTheOrdinaryOwnerAndExactS3SourceReceipts() throws Exception {
+        verifyPublicMaterialized(MigratedPostgres.create());
+    }
+
+    static void verifyPublicMaterialized(DataSource db) throws Exception {
+        String root = "s3://warehouse/training";
+        var selections = List.of(selection("a", 42, root), selection("b", 17, root));
+        var pins = new HashSet<SnapshotPinOwner>();
+        var observed = new ArrayList<String>();
+        var repository = new PostgresCatalogDeploymentRepository(db);
+        repository.saveCatalogDescriptor(new CatalogDescriptor("lake", CatalogType.CONNECTOR, "iceberg",
+                CatalogState.ACTIVE, Map.of("warehouse", root,
+                        "native.storage.s3.region", "us-east-1",
+                        "native.storage.s3.endpoint", "https://localhost:9000",
+                        "native.storage.s3.path-style-access", "true",
+                        "native.storage.s3.tls-enabled", "true"), "", Set.of(TENANT)));
+        var metadata = metadata(selections, pins, observed);
+        var catalogs = new CatalogRegistry(new PostgresTableStoreFactory().create(Optional.of(db)), repository,
+                descriptor -> new LocalCatalog(descriptor, metadata, false), null, null);
+        catalogs.initialize();
+        try {
+            verifyPublication(db, catalogs, selections, pins, observed, QUERY, "lake", root, false, false, true);
+        } finally {
+            catalogs.shutdown();
+        }
+    }
+
     static void verifyRetainedInputPlan(DataSource db) throws Exception {
         var selections = List.of(selection("a", 42, ROOT), selection("b", 17, ROOT));
         var pins = new HashSet<SnapshotPinOwner>();
@@ -317,7 +345,7 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
         catalogs.initialize();
         try {
             verifyPublication(db, catalogs, selections, pins, observed, query, destination, destinationRoot, publish,
-                    sharedObject);
+                    sharedObject, false);
         } finally {
             catalogs.shutdown();
         }
@@ -343,8 +371,8 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
 
     private static void verifyPublication(DataSource db, CatalogRegistry catalogs,
             List<ConnectorReadSelection> selections, Set<SnapshotPinOwner> pins, List<String> observed,
-            String query, String destination, String destinationRoot, boolean publish, boolean sharedObject)
-            throws Exception {
+            String query, String destination, String destinationRoot, boolean publish, boolean sharedObject,
+            boolean publicMode) throws Exception {
         var profileReads = new AtomicInteger();
         var relation = relation(selections, query);
         var name = Identifier.of(destination, "ml", "materialized_qualification");
@@ -362,6 +390,16 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
 
         var artifacts = ModelAuthorityFixtures.artifacts();
         var jobs = artifacts.builds(db);
+        var serving = DatasetPhysicalServingPolicy.unavailable();
+        if (publicMode) {
+            var cohort = Set.of(org.pangrova.connector.api.enums.ConnectorFormat.ICEBERG);
+            var proof = new DatasetPhysicalServingPolicy.Qualification("a".repeat(64), "b".repeat(64),
+                    "c".repeat(64), Set.of(cohort));
+            serving = serving.withQualifiedComputeExport("a".repeat(64), proof)
+                    .withQualifiedTerminalExport("a".repeat(64), proof)
+                    .withQualifiedPublicMaterialized("a".repeat(64), proof);
+        }
+        var releasePolicy = serving;
         Function<JdbcTrainingDatasetLifecycleStore, TrainingDatasetStatementService> services =
                 lifecycle -> new TrainingDatasetStatementService(new JdbcFeatureCatalogStore(db), lifecycle, jobs,
                         access(destination), (sql, session, selected, metadataOnly) -> {
@@ -374,7 +412,7 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
                             return relation;
                         }, new SnapshotGenerationSplitPlanner(catalogs),
                         new TrainingDatasetStatementService.ExportStorage(destinationRoot + "/exports",
-                                countedProfiles(db, profileReads)), catalogs,
+                                countedProfiles(db, profileReads), releasePolicy, publicMode ? 8L * 1024 * 1024 : 0), catalogs,
                         reference -> { throw new AssertionError("Local fixture requires no credentials"); },
                         Optional.empty());
         var store = new JdbcTrainingDatasetLifecycleStore(db, jobs, artifacts.authority(),
@@ -389,11 +427,14 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
                 new OtelExecutionTraceContextFactory().capture()).withQueryAuthority(authority);
         try {
             var key = TrainingDatasetStatementService.key(name, 1, session);
-            var created = service.createMaterializedQualificationCandidate(statement, session);
+            var created = publicMode ? service.create(statement, session)
+                    : service.createMaterializedQualificationCandidate(statement, session);
             assertThat(created.state()).isEqualTo(TrainingDatasetState.DEFINED);
-            assertThat(created.definition().privateMaterializedVector(2)).isTrue();
+            assertThat(created.definition().publicMaterializedVector(2)).isEqualTo(publicMode);
+            assertThat(created.definition().privateMaterializedVector(2)).isEqualTo(!publicMode);
             assertThat(store.sourceHolds(key)).hasSize(2);
-            var pending = service.publishMaterializedQualificationCandidate(key, session);
+            var pending = publicMode ? service.publish(new PublishTrainingDatasetStatement(name, 1), session)
+                    : service.publishMaterializedQualificationCandidate(key, session);
             assertThat(pending.state()).isEqualTo(TrainingDatasetState.PUBLISHING);
             assertThat(pending.pinState()).isEqualTo(TrainingDatasetPinState.PINNED);
             assertThat(pins).hasSize(2);
@@ -428,12 +469,27 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
             var restarted = services.apply(reopened);
             observed.clear();
             restarted.validateExportSnapshot(job);
-            verifyReopenedBinding(restarted, reopened, key, session, pending, observed, profileReads,
-                    expectedProfileReads(catalogs, destination));
-            assertThatThrownBy(() -> restarted.publish(new PublishTrainingDatasetStatement(name, 1), session))
-                    .hasMessageContaining("not yet qualified");
-            assertThatThrownBy(() -> restarted.describeVersion(key, session))
-                    .hasMessageContaining("no public description");
+            if (publicMode) {
+                assertThat(output.getRequireS3Version()).isTrue();
+                assertThat(output.getExactRevisionScopeSha256()).isNotEmpty();
+                assertThat(restarted.publish(new PublishTrainingDatasetStatement(name, 1), session)).isEqualTo(pending);
+                var description = restarted.describeVersion(key, session);
+                assertThat(description.version()).isEqualTo(pending);
+                assertThat(description.sourceVersions()).hasSize(2);
+                var graph = jobs.loadAuthorizedDispatchSpec(TENANT, job.jobId()).stageGraph();
+                assertThat(graph.stages()).isNotEmpty().allSatisfy(stage -> {
+                    long expected = !stage.publicationOutput() && !stage.sourceKeys().isEmpty()
+                            ? 8L * 1024 * 1024 : 0;
+                    assertThat(stage.exactSourceReadBytesPerTask()).isEqualTo(expected);
+                });
+            } else {
+                verifyReopenedBinding(restarted, reopened, key, session, pending, observed, profileReads,
+                        expectedProfileReads(catalogs, destination));
+                assertThatThrownBy(() -> restarted.publish(new PublishTrainingDatasetStatement(name, 1), session))
+                        .hasMessageContaining("not yet qualified");
+                assertThatThrownBy(() -> restarted.describeVersion(key, session))
+                        .hasMessageContaining("no public description");
+            }
             assertThat(reopened.sourceHolds(key)).isEqualTo(store.sourceHolds(key));
             if (publish) {
                 DatasetMaterializedOutputFixture.verify(db, jobs, reopened, restarted, key, session, job);
@@ -626,6 +682,25 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
                                 + (sharedObject ? "shared" : handle.table()) + ".parquet",
                         0, 1024, Map.of(), FileSplitDetail.newBuilder().setFileFormat(FileFormat.FILE_FORMAT_PARQUET)
                                 .build()));
+                if (handle.identity().location().startsWith("s3://")) {
+                    var root = handle.identity().location();
+                    var path = root + "/data.parquet";
+                    var receipt = org.pangrova.filesystem.api.object.ObjectLocation.forRoot(
+                            org.pangrova.protocol.source.ExactSourceReadContract.ICEBERG_REVISION_PROFILE,
+                            StorageType.S3, root, "https://localhost:9000", "us-east-1",
+                            Map.of(), Map.of("path-style-access", "true")).exactRevision(
+                                    "data.parquet", "fixture-" + handle.snapshot(), 1024);
+                    var detail = FileSplitDetail.newBuilder().setFileFormat(FileFormat.FILE_FORMAT_PARQUET)
+                            .setIceberg(org.pangrova.protocol.v2.IcebergSplitDetail.newBuilder()
+                                    .setReadMode(org.pangrova.protocol.v2.IcebergReadMode.ICEBERG_READ_MODE_SNAPSHOT)
+                                    .setSnapshotId(handle.snapshot()).setDataFileSizeBytes(1024)).build();
+                    var exact = DataSplitProtoCodec.buildFileSplit(new DataSplitProtoCodec.FileSplitInput(
+                            "iceberg", "lake.raw." + handle.table(), Long.toString(handle.snapshot()), path, path,
+                            0, 1024, Map.of(), detail)).toBuilder().setCatalog(
+                                    org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory.from(descriptor))
+                            .build();
+                    split = org.pangrova.protocol.source.ExactSourceReadContract.attachIceberg(exact, receipt, root);
+                }
                 return ConnectorSplitSource.fixed(List.of(new Split(split)));
             };
         }
