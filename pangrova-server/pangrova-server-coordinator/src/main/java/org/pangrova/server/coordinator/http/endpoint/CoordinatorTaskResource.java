@@ -1,15 +1,30 @@
 package org.pangrova.server.coordinator.http.endpoint;
 
-import com.google.protobuf.InvalidProtocolBufferException;
 import static org.pangrova.common.validation.Preconditions.checkNotNull;
 
+import java.io.IOException;
+import java.io.InputStream;
+import java.security.cert.X509Certificate;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.function.Function;
+
+import com.google.protobuf.InvalidProtocolBufferException;
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.ws.rs.Consumes;
 import jakarta.ws.rs.POST;
 import jakarta.ws.rs.Path;
 import jakarta.ws.rs.Produces;
+import jakarta.ws.rs.container.ContainerRequestContext;
+import jakarta.ws.rs.core.Context;
 import jakarta.ws.rs.core.Response;
 import org.pangrova.coordinator.query.task.TaskStatusReceiver;
+import org.pangrova.coordinator.query.task.write.OrdinaryFileCustodyExchange;
+import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
+import org.pangrova.protocol.http.TaskFileCustodyReply;
+import org.pangrova.protocol.http.TaskFileCustodyRequest;
 import org.pangrova.protocol.http.TaskStatusAck;
+import org.pangrova.protocol.rest.task.TaskFileCustodyWire;
 import org.pangrova.protocol.rest.task.TaskStatusReport;
 import org.pangrova.protocol.rest.task.TaskStatusWire;
 
@@ -24,8 +39,61 @@ public final class CoordinatorTaskResource {
 
     private final TaskStatusReceiver receiver;
 
+    private final Optional<FileCustody> custody;
+
+    /**
+     * An explicitly qualified ordinary-write deployment maps its authenticated TLS peer
+     * to its registered execution identity. Shared tokens or request-supplied identities are insufficient.
+     */
+    public record FileCustody(Function<X509Certificate, Optional<WorkerExecutionIdentity>> verifiedPeers,
+            OrdinaryFileCustodyExchange exchange) {
+        public FileCustody {
+            Objects.requireNonNull(verifiedPeers);
+            Objects.requireNonNull(exchange);
+        }
+
+        /** The caller supplies the actual leaf from its authenticated TLS connection. */
+        public TaskFileCustodyReply receive(X509Certificate peer, InputStream body) throws IOException {
+            var worker = verifiedPeers.apply(Objects.requireNonNull(peer))
+                    .orElseThrow(jakarta.ws.rs.ForbiddenException::new);
+            var payload = body.readNBytes(TaskFileCustodyWire.MAX_BODY_BYTES + 1);
+            if (payload.length > TaskFileCustodyWire.MAX_BODY_BYTES) {
+                throw new jakarta.ws.rs.WebApplicationException(Response.Status.REQUEST_ENTITY_TOO_LARGE);
+            }
+            return exchange.apply(worker, TaskFileCustodyRequest.parseFrom(payload));
+        }
+    }
+
     public CoordinatorTaskResource(TaskStatusReceiver receiver) {
+        this(receiver, Optional.empty());
+    }
+
+    /** Installs only the ordinary deployment peer map supplied by its authenticated transport owner. */
+    public CoordinatorTaskResource(TaskStatusReceiver receiver, Optional<FileCustody> custody) {
+        this.custody = Objects.requireNonNull(custody);
         this.receiver = checkNotNull(receiver, "receiver must not be null");
+    }
+
+    /** No deployment is admitted by default. File custody is never a progress or terminal status. */
+    @POST
+    @Path("/file-custody")
+    public Response fileCustody(InputStream body, @Context ContainerRequestContext context,
+            @Context HttpServletRequest transport) throws IOException {
+        AuthenticationFilter.requireInternalServiceIdentity(context);
+        if (custody.isEmpty()) return Response.status(Response.Status.SERVICE_UNAVAILABLE).build();
+        var deployment = custody.orElseThrow();
+        if (!transport.isSecure() || !(transport.getAttribute("jakarta.servlet.request.X509Certificate")
+                instanceof X509Certificate[] chain) || chain.length == 0) {
+            return Response.status(Response.Status.FORBIDDEN).build();
+        }
+        try {
+            var reply = deployment.receive(chain[0], body);
+            return Response.ok(reply.toByteArray(), TaskStatusWire.MEDIA_TYPE).build();
+        } catch (InvalidProtocolBufferException | IllegalArgumentException malformed) {
+            return Response.status(Response.Status.BAD_REQUEST).build();
+        } catch (IllegalStateException unavailable) {
+            return Response.status(Response.Status.CONFLICT).build();
+        }
     }
 
     /** Accepts a Worker task status report and returns whether the Worker should continue. */

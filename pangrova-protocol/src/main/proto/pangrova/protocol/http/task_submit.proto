@@ -141,3 +141,42 @@ message TaskStatusAck {
     RETIRED_RESULT_NOTICE = 3;
   }
 }
+
+// Synchronous metadata-only exchange, distinct from sequenced progress/terminal
+// reports. Neither the request nor the reply authenticates a Worker.
+message TaskFileCustodyRequest {
+  string task_id = 1;
+  bytes original_seal_sha256 = 2;
+  uint64 file_bytes = 3;
+  bytes file_sha256 = 4;
+  oneof operation {
+    FileStartRequest start = 5;
+    // Original provider response, never derived from a lookup of "latest".
+    pangrova.protocol.v2.ExactObjectRevisionRef acknowledge = 6;
+    FileReadback confirm = 7;
+  }
+}
+
+message FileStartRequest {}
+message FileReadback {
+  pangrova.protocol.v2.ExactObjectRevisionRef revision = 1;
+  bytes read_sha256 = 2;
+}
+
+message TaskFileCustodyReply {
+  bytes request_sha256 = 1;
+  oneof outcome {
+    // Only the invocation which durably performed RESERVED -> STARTED may PUT.
+    FilePutPermission put_once = 2;
+    // Already STARTED without a durable version: never grants another PUT.
+    FileStartedWithoutReceipt uncertain = 3;
+    pangrova.protocol.v2.ExactObjectRevisionRef acknowledged = 4;
+    pangrova.protocol.v2.ExactObjectRevisionRef verified = 5;
+  }
+}
+
+message FilePutPermission {
+  bytes scope_sha256 = 1;
+  string object_key = 2;
+}
+message FileStartedWithoutReceipt {}

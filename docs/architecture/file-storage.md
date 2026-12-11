@@ -778,3 +778,19 @@ See [Volume and Stage file access](../getting-started/catalogs/volumes-stages-fi
 for operations and current qualification limits, and
 [Worker configuration](../configuration/worker.md#filespace-storage-credentials)
 for credential ownership and cache lifetime.
+
+### Ordinary Native data-file receipts
+
+The private, bounded ordinary Lance OSS custody contract carries file metadata,
+not file contents, on the original task control channel. A positive start reply permits exactly one submission for
+the original durable slot. If the slot already started and has no recorded
+provider version, its outcome is unknown; a repeated request cannot grant a
+second PUT. Acknowledgement retains the exact original version. Verification
+compares the digest from a separate read of that specific version to the digest
+of the closed file. Neither receipt publishes the table.
+
+This private task RPC requires a deployment-authenticated Worker identity bound
+to the original issuance. The normal Coordinator has no such ordinary-write
+peer mapping installed and keeps the route closed. The cluster service token,
+a claimed Worker ID, a progress report and a terminal status are not substitutes.
+This does not change S3 writes or qualify public OSS table creation.

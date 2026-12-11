@@ -131,6 +131,17 @@ final class JdbcLanceOrdinaryFileSlots implements LanceOrdinaryFileAuthority.Ses
         });
     }
 
+    @Override
+    public Recorded retained(Output actual) {
+        return transactions.run(c -> {
+            var record = retained(c).orElseThrow(() -> new IllegalStateException("No original data slot"));
+            if (!record.slot().output().equals(actual)) {
+                throw new IllegalStateException("Ordinary closed SDK output differs on replay");
+            }
+            return record;
+        });
+    }
+
     private Slot slot(UUID id, Output output) {
         return new Slot(id, original.fingerprint(), output, new ExactObjectRevision.Target(StorageType.OSS,
                 context.scope().namespaceId(), URI.create(original.inventory().objectLocation()).getRawPath()

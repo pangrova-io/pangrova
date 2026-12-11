@@ -1,0 +1,116 @@
+package org.pangrova.coordinator.query.task.write;
+
+import com.google.protobuf.ByteString;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority.Issued;
+import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority.Output;
+import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority.Session;
+import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority;
+import org.pangrova.protocol.checksum.ProtocolChecksums;
+import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
+import org.pangrova.protocol.http.FilePutPermission;
+import org.pangrova.protocol.http.FileStartedWithoutReceipt;
+import org.pangrova.protocol.http.TaskFileCustodyReply;
+import org.pangrova.protocol.http.TaskFileCustodyRequest;
+import org.pangrova.protocol.rest.task.SubmitTaskRequest;
+import org.pangrova.protocol.storage.ObjectRevisionCodec;
+
+import java.util.HexFormat;
+import java.util.Objects;
+import java.util.function.Function;
+
+/**
+ * Synchronous operation on the original issued task's slot. The transport must supply a deployment-authenticated
+ * Worker and the Coordinator's retained original task; neither may be obtained from the request body.
+ * No progress, terminal event, additional credential, retry or independent durable state.
+ */
+public final class OrdinaryFileCustodyExchange {
+    private static final int SHA256_BYTES = 32;
+    private static final HexFormat HEX = HexFormat.of();
+
+    private final Function<String, SubmitTaskRequest> tasks;
+    private final NativeWriteCommitTracker writes;
+    private final Function<SourceCatalogDeployment, LanceOrdinaryFileAuthority> authorities;
+
+    /** Resolve all metadata from the original coordinator owners, not from the wire. */
+    public OrdinaryFileCustodyExchange(Function<String, SubmitTaskRequest> tasks, NativeWriteCommitTracker writes,
+            Function<SourceCatalogDeployment, LanceOrdinaryFileAuthority> authorities) {
+        this.tasks = Objects.requireNonNull(tasks);
+        this.writes = Objects.requireNonNull(writes);
+        this.authorities = Objects.requireNonNull(authorities);
+    }
+
+    /** Resolve the retained original task and transact its one existing slot for this authenticated Worker. */
+    public TaskFileCustodyReply apply(WorkerExecutionIdentity authenticatedWorker, TaskFileCustodyRequest request) {
+        Objects.requireNonNull(authenticatedWorker);
+        var retained = tasks.apply(request.getTaskId());
+        if (retained == null) throw new IllegalStateException("No retained original task");
+        var original = writes.originalOrdinaryFile(retained.taskRequest());
+        var issued = Issued.require(original);
+        if (!issued.workerDomain().equals(authenticatedWorker.admissionDomainId())
+                || !issued.workerIncarnation().equals(authenticatedWorker.incarnationId())
+                || !issued.taskId().equals(request.getTaskId())
+                || !bytes(issued.fingerprint()).equals(request.getOriginalSealSha256())
+                || !request.getUnknownFields().asMap().isEmpty()) {
+            throw new IllegalArgumentException("Receipt does not match the original task and Worker");
+        }
+        var output = new Output(request.getFileBytes(), digest(request.getFileSha256()));
+        if (output.bytes() > issued.maximumFileBytes()) {
+            throw new IllegalArgumentException("File exceeds the original grant");
+        }
+        var session = authorities.apply(issued.deployment()).openOrdinaryFile(original);
+        var reply = TaskFileCustodyReply.newBuilder().setRequestSha256(
+                ProtocolChecksums.sha256(request.toByteArray()).getDigest());
+        switch (request.getOperationCase()) {
+            case START -> {
+                if (!request.getStart().getUnknownFields().asMap().isEmpty()) {
+                    throw new IllegalArgumentException("Unknown file start facts");
+                }
+                start(session, output, reply);
+            }
+            case ACKNOWLEDGE -> {
+                var revision = ObjectRevisionCodec.decode(request.getAcknowledge());
+                var slot = session.retained(output).slot();
+                session.acknowledge(slot, revision);
+                reply.setAcknowledged(ObjectRevisionCodec.encode(session.acknowledged(slot)));
+            }
+            case CONFIRM -> {
+                var read = request.getConfirm();
+                if (!read.getUnknownFields().asMap().isEmpty()) {
+                    throw new IllegalArgumentException("Unknown independent readback facts");
+                }
+                var revision = ObjectRevisionCodec.decode(read.getRevision());
+                var slot = session.retained(output).slot();
+                var verified = session.confirm(slot, revision, digest(read.getReadSha256()));
+                reply.setVerified(ObjectRevisionCodec.encode(verified.revision()));
+            }
+            default -> throw new IllegalArgumentException("Missing original file operation");
+        }
+        return reply.build();
+    }
+
+    private static void start(Session session, Output output, TaskFileCustodyReply.Builder reply) {
+        var stored = session.reserve(output);
+        switch (stored.state()) {
+            case RESERVED -> {
+                var slot = stored.slot();
+                session.start(slot);
+                reply.setPutOnce(FilePutPermission.newBuilder()
+                        .setScopeSha256(bytes(slot.target().scopeSha256())).setObjectKey(slot.target().objectKey()));
+            }
+            case STARTED -> reply.setUncertain(FileStartedWithoutReceipt.getDefaultInstance());
+            case ACKNOWLEDGED -> reply.setAcknowledged(ObjectRevisionCodec.encode(stored.revision().orElseThrow()));
+            case VERIFIED -> reply.setVerified(ObjectRevisionCodec.encode(stored.revision().orElseThrow()));
+            default -> throw new IllegalStateException("Unsupported original file custody state");
+        }
+    }
+
+    private static String digest(ByteString value) {
+        if (value.size() != SHA256_BYTES) throw new IllegalArgumentException("Expected SHA-256");
+        return HEX.formatHex(value.toByteArray());
+    }
+
+    private static ByteString bytes(String hex) {
+        return ByteString.copyFrom(HEX.parseHex(hex));
+    }
+}

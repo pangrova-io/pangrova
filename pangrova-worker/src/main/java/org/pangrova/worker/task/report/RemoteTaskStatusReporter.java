@@ -26,7 +26,10 @@ import org.pangrova.common.client.constants.ApiVersion;
 import org.pangrova.common.concurrency.BackoffStrategy;
 import org.pangrova.common.concurrency.GuardedBy;
 import org.pangrova.protocol.constants.TerminalReportDeliveryPolicy;
+import org.pangrova.protocol.http.TaskFileCustodyReply;
+import org.pangrova.protocol.http.TaskFileCustodyRequest;
 import org.pangrova.protocol.http.TaskStatusAck;
+import org.pangrova.protocol.rest.task.TaskFileCustodyWire;
 import org.pangrova.protocol.rest.task.TaskStatusReport;
 import org.pangrova.protocol.rest.task.TaskStatusWire;
 import org.pangrova.observability.api.metrics.LongCounter;
@@ -351,8 +354,56 @@ public class RemoteTaskStatusReporter implements TaskStatusReporter, AutoCloseab
         }
     }
 
+    /**
+     * One synchronous metadata exchange on the original task transport, without progress/terminal retries.
+     * The deployment must present its authenticated Worker peer identity; a shared service token is not one.
+     */
+    public TaskFileCustodyReply exchangeFile(TaskFileCustodyWire file, TaskFileCustodyRequest request,
+            long deadlineEpochMs) {
+        String origin = baseUrl;
+        if (progressClosed || internalAuthSecret == null || !"https".equals(URI.create(origin).getScheme())
+                || httpClient.followRedirects() != HttpClient.Redirect.NEVER
+                || request.getSerializedSize() > TaskFileCustodyWire.MAX_BODY_BYTES) {
+            throw new IllegalStateException("No qualified bounded task receipt transport");
+        }
+        long remaining = Math.min(deadlineEpochMs - System.currentTimeMillis(),
+                TerminalReportDeliveryPolicy.REQUEST_TIMEOUT.toMillis());
+        if (remaining <= 0) throw new IllegalStateException("Original file custody deadline expired");
+        var builder = postRequest(origin + "/v1/task/file-custody",
+                HttpRequest.BodyPublishers.ofByteArray(request.toByteArray())).timeout(Duration.ofMillis(remaining));
+        injectTraceContext(builder);
+        var bytes = new java.io.ByteArrayOutputStream();
+        var pending = httpClient.sendAsync(builder.build(), info -> {
+            if (info.statusCode() != HTTP_OK) return HttpResponse.BodySubscribers.discarding();
+            return HttpResponse.BodySubscribers.ofByteArrayConsumer(next -> next.ifPresent(chunk -> {
+                if (chunk.length > TaskFileCustodyWire.MAX_BODY_BYTES - bytes.size()) {
+                    throw new IllegalStateException("Oversized file custody reply");
+                }
+                bytes.writeBytes(chunk);
+            }));
+        });
+        try {
+            var response = pending.get(remaining, TimeUnit.MILLISECONDS);
+            if (response.statusCode() != HTTP_OK || response.headers().firstValue("Content-Type")
+                    .filter(TaskStatusWire.MEDIA_TYPE::equalsIgnoreCase).isEmpty()) {
+                throw new IllegalStateException("No original task file custody acknowledgement");
+            }
+            return file.requireReply(request, TaskFileCustodyReply.parseFrom(bytes.toByteArray()));
+        } catch (InterruptedException interrupted) {
+            pending.cancel(true);
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("File custody outcome unknown", interrupted);
+        } catch (IOException | ExecutionException | TimeoutException failure) {
+            pending.cancel(true);
+            throw new IllegalStateException("File custody outcome unknown", failure);
+        }
+    }
+
     private HttpRequest.Builder postRequest(HttpRequest.BodyPublisher body) {
-        String url = baseUrl + "/v1/task/status-report";
+        return postRequest(baseUrl + "/v1/task/status-report", body);
+    }
+
+    private HttpRequest.Builder postRequest(String url, HttpRequest.BodyPublisher body) {
         HttpRequest.Builder builder =
                 HttpRequest.newBuilder()
                         .uri(URI.create(url))

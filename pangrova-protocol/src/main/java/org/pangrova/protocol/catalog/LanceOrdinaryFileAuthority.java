@@ -179,6 +179,8 @@ public interface LanceOrdinaryFileAuthority {
     /** The original task owner retains the same session; no explicit provider credentials or publication authority. */
     interface Session {
         Recorded reserve(Output actual);
+        /** Inspect an existing slot without creating a reservation or permitting another submission. */
+        Recorded retained(Output actual);
         void start(Slot slot);
         void acknowledge(Slot slot, ExactObjectRevision original);
         ExactObjectRevision acknowledged(Slot slot);
