@@ -11,6 +11,7 @@ import org.apache.iceberg.data.Record;
 import org.apache.iceberg.data.orc.GenericOrcWriter;
 import org.apache.iceberg.data.parquet.GenericParquetWriter;
 import org.apache.iceberg.io.DataWriter;
+import org.apache.iceberg.io.LocationProvider;
 import org.apache.iceberg.io.OutputFile;
 import org.apache.iceberg.parquet.Parquet;
 import org.apache.iceberg.orc.ORC;
@@ -154,12 +155,19 @@ final class IcebergRollingDataFiles implements AutoCloseable {
         }
     }
 
+    static String newOrdinaryDataLocation(LocationProvider provider, PartitionSpec spec,
+            org.apache.iceberg.StructLike partition, String name) {
+        // The partitioned SDK overload inserts an empty key segment for an unpartitioned spec.
+        return spec.isUnpartitioned() ? provider.newDataLocation(name)
+                : provider.newDataLocation(spec, partition, name);
+    }
+
     private static DataWriter<Record> newWriter(Table table, Schema schema,
             PartitionSpec spec, org.apache.iceberg.StructLike partition, SortOrder order, String stagedPathPrefix,
             FileFormat format, long boundedTarget) throws IOException {
         String name = format.addExtension(UUID.randomUUID().toString());
         String path = stagedPathPrefix == null
-                ? table.locationProvider().newDataLocation(spec, partition, name)
+                ? newOrdinaryDataLocation(table.locationProvider(), spec, partition, name)
                 : stagedPathPrefix + name;
         OutputFile outputFile = table.io().newOutputFile(path);
         return switch (format) {
