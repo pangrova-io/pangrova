@@ -1,7 +1,6 @@
 package org.pangrova.protocol.write;
 
 import org.pangrova.common.file.StorageObjectScope;
-import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.protocol.storage.ObjectRevisionCodec;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
@@ -73,7 +72,8 @@ public final class LanceOrdinaryFilePlan {
         if (!manifest.getUnknownFields().asMap().isEmpty() || !manifest.hasRevision()
                 || !manifest.getRelativePath().equals(accepted.manifestRelativePath())
                 || !manifest.getContentSha256().equals(binding.getBaseSnapshot().getManifestSha256())
-                || receipt.provider() != StorageType.OSS || receipt.sizeBytes() != accepted.manifestSize()
+                || receipt.provider() != StorageObjectScope.requireRemoteProvider(binding.getDatasetUri())
+                || receipt.sizeBytes() != accepted.manifestSize()
                 || receipt.sizeBytes() > 8L * 1024 * 1024
                 || !receipt.scopeSha256().equals(accepted.exactRevisionScopeSha256())
                 || !("/" + receipt.objectKey()).equals(java.net.URI.create(
@@ -206,7 +206,9 @@ public final class LanceOrdinaryFilePlan {
         String base = prefix.substring(prefix.lastIndexOf('/') + 1);
         List<String> locations = IntStream.range(0, count).mapToObj(ordinal -> {
             String suffix = ordinal == 0 ? "" : String.format(Locale.ROOT, "-%03d", ordinal);
-            return StorageObjectScope.object("oss", lance.getDatasetUri(),
+            return StorageObjectScope.object(
+                    StorageObjectScope.requireRemoteProvider(lance.getDatasetUri()).name().toLowerCase(Locale.ROOT),
+                    lance.getDatasetUri(),
                     lance.getDatasetUri() + "/data/" + base + suffix + ".lance");
         }).toList();
         var bound = template.toBuilder().setTaskAttempt(attempt).setDataUri(locations.get(0));

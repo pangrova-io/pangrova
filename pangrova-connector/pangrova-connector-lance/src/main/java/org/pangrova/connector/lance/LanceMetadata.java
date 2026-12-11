@@ -682,6 +682,29 @@ public final class LanceMetadata implements ConnectorMetadata,
         return newOutput(table, operation, mode);
     }
 
+    /**
+     * Explicit private original S3 exact allocation; the existing normal S3 allocation remains unchanged.
+     * Only already admitted INSERT execution may opt into the same closed-file custody contract.
+     */
+    LanceOutputHandle allocateQualifiedS3Ordinary(ConnectorSession session, ConnectorTableHandle handle) {
+        var owner = session.getQueryAuthority().orElseThrow();
+        try (var ignored = owner.enterOperation()) {
+            var table = requireTable(session, handle);
+            if (!table.datasetUri().startsWith("s3://")) {
+                throw new IllegalArgumentException("Qualified ordinary S3 allocation requires its original S3 source");
+            }
+            var operation = table.version() == 0 ? NativeWriteOperation.CREATE : NativeWriteOperation.APPEND;
+            var ordinary = allocate(table, operation, "INSERT");
+            if (operation == NativeWriteOperation.CREATE) {
+                return new LanceOutputHandle(table, ordinary.allocation(), "INSERT", null, null, null,
+                        LanceOutputHandle.newOrdinaryLimits());
+            }
+            var original = store.get().ordinaryAppendBase(table);
+            return new LanceOutputHandle(table, ordinary.allocation(), "INSERT", original.snapshot().reference(),
+                    null, original.manifest().revision(), LanceOutputHandle.newOrdinaryLimits());
+        }
+    }
+
     private LanceOutputHandle newOutput(LanceTableHandle table, NativeWriteOperation operation, String mode) {
         String writeId = UUID.randomUUID().toString();
         var allocation = new NativeWriteAllocation(table.datasetUri(), operation, table.version(),

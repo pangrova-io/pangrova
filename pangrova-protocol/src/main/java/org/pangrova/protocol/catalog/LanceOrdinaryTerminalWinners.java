@@ -3,6 +3,7 @@ package org.pangrova.protocol.catalog;
 import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.execution.api.ownership.PhysicalWriteIssuance;
@@ -52,7 +53,7 @@ public final class LanceOrdinaryTerminalWinners {
 
     public static boolean ordinary(Intent intent) {
         var lance = binding(intent);
-        return lance.hasOrdinaryFile() && lance.getDatasetUri().startsWith("oss://");
+        return lance.hasOrdinaryFile() && StorageObjectScope.remoteProvider(lance.getDatasetUri()).isPresent();
     }
 
     /** Decode the complete bounded original terminal winner cohort. */

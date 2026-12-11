@@ -74,8 +74,25 @@ final class JdbcSourceNamespace {
         return ossRevisionLocation(AcceptedSourceSnapshot.REVISION_PROFILE, declaration.properties(), datasetUri);
     }
 
+    /** Project the same ordinary original remote provider, without credentials or a new qualification. */
+    static ObjectLocation projectOrdinaryWriteLocation(Connection connection, SourceCatalogDeployment deployment,
+            String tenant, String datasetUri) throws SQLException {
+        var provider = StorageObjectScope.requireRemoteProvider(datasetUri);
+        if (provider == StorageType.S3) {
+            JdbcCatalogWriteGuard.requireCatalog(connection, tenant, deployment);
+            var declaration = JdbcCatalogWriteGuard.currentDeclaration(connection, deployment);
+            if (!"lance".equals(declaration.provider())) {
+                throw new IllegalArgumentException("Ordinary S3 requires its original Lance catalog");
+            }
+            requireCurrent(connection, deployment, datasetUri);
+            return s3RevisionLocation(connection, deployment, datasetUri, AcceptedSourceSnapshot.REVISION_PROFILE);
+        }
+        return projectManagedOssWriteLocation(connection, deployment, tenant, datasetUri);
+    }
+
     /** The ordinary immutable PUT must retain its explicitly declared encryption policy in the route digest. */
-    static ObjectLocation projectManagedOssWriteLocation(Connection connection, SourceCatalogDeployment deployment,
+    private static ObjectLocation projectManagedOssWriteLocation(Connection connection,
+            SourceCatalogDeployment deployment,
             String tenant, String datasetUri) throws SQLException {
         JdbcCatalogWriteGuard.requireCatalog(connection, tenant, deployment);
         var declaration = JdbcCatalogWriteGuard.currentDeclaration(connection, deployment);

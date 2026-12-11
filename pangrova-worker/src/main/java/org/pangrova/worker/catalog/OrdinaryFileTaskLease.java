@@ -1,7 +1,7 @@
 package org.pangrova.worker.catalog;
 
 import com.google.protobuf.ByteString;
-import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
@@ -83,9 +83,9 @@ final class OrdinaryFileTaskLease {
             CatalogObjectMembership.ExactReceipt receipt) {
         var scope = new CatalogObjectMembership.Scope(accepted.exactRevisionScopeSha256(), accepted.datasetUri());
         receipt.toMembershipReceipt(scope);
-        if (receipt.revision().provider() != StorageType.OSS
+        if (receipt.revision().provider() != StorageObjectScope.requireRemoteProvider(accepted.datasetUri())
                 || receipt.revision().sizeBytes() != accepted.manifestSize()
-                || !accepted.datasetUri().startsWith("oss://") || !"V2".equals(accepted.namingScheme())
+                || !"V2".equals(accepted.namingScheme())
                 || accepted.acceptedOriginRevision() != accepted.deployment().revision()
                 || !receipt.uri().equals(accepted.datasetUri() + "/" + accepted.manifestRelativePath())
                 || !org.pangrova.common.crypto.Sha256Digests.equalSha256(receipt.sha256(),
@@ -103,12 +103,12 @@ final class OrdinaryFileTaskLease {
     static void requireBaseStorage(LanceWriteBinding output, ObjectStoreExecutionBinding local) {
         if (!output.hasBaseSnapshot()) return;
         var base = output.getBaseSnapshot();
-        if (!local.hasOrdinaryOssWritePolicy() || !local.getTenantId().equals(base.getTenantId())
+        var scope = WorkerStorageRevisionScope.ordinaryScope(output.getDatasetUri(), local);
+        if (!local.getTenantId().equals(base.getTenantId())
                 || !local.hasCatalog() || !local.getCatalog().equals(base.getCatalog())
-                || !local.getOrdinaryOssWritePolicy().getScopeSha256().equals(base.getExactRevisionScopeSha256())
-                || !local.getOrdinaryOssWritePolicy().getScopeSha256()
-                        .equals(output.getOrdinaryFile().getBaseManifest().getRevision().getScopeSha256())) {
-            throw new IllegalArgumentException("Original accepted manifest differs from the installed OSS policy");
+                || !scope.equals(base.getExactRevisionScopeSha256())
+                || !scope.equals(output.getOrdinaryFile().getBaseManifest().getRevision().getScopeSha256())) {
+            throw new IllegalArgumentException("Original accepted manifest differs from the installed provider policy");
         }
         NativeStorageScopeResolver.requireLocation(local,
                 output.getDatasetUri() + "/" + base.getManifestRelativePath());
@@ -134,6 +134,7 @@ final class OrdinaryFileTaskLease {
         requireOrdinaryOperation(lance);
         NativeOutputAllocationValidation.validateLanceAllocation(lance, handle);
         var storage = resolve.apply(source.datasetUri());
+        WorkerStorageRevisionScope.ordinaryScope(source.datasetUri(), storage);
         requireBaseStorage(lance, storage);
         for (String location : LanceOrdinaryFilePlan.locations(lance.getOrdinaryFile())) {
             NativeStorageScopeResolver.requireLocation(storage, location);

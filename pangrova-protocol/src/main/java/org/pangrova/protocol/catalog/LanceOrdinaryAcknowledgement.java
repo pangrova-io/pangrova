@@ -4,6 +4,7 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.execution.api.ownership.PhysicalWriteIssuance;
 import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority.Output;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
@@ -50,7 +51,8 @@ public final class LanceOrdinaryAcknowledgement {
         var output = new Output(role, request.getDataOrdinal(), request.getFileBytes(),
                 HexFormat.of().formatHex(request.getFileSha256().toByteArray()));
         var revision = ObjectRevisionCodec.decode(request.getAcknowledge());
-        if (revision.provider() != StorageType.OSS || revision.sizeBytes() != output.bytes()) {
+        if (!java.util.Set.of(StorageType.S3, StorageType.OSS).contains(revision.provider())
+                || revision.sizeBytes() != output.bytes()) {
             throw new IllegalArgumentException("Original acknowledgement differs from its closed extent");
         }
         return new LanceOrdinaryAcknowledgement(request.getTaskId(),
@@ -91,7 +93,12 @@ public final class LanceOrdinaryAcknowledgement {
         if (!"lance".equals(allocation.provider()) || allocation.ordinaryTransaction() == null) {
             throw new IllegalArgumentException("Receipt has no original ordinary physical allocation");
         }
-        return output.role() == LanceOrdinaryFileAuthority.Role.DATA ? allocation.locations().get(output.ordinal())
+        String location = output.role() == LanceOrdinaryFileAuthority.Role.DATA
+                ? allocation.locations().get(output.ordinal())
                 : allocation.ordinaryTransaction().prefix() + "/transaction-" + output.sha256() + ".pb";
+        if (revision.provider() != StorageObjectScope.requireRemoteProvider(location)) {
+            throw new IllegalArgumentException("Receipt differs from its original allocated provider");
+        }
+        return location;
     }
 }

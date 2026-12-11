@@ -1,7 +1,7 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
 import org.pangrova.common.crypto.Sha256Digests;
-import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.execution.api.ownership.PhysicalWriteIssuance;
@@ -172,7 +172,8 @@ final class JdbcLanceOrdinaryFileSlots implements LanceOrdinaryFileAuthority.Ses
     }
 
     private Slot slot(UUID id, Output output) {
-        return new Slot(id, original.fingerprint(), output, new ExactObjectRevision.Target(StorageType.OSS,
+        return new Slot(id, original.fingerprint(), output, new ExactObjectRevision.Target(
+                StorageObjectScope.requireRemoteProvider(original.source().datasetUri()),
                 context.scope().namespaceId(), URI.create(original.objectUri(output)).getRawPath()
                         .substring(1), output.bytes()));
     }
@@ -220,7 +221,7 @@ final class JdbcLanceOrdinaryFileSlots implements LanceOrdinaryFileAuthority.Ses
                 (reservation,fingerprint,execution_id,tenant_id,catalog_name,catalog_incarnation,catalog_revision,
                  schema_name,table_name,control_table_id,format_table_uuid,base_snapshot,provider,storage_scope,
                  table_root,uri,object_key,bytes,sha256,ordinary_slot_role,ordinary_data_ordinal)
-                VALUES(?,?,?,?,?,?,?,?,?,?,NULL,NULL,'OSS',?,?,?,?,?,?,?,?)
+                VALUES(?,?,?,?,?,?,?,?,?,?,NULL,NULL,?,?,?,?,?,?,?,?,?)
                 """)) {
             var d = original.deployment();
             var key = original.source().key();
@@ -235,6 +236,7 @@ final class JdbcLanceOrdinaryFileSlots implements LanceOrdinaryFileAuthority.Ses
             insert.setString(i++, key.table().schema());
             insert.setString(i++, key.table().table());
             insert.setObject(i++, context.controlTable());
+            insert.setString(i++, slot.target().provider().name());
             insert.setString(i++, context.scope().namespaceId());
             insert.setString(i++, context.scope().tableRoot());
             insert.setString(i++, original.objectUri(slot.output()));
@@ -285,7 +287,8 @@ final class JdbcLanceOrdinaryFileSlots implements LanceOrdinaryFileAuthority.Ses
 
     private boolean matchesObject(ResultSet row, Slot slot) throws SQLException {
         return row.getObject("format_table_uuid") == null && row.getObject("base_snapshot") == null
-                && row.getObject("issued_event") == null && "OSS".equals(row.getString("provider"))
+                && row.getObject("issued_event") == null
+                && slot.target().provider().name().equals(row.getString("provider"))
                 && context.scope().namespaceId().equals(row.getString("storage_scope"))
                 && context.scope().tableRoot().equals(row.getString("table_root"))
                 && original.objectUri(slot.output()).equals(row.getString("uri"))

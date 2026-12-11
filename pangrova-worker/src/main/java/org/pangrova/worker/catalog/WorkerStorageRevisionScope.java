@@ -37,6 +37,27 @@ public final class WorkerStorageRevisionScope {
         require(AcceptedSourceSnapshot.REVISION_PROFILE, datasetUri, scope, storage);
     }
 
+    /**
+     * Derive the nonsecret exact ordinary output scope from its already installed original local lease.
+     * This does not establish a provider version, grant a read, or select an ordinary public route.
+     */
+    public static ByteString ordinaryScope(String datasetUri, ObjectStoreExecutionBinding storage) {
+        var provider = org.pangrova.common.file.StorageObjectScope.requireRemoteProvider(datasetUri);
+        NativeStorageScopeResolver.requireLocation(storage, datasetUri);
+        if (provider == StorageType.S3 && storage.hasS3() && !storage.hasOss()
+                && !storage.hasOrdinaryOssWritePolicy()) {
+            return ByteString.copyFrom(HexFormat.of().parseHex(
+                    location(AcceptedSourceSnapshot.REVISION_PROFILE, datasetUri, storage, Map.of())
+                            .revisionScopeSha256()));
+        }
+        if (provider == StorageType.OSS && storage.hasOss() && !storage.hasS3()
+                && storage.hasOrdinaryOssWritePolicy()
+                && storage.getOrdinaryOssWritePolicy().getScopeSha256().size() == 32) {
+            return storage.getOrdinaryOssWritePolicy().getScopeSha256();
+        }
+        throw new IllegalArgumentException("Original ordinary output has no exact installed provider scope");
+    }
+
     /** Legacy absent scopes remain historical; never invent immutable identity from a current provider. */
     public static void require(String profile, String rootUri, ByteString scope, ObjectStoreExecutionBinding storage) {
         if (scope.isEmpty()) return;

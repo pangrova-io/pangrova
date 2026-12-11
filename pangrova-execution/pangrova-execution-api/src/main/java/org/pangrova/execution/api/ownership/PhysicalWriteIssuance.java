@@ -42,7 +42,7 @@ public record PhysicalWriteIssuance(String tenantId, String provider, String cat
         public OrdinaryTransaction {
             requireStorageLocation(prefix);
             if (maximumBytes <= 0 || maximumBytes > 1024L * 1024
-                    || !prefix.matches("oss://[^/]+/.+/attempt-[0-9a-f]{64}")) {
+                    || !prefix.matches("(s3|oss)://[^/]+/.+/attempt-[0-9a-f]{64}")) {
                 throw new IllegalArgumentException("Invalid original ordinary transaction extent");
             }
         }

@@ -4,6 +4,7 @@ import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.connector.api.commit.WriteAuthorizationReceipt;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
@@ -39,7 +40,8 @@ public interface LanceOrdinaryFileAuthority {
             Objects.requireNonNull(snapshot);
             Objects.requireNonNull(manifest);
             var ref = snapshot.reference();
-            if (!ref.datasetUri().startsWith("oss://") || ref.version() <= 0
+            if (ref.version() <= 0 || manifest.revision().provider()
+                    != StorageObjectScope.requireRemoteProvider(ref.datasetUri())
                     || !manifest.uri().equals(ref.datasetUri() + "/" + ref.manifestRelativePath())
                     || manifest.revision().sizeBytes() != ref.manifestSize()
                     || !manifest.sha256().equals(java.util.HexFormat.of().formatHex(ref.manifestSha256()))) {

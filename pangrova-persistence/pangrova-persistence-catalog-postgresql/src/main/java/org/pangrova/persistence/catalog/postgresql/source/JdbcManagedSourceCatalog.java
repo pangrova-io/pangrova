@@ -198,7 +198,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                 throw new IllegalArgumentException("Ordinary APPEND differs from the original accepted manifest");
             }
         }
-        var location = JdbcSourceNamespace.projectManagedOssWriteLocation(c, deployment,
+        var location = JdbcSourceNamespace.projectOrdinaryWriteLocation(c, deployment,
                 source.key().tenant(), source.datasetUri());
         return JdbcLanceOrdinaryFileSlots.requireActive(c, issued,
                 new org.pangrova.protocol.catalog.CatalogObjectMembership.Scope(
@@ -2030,7 +2030,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             guard.requireCatalog(connection, base.key().tenant());
             requireBase(head(connection, base.key(), true), base);
             if (JdbcLanceOrdinaryWinners.ordinary(intent)) {
-                JdbcSourceNamespace.projectManagedOssWriteLocation(connection, deployment,
+                JdbcSourceNamespace.projectOrdinaryWriteLocation(connection, deployment,
                         base.key().tenant(), base.datasetUri());
             } else {
                 JdbcSourceNamespace.requireCurrent(connection, deployment, base.datasetUri());
@@ -2041,7 +2041,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             var originalAuthority = authority.orElse(null);
             if (originalAuthority == null) {
                 String scope = JdbcLanceOrdinaryWinners.ordinary(intent)
-                        ? JdbcSourceNamespace.projectManagedOssWriteLocation(connection, deployment,
+                        ? JdbcSourceNamespace.projectOrdinaryWriteLocation(connection, deployment,
                                 base.key().tenant(), base.datasetUri()).revisionScopeSha256()
                         : JdbcSourceNamespace.exactRevisionScope(connection, deployment, base.datasetUri());
                 originalAuthority = JdbcSourceRevisionReceipts.Authority.newReservation(scope);
@@ -2069,8 +2069,9 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
 
     @Override
     public LanceOrdinaryFileAuthority.AppendBase reopenOrdinaryAppendBase(SourceTableState original) {
-        if (!original.datasetUri().startsWith("oss://") || original.version() <= 0) {
-            throw new IllegalArgumentException("Ordinary APPEND requires its original accepted OSS head");
+        if (org.pangrova.common.file.StorageObjectScope.remoteProvider(original.datasetUri()).isEmpty()
+                || original.version() <= 0) {
+            throw new IllegalArgumentException("Ordinary APPEND requires its original accepted remote head");
         }
         return transaction(connection -> {
             guard.requireCatalog(connection, original.key().tenant());
@@ -2603,7 +2604,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                 && !reference.exactRevisionScopeSha256().isEmpty()) {
             // The private ordinary accepted closure uses the actual original managed OSS write scope.
             JdbcLanceOrdinaryFinalSlots.requireSealed(connection, reference);
-            var route = JdbcSourceNamespace.projectManagedOssWriteLocation(connection, deployment,
+            var route = JdbcSourceNamespace.projectOrdinaryWriteLocation(connection, deployment,
                     reference.tenant(), reference.datasetUri());
             if (!reference.exactRevisionScopeSha256().equals(route.revisionScopeSha256())) {
                 throw new SecurityException("Original accepted ordinary closure route differs");
@@ -2627,7 +2628,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             guard.requireCatalog(connection, reservation.base().key().tenant());
             head(connection, reservation.base().key(), true);
             if (JdbcLanceOrdinaryWinners.ordinary(intent)) {
-                JdbcSourceNamespace.projectManagedOssWriteLocation(connection, deployment,
+                JdbcSourceNamespace.projectOrdinaryWriteLocation(connection, deployment,
                         reservation.base().key().tenant(), reservation.base().datasetUri());
             } else {
                 JdbcSourceNamespace.requireCurrent(connection, deployment, reservation.base().datasetUri());
@@ -2755,7 +2756,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             requireIncarnation(head(connection, base.key(), false), base);
             boolean ordinary = JdbcLanceOrdinaryWinners.ordinary(intent);
             if (ordinary) {
-                JdbcSourceNamespace.projectManagedOssWriteLocation(connection, deployment, base.key().tenant(),
+                JdbcSourceNamespace.projectOrdinaryWriteLocation(connection, deployment, base.key().tenant(),
                         base.datasetUri());
             } else {
                 JdbcSourceNamespace.requireCurrent(connection, deployment, base.datasetUri());
@@ -2925,7 +2926,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                 var snapshot = mapSnapshot(result);
                 if (originalOrdinaryWrite) {
                     JdbcLanceOrdinaryFinalSlots.requireSealed(connection, snapshot.reference());
-                    var current = JdbcSourceNamespace.projectManagedOssWriteLocation(connection, deployment,
+                    var current = JdbcSourceNamespace.projectOrdinaryWriteLocation(connection, deployment,
                             base.key().tenant(), base.datasetUri());
                     if (!snapshot.reference().exactRevisionScopeSha256().equals(current.revisionScopeSha256())) {
                         throw new IllegalStateException("Original accepted ordinary source route differs");
@@ -3002,7 +3003,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             throw new SecurityException("Managed source reservation differs from its original receipt authority");
         }
         if (reservation.base().datasetUri().startsWith("oss://") && !original.scope().isEmpty()) {
-            var location = JdbcSourceNamespace.projectManagedOssWriteLocation(connection, deployment,
+            var location = JdbcSourceNamespace.projectOrdinaryWriteLocation(connection, deployment,
                     reservation.base().key().tenant(), reservation.base().datasetUri());
             if (!original.scope().equals(location.revisionScopeSha256())) {
                 throw new SecurityException("Ordinary source reservation differs from its original write route");

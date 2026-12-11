@@ -2,6 +2,7 @@ package org.pangrova.coordinator.metadata;
 
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ExactObjectRangeTransfer;
@@ -25,19 +26,25 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.function.Supplier;
+import java.util.function.Function;
 
 /** The original Coordinator publication owner's bounded final ordinary metadata transfer. */
 public final class OrdinaryPublicationStorage {
     private final SecretResolver secrets;
-    private final Supplier<ObjectStoreAccessorProvider> providers;
+    private final Function<StorageType, ObjectStoreAccessorProvider> providers;
 
     public OrdinaryPublicationStorage(SecretResolver secrets) {
-        this(secrets, () -> ObjectStoreProviders.open(StorageType.OSS,
+        this(secrets, provider -> ObjectStoreProviders.open(provider,
                 OrdinaryPublicationStorage.class.getClassLoader()));
     }
 
-    /** A deployment may supply its installed OSS owner with its normal trusted TLS configuration. */
+    /** A deployment may supply its installed owner with its original trusted TLS configuration. */
     public OrdinaryPublicationStorage(SecretResolver secrets, Supplier<ObjectStoreAccessorProvider> providers) {
+        this(secrets, provider -> Objects.requireNonNull(providers).get());
+    }
+
+    private OrdinaryPublicationStorage(SecretResolver secrets,
+            Function<StorageType, ObjectStoreAccessorProvider> providers) {
         this.secrets = Objects.requireNonNull(secrets);
         this.providers = Objects.requireNonNull(providers);
     }
@@ -48,9 +55,10 @@ public final class OrdinaryPublicationStorage {
         var publication = session.original().publication();
         var location = location(catalog, publication, session.deployment());
         session.requireCurrent();
-        try (var provider = Objects.requireNonNull(providers.get())) {
-            if (provider.storageType() != StorageType.OSS) {
-                throw new IllegalStateException("Original ordinary final owner requires its installed OSS provider");
+        try (var provider = Objects.requireNonNull(providers.apply(location.profile().type()))) {
+            if (provider.storageType() != location.profile().type()) {
+                throw new IllegalStateException(
+                        "Original ordinary final owner requires its installed original provider");
             }
             var accessor = provider.accessor(location.profile());
             if (!accessor.supportsExactVersionReads() || !accessor.supportsReservedPut(location)) {
@@ -77,9 +85,9 @@ public final class OrdinaryPublicationStorage {
         var observations = new ArrayList<ExactReceipt>(2);
         var bytes = new ArrayList<byte[]>(2);
         session.requireCurrent();
-        try (var provider = Objects.requireNonNull(providers.get())) {
-            if (provider.storageType() != StorageType.OSS) {
-                throw new IllegalStateException("Original ordinary recovery requires its installed OSS provider");
+        try (var provider = Objects.requireNonNull(providers.apply(location.profile().type()))) {
+            if (provider.storageType() != location.profile().type()) {
+                throw new IllegalStateException("Original ordinary recovery requires its installed original provider");
             }
             var accessor = provider.accessor(location.profile());
             for (var recorded : plan.objects()) {
@@ -148,16 +156,26 @@ public final class OrdinaryPublicationStorage {
             throw new IllegalArgumentException("Ordinary final metadata differs from its original Catalog");
         }
         Map<String, String> properties = catalog.properties();
-        var options = CatalogStorageRoutingContract.ordinaryOssWriteOptions(properties);
+        var provider = StorageObjectScope.requireRemoteProvider(base.datasetUri());
+        String scheme = provider.name().toLowerCase(java.util.Locale.ROOT);
+        String prefix = "native.storage." + scheme + ".";
+        Map<String, String> options;
+        if (provider == StorageType.S3) {
+            CatalogStorageRoutingContract.requireS3Routing(properties);
+            options = Map.of("path-style-access", properties.get(prefix + "path-style-access"));
+        } else {
+            options = CatalogStorageRoutingContract.ordinaryOssWriteOptions(properties);
+        }
+        StorageObjectScope.object(scheme, properties.get("warehouse"), base.datasetUri());
         String tenant = base.key().tenant();
         var credentials = new HashMap<String, String>();
-        credentials.put("access-key-id", secret(properties, "native.storage.oss.access-key", tenant));
-        credentials.put("secret-access-key", secret(properties, "native.storage.oss.secret-key", tenant));
-        String token = properties.getOrDefault("native.storage.oss.security-token", "");
+        credentials.put("access-key-id", secret(properties, prefix + "access-key", tenant));
+        credentials.put("secret-access-key", secret(properties, prefix + "secret-key", tenant));
+        String token = properties.getOrDefault(prefix + "security-token", "");
         if (!token.isEmpty()) credentials.put("session-token", SecretTemplates.resolve(secrets, token, tenant));
-        var location = ObjectLocation.forRoot(AcceptedSourceSnapshot.REVISION_PROFILE, StorageType.OSS,
-                base.datasetUri(), properties.get("native.storage.oss.endpoint"),
-                properties.get("native.storage.oss.region"), credentials, options);
+        var location = ObjectLocation.forRoot(AcceptedSourceSnapshot.REVISION_PROFILE, provider,
+                base.datasetUri(), properties.get(prefix + "endpoint"), properties.get(prefix + "region"),
+                credentials, options);
         if (!reservation.exactRevisionScopeSha256().equals(location.revisionScopeSha256())) {
             throw new IllegalArgumentException("Ordinary final metadata differs from its original exact provider");
         }

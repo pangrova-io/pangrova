@@ -2,6 +2,7 @@ package org.pangrova.persistence.catalog.postgresql.source;
 
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.PreparedSourcePublication;
@@ -92,11 +93,12 @@ final class JdbcSourceExactClosures {
         requireTransaction(connection);
         String inheritance = requireReservation(connection, prepared.candidate().deployment(), reservation);
         requireAcceptedBase(connection, reservation);
-        if (!reservation.base().datasetUri().startsWith("oss://")
+        if (StorageObjectScope.remoteProvider(reservation.base().datasetUri()).isEmpty()
                 || !inheritance.equals(baseMembership(reservation))
                 || !enrolled(connection, reservation) || !prepared.inheritedMembership().equals(inheritance)
                 || !manifest.uri().equals(reservation.base().datasetUri() + "/" + reservation.manifestRelativePath())
-                || manifest.revision().provider() != StorageType.OSS
+                || manifest.revision().provider()
+                        != StorageObjectScope.requireRemoteProvider(reservation.base().datasetUri())
                 || manifest.revision().sizeBytes() != prepared.candidate().manifestSize()
                 || !manifest.sha256().equals(java.util.HexFormat.of().formatHex(
                         prepared.candidate().manifestSha256()))) {

@@ -1,13 +1,36 @@
 package org.pangrova.common.file;
 
+import org.pangrova.common.enums.StorageType;
+
 import java.net.URI;
 import java.util.Set;
+import java.util.Optional;
 
 /** Canonical provider-specific object identities inside a literal warehouse directory. */
 public final class StorageObjectScope {
     private static final int MAX_LOCATION_LENGTH = 8192;
 
     private StorageObjectScope() {}
+
+    /** Select the existing exact remote provider from a literal canonical URI, never translate schemes. */
+    public static Optional<StorageType> remoteProvider(String location) {
+        if (location == null) return Optional.empty();
+        if (location.startsWith("s3://")) {
+            canonical("s3", location);
+            return Optional.of(StorageType.S3);
+        }
+        if (location.startsWith("oss://")) {
+            canonical("oss", location);
+            return Optional.of(StorageType.OSS);
+        }
+        return Optional.empty();
+    }
+
+    /** Require the provider of a canonical remote object namespace. */
+    public static StorageType requireRemoteProvider(String location) {
+        return remoteProvider(location).orElseThrow(() ->
+                new IllegalArgumentException("Exact remote object location requires its original provider"));
+    }
 
     /** Validates a literal S3 or OSS URI without translating between providers. */
     public static URI canonical(String provider, String location) {

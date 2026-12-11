@@ -703,7 +703,8 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             throw new SecurityException("Preparation deployment or tenant differs from durable intent");
         }
         if (request.getOutputBinding().getLance().hasOrdinaryFile()
-                && request.getOutputBinding().getLance().getDatasetUri().startsWith("oss://")) {
+                && org.pangrova.common.file.StorageObjectScope.remoteProvider(
+                        request.getOutputBinding().getLance().getDatasetUri()).isPresent()) {
             return prepareOrdinaryInitial(request, reservation, context, deadline);
         }
         var receiptAdmission = sourceReceiptAdmission(reservation, request);

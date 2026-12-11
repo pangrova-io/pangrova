@@ -2,7 +2,7 @@ package org.pangrova.protocol.catalog;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
-import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.v2.TaskAttemptId;
@@ -60,11 +60,13 @@ public record LanceOrdinaryPublication(SourcePublicationReservation reservation,
         if ((base.version() == 0) != baseManifest.isEmpty()
                 || (base.version() == 0) != reservation.baseSnapshot().isEmpty()
                 || reservation.receiptProtocol() != SourcePublicationReservation.WINNER_CHECKSUM_V3
-                || !base.datasetUri().startsWith("oss://") || winners.isEmpty() || winners.size() > MAX_WINNERS
+                || StorageObjectScope.remoteProvider(base.datasetUri()).isEmpty()
+                || winners.isEmpty() || winners.size() > MAX_WINNERS
                 || timestampMs <= 0 || !Sha256Digests.isSha256Hex(reservation.fingerprint())
                 || !Sha256Digests.isSha256Hex(reservation.exactRevisionScopeSha256())) {
-            throw new IllegalArgumentException("Ordinary publication requires its exact original OSS reservation");
+            throw new IllegalArgumentException("Ordinary publication requires its exact original remote reservation");
         }
+        var provider = StorageObjectScope.requireRemoteProvider(base.datasetUri());
         var scope = new CatalogObjectMembership.Scope(reservation.exactRevisionScopeSha256(), base.datasetUri());
         var attempts = new HashSet<String>();
         var partitions = new HashSet<String>();
@@ -76,7 +78,7 @@ public record LanceOrdinaryPublication(SourcePublicationReservation reservation,
             var receipt = baseManifest.orElseThrow();
             if (!accepted.exactRevisionScopeSha256().equals(reservation.exactRevisionScopeSha256())
                     || !receipt.uri().equals(base.datasetUri() + "/" + accepted.manifestRelativePath())
-                    || receipt.revision().provider() != StorageType.OSS
+                    || receipt.revision().provider() != provider
                     || receipt.revision().sizeBytes() != accepted.manifestSize()
                     || !receipt.sha256().equals(HexFormat.of().formatHex(accepted.manifestSha256()))) {
                 throw new IllegalArgumentException("Ordinary APPEND differs from the exact accepted manifest");
@@ -94,8 +96,8 @@ public record LanceOrdinaryPublication(SourcePublicationReservation reservation,
             var receipts = java.util.stream.Stream.concat(winner.data().stream(),
                     java.util.stream.Stream.of(winner.transaction())).toList();
             for (var receipt : receipts) {
-                if (receipt.revision().provider() != StorageType.OSS || !locations.add(receipt.uri())) {
-                    throw new IllegalArgumentException("Ordinary publication requires distinct original OSS keys");
+                if (receipt.revision().provider() != provider || !locations.add(receipt.uri())) {
+                    throw new IllegalArgumentException("Ordinary publication requires distinct original remote keys");
                 }
                 receipt.toMembershipReceipt(scope);
             }

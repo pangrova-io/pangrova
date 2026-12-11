@@ -271,6 +271,101 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
         exerciseClosedSdkFiles(db, directory, List.of(sdkFile), transactionFile(dataset), rows);
     }
 
+    /**
+     * Actual SDK closed compatibility data/transaction, real AWS versioned TLS fixture and original PG/mTLS
+     * custody. This is not the packaged Native producer or final manifest qualification.
+     */
+    static void exerciseS3(DataSource db, Path directory) throws Exception {
+        PaimonCatalogAuthorityIntegrationTest.installSecurity(db);
+        var dataFile = localSdkFile(directory);
+        var transaction = transactionFile(dataFile.getParent().getParent());
+        long rows;
+        try (var allocator = new RootAllocator();
+                var dataset = Dataset.open(allocator, dataFile.getParent().getParent().toString(),
+                        new com.lancedb.lance.ReadOptions.Builder().build())) {
+            rows = dataset.countRows();
+        }
+        S3SdkWireFixture.exercise(directory, "bucket", fixture -> {
+            var wire = fixture.wire();
+            var worker = new Worker(UUID.randomUUID().toString(), WorkerExecutionIdentity.newBuilder()
+                    .setAdmissionDomainId(UUID.randomUUID().toString())
+                    .setIncarnationId(UUID.randomUUID().toString()).build());
+            var plan = io.substrait.proto.Plan.newBuilder().setVersion(io.substrait.proto.Version.newBuilder()
+                    .setMajorNumber(1)).build();
+            var limits = new org.pangrova.connector.api.metadata.NativeDatasetFileLimits(MIB, MIB, 64 * 1024, 2);
+            var original = original(db, wire.endpoint(), worker,
+                    ignored -> Sha256Digests.sha256().digest(new byte[]{1}), plan, 4 * MIB, null,
+                    Duration.ofMinutes(10), limits,
+                    List.of(new LanceColumn("id", PangrovaType.INTEGER, IntegerType.INSTANCE.getTypeSignature())),
+                    StorageType.S3);
+            var task = TaskRequest.parseFrom(original.task().task());
+            var stage = original.catalog().openOrdinaryFile(original.task());
+            var enrollment = new org.pangrova.coordination.api.membership.WorkerRegistrationIdentity(
+                    worker.id(), worker.identity().getAdmissionDomainId(), worker.identity().getIncarnationId());
+            var registry = new org.pangrova.persistence.coordination.postgresql.membership.JdbcWorkerRegistry(db);
+            try (var ca = new TestTlsAuthority(directory);
+                    var control = new OrdinaryFileCustodyTestTransport(ca, registry, enrollment, original.exchange())) {
+                var callbacks = control.callbacks(task, com.google.protobuf.ByteString.copyFrom(
+                        HexFormat.of().parseHex(original.location().revisionScopeSha256())));
+                var data = transferS3(db, original, stage, callbacks, wire, dataFile,
+                        LanceOrdinaryFileAuthority.Role.DATA);
+                var sidecar = transferS3(db, original, stage, callbacks, wire, transaction,
+                        LanceOrdinaryFileAuthority.Role.TRANSACTION);
+                assertThat(wire.requests().stream().filter(request -> request.method().equals("PUT")).count())
+                        .isEqualTo(2);
+                reopenTerminalPublication(db, original, task, List.of(data), sidecar, rows, control);
+            }
+        });
+    }
+
+    private static ExactReceipt transferS3(DataSource db, Original original,
+            LanceOrdinaryFileAuthority.Session stage, org.pangrova.worker.jni.NativeOrdinaryFileCallbacks callbacks,
+            org.pangrova.testing.testkit.file.S3VersionedMultipartFixture wire, Path file,
+            LanceOrdinaryFileAuthority.Role role) throws Exception {
+        String digest = digest(file);
+        byte[] sha = HexFormat.of().parseHex(digest);
+        var output = new LanceOrdinaryFileAuthority.Output(role, 0, Files.size(file), digest);
+        assertThat(start(callbacks, role, 0, output.bytes(), sha).phase())
+                .isEqualTo(org.pangrova.worker.jni.NativeOrdinaryFileCallbacks.Phase.PUT_ONCE);
+        var slot = stage.retained(output).slot();
+        assertThat(slot.target().provider()).isEqualTo(StorageType.S3);
+        var location = original.location();
+        String relative = slot.target().objectKey().substring(location.baseKey().length() + 1);
+        var credentials = software.amazon.awssdk.auth.credentials.StaticCredentialsProvider.create(
+                software.amazon.awssdk.auth.credentials.AwsBasicCredentials.create("fixture", "fixture"));
+        org.pangrova.common.file.ExactObjectRevision actual;
+        try (var provider = new org.pangrova.filesystem.s3.object.S3ObjectStoreAccessorProvider(
+                     credentials, Set.of(), Set.of(wire.endpoint())); var body = Files.newInputStream(file)) {
+            actual = provider.accessor(location.profile()).putReservedRevision(location, relative, body,
+                    output.bytes(), "application/octet-stream");
+        }
+        byte[] encoded = ObjectRevisionCodec.encode(actual).toByteArray();
+        if (role == LanceOrdinaryFileAuthority.Role.DATA) {
+            callbacks.acknowledgeData(0, output.bytes(), sha, encoded);
+        } else {
+            callbacks.acknowledgeTransaction(output.bytes(), sha, encoded);
+        }
+        String independentlyObserved;
+        try (var provider = new org.pangrova.filesystem.s3.object.S3ObjectStoreAccessorProvider(credentials)) {
+            var verified = org.pangrova.filesystem.api.object.ReservedObjectTransfer.verifyOriginal(
+                    provider.accessor(location.profile()), location, relative,
+                    new org.pangrova.filesystem.api.object.ReservedObjectTransfer.Intent(slot.target(), digest),
+                    actual, () -> {});
+            independentlyObserved = verified.sha256();
+        }
+        var observed = HexFormat.of().parseHex(independentlyObserved);
+        if (role == LanceOrdinaryFileAuthority.Role.DATA) {
+            callbacks.confirmData(0, output.bytes(), sha, encoded, observed);
+        } else {
+            callbacks.confirmTransaction(output.bytes(), sha, encoded, observed);
+        }
+        assertThat(stage.retained(output).state()).isEqualTo(CatalogWriteObjectState.VERIFIED);
+        assertThat(wire.historicalObject(slot.target().objectKey(), actual.versionId())).isPresent();
+        verifyLedger(db, slot);
+        return new ExactReceipt(LanceOrdinaryFileAuthority.Issued.require(original.task()).objectUri(output),
+                actual, independentlyObserved);
+    }
+
     /** Actual SDK empty CREATE metadata: no encoded DATA file or invented row receipt. */
     public static void exerciseEmpty(DataSource db, Path directory) throws Exception {
         Path dataset = directory.resolve("sdk-empty.lance");
@@ -654,12 +749,26 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
             org.pangrova.coordinator.metadata.OrdinaryPublicationStorage finalStorage, Duration ownerLease,
             org.pangrova.connector.api.metadata.NativeDatasetFileLimits limits, List<LanceColumn> columns)
             throws Exception {
+        return original(db, endpoint, worker, schemaFence, plan, nativeMemory, finalStorage, ownerLease, limits,
+                columns, StorageType.OSS);
+    }
+
+    private static Original original(DataSource db, String endpoint, Worker worker,
+            java.util.function.Function<CatalogDescriptor, byte[]> schemaFence,
+            io.substrait.proto.Plan plan, long nativeMemory,
+            org.pangrova.coordinator.metadata.OrdinaryPublicationStorage finalStorage, Duration ownerLease,
+            org.pangrova.connector.api.metadata.NativeDatasetFileLimits limits, List<LanceColumn> columns,
+            StorageType provider) throws Exception {
+        String warehouse = provider == StorageType.S3 ? "s3://bucket/warehouse" : WAREHOUSE;
+        String prefix = "native.storage." + provider.name().toLowerCase(java.util.Locale.ROOT) + ".";
+        var properties = new java.util.HashMap<String, String>(Map.of(
+                "warehouse", warehouse, prefix + "endpoint", endpoint,
+                prefix + "region", provider == StorageType.S3 ? "us-east-1" : "cn-hangzhou",
+                prefix + "path-style-access", "true", prefix + "tls-enabled", "true",
+                prefix + "access-key", "fixture", prefix + "secret-key", "fixture"));
+        if (provider == StorageType.OSS) properties.put(prefix + "sse-type", "AES256");
         var descriptor = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "lance", CatalogState.ACTIVE,
-                Map.of("warehouse", WAREHOUSE, "native.storage.oss.endpoint", endpoint,
-                        "native.storage.oss.region", "cn-hangzhou", "native.storage.oss.path-style-access", "true",
-                        "native.storage.oss.tls-enabled", "true", "native.storage.oss.sse-type", "AES256",
-                        "native.storage.oss.access-key", "fixture", "native.storage.oss.secret-key", "fixture"),
-                "", Set.of("tenant"));
+                properties, "", Set.of("tenant"));
         new PostgresCatalogDeploymentRepository(db).saveCatalogDescriptor(descriptor);
         var deployment = new SourceCatalogDeployment(descriptor.name(), descriptor.incarnationId(), 1);
         String execution = UUID.randomUUID().toString();
@@ -669,7 +778,7 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
                 new JdbcExecutionTransactionFence(), new JdbcCurrentModelAuthority(),
                 new PostgresTableControlWriteAuthority(new MetadataTableControlPolicyProjections()));
         String tableId = UUID.randomUUID().toString();
-        String root = WAREHOUSE + "/" + tableId + ".lance";
+        String root = warehouse + "/" + tableId + ".lance";
         var base = new LanceTableHandle("lake", "tenant", TABLE, tableId, root, columns, Map.of(),
                 schemaFence.apply(descriptor), 0, 1, 0);
         var output = new LanceOutputHandle(base, new NativeWriteAllocation(root, NativeWriteOperation.CREATE, 0,
@@ -759,10 +868,14 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
         var task = task(logical, owner, worker, plan.toByteString(), nativeMemory);
         var original = tracker.originalOrdinaryFile(task);
         issue(db, owner, worker, LanceOrdinaryFileAuthority.Issued.require(original));
+        var provider = org.pangrova.common.file.StorageObjectScope.requireRemoteProvider(root);
+        String region = provider == StorageType.S3 ? "us-east-1" : "cn-hangzhou";
+        var options = provider == StorageType.S3 ? Map.of("path-style-access", "true")
+                : Map.of("path-style-access", "true", "sse-type", "AES256");
         var location = ObjectLocation.forRoot(
                 org.pangrova.connector.api.metadata.AcceptedSourceSnapshot.REVISION_PROFILE,
-                StorageType.OSS, root, endpoint, "cn-hangzhou", Map.of("access-key-id", "fixture",
-                        "secret-access-key", "fixture"), Map.of("path-style-access", "true", "sse-type", "AES256"));
+                provider, root, endpoint, region, Map.of("access-key-id", "fixture",
+                        "secret-access-key", "fixture"), options);
         java.util.function.Function<String, SubmitTaskRequest> tasks = id -> id.equals(task.getAttempt().getTaskId())
                 ? SubmitTaskRequest.from(task) : null;
         java.util.function.Function<SourceCatalogDeployment, LanceOrdinaryFileAuthority> sources = requested -> {

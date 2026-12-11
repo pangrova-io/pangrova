@@ -269,7 +269,12 @@ final class WorkerCatalogRegistry implements AutoCloseable {
             if (!CatalogStorageRoutingContract.requiresNativeExecutionBinding(verified.storageContract(), raw)) {
                 throw new IllegalArgumentException("The installed catalog does not require a Native storage route");
             }
-            CatalogStorageRoutingContract.ordinaryOssWriteOptions(raw);
+            var provider = org.pangrova.common.file.StorageObjectScope.requireRemoteProvider(raw.get("warehouse"));
+            if (provider == org.pangrova.common.enums.StorageType.S3) {
+                CatalogStorageRoutingContract.requireS3Routing(raw);
+            } else {
+                CatalogStorageRoutingContract.ordinaryOssWriteOptions(raw);
+            }
         }
         var selected = resolveDeclaration(verified, tenantId);
         var deployment = selected.declaration().deployment();
@@ -281,7 +286,7 @@ final class WorkerCatalogRegistry implements AutoCloseable {
         entry.shutdown.attach(connector);
         var declaration = selected.declaration();
         if (ordinaryFileOutput) {
-            return new CatalogRuntime(connector, null, dataset -> NativeStorageScopeResolver.ordinaryOssWrite(
+            return new CatalogRuntime(connector, null, dataset -> NativeStorageScopeResolver.ordinaryWrite(
                     binding, tenantId, dataset, declaration.properties(), resolved));
         }
         boolean nativeStorage = CatalogStorageRoutingContract.requiresNativeExecutionBinding(

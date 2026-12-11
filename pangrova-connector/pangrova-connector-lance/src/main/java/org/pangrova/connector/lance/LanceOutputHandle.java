@@ -38,7 +38,8 @@ public record LanceOutputHandle(LanceTableHandle table, NativeWriteAllocation al
     public LanceOutputHandle {
         if (ordinaryLimits != null && (ordinaryLimits.maximumFileBytes() > 64L * 1024 * 1024
                 || ordinaryLimits.maximumTransactionBytes() > 1024 * 1024
-                || originalInput != null || !table.datasetUri().startsWith("oss://")
+                || originalInput != null
+                    || StorageObjectScope.remoteProvider(table.datasetUri()).isEmpty()
                 || !"INSERT".equals(mode) || LanceManagedBlobDeclaration.declared(table.properties())
                 || (allocation.operation() != NativeWriteOperation.CREATE
                         && allocation.operation() != NativeWriteOperation.APPEND))) {
@@ -60,10 +61,12 @@ public record LanceOutputHandle(LanceTableHandle table, NativeWriteAllocation al
             throw new IllegalArgumentException("Dataset allocation accepted base differs");
         }
         if (ordinaryBaseManifestRevision != null) {
-            if (acceptedBase == null || originalInput != null || !table.datasetUri().startsWith("oss://")
+            if (acceptedBase == null || originalInput != null
+                    || StorageObjectScope.remoteProvider(table.datasetUri()).isEmpty()
                     || allocation.operation() != NativeWriteOperation.APPEND
                     || LanceManagedBlobDeclaration.declared(table.properties())
-                    || ordinaryBaseManifestRevision.provider() != StorageType.OSS
+                    || ordinaryBaseManifestRevision.provider()
+                            != StorageObjectScope.requireRemoteProvider(table.datasetUri())
                     || !ordinaryBaseManifestRevision.scopeSha256().equals(acceptedBase.exactRevisionScopeSha256())
                     || ordinaryBaseManifestRevision.sizeBytes() != acceptedBase.manifestSize()
                     || !("/" + ordinaryBaseManifestRevision.objectKey()).equals(java.net.URI.create(
@@ -86,17 +89,20 @@ public record LanceOutputHandle(LanceTableHandle table, NativeWriteAllocation al
         return Optional.ofNullable(originalInput);
     }
 
-    /** The private ordinary OSS cohort allocates bounded V2.0 files, not a Blob or maintenance output. */
+    /** Only the original qualified ordinary cohort allocates bounded V2.0 files, never a Blob output. */
     @Override public Optional<NativeDatasetFileLimits> nativeDatasetFileLimits() {
+        var provider = StorageObjectScope.remoteProvider(table.datasetUri());
         if (originalInput != null || LanceManagedBlobDeclaration.declared(table.properties())
-                || !table.datasetUri().startsWith("oss://")
+                || provider.isEmpty()
+                || (provider.orElseThrow() == StorageType.S3 && ordinaryLimits == null)
                 || (allocation.operation() != NativeWriteOperation.CREATE
                         && allocation.operation() != NativeWriteOperation.APPEND)
                 || !"INSERT".equals(mode)
                 || (allocation.operation() == NativeWriteOperation.APPEND && ordinaryBaseManifestRevision == null)) {
             return Optional.empty();
         }
-        StorageObjectScope.canonical("oss", table.datasetUri());
+        StorageObjectScope.canonical(provider.orElseThrow().name().toLowerCase(java.util.Locale.ROOT),
+                table.datasetUri());
         return Optional.of(ordinaryLimits == null
                 ? new NativeDatasetFileLimits(64L * 1024 * 1024, 1024 * 1024, 4L * 1024 * 1024)
                 : ordinaryLimits);

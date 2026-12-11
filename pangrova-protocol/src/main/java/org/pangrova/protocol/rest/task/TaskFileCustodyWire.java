@@ -51,7 +51,8 @@ public final class TaskFileCustodyWire {
             }
             default -> throw new IllegalArgumentException("Missing original file role");
         }
-        if (target.provider() != org.pangrova.common.enums.StorageType.OSS || target.sizeBytes() <= 0
+        if (target.provider() != org.pangrova.common.file.StorageObjectScope.requireRemoteProvider(uri)
+                || target.sizeBytes() <= 0
                 || target.sizeBytes() > maximum
                 || !java.net.URI.create(uri).getRawPath().equals("/" + target.objectKey())) {
             throw new IllegalArgumentException("Closed file does not match the original target");

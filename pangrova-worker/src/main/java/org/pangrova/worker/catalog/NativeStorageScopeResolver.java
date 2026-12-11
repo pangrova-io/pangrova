@@ -69,6 +69,20 @@ final class NativeStorageScopeResolver {
                 .setWarehouseUri(warehouse).setOss(oss).build();
     }
 
+    /** Resolve only the explicitly issued original ordinary output through the installed provider. */
+    static ObjectStoreExecutionBinding ordinaryWrite(CatalogExecutionBinding catalog, String tenant,
+            String datasetUri, Map<String, String> raw, Map<String, String> resolved) {
+        var provider = org.pangrova.common.file.StorageObjectScope.requireRemoteProvider(datasetUri);
+        if (provider == org.pangrova.common.enums.StorageType.S3) {
+            CatalogStorageRoutingContract.requireS3Routing(raw);
+            CatalogStorageRoutingContract.validateResolved(catalog.getConnectorProvider(), raw, resolved);
+            var storage = create(catalog, tenant, resolved);
+            requireLocation(storage, datasetUri);
+            return storage;
+        }
+        return ordinaryOssWrite(catalog, tenant, datasetUri, raw, resolved);
+    }
+
     /** Only an authenticated original CREATE may project this scoped lease from its sealed catalog revision. */
     static ObjectStoreExecutionBinding ordinaryOssWrite(CatalogExecutionBinding catalog, String tenant,
             String datasetUri, Map<String, String> raw, Map<String, String> resolved) {

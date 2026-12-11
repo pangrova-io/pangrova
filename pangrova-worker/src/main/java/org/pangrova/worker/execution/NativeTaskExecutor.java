@@ -168,12 +168,13 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
                 }
                 var storage = local.getWorkerLocalStorageBindingsList().stream()
                         .filter(candidate -> candidate.getCatalog().equals(lance.getCatalog())
-                                && candidate.hasOrdinaryOssWritePolicy())
+                                && (candidate.hasS3() || candidate.hasOrdinaryOssWritePolicy()))
                         .reduce((first, second) -> {
                             throw new IllegalStateException("Ambiguous original ordinary file storage policy");
                         }).orElseThrow(() -> new IllegalStateException("Original ordinary file lease is unavailable"));
                 var callbacks = new org.pangrova.worker.jni.NativeOrdinaryFileCallbacks(
-                        admission, storage.getOrdinaryOssWritePolicy().getScopeSha256(), ordinaryFileReporter);
+                        admission, org.pangrova.worker.catalog.WorkerStorageRevisionScope.ordinaryScope(
+                                lance.getDatasetUri(), storage), ordinaryFileReporter);
                 owner.enteredNative = true;
                 owner.handle = NativeRuntime.nativeCreateTaskExecutorWithOrdinaryFileControl(
                         localBytes, trace.getTraceId(), trace.getSpanId(), callbacks);

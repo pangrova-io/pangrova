@@ -1,6 +1,6 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
-import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.connector.api.enums.SourceObjectPurpose;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.PreparedSourcePublication;
@@ -81,7 +81,7 @@ final class JdbcLanceOrdinaryFinalSlots implements LanceOrdinaryFinalObjects.Ses
     }
 
     static void requireSealed(Connection c, AcceptedSourceSnapshot reference) throws SQLException {
-        if (!reference.datasetUri().startsWith("oss://") || reference.version() <= 0
+        if (StorageObjectScope.remoteProvider(reference.datasetUri()).isEmpty() || reference.version() <= 0
                 || reference.exactRevisionScopeSha256().isEmpty()) {
             throw new IllegalArgumentException("Not an original ordinary snapshot");
         }
@@ -95,7 +95,8 @@ final class JdbcLanceOrdinaryFinalSlots implements LanceOrdinaryFinalObjects.Ses
                 JOIN write_commit_reserved_objects m ON m.fingerprint=p.fingerprint
                     AND m.uri=p.dataset_uri||'/'||p.manifest_relative_path
                     AND m.bytes=p.manifest_size AND m.sha256=p.manifest_sha256 AND m.state='VERIFIED'
-                    AND m.provider='OSS' AND m.storage_scope=p.exact_revision_scope_sha256
+                    AND m.provider=upper(split_part(p.dataset_uri,'://',1))
+                    AND m.storage_scope=p.exact_revision_scope_sha256
                 JOIN managed_source_exact_closure_receipts r ON r.fingerprint=s.fingerprint
                     AND r.relative_path=s.manifest_relative_path AND r.provider=m.provider
                     AND r.scope_sha256=m.storage_scope AND r.object_key=m.object_key
@@ -103,7 +104,8 @@ final class JdbcLanceOrdinaryFinalSlots implements LanceOrdinaryFinalObjects.Ses
                     AND r.content_sha256=encode(m.sha256,'hex')
                 JOIN write_commit_reserved_objects t ON t.fingerprint=p.fingerprint
                     AND t.uri=p.dataset_uri||'/'||ordinary_final_transaction_relative(p.fingerprint)
-                    AND t.state='VERIFIED' AND t.provider='OSS' AND t.storage_scope=p.exact_revision_scope_sha256
+                    AND t.state='VERIFIED' AND t.provider=upper(split_part(p.dataset_uri,'://',1))
+                    AND t.storage_scope=p.exact_revision_scope_sha256
                 JOIN managed_source_objects x ON x.fingerprint=p.fingerprint
                     AND x.relative_path=ordinary_final_transaction_relative(p.fingerprint)
                     AND x.purpose='SOURCE' AND x.size_bytes=t.bytes
@@ -317,7 +319,9 @@ final class JdbcLanceOrdinaryFinalSlots implements LanceOrdinaryFinalObjects.Ses
 
     private static Slot slot(LanceOrdinaryPublicationInvocation original, UUID id, Output output) {
         var scope = original.publication().reservation().exactRevisionScopeSha256();
-        return new Slot(id, output, new ExactObjectRevision.Target(StorageType.OSS, scope,
+        var provider = StorageObjectScope.requireRemoteProvider(
+                original.publication().reservation().base().datasetUri());
+        return new Slot(id, output, new ExactObjectRevision.Target(provider, scope,
                 URI.create(original.publication().reservation().base().datasetUri() + "/" + output.relativePath())
                         .getRawPath().substring(1), output.bytes()));
     }
@@ -354,7 +358,8 @@ final class JdbcLanceOrdinaryFinalSlots implements LanceOrdinaryFinalObjects.Ses
                 || deployment.revision() != row.getLong("catalog_revision")
                 || !base.key().table().schema().equals(row.getString("schema_name"))
                 || !base.key().table().table().equals(row.getString("table_name"))
-                || !root.equals(row.getString("table_root")) || !"OSS".equals(row.getString("provider"))
+                || !root.equals(row.getString("table_root"))
+                || !StorageObjectScope.requireRemoteProvider(root).name().equals(row.getString("provider"))
                 || !reservation.exactRevisionScopeSha256().equals(row.getString("storage_scope"))
                 || row.getString("ordinary_slot_role") != null) {
             throw new IllegalStateException("Final metadata slot differs from its original publication owner");
@@ -393,7 +398,7 @@ final class JdbcLanceOrdinaryFinalSlots implements LanceOrdinaryFinalObjects.Ses
                 (reservation,fingerprint,execution_id,tenant_id,catalog_name,catalog_incarnation,catalog_revision,
                  schema_name,table_name,control_table_id,format_table_uuid,base_snapshot,provider,storage_scope,
                  table_root,uri,object_key,bytes,sha256)
-                VALUES(?,?,?,?,?,?,?,?,?,?,NULL,NULL,'OSS',?,?,?,?,?,?)
+                VALUES(?,?,?,?,?,?,?,?,?,?,NULL,NULL,?,?,?,?,?,?,?)
                 """)) {
             int i = 1;
             insert.setObject(i++, slot.id());
@@ -406,6 +411,7 @@ final class JdbcLanceOrdinaryFinalSlots implements LanceOrdinaryFinalObjects.Ses
             insert.setString(i++, base.key().table().schema());
             insert.setString(i++, base.key().table().table());
             insert.setObject(i++, table);
+            insert.setString(i++, slot.target().provider().name());
             insert.setString(i++, reservation.exactRevisionScopeSha256());
             insert.setString(i++, base.datasetUri());
             insert.setString(i++, uri(slot.output()));

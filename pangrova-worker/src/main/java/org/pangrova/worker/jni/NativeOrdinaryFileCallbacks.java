@@ -4,6 +4,7 @@ import com.google.protobuf.ByteString;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.protocol.http.TaskFileCustodyReply;
 import org.pangrova.protocol.http.TaskFileCustodyRequest;
 import org.pangrova.protocol.rest.task.TaskFileCustodyWire;
@@ -31,6 +32,7 @@ public final class NativeOrdinaryFileCallbacks {
     private final java.util.List<String> dataKeys;
     private final String transactionPrefix;
     private final String scope;
+    private final StorageType provider;
     private final RemoteTaskStatusReporter reporter;
 
     /** Retain only the supplied original task, qualified scope and existing reporter. */
@@ -41,6 +43,13 @@ public final class NativeOrdinaryFileCallbacks {
         if (localScope.size() != SHA256_BYTES || (bound.hasBaseManifest()
                 && !localScope.equals(bound.getBaseManifest().getRevision().getScopeSha256()))) {
             throw new IllegalArgumentException("Expected the original ordinary file and qualified exact route");
+        }
+        provider = StorageObjectScope.requireRemoteProvider(
+                original.getExecutionOptions().getWrite().getOutputBinding().getLance().getDatasetUri());
+        for (String location : LanceOrdinaryFilePlan.locations(bound)) {
+            if (StorageObjectScope.requireRemoteProvider(location) != provider) {
+                throw new IllegalArgumentException("Original data roster differs from its installed provider");
+            }
         }
         dataKeys = LanceOrdinaryFilePlan.locations(bound).stream()
                 .map(uri -> URI.create(uri).getRawPath().substring(1)).toList();
@@ -141,7 +150,7 @@ public final class NativeOrdinaryFileCallbacks {
             default -> throw new IllegalArgumentException("Missing ordinary file role");
         };
         return new TaskFileCustodyWire(original, role, ordinal,
-                new ExactObjectRevision.Target(StorageType.OSS, scope, key, size), closed);
+                new ExactObjectRevision.Target(provider, scope, key, size), closed);
     }
 
     private static ExactObjectRevision decode(byte[] encoded) {

@@ -1,7 +1,7 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
 import org.pangrova.common.crypto.Sha256Digests;
-import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
@@ -182,7 +182,8 @@ final class JdbcLanceOrdinaryWinners {
         var catalog = winner.deployment();
         var key = reservation.base().key();
         String scope = reservation.exactRevisionScopeSha256();
-        if (!"VERIFIED".equals(row.getString("state")) || !"OSS".equals(row.getString("provider"))
+        var provider = StorageObjectScope.requireRemoteProvider(reservation.base().datasetUri());
+        if (!"VERIFIED".equals(row.getString("state")) || !provider.name().equals(row.getString("provider"))
                 || !reservation.executionId().equals(row.getString("execution_id"))
                 || !key.tenant().equals(row.getString("tenant_id"))
                 || !catalog.catalog().equals(row.getString("catalog_name"))
@@ -194,7 +195,7 @@ final class JdbcLanceOrdinaryWinners {
                 || !scope.equals(row.getString("storage_scope"))) {
             throw new IllegalStateException("Ordinary terminal file differs from its original verified scope");
         }
-        return new ExactReceipt(row.getString("uri"), new ExactObjectRevision(StorageType.OSS, scope,
+        return new ExactReceipt(row.getString("uri"), new ExactObjectRevision(provider, scope,
                 row.getString("object_key"), row.getString("object_version"), row.getLong("bytes")),
                 HexFormat.of().formatHex(row.getBytes("sha256")));
     }

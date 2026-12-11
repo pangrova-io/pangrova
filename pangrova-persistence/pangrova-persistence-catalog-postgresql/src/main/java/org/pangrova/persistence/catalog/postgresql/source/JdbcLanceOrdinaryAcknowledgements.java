@@ -127,7 +127,7 @@ public final class JdbcLanceOrdinaryAcknowledgements {
                 || !output.sha256().equals(HexFormat.of().formatHex(row.getBytes("sha256")))) {
             throw new IllegalStateException("Original acknowledgement differs from its immutable physical owner");
         }
-        if (!"OSS".equals(row.getString("provider"))
+        if (!revision.provider().name().equals(row.getString("provider"))
                 || !revision.scopeSha256().equals(row.getString("worker_write_scope_sha256"))
                 || !revision.scopeSha256().equals(row.getString("storage_scope"))
                 || !revision.objectKey().equals(row.getString("object_key"))

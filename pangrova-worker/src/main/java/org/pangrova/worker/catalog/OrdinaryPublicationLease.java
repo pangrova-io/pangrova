@@ -41,9 +41,10 @@ final class OrdinaryPublicationLease {
             requireOutput(call, source, handle);
             var storage = runtime.ordinaryFile().apply(source.datasetUri());
             OrdinaryFileTaskLease.requireBaseStorage(output, storage);
-            if (!storage.getOrdinaryOssWritePolicy().getScopeSha256()
+            if (!WorkerStorageRevisionScope.ordinaryScope(source.datasetUri(), storage)
                     .equals(call.getReservation().getExactRevisionScopeSha256())) {
-                throw new IllegalArgumentException("Installed OSS policy differs from the issued publication");
+                throw new IllegalArgumentException(
+                        "Installed ordinary provider policy differs from the issued publication");
             }
             // Both destinations were reserved by the publication owner, not by a winning write attempt.
             NativeStorageScopeResolver.requireLocation(storage,
@@ -174,7 +175,7 @@ final class OrdinaryPublicationLease {
                 || !output.hasOrdinaryFile() || !output.getOrdinaryFile()
                         .equals(OrdinaryFileTaskLease.template(handle))
                 || !output.getTransactionStagingPrefix().equals(output.getAllocationStagingPrefix())) {
-            throw new IllegalArgumentException("Publication has no logical original OSS write allocation");
+            throw new IllegalArgumentException("Publication has no logical original ordinary write allocation");
         }
         NativeOutputAllocationValidation.validateLanceAllocation(output, handle);
     }
