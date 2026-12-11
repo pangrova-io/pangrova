@@ -6,6 +6,8 @@ import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority.Issued;
 import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority.Output;
 import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority.Session;
 import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority;
+import org.pangrova.protocol.catalog.LanceOrdinaryAcknowledgement;
+import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.protocol.catalog.LanceOrdinaryFinalObjects;
 import org.pangrova.protocol.http.OrdinaryPublicationCandidateSubmission;
 import org.pangrova.protocol.v2.PrepareDistributedWriteRequest;
@@ -40,6 +42,7 @@ public final class OrdinaryFileCustodyExchange {
     private final NativeWriteCommitTracker writes;
     private final Function<SourceCatalogDeployment, LanceOrdinaryFileAuthority> authorities;
     private final Completion completion;
+    private final Function<LanceOrdinaryAcknowledgement, ExactObjectRevision> acknowledgementRetention;
 
     @FunctionalInterface
     public interface Completion {
@@ -58,15 +61,31 @@ public final class OrdinaryFileCustodyExchange {
     /** The existing Coordinator installs its real final storage owner. */
     public OrdinaryFileCustodyExchange(Function<String, SubmitTaskRequest> tasks, NativeWriteCommitTracker writes,
             Function<SourceCatalogDeployment, LanceOrdinaryFileAuthority> authorities, Completion completion) {
+        this(tasks, writes, authorities, completion, null);
+    }
+
+    /** The original receipt-only owner remains available after the original write execution lease. */
+    public OrdinaryFileCustodyExchange(Function<String, SubmitTaskRequest> tasks, NativeWriteCommitTracker writes,
+            Function<SourceCatalogDeployment, LanceOrdinaryFileAuthority> authorities, Completion completion,
+            Function<LanceOrdinaryAcknowledgement, ExactObjectRevision> acknowledgementRetention) {
         this.tasks = Objects.requireNonNull(tasks);
         this.writes = Objects.requireNonNull(writes);
         this.authorities = Objects.requireNonNull(authorities);
         this.completion = Objects.requireNonNull(completion);
+        this.acknowledgementRetention = acknowledgementRetention;
     }
 
     /** Resolve the retained original task and transact its one existing slot for this authenticated Worker. */
     public TaskFileCustodyReply apply(WorkerExecutionIdentity authenticatedWorker, TaskFileCustodyRequest request) {
         Objects.requireNonNull(authenticatedWorker);
+        if (acknowledgementRetention != null
+                && request.getOperationCase() == TaskFileCustodyRequest.OperationCase.ACKNOWLEDGE) {
+            var observed = acknowledgementRetention.apply(LanceOrdinaryAcknowledgement.from(authenticatedWorker,
+                    request));
+            return TaskFileCustodyReply.newBuilder().setRequestSha256(
+                    ProtocolChecksums.sha256(request.toByteArray()).getDigest())
+                    .setAcknowledged(ObjectRevisionCodec.encode(observed)).build();
+        }
         var retained = tasks.apply(request.getTaskId());
         if (retained == null) throw new IllegalStateException("No retained original task");
         var original = writes.originalOrdinaryFile(retained.taskRequest());

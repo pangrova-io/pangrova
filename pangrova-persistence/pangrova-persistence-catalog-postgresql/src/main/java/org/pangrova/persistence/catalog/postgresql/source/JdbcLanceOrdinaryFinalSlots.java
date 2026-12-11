@@ -36,16 +36,19 @@ final class JdbcLanceOrdinaryFinalSlots implements LanceOrdinaryFinalObjects.Ses
     private final SourceCatalogDeployment deployment;
     private final UUID table;
     private final JdbcLanceOrdinaryFileSlots.Transactions transactions;
+    private final JdbcLanceOrdinaryFileSlots.Transactions acknowledgements;
 
     JdbcLanceOrdinaryFinalSlots(LanceOrdinaryPublicationInvocation original,
             LanceOrdinaryFinalObjects.Candidate candidate, SourceCatalogDeployment deployment, UUID table,
-            JdbcLanceOrdinaryFileSlots.Transactions transactions) {
+            JdbcLanceOrdinaryFileSlots.Transactions transactions,
+            JdbcLanceOrdinaryFileSlots.Transactions acknowledgements) {
         this.original = original;
         this.candidate = candidate;
         this.outputs = candidate.outputs(original.publication());
         this.deployment = deployment;
         this.table = table;
         this.transactions = transactions;
+        this.acknowledgements = acknowledgements;
     }
 
     static UUID requireTable(Connection c, SourceCatalogDeployment deployment, LanceOrdinaryPublication publication)
@@ -188,7 +191,7 @@ final class JdbcLanceOrdinaryFinalSlots implements LanceOrdinaryFinalObjects.Ses
     @Override
     public void acknowledge(Slot slot, ExactObjectRevision revision) {
         requireRevision(slot, revision);
-        transactions.run(c -> {
+        acknowledgements.run(c -> {
             var current = requireSlot(c, slot);
             if (current.state() == CatalogWriteObjectState.STARTED) {
                 advance(c, slot, CatalogWriteObjectState.ACKNOWLEDGED, revision.versionId());
@@ -268,7 +271,7 @@ final class JdbcLanceOrdinaryFinalSlots implements LanceOrdinaryFinalObjects.Ses
             // These are the actual joined SDK candidate bytes received before final provider transfer.
             // The two final provider receipts remain independent, durable original V192 evidence.
             var joined = candidate.joinedSha256();
-            JdbcSourcePreparationInvocations.acknowledge(connection, reservation, original.issuance(), joined);
+            JdbcSourcePreparationInvocations.requireJoinedResponse(connection, original.issuance(), joined);
             JdbcSourceExactClosures.admitOriginalOrdinary(connection, original, prepared, manifest,
                     closure.objectCount(scope), closure.digest(scope), selected.iterator(), data.iterator(), joined);
             return prepared;

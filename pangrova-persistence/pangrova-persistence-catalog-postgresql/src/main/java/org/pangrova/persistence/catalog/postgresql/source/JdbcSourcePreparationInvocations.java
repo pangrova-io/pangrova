@@ -55,6 +55,14 @@ final class JdbcSourcePreparationInvocations {
             SourcePublicationReservation reservation, ExecutionAnchor owner, String invocationId,
             String endpoint, byte[] requestSha256)
             throws SQLException {
+        return requireOrdinaryCandidate(connection, reservation, owner, invocationId, endpoint, requestSha256, null);
+    }
+
+    /** A repeated actual joined response must retain the very same original digest. */
+    static SourcePrepareInvocation requireOrdinaryCandidate(Connection connection,
+            SourcePublicationReservation reservation, ExecutionAnchor owner, String invocationId,
+            String endpoint, byte[] requestSha256, byte[] joinedCandidateSha256)
+            throws SQLException {
         var invocation = new SourcePrepareInvocation(reservation.executionId(), reservation.fingerprint(),
                 invocationId, 0, "", endpoint, requestSha256);
         try (var read = connection.prepareStatement("""
@@ -62,7 +70,7 @@ final class JdbcSourcePreparationInvocations {
                 """)) {
             read.setString(1, invocationId);
             try (var row = read.executeQuery()) {
-                if (!row.next() || !"ISSUED".equals(row.getString("state")) || !sameIssuance(invocation, row)
+                if (!row.next() || !ordinaryCandidateState(row, joinedCandidateSha256) || !sameIssuance(invocation, row)
                         || !owner.ownerId().equals(row.getString("issued_owner_id"))
                         || !owner.ownerIncarnation().equals(row.getString("issued_owner_incarnation"))
                         || owner.fencingToken() != row.getLong("issued_owner_token")) {
@@ -71,6 +79,12 @@ final class JdbcSourcePreparationInvocations {
                 return invocation;
             }
         }
+    }
+
+    private static boolean ordinaryCandidateState(ResultSet row, byte[] candidate) throws SQLException {
+        return "ISSUED".equals(row.getString("state"))
+                || (candidate != null && "DRAINED".equals(row.getString("state"))
+                    && MessageDigest.isEqual(candidate, row.getBytes("response_sha256")));
     }
 
     static void acknowledge(Connection connection, SourcePublicationReservation reservation,

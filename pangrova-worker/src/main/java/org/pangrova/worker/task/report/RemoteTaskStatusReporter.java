@@ -403,17 +403,31 @@ public class RemoteTaskStatusReporter implements TaskStatusReporter, AutoCloseab
      */
     public TaskFileCustodyReply exchangeFile(TaskFileCustodyWire file, TaskFileCustodyRequest request,
             long deadlineEpochMs) {
+        long remaining = Math.min(deadlineEpochMs - System.currentTimeMillis(),
+                TerminalReportDeliveryPolicy.REQUEST_TIMEOUT.toMillis());
+        if (remaining <= 0) throw new IllegalStateException("Original file custody deadline expired");
+        return sendFileReceipt(file, request, remaining, false);
+    }
+
+    /** One bounded original provider ACK delivery, not a renewed task/START/readback deadline. */
+    public TaskFileCustodyReply retainFileAcknowledgement(TaskFileCustodyWire file, TaskFileCustodyRequest request) {
+        if (!request.hasAcknowledge() || fileTransport == null) {
+            throw new IllegalArgumentException("Expected original acknowledgement on its installed task transport");
+        }
+        return sendFileReceipt(file, request, TerminalReportDeliveryPolicy.REQUEST_TIMEOUT.toMillis(), true);
+    }
+
+    private TaskFileCustodyReply sendFileReceipt(TaskFileCustodyWire file, TaskFileCustodyRequest request,
+            long remaining, boolean retainedAcknowledgement) {
         var fileClient = fileTransport;
         String origin = fileClient != null ? fileClient.origin() : baseUrl;
         var transportClient = fileClient != null ? fileClient.client().httpClient() : httpClient;
-        if (progressClosed || internalAuthSecret == null || !"https".equals(URI.create(origin).getScheme())
+        if (progressClosed || (retainedAcknowledgement && fileClient == null)
+                || internalAuthSecret == null || !"https".equals(URI.create(origin).getScheme())
                 || transportClient.followRedirects() != HttpClient.Redirect.NEVER
                 || request.getSerializedSize() > TaskFileCustodyWire.MAX_BODY_BYTES) {
             throw new IllegalStateException("No qualified bounded task receipt transport");
         }
-        long remaining = Math.min(deadlineEpochMs - System.currentTimeMillis(),
-                TerminalReportDeliveryPolicy.REQUEST_TIMEOUT.toMillis());
-        if (remaining <= 0) throw new IllegalStateException("Original file custody deadline expired");
         var builder = postRequest(origin + "/v1/task/file-custody",
                 HttpRequest.BodyPublishers.ofByteArray(request.toByteArray())).timeout(Duration.ofMillis(remaining));
         injectTraceContext(builder);

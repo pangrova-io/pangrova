@@ -681,7 +681,8 @@ public final class CoordinatorBootstrap {
                             owner.deployment().catalog(), source.key().tenant());
                     new org.pangrova.coordinator.metadata.OrdinaryPublicationStorage(secretResolver)
                             .transfer(catalog, owner, candidate);
-                });
+                }, new org.pangrova.persistence.catalog.postgresql.source.JdbcLanceOrdinaryAcknowledgements(
+                        metadataDataSource)::retain);
     }
 
     DataSource metadataDataSource() { return metadataDataSource; }

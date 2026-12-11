@@ -179,7 +179,8 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
         }
     }
 
-    record Original(CatalogDescriptor descriptor, LanceOutputHandle output, JdbcManagedSourceCatalog catalog, LanceOrdinaryFileAuthority.Original task,
+    record Original(CatalogDescriptor descriptor, LanceOutputHandle output, JdbcManagedSourceCatalog catalog,
+            LanceOrdinaryFileAuthority.Original task,
             ObjectLocation location, OrdinaryFileCustodyExchange exchange, Worker worker) {}
 
     /** Reuse one actual closed SDK encoding on an isolated real provider fixture. */
@@ -467,7 +468,8 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
 
     private static Original original(DataSource db, String endpoint) throws Exception {
         var worker = new Worker(UUID.randomUUID().toString(), WorkerExecutionIdentity.newBuilder()
-                .setAdmissionDomainId(UUID.randomUUID().toString()).setIncarnationId(UUID.randomUUID().toString()).build());
+                .setAdmissionDomainId(UUID.randomUUID().toString())
+                .setIncarnationId(UUID.randomUUID().toString()).build());
         var fixturePlan = io.substrait.proto.Plan.newBuilder().setVersion(io.substrait.proto.Version.newBuilder()
                 .setMajorNumber(1)).build();
         return original(db, endpoint, worker, ignored -> Sha256Digests.sha256().digest(new byte[] {1}),
@@ -477,7 +479,16 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
     /** The issued task seals the real target process, physical schema and input plan before any write. */
     static Original original(DataSource db, String endpoint, Worker worker,
             java.util.function.Function<CatalogDescriptor, byte[]> schemaFence,
-            io.substrait.proto.Plan plan, long nativeMemory, org.pangrova.coordinator.metadata.OrdinaryPublicationStorage finalStorage) throws Exception {
+            io.substrait.proto.Plan plan, long nativeMemory,
+            org.pangrova.coordinator.metadata.OrdinaryPublicationStorage finalStorage) throws Exception {
+        return original(db, endpoint, worker, schemaFence, plan, nativeMemory, finalStorage, Duration.ofMinutes(10));
+    }
+
+    static Original original(DataSource db, String endpoint, Worker worker,
+            java.util.function.Function<CatalogDescriptor, byte[]> schemaFence,
+            io.substrait.proto.Plan plan, long nativeMemory,
+            org.pangrova.coordinator.metadata.OrdinaryPublicationStorage finalStorage, Duration ownerLease)
+            throws Exception {
         var descriptor = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "lance", CatalogState.ACTIVE,
                 Map.of("warehouse", WAREHOUSE, "native.storage.oss.endpoint", endpoint,
                         "native.storage.oss.region", "cn-hangzhou", "native.storage.oss.path-style-access", "true",
@@ -488,7 +499,7 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
         var deployment = new SourceCatalogDeployment(descriptor.name(), descriptor.incarnationId(), 1);
         String execution = UUID.randomUUID().toString();
         var owner = new JdbcExecutionAnchorStore(db).tryAcquire(execution, "coordinator", "instance",
-                Duration.ofMinutes(10)).orElseThrow();
+                ownerLease).orElseThrow();
         var catalog = new JdbcManagedSourceCatalog(db, deployment, ignored -> owner,
                 new JdbcExecutionTransactionFence(), new JdbcCurrentModelAuthority(),
                 new PostgresTableControlWriteAuthority(new MetadataTableControlPolicyProjections()));
@@ -522,7 +533,8 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
         var task = task(logical, owner, worker, plan.toByteString(), nativeMemory);
         var original = tracker.originalOrdinaryFile(task);
         issue(db, owner, worker, LanceOrdinaryFileAuthority.Issued.require(original));
-        var location = ObjectLocation.forRoot(org.pangrova.connector.api.metadata.AcceptedSourceSnapshot.REVISION_PROFILE,
+        var location = ObjectLocation.forRoot(
+                org.pangrova.connector.api.metadata.AcceptedSourceSnapshot.REVISION_PROFILE,
                 StorageType.OSS, root, endpoint, "cn-hangzhou", Map.of("access-key-id", "fixture",
                         "secret-access-key", "fixture"), Map.of("path-style-access", "true", "sse-type", "AES256"));
         java.util.function.Function<String, SubmitTaskRequest> tasks = id -> id.equals(task.getAttempt().getTaskId())
@@ -531,9 +543,10 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
             if (!deployment.equals(requested)) throw new IllegalArgumentException("Different deployment");
             return catalog;
         };
-        var exchange = finalStorage == null ? new OrdinaryFileCustodyExchange(tasks, tracker, sources)
-                : new OrdinaryFileCustodyExchange(tasks, tracker, sources,
-                        (attempt, candidate) -> finalStorage.transfer(descriptor, attempt, candidate));
+        var exchange = new OrdinaryFileCustodyExchange(tasks, tracker, sources, (attempt, candidate) -> {
+            if (finalStorage == null) throw new IllegalStateException("No original final fixture owner");
+            finalStorage.transfer(descriptor, attempt, candidate);
+        }, new org.pangrova.persistence.catalog.postgresql.source.JdbcLanceOrdinaryAcknowledgements(db)::retain);
         return new Original(descriptor, output, catalog, original, location, exchange, worker);
     }
 
@@ -543,7 +556,9 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
                 throw new UnsupportedOperationException("Only actual output handle codec is used");
             }
             @Override public ConnectorSplitManager getSplitManager() { throw new UnsupportedOperationException(); }
-            @Override public ConnectorPageSourceProvider getPageSourceProvider() { throw new UnsupportedOperationException(); }
+            @Override public ConnectorPageSourceProvider getPageSourceProvider() {
+                throw new UnsupportedOperationException();
+            }
             @Override public ConnectorOutputHandleCodec getOutputHandleCodec() { return new LanceOutputHandleCodec(); }
         };
     }
@@ -578,7 +593,8 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
             c.setAutoCommit(false);
             try (var insert = c.prepareStatement("""
                     INSERT INTO table_control_registry(table_id,catalog_name,schema_name,table_name,format,
-                        format_table_uuid,format_location,ownership_mode,state,provenance,catalog_incarnation_id,catalog_revision)
+                        format_table_uuid,format_location,ownership_mode,state,provenance,
+                        catalog_incarnation_id,catalog_revision)
                     VALUES(?,'lake','db','docs','LANCE',?,?,'MANAGED','ACTIVE','CREATED',?,1)
                     """)) {
                 insert.setObject(1, control);

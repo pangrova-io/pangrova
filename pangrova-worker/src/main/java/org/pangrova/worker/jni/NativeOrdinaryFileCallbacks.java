@@ -85,7 +85,7 @@ public final class NativeOrdinaryFileCallbacks {
     private void acknowledge(TaskFileCustodyRequest.Role role, long size, byte[] sha256, byte[] revision) {
         var file = file(role, size, sha256);
         var request = file.acknowledge(decode(revision));
-        requireOutcome(reporter.exchangeFile(file, request, original.getDeadlineEpochMs()),
+        requireOutcome(reporter.retainFileAcknowledgement(file, request),
                 TaskFileCustodyReply.OutcomeCase.ACKNOWLEDGED);
     }
 
