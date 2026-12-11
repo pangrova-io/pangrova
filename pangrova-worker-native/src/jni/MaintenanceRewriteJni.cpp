@@ -7,11 +7,11 @@
 #include <vector>
 
 #include "jni/JniEntryPoints.h"
-#include "lance/LanceOrdinaryRewriteOwner.h"
+#include "engine/resource/OrdinaryMaintenanceRewrite.h"
 
 namespace pangrova::jni {
 namespace {
-using Owner = lance::LanceOrdinaryRewriteOwner;
+using Owner = resource::OrdinaryMaintenanceRewrite;
 
 void require(bool valid) {
   if (!valid) throw std::invalid_argument("Invalid original Native ordinary maintenance request");
@@ -43,10 +43,9 @@ Java_org_pangrova_worker_maintenance_WorkerLanceRewriteResources_nativeOpen0(
   using namespace pangrova::jni;
   try {
     constexpr size_t metadataLimit = 2 * 1024 * 1024;
-    Owner::Request request;
-    Owner::Storage originalStorage;
-    require(request.ParseFromString(bytes(env, original, metadataLimit)) &&
-        originalStorage.ParseFromString(bytes(env, storage, metadataLimit)) && receipts != nullptr);
+    require(receipts != nullptr);
+    auto request = bytes(env, original, metadataLimit);
+    auto originalStorage = bytes(env, storage, metadataLimit);
     const auto count = env->GetArrayLength(receipts);
     require(count >= 2 && count <= 257);
     std::vector<std::string> members;
@@ -60,7 +59,8 @@ Java_org_pangrova_worker_maintenance_WorkerLanceRewriteResources_nativeOpen0(
       total += wire.size();
       members.push_back(std::move(wire));
     }
-    auto scope = std::make_unique<Owner>(std::move(request), bytes(env, accepted, metadataLimit),
+    auto scope = pangrova::resource::openLanceOrdinaryMaintenanceRewrite(std::move(request),
+        bytes(env, accepted, metadataLimit),
         std::move(members), bytes(env, complete, 32), std::move(originalStorage), bytes(env, spill, 8192));
     return static_cast<jlong>(reinterpret_cast<intptr_t>(scope.release()));
   } catch (const std::exception& error) { fail(env, error); }
@@ -89,16 +89,15 @@ Java_org_pangrova_worker_maintenance_WorkerLanceRewriteResources_nativeMember0(
   try {
     require(index >= 0);
     auto item = owner(handle).output(static_cast<size_t>(index));
-    const std::string path(reinterpret_cast<const char*>(item.path), item.path_len);
-    const auto sha = Owner::hex(std::string_view(reinterpret_cast<const char*>(item.sha256), sizeof(item.sha256)));
+
     JniLocalFrameGuard frame(env, 6);
     require(frame.valid());
     auto type = env->FindClass("org/pangrova/worker/maintenance/WorkerLanceRewriteTransfer$Member");
     require(type != nullptr && !env->ExceptionCheck());
     auto constructor = env->GetMethodID(type, "<init>", "(Ljava/lang/String;JLjava/lang/String;)V");
     require(constructor != nullptr && !env->ExceptionCheck());
-    auto relative = env->NewStringUTF(path.c_str());
-    auto digest = env->NewStringUTF(sha.c_str());
+    auto relative = env->NewStringUTF(item.path.c_str());
+    auto digest = env->NewStringUTF(item.sha256.c_str());
     require(relative && digest && !env->ExceptionCheck());
     auto result = env->NewObject(type, constructor, relative, static_cast<jlong>(item.bytes), digest);
     require(result && !env->ExceptionCheck());
@@ -112,7 +111,7 @@ Java_org_pangrova_worker_maintenance_WorkerLanceRewriteResources_nativeRead0(
     JNIEnv* env, jclass, jlong handle, jint index, jlong offset, jbyteArray destination, jint count) {
   using namespace pangrova::jni;
   try {
-    require(index >= 0 && offset >= 0 && count > 0 && count <= PANGROVA_LANCE_ORDINARY_REWRITE_CHUNK_BYTES &&
+    require(index >= 0 && offset >= 0 && count > 0 && static_cast<size_t>(count) <= pangrova::resource::kOrdinaryMaintenanceReadChunkBytes &&
         destination && count <= env->GetArrayLength(destination));
     std::vector<uint8_t> buffer(static_cast<size_t>(count));
     owner(handle).read(static_cast<size_t>(index), static_cast<uint64_t>(offset), buffer);

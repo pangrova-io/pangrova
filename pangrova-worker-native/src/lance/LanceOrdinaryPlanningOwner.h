@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include "engine/resource/OrdinaryMaintenancePlanner.h"
 #include "lance/LanceOriginalReadOwners.h"
 #include "lance/LanceStorageContext.h"
 #include "engine/resource/s3/S3ScopedVersionReader.h"
@@ -19,7 +20,7 @@ namespace pangrova::lance {
 // Original metadata-only run owner. Unlike the V249 rewrite stage this has
 // no issued task, attempt, spill, output or mutation action. The host supplies
 // the original catalog source receipt cohort and its own finite read lease.
-class LanceOrdinaryPlanningOwner final {
+class LanceOrdinaryPlanningOwner final : public resource::OrdinaryMaintenancePlanner {
  public:
   using Accepted = protocol::v2::AcceptedSourceSnapshotRef;
   using Receipt = protocol::v2::LanceReadObjectReceipt;
@@ -57,7 +58,7 @@ class LanceOrdinaryPlanningOwner final {
   LanceOrdinaryPlanningOwner& operator=(const LanceOrdinaryPlanningOwner&) = delete;
 
   // Official SDK opens and plans the exact original complete snapshot only.
-  void prepare() {
+  void prepare() override {
     requireActive();
     require(!entered_);
     entered_ = true;
@@ -81,27 +82,28 @@ class LanceOrdinaryPlanningOwner final {
     requireActive();
   }
 
-  LanceCOrdinaryRewriteSummary summary() const {
+  Summary summary() const override {
     requireActive();
     LanceCOrdinaryRewriteSummary value{};
     if (!task_ || lance_ffi_ordinary_rewrite_summary(task_, &value) != 0) ffiError();
     require(value.groups <= 256);
-    return value;
+    return {digest(value.plan_sha256), value.groups};
   }
 
-  LanceCOrdinaryRewriteGroup group(size_t ordinal) const {
+  Group group(size_t ordinal) const override {
     requireActive();
     LanceCOrdinaryRewriteGroup value{};
     if (!task_ || lance_ffi_ordinary_rewrite_group(task_, ordinal, &value) != 0) ffiError();
     require(value.ordinal == ordinal);
-    return value;
+    return {digest(value.plan_sha256), digest(value.sdk_task_sha256), digest(value.input_inventory_sha256),
+        value.ordinal, value.input_files, value.input_bytes, value.physical_rows};
   }
 
-  void cancel() const { lease_->requestTaskCancel(); }
+  void cancel() const override { lease_->requestTaskCancel(); }
 
   // Successful close joins the exact original read owners. A failure keeps
   // the same handle for retry; it cannot imply publication or stage drain.
-  void close() {
+  void close() override {
     cancel();
     if (task_) {
       if (lance_ffi_ordinary_rewrite_close(task_) != 0) ffiError();
@@ -113,6 +115,11 @@ class LanceOrdinaryPlanningOwner final {
   }
 
  private:
+  static std::array<uint8_t, 32> digest(const uint8_t (&value)[32]) {
+    std::array<uint8_t, 32> result{};
+    std::copy_n(value, result.size(), result.begin());
+    return result;
+  }
   static void require(bool valid) {
     if (!valid) throw std::invalid_argument("Invalid original ordinary Lance planning state");
   }

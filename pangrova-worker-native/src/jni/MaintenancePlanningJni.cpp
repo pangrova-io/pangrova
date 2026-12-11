@@ -9,11 +9,11 @@
 #include <vector>
 
 #include "jni/JniEntryPoints.h"
-#include "lance/LanceOrdinaryPlanningOwner.h"
+#include "engine/resource/OrdinaryMaintenancePlanner.h"
 
 namespace pangrova::jni {
 namespace {
-using Planner = lance::LanceOrdinaryPlanningOwner;
+using Planner = resource::OrdinaryMaintenancePlanner;
 
 void require(bool valid) {
   if (!valid) throw std::invalid_argument("Invalid original Native maintenance planning request");
@@ -55,17 +55,17 @@ Java_org_pangrova_worker_catalog_CatalogLanceNativePlanner_nativeOpen0(
   using namespace pangrova::jni;
   try {
     constexpr size_t limit = 2 * 1024 * 1024;
-    Planner::Storage originalStorage;
-    require(deadline > 0 && readBytes > 0 && receipts && profile && env->GetArrayLength(profile) == 14 &&
-        originalStorage.ParseFromString(bytes(env, storage, limit)));
+    require(deadline > 0 && readBytes > 0 && receipts && profile && env->GetArrayLength(profile) == 14);
+    auto originalStorage = bytes(env, storage, limit);
     std::array<jlong, 14> options{};
     env->GetLongArrayRegion(profile, 0, static_cast<jsize>(options.size()), options.data());
     require(!env->ExceptionCheck());
     for (size_t i = 0; i < options.size(); ++i) require(options[i] >= 0);
     require(static_cast<uint64_t>(options.back()) <= std::numeric_limits<uint32_t>::max());
     auto number = [&](size_t i) { return static_cast<uint64_t>(options.at(i)); };
-    const LanceCOrdinaryRewriteProfile nativeProfile{number(3), number(4), number(5), number(6), number(7),
-        number(8), number(9), number(10), number(11), number(12), static_cast<uint32_t>(options.back())};
+    const pangrova::resource::OrdinaryMaintenancePlanningOptions nativeProfile{number(0), number(1), number(2), number(3),
+        number(4), number(5), number(6), number(7), number(8), number(9), number(10), number(11), number(12),
+        static_cast<uint32_t>(options.back())};
     const auto count = env->GetArrayLength(receipts);
     require(count >= 2 && count <= 257);
     std::vector<std::string> members;
@@ -79,9 +79,9 @@ Java_org_pangrova_worker_catalog_CatalogLanceNativePlanner_nativeOpen0(
       total += wire.size();
       members.push_back(std::move(wire));
     }
-    auto scope = std::make_unique<Planner>(bytes(env, accepted, limit), std::move(members), bytes(env, complete, 32),
-        std::move(originalStorage), nativeProfile, static_cast<uint64_t>(deadline), number(0), number(1),
-        number(2), static_cast<uint64_t>(readBytes));
+    auto scope = pangrova::resource::openLanceOrdinaryMaintenancePlanner(bytes(env, accepted, limit), std::move(members),
+        bytes(env, complete, 32), std::move(originalStorage), nativeProfile, static_cast<uint64_t>(deadline),
+        static_cast<uint64_t>(readBytes));
     return static_cast<jlong>(reinterpret_cast<intptr_t>(scope.release()));
   } catch (const std::exception& error) { fail(env, error); }
   catch (...) { if (!env->ExceptionCheck()) throwJniCallException(env, "Original Native planning open failed"); }
@@ -107,15 +107,15 @@ Java_org_pangrova_worker_catalog_CatalogLanceNativePlanner_nativePlan0(
     require(factCtor && resultCtor && !env->ExceptionCheck());
     auto groups = env->NewObjectArray(static_cast<jsize>(summary.groups), factType, nullptr);
     require(groups && !env->ExceptionCheck());
-    const auto plan = hex(summary.plan_sha256);
+    const auto plan = hex(summary.plan_sha256.data());
     for (size_t i = 0; i < summary.groups; ++i) {
       const auto fact = scope.group(i);
-      require(hex(fact.plan_sha256) == plan && fact.input_files <= static_cast<uint64_t>(std::numeric_limits<jint>::max()) &&
+      require(hex(fact.plan_sha256.data()) == plan && fact.input_files <= static_cast<uint64_t>(std::numeric_limits<jint>::max()) &&
           fact.input_bytes <= static_cast<uint64_t>(std::numeric_limits<jlong>::max()) && fact.physical_rows <= static_cast<uint64_t>(std::numeric_limits<jlong>::max()));
       JniLocalFrameGuard memberFrame(env, 5);
       require(memberFrame.valid());
-      auto task = env->NewStringUTF(hex(fact.sdk_task_sha256).c_str());
-      auto inventory = env->NewStringUTF(hex(fact.input_inventory_sha256).c_str());
+      auto task = env->NewStringUTF(hex(fact.sdk_task_sha256.data()).c_str());
+      auto inventory = env->NewStringUTF(hex(fact.input_inventory_sha256.data()).c_str());
       require(task && inventory && !env->ExceptionCheck());
       auto item = env->NewObject(factType, factCtor, static_cast<jlong>(fact.ordinal), task, inventory,
           static_cast<jint>(fact.input_files), static_cast<jlong>(fact.input_bytes), static_cast<jlong>(fact.physical_rows));

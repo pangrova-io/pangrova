@@ -13,6 +13,7 @@
 #include <string_view>
 #include <vector>
 
+#include "engine/resource/OrdinaryMaintenanceRewrite.h"
 #include "lance/LanceOriginalReadOwners.h"
 #include "lance/LanceStorageContext.h"
 #include "engine/resource/s3/S3ScopedVersionReader.h"
@@ -24,7 +25,7 @@ namespace pangrova::lance {
 // local class conveys no qualification, dispatch, storage or publication right.
 // Canonical original V249 request, worker-local original catalog storage lease,
 // exact complete retained source and already issued group are its only inputs.
-class LanceOrdinaryRewriteOwner final {
+class LanceOrdinaryRewriteOwner final : public resource::OrdinaryMaintenanceRewrite {
  public:
   using Request = protocol::v2::TaskRequest;
   using Accepted = protocol::v2::AcceptedSourceSnapshotRef;
@@ -87,7 +88,7 @@ class LanceOrdinaryRewriteOwner final {
 
   // Construct one actual original SDK child. The owner exists before a call
   // starts so an outer lease cancellation can reach the original read budget.
-  void prepare() {
+  void prepare() override {
     requireActive();
     require(!entered_);
     entered_ = true;
@@ -117,20 +118,21 @@ class LanceOrdinaryRewriteOwner final {
     requireActive();
   }
 
-  size_t outputCount() const {
+  size_t outputCount() const override {
     requireActive();
     size_t count = 0;
     if (!task_ || lance_ffi_ordinary_rewrite_output_count(task_, &count) != 0) ffiError();
     return count;
   }
-  LanceCOrdinaryRewriteOutput output(size_t index) const {
+  Output output(size_t index) const override {
     requireActive();
     LanceCOrdinaryRewriteOutput output{};
     if (!task_ || lance_ffi_ordinary_rewrite_output(task_, index, &output) != 0) ffiError();
     require(output.path_len > 0 && output.path_len <= sizeof(output.path) && output.bytes > 0);
-    return output;
+    return {std::string(reinterpret_cast<const char*>(output.path), output.path_len), output.bytes,
+        hex(std::string_view(reinterpret_cast<const char*>(output.sha256), sizeof(output.sha256)))};
   }
-  void read(size_t index, uint64_t offset, std::span<uint8_t> destination) const {
+  void read(size_t index, uint64_t offset, std::span<uint8_t> destination) const override {
     requireActive();
     require(!destination.empty() && destination.size() <= PANGROVA_LANCE_ORDINARY_REWRITE_CHUNK_BYTES);
     if (!task_ || lance_ffi_ordinary_rewrite_read(task_, index, offset, destination.data(), destination.size()) != 0) {
@@ -141,11 +143,11 @@ class LanceOrdinaryRewriteOwner final {
 
   // Original Worker cancellation can race reads/staging. It never frees
   // this owner, waits on provider I/O or certifies retirement.
-  void cancel() const { lease_->requestTaskCancel(); }
+  void cancel() const override { lease_->requestTaskCancel(); }
 
   // A failed SDK or physical read cleanup leaves the very same owner alive
   // for retry in the Worker's retained scoped lease. No terminal receipt here.
-  void close() {
+  void close() override {
     cancel();
     if (task_) {
       if (lance_ffi_ordinary_rewrite_close(task_) != 0) ffiError();
