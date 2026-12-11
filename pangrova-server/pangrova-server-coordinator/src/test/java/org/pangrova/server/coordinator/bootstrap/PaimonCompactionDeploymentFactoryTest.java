@@ -1,6 +1,7 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import org.junit.jupiter.api.Test;
+import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -71,8 +72,8 @@ class PaimonCompactionDeploymentFactoryTest {
 
     private static final CompactionPlan.Budget BUDGET =
             new CompactionPlan.Budget(4, 65536, 8, 4096, 4096, 4, 4096);
-    private static final PaimonCompactionDeploymentFactory.Run RUN =
-            new PaimonCompactionDeploymentFactory.Run(2, 30000, BUDGET, 60000, 2, 2, 200, 100);
+    private static final StaticCompactionTransport.Run RUN =
+            new StaticCompactionTransport.Run(2, 30000, BUDGET, 60000, 2, 2, 200, 100);
 
     @Test
     void roleClasspathLoadsConcreteConfiguredProviderAndStartsItsActualTlsOwner() throws Exception {
@@ -82,7 +83,7 @@ class PaimonCompactionDeploymentFactoryTest {
             try (var reserved = new ServerSocket(0, 1, InetAddress.getByName("localhost"))) {
                 port = reserved.getLocalPort();
             }
-            var listener = new PaimonCompactionDeploymentFactory.Listener("localhost", port,
+            var listener = new StaticCompactionTransport.Listener("localhost", port,
                     identity.certificateChain().toString(), identity.privateKey().toString(), ca.root().toString(),
                     4, 2, 4, 5000);
             var peerCredential = UUID.randomUUID().toString();
@@ -115,7 +116,7 @@ class PaimonCompactionDeploymentFactoryTest {
     @Test
     void successorUsesOnlyExplicitExactRecoveryCatalogsFromTheConfiguredManifest() throws Exception {
         var file = Files.createFile(directory.resolve("deployment.json"));
-        var listener = new PaimonCompactionDeploymentFactory.Listener("localhost", 8443,
+        var listener = new StaticCompactionTransport.Listener("localhost", 8443,
                 file.toString(), file.toString(), file.toString(), 4, 2, 4, 5000);
         var first = catalog();
         var second = catalog();
@@ -130,10 +131,10 @@ class PaimonCompactionDeploymentFactoryTest {
         var bootstrap = CoordinatorBootstrapConfig.withDefaults("coordinator", 0);
         var granted = CoordinatorCompactionDeployments.prepare(config, bootstrap).orElseThrow()
                 .preparedRecovery().orElseThrow();
-        assertThat(granted.qualifies(first.binding(), first.tenant())).isTrue();
-        assertThat(granted.qualifies(second.binding(), second.tenant())).isFalse();
-        assertThat(granted.qualifies(first.binding(), "other")).isFalse();
-        var nextRevision = first.binding().toBuilder().setCatalogRevision(first.revision() + 1).build();
+        assertThat(granted.qualifies(first.binding(ConnectorFormat.PAIMON), first.tenant())).isTrue();
+        assertThat(granted.qualifies(second.binding(ConnectorFormat.PAIMON), second.tenant())).isFalse();
+        assertThat(granted.qualifies(first.binding(ConnectorFormat.PAIMON), "other")).isFalse();
+        var nextRevision = first.binding(ConnectorFormat.PAIMON).toBuilder().setCatalogRevision(first.revision() + 1).build();
         assertThat(granted.qualifies(nextRevision, first.tenant())).isFalse();
 
         document.remove("preparedRecoveryCatalogs");
@@ -146,12 +147,12 @@ class PaimonCompactionDeploymentFactoryTest {
     void preparedRecoveryCannotExtendOrDuplicateTheQualifiedScope() {
         var first = catalog();
         var second = catalog();
-        var policy = new PaimonCompactionDeploymentPolicy(RUN.limits(), List.of(first, second),
+        var policy = new StaticCompactionAdmission(ConnectorFormat.PAIMON, RUN.limits(), List.of(first, second),
                 List.of(worker(directory.resolve("provisioned"))));
-        assertThat(policy.preparedRecovery(List.of())).isEmpty();
-        assertThatThrownBy(() -> policy.preparedRecovery(List.of(catalog())))
+        assertThat(policy.qualifiedSubset(List.of())).isEmpty();
+        assertThatThrownBy(() -> policy.qualifiedSubset(List.of(catalog())))
                 .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> policy.preparedRecovery(List.of(first, first)))
+        assertThatThrownBy(() -> policy.qualifiedSubset(List.of(first, first)))
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
@@ -231,7 +232,7 @@ class PaimonCompactionDeploymentFactoryTest {
     void stageGrantUsesTheExactConfiguredCatalogWorkerIncarnationAndFiniteBudget() {
         var catalog = catalog();
         var worker = worker(directory.resolve("provisioned"));
-        var policy = new PaimonCompactionDeploymentPolicy(RUN.limits(), List.of(catalog), List.of(worker));
+        var policy = new StaticCompactionAdmission(ConnectorFormat.PAIMON, RUN.limits(), List.of(catalog), List.of(worker));
         var work = work(catalog);
         var grant = policy.grant(worker.key(), HealthState.ACTIVE, 8192, "tenant", work).orElseThrow();
         assertThat(grant.getCpuSlots()).isEqualTo(1);
@@ -245,16 +246,16 @@ class PaimonCompactionDeploymentFactoryTest {
     @Test
     void deploymentCannotPrepareWhenPhysicalEnvelopeIsSmallerThanItsAdmittedBudget() {
         var worker = worker(directory.resolve("provisioned"));
-        var smaller = new PaimonCompactionDeploymentPolicy.PeerResources(worker.workerId(),
+        var smaller = new StaticCompactionAdmission.PeerResources(worker.workerId(),
                 worker.admissionDomainId(), worker.incarnationId(), worker.credentialFile(), worker.tenants(),
                 1, 1024, 16384, 16384, 16384);
-        assertThatThrownBy(() -> new PaimonCompactionDeploymentPolicy(
+        assertThatThrownBy(() -> new StaticCompactionAdmission(ConnectorFormat.PAIMON,
                 RUN.limits(), List.of(catalog()), List.of(smaller)))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("does not cover");
     }
 
     /** Bounded synthetic protocol fixture for normal TLS roundtrip; no SDK or storage IO. */
-    private record OriginalWire(PaimonCompactionDeploymentPolicy.CatalogScope catalog,
+    private record OriginalWire(StaticCompactionAdmission.CatalogScope catalog,
             SourceCatalogDeclaration declaration, PaimonCompactionAuthority.Recorded recorded,
             TaskRequest request, AtomicInteger checkpoints) {
         PaimonWorkerStageOperations operations() {
@@ -295,11 +296,11 @@ class PaimonCompactionDeploymentFactoryTest {
         }
     }
 
-    private static OriginalWire originalWire(PaimonCompactionDeploymentPolicy.PeerResources worker) {
+    private static OriginalWire originalWire(StaticCompactionAdmission.PeerResources worker) {
         var deployment = new SourceCatalogDeployment("catalog", UUID.randomUUID().toString(), 1);
         var declaration = new SourceCatalogDeclaration(deployment, "paimon",
                 Map.of("metastore", "pangrova"), Set.of("tenant"));
-        var catalog = new PaimonCompactionDeploymentPolicy.CatalogScope("catalog", deployment.incarnation(), 1,
+        var catalog = new StaticCompactionAdmission.CatalogScope("catalog", deployment.incarnation(), 1,
                 HexFormat.of().formatHex(CatalogDeploymentFingerprint.checksum(declaration).getDigest().toByteArray()),
                 "tenant");
         var scope = new CatalogObjectMembership.Scope("a".repeat(64), "s3://bucket/root/table");
@@ -324,7 +325,7 @@ class PaimonCompactionDeploymentFactoryTest {
         var group = new CompactionPlan.Group(0,
                 new CompactionPlan.Scope("c".repeat(64), "d".repeat(64), OptionalInt.of(0)),
                 "e".repeat(64), "inventory", 1, 10, 4096);
-        var work = new CompactionStageCodec.Work(catalog.binding(), "schema", "table", 0,
+        var work = new CompactionStageCodec.Work(catalog.binding(ConnectorFormat.PAIMON), "schema", "table", 0,
                 new CompactionStage.Attempt(plan, group, UUID.randomUUID()));
         var request = TaskRequest.newBuilder().setProtocol(CanonicalProtocolIdentity.current())
                 .setAttempt(TaskAttemptId.newBuilder().setQueryOrJobId(run.runId().toString())
@@ -343,18 +344,18 @@ class PaimonCompactionDeploymentFactoryTest {
         return new OriginalWire(catalog, declaration, recorded, request, new AtomicInteger());
     }
 
-    private static PaimonCompactionDeploymentPolicy.CatalogScope catalog() {
-        return new PaimonCompactionDeploymentPolicy.CatalogScope(
+    private static StaticCompactionAdmission.CatalogScope catalog() {
+        return new StaticCompactionAdmission.CatalogScope(
                 "catalog", UUID.randomUUID().toString(), 1, "a".repeat(64), "tenant");
     }
 
-    private static PaimonCompactionDeploymentPolicy.PeerResources worker(Path credential) {
-        return new PaimonCompactionDeploymentPolicy.PeerResources("worker", UUID.randomUUID().toString(),
+    private static StaticCompactionAdmission.PeerResources worker(Path credential) {
+        return new StaticCompactionAdmission.PeerResources("worker", UUID.randomUUID().toString(),
                 UUID.randomUUID().toString(), credential.toString(), Set.of("tenant"),
                 1, 8192, 16384, 16384, 16384);
     }
 
-    private static CompactionStageCodec.Work work(PaimonCompactionDeploymentPolicy.CatalogScope catalog) {
+    private static CompactionStageCodec.Work work(StaticCompactionAdmission.CatalogScope catalog) {
         var source = new TableVersionToken("PAIMON", "1");
         var run = new ConnectorMaintenanceRun(UUID.randomUUID(), UUID.randomUUID(), "leader", 1, source.token());
         var plan = new CompactionPlan(run, new TableIdentity("PAIMON", "physical", "warehouse", "schema"),
@@ -362,7 +363,7 @@ class PaimonCompactionDeploymentFactoryTest {
         var group = new CompactionPlan.Group(0,
                 new CompactionPlan.Scope("c".repeat(64), "d".repeat(64), OptionalInt.of(0)),
                 "e".repeat(64), "inventory", 1, 10, 4096);
-        return new CompactionStageCodec.Work(catalog.binding(), "schema", "table", 0,
+        return new CompactionStageCodec.Work(catalog.binding(ConnectorFormat.PAIMON), "schema", "table", 0,
                 new CompactionStage.Attempt(plan, group, UUID.randomUUID()));
     }
 }

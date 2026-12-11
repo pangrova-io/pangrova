@@ -600,7 +600,10 @@ artifacts:
     exports: [org.pangrova.worker]
     allowedImports: [pangrova-shuffle-native, pangrova-shuffle-api, pangrova-common, pangrova-transport-http, pangrova-transport-flight, pangrova-config, pangrova-observability-sdk, pangrova-protocol, pangrova-shuffle-exchange, pangrova-connector-runtime, pangrova-filesystem-api, pangrova-types, pangrova-batch, pangrova-function-api, pangrova-ai-api, pangrova-observability-api, pangrova-observability-noop, pangrova-observability-instrumentation, pangrova-connector-api, pangrova-security-api, pangrova-file, pangrova-indexing-api, pangrova-security-secrets, pangrova-generation-api]
     forbiddenImports: [pangrova-operations, pangrova-coordination-control, pangrova-metadata-catalog, pangrova-planner, pangrova-ai-worker, pangrova-persistence-file-postgresql, pangrova-persistence-file-api, pangrova-filesystem-s3, pangrova-filesystem-oss, pangrova-filesystem-local, pangrova-connector-iceberg, pangrova-connector-paimon, pangrova-connector-lance]
-    providers: {}
+    providers:
+      org.pangrova.worker.catalog.WorkerCompactionStageRole:
+        - org.pangrova.worker.catalog.PaimonWorkerCompactionStageRole
+        - org.pangrova.worker.catalog.IcebergWorkerCompactionStageRole
 
   pangrova-standalone:
     path: pangrova-standalone
@@ -631,6 +634,8 @@ artifacts:
     providers:
       org.pangrova.connector.api.plugin.ConnectorFactory:
         - org.pangrova.connector.iceberg.IcebergConnectorFactory
+      org.pangrova.protocol.catalog.IcebergCompactionCatalogFormat:
+        - org.pangrova.connector.iceberg.IcebergSdkCompactionCatalogFormat
       org.pangrova.protocol.catalog.IcebergCompactionPlanningFormat:
         - org.pangrova.connector.iceberg.IcebergSdkCompactionPlanningFormat
       org.pangrova.protocol.catalog.IcebergCompactionFinalizationFormat:
@@ -835,6 +840,7 @@ artifacts:
     providers:
       org.pangrova.server.coordinator.bootstrap.CoordinatorCompactionDeploymentFactory:
         - org.pangrova.server.coordinator.bootstrap.PaimonCompactionDeploymentFactory
+        - org.pangrova.server.coordinator.bootstrap.IcebergCompactionDeploymentFactory
 
 
   pangrova-transport-flight:

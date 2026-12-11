@@ -608,6 +608,7 @@
                                 <include>org/pangrova/server/coordinator/bootstrap/ManagedBlobQualificationMain*.class</include>
                                 <include>org/pangrova/server/coordinator/bootstrap/MaterializedDatasetQualificationMain*.class</include>
                                 <include>org/pangrova/server/coordinator/bootstrap/PaimonPreparedRecoveryProcess*.class</include>
+                                <include>org/pangrova/server/coordinator/bootstrap/IcebergStageDeploymentTestSupport.class</include>
                             </includes>
                             <archive>
                                 <manifestEntries>

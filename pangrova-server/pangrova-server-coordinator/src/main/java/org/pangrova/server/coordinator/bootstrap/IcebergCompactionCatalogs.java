@@ -1,6 +1,7 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.coordinator.metadata.PluginConnectorHandleFactory;
@@ -86,7 +87,7 @@ public final class IcebergCompactionCatalogs {
     public WorkerCompactionRunHost.Policy policy(WorkerCompactionRunHost.Policy original) {
         return new WorkerCompactionRunHost.Policy() {
             @Override public Optional<WorkerCompactionRunHost.Limits> qualify(WorkerCompactionRunHost.Target target) {
-                if ("ICEBERG".equals(target.physical().format()) && !target.qualifiesCatalog(
+                if (ConnectorFormat.ICEBERG.formatName().equals(target.physical().format()) && !target.qualifiesCatalog(
                         IcebergCompactionCatalogs.this::admits)) {
                     return Optional.empty();
                 }
@@ -95,7 +96,9 @@ public final class IcebergCompactionCatalogs {
 
             @Override public Optional<WorkerCompactionRunHost.RecordedPlanner> recordedPlanner(
                     WorkerCompactionRunHost.Target target) {
-                if (!"ICEBERG".equals(target.physical().format())) return original.recordedPlanner(target);
+                if (!ConnectorFormat.ICEBERG.formatName().equals(target.physical().format())) {
+                    return original.recordedPlanner(target);
+                }
                 if (!target.qualifiesCatalog(IcebergCompactionCatalogs.this::admits)) {
                     return Optional.empty();
                 }

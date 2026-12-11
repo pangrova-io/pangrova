@@ -1,6 +1,7 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.protocol.catalog.IcebergCompactionFinalizationFormat;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.Checksum;
@@ -13,7 +14,8 @@ public record IcebergCompactionQualification(CatalogExecutionBinding catalog, St
         IcebergCompactionFinalizationFormat.MetadataResources metadata) {
     public IcebergCompactionQualification {
         Objects.requireNonNull(metadata);
-        if (!"iceberg".equals(catalog.getConnectorProvider()) || catalog.getCatalogName().isBlank()
+        if (!ConnectorFormat.ICEBERG.connectorId().equals(catalog.getConnectorProvider())
+                || catalog.getCatalogName().isBlank()
                 || catalog.getCatalogRevision() <= 0 || catalog.getCatalogIncarnationId().isBlank()
                 || catalog.getConfigurationFingerprint().getAlgorithm() != Checksum.Algorithm.ALGORITHM_SHA256
                 || catalog.getConfigurationFingerprint().getDigest().size() != 32

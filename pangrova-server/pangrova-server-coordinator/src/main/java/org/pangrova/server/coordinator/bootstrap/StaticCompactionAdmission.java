@@ -1,6 +1,7 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import com.google.protobuf.ByteString;
+import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.coordinator.query.statement.WorkerCompactionRunHost;
@@ -20,17 +21,20 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.BiPredicate;
 
 /** Operator-qualified finite resource policy for this format deployment, not a capability fallback. */
-final class PaimonCompactionDeploymentPolicy {
+final class StaticCompactionAdmission {
+    private final ConnectorFormat format;
     private final WorkerCompactionRunHost.Limits limits;
     private final Set<QualifiedCatalog> catalogs;
     private final Map<PeerKey, PeerResources> peers;
 
-    PaimonCompactionDeploymentPolicy(WorkerCompactionRunHost.Limits limits,
+    StaticCompactionAdmission(ConnectorFormat format, WorkerCompactionRunHost.Limits limits,
             List<CatalogScope> catalogs, List<PeerResources> workers) {
+        this.format = Objects.requireNonNull(format);
         this.limits = Objects.requireNonNull(limits);
-        this.catalogs = catalogs.stream().map(scope -> new QualifiedCatalog(scope.binding(), scope.tenant()))
+        this.catalogs = catalogs.stream().map(scope -> new QualifiedCatalog(scope.binding(format), scope.tenant()))
                 .collect(java.util.stream.Collectors.toUnmodifiableSet());
         if (catalogs.isEmpty() || workers.isEmpty() || this.catalogs.size() != catalogs.size()) {
             throw new IllegalArgumentException("Compaction requires unique qualified catalogs and Workers");
@@ -54,7 +58,7 @@ final class PaimonCompactionDeploymentPolicy {
 
     Optional<WorkerCompactionRunHost.Limits> qualify(WorkerCompactionRunHost.Target target) {
         return target.qualifiesCatalog(this::permits)
-                && "PAIMON".equals(target.physical().format()) ? Optional.of(limits) : Optional.empty();
+                && format.formatName().equals(target.physical().format()) ? Optional.of(limits) : Optional.empty();
     }
 
     Optional<StageResourceGrant> grant(WorkerInfo worker, SecurityContext security, CompactionStageCodec.Work work) {
@@ -69,7 +73,7 @@ final class PaimonCompactionDeploymentPolicy {
         var attempt = work.attempt();
         if (worker == null || state != HealthState.ACTIVE || availableMemory < worker.heapBytes()
                 || !worker.tenants().contains(tenant) || !permits(work.catalog(), tenant)
-                || !"PAIMON".equals(attempt.plan().table().format())
+                || !format.formatName().equals(attempt.plan().table().format())
                 || !limits.budget().equals(attempt.plan().budget())) return Optional.empty();
         // The actual Worker still runs its exact format/resource preflight before original
         // durable issuance. This is only the finite, provisioned per-operation envelope.
@@ -79,12 +83,12 @@ final class PaimonCompactionDeploymentPolicy {
     }
 
     /** A separately qualified subset; ordinary stage admission never implies successor publication. */
-    Optional<CoordinatorCompactionDeployment.PreparedRecoveryPolicy> preparedRecovery(List<CatalogScope> selected) {
+    Optional<BiPredicate<CatalogExecutionBinding, String>> qualifiedSubset(List<CatalogScope> selected) {
         if (selected.isEmpty()) return Optional.empty();
         if (selected.size() > catalogs.size()) {
             throw new IllegalArgumentException("Prepared recovery exceeds the qualified catalog scope");
         }
-        var qualified = selected.stream().map(scope -> new QualifiedCatalog(scope.binding(), scope.tenant()))
+        var qualified = selected.stream().map(scope -> new QualifiedCatalog(scope.binding(format), scope.tenant()))
                 .collect(java.util.stream.Collectors.toUnmodifiableSet());
         if (qualified.size() != selected.size() || !catalogs.containsAll(qualified)) {
             throw new IllegalArgumentException("Prepared recovery requires unique, exact qualified catalog scopes");
@@ -109,8 +113,8 @@ final class PaimonCompactionDeploymentPolicy {
             Sha256Digests.requireSha256(configurationSha256, "catalog configuration");
         }
 
-        CatalogExecutionBinding binding() {
-            return CatalogExecutionBinding.newBuilder().setCatalogName(name).setConnectorProvider("paimon")
+        CatalogExecutionBinding binding(ConnectorFormat format) {
+            return CatalogExecutionBinding.newBuilder().setCatalogName(name).setConnectorProvider(format.connectorId())
                     .setCatalogIncarnationId(incarnation).setCatalogRevision(revision)
                     .setConfigurationFingerprint(Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
                             .setDigest(ByteString.copyFrom(HexFormat.of().parseHex(configurationSha256)))).build();
@@ -130,7 +134,7 @@ final class PaimonCompactionDeploymentPolicy {
             new PeerKey(workerId, new WorkerExecutionIdentity(admissionDomainId, incarnationId));
             requireText(credentialFile);
             tenants = Set.copyOf(tenants);
-            tenants.forEach(PaimonCompactionDeploymentPolicy::requireText);
+            tenants.forEach(StaticCompactionAdmission::requireText);
             if (tenants.isEmpty() || cpuSlots <= 0 || !bounded(heapBytes) || !bounded(spoolBytes)
                     || !bounded(readBytes) || !bounded(writeBytes)) {
                 throw new IllegalArgumentException("Qualified Worker requires finite positive stage resources");

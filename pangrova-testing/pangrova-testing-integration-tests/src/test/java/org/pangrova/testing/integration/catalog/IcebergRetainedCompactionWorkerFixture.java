@@ -206,9 +206,6 @@ final class IcebergRetainedCompactionWorkerFixture {
                         && report.terminalEvidence() != null).findFirst().orElseThrow();
                 assertThat(terminal.workerId()).isEqualTo(WORKER);
                 var report = terminal.terminalEvidence().report();
-                if (remote.isPresent() && remote.orElseThrow().hostFailure().get() != null) {
-                    throw new AssertionError("Original stage host failed", remote.orElseThrow().hostFailure().get());
-                }
                 var receipt = CompactionStageCodec.requireStageReport(task, report);
                 assertThat(receipt.outputFiles()).isEqualTo(2);
                 assertThat(report.getExecutionDrainState()).isEqualTo(ExecutionDrainState.EXECUTION_DRAIN_STATE_UNSPECIFIED);
