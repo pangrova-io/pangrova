@@ -12,6 +12,7 @@ import org.pangrova.connector.paimon.handle.PaimonOutputHandleCodec;
 import org.pangrova.connector.api.metadata.ConnectorSplitManager;
 import org.pangrova.connector.api.plugin.Connector;
 import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.connector.api.metadata.ExternalSourceRegistrationService;
 import org.pangrova.protocol.catalog.PaimonServingCatalog;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
 
@@ -30,8 +31,17 @@ final class PaimonServingConnector implements Connector {
             Optional<PaimonCompactionAuthority> compaction,
             Function<StorageProfile, ObjectStoreAccessorProvider> providers,
             PaimonCompactionAuthority.MowQualification mow) {
+        this(name, config, authority, compaction, providers, mow, Optional.empty());
+    }
+
+    PaimonServingConnector(String name, Map<String, String> config, Optional<PaimonServingCatalog> authority,
+            Optional<PaimonCompactionAuthority> compaction,
+            Function<StorageProfile, ObjectStoreAccessorProvider> providers,
+            PaimonCompactionAuthority.MowQualification mow,
+            Optional<ExternalSourceRegistrationService> externalRegistration) {
         outputCodec = PaimonOutputHandleCodec.forServingCatalog(name);
-        reads = authority.map(host -> new PaimonServingReads(name, config, host, compaction, providers, mow));
+        reads = authority.map(host ->
+                new PaimonServingReads(name, config, host, compaction, providers, mow, externalRegistration));
     }
 
     @Override public ConnectorMetadata getMetadata(ConnectorSession session) { return coordinator(); }

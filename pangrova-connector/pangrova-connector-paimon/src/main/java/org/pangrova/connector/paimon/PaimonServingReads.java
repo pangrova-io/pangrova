@@ -41,6 +41,7 @@ import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.pangrova.connector.api.metadata.table.TableVersionToken;
 import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.connector.api.metadata.ExternalSourceRegistrationService;
 import org.pangrova.connector.api.transaction.ConnectorTransactionHandle;
 import org.pangrova.connector.paimon.handle.PaimonColumnHandle;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
@@ -65,6 +66,7 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
     private final PaimonCompactionAuthority.MowQualification mowCompaction;
     private final Function<StorageProfile, ObjectStoreAccessorProvider> compactionProviders;
     private final PaimonSdkCatalogFormat format = new PaimonSdkCatalogFormat();
+    private final Optional<ExternalSourceRegistrationService> externalRegistration;
     private final Map<ConnectorQueryAuthority, Map<PaimonRetainedPublication, SnapshotPinOwner>> holds =
             new IdentityHashMap<>();
 
@@ -78,12 +80,25 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
             Optional<PaimonCompactionAuthority> compaction,
             Function<StorageProfile, ObjectStoreAccessorProvider> compactionProviders,
             PaimonCompactionAuthority.MowQualification mowCompaction) {
+        this(catalog, config, host, compaction, compactionProviders, mowCompaction, Optional.empty());
+    }
+
+    PaimonServingReads(String catalog, Map<String, String> config, PaimonServingCatalog host,
+            Optional<PaimonCompactionAuthority> compaction,
+            Function<StorageProfile, ObjectStoreAccessorProvider> compactionProviders,
+            PaimonCompactionAuthority.MowQualification mowCompaction,
+            Optional<ExternalSourceRegistrationService> externalRegistration) {
         this.mowCompaction = Objects.requireNonNull(mowCompaction);
+        this.externalRegistration = Objects.requireNonNull(externalRegistration);
         this.catalog = catalog;
         this.config = Map.copyOf(config);
         this.host = host;
         this.compaction = compaction;
         this.compactionProviders = compactionProviders;
+    }
+
+    @Override public Optional<ExternalSourceRegistrationService> externalSourceRegistration(ConnectorSession session) {
+        return externalRegistration;
     }
 
     private record Handle(Selected observed, long version, ConnectorReadSelection schema, boolean timeTravel)

@@ -115,6 +115,15 @@ final class JdbcSourceNamespace {
                         .revisionScopeSha256();
     }
 
+    /** The metadata-only host observes literal objects in the configured distinct root, not a managed table. */
+    static String externalMetadataRevisionScope(Connection connection, SourceCatalogDeployment deployment,
+            String externalRoot, String metadataUri) throws SQLException {
+        requireCurrentExternal(connection, deployment, metadataUri);
+        StorageObjectScope.object("s3", externalRoot, metadataUri);
+        return s3RevisionLocation(connection, deployment, externalRoot, JdbcExternalTableMetadata.PROFILE)
+                .revisionScopeSha256();
+    }
+
     private static String externalOssRevisionScope(Connection connection, SourceCatalogDeployment deployment,
             String datasetUri) throws SQLException {
         var declaration = JdbcCatalogWriteGuard.currentDeclaration(connection, deployment);

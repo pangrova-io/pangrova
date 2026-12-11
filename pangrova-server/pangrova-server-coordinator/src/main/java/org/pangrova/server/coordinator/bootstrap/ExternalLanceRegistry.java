@@ -3,7 +3,6 @@ package org.pangrova.server.coordinator.bootstrap;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.UUID;
 import org.pangrova.connector.api.metadata.ExternalSourceRegistration;
 import org.pangrova.connector.api.metadata.ExternalSourceRegistrationService;
@@ -135,14 +134,9 @@ final class ExternalLanceRegistry implements ExternalSourceRegistrationService {
 
     private SourceTableKey key(ConnectorSession session, SchemaTableName table) {
         requireCurrent.run();
-        String tenant = session.getProperties().get("tenant_id");
-        if (!"lance".equals(catalog.provider()) || tenant == null || tenant.isBlank() || session.getUser().isBlank()
-                || !session.getCatalog().equals(Optional.of(catalog.name()))
-                || !session.getSchema().equals(Optional.of(table.schema()))
-                || session.getQueryAuthority().filter(owner -> !owner.isClosed()).isEmpty()
-                || (!catalog.allowedTenants().isEmpty() && !catalog.allowedTenants().contains(tenant))) {
-            throw new SecurityException("External registration requires its original live authorized table session");
+        if (!"lance".equals(catalog.provider())) {
+            throw new SecurityException("External Lance registration requires its original format");
         }
-        return new SourceTableKey(tenant, table);
+        return ExternalRegistrationQuery.sessionKey(catalog, session, table);
     }
 }

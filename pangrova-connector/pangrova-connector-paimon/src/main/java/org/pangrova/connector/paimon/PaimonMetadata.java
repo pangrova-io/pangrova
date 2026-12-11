@@ -20,6 +20,7 @@ import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.SnapshotExpirationArgumentPolicy;
 import org.pangrova.connector.api.metadata.SchemaPropertyMutation;
 import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.connector.api.metadata.ExternalSourceRegistrationService;
 import org.pangrova.connector.api.enums.MetadataTableKind;
 import org.pangrova.connector.api.metadata.MetadataTableListing;
 import org.pangrova.types.enums.PangrovaType;
@@ -62,6 +63,7 @@ public class PaimonMetadata implements CompactionMaintenanceProvider, ConnectorM
     private final PaimonProcedureExecutor procedures;
     private final PaimonCommitNotifier commitNotifier;
     private final PaimonWriteLifecycle writes;
+    private final Optional<ExternalSourceRegistrationService> externalRegistration;
     private final org.pangrova.connector.paimon.index.PaimonNativeIndexEvaluator nativeIndexEvaluator =
             new org.pangrova.connector.paimon.index.PaimonNativeIndexEvaluator();
 
@@ -71,12 +73,22 @@ public class PaimonMetadata implements CompactionMaintenanceProvider, ConnectorM
     }
 
     PaimonMetadata(Catalog catalog, String catalogName, PaimonSplitRegistry splitRegistry, String tempDir) {
+        this(catalog, catalogName, splitRegistry, tempDir, Optional.empty());
+    }
+
+    PaimonMetadata(Catalog catalog, String catalogName, PaimonSplitRegistry splitRegistry, String tempDir,
+            Optional<ExternalSourceRegistrationService> externalRegistration) {
         this.catalog = catalog;
+        this.externalRegistration = java.util.Objects.requireNonNull(externalRegistration);
         this.splitRegistry = java.util.Objects.requireNonNull(splitRegistry, "splitRegistry");
         this.catalogName = catalogName;
         this.procedures = new PaimonProcedureExecutor(catalog, tempDir);
         this.commitNotifier = new PaimonCommitNotifier(catalogName);
         this.writes = new PaimonWriteLifecycle(catalog, catalogName, commitNotifier);
+    }
+
+    @Override public Optional<ExternalSourceRegistrationService> externalSourceRegistration(ConnectorSession session) {
+        return externalRegistration;
     }
 
     /** Opens the actual query scope; snapshots are selected separately for each accessed table. */

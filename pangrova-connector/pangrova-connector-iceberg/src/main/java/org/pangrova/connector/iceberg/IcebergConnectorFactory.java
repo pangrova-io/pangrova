@@ -124,7 +124,11 @@ public class IcebergConnectorFactory implements ConnectorFactory {
                 accepted = new IcebergAcceptedReads(context.managedSourceCatalog(), () ->
                         ObjectStoreProviders.openExplicit(profile));
             }
-            return new IcebergConnector(catalogName, catalog, fileIO, accessibleKeys, exactTableNameLookup, accepted);
+            var external = context == null
+                    ? java.util.Optional.<org.pangrova.connector.api.metadata.ExternalSourceRegistrationService>empty()
+                    : context.externalSourceRegistration();
+            return new IcebergConnector(catalogName, catalog, fileIO, accessibleKeys,
+                    exactTableNameLookup, accepted, external);
         } catch (RuntimeException | Error failure) {
             if (fileIO != null) ResourceCloser.closeOnFailure(failure, fileIO);
             if (catalog instanceof AutoCloseable owned) ResourceCloser.closeOnFailure(failure, owned);

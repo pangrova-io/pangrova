@@ -101,6 +101,9 @@ public class PaimonConnectorFactory implements ConnectorFactory {
     @Override
     public Connector create(String catalogName, Map<String, String> config, ConnectorContext context) {
         validateConfiguration(config);
+        var external = context == null
+                ? java.util.Optional.<org.pangrova.connector.api.metadata.ExternalSourceRegistrationService>empty()
+                : context.externalSourceRegistration();
         if ("pangrova".equals(config.get(METASTORE_KEY))) {
             var managed = context.managedSourceCatalog();
             var host = managed.map(source -> {
@@ -116,12 +119,13 @@ public class PaimonConnectorFactory implements ConnectorFactory {
                     .map(PaimonCompactionAuthority.Provider.class::cast)
                     .map(PaimonCompactionAuthority.Provider::paimonMowCompactionQualification)
                     .orElse(PaimonCompactionAuthority.MowQualification.NONE);
-            return new PaimonServingConnector(catalogName, config, host, compaction, compactionProviders, mow);
+            return new PaimonServingConnector(catalogName, config, host, compaction,
+                    compactionProviders, mow, external);
         }
         String tempDir = config.getOrDefault("temp-dir", defaultTempDir());
         Catalog catalog = buildCatalog(config);
         try {
-            return new PaimonConnector(catalogName, catalog, tempDir);
+            return new PaimonConnector(catalogName, catalog, tempDir, external);
         } catch (RuntimeException | Error failure) {
             ResourceCloser.closeOnFailure(failure, catalog);
             throw failure;

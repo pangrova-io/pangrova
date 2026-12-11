@@ -2903,6 +2903,11 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         return new JdbcExternalLanceEvidence(dataSource, deployment, executionFence);
     }
 
+    /** Independent metadata-only original format registration; no managed publication or Lance evidence. */
+    public JdbcExternalTableMetadata externalTableMetadata() {
+        return new JdbcExternalTableMetadata(dataSource, deployment, executionFence);
+    }
+
     @Override public void registerExternal(ExternalSourceRegistration registration) {
         transaction(connection -> {
             guard.requireCatalog(connection, registration.key().tenant());

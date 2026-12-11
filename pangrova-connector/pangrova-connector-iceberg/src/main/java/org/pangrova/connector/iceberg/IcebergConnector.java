@@ -8,6 +8,7 @@ import org.pangrova.connector.api.plugin.Connector;
 import org.pangrova.connector.api.exception.ConnectorException;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.connector.api.metadata.ExternalSourceRegistrationService;
 import org.pangrova.connector.api.data.ConnectorPageSinkProvider;
 import org.pangrova.connector.api.data.ConnectorPageSourceProvider;
 import org.pangrova.connector.api.metadata.ConnectorSplitManager;
@@ -74,12 +75,19 @@ public class IcebergConnector implements Connector {
     IcebergConnector(String catalogName, Catalog catalog, FileIO fileIO,
                      java.util.Set<String> accessibleEncryptionKeys, boolean exactTableNameLookup,
                      IcebergAcceptedReads reads) {
+        this(catalogName, catalog, fileIO, accessibleEncryptionKeys, exactTableNameLookup, reads, Optional.empty());
+    }
+
+    IcebergConnector(String catalogName, Catalog catalog, FileIO fileIO,
+                     java.util.Set<String> accessibleEncryptionKeys, boolean exactTableNameLookup,
+                     IcebergAcceptedReads reads, Optional<ExternalSourceRegistrationService> externalRegistration) {
         this.catalogName = catalogName;
         this.catalog = catalog;
         this.ownedFileIO = fileIO;
         this.metadata = new IcebergMetadata(catalog, catalogName,
                 IcebergMetadata.DEFAULT_PIN_TTL_MS, IcebergMetadata.DEFAULT_COMMIT_TIMEOUT_MS,
-                accessibleEncryptionKeys, fileIO, exactTableNameLookup, reads);
+                accessibleEncryptionKeys, fileIO, exactTableNameLookup,
+                new IcebergMetadata.HostPorts(reads, externalRegistration));
         this.splitManager = new IcebergSplitManager(catalogName, catalog, new IcebergExpressionToSubstrait(), metadata);
         this.pageSourceProvider = new IcebergPageSourceProvider(catalog);
         this.materializationSourceProvider = new IcebergMaterializationSourceProvider(catalogName, catalog, reads);

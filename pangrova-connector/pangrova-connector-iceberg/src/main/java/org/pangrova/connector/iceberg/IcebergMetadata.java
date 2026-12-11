@@ -10,6 +10,7 @@ import org.pangrova.connector.iceberg.write.IcebergCompactionExecutor;
 import org.pangrova.connector.iceberg.write.IcebergCompactionMaintenance;
 import org.pangrova.connector.api.compaction.CompactionMaintenanceProvider;
 import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.connector.api.metadata.ExternalSourceRegistrationService;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.SnapshotExpirationArgumentPolicy;
 import org.pangrova.types.enums.PangrovaType;
@@ -67,6 +68,9 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
     private final IcebergWriteCommitter writeCommitter;
     private final IcebergIndexAccessors indexAccessors;
     private final IcebergViewStore viewStore;
+    private final Optional<ExternalSourceRegistrationService> externalRegistration;
+
+    record HostPorts(IcebergAcceptedReads reads, Optional<ExternalSourceRegistrationService> externalRegistration) {}
 
     public IcebergMetadata(Catalog catalog, String catalogName) {
         this(catalog, catalogName, DEFAULT_PIN_TTL_MS, DEFAULT_COMMIT_TIMEOUT_MS, Set.of(), null);
@@ -99,22 +103,27 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
                     long commitTimeoutMs, Set<String> accessibleEncryptionKeys,
                     org.apache.iceberg.io.FileIO fileIO, boolean exactTableNameLookup) {
         this(catalog, catalogName, pinTtlMs, commitTimeoutMs, accessibleEncryptionKeys, fileIO,
-                exactTableNameLookup, IcebergAcceptedReads.NONE);
+                exactTableNameLookup, new HostPorts(IcebergAcceptedReads.NONE, Optional.empty()));
     }
 
     IcebergMetadata(Catalog catalog, String catalogName, long pinTtlMs,
                     long commitTimeoutMs, Set<String> accessibleEncryptionKeys,
-                    org.apache.iceberg.io.FileIO fileIO, boolean exactTableNameLookup, IcebergAcceptedReads reads) {
-        super(catalog, catalogName, pinTtlMs, accessibleEncryptionKeys, exactTableNameLookup, reads);
+                    org.apache.iceberg.io.FileIO fileIO, boolean exactTableNameLookup, HostPorts ports) {
+        super(catalog, catalogName, pinTtlMs, accessibleEncryptionKeys, exactTableNameLookup, ports.reads());
+        this.externalRegistration = java.util.Objects.requireNonNull(ports.externalRegistration());
         this.catalog = catalog;
         this.catalogName = catalogName;
         this.maintenanceProcedures = new IcebergMaintenanceProcedures(catalog);
-        this.acceptedPublications = reads;
+        this.acceptedPublications = ports.reads();
         this.notifier = new IcebergCommitNotifier(catalogName);
         this.writeCommitter = new IcebergWriteCommitter(catalog, catalogName, commitTimeoutMs, notifier);
         this.indexAccessors = new IcebergIndexAccessors(
-                catalog, fileIO, nativeIndexEvaluator, notifier, reads);
+                catalog, fileIO, nativeIndexEvaluator, notifier, ports.reads());
         this.viewStore = new IcebergViewStore(catalogName);
+    }
+
+    @Override public Optional<ExternalSourceRegistrationService> externalSourceRegistration(ConnectorSession session) {
+        return externalRegistration;
     }
 
     @Override
