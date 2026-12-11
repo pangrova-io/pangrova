@@ -9,7 +9,8 @@ use std::{
 use arrow_array::{Array, LargeBinaryArray, RecordBatch, RecordBatchIterator, RecordBatchReader, StringArray, StructArray, UInt64Array};
 use arrow_schema::{ArrowError, DataType, Schema, SchemaRef};
 use futures::TryStreamExt;
-use lance::{dataset::{InsertBuilder, WriteMode, WriteParams}, session::{Session, UnregisteredExternalBlobPolicy}};
+use lance::{blob::{BlobDescriptor, BlobDescriptorArrayBuilder, BlobFile, BlobWriteSources},
+    dataset::{InsertBuilder, WriteMode, WriteParams}, session::{Session, UnregisteredExternalBlobPolicy}};
 use lance_core::{datatypes::BlobV2Layout, Error, Result};
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_io::object_store::ObjectStoreRegistry;
@@ -27,7 +28,7 @@ use uuid::Uuid;
 
 use crate::{
     blob_descriptor::BlobPlacement, control_metadata::observe,
-    exact_object::{ExactObject, ExactReadOnlyStore},
+    exact_object::{ExactObject, ExactReadOnlyStore, MetadataReadBudget},
     managed_blob_stage_store::{ManagedBlobStageProvider, STAGE_URI},
     private_generated_stage::GeneratedStageStore,
     modern_read::{ReadMembership, SnapshotReadInput, SnapshotReadSession},
@@ -302,6 +303,118 @@ pub(crate) async fn digest_object_window(object: &ExactObject, window: usize) ->
     let mut stream = object.stream_range(0..object.size(), window).await?;
     while let Some(bytes) = stream.try_next().await? { hash.update(bytes); }
     Ok(hash.finalize().into())
+}
+
+/// A resolved range supplied by the original, retained read owner. Neither a
+/// location string nor a client-supplied URI can construct an SDK read here.
+pub(crate) struct ResolvedManagedBlobSource {
+    pub(crate) row: usize,
+    pub(crate) object: ExactObject,
+    pub(crate) offset: u64,
+    pub(crate) length: u64,
+    pub(crate) sha256: [u8; 32],
+}
+
+/// Convert the original singleton whole-object logical field into official
+/// writer-prepared leaves. The same original read grant covers both hashing
+/// and the SDK's subsequent bounded copy. Only explicitly resolved cells can
+/// use this path; ordinary NULL/empty/inline semantics are unchanged.
+pub(crate) async fn prepare_resolved_blob_batch(
+    batch: RecordBatch, references: Vec<ResolvedManagedBlobSource>,
+    source_budget: &MetadataReadBudget, inline_copy_budget: usize,
+) -> Result<(RecordBatch, BlobWriteSources, Vec<Option<MediaFact>>)> {
+    let schema = batch.schema();
+    let fields = managed_schema_fields(&schema)?;
+    if fields.len() != 1 || batch.num_rows() == 0
+        || !media_fact_capacity(batch.num_rows(), fields.len())
+        || batch.get_array_memory_size() > MAX_BATCH_BYTES
+        || inline_copy_budget > MAX_BATCH_BYTES || references.is_empty()
+        || references.len() > batch.num_rows() {
+        return Err(invalid("Managed Blob resolved input exceeds its original batch grant"));
+    }
+    let field = fields[0];
+    let logical = batch.column(field).as_any().downcast_ref::<StructArray>()
+        .ok_or_else(|| invalid("Managed Blob resolved input requires its frozen logical struct"))?;
+    let data = logical.column(0).as_any().downcast_ref::<LargeBinaryArray>()
+        .ok_or_else(|| invalid("Managed Blob resolved input lacks logical bytes"))?;
+    let uri = logical.column(1).as_any().downcast_ref::<StringArray>()
+        .ok_or_else(|| invalid("Managed Blob resolved input lacks logical URI field"))?;
+    let range = if logical.num_columns() == 4 {
+        Some((logical.column(2).as_any().downcast_ref::<UInt64Array>()
+            .ok_or_else(|| invalid("Managed Blob position is not UInt64"))?,
+            logical.column(3).as_any().downcast_ref::<UInt64Array>()
+            .ok_or_else(|| invalid("Managed Blob size is not UInt64"))?))
+    } else { None };
+    let reference_count = references.len();
+    let mut references = references.into_iter().map(|source| (source.row, source))
+        .collect::<BTreeMap<_, _>>();
+    if references.len() != reference_count || references.keys().any(|row| *row >= batch.num_rows()) {
+        return Err(invalid("Managed Blob resolved source row is outside its original batch"));
+    }
+    let mut sources = BlobWriteSources::default();
+    let mut descriptors = BlobDescriptorArrayBuilder::for_field(schema.field(field))?;
+    let mut witnesses = Vec::new();
+    witnesses.try_reserve_exact(batch.num_rows())
+        .map_err(|_| invalid("Managed Blob resolved media witness allocation"))?;
+    let mut copied = 0usize;
+    for row in 0..batch.num_rows() {
+        if let Some(source) = references.remove(&row) {
+            // The logical cell is an occupied, deliberately payload-free
+            // placeholder selected by the original typed reference. It must
+            // not conceal inline bytes or carry an external URI.
+            if logical.is_null(row) || !data.is_null(row) || !uri.is_null(row)
+                || range.is_some_and(|(position, size)| !position.is_null(row) || !size.is_null(row))
+                || source.length == 0 || source.length > MAX_STAGE_BYTES {
+                return Err(invalid("Managed Blob resolved source conflicts with its original logical cell"));
+            }
+            let end = source.offset.checked_add(source.length)
+                .filter(|end| *end <= source.object.size())
+                .ok_or_else(|| invalid("Managed Blob resolved source exceeds its exact object"))?;
+            let witness = sha256_exact_blob_range(&source.object, source.offset..end, source_budget).await?;
+            if witness != source.sha256 {
+                return Err(invalid("Managed Blob resolved payload differs from its original digest"));
+            }
+            let path = source.object.location().clone();
+            let scoped = Arc::new(scoped_lance_store(Arc::new(ExactReadOnlyStore::with_budget(
+                source.object, source_budget.clone()))));
+            let blob = BlobFile::new_packed(scoped, path, source.offset, source.length);
+            descriptors.push(sources.add_blob_file(blob)?)?;
+            witnesses.push(Some(MediaFact { size: source.length, digest: witness }));
+        } else if logical.is_null(row) {
+            descriptors.push_null()?;
+            witnesses.push(None);
+        } else {
+            if data.is_null(row) || !uri.is_null(row)
+                || range.is_some_and(|(position, size)| !position.is_null(row) || !size.is_null(row)) {
+                return Err(invalid("Managed Blob inline input cannot reference an undeclared object"));
+            }
+            let value = data.value(row);
+            copied = copied.checked_add(value.len()).filter(|n| *n <= inline_copy_budget)
+                .ok_or_else(|| invalid("Managed Blob inline copy exceeds its original decoded grant"))?;
+            descriptors.push(BlobDescriptor::Inline { data: bytes::Bytes::copy_from_slice(value) })?;
+            witnesses.push(Some(MediaFact { size: value.len() as u64, digest: Sha256::digest(value).into() }));
+        }
+    }
+    let (prepared_field, prepared_values) = descriptors.finish()?.into_parts();
+    let mut prepared_fields = schema.fields().iter().cloned().collect::<Vec<_>>();
+    prepared_fields[field] = Arc::new(prepared_field);
+    let mut values = batch.columns().to_vec();
+    values[field] = prepared_values;
+    let prepared = RecordBatch::try_new(Arc::new(Schema::new_with_metadata(
+        prepared_fields, schema.metadata().clone())), values)?;
+    if prepared.get_array_memory_size() > MAX_BATCH_BYTES {
+        return Err(invalid("Managed Blob prepared batch exceeds the original Arrow envelope"));
+    }
+    Ok((prepared, sources, witnesses))
+}
+
+async fn sha256_exact_blob_range(object: &ExactObject, range: std::ops::Range<u64>,
+        budget: &MetadataReadBudget) -> Result<[u8; 32]> {
+    budget.charge(range.end - range.start)?;
+    let mut stream = object.stream_range(range, CHUNK).await?;
+    let mut digest = Sha256::new();
+    while let Some(bytes) = stream.try_next().await? { digest.update(bytes); }
+    Ok(digest.finalize().into())
 }
 
 /// Actual official uncommitted InsertBuilder produces the physical data
@@ -767,6 +880,200 @@ pub(crate) mod tests {
             Arc::new(Int64Array::from(vec![0, 1, 2, 3])), Arc::new(blob),
         ]).unwrap();
         Box::new(RecordBatchIterator::new(vec![Ok(batch)], schema))
+    }
+
+    /// Isolated official SDK proof for a completed payload larger than the entire
+    /// inline Arrow batch allowance. It does not qualify the Pangrova source
+    /// authority, external URI admission, provider transfer or distributed commit.
+    #[test]
+    fn official_sdk_uploaded_blob_part_preserves_exact_append_history_with_bounded_batches() {
+        sdk_payload_append(false);
+    }
+
+    #[test]
+    fn official_sdk_exact_held_range_copies_large_blob_with_bounded_arrow_and_preserves_history() {
+        sdk_payload_append(true);
+    }
+
+    fn sdk_payload_append(copy_from_exact_range: bool) {
+        use std::io::Write;
+        use lance::{Dataset, blob::{BlobDescriptorArrayBuilder, BlobWriteSources},
+            dataset::{CommitBuilder, DataFileTarget}};
+        use lance_file::writer::FileWriterOptions;
+        use lance_table::format::Fragment;
+
+        struct FixtureRoot(std::path::PathBuf);
+        impl Drop for FixtureRoot {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        const PAYLOAD: u64 = 48 * 1024 * 1024 + 17;
+        const WINDOW: usize = 64 * 1024;
+        let directory = FixtureRoot(std::env::temp_dir().join(format!(
+            "pangrova-official-uploaded-blob-{}", Uuid::new_v4())));
+        std::fs::create_dir(&directory.0).unwrap();
+        let dataset_path = directory.0.join("dataset");
+        let dataset_uri = dataset_path.to_str().unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2)
+            .enable_all().build().unwrap();
+        runtime.block_on(async {
+            let initial = ordinary_media(false);
+            let logical_schema = initial.schema();
+            let base = Arc::new(Dataset::write(initial, dataset_uri, Some(WriteParams {
+                mode: WriteMode::Create,
+                data_storage_version: Some(LanceFileVersion::V2_2),
+                enable_stable_row_ids: true,
+                ..Default::default()
+            })).await.unwrap());
+            assert_eq!(base.manifest.version, 1);
+            assert_eq!(base.manifest.next_row_id, 4);
+            assert!(base.manifest.has_managed_blobs());
+            let inherited = base.manifest.fragments.iter().flat_map(|fragment|
+                fragment.files.iter().map(|file| file.path.clone())).collect::<Vec<_>>();
+
+            // Supply an actually completed local immutable upload, never a raw
+            // user URI or a LargeBinary containing the large payload.
+            let relative = "_blobs/fixture/attempt-one/value.payload";
+            let upload = if copy_from_exact_range { directory.0.join("held-source.payload") }
+                else { dataset_path.join(relative) };
+            let source_offset = if copy_from_exact_range { 137 } else { 0 };
+            std::fs::create_dir_all(upload.parent().unwrap()).unwrap();
+            let mut window = [0u8; WINDOW];
+            let mut digest = Sha256::new();
+            let mut offset = 0u64;
+            let mut file = std::fs::OpenOptions::new().write(true).create_new(true)
+                .open(&upload).unwrap();
+            if copy_from_exact_range { file.write_all(&[23u8; 137]).unwrap(); }
+            while offset < PAYLOAD {
+                let count = (PAYLOAD - offset).min(WINDOW as u64) as usize;
+                for (index, value) in window[..count].iter_mut().enumerate() {
+                    *value = ((offset + index as u64) % 251) as u8;
+                }
+                file.write_all(&window[..count]).unwrap();
+                digest.update(&window[..count]);
+                offset += count as u64;
+            }
+            if copy_from_exact_range { file.write_all(&[31u8; 127]).unwrap(); }
+            file.sync_all().unwrap();
+            drop(file);
+            let expected: [u8; 32] = digest.finalize().into();
+            let original_length = PAYLOAD + if copy_from_exact_range { 264 } else { 0 };
+            assert_eq!(std::fs::metadata(&upload).unwrap().len(), original_length);
+
+            let source_budget = MetadataReadBudget::new(PAYLOAD * 2);
+            let (batch, sources) = if copy_from_exact_range {
+                // The held local fixture object has an actual observed
+                // immutable identity; no URI-to-provider resolution occurs.
+                // Production must provide a historical provider receipt.
+                let path = Path::from_absolute_path(&upload).unwrap();
+                let store = Arc::new(object_store::local::LocalFileSystem::new());
+                let receipt = observe(store.as_ref(), &path, None).await.unwrap();
+                let exact = ExactObject::new(store, receipt,
+                    crate::joined_owner::JOINED_RANGE_BYTES).unwrap();
+                let DataType::Struct(fields) = logical_schema.field(1).data_type() else { unreachable!() };
+                let logical = StructArray::new(fields.clone(), vec![
+                    Arc::new(LargeBinaryArray::from_iter([None, None, Some(b"".as_slice())])),
+                    Arc::new(StringArray::from(vec![None::<&str>; 3])),
+                ], Some(NullBuffer::from(vec![true, false, true])));
+                let input = RecordBatch::try_new(logical_schema.clone(), vec![
+                    Arc::new(Int64Array::from(vec![4, 5, 6])), Arc::new(logical),
+                ]).unwrap();
+                let (prepared, sources, facts) = prepare_resolved_blob_batch(input,
+                    vec![ResolvedManagedBlobSource { row: 0, object: exact,
+                        offset: source_offset, length: PAYLOAD, sha256: expected }],
+                    &source_budget, 0).await.unwrap();
+                assert_eq!(facts, vec![Some(MediaFact { size: PAYLOAD, digest: expected }),
+                    None, Some(MediaFact { size: 0, digest: Sha256::digest([]).into() })]);
+                assert_eq!(source_budget.remaining(), PAYLOAD);
+                (prepared, sources)
+            } else {
+                // The official SDK resolves only this actual completed
+                // destination object, not a payload embedded in Arrow.
+                let mut sources = BlobWriteSources::default();
+                let mut descriptors = BlobDescriptorArrayBuilder::for_field(logical_schema.field(1)).unwrap();
+                descriptors.push(sources.add_uploaded_blob(Path::parse(relative).unwrap(), PAYLOAD).unwrap()).unwrap();
+                descriptors.push_null().unwrap();
+                descriptors.push_inline(bytes::Bytes::new()).unwrap();
+                let (field, array) = descriptors.finish().unwrap().into_parts();
+                let schema = Arc::new(Schema::new_with_metadata(
+                    vec![logical_schema.field(0).clone(), field], logical_schema.metadata().clone()));
+                let batch = RecordBatch::try_new(schema,
+                    vec![Arc::new(Int64Array::from(vec![4, 5, 6])), array]).unwrap();
+                (batch, sources)
+            };
+            assert!(batch.get_array_memory_size() < 1024 * 1024);
+            let target = DataFileTarget::new(None, Arc::new(base.schema().clone()),
+                ConcreteFileVersion::V2_2).unwrap();
+            let options = FileWriterOptions {
+                data_cache_bytes: Some(1024 * 1024),
+                max_page_bytes: Some(1024 * 1024),
+                keep_original_array: Some(false),
+            };
+            let part = base.write_data_file_part_with_blob_sources(&target, None,
+                futures::stream::iter([Ok((batch, sources))]), options).await.unwrap();
+            assert_eq!(part.num_rows(), 3);
+            assert!(part.size_bytes() < 4 * 1024 * 1024);
+            if copy_from_exact_range { assert_eq!(source_budget.remaining(), 0); }
+            let data_file = base.concat_data_file_parts(&target, &[part]).await.unwrap();
+            assert_eq!(base.latest_version_id().await.unwrap(), 1);
+
+            // SDK commit is confined to the isolated local fixture; the
+            // Pangrova production owner must independently supply its CAS.
+            let mut fragment = Fragment::new(0).with_physical_rows(3);
+            fragment.files.push(data_file);
+            let operation = Operation::Append { fragments: vec![fragment] };
+            validate_operation(Some(base.manifest.as_ref()), &operation).unwrap();
+            let transaction = TransactionBuilder::new(1, operation)
+                .uuid(Uuid::new_v4().hyphenated().to_string()).build();
+            let appended = Arc::new(CommitBuilder::new(base.clone())
+                .with_max_retries(0).execute(transaction).await.unwrap());
+            assert_eq!(appended.manifest.version, 2);
+            assert_eq!(appended.manifest.next_row_id, 7);
+            assert!(appended.manifest.has_managed_blobs());
+            assert_eq!(appended.manifest.fragments.iter().take(base.manifest.fragments.len())
+                .flat_map(|fragment| fragment.files.iter().map(|file| file.path.clone()))
+                .collect::<Vec<_>>(), inherited);
+            target.finish(&appended).await.unwrap();
+            assert_eq!(std::fs::metadata(&upload).unwrap().len(), original_length);
+
+            let mut actual = appended.take_blobs_by_indices(&[4, 5, 6], "payload").await.unwrap();
+            let large = actual[0].take().unwrap();
+            assert_eq!(large.size(), PAYLOAD);
+            assert!(actual[1].is_none());
+            let empty = actual[2].take().unwrap();
+            assert_eq!(empty.size(), 0);
+            let mut observed = Sha256::new();
+            let mut position = 0u64;
+            while position < PAYLOAD {
+                let end = (position + WINDOW as u64).min(PAYLOAD);
+                let range = large.read_range(position..end).await.unwrap();
+                assert_eq!(range.len() as u64, end - position);
+                observed.update(range);
+                position = end;
+            }
+            assert_eq!(<[u8; 32]>::from(observed.finalize()), expected);
+            large.close().await.unwrap();
+            empty.close().await.unwrap();
+
+            // Reopen the original immutable history instead of reading latest.
+            let history = Arc::new(appended.checkout_version(1).await.unwrap());
+            assert_eq!(history.manifest.version, 1);
+            assert_eq!(history.manifest.next_row_id, 4);
+            let mut before = history.take_blobs_by_indices(&[0, 1, 2, 3], "payload").await.unwrap();
+            assert!(before[0].is_none());
+            let old_empty = before[1].take().unwrap();
+            let old_inline = before[2].take().unwrap();
+            let old_managed = before[3].take().unwrap();
+            assert_eq!(old_empty.size(), 0);
+            assert_eq!(old_inline.read_range(0..3).await.unwrap().as_ref(), b"abc");
+            assert_eq!(old_managed.size(), 2 * 1024 * 1024);
+            assert_eq!(old_managed.read_range(64 * 1024..128 * 1024).await.unwrap().as_ref(),
+                &[7u8; WINDOW]);
+            for handle in [old_empty, old_inline, old_managed] {
+                handle.close().await.unwrap();
+            }
+        });
     }
 
     #[test]
