@@ -4,6 +4,8 @@
 // Lifecycle: PENDING → RUNNING → FLUSHING → FINISHED/FAILED/CANCELLED
 // Terminal states are monotonic — no further transitions once reached.
 #include "engine/executor/driver/TaskExecutor.h"
+#include "engine/executor/driver/SelectedSourceReads.h"
+#include "lance/SelectedLanceReadUnit.h"
 
 #include <chrono>
 #include <stdexcept>
@@ -22,6 +24,62 @@ namespace pangrova::executor {
 
 const std::string& TaskExecutor::callbackContext() const { return config_.callback_context; }
 bool TaskExecutor::isResultTask() const { return config_.is_result_task; }
+
+void attachOriginalSelectedLanceReads(TaskExecutorConfig& config) {
+  using namespace protocol::v2;
+  struct StorageOwner final {
+    std::shared_ptr<const ObjectStoreExecutionBinding> storage;
+    std::shared_ptr<const lance::LanceStorageContext> authority;
+  };
+  std::unordered_map<std::string, StorageOwner> owners;
+  for (auto& split : config.splits) {
+    if (split.file_format != pangrova::split::FileFormatType::LANCE) continue;
+    FileSplitDetail detail;
+    if (!detail.ParseFromString(split.lance_read_unit)) {
+      throw std::invalid_argument("Invalid original parsed Lance read unit");
+    }
+    if (!detail.has_scan_partition() || !detail.scan_partition().has_exact_read_receipts()) continue;
+    const auto& partition = detail.scan_partition();
+    const auto& accepted = partition.accepted_snapshot();
+    const bool read = config.task_type == TASK_KIND_READ && config.operator_bindings.empty();
+    bool exportPartition = false;
+    if (config.task_type == TASK_KIND_BACKGROUND_EXPORT && config.operator_bindings.size() == 1) {
+      const auto& binding = config.operator_bindings.begin()->second;
+      const auto& output = binding.output_artifact();
+      exportPartition = binding.has_output_artifact() && output.has_tabular_output_schema() &&
+          output.execution_kind() == ARTIFACT_EXECUTION_KIND_EXPORT &&
+          output.work_kind() == ARTIFACT_WORK_KIND_RELATIONAL_PARTITION;
+    }
+    if ((!read && !exportPartition) || split.selected_lance || !partition.has_accepted_snapshot() || !accepted.has_catalog() ||
+        accepted.tenant_id() != config.tenant_id || config.tenant_id.empty() ||
+        accepted.dataset_uri() != split.file_path || std::to_string(accepted.version()) != split.source_snapshot ||
+        split.data_object_id != accepted.table_id() + ":" + std::to_string(accepted.version()) + ":" +
+            std::to_string(partition.partition_id()) || split.start_offset != 0 || split.length != 0 ||
+        config.deadline_epoch_ms <= 0 || config.resource_limit.max_object_store_read_bytes <= 0 ||
+        config.resource_limit.max_memory_bytes <= 0 || config.owner_id.empty() ||
+        config.owner_incarnation.empty() || config.owner_fencing_token == 0) {
+      throw std::invalid_argument("Selected Lance read requires its original admitted task and bounded grant");
+    }
+    // The parser supplied this canonical Worker-local storage binding from
+    // the actual resolved deployment. Reuse one local owner per exact binding.
+    auto found = owners.find(split.storage_binding);
+    if (found == owners.end()) {
+      auto storage = std::make_shared<ObjectStoreExecutionBinding>();
+      if (!storage->ParseFromString(split.storage_binding) || !storage->has_s3() ||
+          storage->tenant_id() != config.tenant_id || !storage->has_catalog()) {
+        throw std::invalid_argument("Selected Lance read requires its original local S3 storage");
+      }
+      auto authority = std::make_shared<const lance::LanceStorageContext>(split.storage_binding);
+      found = owners.emplace(split.storage_binding, StorageOwner{std::move(storage), std::move(authority)}).first;
+    }
+    if (found->second.storage->catalog().SerializeAsString() != accepted.catalog().SerializeAsString()) {
+      throw std::invalid_argument("Selected Lance read differs from its original resolved catalog");
+    }
+    split.selected_lance = lance::SelectedLanceReadUnit::fromOriginalS3(
+        partition, found->second.storage, found->second.authority);
+  }
+}
+
 
 TaskExecutor::TaskExecutor(TaskExecutorConfig config)
     : config_(std::move(config)),

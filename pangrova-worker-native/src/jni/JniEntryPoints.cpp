@@ -24,6 +24,7 @@
 #include "command/StatusSerializer.h"
 #include "command/task/TaskRequestParser.h"
 #include "jni/RuntimeInitializer.h"
+#include "engine/executor/driver/SelectedSourceReads.h"
 #include "command/resource/HandleRegistry.h"
 #include "engine/observability/NativeTracer.h"
 #include "engine/observability/PangrovaLog.h"
@@ -131,6 +132,7 @@ int64_t createTaskExecutor(JNIEnv* env, protocol::v2::TaskRequest request,
   const auto handle = registry.reserveCreation(creationIdentity(request));
   try {
     auto config = taskConfigFromRequest(request);
+    executor::attachOriginalSelectedLanceReads(config);
     config.function_catalog = NativeEngineLifecycle::instance()
         .functionCatalogStartup()->requirePublished();
     config.function_registry = config.function_catalog->registry();
