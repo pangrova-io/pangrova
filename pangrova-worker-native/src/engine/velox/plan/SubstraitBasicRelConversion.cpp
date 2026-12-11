@@ -189,6 +189,16 @@ core::PlanNodePtr topNInput(const core::RowNumberNode& rowNumber,
 
 }  // namespace
 
+std::optional<std::string> VeloxPlanConverter::selectedNamedSource(const substrait::ReadRel& read) const {
+  if (selected_source_names_.empty() || !read.has_named_table() || read.named_table().names_size() != 3) {
+    return std::nullopt;
+  }
+  const auto& names = read.named_table().names();
+  auto qualified = names.Get(0) + "." + names.Get(1) + "." + names.Get(2);
+  if (!selected_source_names_.contains(qualified)) return std::nullopt;
+  return qualified;
+}
+
 std::shared_ptr<const core::PlanNode> VeloxPlanConverter::convertReadRel(
     const substrait::ReadRel& read,
     const std::vector<split::SplitConfig>& splits) {
@@ -218,22 +228,18 @@ std::shared_ptr<const core::PlanNode> VeloxPlanConverter::convertReadRel(
     // The existing retrieval split override transports exact per-node
     // assignments. For private retained sources, match the original full
     // three-part ReadRel identity here; do not use runner suffix/broadcast.
-    if (!selected_source_names_.empty() && read.has_named_table() && read.named_table().names_size() == 3) {
-      const auto& names = read.named_table().names();
-      const auto qualified = names.Get(0) + "." + names.Get(1) + "." + names.Get(2);
-      if (selected_source_names_.contains(qualified)) {
-        std::vector<split::SplitConfig> selected;
-        for (const auto& candidate : splits) {
-          if (candidate.table_name != qualified) continue;
-          if (!candidate.selected_lance) {
-            throw std::invalid_argument("Selected Lance occurrence cannot mix ordinary path inputs");
-          }
-          selected.push_back(candidate);
+    if (const auto qualified = selectedNamedSource(read)) {
+      std::vector<split::SplitConfig> selected;
+      for (const auto& candidate : splits) {
+        if (candidate.table_name != *qualified) continue;
+        if (!candidate.selected_lance) {
+          throw std::invalid_argument("Selected Lance occurrence cannot mix ordinary path inputs");
         }
-        if (selected.empty() ||
-            !scan_node_split_overrides_.emplace(source->id(), std::move(selected)).second) {
-          throw std::invalid_argument("Selected Lance occurrence requires one exact source assignment");
-        }
+        selected.push_back(candidate);
+      }
+      if (selected.empty() ||
+          !scan_node_split_overrides_.emplace(source->id(), std::move(selected)).second) {
+        throw std::invalid_argument("Selected Lance occurrence requires one exact source assignment");
       }
     }
   }

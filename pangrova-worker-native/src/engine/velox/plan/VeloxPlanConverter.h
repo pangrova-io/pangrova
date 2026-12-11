@@ -278,6 +278,7 @@ class VeloxPlanConverter {
       const substrait::Expression::MaskExpression::MapSelect& selection,
       facebook::velox::core::TypedExprPtr value, bool maintain);
 
+  std::optional<std::string> selectedNamedSource(const substrait::ReadRel& read) const;
   std::shared_ptr<const facebook::velox::core::PlanNode> convertReadRel(
       const substrait::ReadRel& read_rel,
       const std::vector<split::SplitConfig>& splits);

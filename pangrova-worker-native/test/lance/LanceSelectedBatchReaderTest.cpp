@@ -308,9 +308,20 @@ void verifyOrderedMaterializationReceipt(const std::vector<split::SplitConfig>& 
   EXPECT_EQ(expected, 4);
 }
 
-class LanceSelectedBatchReaderTest : public LanceDatasetTestFixture {};
+class LanceSelectedBatchReaderTest : public LanceDatasetTestFixture {
+ protected:
+  void verifySelectedDelivery(bool projectOutput);
+};
 
 TEST_F(LanceSelectedBatchReaderTest, ImportsOriginalRowsInFrozenOrderAndOwnsBuffersAcrossCursorClose) {
+  verifySelectedDelivery(false);
+}
+
+TEST_F(LanceSelectedBatchReaderTest, EmitsReorderedSubsetThroughFlightWithOriginalPhysicalReceipts) {
+  verifySelectedDelivery(true);
+}
+
+void LanceSelectedBatchReaderTest::verifySelectedDelivery(bool projectOutput) {
   const auto root = writeSimpleDataset(3);
   const auto original = pangrova::test::LanceManagedSourceTestAuthority::reference(root, 1);
   const auto page = pangrova::test::testScanPage(root, 1, pangrova::test::testStorageBinding(root));
@@ -462,9 +473,17 @@ TEST_F(LanceSelectedBatchReaderTest, ImportsOriginalRowsInFrozenOrderAndOwnsBuff
   for (int i = 0; i < 2; ++i) {
     schema->mutable_struct_()->add_types()->mutable_i64()->set_nullability(substrait::Type::NULLABILITY_NULLABLE);
   }
-  planRoot->add_names("name");
-  planRoot->add_names("id");
-  planRoot->add_names("position");
+  if (projectOutput) {
+    auto* emit = read->mutable_common()->mutable_emit();
+    emit->add_output_mapping(1);
+    emit->add_output_mapping(0);
+    planRoot->add_names("id");
+    planRoot->add_names("name");
+  } else {
+    planRoot->add_names("name");
+    planRoot->add_names("id");
+    planRoot->add_names("position");
+  }
   const auto planBytes = pangrova::test::canonicalTestPlan(plan).SerializeAsString();
   config.substrait_plan.assign(planBytes.begin(), planBytes.end());
   split::SplitConfig selected;
@@ -535,20 +554,25 @@ TEST_F(LanceSelectedBatchReaderTest, ImportsOriginalRowsInFrozenOrderAndOwnsBuff
     ASSERT_TRUE(chunk.ok()) << chunk.status().ToString();
     if (!chunk->data) break;
     ++clientBatches;
-    ASSERT_EQ(chunk->data->num_columns(), 3);
-    EXPECT_EQ(chunk->data->schema()->field(0)->name(), "name");
-    EXPECT_EQ(chunk->data->schema()->field(1)->name(), "id");
-    EXPECT_EQ(chunk->data->schema()->field(2)->name(), "position");
-    ASSERT_EQ(chunk->data->column(0)->type_id(), arrow::Type::STRING);
-    ASSERT_EQ(chunk->data->column(1)->type_id(), arrow::Type::INT64);
-    ASSERT_EQ(chunk->data->column(2)->type_id(), arrow::Type::INT64);
-    auto name = std::static_pointer_cast<arrow::StringArray>(chunk->data->column(0));
-    auto ids = std::static_pointer_cast<arrow::Int64Array>(chunk->data->column(1));
-    auto offsets = std::static_pointer_cast<arrow::Int64Array>(chunk->data->column(2));
+    ASSERT_EQ(chunk->data->num_columns(), projectOutput ? 2 : 3);
+    const int idIndex = projectOutput ? 0 : 1;
+    const int nameIndex = projectOutput ? 1 : 0;
+    EXPECT_EQ(chunk->data->schema()->field(idIndex)->name(), "id");
+    EXPECT_EQ(chunk->data->schema()->field(nameIndex)->name(), "name");
+    ASSERT_EQ(chunk->data->column(idIndex)->type_id(), arrow::Type::INT64);
+    ASSERT_EQ(chunk->data->column(nameIndex)->type_id(), arrow::Type::STRING);
+    auto ids = std::static_pointer_cast<arrow::Int64Array>(chunk->data->column(idIndex));
+    auto name = std::static_pointer_cast<arrow::StringArray>(chunk->data->column(nameIndex));
+    std::shared_ptr<arrow::Int64Array> offsets;
+    if (!projectOutput) {
+      EXPECT_EQ(chunk->data->schema()->field(2)->name(), "position");
+      ASSERT_EQ(chunk->data->column(2)->type_id(), arrow::Type::INT64);
+      offsets = std::static_pointer_cast<arrow::Int64Array>(chunk->data->column(2));
+    }
     for (int64_t i = 0; i < chunk->data->num_rows(); ++i, ++expected) {
       EXPECT_EQ(name->GetString(i), "row_" + std::to_string(expected));
       EXPECT_EQ(ids->Value(i), expected);
-      EXPECT_EQ(offsets->Value(i), expected - 1);
+      if (offsets) EXPECT_EQ(offsets->Value(i), expected - 1);
     }
   }
   EXPECT_EQ(expected, 4);
@@ -594,8 +618,10 @@ TEST_F(LanceSelectedBatchReaderTest, ImportsOriginalRowsInFrozenOrderAndOwnsBuff
   EXPECT_GT(stats->metadata_calls(), 0);
   EXPECT_GT(stats->payload_calls(), 0);
   EXPECT_EQ(stats->requested_bytes(), stats->returned_bytes());
-  verifyOrderedMaterializationReceipt(config.splits, *read, tmpDir_, config.tenant_id, pool_);
-  EXPECT_EQ(closed->load(), 8);
+  if (!projectOutput) {
+    verifyOrderedMaterializationReceipt(config.splits, *read, tmpDir_, config.tenant_id, pool_);
+    EXPECT_EQ(closed->load(), 8);
+  }
 }
 
 }  // namespace
