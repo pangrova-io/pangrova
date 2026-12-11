@@ -312,26 +312,35 @@ final class JdbcLanceOrdinaryFinalSlots implements LanceOrdinaryFinalObjects.Ses
         return original.publication().reservation().base().datasetUri() + "/" + output.relativePath();
     }
 
-    private Slot slot(UUID id, Output output) {
+    private Slot slot(UUID id, Output output) { return slot(original, id, output); }
+
+    private static Slot slot(LanceOrdinaryPublicationInvocation original, UUID id, Output output) {
         var scope = original.publication().reservation().exactRevisionScopeSha256();
         return new Slot(id, output, new ExactObjectRevision.Target(StorageType.OSS, scope,
-                URI.create(uri(output)).getRawPath().substring(1), output.bytes()));
+                URI.create(original.publication().reservation().base().datasetUri() + "/" + output.relativePath())
+                        .getRawPath().substring(1), output.bytes()));
     }
 
     private List<Recorded> read(Connection c) throws SQLException {
+        return read(c, original, deployment, table);
+    }
+
+    private static List<Recorded> read(Connection c, LanceOrdinaryPublicationInvocation original,
+            SourceCatalogDeployment deployment, UUID table) throws SQLException {
         try (var read = c.prepareStatement("""
                 SELECT * FROM write_commit_reserved_objects WHERE fingerprint=? ORDER BY uri FOR UPDATE
                 """)) {
             read.setString(1, original.issuance().fingerprint());
             try (var row = read.executeQuery()) {
                 var result = new ArrayList<Recorded>();
-                while (row.next()) result.add(recorded(row));
+                while (row.next()) result.add(recorded(row, original, deployment, table));
                 return List.copyOf(result);
             }
         }
     }
 
-    private Recorded recorded(ResultSet row) throws SQLException {
+    private static Recorded recorded(ResultSet row, LanceOrdinaryPublicationInvocation original,
+            SourceCatalogDeployment deployment, UUID table) throws SQLException {
         var reservation = original.publication().reservation();
         var base = reservation.base();
         String root = base.datasetUri();
@@ -351,12 +360,28 @@ final class JdbcLanceOrdinaryFinalSlots implements LanceOrdinaryFinalObjects.Ses
         }
         var output = new Output(location.substring(root.length() + 1), row.getLong("bytes"),
                 HexFormat.of().formatHex(row.getBytes("sha256")));
-        var slot = slot(row.getObject("reservation", UUID.class), output);
+        var slot = slot(original, row.getObject("reservation", UUID.class), output);
         if (!slot.target().objectKey().equals(row.getString("object_key"))) {
             throw new IllegalStateException("Final metadata key differs from its exact original reservation");
         }
         return new Recorded(slot, CatalogWriteObjectState.valueOf(row.getString("state")),
                 Optional.ofNullable(row.getString("object_version")).map(slot.target()::acknowledged));
+    }
+
+    /** Return only two existing immutable slots, in their original SDK transaction/manifest order. */
+    static Optional<LanceOrdinaryFinalObjects.RecoveryPlan> recovery(Connection c,
+            LanceOrdinaryPublicationInvocation original, SourceCatalogDeployment deployment, UUID table,
+            byte[] joined) throws SQLException {
+        var retained = read(c, original, deployment, table);
+        if (retained.size() != 2 || retained.stream().anyMatch(value -> value.revision().isEmpty())) {
+            return Optional.empty();
+        }
+        var publication = original.publication();
+        var ordered = List.of(publication.transactionRelativePath(), publication.reservation().manifestRelativePath())
+                .stream().map(path -> retained.stream()
+                        .filter(value -> value.slot().output().relativePath().equals(path)).findFirst().orElseThrow(
+                                () -> new IllegalStateException("Original recovery final slot is absent"))).toList();
+        return Optional.of(new LanceOrdinaryFinalObjects.RecoveryPlan(original, deployment, ordered, joined));
     }
 
     private void insert(Connection c, Slot slot) throws SQLException {

@@ -4,6 +4,8 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.filesystem.api.object.ExactObjectRangeTransfer;
+import org.pangrova.protocol.rest.task.OrdinaryPublicationWire;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.filesystem.api.object.ObjectStoreProviders;
@@ -18,6 +20,7 @@ import org.pangrova.security.secret.resolution.SecretTemplates;
 
 import java.io.IOException;
 import java.util.HashMap;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -43,7 +46,7 @@ public final class OrdinaryPublicationStorage {
     public List<ExactReceipt> transfer(CatalogDescriptor catalog, LanceOrdinaryFinalObjects.Session session,
             LanceOrdinaryFinalObjects.Candidate candidate) throws IOException {
         var publication = session.original().publication();
-        var location = location(catalog, session);
+        var location = location(catalog, publication, session.deployment());
         session.requireCurrent();
         try (var provider = Objects.requireNonNull(providers.get())) {
             if (provider.storageType() != StorageType.OSS) {
@@ -63,6 +66,45 @@ public final class OrdinaryPublicationStorage {
             }
             return session.verified();
         }
+    }
+
+    /** Reopen both existing immutable versions, never issue a new write. The original joined bytes are checked. */
+    public org.pangrova.connector.api.metadata.PreparedSourcePublication recover(CatalogDescriptor catalog,
+            LanceOrdinaryFinalObjects.RecoverySession session) throws IOException {
+        var plan = session.plan();
+        var publication = plan.original().publication();
+        var location = location(catalog, publication, plan.deployment());
+        var observations = new ArrayList<ExactReceipt>(2);
+        var bytes = new ArrayList<byte[]>(2);
+        session.requireCurrent();
+        try (var provider = Objects.requireNonNull(providers.get())) {
+            if (provider.storageType() != StorageType.OSS) {
+                throw new IllegalStateException("Original ordinary recovery requires its installed OSS provider");
+            }
+            var accessor = provider.accessor(location.profile());
+            for (var recorded : plan.objects()) {
+                var slot = recorded.slot();
+                var revision = recorded.revision().orElseThrow();
+                session.requireCurrent();
+                // Preserve original write encryption identity in the same exact version's stat.
+                var stat = accessor.statReservedRevision(location, revision);
+                session.requireCurrent();
+                if (!stat.path().equals(slot.output().relativePath()) || stat.size() != revision.sizeBytes()
+                        || !revision.versionId().equals(stat.immutableVersionId())) {
+                    throw new IOException("Original ordinary recovery lacks its exact acknowledged version");
+                }
+                byte[] actual = ExactObjectRangeTransfer.readVerified(accessor, location, revision,
+                        slot.output().sha256(), OrdinaryPublicationWire.MAX_CANDIDATE_BYTES, session::requireCurrent);
+                bytes.add(actual);
+                observations.add(new ExactReceipt(publication.reservation().base().datasetUri() + "/"
+                        + slot.output().relativePath(), revision, slot.output().sha256()));
+            }
+        }
+        var candidate = LanceOrdinaryFinalObjects.Candidate.from(OrdinaryPublicationWire.encodeCandidate(
+                bytes.get(0), bytes.get(1), publication.rows()));
+        plan.requireCandidate(candidate);
+        session.requireCurrent();
+        return session.finish(candidate, observations);
     }
 
     private static void transferOne(LanceOrdinaryFinalObjects.Session session, LanceOrdinaryPublication publication,
@@ -97,10 +139,10 @@ public final class OrdinaryPublicationStorage {
         }
     }
 
-    private ObjectLocation location(CatalogDescriptor catalog, LanceOrdinaryFinalObjects.Session session) {
-        var reservation = session.original().publication().reservation();
+    private ObjectLocation location(CatalogDescriptor catalog, LanceOrdinaryPublication publication,
+            org.pangrova.connector.api.metadata.SourceCatalogDeployment deployment) {
+        var reservation = publication.reservation();
         var base = reservation.base();
-        var deployment = session.deployment();
         if (!catalog.name().equals(deployment.catalog()) || !catalog.incarnationId().equals(deployment.incarnation())
                 || catalog.revision() != deployment.revision()) {
             throw new IllegalArgumentException("Ordinary final metadata differs from its original Catalog");

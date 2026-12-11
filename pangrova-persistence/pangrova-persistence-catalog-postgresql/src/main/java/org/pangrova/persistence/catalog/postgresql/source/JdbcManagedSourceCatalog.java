@@ -1912,6 +1912,107 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     }
 
     @Override
+    public LanceOrdinaryFinalObjects.RecoveryDecision recoverOrdinaryFinalObjects(
+            SourcePublicationReservation reservation) {
+        var expected = currentOwner.apply(reservation.executionId());
+        return preparationTransaction(reservation, expected, c -> {
+            var publication = requireOrdinaryRecoveryOwner(c, reservation);
+            var original = JdbcSourcePreparationInvocations.originalOrdinary(c, reservation);
+            if (original.isEmpty()) return new LanceOrdinaryFinalObjects.RecoveryDecision(false, Optional.empty());
+            var retained = original.orElseThrow();
+            if (retained.joined().isEmpty()) {
+                return new LanceOrdinaryFinalObjects.RecoveryDecision(true, Optional.empty());
+            }
+            var invocation = new LanceOrdinaryPublicationInvocation(retained.issuance(), publication);
+            var table = JdbcLanceOrdinaryFinalSlots.requireTable(c, deployment, publication);
+            var plan = JdbcLanceOrdinaryFinalSlots.recovery(c, invocation, deployment, table,
+                    retained.joined().orElseThrow());
+            return new LanceOrdinaryFinalObjects.RecoveryDecision(true,
+                    plan.map(value -> recoverySession(reservation, expected, value)));
+        });
+    }
+
+    private LanceOrdinaryPublication requireOrdinaryRecoveryOwner(Connection c,
+            SourcePublicationReservation reservation) throws SQLException {
+        requireScopedReservation(c, reservation);
+        requireBase(head(c, reservation.base().key(), true), reservation.base());
+        if (!"PREPARING".equals(requireReservation(c, reservation, false))) {
+            throw new IllegalStateException("Ordinary recovery requires its original unpublished candidate");
+        }
+        var intent = JdbcWriteCommitJournal.lockIntent(c, reservation.executionId());
+        var publication = JdbcLanceOrdinaryWinners.require(c, intent, reservation);
+        JdbcLanceOrdinaryPreparation.requirePublicationOwner(c, reservation);
+        return publication;
+    }
+
+    private LanceOrdinaryFinalObjects.RecoverySession recoverySession(SourcePublicationReservation reservation,
+            ExecutionAnchor expected, LanceOrdinaryFinalObjects.RecoveryPlan plan) {
+        var transactions = new JdbcLanceOrdinaryFileSlots.Transactions() {
+            @Override public <T> T run(JdbcLanceOrdinaryFileSlots.Operation<T> operation) {
+                return preparationTransaction(reservation, expected, c -> {
+                    requireSameOrdinaryRecovery(c, reservation, plan);
+                    return operation.run(c);
+                });
+            }
+        };
+        return new LanceOrdinaryFinalObjects.RecoverySession() {
+            @Override public LanceOrdinaryFinalObjects.RecoveryPlan plan() { return plan; }
+            @Override public void requireCurrent() { transactions.run(c -> null); }
+            @Override public PreparedSourcePublication finish(LanceOrdinaryFinalObjects.Candidate candidate,
+                    List<CatalogObjectMembership.ExactReceipt> observed) {
+                plan.requireCandidate(candidate);
+                var verified = List.copyOf(observed);
+                if (verified.size() != plan.objects().size()) {
+                    throw new IllegalArgumentException("Original recovery lacks both independent observations");
+                }
+                var table = transactions.run(c -> JdbcLanceOrdinaryFinalSlots.requireTable(c, deployment,
+                        plan.original().publication()));
+                var slots = new JdbcLanceOrdinaryFinalSlots(plan.original(), candidate, deployment, table,
+                        transactions, transactions);
+                for (int index = 0; index < verified.size(); index++) {
+                    var row = plan.objects().get(index);
+                    var revision = row.revision().orElseThrow();
+                    var receipt = verified.get(index);
+                    if (!receipt.revision().equals(revision)
+                            || !receipt.sha256().equals(row.slot().output().sha256())
+                            || !receipt.uri().equals(reservation.base().datasetUri() + "/"
+                                    + row.slot().output().relativePath())) {
+                        throw new IllegalArgumentException("Recovery observation differs from retained version");
+                    }
+                    slots.confirm(row.slot(), receipt.revision(), receipt.sha256());
+                }
+                // No reserve/start/acknowledge or new producer invocation is available on this path.
+                return slots.seal();
+            }
+        };
+    }
+
+    private void requireSameOrdinaryRecovery(Connection c, SourcePublicationReservation reservation,
+            LanceOrdinaryFinalObjects.RecoveryPlan plan) throws SQLException {
+        var publication = requireOrdinaryRecoveryOwner(c, reservation);
+        var retained = JdbcSourcePreparationInvocations.originalOrdinary(c, reservation).orElseThrow();
+        var previous = plan.original().issuance();
+        if (!retained.issuance().invocationId().equals(previous.invocationId())
+                || !retained.issuance().workerEndpoint().equals(previous.workerEndpoint())
+                || !Arrays.equals(retained.issuance().requestSha256(), previous.requestSha256())
+                || !Arrays.equals(retained.joined().orElseThrow(), plan.joinedSha256())
+                || !publication.winners().equals(plan.original().publication().winners())
+                || !publication.baseManifest().equals(plan.original().publication().baseManifest())) {
+            throw new IllegalStateException("Original ordinary recovery differs from its retained joined cohort");
+        }
+        var table = JdbcLanceOrdinaryFinalSlots.requireTable(c, deployment, publication);
+        var current = JdbcLanceOrdinaryFinalSlots.recovery(c, plan.original(), deployment, table,
+                plan.joinedSha256()).orElseThrow();
+        for (int index = 0; index < current.objects().size(); index++) {
+            var actual = current.objects().get(index);
+            var original = plan.objects().get(index);
+            if (!actual.slot().equals(original.slot()) || !actual.revision().equals(original.revision())) {
+                throw new IllegalStateException("Original recovery slot changed after its observation");
+            }
+        }
+    }
+
+    @Override
     public Optional<PreparedSourcePublication> preparedOrdinaryPublication(SourcePublicationReservation reservation) {
         var expected = currentOwner.apply(reservation.executionId());
         return preparationTransaction(reservation, expected, c -> {

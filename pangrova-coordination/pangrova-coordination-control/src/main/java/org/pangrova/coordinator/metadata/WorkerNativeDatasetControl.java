@@ -208,11 +208,12 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     private final Optional<SourceSchemaMutationAuthority> schemaMutationAuthority;
     private final Optional<SourceRowDeletionAuthority> rowMutationAuthority;
     private final Optional<ManagedSourceMutationStorage> mutationStorage;
+    private final Optional<OrdinaryPublicationStorage> ordinaryStorage;
 
     /** Pins the unresolved catalog deployment; the Worker resolves credentials locally. */
     public WorkerNativeDatasetControl(CatalogDescriptor catalog, Dependencies dependencies,
                                      NativeDatasetControlClient client, ManagedSourceCatalog sourceCatalog) {
-        this(catalog, dependencies, client, sourceCatalog, Optional.empty());
+        this(catalog, dependencies, client, sourceCatalog, Optional.empty(), Optional.empty());
     }
 
     /**
@@ -222,12 +223,14 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     public WorkerNativeDatasetControl(CatalogDescriptor catalog, Dependencies dependencies,
             NativeDatasetControlClient client, ManagedSourceCatalog sourceCatalog,
             org.pangrova.security.api.secret.SecretResolver secrets) {
-        this(catalog, dependencies, client, sourceCatalog, Optional.of(new ManagedSourceMutationStorage(secrets)));
+        this(catalog, dependencies, client, sourceCatalog, Optional.of(new ManagedSourceMutationStorage(secrets)),
+                Optional.of(new OrdinaryPublicationStorage(secrets)));
     }
 
     private WorkerNativeDatasetControl(CatalogDescriptor catalog, Dependencies dependencies,
             NativeDatasetControlClient client, ManagedSourceCatalog sourceCatalog,
-            Optional<ManagedSourceMutationStorage> mutationStorage) {
+            Optional<ManagedSourceMutationStorage> mutationStorage,
+            Optional<OrdinaryPublicationStorage> ordinaryStorage) {
         this.catalog = Objects.requireNonNull(catalog);
         this.dependencies = Objects.requireNonNull(dependencies);
         this.sourceCatalog = Objects.requireNonNull(sourceCatalog);
@@ -239,6 +242,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         this.rowMutationAuthority = sourceCatalog instanceof SourceRowDeletionAuthority mutation
                 ? Optional.of(mutation) : Optional.empty();
         this.mutationStorage = Objects.requireNonNull(mutationStorage);
+        this.ordinaryStorage = Objects.requireNonNull(ordinaryStorage);
         this.client = Objects.requireNonNull(client);
     }
 
@@ -776,6 +780,21 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         }
         var retained = ordinary.preparedOrdinaryPublication(reservation);
         if (retained.isPresent()) return new NativeWritePreparation(NativeWritePreparationOutcome.PREPARED, retained);
+        // Once issued, the original invocation cannot be replayed to another Worker. Current ownership may
+        // independently settle both already acknowledged versions, or leave the original unknown unchanged.
+        var recovery = ordinary.recoverOrdinaryFinalObjects(reservation);
+        if (recovery.originalInvocation()) {
+            if (recovery.recoverable().isPresent() && ordinaryStorage.isPresent()) {
+                try {
+                    var settled = ordinaryStorage.orElseThrow().recover(catalog, recovery.recoverable().orElseThrow());
+                    return new NativeWritePreparation(NativeWritePreparationOutcome.PREPARED, Optional.of(settled));
+                } catch (java.io.IOException uncertain) {
+                    LOG.warn("event=ordinary_recovery_unknown queryId={} fingerprint={}",
+                            context.executionId(), context.commitFingerprint(), uncertain);
+                }
+            }
+            return new NativeWritePreparation(NativeWritePreparationOutcome.UNKNOWN, Optional.empty());
+        }
         Set<WorkerExecutionIdentity> stagedBy = request.getFragmentsList().stream()
                 .map(DistributedWriteFragment::getTaskAttempt)
                 .filter(org.pangrova.protocol.v2.TaskAttemptId::hasWorkerExecutionIdentity)

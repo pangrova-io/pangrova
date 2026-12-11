@@ -89,6 +89,10 @@ public interface LanceOrdinaryFileAuthority {
                 LanceOrdinaryFinalObjects.Candidate.from(candidate));
     }
 
+    /** Recover only the existing actual joined output and acknowledged versions under the current original owner. */
+    LanceOrdinaryFinalObjects.RecoveryDecision recoverOrdinaryFinalObjects(
+            org.pangrova.connector.api.metadata.SourcePublicationReservation reservation);
+
     /** Reopen the complete sealed original preparation, including both final physical receipts. */
     Optional<org.pangrova.connector.api.metadata.PreparedSourcePublication> preparedOrdinaryPublication(
             org.pangrova.connector.api.metadata.SourcePublicationReservation reservation);

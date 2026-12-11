@@ -9,6 +9,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.security.MessageDigest;
 import java.util.UUID;
+import java.util.Optional;
 
 /** Durable SDK-call issuance and exact join receipts, on the already fenced catalog transaction. */
 final class JdbcSourcePreparationInvocations {
@@ -77,6 +78,40 @@ final class JdbcSourcePreparationInvocations {
                     throw new IllegalStateException("Ordinary preparation has no exact current original issuance");
                 }
                 return invocation;
+            }
+        }
+    }
+
+    record OriginalOrdinary(SourcePrepareInvocation issuance, Optional<byte[]> joined) {
+        OriginalOrdinary {
+            joined = joined.map(byte[]::clone);
+        }
+        @Override public Optional<byte[]> joined() { return joined.map(byte[]::clone); }
+    }
+
+    /** The original invocation is immutable; a current owner can reopen its already joined facts. */
+    static Optional<OriginalOrdinary> originalOrdinary(Connection c, SourcePublicationReservation reservation)
+            throws SQLException {
+        try (var query = c.prepareStatement("""
+                SELECT * FROM managed_source_prepare_invocations WHERE fingerprint=? FOR SHARE
+                """)) {
+            query.setString(1, reservation.fingerprint());
+            try (var row = query.executeQuery()) {
+                if (!row.next()) return Optional.empty();
+                if (!reservation.executionId().equals(row.getString("execution_id"))
+                        || row.getInt("page_index") != 0 || !row.getString("after_path").isEmpty()) {
+                    throw new IllegalStateException("Original ordinary invocation differs from its reserved source");
+                }
+                var issuance = new SourcePrepareInvocation(reservation.executionId(), reservation.fingerprint(),
+                        row.getString("invocation_id"), 0, "", row.getString("worker_endpoint"),
+                        row.getBytes("request_sha256"));
+                String state = row.getString("state");
+                byte[] joined = row.getBytes("response_sha256");
+                if (!("ISSUED".equals(state) && joined == null
+                        || "DRAINED".equals(state) && joined != null && joined.length == 32) || row.next()) {
+                    throw new IllegalStateException("Original ordinary invocation has ambiguous retained facts");
+                }
+                return Optional.of(new OriginalOrdinary(issuance, Optional.ofNullable(joined)));
             }
         }
     }

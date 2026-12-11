@@ -361,7 +361,14 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
         });
         // Still only unpublished PREPARING: no Native final manifest or CAS has occurred.
         assertThat(original.catalog().reopenOrdinaryPublication(reservation)).isEqualTo(elected);
+        var before = original.catalog().recoverOrdinaryFinalObjects(reservation);
+        assertThat(before.originalInvocation()).isFalse();
+        assertThat(before.recoverable()).isEmpty();
         var dispatched = issueAndReopenPreparation(original, task, reservation, elected, fragment, control);
+        // A genuine retained invocation with no returned SDK bytes is not a new dispatch or a recovery proof.
+        var retained = original.catalog().recoverOrdinaryFinalObjects(reservation);
+        assertThat(retained.originalInvocation()).isTrue();
+        assertThat(retained.recoverable()).isEmpty();
         try (var c = db.getConnection(); var read = c.prepareStatement("""
                 SELECT p.state,p.exact_revision_scope_sha256,o.ordinary_publication_fingerprint,
                     ordinary_final_transaction_relative(p.fingerprint) AS final_transaction,

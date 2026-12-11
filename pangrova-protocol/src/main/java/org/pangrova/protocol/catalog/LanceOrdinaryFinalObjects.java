@@ -92,6 +92,56 @@ public final class LanceOrdinaryFinalObjects {
 
     }
 
+    /** Current original owner may only reopen the two already acknowledged immutable metadata objects. */
+    public record RecoveryPlan(LanceOrdinaryPublicationInvocation original,
+            org.pangrova.connector.api.metadata.SourceCatalogDeployment deployment,
+            List<Recorded> objects, byte[] joinedSha256) {
+        public RecoveryPlan {
+            Objects.requireNonNull(original);
+            Objects.requireNonNull(deployment);
+            objects = List.copyOf(objects);
+            joinedSha256 = Objects.requireNonNull(joinedSha256).clone();
+            var publication = original.publication();
+            if (joinedSha256.length != 32 || objects.size() != 2
+                    || !objects.get(0).slot().output().relativePath().equals(publication.transactionRelativePath())
+                    || !objects.get(1).slot().output().relativePath().equals(
+                            publication.reservation().manifestRelativePath())
+                    || objects.stream().anyMatch(value -> value.revision().isEmpty())
+                    || Math.addExact(objects.get(0).slot().output().bytes(), objects.get(1).slot().output().bytes())
+                            > OrdinaryPublicationWire.MAX_CANDIDATE_BYTES) {
+                throw new IllegalArgumentException("Original recovery requires both exact metadata acknowledgements");
+            }
+        }
+        @Override public byte[] joinedSha256() { return joinedSha256.clone(); }
+
+        /** Compare actual recovered bytes to the already joined original SDK digest and declared extents. */
+        public void requireCandidate(Candidate candidate) {
+            if (!java.security.MessageDigest.isEqual(joinedSha256, candidate.joinedSha256())
+                    || !candidate.outputs(original.publication()).equals(objects.stream()
+                            .map(value -> value.slot().output()).toList())) {
+                throw new IllegalStateException("Recovered candidate differs from its original joined SDK bytes");
+            }
+        }
+    }
+
+    /** In-memory distinction between an unissued candidate and an already retained original invocation. */
+    public record RecoveryDecision(boolean originalInvocation, Optional<RecoverySession> recoverable) {
+        public RecoveryDecision {
+            Objects.requireNonNull(recoverable);
+            if (!originalInvocation && recoverable.isPresent()) {
+                throw new IllegalArgumentException("Recovery requires its original invocation");
+            }
+        }
+    }
+
+    /** Current original Coordinator, independent of the prior Worker process. No submission or reserve port. */
+    public interface RecoverySession {
+        RecoveryPlan plan();
+        void requireCurrent();
+        org.pangrova.connector.api.metadata.PreparedSourcePublication finish(Candidate candidate,
+                List<ExactReceipt> independentlyObserved);
+    }
+
     /** Original Catalog publication owner; no task identity or storage credentials are emitted. */
     public interface Session {
         LanceOrdinaryPublicationInvocation original();
