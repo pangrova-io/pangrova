@@ -9,21 +9,28 @@ import org.pangrova.connector.api.commit.CdcCommitEventTimeEvidence.RangeEvidenc
 import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
 import org.pangrova.connector.api.commit.CdcSourceCommitIdentity.OffsetRange;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
+import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
 import org.pangrova.persistence.streaming.postgresql.JdbcStreamOffsetStore;
 import org.pangrova.persistence.streaming.postgresql.JdbcStreamStateStore;
 import org.pangrova.streaming.api.checkpoint.StreamState;
 import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
 import org.pangrova.streaming.api.enums.StreamLifecycleState;
+import org.pangrova.streaming.api.exception.StreamingStoreException;
 import org.pangrova.streaming.api.enums.CdcWatermarkState;
 import org.pangrova.streaming.api.source.CdcInitialPosition;
 import org.pangrova.streaming.api.enums.CdcInitialPositionOrigin;
 import org.pangrova.testing.testkit.ContainerTestBase;
+import org.pangrova.testing.testkit.PostgresCommitWireFault;
+import org.postgresql.ds.PGSimpleDataSource;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 
 import javax.sql.DataSource;
+import java.net.InetAddress;
+import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -101,6 +108,92 @@ class CdcWatermarkPolicyIntegrationTest extends ContainerTestBase {
                 .containsExactlyInAnyOrderEntriesOf(Map.of(FIRST, 1L, SECOND, 1L));
         assertStatus(f, CdcWatermarkState.ACTIVE, Optional.of(Instant.ofEpochSecond(5)));
         return f;
+    }
+
+    @Test
+    void lostCommitReplyPreservesTheExactOffsetAndFrontierWithoutAnotherWrite() throws Exception {
+        verifyLostCommitReply((PGSimpleDataSource) MigratedPostgres.create());
+    }
+
+    static void verifyLostCommitReply(PGSimpleDataSource db) throws Exception {
+        var fixture = activeAtFiveSeconds(db);
+        var original = fixture.commit(INCARNATION, 0, 2, 0, 2,
+                known(0, 1, 2, 30, 30), known(1, 1, 2, 28, 28));
+        fixture.journal.acknowledgeNoDeferredWork(original.commitFingerprint());
+        var expected = Map.of(FIRST, 2L, SECOND, 2L);
+        try (var wire = new PostgresCommitWireFault(db.getServerNames()[0], db.getPortNumbers()[0])) {
+            wire.armCommitResponseLoss();
+            try {
+                var throughWire = new JdbcStreamOffsetStore(relayed(db, wire.port()));
+                assertThatThrownBy(() -> throughWire.acknowledgeCommitted(fixture.stream, original.commitFingerprint()))
+                        .isInstanceOf(StreamingStoreException.class).hasCauseInstanceOf(SQLException.class)
+                        .satisfies(failure -> assertThat(((SQLException) failure.getCause()).getSQLState())
+                                .isEqualTo("08006"));
+                assertThat(wire.awaitActualCommit()).isTrue();
+                // Observe real PostgreSQL state, not the return value from the interrupted connection.
+                assertThat(fixture.store.loadOffsets(fixture.stream.streamName())).isEqualTo(expected);
+                assertStatus(fixture, CdcWatermarkState.ACTIVE, Optional.of(Instant.ofEpochSecond(23)));
+            } finally {
+                wire.allowReconciliation();
+            }
+        }
+
+        fixture.journal.purge(original.queryId());
+        assertThat(fixture.journal.getEntry(original.queryId())).isEmpty();
+        var current = fixture.stream.withReacquisition("commit-reply-successor");
+        new JdbcStreamStateStore(db).saveStateIfEpoch(current, fixture.stream.epoch());
+        var checked = new JdbcWriteCommitJournal(db)
+                .findCdcCheckpoint(current.tenantId(), current.streamName(), current.checkpointId()).orElseThrow();
+        assertThat(checked.state()).isEqualTo(WriteCommitState.COMMITTED);
+        assertThat(checked.commitFingerprint()).isEqualTo(original.commitFingerprint());
+        assertThat(checked.cdcSource()).isEqualTo(original.cdcSource());
+        var reopened = new JdbcStreamOffsetStore(db);
+        var previous = reopened.watermarkSnapshot(current).orElseThrow();
+        var rowVersions = acknowledgementRowVersions(db, fixture);
+        assertThat(rowVersions).hasSize(5);
+        assertThat(reopened.acknowledgeCommitted(current, checked.commitFingerprint())).isEqualTo(expected);
+        assertThat(reopened.watermarkSnapshot(current)).contains(previous);
+        assertThat(acknowledgementRowVersions(db, fixture)).containsExactlyElementsOf(rowVersions);
+    }
+
+    private static PGSimpleDataSource relayed(PGSimpleDataSource original, int port) {
+        var relayed = new PGSimpleDataSource();
+        relayed.setURL(original.getURL());
+        relayed.setServerNames(new String[]{InetAddress.getLoopbackAddress().getHostAddress()});
+        relayed.setPortNumbers(new int[]{port});
+        relayed.setUser(original.getUser());
+        relayed.setPassword(original.getPassword());
+        relayed.setCurrentSchema(original.getCurrentSchema());
+        relayed.setSslMode("disable");
+        relayed.setGssEncMode("disable");
+        return relayed;
+    }
+
+    /** Identical PostgreSQL MVCC versions also rule out physically reapplying an identical acknowledgement. */
+    private static List<String> acknowledgementRowVersions(DataSource db, Fixture fixture) throws SQLException {
+        try (var connection = db.getConnection();
+                var query = connection.prepareStatement("""
+                        SELECT 'offset' AS kind,topic,partition_id,xmin::text AS version
+                        FROM ingestion_stream_offsets WHERE stream_name=?
+                        UNION ALL
+                        SELECT 'progress',topic,partition_id,xmin::text
+                        FROM cdc_watermark_partition_progress WHERE policy_id=?
+                        UNION ALL
+                        SELECT 'policy','',-1,xmin::text FROM cdc_watermark_policies WHERE policy_id=?
+                        ORDER BY kind,topic,partition_id
+                        """)) {
+            query.setString(1, fixture.stream.streamName());
+            query.setObject(2, fixture.policy.policyId());
+            query.setObject(3, fixture.policy.policyId());
+            try (var rows = query.executeQuery()) {
+                var versions = new ArrayList<String>();
+                while (rows.next()) {
+                    versions.add(rows.getString(1) + ':' + rows.getString(2) + ':' + rows.getInt(3)
+                            + ':' + rows.getString(4));
+                }
+                return List.copyOf(versions);
+            }
+        }
     }
 
     @Test
