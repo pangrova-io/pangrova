@@ -227,6 +227,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     private final NativeDatasetControlClient client;
     private final SourcePublicationOperations sourceOperations;
     private final ManagedSourceCatalog sourceCatalog;
+    private final OriginalRetainedMediaHolds originalMediaHolds = new OriginalRetainedMediaHolds();
     private final Optional<SourceExactClosureAuthority> readReceiptAuthority;
     private final Optional<SourceSchemaMutationAuthority> schemaMutationAuthority;
     private final Optional<SourceRowDeletionAuthority> rowMutationAuthority;
@@ -617,30 +618,41 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     @Override
     public org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput originalRetainedMedia(ConnectorSession session,
             SourceTableKey key, SnapshotPinOwner pin, AcceptedSourceSnapshot snapshot, RetainedMediaCell requested) {
-        var execution = session.getQueryAuthority().orElseThrow().queryId();
+        var query = session.getQueryAuthority().orElseThrow();
+        var execution = query.queryId();
         if (!SnapshotPinOwner.forOriginalRetainedMedia(execution).equals(pin)) {
             throw new IllegalArgumentException("Original retained-media selection requires its actual write hold");
         }
-        retainedReadOwner(session, key, pin, snapshot);
-        var after = requested.partitionId() == 0 ? OptionalLong.empty()
-                : OptionalLong.of(requested.partitionId() - 1);
-        var page = scanPartitions(session, snapshot, after, 1, SplitPlanningBudget.standard());
-        if (page.partitions().size() != 1 || page.partitions().get(0).id() != requested.partitionId()) {
-            throw new IllegalArgumentException("Original retained-media fragment is absent");
+        try (var permit = query.enterOperation();
+                var attempt = originalMediaHolds.begin(query, key, SourceRetentionIdentity.from(snapshot))) {
+            retainedReadOwner(session, key, pin, snapshot);
+            var after = requested.partitionId() == 0 ? OptionalLong.empty()
+                    : OptionalLong.of(requested.partitionId() - 1);
+            var page = scanPartitions(session, snapshot, after, 1, SplitPlanningBudget.standard());
+            if (page.partitions().size() != 1 || page.partitions().get(0).id() != requested.partitionId()) {
+                throw new IllegalArgumentException("Original retained-media fragment is absent");
+            }
+            var partition = page.partitions().get(0);
+            var descriptor = ScanPartitionDetail.newBuilder().setPartitionId(partition.id())
+                    .setPhysicalRows(partition.physicalRows())
+                    .setManifestSha256(Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
+                            .setDigest(ByteString.copyFrom(page.manifestSha256())))
+                    .setPhysicalSchemaSha256(Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
+                            .setDigest(ByteString.copyFrom(page.schemaFingerprint())))
+                    .setAcceptedSnapshot(
+                            org.pangrova.protocol.source.SourceSnapshotCodec.encode(snapshot, catalogBinding()))
+                    .build();
+            var cell = openRetainedBlobCell(session, key, pin, snapshot, descriptor, requested.physicalOffset(),
+                    requested.stableRowId(), requested.fieldId(), requested.column());
+            var input = cell.originalInput(session, requested);
+            attempt.joined();
+            return input;
         }
-        var partition = page.partitions().get(0);
-        var descriptor = ScanPartitionDetail.newBuilder().setPartitionId(partition.id())
-                .setPhysicalRows(partition.physicalRows())
-                .setManifestSha256(Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
-                        .setDigest(ByteString.copyFrom(page.manifestSha256())))
-                .setPhysicalSchemaSha256(Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
-                        .setDigest(ByteString.copyFrom(page.schemaFingerprint())))
-                .setAcceptedSnapshot(
-                        org.pangrova.protocol.source.SourceSnapshotCodec.encode(snapshot, catalogBinding()))
-                .build();
-        var cell = openRetainedBlobCell(session, key, pin, snapshot, descriptor, requested.physicalOffset(),
-                requested.stableRowId(), requested.fieldId(), requested.column());
-        return cell.originalInput(session, requested);
+    }
+
+    @Override
+    public void cleanupOriginalRetainedMedia(org.pangrova.connector.api.query.ConnectorQueryAuthority authority) {
+        originalMediaHolds.cleanup(authority, readReceiptAuthority.orElse(null));
     }
 
     /** A cell contains its original joined plan only; each read gets current authorization and ownership. */

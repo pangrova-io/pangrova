@@ -78,6 +78,11 @@ public final class LanceMetadata implements ConnectorMetadata,
         this.snapshots = java.util.Objects.requireNonNull(snapshots);
     }
 
+    @Override
+    public void cleanupQuery(org.pangrova.connector.api.query.ConnectorQueryAuthority authority) {
+        controlPlane.ifPresent(control -> control.cleanupOriginalRetainedMedia(authority));
+    }
+
     boolean ownsReadContext(LanceSnapshotResolver expected) {
         return snapshots == expected;
     }

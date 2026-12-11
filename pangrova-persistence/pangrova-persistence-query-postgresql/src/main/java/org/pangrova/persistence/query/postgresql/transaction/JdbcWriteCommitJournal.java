@@ -597,6 +597,32 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
         }
     }
 
+    /**
+     * Existing query owner transaction: a durable failed/cancelled terminal with no original task
+     * issuance, pending write or compact write receipt. The caller holds its exact execution lock
+     * and current authenticated local owner drain; absence alone is never a terminal proof.
+     */
+    public static boolean originalWriteNeverIssued(Connection connection,
+            org.pangrova.execution.api.ownership.ExecutionAnchor expected) throws SQLException {
+        if (connection.getAutoCommit()) throw new IllegalArgumentException("Original proof requires a transaction");
+        try (var statement = connection.prepareStatement("""
+                SELECT EXISTS (SELECT 1 FROM query_state_journal WHERE query_id=? AND coordinator_id=?
+                    AND state IN ('FAILED','CANCELLED') AND terminal_outcome IS NOT NULL)
+                    AND NOT EXISTS (SELECT 1 FROM task_state_journal WHERE query_id=?)
+                    AND NOT EXISTS (SELECT 1 FROM write_commit_journal WHERE query_id=?)
+                    AND NOT EXISTS (SELECT 1 FROM write_commit_receipts WHERE query_id=?)
+                """)) {
+            statement.setString(1, expected.executionId());
+            statement.setString(2, expected.ownerId());
+            statement.setString(3, expected.executionId());
+            statement.setString(4, expected.executionId());
+            statement.setString(5, expected.executionId());
+            try (var row = statement.executeQuery()) {
+                return row.next() && row.getBoolean(1);
+            }
+        }
+    }
+
     /** Locks and decodes the real redo intent on the source catalog's publication connection. */
     public static WriteCommitEntry lockIntent(Connection connection, String queryId) throws SQLException {
         if (connection.getAutoCommit()) throw new IllegalArgumentException("Intent lock requires a transaction");

@@ -72,6 +72,12 @@ public interface NativeDatasetControlPlane {
     NativeDatasetScanPage scanPartitions(ConnectorSession session, AcceptedSourceSnapshot snapshot,
             OptionalLong afterPartitionId, int pageSize, SplitPlanningBudget budget);
 
+    /** Retire only successfully joined, not-yet-issued original media holds at actual query cleanup. */
+    default void cleanupOriginalRetainedMedia(
+            org.pangrova.connector.api.query.ConnectorQueryAuthority authority) {
+        // Other control roles have no original retained media ownership.
+    }
+
     /** Executes only an exact authoritative deletion batch and returns after actual SDK deletion joins. */
     void cleanupSourceObjects(ConnectorSession session, SourcePublicationReservation reservation);
 

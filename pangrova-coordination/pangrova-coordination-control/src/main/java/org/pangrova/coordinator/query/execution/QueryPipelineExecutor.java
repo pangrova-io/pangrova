@@ -423,11 +423,14 @@ final class QueryPipelineExecutor {
                 || nativeReadReceipts == null || catalogRegistry == null) {
             throw new IllegalArgumentException("Original media requires its actual current admitted query");
         }
-        var catalog = catalogRegistry.getCatalog(source.catalog());
         var table = new org.pangrova.connector.api.metadata.table.SchemaTableName(source.schema(), source.table());
         var connector = org.pangrova.coordinator.query.session.SessionContextConverter
                 .toConnectorSession(session, source.catalog(), source.schema());
-        var metadata = catalog.getMetadata(connector);
+        // Retain the actual catalog metadata owner so its normal terminal
+        // cleanup owns the original successfully joined media hold.
+        var queryCatalog = catalogRegistry.queryCatalog(source.catalog(), connector);
+        var catalog = queryCatalog.handle();
+        var metadata = queryCatalog.metadata();
         var selected = metadata.bindRead(connector, metadata.getTableHandle(connector, table));
         var snapshot = metadata.retainedPublication(connector, selected).orElseThrow(() ->
                 new IllegalArgumentException("Original media requires the current accepted parent"));

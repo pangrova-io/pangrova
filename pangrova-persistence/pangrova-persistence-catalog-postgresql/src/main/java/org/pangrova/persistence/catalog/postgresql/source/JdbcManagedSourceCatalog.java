@@ -3031,6 +3031,35 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         });
     }
 
+    @Override
+    public boolean releaseOriginalMediaBeforeWrite(SourceTableKey key,
+            SourceRetentionIdentity identity, String executionId) {
+        var pin = SnapshotPinOwner.forOriginalRetainedMedia(executionId);
+        ExecutionAnchor expected = currentOwner.apply(executionId);
+        if (expected == null) return false;
+        return transaction(c -> {
+            org.pangrova.persistence.jdbc.operation.JdbcExecutionIdentityLock.lock(c, executionId);
+            AuthorizationTransactionGate.lockPublication(c);
+            requireExecutionOwner(c, expected);
+            guard.requireCatalog(c, key.tenant());
+            if (!JdbcWriteCommitJournal.originalWriteNeverIssued(c, expected)) return false;
+            // An original source reservation is itself durable work; do not
+            // treat its missing or compacted stage row as never dispatched.
+            try (var statement = c.prepareStatement(
+                    "SELECT 1 FROM managed_source_publications WHERE execution_id=? LIMIT 1")) {
+                statement.setString(1, executionId);
+                try (var row = statement.executeQuery()) {
+                    if (row.next()) return false;
+                }
+            }
+            JdbcRetainedSourceSnapshotAuthority.byPublication(c, deployment,
+                    new JdbcRetainedSourceSnapshotAuthority.Hold(key, pin, RetainedSourceSnapshotOperation.RELEASE),
+                    identity, retainedReads());
+            requireExecutionOwner(c, expected);
+            return true;
+        });
+    }
+
     @Override public void enrollExactClosure(SourcePublicationReservation reservation) {
         ExecutionAnchor expected = currentOwner.apply(reservation.executionId());
         preparationTransaction(reservation, expected, connection -> {

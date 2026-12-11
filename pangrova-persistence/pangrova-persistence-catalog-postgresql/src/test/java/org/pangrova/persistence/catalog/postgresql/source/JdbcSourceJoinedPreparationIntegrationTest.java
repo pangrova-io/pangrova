@@ -348,6 +348,56 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         assertThat(authority.load(KEY).orElseThrow().version()).isOne();
     }
 
+    @Test
+    void joinedSourceReadBeforeDurableWorkReleasesOnlyAfterActualQueryTerminal() throws Exception {
+        var prior = exerciseOriginalManagedBlob(true);
+        var snapshot = prior.authority().snapshot(prior.authority().load(KEY).orElseThrow()).reference();
+        var identity = org.pangrova.connector.api.metadata.SourceRetentionIdentity.from(snapshot);
+        String execution = "original-retained-media-before-work";
+        var pin = org.pangrova.connector.api.index.SnapshotPinOwner.forOriginalRetainedMedia(execution);
+        prior.authority().pinRetainedSnapshot(KEY, identity, pin);
+        var owner = new JdbcExecutionAnchorStore(prior.source()).tryAcquire(execution, "coordinator", "process",
+                Duration.ofMinutes(10)).orElseThrow();
+        var authority = new JdbcManagedSourceCatalog(prior.source(), DEPLOYMENT, ignored -> owner,
+                new JdbcExecutionTransactionFence(), new CurrentModelAuthority() {
+                    @Override public List<ModelSnapshot> observe(Connection connection, String principal,
+                            Set<String> names) {
+                        return List.of();
+                    }
+                    @Override public void requireCurrent(Connection connection, String principal,
+                            List<ModelSnapshot> expected) {
+                        assertThat(expected).isEmpty();
+                    }
+                }, (connection, principal, scope) -> Set.of("fixture-writer"));
+        var config = new org.pangrova.persistence.query.api.state.StateJournalConfig("JDBC", null, 100, 16, 24, 1024);
+        try (var journal = new JdbcQueryStateJournal(prior.source(), config)) {
+            journal.appendFencedAdmissionSync(new org.pangrova.query.api.journal.QueryStateEvent(
+                    JournalEventContext.create(System.currentTimeMillis(), owner.ownerId()), execution,
+                    "INSERT INTO media SELECT payload", "{}", "QUEUED"), owner);
+            // Ordinary early cancellation, before the query ever creates any Worker or write intent.
+            journal.appendOwnedTerminalSync(new org.pangrova.query.api.journal.QueryStateEvent(
+                    JournalEventContext.create(System.currentTimeMillis(), owner.ownerId()), execution,
+                    null, null, "CANCELLED", null, null,
+                    new org.pangrova.query.api.journal.QueryTerminalOutcome(
+                            org.pangrova.common.enums.ResultDisposition.NONE, null, null)), owner);
+            assertThat(authority.releaseOriginalMediaBeforeWrite(KEY, identity, execution)).isTrue();
+            assertThat(authority.releaseOriginalMediaBeforeWrite(KEY, identity, execution)).isTrue();
+        }
+        try (var c = prior.source().getConnection(); var check = c.prepareStatement("""
+                SELECT released_at IS NOT NULL AS released
+                FROM managed_source_retained_snapshot_pins WHERE owner_namespace=? AND owner_attempt=?
+                """)) {
+            check.setString(1, pin.indexId());
+            check.setString(2, pin.attemptId());
+            try (var row = check.executeQuery()) {
+                assertThat(row.next()).isTrue();
+                assertThat(row.getBoolean("released")).isTrue();
+                assertThat(row.next()).isFalse();
+            }
+        }
+        assertThat(authority.load(KEY).orElseThrow().version()).isOne();
+    }
+
     private static org.pangrova.protocol.v2.LanceReadObjectReceipt wireReceipt(
             org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt receipt) {
         return org.pangrova.protocol.v2.LanceReadObjectReceipt.newBuilder()

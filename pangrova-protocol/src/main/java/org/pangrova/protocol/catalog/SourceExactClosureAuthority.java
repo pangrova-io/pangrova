@@ -57,6 +57,16 @@ public interface SourceExactClosureAuthority {
      */
     SelectedMembers selectAcceptedExactMembers(AcceptedSourceSnapshot reference, List<Required> selected);
 
+    /**
+     * Original terminal/query-drained metadata cleanup only. The durable owner must independently
+     * prove that no Worker task, write intent, receipt, or source publication was ever issued.
+     * A false result leaves the exact hold untouched.
+     */
+    default boolean releaseOriginalMediaBeforeWrite(org.pangrova.connector.api.metadata.SourceTableKey key,
+            org.pangrova.connector.api.metadata.SourceRetentionIdentity identity, String executionId) {
+        return false;
+    }
+
     /** Visit normalized retained exact data receipts from the same original accepted authority. */
     void visitAcceptedExactMembers(AcceptedSourceSnapshot reference, Consumer<ExactReceipt> visitor);
 }
