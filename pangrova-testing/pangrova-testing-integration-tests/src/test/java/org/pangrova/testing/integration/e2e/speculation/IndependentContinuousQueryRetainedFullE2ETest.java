@@ -1,6 +1,8 @@
 package org.pangrova.testing.integration.e2e.speculation;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.pangrova.common.client.enums.ResultProtocol;
 import org.pangrova.materialization.api.domain.AttemptId;
 import org.pangrova.materialization.api.domain.Generation;
@@ -8,7 +10,6 @@ import org.pangrova.materialization.api.domain.MaterializationId;
 import org.pangrova.materialization.api.enums.RefreshKind;
 import org.pangrova.materialization.api.enums.RetainedReadRole;
 import org.pangrova.materialization.api.enums.TriggerKind;
-import org.pangrova.materialization.api.identity.StrategyId;
 import org.pangrova.persistence.materialization.postgresql.JdbcMaterializationRepository;
 import org.pangrova.persistence.materialization.postgresql.JdbcMaterializationRetainedReadHolds;
 import org.pangrova.testing.testkit.ContainerTestBase;
@@ -73,15 +74,17 @@ class IndependentContinuousQueryRetainedFullE2ETest extends ContainerTestBase {
         }
     }
 
-    @Test
-    void namedAppendRefreshesThePublishedFullAndKeepsEveryOccurrence() throws Exception {
-        String logical = "spec_catalog.default.dt_original_append";
+    @ParameterizedTest
+    @EnumSource(value = RefreshKind.class, names = {"INCREMENTAL_APPEND_ONLY", "INCREMENTAL_PARTITION_REPLACE"})
+    void namedIntervalRefreshesThePublishedFullAndKeepsEveryOccurrence(RefreshKind kind) throws Exception {
+        String logical = "spec_catalog.default.dt_original_interval";
         try (var processes = new IndependentLocalProcesses()) {
             try {
                 processes.startCoordinatorAndFirstWorker();
                 processes.createSourceCatalog();
-                processes.command("CREATE TABLE " + SOURCE + " (id BIGINT)", FLIGHT);
-                processes.command("INSERT INTO " + SOURCE + " VALUES (17)", FLIGHT);
+                String partition = kind == RefreshKind.INCREMENTAL_PARTITION_REPLACE ? " PARTITIONED BY (id)" : "";
+                processes.command("CREATE TABLE " + SOURCE + " (id BIGINT)" + partition, FLIGHT);
+                processes.command("INSERT INTO " + SOURCE + " VALUES (17), (19)", FLIGHT);
                 processes.query("CREATE DYNAMIC TABLE " + logical
                         + " REFRESH_MODE = FULL AS SELECT id FROM " + SOURCE, FLIGHT);
                 var db = processes.metadataDataSource();
@@ -90,30 +93,30 @@ class IndependentContinuousQueryRetainedFullE2ETest extends ContainerTestBase {
                 var initial = repository.findPublishedGeneration(object).orElseThrow();
                 requireOriginalFull(db, initial);
                 processes.query("ALTER DYNAMIC TABLE " + logical + " SET REFRESH_MODE = INCREMENTAL"
-                        + " INCREMENTAL_STRATEGY = APPEND_ONLY", FLIGHT);
+                        + " INCREMENTAL_STRATEGY = " + kind.strategyId().value(), FLIGHT);
                 var base = repository.findPublishedGeneration(object).orElseThrow();
                 assertThat(base.id()).isNotEqualTo(initial.id());
                 requireOriginalFull(db, base);
                 assertThat(repository.findObject(object).orElseThrow().incrementalStrategy())
-                        .contains(StrategyId.APPEND_ONLY);
-                processes.command("INSERT INTO " + SOURCE + " VALUES (23), (23)", FLIGHT);
+                        .contains(kind.strategyId());
+                processes.command("INSERT INTO " + SOURCE + " VALUES (17), (23)", FLIGHT);
                 processes.query("ALTER DYNAMIC TABLE " + logical + " REFRESH", FLIGHT);
                 var result = repository.findPublishedGeneration(object).orElseThrow();
-                assertThat(result.refreshKind()).isEqualTo(RefreshKind.INCREMENTAL_APPEND_ONLY);
+                assertThat(result.refreshKind()).isEqualTo(kind);
                 assertThat(result.baseGeneration()).contains(base.id());
-                assertThat(rows(processes, logical)).containsExactly(17L, 23L, 23L);
-                requireOriginalAppend(db, result, base);
-                await("release of each original append role owner").atMost(Duration.ofMinutes(2))
+                assertThat(rows(processes, logical)).containsExactly(17L, 17L, 19L, 23L);
+                requireOriginalInterval(db, result, base);
+                await("release of each original interval role owner").atMost(Duration.ofMinutes(2))
                         .untilAsserted(() -> assertThat(released(db, result.producingAttempt())).isTrue());
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException(
-                        "Append diagnostics at " + processes.retainDiagnostics()));
+                        "Interval diagnostics at " + processes.retainDiagnostics()));
                 throw failure;
             }
         }
     }
 
-    private static void requireOriginalAppend(DataSource db, Generation result, Generation base) {
+    private static void requireOriginalInterval(DataSource db, Generation result, Generation base) {
         var retained = new JdbcMaterializationRetainedReadHolds(db).find(result.producingAttempt())
                 .orElseThrow().reservation();
         assertThat(retained.scope().roles()).containsExactlyInAnyOrder(

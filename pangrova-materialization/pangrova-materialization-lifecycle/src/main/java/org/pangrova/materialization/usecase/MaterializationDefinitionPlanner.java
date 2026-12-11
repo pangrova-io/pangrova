@@ -4,7 +4,6 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import org.pangrova.materialization.api.domain.Principal;
-import org.pangrova.materialization.api.domain.SourceVector;
 import org.pangrova.connector.api.materialization.SourceRef;
 import org.pangrova.materialization.api.domain.DefinitionRevision;
 import org.pangrova.materialization.api.domain.InternalNamespace;
@@ -43,10 +42,10 @@ final class MaterializationDefinitionPlanner {
 
     PlannedDefinition planAndValidate(MaterializationId object, MaterializationKind kind, RefreshMode mode,
             DefinitionRevision definition, Principal definer, Set<String> definerGroups,
-            Map<String, String> sessionProperties, Optional<SourceVector> publishedAppendSources) {
+            Map<String, String> sessionProperties, Optional<PlanningRequest.PublishedInterval> publishedInterval) {
         PlannedDefinition planned = planner.plan(new PlanningRequest(
                 object, kind, mode, definition.sql(), definer, definerGroups, definition.revision(),
-                sessionProperties, publishedAppendSources));
+                sessionProperties, publishedInterval));
         boolean generatedSources = hasGeneratedSources(planned.sources())
                 || hasGeneratedSources(definition.sources());
         if (!declaredSources(planned.sources()).equals(declaredSources(definition.sources()))) {

@@ -11,7 +11,6 @@ import java.util.Optional;
 import org.pangrova.materialization.api.domain.CommandId;
 import org.pangrova.materialization.api.domain.DefinitionRevision;
 import org.pangrova.materialization.api.domain.Generation;
-import org.pangrova.materialization.api.domain.SourceVector;
 import org.pangrova.materialization.api.enums.GenerationState;
 import org.pangrova.materialization.api.exception.MaterializationException;
 import org.pangrova.materialization.api.domain.MaterializationId;
@@ -307,7 +306,7 @@ public final class MaterializationService {
                 .orElseThrow(() -> MaterializationException.notFound(command.object().canonicalName()));
         PlannedDefinition planned = definitions.planAndValidate(command.object(), header.kind(), command.mode(),
                 definition, header.definer(), definition.definerGroups(), definition.sessionProperties(),
-                appendSources(header, command.mode(), strategy,
+                publishedInterval(header, command.mode(), strategy,
                         () -> header.publishedGeneration().flatMap(ports.repository()::findGeneration)
                                 .orElseThrow(() -> MaterializationException.evidenceMismatch(
                                         "Mode change requires its published base"))));
@@ -429,18 +428,18 @@ public final class MaterializationService {
                 .orElseThrow(() -> MaterializationException.notFound(command.object().canonicalName()));
         PlannedDefinition planned = definitions.planAndValidate(command.object(), header.kind(), header.refreshMode(),
                 definition, header.definer(), definition.definerGroups(), definition.sessionProperties(),
-                appendSources(header, header.refreshMode(), header.incrementalStrategy(), () -> published));
+                publishedInterval(header, header.refreshMode(), header.incrementalStrategy(), () -> published));
         RefreshResolution resolution = resolutionPolicy.resolve(header, planned, published);
         return attemptExecutor.execute(header, definition, planned, command.requester(),
                 definition.sessionProperties(), command.commandId(), intent, command.trigger(),
                 command.scheduleClaim(), resolution);
     }
 
-    private static Optional<SourceVector> appendSources(
+    private static Optional<PlanningRequest.PublishedInterval> publishedInterval(
             MaterializationObject header, RefreshMode mode, Optional<StrategyId> strategy,
             java.util.function.Supplier<Generation> published) {
-        if (header.kind() != MaterializationKind.DYNAMIC_TABLE || mode != RefreshMode.INCREMENTAL
-                || strategy.filter(StrategyId.APPEND_ONLY::equals).isEmpty()) {
+        var kind = strategy.flatMap(PlanningRequest.PublishedInterval::kindFor);
+        if (header.kind() != MaterializationKind.DYNAMIC_TABLE || mode != RefreshMode.INCREMENTAL || kind.isEmpty()) {
             return Optional.empty();
         }
         var base = published.get();
@@ -450,9 +449,9 @@ public final class MaterializationService {
         if (base.state() != GenerationState.PUBLISHED
                 || !base.object().equals(header.id()) || !base.incarnation().equals(header.incarnation())
                 || header.publishedGeneration().filter(base.id()::equals).isEmpty()) {
-            throw MaterializationException.evidenceMismatch("Append base no longer matches the published header");
+            throw MaterializationException.evidenceMismatch("Interval base no longer matches the published header");
         }
-        return Optional.of(base.sourceVector());
+        return Optional.of(new PlanningRequest.PublishedInterval(kind.orElseThrow(), base.sourceVector()));
     }
 
     /** Records a new definition revision; the next refresh publishes it. */

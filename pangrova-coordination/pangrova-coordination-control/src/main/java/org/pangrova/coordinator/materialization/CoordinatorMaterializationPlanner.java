@@ -249,10 +249,11 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
             Map<SourceRef, SourceSnapshotRef> snapshots, PartitionAlignment alignment) {
         if (snapshots.entrySet().stream().anyMatch(member ->
                 provider(member.getKey(), member.getKey().connectorId()).recognizesExactReadToken(member.getValue()))) {
-            if (request.publishedAppendSources().isPresent()
-                    && supportedRefreshKinds(planned, snapshots.keySet(), alignment)
-                            .contains(RefreshKind.INCREMENTAL_APPEND_ONLY)) {
-                return Set.of(RefreshKind.FULL, RefreshKind.INCREMENTAL_APPEND_ONLY);
+            if (request.publishedInterval().isPresent()) {
+                var kind = request.publishedInterval().orElseThrow().kind();
+                if (supportedRefreshKinds(planned, snapshots.keySet(), alignment).contains(kind)) {
+                    return Set.of(RefreshKind.FULL, kind);
+                }
             }
             return Set.of(RefreshKind.FULL);
         }
@@ -372,32 +373,33 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
     private SourceSnapshotRef describeSource(PlannedQuery planned, PlanningRequest request,
             SplitSourceDescriptor descriptor, SourceRef source, SourceProvider provider,
             org.pangrova.connector.api.metadata.table.ConnectorReadSelection selected, String policy) {
-        var original = request.publishedAppendSources().map(vector -> {
+        var original = request.publishedInterval().map(PlanningRequest.PublishedInterval::sources).map(vector -> {
             if (vector.canonicalVersion() != VECTOR_VERSION || !vector.snapshots().keySet().equals(Set.of(source))) {
-                throw MaterializationException.evidenceMismatch("Append source changed since publication");
+                throw MaterializationException.evidenceMismatch("Interval source changed since publication");
             }
             return vector.snapshotOf(source).orElseThrow();
         });
-        boolean append = original.filter(provider::recognizesExactReadToken).isPresent();
-        if (original.isPresent() && !append) {
+        boolean originalInterval = original.filter(provider::recognizesExactReadToken).isPresent();
+        if (original.isPresent() && !originalInterval) {
             // Keep numeric cohorts numeric. Never reinterpret an unknown opaque token as an ordinary read.
             MaterializationSourceReadAdmission.requireNumericCtas(source, original.orElseThrow());
         }
-        if ((request.refreshMode() == RefreshMode.FULL || append)
+        if ((request.refreshMode() == RefreshMode.FULL || originalInterval)
                 && originalSourceShape(planned, request, descriptor, source, selected)
                 && MaterializationSourceReadAdmission.supportsOriginalReadContract(source, provider)) {
             var retained = provider.describeOriginalRetainedFull(source, tenant.value(), selected, policy);
             if (retained.isPresent()) {
                 var snapshot = retained.orElseThrow();
                 MaterializationSourceReadAdmission.requireOriginalRetainedCtas(source, snapshot, provider);
-                if (append) {
-                    requirePublishedAppend(planned, request, source, provider, original.orElseThrow(), snapshot);
+                if (originalInterval) {
+                    requirePublishedInterval(planned, request, source, provider, original.orElseThrow(), snapshot);
                 }
                 return snapshot;
             }
         }
-        if (append) {
-            throw MaterializationException.capabilityUnavailable("Original published append source is not selectable");
+        if (originalInterval) {
+            throw MaterializationException.capabilityUnavailable(
+                    "Original published interval source is not selectable");
         }
         var ordinary = provider.describeSelected(source, tenant.value(), selected, policy);
         long snapshot = MaterializationSourceReadAdmission.requireNumericCtas(source, ordinary);
@@ -408,7 +410,7 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
         return ordinary;
     }
 
-    private void requirePublishedAppend(PlannedQuery planned, PlanningRequest request, SourceRef source,
+    private void requirePublishedInterval(PlannedQuery planned, PlanningRequest request, SourceRef source,
             SourceProvider provider, SourceSnapshotRef previous, SourceSnapshotRef current) {
         var actor = session.userIdentity();
         if (actor == null || !actor.principal().equals(request.definer().name())
@@ -418,7 +420,8 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
                 || !session.sourceSnapshots().isEmpty() || !session.sourceIncrementalRanges().isEmpty()
                 || session.snapshotReadFence().isPresent() || session.stageImportWrite().isPresent()
                 || session.sqlSessionAdmission().isPresent()) {
-            throw MaterializationException.fenceRejected("Original append requires its admitted definer query");
+            throw MaterializationException.fenceRejected(
+                    "Original retained interval requires its admitted definer query");
         }
         accessControl.checkCanSelectFromTable(actor, source.catalog(), source.schema(), source.table());
         accessControl.checkCanReadTableMetadata(actor, source.catalog(), source.schema(), source.table());
@@ -426,7 +429,8 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
         var masks = accessControl.getColumnMasks(actor, source.catalog(), source.schema(), source.table());
         if (columns.isEmpty() || columns.stream().anyMatch(column -> masks.mask(column).isPresent())
                 || accessControl.getRowFilter(actor, source.catalog(), source.schema(), source.table()).isPresent()) {
-            throw MaterializationException.capabilityUnavailable("Original append requires untransformed input");
+            throw MaterializationException.capabilityUnavailable(
+                    "Original retained interval requires untransformed input");
         }
         var reopened = provider.describe(source, tenant.value(), previous.snapshotToken(), current.policyFingerprint());
         if (!previous.pinnable() || !previous.hasSameShape(current) || !reopened.hasSameShape(previous)

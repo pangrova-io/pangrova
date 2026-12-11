@@ -3,7 +3,8 @@ package org.pangrova.coordinator.materialization;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.types.Types;
-import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.connector.iceberg.IcebergConnector;
 import org.pangrova.materialization.api.domain.InternalNamespace;
@@ -56,17 +57,20 @@ class PublicFullRetainedPlanningIntegrationTest extends ContainerTestBase {
 
     @TempDir Path warehouse;
 
-    @Test
-    void publicFullPlanningSelectsOnlyTheReleasableOriginalEndpoint() throws Exception {
-        verify(MigratedPostgres.create(), warehouse);
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void publicPlanningRetainsOnlyTheRequestedSupportedInterval(boolean partitioned) throws Exception {
+        verify(MigratedPostgres.create(), warehouse, partitioned);
     }
 
-    static void verify(DataSource db, Path warehouse) throws Exception {
+    static void verify(DataSource db, Path warehouse, boolean partitioned) throws Exception {
         var properties = RetainedMaterializationCatalogFixture.properties(
                 db, warehouse, MaterializationRuntimeQualification.FULL_RELEASE_ZERO);
         try (var sdk = RetainedMaterializationCatalogFixture.open(properties)) {
             RetainedMaterializationCatalogFixture.createNamespaces(sdk);
-            var source = sdk.createTable(TableIdentifier.of("raw", "events"), SCHEMA);
+            var source = sdk.createTable(TableIdentifier.of("raw", "events"), SCHEMA,
+                    partitioned ? org.apache.iceberg.PartitionSpec.builderFor(SCHEMA).identity("group_key").build()
+                            : org.apache.iceberg.PartitionSpec.unpartitioned());
             source.newAppend().appendFile(AffectedKeyInsertReadFenceIntegrationTest.rawFile(source, 1, "a", 2))
                     .commit();
             var registry = new CatalogRegistry(new org.pangrova.persistence.table.postgresql.provider.PostgresTableStoreFactory()
@@ -83,13 +87,13 @@ class PublicFullRetainedPlanningIntegrationTest extends ContainerTestBase {
             tenants.addUserToTenant(TENANT, USER, TenantRole.MEMBER);
             try {
                 var initial = observe(db, sdk, registry, metadata, source.currentSnapshot().snapshotId(),
-                        Optional.empty());
+                        Optional.empty(), partitioned);
                 source.refresh();
                 source.newAppend().appendFile(AffectedKeyInsertReadFenceIntegrationTest.rawFile(source, 2, "b", 3))
                         .commit();
                 source.refresh();
                 var refreshed = observe(db, sdk, registry, metadata, source.currentSnapshot().snapshotId(),
-                        Optional.of(initial));
+                        Optional.of(initial), partitioned);
                 assertThat(refreshed.snapshotOf(AffectedKeyInsertReadFenceIntegrationTest.SOURCE).orElseThrow()
                         .snapshotToken()).isNotEqualTo(initial
                                 .snapshotOf(AffectedKeyInsertReadFenceIntegrationTest.SOURCE).orElseThrow().snapshotToken());
@@ -100,7 +104,8 @@ class PublicFullRetainedPlanningIntegrationTest extends ContainerTestBase {
     }
 
     private static SourceVector observe(DataSource db, org.apache.iceberg.BaseMetastoreCatalog sdk,
-            CatalogRegistry registry, CatalogMetadata metadata, long snapshot, Optional<SourceVector> original) {
+            CatalogRegistry registry, CatalogMetadata metadata, long snapshot, Optional<SourceVector> original,
+            boolean partitioned) {
         var lifetime = new org.pangrova.coordinator.task.TestConnectorQuery(
                 "public-original-full-" + UUID.randomUUID(), USER, TENANT, SESSION);
         metadata.beginQuery(lifetime.metadataSession());
@@ -130,14 +135,21 @@ class PublicFullRetainedPlanningIntegrationTest extends ContainerTestBase {
                     .orElseThrow().snapshotToken()).isEqualTo(Long.toString(snapshot));
             original.ifPresent(previous -> {
                 var requested = request(object, MaterializationKind.DYNAMIC_TABLE, RefreshMode.INCREMENTAL);
-                var retained = planner.plan(new PlanningRequest(object, requested.kind(), requested.refreshMode(),
-                        requested.definitionSql(), requested.definer(), requested.definerGroups(),
-                        requested.definitionRevision(), requested.sessionProperties(), Optional.of(previous)));
-                var source = retained.sourceVector().snapshotOf(AffectedKeyInsertReadFenceIntegrationTest.SOURCE)
-                        .orElseThrow();
-                assertThat(source.snapshotToken()).isEqualTo(exact.snapshotToken());
-                assertThat(retained.supportedRefreshKinds()).containsExactlyInAnyOrder(
-                        RefreshKind.FULL, RefreshKind.INCREMENTAL_APPEND_ONLY);
+                for (var kind : List.of(RefreshKind.INCREMENTAL_APPEND_ONLY,
+                        RefreshKind.INCREMENTAL_PARTITION_REPLACE)) {
+                    var interval = new PlanningRequest.PublishedInterval(kind, previous);
+                    var retained = planner.plan(new PlanningRequest(object, requested.kind(), requested.refreshMode(),
+                            requested.definitionSql(), requested.definer(), requested.definerGroups(),
+                            requested.definitionRevision(), requested.sessionProperties(), Optional.of(interval)));
+                    var source = retained.sourceVector().snapshotOf(AffectedKeyInsertReadFenceIntegrationTest.SOURCE)
+                            .orElseThrow();
+                    assertThat(source.snapshotToken()).isEqualTo(exact.snapshotToken());
+                    if (kind == RefreshKind.INCREMENTAL_PARTITION_REPLACE && !partitioned) {
+                        assertThat(retained.supportedRefreshKinds()).containsExactly(RefreshKind.FULL);
+                    } else {
+                        assertThat(retained.supportedRefreshKinds()).containsExactlyInAnyOrder(RefreshKind.FULL, kind);
+                    }
+                }
             });
             return full.sourceVector();
         } finally {
@@ -148,7 +160,7 @@ class PublicFullRetainedPlanningIntegrationTest extends ContainerTestBase {
     }
 
     private static PlanningRequest request(MaterializationId object, MaterializationKind kind, RefreshMode mode) {
-        return new PlanningRequest(object, kind, mode, "SELECT id FROM lake.raw.events",
+        return new PlanningRequest(object, kind, mode, "SELECT id, group_key FROM lake.raw.events",
                 new Principal(USER), 1, SESSION);
     }
 }
