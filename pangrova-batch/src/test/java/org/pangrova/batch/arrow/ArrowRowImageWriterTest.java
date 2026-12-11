@@ -5,6 +5,7 @@ import org.apache.arrow.vector.BigIntVector;
 import org.apache.arrow.vector.SmallIntVector;
 import org.apache.arrow.vector.TinyIntVector;
 import org.apache.arrow.vector.TimeMicroVector;
+import org.apache.arrow.vector.TimeMilliVector;
 import org.apache.arrow.vector.TimeNanoVector;
 import org.apache.arrow.vector.ipc.ArrowStreamReader;
 import org.apache.arrow.vector.types.TimeUnit;
@@ -91,24 +92,33 @@ class ArrowRowImageWriterTest {
     }
 
     @Test
-    void sourceNanoTimeAndOrdinaryMicroTimeRetainDistinctExactArrowUnits() throws IOException {
-        var declaration = row(List.of("nano", "micro", "nested"), List.of(parameterized("TIME", 9),
-                scalar("TIME", false), collection("ARRAY", List.of(parameterized("TIME", 9)))));
-        var nanos = LocalTime.of(23, 59, 59, 999999999);
+    void declaredTimeUnitsAndOrdinaryMicroTimeRetainExactArrowValues() throws IOException {
+        var declaration = row(List.of("milli", "micro", "nano", "ordinary", "nested"),
+                List.of(parameterized("TIME", 3), parameterized("TIME", 6), parameterized("TIME", 9),
+                        scalar("TIME", false), collection("ARRAY", List.of(parameterized("TIME", 9)))));
+        var millis = LocalTime.of(23, 59, 59, 999000000);
         var micros = LocalTime.of(12, 34, 56, 123456000);
+        var nanos = LocalTime.of(23, 59, 59, 999999999);
         try (var allocator = new RootAllocator(BYTES)) {
             var output = new ByteArrayOutputStream();
-            ArrowRowImageWriter.write(declaration, Map.of("nano", nanos, "micro", micros,
-                    "nested", List.of(nanos, LocalTime.MIDNIGHT)), allocator, output);
+            ArrowRowImageWriter.write(declaration, Map.of("milli", millis, "micro", micros, "nano", nanos,
+                    "ordinary", micros, "nested", List.of(nanos, LocalTime.MIDNIGHT)), allocator, output);
             try (var reader = new ArrowStreamReader(new ByteArrayInputStream(output.toByteArray()), allocator)) {
                 assertThat(reader.loadNextBatch()).isTrue();
                 var root = reader.getVectorSchemaRoot();
-                var nano = (TimeNanoVector) root.getVector("nano");
+                var milli = (TimeMilliVector) root.getVector("milli");
                 var micro = (TimeMicroVector) root.getVector("micro");
-                assertThat(nano.getField().getType()).isEqualTo(new ArrowType.Time(TimeUnit.NANOSECOND, 64));
+                var nano = (TimeNanoVector) root.getVector("nano");
+                var ordinary = (TimeMicroVector) root.getVector("ordinary");
+                assertThat(milli.getField().getType()).isEqualTo(new ArrowType.Time(TimeUnit.MILLISECOND, 32));
                 assertThat(micro.getField().getType()).isEqualTo(new ArrowType.Time(TimeUnit.MICROSECOND, 64));
-                assertThat(nano.get(0)).isEqualTo(nanos.toNanoOfDay());
+                assertThat(nano.getField().getType()).isEqualTo(new ArrowType.Time(TimeUnit.NANOSECOND, 64));
+                assertThat(ordinary.getField().getType()).isEqualTo(micro.getField().getType());
+                assertThat(milli.get(0)).isEqualTo((int) (millis.toNanoOfDay() / 1000000L));
                 assertThat(micro.get(0)).isEqualTo(micros.toNanoOfDay() / 1000L);
+                assertThat(nano.get(0)).isEqualTo(nanos.toNanoOfDay());
+                assertThat(ordinary.get(0)).isEqualTo(micro.get(0));
+                assertThat(BatchValues.detach(milli.getField(), milli.getObject(0))).isEqualTo(millis);
                 var nested = (org.apache.arrow.vector.complex.ListVector) root.getVector("nested");
                 var inner = (TimeNanoVector) nested.getDataVector();
                 assertThat(inner.get(0)).isEqualTo(nanos.toNanoOfDay());

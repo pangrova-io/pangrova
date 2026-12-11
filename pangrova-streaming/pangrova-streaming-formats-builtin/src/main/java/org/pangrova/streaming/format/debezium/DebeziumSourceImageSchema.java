@@ -29,8 +29,6 @@ final class DebeziumSourceImageSchema {
     private static final int MILLI_PRECISION = 3;
     private static final int MICRO_PRECISION = 6;
     private static final int NANO_PRECISION = 9;
-    private static final Set<String> TIME_TYPES = Set.of(Time.LOGICAL_NAME,
-            "io.debezium.time.Time", "io.debezium.time.MicroTime");
     private static final Set<String> DATE_TYPES = Set.of(Date.LOGICAL_NAME, "io.debezium.time.Date");
 
     private DebeziumSourceImageSchema() {}
@@ -94,15 +92,8 @@ final class DebeziumSourceImageSchema {
             requireKind(kind, "int32");
             return scalar("DATE", nullable);
         }
-        if (TIME_TYPES.contains(name)) {
-            requireKind(kind, "io.debezium.time.MicroTime".equals(name) ? "int64" : "int32");
-            return scalar("TIME", nullable);
-        }
-        if ("io.debezium.time.NanoTime".equals(name)) {
-            requireKind(kind, "int64");
-            return new DeclaredType(new TypeSignature("TIME", List.of(TypeParameter.ofLong(NANO_PRECISION))),
-                    nullable, List.of());
-        }
+        DeclaredType time = time(name, kind, nullable);
+        if (time != null) return time;
         DeclaredType timestamp = timestamp(name, kind, nullable);
         if (timestamp != null) return timestamp;
         if ("io.debezium.data.Bits".equals(name) && "bytes".equals(kind)) {
@@ -190,6 +181,19 @@ final class DebeziumSourceImageSchema {
             throw new UnsupportedSchema();
         }
         throw new UnsupportedSchema();
+    }
+
+    private static DeclaredType time(String name, String kind, boolean nullable) {
+        int precision = switch (name) {
+            case Time.LOGICAL_NAME, "io.debezium.time.Time" -> MILLI_PRECISION;
+            case "io.debezium.time.MicroTime" -> MICRO_PRECISION;
+            case "io.debezium.time.NanoTime" -> NANO_PRECISION;
+            default -> -1;
+        };
+        if (precision < 0) return null;
+        requireKind(kind, precision == MILLI_PRECISION ? "int32" : "int64");
+        return new DeclaredType(new TypeSignature("TIME", List.of(TypeParameter.ofLong(precision))),
+                nullable, List.of());
     }
 
     private static DeclaredType timestamp(String name, String kind, boolean nullable) {

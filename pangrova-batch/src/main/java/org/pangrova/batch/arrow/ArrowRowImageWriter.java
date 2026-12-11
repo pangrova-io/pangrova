@@ -36,7 +36,8 @@ public final class ArrowRowImageWriter {
     private static final int MAX_DEPTH = 32;
     private static final int MAX_FIELDS = 4096;
     private static final int DECIMAL_BITS = 128;
-    private static final int TIME_BITS = 64;
+    private static final int TIME32_BITS = 32;
+    private static final int TIME64_BITS = 64;
     private static final int MAX_DECIMAL_PRECISION = 38;
     private static final int MILLI_PRECISION = 3;
     private static final int MICRO_PRECISION = 6;
@@ -159,16 +160,18 @@ public final class ArrowRowImageWriter {
     }
 
     private static ArrowType time(DeclaredType type) {
-        // Existing SQL TIME and ordinary source images retain their microsecond domain.
-        // Only an explicit nanosecond source-image declaration selects Arrow Time64(nanos).
+        // Unparameterized SQL TIME retains its existing microsecond domain.
+        // Source-image declarations preserve the producer's actual precision and Arrow width.
         if (type.signature().parameters().isEmpty()) {
-            return new ArrowType.Time(TimeUnit.MICROSECOND, TIME_BITS);
+            return new ArrowType.Time(TimeUnit.MICROSECOND, TIME64_BITS);
         }
         requireParameters(type, 1);
-        if (parameter(type, 0) != NANO_PRECISION) {
-            throw unsupported("Unsupported source-image TIME precision");
-        }
-        return new ArrowType.Time(TimeUnit.NANOSECOND, TIME_BITS);
+        return switch (parameter(type, 0)) {
+            case MILLI_PRECISION -> new ArrowType.Time(TimeUnit.MILLISECOND, TIME32_BITS);
+            case MICRO_PRECISION -> new ArrowType.Time(TimeUnit.MICROSECOND, TIME64_BITS);
+            case NANO_PRECISION -> new ArrowType.Time(TimeUnit.NANOSECOND, TIME64_BITS);
+            default -> throw unsupported("Unsupported source-image TIME precision");
+        };
     }
 
     private static ArrowType timestamp(DeclaredType type, String timezone) {

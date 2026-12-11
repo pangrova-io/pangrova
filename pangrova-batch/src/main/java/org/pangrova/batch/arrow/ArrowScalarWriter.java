@@ -12,6 +12,7 @@ import org.apache.arrow.vector.IntVector;
 import org.apache.arrow.vector.SmallIntVector;
 import org.apache.arrow.vector.TinyIntVector;
 import org.apache.arrow.vector.TimeMicroVector;
+import org.apache.arrow.vector.TimeMilliVector;
 import org.apache.arrow.vector.TimeNanoVector;
 import org.apache.arrow.vector.TimeStampVector;
 import org.apache.arrow.vector.UuidVector;
@@ -75,6 +76,7 @@ public final class ArrowScalarWriter {
         if (vector instanceof Float4Vector v) return (row, value) -> v.setSafe(row, (Float) value);
         if (vector instanceof Float8Vector v) return (row, value) -> v.setSafe(row, (Double) value);
         if (vector instanceof BitVector v) return (row, value) -> v.setSafe(row, (Boolean) value ? 1 : 0);
+        if (vector instanceof TimeMilliVector v) return (row, value) -> v.setSafe(row, timeMillis((LocalTime) value));
         if (vector instanceof TimeMicroVector v) return (row, value) -> v.setSafe(row, timeMicros((LocalTime) value));
         if (vector instanceof TimeNanoVector v) {
             return (row, value) -> v.setSafe(row, ((LocalTime) value).toNanoOfDay());
@@ -127,6 +129,14 @@ public final class ArrowScalarWriter {
             throw new IllegalArgumentException("Decimal exceeds declared Arrow precision");
         }
         return decimal;
+    }
+
+    private static int timeMillis(LocalTime time) {
+        long nanos = time.toNanoOfDay();
+        if (nanos % NANOS_PER_MILLISECOND != 0) {
+            throw new IllegalArgumentException("TIME exceeds millisecond result precision");
+        }
+        return Math.toIntExact(nanos / NANOS_PER_MILLISECOND);
     }
 
     private static long timeMicros(LocalTime time) {

@@ -4,6 +4,7 @@ import org.apache.kafka.connect.data.Decimal;
 import org.apache.kafka.connect.data.Schema;
 import org.apache.kafka.connect.data.SchemaBuilder;
 import org.apache.kafka.connect.data.Struct;
+import org.apache.kafka.connect.data.Time;
 import org.apache.kafka.connect.json.JsonConverter;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -70,24 +71,34 @@ class DebeziumSourceImageSchemaTest {
     }
 
     @Test
-    void officialNanoTimeBeforeAndAfterKeepTheirActualOneNanosecondDifference() {
+    void officialTimeDeclarationsBeforeAndAfterRetainTheirActualPrecision() {
         Schema row = SchemaBuilder.struct().optional()
                 .field("captured", SchemaBuilder.int64().name("io.debezium.time.NanoTime").build())
-                .field("ordinary", SchemaBuilder.int64().name("io.debezium.time.MicroTime").build())
-                .build();
+                .field("micro", SchemaBuilder.int64().name("io.debezium.time.MicroTime").build())
+                .field("milli", SchemaBuilder.int32().name("io.debezium.time.Time").build())
+                .field("connect_time", Time.SCHEMA).build();
         long before = 45_296_123_456_789L;
-        var record = record(encode(row, new Struct(row).put("captured", before).put("ordinary", 45_296_123_456L),
-                new Struct(row).put("captured", before + 1).put("ordinary", 45_296_123_456L)));
+        var record = record(encode(row, new Struct(row).put("captured", before)
+                        .put("micro", 45_296_123_456L).put("milli", 45_296_123)
+                        .put("connect_time", new java.util.Date(45_296_123)),
+                new Struct(row).put("captured", before + 1)
+                        .put("micro", 45_296_123_457L).put("milli", 45_296_124)
+                        .put("connect_time", new java.util.Date(45_296_124))));
         var converter = new DebeziumJsonConverter();
         var event = converter.decode(record).envelopes().get(0);
         assertThat(event.before().get("captured")).isEqualTo(LocalTime.ofNanoOfDay(before));
         assertThat(event.after().get("captured")).isEqualTo(LocalTime.ofNanoOfDay(before + 1));
+        assertThat(event.before().get("micro")).isEqualTo(LocalTime.ofNanoOfDay(45_296_123_456_000L));
+        assertThat(event.after().get("micro")).isEqualTo(LocalTime.ofNanoOfDay(45_296_123_457_000L));
+        assertThat(event.before().get("milli")).isEqualTo(LocalTime.ofNanoOfDay(45_296_123_000_000L));
+        assertThat(event.after().get("milli")).isEqualTo(LocalTime.ofNanoOfDay(45_296_124_000_000L));
+        assertThat(event.before().get("connect_time")).isEqualTo(event.before().get("milli"));
+        assertThat(event.after().get("connect_time")).isEqualTo(event.after().get("milli"));
         var image = converter.observeImageSchema(record).orElseThrow();
         var pair = image.envelopes().get(0);
         assertThat(pair.before()).isEqualTo(pair.after());
-        assertThat(pair.after().children().get(0).signature()).isEqualTo(new TypeSignature("TIME",
-                List.of(TypeSignature.TypeParameter.ofLong(9))));
-        assertThat(pair.after().children().get(1).signature()).isEqualTo(new TypeSignature("TIME"));
+        assertThat(pair.after().children()).extracting(DeclaredType::signature).containsExactly(
+                time(9), time(6), time(3), time(3));
         assertThat(image.encodedRecordSha256()).isEqualTo(Sha256Digests.sha256Hex(record.value()));
     }
 
@@ -108,6 +119,10 @@ class DebeziumSourceImageSchemaTest {
         var precisionless = record(encode(row, null, new Struct(row).put("amount", new BigDecimal("1.20"))));
         assertThat(converter.decode(precisionless).envelopes()).hasSize(1);
         assertThat(converter.observeImageSchema(precisionless)).isEmpty();
+    }
+
+    private static TypeSignature time(int precision) {
+        return new TypeSignature("TIME", List.of(TypeSignature.TypeParameter.ofLong(precision)));
     }
 
     private static SourceRecord record(byte[] value) {

@@ -1,6 +1,7 @@
 package org.pangrova.connector.runtime.lifecycle;
 
 import org.pangrova.batch.api.page.Page;
+import org.pangrova.batch.api.reader.ReadableBatch;
 import org.pangrova.common.file.CopyFilePublication;
 import org.pangrova.connector.api.clustering.ClusteringMaintenance;
 import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
@@ -9,7 +10,8 @@ import org.pangrova.connector.api.compaction.CompactionMaintenanceProvider;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
 import org.pangrova.connector.api.compaction.CompactionStage;
-import org.pangrova.connector.api.data.ConnectorPageSink;
+import org.pangrova.connector.api.data.MutationPageSink;
+import org.pangrova.connector.api.data.RowMutationAction;
 import org.pangrova.connector.api.data.ConnectorPageSinkProvider;
 import org.pangrova.connector.api.data.ConnectorPageSource;
 import org.pangrova.connector.api.data.ConnectorPageSourceProvider;
@@ -525,9 +527,26 @@ final class RuntimeConnectorFixture implements Connector {
         @Override public void close() throws IOException { requireOwner(); super.close(); }
     }
 
-    private static final class Sink implements ConnectorPageSink {
+    private static final class Sink implements MutationPageSink {
+        private byte[] metadata = {1};
+
         @Override public void appendPage(Page page) { requireOwner(); }
-        @Override public byte[] finishWithMetadata() { requireOwner(); return new byte[] {1}; }
+
+        @Override
+        public void appendMutationBatch(ReadableBatch rows, java.util.function.IntFunction<RowMutationAction> actions) {
+            requireOwner();
+            metadata = new byte[rows.rowCount()];
+            for (int row = 0; row < rows.rowCount(); row++) {
+                requireOwner();
+                if (!rows.columns().equals(List.of("id")) || rows.value(row, 0) == null) {
+                    throw new IllegalStateException("Expected the original projected row batch");
+                }
+                metadata[row] = (byte) actions.apply(row).code();
+                requireOwner();
+            }
+        }
+
+        @Override public byte[] finishWithMetadata() { requireOwner(); return metadata.clone(); }
         @Override public void abort() { requireOwner(); }
         @Override public void close() { requireOwner(); }
     }

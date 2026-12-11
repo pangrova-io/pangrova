@@ -1,5 +1,17 @@
 package org.pangrova.connector.runtime.lifecycle;
 
+import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.IntVector;
+import org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.arrow.vector.ipc.ArrowStreamWriter;
+import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.apache.arrow.vector.types.pojo.Field;
+import org.apache.arrow.vector.types.pojo.FieldType;
+import org.apache.arrow.vector.types.pojo.Schema;
+import org.pangrova.batch.arrow.ColumnarBatch;
+import org.pangrova.connector.api.data.MutationPageSink;
+import org.pangrova.connector.api.data.RowMutationAction;
+
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.exception.ConfigurationException;
@@ -19,7 +31,10 @@ import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.plugin.ConnectorFactory;
 import org.pangrova.connector.api.metadata.ConnectorStorageContract;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.Channels;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -58,6 +73,57 @@ class ConnectorPluginInventoryTest {
         try (var worker = open(ConnectorRole.WORKER)) {
             assertThat(worker.registry().names()).doesNotContain("test-plugin");
         }
+    }
+
+    @Test
+    void mutationActionsBorrowTheOriginalHostArrowBatchAndRestoreBothOwners() throws Exception {
+        writePluginJar("mutation", true);
+        var caller = Thread.currentThread().getContextClassLoader();
+        var expected = List.of(RowMutationAction.DELETE, RowMutationAction.UPDATE_AFTER, RowMutationAction.INSERT);
+        var visited = new ArrayList<Integer>();
+        try (var plugins = open(ConnectorRole.COORDINATOR);
+             var allocator = new RootAllocator(1024 * 1024)) {
+            var connector = plugins.registry().require("test-plugin").create("runtime", Map.of(), null);
+            try (var batch = ColumnarBatch.open(ByteBuffer.wrap(mutationBatch(allocator, expected)), allocator, 3, 2);
+                 var rows = batch.project(List.of("id"), new int[]{0}, new int[]{-1});
+                 var sink = connector.getPageSinkProvider().createPageSink(null, null, null)) {
+                assertThat(sink).isInstanceOf(MutationPageSink.class);
+                ((MutationPageSink) sink).appendMutationBatch(rows, row -> {
+                    assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(caller);
+                    visited.add(row);
+                    return RowMutationAction.fromCode((Integer) batch.value(row, 1));
+                });
+                assertThat(visited).containsExactly(0, 1, 2);
+                assertThat(sink.finishWithMetadata()).containsExactly(0, 1, 2);
+                assertThat(batch.value(0, 0)).isEqualTo(1);
+                assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(caller);
+            } finally {
+                connector.shutdown();
+            }
+            assertThat(allocator.getAllocatedMemory()).isZero();
+        }
+        assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(caller);
+    }
+
+    private static byte[] mutationBatch(RootAllocator allocator, List<RowMutationAction> rows) throws IOException {
+        var type = FieldType.notNullable(new ArrowType.Int(Integer.SIZE, true));
+        var schema = new Schema(List.of(new Field("id", type, null), new Field("action", type, null)));
+        var bytes = new ByteArrayOutputStream();
+        try (var root = VectorSchemaRoot.create(schema, allocator);
+             var writer = new ArrowStreamWriter(root, null, Channels.newChannel(bytes))) {
+            root.allocateNew();
+            var ids = (IntVector) root.getVector(0);
+            var actions = (IntVector) root.getVector(1);
+            for (int row = 0; row < rows.size(); row++) {
+                ids.setSafe(row, row + 1);
+                actions.setSafe(row, rows.get(row).code());
+            }
+            root.setRowCount(rows.size());
+            writer.start();
+            writer.writeBatch();
+            writer.end();
+        }
+        return bytes.toByteArray();
     }
 
     @Test

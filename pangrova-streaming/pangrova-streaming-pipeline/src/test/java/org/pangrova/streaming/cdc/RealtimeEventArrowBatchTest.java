@@ -2,6 +2,8 @@ package org.pangrova.streaming.cdc;
 
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.IntVector;
+import org.apache.arrow.vector.TimeMicroVector;
+import org.apache.arrow.vector.TimeMilliVector;
 import org.apache.arrow.vector.TimeNanoVector;
 import org.apache.arrow.vector.VarBinaryVector;
 import org.apache.arrow.vector.VarCharVector;
@@ -81,14 +83,17 @@ class RealtimeEventArrowBatchTest {
     }
 
     @Test
-    void sourceNanosecondImagesRoundTripInsideTheOriginalEventFragment() throws IOException {
-        var time = new TypeSignature("TIME", List.of(TypeParameter.ofLong(9)));
-        var row = new DeclaredType(new TypeSignature("ROW", List.of(TypeParameter.ofNamedType("captured", time))),
-                true, List.of(new DeclaredType(time, false, List.of())));
+    void sourceTimePrecisionsRoundTripInsideTheOriginalEventFragment() throws IOException {
+        var milli = new TypeSignature("TIME", List.of(TypeParameter.ofLong(3)));
+        var micro = new TypeSignature("TIME", List.of(TypeParameter.ofLong(6)));
+        var nano = new TypeSignature("TIME", List.of(TypeParameter.ofLong(9)));
+        var row = new DeclaredType(new TypeSignature("ROW", List.of(TypeParameter.ofNamedType("milli", milli),
+                TypeParameter.ofNamedType("micro", micro), TypeParameter.ofNamedType("nano", nano))), true,
+                List.of(new DeclaredType(milli, false, List.of()), new DeclaredType(micro, false, List.of()),
+                        new DeclaredType(nano, false, List.of())));
         long before = 45_296_123_456_789L;
-        var event = new CdcEnvelope(CdcOperation.UPDATE, "orders",
-                CdcRow.of(Map.of("captured", LocalTime.ofNanoOfDay(before))),
-                CdcRow.of(Map.of("captured", LocalTime.ofNanoOfDay(before + 1))), Optional.empty(), 0, Map.of());
+        var event = new CdcEnvelope(CdcOperation.UPDATE, "orders", timeImage(before, 0),
+                timeImage(before, 1), Optional.empty(), 0, Map.of());
         var source = new SourceRecord("orders", 0, 10, null, new byte[]{1, 2, 3}, 0);
         var schema = new CdcSourceImageSchema(Sha256Digests.sha256Hex(source.value()), SCHEMA_SHA,
                 List.of(new CdcSourceImageSchema.Images(row, row)));
@@ -101,8 +106,8 @@ class RealtimeEventArrowBatchTest {
             try (var reader = new ArrowStreamReader(new ByteArrayInputStream(encoded), allocator)) {
                 assertThat(reader.loadNextBatch()).isTrue();
                 var root = reader.getVectorSchemaRoot();
-                verifyNanoTime(((VarBinaryVector) root.getVector("before_image")).get(0), before, allocator);
-                verifyNanoTime(((VarBinaryVector) root.getVector("after_image")).get(0), before + 1, allocator);
+                verifyTime(((VarBinaryVector) root.getVector("before_image")).get(0), before, 0, allocator);
+                verifyTime(((VarBinaryVector) root.getVector("after_image")).get(0), before, 1, allocator);
                 assertThat(root.getVector("source_record_sha256").getObject(0).toString())
                         .isEqualTo(schema.encodedRecordSha256());
             }
@@ -110,10 +115,19 @@ class RealtimeEventArrowBatchTest {
         }
     }
 
-    private static void verifyNanoTime(byte[] bytes, long nanos, RootAllocator allocator) throws IOException {
+    private static CdcRow timeImage(long nanos, int step) {
+        return CdcRow.of(Map.of("milli", LocalTime.ofNanoOfDay((nanos / 1000000L + step) * 1000000L),
+                "micro", LocalTime.ofNanoOfDay((nanos / 1000L + step) * 1000L),
+                "nano", LocalTime.ofNanoOfDay(nanos + step)));
+    }
+
+    private static void verifyTime(byte[] bytes, long nanos, int step, RootAllocator allocator) throws IOException {
         try (var image = new ArrowStreamReader(new ByteArrayInputStream(bytes), allocator)) {
             assertThat(image.loadNextBatch()).isTrue();
-            assertThat(((TimeNanoVector) image.getVectorSchemaRoot().getVector("captured")).get(0)).isEqualTo(nanos);
+            var root = image.getVectorSchemaRoot();
+            assertThat(((TimeMilliVector) root.getVector("milli")).get(0)).isEqualTo((int) (nanos / 1000000L) + step);
+            assertThat(((TimeMicroVector) root.getVector("micro")).get(0)).isEqualTo(nanos / 1000L + step);
+            assertThat(((TimeNanoVector) root.getVector("nano")).get(0)).isEqualTo(nanos + step);
             assertThat(image.loadNextBatch()).isFalse();
         }
     }

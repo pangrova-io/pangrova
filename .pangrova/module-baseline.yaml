@@ -1169,6 +1169,7 @@ artifacts:
         - pangrova-shuffle-api
         - pangrova-shuffle-exchange
         - pangrova-streaming-api
+        - pangrova-streaming-formats-builtin
         - pangrova-streaming-pipeline
         - pangrova-streaming-source-kafka
         - pangrova-table

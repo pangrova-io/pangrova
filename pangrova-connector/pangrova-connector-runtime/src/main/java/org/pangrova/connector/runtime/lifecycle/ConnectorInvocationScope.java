@@ -57,6 +57,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Consumer;
+import java.util.function.IntFunction;
 import java.util.function.Supplier;
 import org.pangrova.connector.runtime.lifecycle.exception.InvocationFailure;
 
@@ -233,6 +234,13 @@ final class ConnectorInvocationScope {
         Object delegate = argument(value);
         if (delegate instanceof CommitListener listener && method.getName().equals("registerCommitListener")) {
             return commitListener(listener, caller);
+        }
+        if (delegate instanceof IntFunction<?> actions
+                && method.getDeclaringClass() == MutationPageSink.class
+                && method.getName().equals("appendMutationBatch")) {
+            // The synchronous row action is decoded by the original host Arrow owner.
+            // Only its callback changes context; the private sink resumes in the format loader.
+            return (IntFunction<?>) row -> invokeInScope(caller, () -> actions.apply(row));
         }
         if (delegate instanceof Runnable checkpoint && usesScopedCheckpoint(method)) {
             return (Runnable) () -> invokeCallback(caller, checkpoint);
