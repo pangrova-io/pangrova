@@ -23,12 +23,6 @@ public sealed interface AlterTableStatement extends Statement {
                      Optional<Literal> defaultValue,
                      Optional<AutoEmbeddingColumnSpec> embeddingSpec) implements AlterTableStatement {
 
-        /** Backward-compatible constructor without embedding spec. */
-        public AddColumn(Identifier tableName, String columnName, DataTypeSpec columnType,
-                         Optional<Literal> defaultValue) {
-            this(tableName, columnName, columnType, defaultValue, Optional.empty());
-        }
-
         /** Backward-compatible constructor without default value or embedding spec. */
         public AddColumn(Identifier tableName, String columnName, DataTypeSpec columnType) {
             this(tableName, columnName, columnType, Optional.empty(), Optional.empty());

@@ -49,19 +49,6 @@ public record TableRef(
                 Optional.empty(), Optional.empty());
     }
 
-    /** Backward-compatible constructor without PIVOT/UNPIVOT fields. */
-    public TableRef(Identifier name,
-                    Optional<TimeTravelSpec> timeTravelSpec,
-                    Optional<String> alias,
-                    Optional<Statement> subquery,
-                    boolean lateral,
-                    Optional<TableFunctionRef> tableFunctionRef,
-                    Optional<SystemTableReference> systemTableRef,
-                    Optional<TableSample> tableSample) {
-        this(name, timeTravelSpec, alias, subquery, lateral, tableFunctionRef,
-                systemTableRef, tableSample, Optional.empty(), Optional.empty());
-    }
-
     /** Creates a named table reference with TABLESAMPLE clause. */
     public static TableRef sampled(Identifier name,
                                    Optional<TimeTravelSpec> timeTravelSpec,

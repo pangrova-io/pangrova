@@ -40,11 +40,6 @@ public record WindowSpec(
      * Represents a window frame (ROWS or RANGE BETWEEN ... AND ...).
      */
     public record WindowFrame(WindowFrameType frameType, FrameBound lowerBound, FrameBound upperBound) {
-
-        /** Backward-compatible constructor defaulting to ROWS. */
-        public WindowFrame(FrameBound lowerBound, FrameBound upperBound) {
-            this(WindowFrameType.ROWS, lowerBound, upperBound);
-        }
     }
 
     /**

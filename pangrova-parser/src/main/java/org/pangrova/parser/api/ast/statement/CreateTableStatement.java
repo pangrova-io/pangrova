@@ -60,11 +60,6 @@ public record CreateTableStatement(
             this(name, type, true, Optional.empty(), Optional.empty());
         }
 
-        /** Constructor with embedding spec only (existing API). */
-        public ColumnDefinition(String name, DataTypeSpec type, Optional<AutoEmbeddingColumnSpec> embeddingSpec) {
-            this(name, type, true, Optional.empty(), embeddingSpec);
-        }
-
         /**
          * Returns the canonical string representation of the column type,
          * suitable for display, logging, and serialization.
