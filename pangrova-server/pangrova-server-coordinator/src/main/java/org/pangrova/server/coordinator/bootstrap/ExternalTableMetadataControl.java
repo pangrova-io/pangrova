@@ -3,6 +3,7 @@ package org.pangrova.server.coordinator.bootstrap;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.StorageObjectScope;
+import org.pangrova.connector.api.metadata.ConnectorCatalogProperties;
 import org.pangrova.connector.api.metadata.ExternalSourceRegistrationService;
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
@@ -28,13 +29,25 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import java.util.regex.Pattern;
 
 /** Host-owned fixed-format external metadata registration; separate from the Native data-plane role. */
 final class ExternalTableMetadataControl {
-    record Qualification(String provider, String coordinatorArtifactSha256, String acceptanceEvidenceSha256,
+    private static final Pattern EXTERNAL_OSS_SECRET = Pattern.compile("\\$\\{[A-Z]+:[^{}]+\\}");
+
+    record Cohort(String provider, StorageType storage) {
+        Cohort {
+            if (provider == null || provider.isBlank() || (storage != StorageType.S3 && storage != StorageType.OSS)) {
+                throw new IllegalArgumentException("External metadata requires its exact remote format cohort");
+            }
+        }
+    }
+
+    record Qualification(Cohort cohort, String coordinatorArtifactSha256, String acceptanceEvidenceSha256,
             String serviceArtifactSha256, String loaderClosureSha256, long totalObservationBytes) {
         Qualification {
-            if (provider == null || provider.isBlank() || !Sha256Digests.isSha256Hex(coordinatorArtifactSha256)
+            Objects.requireNonNull(cohort);
+            if (!Sha256Digests.isSha256Hex(coordinatorArtifactSha256)
                     || !Sha256Digests.isSha256Hex(acceptanceEvidenceSha256)
                     || !Sha256Digests.isSha256Hex(serviceArtifactSha256)
                     || !Sha256Digests.isSha256Hex(loaderClosureSha256) || totalObservationBytes < 2
@@ -63,15 +76,15 @@ final class ExternalTableMetadataControl {
         }
     }
 
-    private final Map<String, Qualification> qualifications;
+    private final Map<Cohort, Qualification> qualifications;
     private final Dependencies dependencies;
 
-    ExternalTableMetadataControl(String coordinatorArtifact, Map<String, Qualification> qualifications,
+    ExternalTableMetadataControl(String coordinatorArtifact, Map<Cohort, Qualification> qualifications,
             Dependencies dependencies) {
         this.qualifications = Map.copyOf(qualifications);
         this.dependencies = Objects.requireNonNull(dependencies);
-        this.qualifications.forEach((provider, role) -> {
-            if (!provider.equals(role.provider())
+        this.qualifications.forEach((cohort, role) -> {
+            if (!cohort.equals(role.cohort())
                     || !Sha256Digests.equalSha256(coordinatorArtifact, role.coordinatorArtifactSha256())) {
                 throw new IllegalArgumentException("External metadata role belongs to another installed release");
             }
@@ -80,8 +93,8 @@ final class ExternalTableMetadataControl {
 
     /** Check all explicitly selected installed artifacts before opening any serving catalog handles. */
     void requireInstalledArtifacts() {
-        qualifications.forEach((provider, role) -> {
-            try (var lease = acquireFormat(provider)) {
+        qualifications.forEach((cohort, role) -> {
+            try (var lease = acquireFormat(cohort.provider())) {
                 role.requireArtifact(lease.requireIsolatedArtifactIdentity());
             }
         });
@@ -93,13 +106,12 @@ final class ExternalTableMetadataControl {
     }
 
     Optional<ExternalSourceRegistrationService> forCatalog(CatalogDescriptor catalog) {
-        var role = qualifications.get(catalog.provider());
-        var root = catalog.properties().get("external_read_root");
-        // Only the independently qualified S3 metadata-only cohorts use the existing S3 declaration.
-        if (role == null || root == null || StorageObjectScope.remoteProvider(root).orElse(null) != StorageType.S3) {
+        if (qualifications.keySet().stream().noneMatch(cohort -> cohort.provider().equals(catalog.provider()))) {
             return Optional.empty();
         }
-        return Optional.of(new Registry(catalog, role, catalog(catalog)));
+        var storage = StorageObjectScope.remoteProvider(catalog.properties().get("external_read_root"));
+        var role = storage.map(type -> qualifications.get(new Cohort(catalog.provider(), type)));
+        return role.map(qualified -> new Registry(catalog, qualified, catalog(catalog)));
     }
 
     private JdbcManagedSourceCatalog catalog(CatalogDescriptor catalog) {
@@ -127,7 +139,8 @@ final class ExternalTableMetadataControl {
             String registrationId = existing.map(value -> value.registrationId())
                     .orElseGet(() -> UUID.randomUUID().toString());
             String externalRoot = catalog.properties().get("external_read_root");
-            var route = route(catalog, key, externalRoot, location);
+            var route = role.cohort().storage() == StorageType.S3 ? s3Route(catalog, key, externalRoot, location)
+                    : ossRoute(catalog, key, externalRoot, location);
             var intent = new JdbcExternalTableMetadata.Intent(key, registrationId, catalog.provider(), externalRoot,
                     location, version, route, role.totalObservationBytes(), original.deadline());
             var owner = new JdbcExternalTableMetadata.Owner(original.anchor(),
@@ -191,7 +204,7 @@ final class ExternalTableMetadataControl {
         };
     }
 
-    private ObjectLocation route(CatalogDescriptor catalog, SourceTableKey key, String externalRoot,
+    private ObjectLocation s3Route(CatalogDescriptor catalog, SourceTableKey key, String externalRoot,
             String metadataUri) {
         var properties = catalog.properties();
         StorageObjectScope.object("s3", externalRoot, metadataUri);
@@ -206,6 +219,29 @@ final class ExternalTableMetadataControl {
         return ObjectLocation.forRoot(JdbcExternalTableMetadata.PROFILE, StorageType.S3, externalRoot,
                 properties.get(prefix + "endpoint"), properties.get(prefix + "region"), credentials,
                 Map.of("path-style-access", properties.get(prefix + "path-style-access")));
+    }
+
+    private ObjectLocation ossRoute(CatalogDescriptor catalog, SourceTableKey key, String externalRoot,
+            String metadataUri) {
+        var properties = catalog.properties();
+        StorageObjectScope.object("oss", externalRoot, metadataUri);
+        var route = CatalogStorageRoutingContract.externalOssMetadataRoute(properties);
+        var credentials = new HashMap<String, String>();
+        credentials.put("access-key-id", externalOssSecret(properties.get(
+                ConnectorCatalogProperties.EXTERNAL_OSS_ACCESS_KEY), key.tenant()));
+        credentials.put("secret-access-key", externalOssSecret(properties.get(
+                ConnectorCatalogProperties.EXTERNAL_OSS_SECRET_KEY), key.tenant()));
+        String token = properties.getOrDefault(ConnectorCatalogProperties.EXTERNAL_OSS_SECURITY_TOKEN, "");
+        if (!token.isEmpty()) credentials.put("session-token", externalOssSecret(token, key.tenant()));
+        return ObjectLocation.forRoot(JdbcExternalTableMetadata.PROFILE, StorageType.OSS, externalRoot,
+                route.endpoint(), route.region(), credentials, route.options());
+    }
+
+    private String externalOssSecret(String template, String tenant) {
+        if (template == null || !EXTERNAL_OSS_SECRET.matcher(template).matches()) {
+            throw new IllegalArgumentException("External OSS metadata requires an original tenant secret reference");
+        }
+        return secret(template, tenant);
     }
 
     private String secret(String template, String tenant) {

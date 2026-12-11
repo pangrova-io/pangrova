@@ -119,9 +119,16 @@ final class JdbcSourceNamespace {
     static String externalMetadataRevisionScope(Connection connection, SourceCatalogDeployment deployment,
             String externalRoot, String metadataUri) throws SQLException {
         requireCurrentExternal(connection, deployment, metadataUri);
-        StorageObjectScope.object("s3", externalRoot, metadataUri);
-        return s3RevisionLocation(connection, deployment, externalRoot, JdbcExternalTableMetadata.PROFILE)
-                .revisionScopeSha256();
+        if (StorageObjectScope.requireRemoteProvider(externalRoot) == StorageType.S3) {
+            StorageObjectScope.object("s3", externalRoot, metadataUri);
+            return s3RevisionLocation(connection, deployment, externalRoot, JdbcExternalTableMetadata.PROFILE)
+                    .revisionScopeSha256();
+        }
+        StorageObjectScope.object("oss", externalRoot, metadataUri);
+        var declaration = JdbcCatalogWriteGuard.currentDeclaration(connection, deployment);
+        var route = CatalogStorageRoutingContract.externalOssMetadataRoute(declaration.properties());
+        return ObjectLocation.forRoot(JdbcExternalTableMetadata.PROFILE, StorageType.OSS, externalRoot,
+                route.endpoint(), route.region(), Map.of(), route.options()).revisionScopeSha256();
     }
 
     private static String externalOssRevisionScope(Connection connection, SourceCatalogDeployment deployment,
@@ -209,7 +216,7 @@ final class JdbcSourceNamespace {
             statement.setLong(3, deployment.revision());
             try (var result = statement.executeQuery()) {
                 if (!result.next()) throw new SecurityException("Current external source deployment is unavailable");
-                var managed = location(result.getString(1));
+                var managed = externalLocation(result.getString(1));
                 var external = externalLocation(result.getString(2));
                 var dataset = externalLocation(datasetUri);
                 if ((sameStorage(managed, external)

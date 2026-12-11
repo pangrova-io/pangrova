@@ -3,6 +3,7 @@ package org.pangrova.server.coordinator.bootstrap;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StorageType;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
 
 import java.nio.file.Files;
@@ -20,7 +21,7 @@ class TrustedExternalTableMetadataReleaseTest {
     @TempDir Path directory;
 
     @Test
-    void resolvesTwoIndependentlySignedExactPluginRolesAndKeepsOrdinaryMetadataUnavailable() throws Exception {
+    void resolvesIndependentExactPluginRolesAndKeepsOrdinaryMetadataUnavailable() throws Exception {
         var coordinator = file("coordinator");
         var worker = file("worker");
         var nativeArtifact = file("native");
@@ -31,18 +32,36 @@ class TrustedExternalTableMetadataReleaseTest {
                 TrustedReleaseEvidence.Role.ICEBERG_EXTERNAL_METADATA, "ICEBERG_S3");
         var paimon = acceptance(key, release, coordinator, worker, nativeArtifact, inventory,
                 TrustedReleaseEvidence.Role.PAIMON_EXTERNAL_METADATA, "PAIMON_S3");
+        var icebergOss = acceptance(key, release, coordinator, worker, nativeArtifact, inventory,
+                TrustedReleaseEvidence.Role.ICEBERG_OSS_EXTERNAL_METADATA, "ICEBERG_OSS");
+        var paimonOss = acceptance(key, release, coordinator, worker, nativeArtifact, inventory,
+                TrustedReleaseEvidence.Role.PAIMON_OSS_EXTERNAL_METADATA, "PAIMON_OSS");
+        var icebergS3Key = new ExternalTableMetadataControl.Cohort("iceberg", StorageType.S3);
+        var paimonS3Key = new ExternalTableMetadataControl.Cohort("paimon", StorageType.S3);
+        var icebergOssKey = new ExternalTableMetadataControl.Cohort("iceberg", StorageType.OSS);
+        var paimonOssKey = new ExternalTableMetadataControl.Cohort("paimon", StorageType.OSS);
+        var s3Only = new TrustedExternalTableMetadataRelease(
+                Optional.of(new TrustedExternalTableMetadataRelease.Enrollment(iceberg, 8_192)),
+                Optional.of(new TrustedExternalTableMetadataRelease.Enrollment(paimon, 4_096)));
+        assertThat(s3Only.resolve(Stream.empty()).formats()).containsOnlyKeys(icebergS3Key, paimonS3Key);
         var roles = new TrustedExternalTableMetadataRelease(
                 Optional.of(new TrustedExternalTableMetadataRelease.Enrollment(iceberg, 8_192)),
-                Optional.of(new TrustedExternalTableMetadataRelease.Enrollment(paimon, 4_096)))
+                Optional.of(new TrustedExternalTableMetadataRelease.Enrollment(paimon, 4_096)),
+                Optional.of(new TrustedExternalTableMetadataRelease.Enrollment(icebergOss, 2_048)),
+                Optional.of(new TrustedExternalTableMetadataRelease.Enrollment(paimonOss, 1_024)))
                 .resolve(Stream.empty());
         assertThat(roles.present()).isTrue();
-        assertThat(roles.formats()).containsOnlyKeys("iceberg", "paimon");
-        assertThat(roles.formats().get("iceberg").totalObservationBytes()).isEqualTo(8_192);
-        assertThat(roles.formats().get("paimon").totalObservationBytes()).isEqualTo(4_096);
-        assertThat(roles.formats().get("iceberg").serviceArtifactSha256())
+        assertThat(roles.formats()).containsOnlyKeys(icebergS3Key, paimonS3Key, icebergOssKey, paimonOssKey);
+        assertThat(roles.formats().get(icebergS3Key).totalObservationBytes()).isEqualTo(8_192);
+        assertThat(roles.formats().get(paimonS3Key).totalObservationBytes()).isEqualTo(4_096);
+        assertThat(roles.formats().get(icebergS3Key).serviceArtifactSha256())
                 .isEqualTo(Sha256Digests.sha256Hex("ICEBERG_S3-provider"));
-        assertThat(roles.formats().get("paimon").loaderClosureSha256())
+        assertThat(roles.formats().get(paimonS3Key).loaderClosureSha256())
                 .isEqualTo(Sha256Digests.sha256Hex("PAIMON_S3-closure"));
+        assertThat(roles.formats().get(icebergOssKey).serviceArtifactSha256())
+                .isEqualTo(Sha256Digests.sha256Hex("ICEBERG_OSS-provider"));
+        assertThat(roles.formats().get(paimonOssKey).loaderClosureSha256())
+                .isEqualTo(Sha256Digests.sha256Hex("PAIMON_OSS-closure"));
         assertThat(TrustedExternalTableMetadataRelease.unavailable().resolve(Stream.empty()).present()).isFalse();
     }
 

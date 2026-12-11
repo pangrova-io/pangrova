@@ -6,6 +6,7 @@ import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.protocol.rest.catalog.CatalogDeploymentResponse;
 import org.pangrova.connector.api.metadata.ConnectorStorageContract;
 import org.pangrova.connector.api.metadata.ConnectorCatalogProperties;
+import org.pangrova.common.enums.StorageAddressingMode;
 import org.pangrova.common.json.JsonMapperFactory;
 
 import java.util.HashMap;
@@ -50,6 +51,9 @@ class CatalogDeploymentFingerprintParityTest {
         raw.put(ConnectorCatalogProperties.ARTIFACT_PROFILE_NAME, "媒体");
         raw.put(ConnectorCatalogProperties.ARTIFACT_PROFILE_INCARNATION, "88b9c9e9-2231-490a-a300-c39027a728c7");
         raw.put(ConnectorCatalogProperties.ARTIFACT_PROFILE_REVISION, "7");
+        raw.put(ConnectorCatalogProperties.EXTERNAL_OSS_ACCESS_KEY, "${TEST:observer-access}");
+        raw.put(ConnectorCatalogProperties.EXTERNAL_OSS_SECRET_KEY, "${TEST:observer-secret}");
+        raw.put(ConnectorCatalogProperties.EXTERNAL_OSS_SECURITY_TOKEN, "${TEST:observer-session}");
         var selected = new SourceCatalogDeclaration(deployment, "iceberg", raw, Set.of("tenant"));
         var ordinary = new SourceCatalogDeclaration(deployment, "iceberg", regular, Set.of("tenant"));
         assertThat(selected.providerProperties()).isEqualTo(ordinary.properties());
@@ -57,6 +61,23 @@ class CatalogDeploymentFingerprintParityTest {
         assertThat(selected.properties()).isEqualTo(raw);
         assertThat(CatalogDeploymentFingerprint.checksum(selected))
                 .isNotEqualTo(CatalogDeploymentFingerprint.checksum(ordinary));
+    }
+
+    @Test
+    void externalOssUsesItsUnaffectedLiteralRouteWithOriginalManagedS3Settings() {
+        String prefix = ConnectorCatalogProperties.EXTERNAL_OSS_PREFIX;
+        var external = CatalogStorageRoutingContract.externalOssMetadataRoute(Map.of(
+                "native.storage.s3.endpoint", "https://managed.invalid",
+                prefix + "endpoint", "https://observed.invalid",
+                prefix + "region", "cn-hangzhou",
+                prefix + "path-style-access", "false",
+                prefix + "tls-enabled", "true",
+                prefix + StorageAddressingMode.OPTION, "cname",
+                ConnectorCatalogProperties.EXTERNAL_OSS_SECRET_KEY, "${TEST:observer-secret}"));
+        assertThat(external.endpoint()).isEqualTo("https://observed.invalid");
+        assertThat(external.region()).isEqualTo("cn-hangzhou");
+        assertThat(external.options()).containsOnly(
+                Map.entry("path-style-access", "false"), Map.entry(StorageAddressingMode.OPTION, "cname"));
     }
 
     @Test

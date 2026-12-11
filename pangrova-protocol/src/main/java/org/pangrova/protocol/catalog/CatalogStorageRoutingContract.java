@@ -3,12 +3,14 @@ package org.pangrova.protocol.catalog;
 import org.pangrova.common.enums.StorageAddressingMode;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.connector.api.enums.ConnectorFormat;
+import org.pangrova.connector.api.metadata.ConnectorCatalogProperties;
 import org.pangrova.connector.api.metadata.ConnectorStorageContract;
 import org.pangrova.connector.api.enums.RoutePolicy;
 import org.pangrova.connector.api.enums.WarehouseRoute;
 import org.pangrova.protocol.v2.OssExecutionSettings;
 
 import java.net.URI;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -169,6 +171,26 @@ public final class CatalogStorageRoutingContract {
         requireRouting(properties, S3_PREFIX, "S3");
         if (properties.containsKey(S3_PREFIX + StorageAddressingMode.OPTION)) {
             throw new IllegalArgumentException("Native S3 uses its existing explicit path-style flag");
+        }
+    }
+
+    /** Validate literal external OSS routing, independently of managed settings or credentials. */
+    public static ExternalOssMetadataRoute externalOssMetadataRoute(Map<String, String> catalog) {
+        var literals = new HashMap<String, String>();
+        for (String property : ROUTING) {
+            literals.put(OSS_PREFIX + property, catalog.get(ConnectorCatalogProperties.EXTERNAL_OSS_PREFIX + property));
+        }
+        String addressing = catalog.get(ConnectorCatalogProperties.EXTERNAL_OSS_PREFIX + StorageAddressingMode.OPTION);
+        if (addressing != null) literals.put(OSS_PREFIX + StorageAddressingMode.OPTION, addressing);
+        requireOssRouting(literals);
+        return new ExternalOssMetadataRoute(literals.get(OSS_PREFIX + "endpoint"),
+                literals.get(OSS_PREFIX + "region"), ossAddressing(literals));
+    }
+
+    public record ExternalOssMetadataRoute(String endpoint, String region, StorageAddressingMode addressing) {
+        public Map<String, String> options() {
+            return Map.of("path-style-access", Boolean.toString(addressing.pathStyle()),
+                    StorageAddressingMode.OPTION, addressing.literal());
         }
     }
 

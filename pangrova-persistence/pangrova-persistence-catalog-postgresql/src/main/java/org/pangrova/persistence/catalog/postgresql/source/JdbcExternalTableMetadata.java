@@ -3,6 +3,7 @@ package org.pangrova.persistence.catalog.postgresql.source;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.connector.api.metadata.ExternalSourceRegistration;
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat;
@@ -45,8 +46,11 @@ public final class JdbcExternalTableMetadata {
         public Intent {
             Objects.requireNonNull(key);
             Objects.requireNonNull(location);
+            var provider = StorageObjectScope.requireRemoteProvider(externalRoot);
             if (registrationId == null || registrationId.isBlank() || formatProvider == null || formatProvider.isBlank()
-                    || !PROFILE.equals(location.profile().name()) || location.profile().type() != StorageType.S3
+                    || !PROFILE.equals(location.profile().name()) || location.profile().type() != provider
+                    || (provider == StorageType.OSS && (blank(location.profile().accessKeyId())
+                            || blank(location.profile().secretAccessKey())))
                     || totalBytes < 2 || totalBytes > 2 * ExternalTableMetadataFormat.MAX_OBSERVATION_BYTES
                     || deadlineEpochMs <= 0) {
                 throw new IllegalArgumentException("Invalid original external metadata observation");
@@ -54,6 +58,8 @@ public final class JdbcExternalTableMetadata {
             new ExternalTableMetadataFormat.Selection(externalRoot, metadataUri, version,
                     location.revisionScopeSha256(), totalBytes / 2);
         }
+
+        private static boolean blank(String value) { return value == null || value.isBlank(); }
 
         ExternalTableMetadataFormat.Selection selection() {
             return new ExternalTableMetadataFormat.Selection(externalRoot, metadataUri, version,
@@ -95,9 +101,10 @@ public final class JdbcExternalTableMetadata {
                 .<ExternalTableMetadataFormat.Observation>empty();
         var selection = intent.selection();
         ExternalTableMetadataFormat.Observation observation;
-        var loader = JdbcExternalTableMetadata.class.getClassLoader();
-        try (var provider = ObjectStoreProviders.open(StorageType.S3, loader)) {
-            var accessor = provider.accessor(intent.location().profile());
+        var profile = intent.location().profile();
+        try (var provider = profile.type() == StorageType.OSS ? ObjectStoreProviders.openExplicit(profile)
+                : ObjectStoreProviders.open(StorageType.S3, JdbcExternalTableMetadata.class.getClassLoader())) {
+            var accessor = provider.accessor(profile);
             var reads = new ExternalMetadataReads(selection, intent.location(), accessor, current, replay);
             observation = reads.requireObserved(format.observe(selection, reads));
             current.run();
