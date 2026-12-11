@@ -127,6 +127,28 @@ class DebeziumSourceImageSchemaTest {
     }
 
     @Test
+    void officialJsonDeclarationPreservesItsSourceTextAndOrdinaryBusinessString() {
+        String before = "{ \"count\": 1, \"label\": \"中文\" }";
+        String after = "[1, null, {\"count\":2}]";
+        Schema row = SchemaBuilder.struct().optional()
+                .field("payload", SchemaBuilder.string().name("io.debezium.data.Json").optional().build())
+                .field("label", Schema.STRING_SCHEMA).build();
+        var record = record(encode(row, new Struct(row).put("payload", before).put("label", before),
+                new Struct(row).put("payload", after).put("label", after)));
+        var converter = new DebeziumJsonConverter();
+        var decoded = converter.decode(record).envelopes().get(0);
+        assertThat(decoded.before().get("payload")).isEqualTo(before);
+        assertThat(decoded.after().get("payload")).isEqualTo(after);
+        assertThat(decoded.after().get("label")).isEqualTo(after);
+        var observed = converter.observeImageSchema(record).orElseThrow().requireRecord(record, 1);
+        assertThat(observed.envelopes().get(0).before()).isEqualTo(observed.envelopes().get(0).after());
+        var fields = observed.envelopes().get(0).after().children();
+        assertThat(fields.get(0)).isEqualTo(new DeclaredType(new TypeSignature("JSON"), true, List.of()));
+        assertThat(fields.get(1).signature().base()).isEqualTo("VARCHAR");
+        assertThat(observed.encodedRecordSha256()).isEqualTo(Sha256Digests.sha256Hex(record.value()));
+    }
+
+    @Test
     void ordinarySchemaLessAndVariablePrecisionRecordsRemainOrdinaryWithoutImageQualification() {
         var converter = new DebeziumJsonConverter();
         var ordinary = record("""

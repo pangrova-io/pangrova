@@ -96,6 +96,10 @@ final class DebeziumSourceImageSchema {
         if (time != null) return time;
         DeclaredType timestamp = timestamp(name, kind, nullable);
         if (timestamp != null) return timestamp;
+        if ("io.debezium.data.Json".equals(name)) {
+            requireKind(kind, "string");
+            return scalar("JSON", nullable);
+        }
         if ("io.debezium.data.Uuid".equals(name)) {
             requireKind(kind, "string");
             return scalar("UUID", nullable);

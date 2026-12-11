@@ -76,6 +76,22 @@ public final class CanonicalJsonMapper {
         return INSTANCE.readValue(json, type);
     }
 
+    /** Validates one complete JSON document without allocating a materialized tree or rewriting its bytes. */
+    public static void requireJsonDocument(String json) {
+        if (json == null) throw new IllegalArgumentException("JSON document is absent");
+        try (var parser = INSTANCE.createParser(json)) {
+            if (parser.nextToken() == null) {
+                throw new IllegalArgumentException("JSON document is empty");
+            }
+            parser.skipChildren();
+            if (parser.nextToken() != null) {
+                throw new IllegalArgumentException("JSON document contains trailing values");
+            }
+        } catch (IOException malformed) {
+            throw new IllegalArgumentException("Malformed JSON document", malformed);
+        }
+    }
+
     /** Reads an independently owned tree. */
     public static JsonNode readTree(String json) throws JsonProcessingException {
         return INSTANCE.readTree(json);

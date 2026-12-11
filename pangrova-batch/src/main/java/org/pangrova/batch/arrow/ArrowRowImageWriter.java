@@ -4,6 +4,7 @@ import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.complex.ListVector;
 import org.apache.arrow.vector.complex.MapVector;
+import org.apache.arrow.vector.extension.JsonType;
 import org.apache.arrow.vector.extension.UuidType;
 import org.apache.arrow.vector.ipc.ArrowStreamWriter;
 import org.apache.arrow.vector.types.DateUnit;
@@ -14,11 +15,13 @@ import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.types.DeclaredType;
 import org.pangrova.types.TypeSignature.TypeParameter;
 
 import java.io.IOException;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
@@ -135,6 +138,13 @@ public final class ArrowRowImageWriter {
         if (!List.of("VARCHAR", "DECIMAL", "TIME", "TIMESTAMP", "TIMESTAMP_TZ").contains(base)) {
             requireParameters(type, 0);
         }
+        if ("JSON".equals(base)) {
+            var extension = new JsonType(ArrowType.Utf8.INSTANCE);
+            // Keep the exact producer text as the standard Arrow semantic JSON extension.
+            return new Field(name, new FieldType(type.nullable(), extension.storageType(), null,
+                    Map.of("ARROW:extension:name", JsonType.EXTENSION_NAME,
+                            "ARROW:extension:metadata", extension.serialize())), List.of());
+        }
         if ("UUID".equals(base)) {
             // Standard Arrow UUID retains a 16-byte value with its semantic declaration,
             // even before the extension registry is initialized.
@@ -239,6 +249,14 @@ public final class ArrowRowImageWriter {
             return ((List<?>) value).stream().map(item -> normalize(field.getChildren().get(0), item)).toList();
         }
         if (type instanceof ArrowType.Int integer) return normalizeInteger(integer, value);
+        if (type instanceof JsonType
+                || JsonType.EXTENSION_NAME.equals(field.getMetadata().get("ARROW:extension:name"))) {
+            if (!(value instanceof String text) || !StandardCharsets.UTF_8.newEncoder().canEncode(text)) {
+                throw unsupported("JSON image needs its exact source UTF-8 text");
+            }
+            CanonicalJsonMapper.requireJsonDocument(text);
+            return text;
+        }
         if (type instanceof UuidType
                 || UuidType.EXTENSION_NAME.equals(field.getMetadata().get("ARROW:extension:name"))) {
             return normalizeUuid(value);
