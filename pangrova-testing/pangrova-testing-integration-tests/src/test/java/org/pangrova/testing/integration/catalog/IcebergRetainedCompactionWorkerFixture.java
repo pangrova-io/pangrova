@@ -149,7 +149,7 @@ final class IcebergRetainedCompactionWorkerFixture {
         boolean sorted = nativeRuntime.isPresent();
         var sortBudget = nativeRuntime.map(ignored -> NATIVE);
         var sdk = remote.map(transport -> transport.resources(context.source().declaration(), original.tenant(),
-                resolved, drafts, 2 * MIB, 4 * MIB, sortBudget)).orElseGet(() -> new IcebergCompactionWorkerResources(
+                resolved, drafts, 1024 * MIB, 4L * 1024 * MIB, sortBudget)).orElseGet(() -> new IcebergCompactionWorkerResources(
                         context.source().declaration(), original.tenant(), resolved,
                         context.host()::openIcebergCompactionStage,
                         drafts, new IcebergReservedFileIO.Limits(2 * MIB, 4 * MIB, 4096, 4), sortBudget));

@@ -99,7 +99,19 @@ public final class IcebergReservedFileIO implements IcebergOriginalFileIO, Icebe
             this.readStreams = readStreams;
         }
 
+        long fileBytes() { return fileBytes; }
         long spoolBytes() { return spoolBytes; }
+
+        /** Deployment options are ceilings, not an instruction to allocate more than this SDK supports. */
+        static long boundedSpool(long configuredCeiling, long ownerCeiling) {
+            return Math.min(MAX_SPOOL, Math.min(configuredCeiling, ownerCeiling));
+        }
+
+        /** Bind the physical SDK writer to this task's finite allocation; never enlarge either local bound. */
+        Limits forGrant(long originalSpillBytes) {
+            long effective = boundedSpool(spoolBytes, originalSpillBytes);
+            return new Limits(Math.min(fileBytes, effective), effective, windowBytes, readStreams);
+        }
         int windowBytes() { return windowBytes; }
         int readStreams() { return readStreams; }
     }
@@ -229,7 +241,7 @@ public final class IcebergReservedFileIO implements IcebergOriginalFileIO, Icebe
             throw new IllegalArgumentException("Iceberg SDK requires an existing private local spool directory");
         }
         this.spool = spool;
-        fileLimit = limits.fileBytes;
+        fileLimit = limits.fileBytes();
         spoolLimit = limits.spoolBytes;
         windowBytes = limits.windowBytes;
         maxReads = limits.readStreams;
@@ -341,24 +353,34 @@ public final class IcebergReservedFileIO implements IcebergOriginalFileIO, Icebe
         }
         location.exactTarget(objects.relative(uri), 0);
         long pathBytes = uri.getBytes(StandardCharsets.UTF_8).length;
-        if (drafts >= MAX_DRAFTS || fileLimit > spoolLimit - reservedSpool
+        // A COMPACT group retains completed files until its final receipt is sealed. Its next rolling
+        // data file or result descriptor can use only the still-unreserved portion of this same task.
+        long remaining = spoolLimit - reservedSpool;
+        long capacity = compaction == null ? fileLimit : Math.min(fileLimit, remaining);
+        if (drafts >= MAX_DRAFTS || capacity <= 0 || capacity > remaining
                 || drafted.size() >= MAX_OBJECTS || members.size() >= MAX_OBJECTS
                 || pathBytes > MAX_IDENTITY_BYTES - draftedPathBytes) {
             failed = true;
             throw new IllegalStateException("Iceberg SDK aggregate draft capacity exceeded");
         }
-        var lease = new DraftLease();
+        var lease = new DraftLease(capacity);
         drafted.add(uri);
         draftedPathBytes += pathBytes;
-        reservedSpool += fileLimit;
+        reservedSpool += capacity;
         drafts++;
         return lease;
     }
 
     private final class DraftLease implements AutoCloseable {
-        private long bytes = fileLimit;
+        private final long capacity;
+        private long bytes;
         private boolean active = true;
         private boolean released;
+
+        private DraftLease(long capacity) {
+            this.capacity = capacity;
+            this.bytes = capacity;
+        }
 
         void seal(long actualBytes) {
             synchronized (IcebergReservedFileIO.this) {
@@ -568,7 +590,7 @@ public final class IcebergReservedFileIO implements IcebergOriginalFileIO, Icebe
         @Override public synchronized long getPos() { return position; }
 
         private void requireWrite(long count) throws IOException {
-            if (closed || broken || count > fileLimit - position) {
+            if (closed || broken || count > lease.capacity - position) {
                 broken = true;
                 fail();
                 throw new IOException("Iceberg SDK draft exceeded its local byte limit or is closed");

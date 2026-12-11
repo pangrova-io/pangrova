@@ -99,8 +99,9 @@ public final class IcebergCompactionWorkerResources implements CompactionWorkerR
         long output = budget.maxOutputBytesPerGroup();
         long input = attempt.group().inputBytes();
         long read = grant.getObjectStoreReadBytes();
-        return budget.maxOutputFilesPerGroup() >= 2 && output <= spoolBytes
-                && spoolBytes <= grant.getSpillBytes() && output <= grant.getObjectStoreWriteBytes()
+        long effectiveSpool = IcebergReservedFileIO.Limits.boundedSpool(spoolBytes, grant.getSpillBytes());
+        return budget.maxOutputFilesPerGroup() >= 2 && output <= effectiveSpool
+                && output <= grant.getObjectStoreWriteBytes()
                 && input <= read && output <= read - input
                 && attempt.group().workingSetBytes() <= grant.getJvmHeapBytes()
                 && (long) windowBytes * readStreams <= grant.getJvmHeapBytes();
@@ -121,11 +122,12 @@ public final class IcebergCompactionWorkerResources implements CompactionWorkerR
         }
         var profile = IcebergReservedWritePlan.resolvedCompactionProfile(declaration,
                 source.original().admission().parent().plan().scope(), resolved);
+        var taskLimits = limits.forGrant(request.getResourceGrant().getSpillBytes());
         var physical = nativeSort.isPresent()
                 ? IcebergRetainedCompactionStage.openSorted(request, source,
-                        () -> ObjectStoreProviders.openExplicit(profile), drafts, limits, active)
+                        () -> ObjectStoreProviders.openExplicit(profile), drafts, taskLimits, active)
                 : IcebergRetainedCompactionStage.openOrdinary(request, source,
-                        () -> ObjectStoreProviders.openExplicit(profile), drafts, limits, active);
+                        () -> ObjectStoreProviders.openExplicit(profile), drafts, taskLimits, active);
         return new StageLease(request, source, physical, stopped, nativeSort);
     }
 

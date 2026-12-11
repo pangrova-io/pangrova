@@ -37,14 +37,23 @@ public final class IcebergSdkCompactionCatalogFormat implements IcebergCompactio
     public boolean supportsWorkerCompaction(SourceCatalogDeclaration declaration, TaskRequest request,
             CompactionStageCodec.Work work, long spoolLimit) {
         return IcebergCompactionWorkerResources.supports(declaration, request.getSecurity().getTenantId(), request,
-                work, spoolLimit, WINDOW_BYTES, STREAMS, nativeSort);
+                work, sdkSpool(spoolLimit), WINDOW_BYTES, STREAMS, nativeSort);
     }
 
     @Override
     public CompactionWorkerResources workerCompactionResources(SourceCatalogDeclaration declaration, String tenant,
             Map<String, String> resolvedCatalog, IcebergCompactionAdmission.WorkerAccess stages, Path drafts,
             long fileLimit, long spoolLimit) {
+        long sdkSpool = sdkSpool(spoolLimit);
         return new IcebergCompactionWorkerResources(declaration, tenant, resolvedCatalog, stages, drafts,
-                new IcebergReservedFileIO.Limits(fileLimit, spoolLimit, WINDOW_BYTES, STREAMS), nativeSort);
+                new IcebergReservedFileIO.Limits(Math.min(fileLimit, sdkSpool), sdkSpool, WINDOW_BYTES, STREAMS),
+                nativeSort);
+    }
+
+    private long sdkSpool(long configuredCeiling) {
+        // Native spill cannot be borrowed to pay for SDK drafts. An ordinary role has no narrower split.
+        long ownerCeiling = nativeSort.map(CompactionWorkerResources.NativeSortBudget::sdkSpoolBytes)
+                .orElse(configuredCeiling);
+        return IcebergReservedFileIO.Limits.boundedSpool(configuredCeiling, ownerCeiling);
     }
 }
