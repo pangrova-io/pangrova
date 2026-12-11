@@ -8,6 +8,8 @@
 #include <string>
 #include <utility>
 
+#include "engine/resource/OriginalOwnedStageSlot.h"
+
 namespace pangrova::lance {
 
 // Identity of the already durable V269 invocation. This is not permission to
@@ -23,89 +25,17 @@ struct LanceBlobStageInvocation {
   bool operator==(const LanceBlobStageInvocation&) const = default;
 };
 
-// At most one live SDK stage in a Worker runtime. The same lock serializes
-// creation, observation, member operations and local retirement. The SDK
-// object and its private spill are retained across synchronous commands.
-// Stage is the resource implementation; retirement must prove local cleanup.
-template <typename Stage>
-class LanceBlobStageSlot final {
- public:
-  void activate() {
-    std::lock_guard lock(mutex_);
-    if (accepting_ || original_) throw std::logic_error("Managed Blob stage runtime is already active");
-    accepting_ = true;
-  }
-
-  template <typename Create>
-  std::string prepare(const LanceBlobStageInvocation& original, Create&& create) {
-    std::lock_guard lock(mutex_);
-    if (!accepting_ || original_) throw std::logic_error("Managed Blob stage slot is not available");
-    // Enter before the actual SDK call. An uncertain result must not become
-    // permission to create a fresh SDK stage and invent new member names.
-    original_.emplace(original);
-    stage_ = std::forward<Create>(create)();
-    if (!stage_) throw std::runtime_error("Managed Blob original stage result is absent");
-    inventory_ = stage_->describeSealedInventory();
-    if (inventory_->empty()) {
-      inventory_.reset();
-      throw std::runtime_error("Managed Blob original stage inventory is absent");
-    }
-    return *inventory_;
-  }
-
-  std::optional<std::string> observe(const LanceBlobStageInvocation& original) const {
-    std::lock_guard lock(mutex_);
-    if (!accepting_ || original_ != original || retiring_) return std::nullopt;
-    return inventory_;
-  }
-
-  template <typename Operation>
-  void withStage(const LanceBlobStageInvocation& original, Operation&& operation) {
-    std::lock_guard lock(mutex_);
-    if (!accepting_ || original_ != original || retiring_ || !stage_ || !inventory_) {
-      throw std::logic_error("Managed Blob stage has no live original owner");
-    }
-    std::forward<Operation>(operation)(*stage_);
-  }
-
-  // False is only absence; it is never evidence of a prior successful retire.
-  bool retire(const LanceBlobStageInvocation& original) {
-    std::lock_guard lock(mutex_);
-    if (!accepting_ || original_ != original) return false;
-    if (!stage_) throw std::runtime_error("Original Blob stage result is unconfirmed");
-    retiring_ = true;
-    stage_->retire();
-    clear();
-    return true;
-  }
-
-  // Called by the runtime before its memory and filesystem owners are torn
-  // down. A failed explicit retirement remains owned for the next drain;
-  // closure of this process is not a durable publication or deletion receipt.
-  void drain() {
-    std::lock_guard lock(mutex_);
-    accepting_ = false;
-    if (stage_) {
-      retiring_ = true;
-      stage_->retire();
-    }
-    clear();
-  }
-
- private:
-  void clear() {
-    stage_.reset();
-    inventory_.reset();
-    original_.reset();
-    retiring_ = false;
-  }
-
-  mutable std::mutex mutex_;
-  bool accepting_ = false;
-  bool retiring_ = false;
-  std::optional<LanceBlobStageInvocation> original_;
-  std::optional<std::string> inventory_;
-  std::unique_ptr<Stage> stage_;
+// Format-specific identity and diagnostics are unchanged; the process-local
+// synchronization, original stage ownership and shutdown are shared mechanics.
+struct LanceBlobStageMessages {
+  static constexpr const char* alreadyActive = "Managed Blob stage runtime is already active";
+  static constexpr const char* notAvailable = "Managed Blob stage slot is not available";
+  static constexpr const char* missingResult = "Managed Blob original stage result is absent";
+  static constexpr const char* missingInventory = "Managed Blob original stage inventory is absent";
+  static constexpr const char* missingOwner = "Managed Blob stage has no live original owner";
+  static constexpr const char* unconfirmed = "Original Blob stage result is unconfirmed";
 };
+template <typename Stage>
+using LanceBlobStageSlot = resource::OriginalOwnedStageSlot<LanceBlobStageInvocation, Stage, LanceBlobStageMessages>;
 
 }  // namespace pangrova::lance

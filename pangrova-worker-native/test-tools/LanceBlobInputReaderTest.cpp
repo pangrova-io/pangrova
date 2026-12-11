@@ -631,6 +631,45 @@ void runStageLifetime() {
   slot.drain();
 }
 
+struct OriginalScalarStageIdentity {
+  std::string original;
+  bool operator==(const OriginalScalarStageIdentity&) const = default;
+};
+
+struct OriginalScalarStageMessages {
+  static constexpr const char* alreadyActive = "Scalar stage runtime already active";
+  static constexpr const char* notAvailable = "Original scalar stage is not available";
+  static constexpr const char* missingResult = "Original scalar result is absent";
+  static constexpr const char* missingInventory = "Original scalar inventory is absent";
+  static constexpr const char* missingOwner = "Original scalar stage has no live owner";
+  static constexpr const char* unconfirmed = "Original scalar stage is unconfirmed";
+};
+
+void runOriginalScalarStageLifetime() {
+  pangrova::test::TestTempDirectory directory;
+  const auto path = directory.path() / "original-scalar-member";
+  using Slot = pangrova::resource::OriginalOwnedStageSlot<
+      OriginalScalarStageIdentity, LocalSealedStage, OriginalScalarStageMessages>;
+  Slot slot;
+  slot.activate();
+  const OriginalScalarStageIdentity current{"original execution/fingerprint/request/Worker"};
+  const auto result = slot.prepare(current, [&] { return std::make_unique<LocalSealedStage>(path); });
+  require(slot.observe(current) == result && std::filesystem::exists(path), "actual scalar stage retained");
+  int observations = 0;
+  const auto verify = [&](LocalSealedStage& stage) {
+    require(stage.read() == "sealed-original-members", "original observer joins the actual local stage");
+    ++observations;
+  };
+  require(slot.retireWithProof(current, "original durable observation digest", verify), "retire actual scalar stage");
+  require(!std::filesystem::exists(path) && observations == 1, "actual local cleanup");
+  require(slot.retireWithProof(current, "original durable observation digest", verify) && observations == 1,
+      "same original exact retirement acknowledgement replay");
+  const OriginalScalarStageIdentity next{"another actual original execution"};
+  slot.prepare(next, [&] { return std::make_unique<LocalSealedStage>(path); });
+  slot.drain();
+  require(!std::filesystem::exists(path), "runtime drains its next actual owned stage");
+}
+
 void run() {
   auto schema = logicalSchema();
   pangrova::test::TestTempDirectory directory;
@@ -729,6 +768,7 @@ int main() {
     runSparseVectorProjection<arrow::DoubleType>();
     runVisibleOffsetWindow();
     runStageLifetime();
+    runOriginalScalarStageLifetime();
     std::cout << "Managed Blob frozen IPC schema, physical input, retained original versions, ordered Arrow replay and local stage lifetime passed\n";
     return 0;
   } catch (const std::exception& error) {
