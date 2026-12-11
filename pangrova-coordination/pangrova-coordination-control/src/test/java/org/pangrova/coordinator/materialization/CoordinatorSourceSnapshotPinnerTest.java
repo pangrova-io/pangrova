@@ -10,6 +10,10 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import org.pangrova.connector.api.enums.AffectedKeyScalarType;
+import org.pangrova.connector.api.materialization.AffectedKeyMembership;
+import org.pangrova.materialization.api.domain.PartitionAlignment;
+import org.pangrova.materialization.api.enums.PartitionAlignmentShape;
 import java.util.Optional;
 import java.util.Set;
 import org.junit.jupiter.api.Test;
@@ -73,7 +77,7 @@ class CoordinatorSourceSnapshotPinnerTest {
     void plansAndAcquiresOnlyTheHoldsSupportedByEachSource() {
         FakeProvider provider = pinningProvider();
         CoordinatorSourceSnapshotPinner pinning = pinning(provider);
-        pinning.changeSet(held("snap-1"), held("snap-2"), ChangeSetMode.APPEND_ONLY);
+        pinning.changeSet(held("snap-1"), held("snap-2"), ChangeSetMode.APPEND_ONLY, PartitionAlignment.NONE);
         pinning.pin("tenant", SOURCE, SNAPSHOT, "attempt-1");
 
         SourceRef unpinnable = new SourceRef("iceberg", "lake", "db", "staging");
@@ -129,7 +133,7 @@ class CoordinatorSourceSnapshotPinnerTest {
         CoordinatorSourceSnapshotPinner pinning = pinning(provider);
 
         ChangeSetPlan plan = pinning.changeSet(held("snap-1"), held("snap-2"),
-                ChangeSetMode.APPEND_ONLY);
+                ChangeSetMode.APPEND_ONLY, PartitionAlignment.NONE);
 
         assertThat(provider.changeSets).isEqualTo(1);
         assertThat(plan.fromSnapshot().snapshotToken()).isEqualTo("snap-1");
@@ -145,7 +149,7 @@ class CoordinatorSourceSnapshotPinnerTest {
         CoordinatorSourceSnapshotPinner pinning = pinning(provider);
 
         assertThatThrownBy(() -> pinning.changeSet(held("snap-1"), held("snap-2"),
-                ChangeSetMode.APPEND_ONLY))
+                ChangeSetMode.APPEND_ONLY, PartitionAlignment.NONE))
                 .isInstanceOfSatisfying(MaterializationException.class, error -> {
                     assertThat(error.getErrorCode())
                             .isEqualTo(org.pangrova.common.enums.PangrovaErrorCode
@@ -163,7 +167,7 @@ class CoordinatorSourceSnapshotPinnerTest {
                 new SourceRef("iceberg", "lake", "db", "customers"), NEXT_SNAPSHOT, "attempt-1");
 
         assertThatThrownBy(() -> pinning.changeSet(held("snap-1"), other,
-                ChangeSetMode.APPEND_ONLY))
+                ChangeSetMode.APPEND_ONLY, PartitionAlignment.NONE))
                 .isInstanceOf(MaterializationException.class)
                 .hasMessageContaining("same source");
         assertThat(provider.changeSets).isZero();
@@ -174,10 +178,45 @@ class CoordinatorSourceSnapshotPinnerTest {
         FakeProvider provider = pinningProvider();
         CoordinatorSourceSnapshotPinner pinning = pinning(provider);
         PinnedSource other = new PinnedSource("another-tenant", SOURCE, NEXT_SNAPSHOT, "attempt-2");
-        assertThatThrownBy(() -> pinning.changeSet(held("snap-1"), other, ChangeSetMode.APPEND_ONLY))
+        assertThatThrownBy(() -> pinning.changeSet(held("snap-1"), other, ChangeSetMode.APPEND_ONLY, PartitionAlignment.NONE))
                 .isInstanceOf(MaterializationException.class)
                 .hasMessageContaining("same source and tenant");
         assertThat(provider.changeSets).isZero();
+    }
+
+    @Test
+    void forwardsOnlyDirectSourceGroupNamesToTheSelectedProof() {
+        var provider = new FakeProvider(MaterializationCapabilities.CURRENT_VERSION,
+                true, false, true, false, true, true);
+        var pinner = pinning(provider);
+        var alignment = new PartitionAlignment(PartitionAlignmentShape.AGGREGATE, List.of(
+                new PartitionAlignment.Column("region", "r", true),
+                new PartitionAlignment.Column("total", "sum_total", false),
+                new PartitionAlignment.Column("city", "c", true)));
+        for (var mode : List.of(ChangeSetMode.AFFECTED_KEY, ChangeSetMode.CDC)) {
+            var plan = pinner.changeSet(held("snap-1"), held("snap-2"), mode, alignment);
+            assertThat(plan.mode()).isEqualTo(mode);
+            assertThat(provider.grouping).containsExactly("region", "city");
+        }
+        assertThat(provider.changeSets).isZero();
+    }
+
+    @Test
+    void rejectsMissingOrDifferentGroupingAndUnqualifiedProvidersBeforeExecution() {
+        var provider = new FakeProvider(MaterializationCapabilities.CURRENT_VERSION,
+                true, false, true, false, true, true);
+        var pinner = pinning(provider);
+        var changed = new PartitionAlignment(PartitionAlignmentShape.AGGREGATE,
+                List.of(new PartitionAlignment.Column("renamed", "r", true)));
+        assertThatThrownBy(() -> pinner.changeSet(held("snap-1"), held("snap-2"),
+                ChangeSetMode.CDC, PartitionAlignment.NONE)).hasMessageContaining("source grouping columns");
+        assertThat(provider.grouping).isEmpty();
+        assertThatThrownBy(() -> pinner.changeSet(held("snap-1"), held("snap-2"),
+                ChangeSetMode.AFFECTED_KEY, changed)).hasMessageContaining("differs from the planned source");
+        var unavailable = pinningProvider();
+        assertThatThrownBy(() -> pinning(unavailable).changeSet(held("snap-1"), held("snap-2"),
+                ChangeSetMode.CDC, changed)).hasMessageContaining("cannot serve CDC");
+        assertThat(unavailable.grouping).isEmpty();
     }
 
     private static PinnedSource held(String token) {
@@ -208,6 +247,7 @@ class CoordinatorSourceSnapshotPinnerTest {
         private final boolean partitionReplace;
         private final boolean affectedKey;
         private final boolean cdc;
+        private List<String> grouping = List.of();
         private int pins;
         private int unpins;
         private int changeSets;
@@ -264,6 +304,27 @@ class CoordinatorSourceSnapshotPinnerTest {
             changeSets++;
             return new ChangeSetPlan(from.source(), from.snapshot(), to.snapshot(), mode,
                     "change-set-" + changeSets, Instant.EPOCH, java.util.List.of());
+        }
+
+        @Override
+        public ChangeSetPlan snapshotCdcChangeSet(PinnedSource from, PinnedSource to, List<String> groups) {
+            return groupedPlan(from, to, ChangeSetMode.CDC, groups);
+        }
+
+        @Override
+        public ChangeSetPlan affectedKeyChangeSet(PinnedSource from, PinnedSource to, List<String> groups) {
+            return groupedPlan(from, to, ChangeSetMode.AFFECTED_KEY, groups);
+        }
+
+        private ChangeSetPlan groupedPlan(PinnedSource from, PinnedSource to, ChangeSetMode mode,
+                List<String> groups) {
+            grouping = List.copyOf(groups);
+            var membership = new AffectedKeyMembership(List.of(
+                    new AffectedKeyMembership.Field(1, "city", AffectedKeyScalarType.STRING),
+                    new AffectedKeyMembership.Field(2, "region", AffectedKeyScalarType.STRING)), List.of());
+            return new ChangeSetPlan(from.source(), from.snapshot(), to.snapshot(), mode,
+                    membership.fingerprint(mode, from.source(), from.tenant(), from.snapshot(), to.snapshot()),
+                    Instant.EPOCH, List.of(), Optional.of(membership));
         }
 
         @Override

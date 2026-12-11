@@ -17,7 +17,12 @@ import org.pangrova.connector.api.materialization.SourceProvider;
 import org.pangrova.connector.api.materialization.SourceRef;
 import org.pangrova.connector.api.materialization.SourceSnapshotRef;
 
+import java.util.List;
+import java.util.Set;
 import java.util.Objects;
+import org.pangrova.connector.api.materialization.AffectedKeyMembership;
+import org.pangrova.materialization.api.domain.PartitionAlignment;
+import org.pangrova.materialization.api.enums.PartitionAlignmentShape;
 import java.util.Optional;
 import java.util.function.Function;
 
@@ -83,7 +88,8 @@ final class CoordinatorSourceSnapshotPinner implements SourceSnapshotPinner {
     }
 
     @Override
-    public ChangeSetPlan changeSet(PinnedSource from, PinnedSource to, ChangeSetMode mode) {
+    public ChangeSetPlan changeSet(PinnedSource from, PinnedSource to, ChangeSetMode mode,
+            PartitionAlignment alignment) {
         if (!from.source().equals(to.source()) || !from.tenant().equals(to.tenant())) {
             throw MaterializationException.requestRejected(
                     "a change set requires two pinned snapshots of the same source and tenant");
@@ -95,7 +101,34 @@ final class CoordinatorSourceSnapshotPinner implements SourceSnapshotPinner {
                     "connector " + provider.connectorId() + " cannot serve " + mode
                             + " change sets for " + from.source().canonicalName());
         }
-        return provider.changeSet(from, to, mode);
+        return switch (mode) {
+            case APPEND_ONLY, PARTITION_REPLACE -> provider.changeSet(from, to, mode);
+            case AFFECTED_KEY, CDC -> groupedChangeSet(provider, from, to, mode, alignment);
+        };
+    }
+
+    private static ChangeSetPlan groupedChangeSet(SourceProvider provider, PinnedSource from, PinnedSource to,
+            ChangeSetMode mode, PartitionAlignment alignment) {
+        List<String> grouping = alignment.columns().stream().filter(PartitionAlignment.Column::groupingKey)
+                .map(PartitionAlignment.Column::sourceColumn).toList();
+        if (alignment.shape() != PartitionAlignmentShape.AGGREGATE || grouping.isEmpty()) {
+            throw MaterializationException.incrementalUnsupported(
+                    "Grouped change proof requires directly exposed source grouping columns");
+        }
+        var plan = mode == ChangeSetMode.CDC ? provider.snapshotCdcChangeSet(from, to, grouping)
+                : provider.affectedKeyChangeSet(from, to, grouping);
+        if (plan == null || plan.mode() != mode || plan.affectedKeys().isEmpty()) {
+            throw MaterializationException.requestRejected("Connector returned no matching typed grouping proof");
+        }
+        plan.requirePinnedEndpoints(from, to);
+        // A connector may order fields by stable field ID, not the order of the projection.
+        var fields = plan.affectedKeys().orElseThrow().fields().stream()
+                .map(AffectedKeyMembership.Field::name).toList();
+        if (!Set.copyOf(grouping).equals(Set.copyOf(fields))) {
+            throw MaterializationException.requestRejected(
+                    "Connector grouping proof differs from the planned source columns");
+        }
+        return plan;
     }
 
     @Override

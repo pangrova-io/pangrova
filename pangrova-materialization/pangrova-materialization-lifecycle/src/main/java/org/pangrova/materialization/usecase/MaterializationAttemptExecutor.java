@@ -265,7 +265,7 @@ final class MaterializationAttemptExecutor {
             }
             PinnedSource fromPin = hold(held, source, from);
             PinnedSource toPin = hold(held, source, entry.getValue());
-            ChangeSetPlan changeSet = planChangeSet(fromPin, toPin, mode);
+            ChangeSetPlan changeSet = planChangeSet(fromPin, toPin, mode, alignment);
             if (proof != null) {
                 throw MaterializationException.incrementalUnsupported(
                         "incremental refresh supports exactly one source change set");
@@ -288,10 +288,11 @@ final class MaterializationAttemptExecutor {
         return plan;
     }
 
-    private ChangeSetPlan planChangeSet(PinnedSource from, PinnedSource to, ChangeSetMode mode) {
+    private ChangeSetPlan planChangeSet(PinnedSource from, PinnedSource to, ChangeSetMode mode,
+            PartitionAlignment alignment) {
         ChangeSetPlan plan;
         try {
-            plan = ports.sourcePinning().changeSet(from, to, mode);
+            plan = ports.sourcePinning().changeSet(from, to, mode, alignment);
         } catch (MaterializationSourceException failure) {
             throw MaterializationException.capabilityUnavailable(
                     "cannot plan a " + mode + " change set for " + from.source().canonicalName()

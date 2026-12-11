@@ -11,6 +11,7 @@ import org.pangrova.connector.api.materialization.SourceRef;
 import org.pangrova.connector.api.materialization.SourceSnapshotRef;
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds;
 import org.pangrova.materialization.api.domain.RefreshAttempt;
+import org.pangrova.materialization.api.domain.PartitionAlignment;
 import org.pangrova.materialization.api.exception.MaterializationException;
 
 /**
@@ -58,9 +59,10 @@ public interface SourceSnapshotPinner {
      * @param from base snapshot hold
      * @param to target snapshot hold
      * @param mode requested change-set mode
+     * @param alignment source-to-output mapping from the planned definition; keyed proofs use the source names
      * @return connector change-set plan
      */
-    ChangeSetPlan changeSet(PinnedSource from, PinnedSource to, ChangeSetMode mode);
+    ChangeSetPlan changeSet(PinnedSource from, PinnedSource to, ChangeSetMode mode, PartitionAlignment alignment);
 
     /**
      * Verifies the plan while both exact original snapshot holds remain active.

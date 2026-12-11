@@ -233,6 +233,13 @@ endpoints and typed grouping values. Missing history, duplicate identifiers,
 equality deletes and exceeded proof bounds are rejected. Existing numeric
 snapshot tokens remain unchanged; they cannot authorize this proof.
 
+When an affected-key or snapshot CDC strategy is admitted, the refresh attempt
+passes its planned aggregate column mapping to the catalog's connector. The
+proof uses directly exposed **source** grouping columns, not projection aliases.
+A missing or different grouping, mismatched retained endpoint, or unsupported
+per-source capability stops planning before SQL execution. This routing alone
+does not qualify either strategy for a production connector.
+
 All change-set verification now receives the two actual retained endpoint
 values from the attempt, not only a serialized plan. The connector checks
 both owner-scoped SDK tags before and after re-evaluating the interval. Losing either
