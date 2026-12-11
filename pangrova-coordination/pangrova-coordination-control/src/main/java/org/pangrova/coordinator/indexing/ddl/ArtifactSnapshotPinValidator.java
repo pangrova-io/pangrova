@@ -13,6 +13,11 @@ import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
 import org.pangrova.generation.api.exception.GenerationSourceUnqualifiedException;
 import org.pangrova.generation.api.job.GenerationJob;
 import org.pangrova.generation.api.dependency.GenerationDependencySet.NativeSourceIdentity;
+import org.pangrova.generation.api.dependency.GenerationDependencySet;
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.coordinator.ai.embedding.GeneratedValueRetainedSource;
+import org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueSnapshotPin;
+import org.pangrova.security.api.enums.Privilege;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.persistence.generation.api.job.GenerationJobStore;
 import org.pangrova.persistence.generation.api.job.SnapshotPinIntent;
@@ -49,6 +54,72 @@ public final class ArtifactSnapshotPinValidator {
     /** Revalidates the durable and connector pin before Native work can proceed. */
     public void validate(GenerationJob job) {
         if (isNativeIndex(job)) validateNative(job);
+        else if (GenerationOutputTypeIds.GENERATED_COLUMN_VALUES.equals(job.artifactType())) {
+            validateGeneratedValue(job);
+        }
+    }
+
+    private void validateGeneratedValue(GenerationJob job) {
+        var expected = job.dependencySet().nativeSourceIdentity(job.sourceId(), job.sourceSnapshot())
+                .orElseThrow(() -> unqualified("Generated value source has no original selected physical proof"));
+        if (GenerationDependencySet.EMPTY_SOURCE_SNAPSHOT.equals(job.sourceSnapshot())) {
+            if (job.expectedPages() != 0 || job.emptyPartitionPolicy()
+                    != org.pangrova.generation.api.enums.GenerationEmptyPartitionPolicy.ALLOW_ZERO_ROWS) {
+                throw unqualified("Empty generated source has physical work");
+            }
+            // There is no physical source to hold. The immutable zero-page graph was admitted
+            // with its exact selected EMPTY declaration by the original write transaction.
+            return;
+        }
+        var held = store.loadAuthorizedGeneratedValueSnapshotPin(job.tenantId(), job.jobId())
+                .orElseThrow(() -> new SnapshotExpiredException(
+                        job.sourceSnapshot(), "Generated value job has no durable source hold"));
+        requireGeneratedPin(job, held, expected);
+        var reservation = held.reservation();
+        var tables = reservation.authority().authorizationScope().permissions().stream()
+                .filter(permission -> permission.privilege() == Privilege.SELECT
+                        && permission.table().toString().equals(job.sourceId()))
+                .map(org.pangrova.security.api.authorization.DeferredAuthorizationScope.TablePermission::table)
+                .distinct().toList();
+        if (tables.size() != 1) throw unqualified("Generated retained source differs from its original read scope");
+        var table = tables.get(0);
+        var session = new GeneratedRetentionSession(table, reservation.authority().principal(), job.tenantId());
+        sourceCompilation.execute(session, scoped -> {
+            var deployment = RetainedCatalogDeployment.open(catalogs, table.catalog(), job.tenantId())
+                    .requireExpected(reservation.source().catalogDeploymentSha256());
+            var metadata = deployment.queryCatalog(scoped).metadata();
+            GeneratedValueRetainedSource.validate(table, scoped, metadata, reservation, deployment);
+            return Boolean.TRUE;
+        });
+        var confirmed = store.loadAuthorizedGeneratedValueSnapshotPin(job.tenantId(), job.jobId())
+                .orElseThrow(() -> new SnapshotExpiredException(job.sourceSnapshot(),
+                        "Generated value source hold changed during validation"));
+        requireGeneratedPin(job, confirmed, expected);
+        if (!held.equals(confirmed)) throw unqualified("Generated durable source hold changed during validation");
+    }
+
+    private static void requireGeneratedPin(GenerationJob job, GeneratedValueSnapshotPin held,
+            NativeSourceIdentity expected) {
+        var source = held.reservation();
+        if (held.state() != SnapshotPinState.PINNED || !job.jobId().equals(held.jobId())
+                || !job.tenantId().equals(source.tenantId()) || !job.artifactId().equals(source.artifactId())
+                || !job.stagingGeneration().equals(source.generation()) || !job.sourceId().equals(source.sourceId())
+                || !job.sourceSnapshot().equals(source.sourceSnapshot()) || !expected.equals(source.source().proof())) {
+            throw unqualified("Generated durable source hold differs from its original generation");
+        }
+    }
+
+    private record GeneratedRetentionSession(QualifiedTableName table, String principal, String tenant)
+            implements ConnectorSession {
+        @Override public String getUser() { return principal; }
+        @Override public java.util.Optional<String> getCatalog() { return java.util.Optional.of(table.catalog()); }
+        @Override public java.util.Optional<String> getSchema() { return java.util.Optional.of(table.schema()); }
+        @Override public java.util.Map<String, String> getProperties() {
+            return java.util.Map.of("tenant_id", tenant);
+        }
+        @Override public java.util.Optional<org.pangrova.connector.api.query.ConnectorQueryAuthority> getQueryAuthority() {
+            return java.util.Optional.empty();
+        }
     }
 
     private static boolean isNativeIndex(GenerationJob job) {

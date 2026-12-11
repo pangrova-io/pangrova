@@ -13,6 +13,14 @@ public final class SnapshotPinTags {
 
     private SnapshotPinTags() {}
 
+    /** Canonical neutral tuple used only by the independent generated-value generation owner. */
+    public static String generatedValueOwnerId(String identityDigest) {
+        if (!Sha256Digests.isSha256Hex(identityDigest)) {
+            throw new IllegalArgumentException("Generated value generation requires its exact owner digest");
+        }
+        return "generated-value-generation:" + identityDigest + ":generation:0:attempt:generated-v1";
+    }
+
     /** Returns the namespace for all snapshots held by this exact index identity. */
     public static String indexPrefix(String indexId) {
         if (indexId == null || indexId.isBlank()) {

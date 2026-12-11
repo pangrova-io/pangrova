@@ -76,14 +76,18 @@ final class GeneratedAuthorityTestFixtures {
     }
 
     static String recordCommit(WriteCommitJournal journal, DeferredAuthorizationScope scope) {
+        return recordCommit(journal, scope, "generated-write");
+    }
+
+    static String recordCommit(WriteCommitJournal journal, DeferredAuthorizationScope scope, String queryId) {
         var receipt = DeferredAuthorizationScopeCodec.encodeWriteReceipt(scope);
-        var intent = new WriteCommitFingerprint.Intent("generated-write", "tenant-a", "lake", "sales.documents",
+        var intent = new WriteCommitFingerprint.Intent(queryId, "tenant-a", "lake", "sales.documents",
                 "INSERT", 40L, new byte[]{42}, "alice", receipt, null);
         String fingerprint = WriteCommitFingerprint.compute(intent, List.of(new byte[]{1}));
-        journal.recordIntent(new WriteCommitEntry("generated-write", "lake", "sales.documents",
+        journal.recordIntent(new WriteCommitEntry(queryId, "lake", "sales.documents",
                 WriteCommitState.PENDING, 1_000L, List.of(new byte[]{1}), "INSERT", fingerprint,
                 "tenant-a", "alice", receipt, 40L, new byte[]{42}, fingerprint, null, null, 0, null, null, null));
-        journal.markCommitted("generated-write");
+        journal.markCommitted(queryId);
         return fingerprint;
     }
 }

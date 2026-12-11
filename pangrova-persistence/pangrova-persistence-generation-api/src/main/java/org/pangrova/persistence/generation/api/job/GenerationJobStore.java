@@ -56,6 +56,12 @@ public interface GenerationJobStore {
             GenerationJob job, GenerationDispatchSpec dispatchSpec,
             List<GenerationPage> pages, String pinOwner);
 
+    /** Reauthorizes the separately typed generated-value source owner bound to this durable job. */
+    default Optional<org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueSnapshotPin>
+            loadAuthorizedGeneratedValueSnapshotPin(String tenantId, String jobId) {
+        throw new UnsupportedOperationException("Generated value source retention is unavailable");
+    }
+
     /** Lists orphaned, terminal, or dropped-generation pins whose durable read references have drained. */
     List<SnapshotPinIntent> listSnapshotPinCleanupCandidates(
             int limit, Instant orphanGraceCutoff, Instant droppedGraceCutoff);

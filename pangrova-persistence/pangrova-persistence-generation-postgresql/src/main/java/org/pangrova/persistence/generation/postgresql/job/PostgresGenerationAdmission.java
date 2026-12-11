@@ -46,9 +46,9 @@ final class PostgresGenerationAdmission {
                 && (job.emptyPartitionPolicy()
                         != org.pangrova.generation.api.enums.GenerationEmptyPartitionPolicy
                                 .ALLOW_ZERO_ROWS
-                        || !org.pangrova.generation.codec.format.BuiltInGenerationOutputFormats.require(
-                                job.formatId(), job.artifactType())
-                                .supportsEmptyPartitions())) {
+                        || !org.pangrova.generation.codec.format.BuiltInGenerationOutputFormats.supportsEmptyGeneration(
+                                job.formatId(), job.artifactType(), job.sourceId(), job.sourceSnapshot(),
+                                job.dependencySet()))) {
             throw new IllegalArgumentException(
                     "empty artifact generation is forbidden by job or format policy");
         }

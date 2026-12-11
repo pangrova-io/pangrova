@@ -61,6 +61,16 @@ public final class BuiltInGenerationOutputFormats {
         return contract;
     }
 
+    /** Zero-page generated EMPTY is an exact source contract, not generic zero-row partition support. */
+    public static boolean supportsEmptyGeneration(String formatId, String artifactType, String sourceId,
+            String sourceSnapshot, org.pangrova.generation.api.dependency.GenerationDependencySet dependencies) {
+        if (require(formatId, artifactType).supportsEmptyPartitions()) return true;
+        return GenerationOutputTypeIds.GENERATED_COLUMN_VALUES.equals(artifactType)
+                && org.pangrova.generation.api.dependency.GenerationDependencySet.EMPTY_SOURCE_SNAPSHOT
+                        .equals(sourceSnapshot)
+                && dependencies.nativeSourceIdentity(sourceId, sourceSnapshot).isPresent();
+    }
+
     private static GenerationOutputRole source(int ordinal) {
         return new GenerationOutputRole(ordinal, GenerationOutputScope.SOURCE_OBJECT);
     }

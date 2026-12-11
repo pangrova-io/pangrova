@@ -18,6 +18,8 @@ import java.util.Set;
 public record GenerationDependencySet(List<GenerationDependency> dependencies, String sha256) {
 
     public static final int MAX_ORDERED_TABULAR_SOURCES = 16;
+    /** Exact empty source marker shared by original generation planning and durable publication. */
+    public static final String EMPTY_SOURCE_SNAPSHOT = "pangrova:empty-snapshot";
 
     private static final Comparator<GenerationDependency> ORDER = Comparator
             .comparing(GenerationDependency::kind, Utf8Order::compareUnsigned)

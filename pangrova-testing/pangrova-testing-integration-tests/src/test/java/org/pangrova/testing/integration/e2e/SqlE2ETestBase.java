@@ -2374,13 +2374,8 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
                 sharedWriteCommitJournal, workerManager, scheduler, embeddingRegistry,
                 tempDir.resolve("generated-artifacts").toUri().toString(), currentAccessControl));
         var generatedCoordinator = sharedGeneratedValueCoordinator;
-        generatedCoordinator.bindSourceCompiler((sql, actor) -> {
-            QueryDispatcher dispatcher = queryDispatcherRef.get();
-            if (dispatcher == null) {
-                throw new IllegalStateException("QueryDispatcher not initialized for generated input compilation");
-            }
-            return dispatcher.compileAuthorizedRelation(sql, actor);
-        });
+        generatedCoordinator.bindSourceCompiler(
+                org.pangrova.coordinator.ai.embedding.GeneratedSourceCompiler.fromDispatcher(queryDispatcherRef::get));
         sharedWriteAuthoritySupplier = generatedCoordinator::writeAuthority;
         var statementDispatcher = buildStatementDispatcher(
                 dmlDispatch, queryDispatcherRef, taskTracker, resultSvc,

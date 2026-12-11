@@ -38,6 +38,30 @@ final class GeneratedSourceReads {
         return observe(compiled, table, columns);
     }
 
+    static ObservedRead compileSelected(GeneratedSourceCompiler compiler, QualifiedTableName table,
+            List<String> columns, ConnectorSession session,
+            org.pangrova.connector.api.metadata.table.ConnectorReadSelection selection,
+            ExecutionTraceContextFactory traceContexts) {
+        if (compiler == null || columns.isEmpty()) {
+            throw new AuthorizationDeniedException("Generated input requires the trusted protected relation compiler");
+        }
+        String tenant = session.getProperties().get("tenant_id");
+        requireActor(session, tenant);
+        String sql = "SELECT " + columns.stream().map(GeneratedSourceReads::quote)
+                .collect(java.util.stream.Collectors.joining(",")) + " FROM "
+                + quote(table.catalog()) + "." + quote(table.schema()) + "." + quote(table.table());
+        var owner = session.getQueryAuthority().orElseThrow(() ->
+                new AuthorizationDeniedException("Generated selected compilation requires its actual metadata owner"));
+        var actor = new QuerySession(owner.queryId(), Map.of("catalog", table.catalog(), "schema", table.schema()),
+                new UserIdentity(session.getUser(), Set.of(), Map.of("tenant_id", tenant), Instant.EPOCH),
+                tenant, java.util.Optional.of(owner), traceContexts.capture());
+        var compiled = observe(compiler.compileSelected(sql, actor, table, selection), table, columns);
+        if (compiled.relation().sources().get(0).readBinding().filter(selection::equals).isEmpty()) {
+            throw new AuthorizationDeniedException("Generated compiler lost its original selected source");
+        }
+        return compiled;
+    }
+
     private static ObservedRead observe(AuthorizedRelation compiled, QualifiedTableName table, List<String> columns) {
         if (!compiled.splitIndependent() || compiled.sources().size() != 1
                 || !compiled.sources().get(0).qualifiedName().equals(table.toString())

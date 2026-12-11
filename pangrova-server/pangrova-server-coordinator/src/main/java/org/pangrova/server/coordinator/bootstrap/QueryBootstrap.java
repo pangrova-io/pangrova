@@ -774,8 +774,9 @@ final class QueryBootstrap {
             return;
         }
         if (GenerationOutputTypeIds.VECTOR_INDEX.equals(job.artifactType())
-                || GenerationOutputTypeIds.TEXT_INDEX.equals(job.artifactType())) {
-            throw new IllegalStateException("Native index artifact has no snapshot lifecycle owner");
+                || GenerationOutputTypeIds.TEXT_INDEX.equals(job.artifactType())
+                || GenerationOutputTypeIds.GENERATED_COLUMN_VALUES.equals(job.artifactType())) {
+            throw new IllegalStateException("Native artifact has no snapshot lifecycle owner");
         }
     }
 

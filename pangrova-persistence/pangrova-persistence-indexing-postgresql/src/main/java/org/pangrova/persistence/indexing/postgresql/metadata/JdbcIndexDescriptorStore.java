@@ -815,7 +815,7 @@ final class JdbcIndexDescriptorStore extends JdbcIndexMetadataStoreBase {
                    OR (d.state IN ('READY','STALE') AND b.generation IS NOT NULL))
               AND COALESCE(b.updated_at,d.updated_at)<=?
               AND NOT EXISTS (SELECT 1 FROM artifact_snapshot_pins p
-                   WHERE p.tenant_id=d.tenant_id AND p.index_id=d.index_id
+                   WHERE p.owner_kind='INDEX' AND p.tenant_id=d.tenant_id AND p.index_id=d.index_id
                      AND p.generation=COALESCE(b.generation,d.generation)
                      AND p.attempt_id=COALESCE(b.native_submission_attempt_id,d.native_submission_attempt_id))
               AND NOT EXISTS (SELECT 1 FROM artifact_build_jobs j

@@ -14,6 +14,12 @@ import org.pangrova.coordinator.query.execution.dispatch.dag.binding.AiInvocatio
 import org.pangrova.coordinator.scheduler.placement.WorkerSelector;
 import org.pangrova.scheduler.placement.WorkerCapabilityMatcher;
 import org.pangrova.generation.api.job.GenerationDispatchSpec;
+import org.pangrova.generation.api.job.GenerationSubmissionAuthority;
+import org.pangrova.generation.api.dependency.GenerationDependencySet;
+import org.pangrova.persistence.generation.api.enums.SnapshotPinState;
+import org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueSnapshotPin;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
+import org.pangrova.coordinator.metadata.RetainedCatalogDeployment;
 import org.pangrova.generation.api.job.GenerationJob;
 import org.pangrova.generation.api.page.GenerationPage;
 import org.pangrova.generation.api.enums.GenerationPageKind;
@@ -77,7 +83,7 @@ public final class DurableGeneratedValueBuildService {
     private final SnapshotGenerationSplitPlanner splitPlanner;
     private final WorkerSelector workerSelector;
     private final String baseArtifactUri;
-    private final org.pangrova.coordinator.generation.ProtectedSourceSchemaVerifier sourceSchemaVerifier;
+    private final org.pangrova.metadata.catalog.registry.CatalogRegistry catalogs;
     private volatile GeneratedSourceCompiler sourceCompiler;
 
     /** Binds the process-owned SQL compiler after QueryDispatcher initialization. */
@@ -114,7 +120,7 @@ public final class DurableGeneratedValueBuildService {
             throw new IllegalArgumentException("baseArtifactUri must not be blank");
         }
         this.baseArtifactUri = stripTrailingSlash(baseArtifactUri);
-        this.sourceSchemaVerifier = new org.pangrova.coordinator.generation.ProtectedSourceSchemaVerifier(catalogs);
+        this.catalogs = Objects.requireNonNull(catalogs, "catalogs");
     }
 
     /**
@@ -145,15 +151,47 @@ public final class DurableGeneratedValueBuildService {
                 java.util.Map.of("tenant_id", write.tenantId()), Instant.EPOCH);
         var authorizationScope = DeferredAuthorizationScopeCodec.decode(
                 write.authorizationReceipt().authorizationScope());
-        List<GenerationSplit> splits = splitPlanner.enumerate(
-                table, sourceSnapshot, connectorSession);
-        List<GeneratedValueBuildSubmission> builds = new ArrayList<>(definitions.getDefinitionsCount());
-        for (GeneratedColumnDefinition definition : definitions.getDefinitionsList()) {
-            builds.add(prepareDefinition(
-                    definition, table, sourceSnapshot, splits, user, authorizationScope));
+        List<GeneratedValueBuildSubmission> builds;
+        try (var compilation = new org.pangrova.coordinator.task.ConnectorMetadataCompilation()) {
+            builds = compilation.execute(connectorSession, scoped -> prepareCommitted(
+                    write, definitions, table, sourceSnapshot, scoped, user, authorizationScope));
         }
         submissions.submitCommittedBuilds(write, builds);
         return builds.stream().map(build -> build.job().jobId()).toList();
+    }
+
+    private List<GeneratedValueBuildSubmission> prepareCommitted(WriteCommitEntry write,
+            GeneratedColumnSet definitions, QualifiedTableName table, String sourceSnapshot,
+            ConnectorSession scoped, UserIdentity user, DeferredAuthorizationScope authorizationScope) {
+        var deployment = RetainedCatalogDeployment.open(catalogs, table.catalog(), write.tenantId());
+        var metadata = deployment.queryCatalog(scoped).metadata();
+        var selected = GeneratedValueRetainedSource.select(table, sourceSnapshot, scoped, metadata);
+        var source = GeneratedValueRetainedSource.source(write, deployment, selected);
+        boolean empty = GenerationDependencySet.EMPTY_SOURCE_SNAPSHOT.equals(sourceSnapshot);
+        var prepared = new ArrayList<PreparedDefinition>(definitions.getDefinitionsCount());
+        for (var definition : definitions.getDefinitionsList()) {
+            var item = prepareDefinition(definition, table, sourceSnapshot, scoped, selected,
+                    source, user, authorizationScope);
+            if (!empty) {
+                var reserved = submissions.reserveSnapshotPin(write, item.snapshot());
+                if (reserved.state() == SnapshotPinState.INTENDED) {
+                    GeneratedValueRetainedSource.acquire(table, scoped, metadata, item.snapshot(), deployment);
+                    submissions.markSnapshotPinPinned(write, item.snapshot(), Instant.now());
+                } else {
+                    GeneratedValueRetainedSource.validate(table, scoped, metadata, item.snapshot(), deployment);
+                }
+            }
+            prepared.add(item);
+        }
+        var confirmed = GeneratedValueRetainedSource.select(table, sourceSnapshot, scoped, metadata);
+        if (!GeneratedValueRetainedSource.matches(source, deployment, confirmed)) {
+            throw new IllegalStateException("Generated source changed during original held compilation");
+        }
+        metadata.validateReadBinding(scoped, selected);
+        List<GenerationSplit> splits = empty ? List.of()
+                : splitPlanner.enumerateSelected(table, sourceSnapshot, scoped, selected, deployment);
+        deployment.verifyCurrent();
+        return prepared.stream().map(item -> finishDefinition(item, splits, user, authorizationScope)).toList();
     }
 
     /**
@@ -208,17 +246,17 @@ public final class DurableGeneratedValueBuildService {
                 Objects.requireNonNull(now, "now must not be null"));
     }
 
-    private GeneratedValueBuildSubmission prepareDefinition(
+    private PreparedDefinition prepareDefinition(
             GeneratedColumnDefinition definition,
             QualifiedTableName table,
-            String sourceSnapshot,
-            List<GenerationSplit> splits,
+            String sourceSnapshot, ConnectorSession session, ConnectorReadSelection selection,
+            GeneratedValueSnapshotPin.Source source,
             UserIdentity user,
             DeferredAuthorizationScope authorizationScope) {
         validateDefinitionCapability(definition);
         String tenantId = tenantId(user);
         int dimension = vectorDimension(definition);
-        var generated = preparePlan(definition, table, sourceSnapshot, user, authorizationScope, dimension);
+        var generated = preparePlan(definition, table, session, selection, authorizationScope, dimension);
         GenerationPlan plan = generated.artifact();
         OperatorBinding model = AiInvocationOperatorBinder.bindTemplate(
                 generated.modelInvocation(), workerSelector, user);
@@ -234,31 +272,42 @@ public final class DurableGeneratedValueBuildService {
                 + ":generation:" + generation;
         String stagingUri = baseArtifactUri + "/v2/tenants/" + tenantScope + "/artifacts/"
                 + artifactId + "/generation-" + generation;
-        List<NamedValue> properties = artifactProperties(definition, dimension);
         var identity = new GeneratedValueBuildRequests.Identity(tenantId, sourceId, artifactId, generation,
                 jobId, stagingUri, sourceSnapshot);
-        ArtifactWriteBinding output = GeneratedValueBuildRequests.output(plan, identity, properties);
-        OperatorBinding sink = OperatorBinding.newBuilder()
-                .setPlanNodeId(plan.planNodeId())
-                .setCapability(plan.capability())
-                .setOutputArtifact(output)
-                .build();
-
-        ensureExecutableTogether(model, sink, tenantId(user));
-        List<GenerationPage> pages = pages(jobId, splits);
+        var dependencies = GenerationDependencySet.nativeSourceSnapshot(sourceId, sourceSnapshot, source.proof());
+        var sink = OperatorBinding.newBuilder().setPlanNodeId(plan.planNodeId()).setCapability(plan.capability())
+                .setOutputArtifact(GeneratedValueBuildRequests.output(
+                        plan, identity, artifactProperties(definition, dimension), dependencies)).build();
+        ensureExecutableTogether(model, sink, tenantId);
         Instant now = Instant.now();
-        GenerationJob job = GeneratedValueBuildRequests.job(plan, identity, pages.size(), now);
-        OperatorBindingSet bindingSet = OperatorBindingSet.newBuilder()
-                .addBindings(model)
-                .addBindings(sink)
-                .build();
-        GenerationDispatchSpec dispatch = dispatch(identity, plan, bindingSet, pages, user, authorizationScope);
+        var snapshot = new GeneratedValueSnapshotPin.Reservation(tenantId, artifactId, generation, sourceId,
+                sourceSnapshot, source, new GenerationSubmissionAuthority(tenantId, principal(user),
+                        authorizationScope), now);
         var descriptor = new GeneratedValueBuildDescriptor(
                 tenantId, artifactId, sourceId, table.catalog(), table.schema(), table.table(),
-                definition.getTargetColumn(),
-                Sha256Digests.sha256Hex(definition.toByteArray()), generation, sourceSnapshot, now);
-        return new GeneratedValueBuildSubmission(job, dispatch, pages, descriptor);
+                definition.getTargetColumn(), Sha256Digests.sha256Hex(definition.toByteArray()),
+                generation, sourceSnapshot, now);
+        return new PreparedDefinition(plan, model, sink, identity, snapshot, descriptor, dependencies, now);
     }
+
+    private GeneratedValueBuildSubmission finishDefinition(PreparedDefinition prepared,
+            List<GenerationSplit> splits, UserIdentity user, DeferredAuthorizationScope authorizationScope) {
+        GenerationPlan plan = prepared.plan();
+        var identity = prepared.identity();
+        List<GenerationPage> pages = pages(identity.jobId(), splits);
+        GenerationJob job = GeneratedValueBuildRequests.job(plan, identity, pages.size(), prepared.now(),
+                prepared.dependencies());
+        OperatorBindingSet bindingSet = OperatorBindingSet.newBuilder()
+                .addBindings(prepared.model())
+                .addBindings(prepared.sink())
+                .build();
+        GenerationDispatchSpec dispatch = dispatch(identity, plan, bindingSet, pages, user, authorizationScope);
+        return new GeneratedValueBuildSubmission(job, dispatch, pages, prepared.descriptor(), prepared.snapshot());
+    }
+
+    private record PreparedDefinition(GenerationPlan plan, OperatorBinding model, OperatorBinding sink,
+            GeneratedValueBuildRequests.Identity identity, GeneratedValueSnapshotPin.Reservation snapshot,
+            GeneratedValueBuildDescriptor descriptor, GenerationDependencySet dependencies, Instant now) {}
 
     private static GenerationDispatchSpec dispatch(GeneratedValueBuildRequests.Identity identity,
             GenerationPlan plan, OperatorBindingSet bindings, List<GenerationPage> pages,
@@ -282,11 +331,12 @@ public final class DurableGeneratedValueBuildService {
     }
 
     private GeneratedValueGenerationPlan preparePlan(GeneratedColumnDefinition definition,
-            QualifiedTableName table, String sourceSnapshot, UserIdentity user,
+            QualifiedTableName table, ConnectorSession connectorSession, ConnectorReadSelection selection,
             DeferredAuthorizationScope authorizationScope, int dimension) {
-        var connectorSession = new GeneratedInputSession(table, user);
-        var source = compileSource(table, definition.getSourceColumnsList(), connectorSession);
-        sourceSchemaVerifier.verify(table, sourceSnapshot, connectorSession, source.relation());
+        var source = GeneratedSourceReads.compileSelected(sourceCompiler, table, definition.getSourceColumnsList(),
+                connectorSession, selection, traceContexts);
+        org.pangrova.coordinator.generation.ProtectedSourceSchemaVerifier.verifySelected(
+                table, selection, source.relation());
         var declaredReads = authorizationScope.permissions().stream().filter(permission ->
                 permission.table().equals(table)
                         && permission.privilege() == org.pangrova.security.api.enums.Privilege.SELECT)
@@ -456,18 +506,6 @@ public final class DurableGeneratedValueBuildService {
                 "tenant_id", user.attributes().getOrDefault("tenantId", ""));
         requireText(tenantId, "tenantId");
         return tenantId;
-    }
-
-    private record GeneratedInputSession(QualifiedTableName table, UserIdentity user) implements ConnectorSession {
-        @Override
-        public java.util.Optional<org.pangrova.connector.api.query.ConnectorQueryAuthority> getQueryAuthority() {
-            return java.util.Optional.empty();
-        }
-
-        @Override public String getUser() { return user.principal(); }
-        @Override public java.util.Optional<String> getCatalog() { return java.util.Optional.of(table.catalog()); }
-        @Override public java.util.Optional<String> getSchema() { return java.util.Optional.of(table.schema()); }
-        @Override public java.util.Map<String, String> getProperties() { return user.attributes(); }
     }
 
     private static String principal(UserIdentity user) {

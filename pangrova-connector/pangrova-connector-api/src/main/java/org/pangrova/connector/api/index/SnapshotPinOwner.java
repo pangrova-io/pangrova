@@ -60,6 +60,11 @@ public record SnapshotPinOwner(String indexId, int generation, String attemptId)
         return this;
     }
 
+    /** Independent generated-value generation owner, never an index descriptor or integer generation. */
+    public static SnapshotPinOwner forGeneratedValueGeneration(String identityDigest) {
+        return fromId(org.pangrova.common.connector.SnapshotPinTags.generatedValueOwnerId(identityDigest));
+    }
+
     /** Original retained media input is held by its actual write execution until joined publication. */
     public static SnapshotPinOwner forOriginalRetainedMedia(String executionId) {
         if (executionId == null || executionId.isBlank()) {

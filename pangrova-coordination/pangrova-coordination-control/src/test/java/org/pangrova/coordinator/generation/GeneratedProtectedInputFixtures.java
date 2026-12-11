@@ -31,6 +31,11 @@ final class GeneratedProtectedInputFixtures {
     }
 
     static AuthorizedRelation compiled(List<String> output, List<ConnectorTableMetadata.Column> fields, List<String> columns) {
+        return compiled(output, fields, columns, Optional.empty());
+    }
+
+    static AuthorizedRelation compiled(List<String> output, List<ConnectorTableMetadata.Column> fields,
+            List<String> columns, Optional<org.pangrova.connector.api.metadata.table.ConnectorReadSelection> selected) {
         var schema = org.pangrova.planner.substrait.NativeDatasetSchemaCompiler.compile(fields).schema();
         var masks = new java.util.HashMap<String, Optional<String>>();
         columns.forEach(column -> masks.put(column, Optional.empty()));
@@ -48,7 +53,7 @@ final class GeneratedProtectedInputFixtures {
         SubstraitProtocolVersion.stamp(plan);
         byte[] bytes = plan.build().toByteArray();
         var source = new SplitSourceDescriptor("lake", "sales", "documents", Constraint.EMPTY, columns,
-                java.util.Optional.empty());
+                selected);
         var graph = new AuthorizedStageGraph(StageTerminalPurpose.RELATIONAL_EXPORT,
                 List.of(new AuthorizedStageGraph.SerializedStage(0, 1, "OUTPUT",
                         new SerializedPlanFragment(bytes, List.of(), List.of()), List.of(source),

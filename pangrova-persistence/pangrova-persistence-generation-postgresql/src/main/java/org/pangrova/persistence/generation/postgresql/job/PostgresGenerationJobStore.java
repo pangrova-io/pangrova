@@ -155,6 +155,22 @@ public final class PostgresGenerationJobStore extends PostgresGenerationJobStore
     }
 
     @Override
+    public Optional<org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueSnapshotPin>
+            loadAuthorizedGeneratedValueSnapshotPin(String tenantId, String jobId) {
+        requireText(tenantId, "tenantId");
+        requireText(jobId, "jobId");
+        return inTransaction("authorize generated value source hold", connection -> {
+            var observed = GeneratedValueSnapshotPinLedger.findForJob(connection, tenantId, jobId);
+            if (observed.isPresent()) {
+                var authority = observed.orElseThrow().reservation().authority();
+                transactionAuthority.requireCurrent(connection, tenantId, authority.principal(),
+                        authority.authorizationScope());
+            }
+            return observed;
+        });
+    }
+
+    @Override
     public void createSnapshotPinnedJob(
             GenerationJob job, GenerationDispatchSpec dispatchSpec,
             List<GenerationPage> pages, String pinOwner) {

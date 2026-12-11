@@ -45,7 +45,8 @@ import java.util.function.Function;
  */
 public final class SnapshotGenerationSplitPlanner {
 
-    public static final String EMPTY_SNAPSHOT = "pangrova:empty-snapshot";
+    public static final String EMPTY_SNAPSHOT =
+            org.pangrova.generation.api.dependency.GenerationDependencySet.EMPTY_SOURCE_SNAPSHOT;
 
     private static final int MAX_SPLITS = 1_000_000;
     private static final Duration ENUMERATION_TIMEOUT = Duration.ofMinutes(5);

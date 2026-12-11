@@ -55,8 +55,8 @@ final class GenerationPublicationOutputValidator {
             }
             if (job.emptyPartitionPolicy()
                     != org.pangrova.generation.api.enums.GenerationEmptyPartitionPolicy.ALLOW_ZERO_ROWS
-                    || !BuiltInGenerationOutputFormats.require(job.formatId(), job.artifactType())
-                            .supportsEmptyPartitions()) {
+                    || !BuiltInGenerationOutputFormats.supportsEmptyGeneration(job.formatId(), job.artifactType(),
+                            job.sourceId(), job.sourceSnapshot(), job.dependencySet())) {
                 throw new IllegalStateException(
                         "Empty artifact generation is forbidden by job or format policy");
             }

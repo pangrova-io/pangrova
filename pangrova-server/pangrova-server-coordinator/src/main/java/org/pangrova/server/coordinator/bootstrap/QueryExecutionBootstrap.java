@@ -244,13 +244,9 @@ final class QueryExecutionBootstrap {
         // via AtomicReference populated after QueryDispatcher construction.
         var queryDispatcherRef = new AtomicReference<QueryDispatcher>();
         if (generatedValueMaterialization != null) {
-            generatedValueMaterialization.bindSourceCompiler((sql, actor) -> {
-                QueryDispatcher dispatcher = queryDispatcherRef.get();
-                if (dispatcher == null) {
-                    throw new IllegalStateException("QueryDispatcher not initialized for generated input compilation");
-                }
-                return dispatcher.compileAuthorizedRelation(sql, actor);
-            });
+            generatedValueMaterialization.bindSourceCompiler(
+                    org.pangrova.coordinator.ai.embedding.GeneratedSourceCompiler.fromDispatcher(
+                            queryDispatcherRef::get));
         }
         var dispatcher = buildStatementDispatcher(
                 scopedCompiler, tt, deps, queryDispatcherRef, this.resultService);

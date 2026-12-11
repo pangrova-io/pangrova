@@ -146,7 +146,12 @@ public final class GeneratedBuildTestConnectors {
             if (!selected.equals(snapshot)) {
                 throw new IllegalArgumentException("Fixture selected a different snapshot");
             }
-            var fields = exactSnapshotColumns();
+            var fields = java.util.stream.IntStream.range(0, columns.size()).mapToObj(i -> {
+                var field = columns.get(i);
+                return new ConnectorTableMetadata.Column(field.name(), field.type(),
+                        field.fieldId().isPresent() ? field.fieldId() : OptionalInt.of(i + 1),
+                        field.parameterizedType(), field.writeDefault());
+            }).toList();
             var declaration = new ConnectorTableReadMetadata(new ConnectorTableMetadata(
                     new SchemaTableName("sales", "documents"), fields.stream()
                     .map(ConnectorTableMetadata.Column::name).toList(), fields, properties),
@@ -160,6 +165,70 @@ public final class GeneratedBuildTestConnectors {
                             new TableIdentity("fixture", "documents-owner", "/fixture/documents", "schema-v1"),
                             "fixture.field-ids", fields, FieldIdStability.NON_REUSABLE_NAMESPACE)),
                     Optional.empty(), Optional.of(FIXTURE_PHYSICAL_OWNER));
+        }
+
+        private final java.util.Set<org.pangrova.connector.api.index.SnapshotPinReference> retained =
+                new java.util.HashSet<>();
+
+        @Override
+        public Optional<org.pangrova.connector.api.index.SnapshotPinProvider> getRetainedSnapshotPinProvider(
+                ConnectorSession session) {
+            return Optional.of(new RetainedFixturePins());
+        }
+
+        private final class RetainedFixturePins implements org.pangrova.connector.api.index.SnapshotPinProvider {
+            private void require(String token,
+                    org.pangrova.connector.api.index.SnapshotPinOwner owner, TableIdentity expected) {
+                if (!snapshot.equals(token) || !expected.equals(new TableIdentity("fixture", "documents-owner",
+                        "/fixture/documents", "schema-v1"))
+                        || !owner.indexId().startsWith("generated-value-generation:")) {
+                    throw new IllegalStateException("Fixture retained identity differs");
+                }
+            }
+
+            @Override
+            public void pinRetainedSnapshot(String catalog, String schema, String table, String token,
+                    org.pangrova.connector.api.index.SnapshotPinOwner owner, TableIdentity expected) {
+                require(token, owner, expected);
+                retained.add(new org.pangrova.connector.api.index.SnapshotPinReference(token, owner));
+            }
+
+            @Override
+            public void validateRetainedSnapshot(String catalog, String schema, String table, String token,
+                    org.pangrova.connector.api.index.SnapshotPinOwner owner, TableIdentity expected) {
+                require(token, owner, expected);
+                if (!retained.contains(new org.pangrova.connector.api.index.SnapshotPinReference(token, owner))) {
+                    throw new IllegalStateException("Fixture retained owner missing");
+                }
+            }
+
+            @Override
+            public void unpinRetainedSnapshot(String catalog, String schema, String table, String token,
+                    org.pangrova.connector.api.index.SnapshotPinOwner owner, TableIdentity expected) {
+                require(token, owner, expected);
+                retained.remove(new org.pangrova.connector.api.index.SnapshotPinReference(token, owner));
+            }
+
+            @Override public void pinSnapshot(String c, String s, String t, String token,
+                    org.pangrova.connector.api.index.SnapshotPinOwner owner) {
+                throw new UnsupportedOperationException("No fixture index owner");
+            }
+            @Override public void validateSnapshotPin(String c, String s, String t, String token,
+                    org.pangrova.connector.api.index.SnapshotPinOwner owner) {
+                throw new UnsupportedOperationException("No fixture index owner");
+            }
+            @Override public void unpinSnapshot(String c, String s, String t, String token,
+                    org.pangrova.connector.api.index.SnapshotPinOwner owner) {
+                throw new UnsupportedOperationException("No fixture index owner");
+            }
+            @Override public List<String> getPinnedSnapshots(String c, String s, String t) {
+                return retained.stream().map(org.pangrova.connector.api.index.SnapshotPinReference::snapshotToken)
+                        .distinct().toList();
+            }
+            @Override public List<org.pangrova.connector.api.index.SnapshotPinReference> getSnapshotPinsForIndex(
+                    String c, String s, String t, String id) {
+                return retained.stream().filter(pin -> pin.owner().indexId().equals(id)).toList();
+            }
         }
 
         @Override
@@ -204,7 +273,7 @@ public final class GeneratedBuildTestConnectors {
 
         @Override
         public void createSchema(
-                ConnectorSession session, String schemaName, Map<String, String> properties) {
+                ConnectorSession session, String schemaName, Map<String, String> schemaProperties) {
             throw new UnsupportedOperationException("createSchema not supported");
         }
 
