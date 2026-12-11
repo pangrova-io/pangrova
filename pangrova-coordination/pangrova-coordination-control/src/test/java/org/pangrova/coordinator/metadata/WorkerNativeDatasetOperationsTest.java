@@ -11,10 +11,12 @@ import org.pangrova.connector.api.metadata.SourceObjectPage;
 import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.protocol.catalog.AcceptedSourceClosure;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.protocol.catalog.LanceOssBlobReadQualification;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort;
 import org.pangrova.protocol.catalog.SourceExactClosureAuthority;
 import org.pangrova.connector.api.metadata.SourceTableKey;
@@ -22,6 +24,8 @@ import org.pangrova.connector.api.metadata.SourceTableState;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.coordinator.worker.TestWorkerInfoBuilder;
+import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogType;
@@ -33,6 +37,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -137,6 +142,37 @@ class WorkerNativeDatasetOperationsTest {
             assertThat(calls).isEmpty();
             control.cleanupSourceObjects(session("tenant"), reservation);
             assertThat(calls).containsExactly("reserveCleanup");
+        }
+    }
+
+    @Test
+    void existingCatalogObservesItsLaterInstalledOriginalReadRole() {
+        var catalog = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "lance", CatalogState.ACTIVE,
+                Map.of(), "", Set.of("tenant"), "catalog-incarnation", 1);
+        var enrolled = TestWorkerInfoBuilder.active("original-reader", "reader.example", 8080, 9090);
+        var registered = new AtomicReference<List<WorkerInfo>>(List.of());
+        var role = new AtomicReference<Optional<WorkerNativeDatasetControl.OriginalOssBlobReader>>(Optional.empty());
+        var dependencies = new WorkerNativeDatasetControl.Dependencies(registered::get,
+                () -> { throw new AssertionError("No journal needed"); },
+                () -> { throw new AssertionError("No owner lookup needed"); },
+                () -> { throw new AssertionError("No epoch needed"); });
+        var authority = catalog((name, args) -> { throw new AssertionError("No source operation needed"); });
+        try (var client = new NativeDatasetControlClient("unused-test-credential")) {
+            var control = new WorkerNativeDatasetControl(catalog, dependencies, client, authority,
+                    reference -> { throw new AssertionError("No secret resolution needed"); },
+                    Optional.empty(), Optional.empty(), Optional.empty(), role::get, Optional::empty);
+
+            // Metadata-only positive fixture: the trusted role owner installs after catalog discovery.
+            registered.set(List.of(enrolled));
+            var accepted = new LanceOssBlobReadQualification("a".repeat(64),
+                    Sha256Digests.sha256Hex(enrolled.capabilityInventory().toByteArray()));
+            role.set(Optional.of(new WorkerNativeDatasetControl.OriginalOssBlobReader(enrolled, accepted)));
+            assertThat(control.currentOriginalOssBlobReadWorker()).isSameAs(enrolled);
+
+            // A later ordinary membership refresh preserves the exact admitted identity.
+            var refreshed = TestWorkerInfoBuilder.active("original-reader", "reader.example", 8080, 9090);
+            registered.set(List.of(refreshed));
+            assertThat(control.currentOriginalOssBlobReadWorker()).isSameAs(refreshed);
         }
     }
 

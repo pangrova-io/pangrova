@@ -268,7 +268,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     private final Optional<WorkerRealtimeEventInitializer> realtimeInitializer;
     private final Supplier<Optional<OfficialIndexWorkerQualification>> officialIndexQualification;
     private final Optional<ExternalSourceRegistrationService> externalRegistration;
-    private final Optional<WorkerInfo> originalOssBlobReadWorker;
+    private final Supplier<Optional<OriginalOssBlobReader>> originalOssBlobReader;
 
     @org.pangrova.common.api.annotation.Internal
     public record OriginalOssBlobReader(WorkerInfo worker,
@@ -474,6 +474,20 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 externalRegistration, realtimeInitializer, originalReader);
     }
 
+    /** Existing catalog handles observe the independently installed retained read role. */
+    public WorkerNativeDatasetControl(CatalogDescriptor catalog, Dependencies dependencies,
+            NativeDatasetControlClient client, ManagedSourceCatalog sourceCatalog,
+            org.pangrova.security.api.secret.SecretResolver secrets,
+            Optional<WorkerRealtimeEventPublisher> realtimeEvents,
+            Optional<ExternalSourceRegistrationService> externalRegistration,
+            Optional<WorkerRealtimeEventInitializer> realtimeInitializer,
+            Supplier<Optional<OriginalOssBlobReader>> originalReader,
+            Supplier<Optional<OfficialIndexWorkerQualification>> officialIndexQualification) {
+        this(catalog, dependencies, client, sourceCatalog, Optional.of(new ManagedSourceMutationStorage(secrets)),
+                Optional.of(new OrdinaryPublicationStorage(secrets)), realtimeEvents, officialIndexQualification,
+                externalRegistration, realtimeInitializer, originalReader);
+    }
+
     private WorkerNativeDatasetControl(CatalogDescriptor catalog, Dependencies dependencies,
             NativeDatasetControlClient client, ManagedSourceCatalog sourceCatalog,
             Optional<ManagedSourceMutationStorage> mutationStorage,
@@ -483,7 +497,25 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             Optional<ExternalSourceRegistrationService> externalRegistration,
             Optional<WorkerRealtimeEventInitializer> realtimeInitializer,
             Optional<OriginalOssBlobReader> originalReader) {
-        this.originalOssBlobReadWorker = Objects.requireNonNull(originalReader).map(OriginalOssBlobReader::worker);
+        this(catalog, dependencies, client, sourceCatalog, mutationStorage, ordinaryStorage, realtimeEvents,
+                officialIndexQualification, externalRegistration, realtimeInitializer, fixedOssReader(originalReader));
+    }
+
+    private static Supplier<Optional<OriginalOssBlobReader>> fixedOssReader(Optional<OriginalOssBlobReader> reader) {
+        Objects.requireNonNull(reader);
+        return () -> reader;
+    }
+
+    private WorkerNativeDatasetControl(CatalogDescriptor catalog, Dependencies dependencies,
+            NativeDatasetControlClient client, ManagedSourceCatalog sourceCatalog,
+            Optional<ManagedSourceMutationStorage> mutationStorage,
+            Optional<OrdinaryPublicationStorage> ordinaryStorage,
+            Optional<WorkerRealtimeEventPublisher> realtimeEvents,
+            Supplier<Optional<OfficialIndexWorkerQualification>> officialIndexQualification,
+            Optional<ExternalSourceRegistrationService> externalRegistration,
+            Optional<WorkerRealtimeEventInitializer> realtimeInitializer,
+            Supplier<Optional<OriginalOssBlobReader>> originalReader) {
+        this.originalOssBlobReader = Objects.requireNonNull(originalReader);
         this.realtimeInitializer = Objects.requireNonNull(realtimeInitializer);
         this.externalRegistration = Objects.requireNonNull(externalRegistration);
         this.officialIndexQualification = Objects.requireNonNull(officialIndexQualification);
@@ -932,6 +964,13 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         }
     }
 
+    WorkerInfo currentOriginalOssBlobReadWorker() {
+        var release = Objects.requireNonNull(originalOssBlobReader.get()).orElseThrow();
+        var current = currentOssBlobWorker(release.worker());
+        release.qualification().requireInventory(current.capabilityInventory());
+        return current;
+    }
+
     private WorkerInfo currentOssBlobWorker(WorkerInfo original) {
         if (original.workerExecutionIdentity() == null) {
             throw new NativeDatasetWorkerUnavailableException();
@@ -982,7 +1021,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                         java.util.HexFormat.of().formatHex(snapshot.schemaSha256()))) {
             throw new IllegalArgumentException("Original OSS media differs from its current exact table and read hold");
         }
-        var qualified = currentOssBlobWorker(originalOssBlobReadWorker.orElseThrow());
+        var qualified = currentOriginalOssBlobReadWorker();
         try (var permit = query.enterOperation()) {
             var authority = (org.pangrova.protocol.catalog.LanceBlobStageAuthority) sourceCatalog;
             var held = authority.pinOriginalOssBlobMedia(scope, SourceRetentionIdentity.from(snapshot));

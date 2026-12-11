@@ -73,7 +73,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
                                     owner.requireLocal()), () -> requireExternalRelease(release)));
         return Optional.of(new WorkerNativeDatasetControl(catalog, dependencies, client, source, secrets,
                 Optional.ofNullable(realtimeEvents), external, Optional.ofNullable(realtimeInitializer),
-                Optional.ofNullable(originalOssBlobReader), this::currentOfficialIndexQualification));
+                this::currentOriginalOssBlobReadRelease, this::currentOfficialIndexQualification));
     }
 
     /** Only the independent trusted release owner may install the qualified metadata registration role. */
@@ -97,6 +97,11 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
                         && worker.admittedInventory().equals(original.admittedInventory())).findFirst().orElseThrow();
         release.qualification().requireInventory(actual.capabilityInventory());
         originalOssBlobReader = release;
+    }
+
+    private synchronized Optional<WorkerNativeDatasetControl.OriginalOssBlobReader>
+            currentOriginalOssBlobReadRelease() {
+        return closed ? Optional.empty() : Optional.ofNullable(originalOssBlobReader);
     }
 
     /** Existing trusted owner installs independently accepted roles for exact live registered processes. */
@@ -273,7 +278,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
         }
         return Optional.of(new WorkerNativeDatasetControl(
                 catalog, dependencies, client, sourceCatalog(catalog), secrets,
-                Optional.empty(), Optional.empty(), Optional.empty(), Optional.ofNullable(originalOssBlobReader),
+                Optional.empty(), Optional.empty(), Optional.empty(), this::currentOriginalOssBlobReadRelease,
                 this::currentOfficialIndexQualification));
     }
 
