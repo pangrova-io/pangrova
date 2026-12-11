@@ -104,6 +104,22 @@ public final class WorkerBootstrap {
         }
     }
 
+    /** Explicit independent readonly release injection; never inferred from active storage or write authority. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedOriginalOssBlobRead(
+            org.pangrova.protocol.catalog.LanceOssBlobReadQualification qualification) {
+        lifecycle.beginConfiguration();
+        try {
+            if (config.transportSecurityConfig().fileCustodyTlsPort() == 0
+                    || !(refs.catalogResourceResolver() instanceof org.pangrova.worker.catalog.WorkerCatalogRuntime)) {
+                throw new IllegalStateException("Retained OSS Blob read requires the original catalog and mTLS");
+            }
+            refs.installOriginalOssBlobReadQualification(qualification);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
     /** Executes the ordered startup sequence. */
     public void start() {
         lifecycle.beginStart();

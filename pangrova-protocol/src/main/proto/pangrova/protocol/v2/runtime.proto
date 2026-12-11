@@ -238,6 +238,8 @@ message DatasetScanPartitionsRequest {
   // Exact retained sources use the accepted immutable manifest revision, not latest or object listing.
   LanceReadObjectReceipt retained_manifest = 11;
   uint64 metadata_budget_bytes = 12;
+  // Private held-media source only; the actual registered read Worker joins this exact manifest.
+  LanceOssBlobManifestOwner original_oss_blob_owner = 13;
 }
 
 message DatasetScanPartitionsResult {

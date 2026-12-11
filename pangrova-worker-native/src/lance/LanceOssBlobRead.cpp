@@ -69,7 +69,7 @@ std::string runQualifiedOssBlobRead(
     std::span<const protocol::v2::LanceReadObjectReceipt* const> members,
     const protocol::v2::SecurityContext& security, uint64_t deadlineEpochMs,
     uint64_t readBytes, std::string_view canonicalRequest, std::string_view requestSha256,
-    const std::string& localStorage, const OssBlobJoinedCall& call) {
+    const std::string& localStorage, const OssBlobJoinedCall& call, uint64_t* requestedBytes) {
 #if !defined(PANGROVA_LINK_OSS_READER)
   (void)accepted;
   (void)members;
@@ -80,6 +80,7 @@ std::string runQualifiedOssBlobRead(
   (void)requestSha256;
   (void)localStorage;
   (void)call;
+  (void)requestedBytes;
   throw std::invalid_argument("Original OSS Blob requires the explicitly linked V4 read owner");
 #else
   pb::ObjectStoreExecutionBinding storage;
@@ -126,6 +127,7 @@ std::string runQualifiedOssBlobRead(
   }
   lease->revokeAndDrain();
   budget->stopAndDrain();
+  if (requestedBytes) *requestedBytes = budget->requestedBytes();
   return {reinterpret_cast<const char*>(buffer.value.data), buffer.value.len};
 #endif
 }
@@ -262,7 +264,7 @@ std::string runQualifiedOssBlobAppendCandidate(const protocol::v2::LanceBlobCand
       && stage.has_catalog() && stage.has_security() && request.has_original_observer()
       && observer.request_sha256().size() == 32 && selection.has_manifest() && selection.has_transaction()
       && selection.data_and_media_size() > 0 && selection.data_and_media_size() <= 256
-      && selection.has_append_base() && !selection.has_retained_media() && base.has_snapshot()
+      && selection.has_append_base() && base.has_snapshot()
       && base.has_receipts() && base.receipts().has_manifest() && base.receipts().objects_size() > 0
       && base.receipts().objects_size() < 256
       && base.receipts().objects_size() + selection.data_and_media_size() <= 256
@@ -305,7 +307,9 @@ std::string runQualifiedOssBlobAppendCandidate(const protocol::v2::LanceBlobCand
         stage.deadline_epoch_ms(), Lease::Deadline::max(), factory);
     auto parentSlots = parentOwners.slots();
     auto candidateSlots = candidateOwners.slots();
-    const auto status = lance_ffi_oss_blob_observe_append_from_joined(
+    const auto observe = selection.has_retained_media()
+        ? lance_ffi_oss_blob_observe_retained_append_from_joined : lance_ffi_oss_blob_observe_append_from_joined;
+    const auto status = observe(
         reinterpret_cast<const uint8_t*>(canonicalRequest.data()), canonicalRequest.size(),
         parentSlots.data(), parentSlots.size(), candidateSlots.data(), candidateSlots.size(), &buffer.value);
     require(status == 0 && buffer.value.data && buffer.value.len > 0 && buffer.value.len <= kMaxResponseBytes);

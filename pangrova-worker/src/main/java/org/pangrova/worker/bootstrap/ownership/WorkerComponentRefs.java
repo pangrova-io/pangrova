@@ -60,6 +60,8 @@ public final class WorkerComponentRefs {
             java.util.Optional.empty();
     private java.util.Optional<org.pangrova.worker.dataset.NativeRealtimeHistoryControl.Qualification>
             realtimeHistoryQualification = java.util.Optional.empty();
+    private java.util.Optional<org.pangrova.protocol.catalog.LanceOssBlobReadQualification>
+            originalOssBlobReadQualification = java.util.Optional.empty();
     private WorkerHttpServer httpServer;
     private HeartbeatSender heartbeatSender;
     private ScheduledExecutorService heartbeatExecutor;
@@ -142,12 +144,27 @@ public final class WorkerComponentRefs {
         return realtimeHistoryQualification;
     }
 
+    /** Install the existing independently qualified history read owner. */
     public void setRealtimeHistoryQualification(
             org.pangrova.worker.dataset.NativeRealtimeHistoryControl.Qualification qualification) {
         if (realtimeHistoryQualification.isPresent()) {
             throw new IllegalStateException("Original retained event read already qualified");
         }
         realtimeHistoryQualification = java.util.Optional.of(qualification);
+    }
+
+    public java.util.Optional<org.pangrova.protocol.catalog.LanceOssBlobReadQualification>
+            originalOssBlobReadQualification() {
+        return originalOssBlobReadQualification;
+    }
+
+    /** Install the original independently qualified OSS read owner once. */
+    public void installOriginalOssBlobReadQualification(
+            org.pangrova.protocol.catalog.LanceOssBlobReadQualification qualification) {
+        if (originalOssBlobReadQualification.isPresent()) {
+            throw new IllegalStateException("Original OSS Blob read already qualified");
+        }
+        originalOssBlobReadQualification = java.util.Optional.of(qualification);
     }
 
     /** Stops both original status reporting and its private publication transport. */

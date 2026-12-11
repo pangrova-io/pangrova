@@ -611,7 +611,7 @@ pub(crate) fn actual_host_selected_partition_reads_original_values_and_retains_a
     }
 
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
-    assert_eq!(crate::modern_read_ffi::lance_ffi_abi_version(), 39);
+    assert_eq!(crate::modern_read_ffi::lance_ffi_abi_version(), 40);
     let task = lance_ffi_selected_read_task_open(now + 60_000, 1_048_576, METADATA_BUDGET,
         MAX_DECODED_BYTES as u64);
     assert!(!task.is_null());

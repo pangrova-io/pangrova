@@ -113,6 +113,18 @@ final class JdbcRetainedSourceSnapshotAuthority {
     /** Exact immutable publication selector; all proof/scope checks precede the owner mutation. */
     static SourceSnapshot byPublication(Connection c, SourceCatalogDeployment deployment, Hold hold,
             SourceRetentionIdentity expected, ReadAccess reads) throws SQLException {
+        return byPublication(c, deployment, hold, expected, reads, false);
+    }
+
+    /** Private current original held-source cohort; ordinary retained selectors remain unchanged. */
+    static SourceSnapshot byCurrentOriginalOssBlob(Connection c, SourceCatalogDeployment deployment, Hold hold,
+            SourceRetentionIdentity expected, ReadAccess reads) throws SQLException {
+        if (hold.releasing()) throw new IllegalArgumentException("Original current source acquisition only");
+        return byPublication(c, deployment, hold, expected, reads, true);
+    }
+
+    private static SourceSnapshot byPublication(Connection c, SourceCatalogDeployment deployment, Hold hold,
+            SourceRetentionIdentity expected, ReadAccess reads, boolean originalOss) throws SQLException {
         // Same head-before-publication lock order as the physical-table acquisition. Release never selects HEAD.
         var live = hold.releasing() ? null : reads.head().read(c, hold.key());
         SourceSnapshot accepted;
@@ -129,7 +141,13 @@ final class JdbcRetainedSourceSnapshotAuthority {
         }
         var table = accepted.table();
         if (!hold.releasing()) {
-            JdbcSourceNamespace.requireCurrent(c, deployment, table.datasetUri());
+            if (originalOss) {
+                if (!table.datasetUri().startsWith("oss://") || live == null || live.version() != table.version()) {
+                    throw new IllegalArgumentException("Original OSS held media requires its actual current parent");
+                }
+            } else {
+                JdbcSourceNamespace.requireCurrent(c, deployment, table.datasetUri());
+            }
             requireVisibleVersion(live, table);
         }
         // Exact owner release is metadata-only after upper-level drain. The original accepted

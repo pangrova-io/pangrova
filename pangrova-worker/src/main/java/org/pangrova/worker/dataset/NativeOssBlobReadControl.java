@@ -26,7 +26,15 @@ public final class NativeOssBlobReadControl {
     private final TaskManager tasks;
 
     /** The Worker supplies its actual registered identity, not request-declared registration. */
-    public NativeOssBlobReadControl(String workerId, TaskManager tasks) {
+    public NativeOssBlobReadControl(String workerId, TaskManager tasks,
+            org.pangrova.protocol.catalog.LanceOssBlobReadQualification qualification,
+            org.pangrova.protocol.v2.CapabilityInventory actualInventory) {
+        Objects.requireNonNull(qualification).requireInventory(actualInventory);
+        var nativeInventory = org.pangrova.worker.jni.NativeCapabilityLoader.loadInventory().inventory();
+        if (!nativeInventory.toBuilder().clearModels().build()
+                .equals(actualInventory.toBuilder().clearModels().build())) {
+            throw new IllegalStateException("Original OSS retained read requires its actual Native inventory");
+        }
         this.workerId = Objects.requireNonNull(workerId);
         this.tasks = Objects.requireNonNull(tasks);
         if (workerId.isBlank()) throw new IllegalArgumentException("Original OSS read requires Worker registration");
@@ -34,6 +42,8 @@ public final class NativeOssBlobReadControl {
 
     static boolean isOriginal(RuntimeCommand command) throws InvalidProtocolBufferException {
         return switch (command.getCommandType()) {
+            case RUNTIME_COMMAND_TYPE_DATASET_SCAN_PARTITIONS -> command.getPayload()
+                    .unpack(org.pangrova.protocol.v2.DatasetScanPartitionsRequest.class).hasOriginalOssBlobOwner();
             case RUNTIME_COMMAND_TYPE_DATASET_PLAN_PARTITION_READ -> command.getPayload()
                     .unpack(DatasetPlanPartitionReadRequest.class).hasOriginalOssBlobOwner();
             case RUNTIME_COMMAND_TYPE_LANCE_BLOB_PLAN -> command.getPayload()
@@ -53,6 +63,9 @@ public final class NativeOssBlobReadControl {
     byte[] execute(RuntimeCommand command, WorkerCatalogRuntime catalogs, JoinedExecution joined)
             throws InvalidProtocolBufferException {
         return switch (command.getCommandType()) {
+            case RUNTIME_COMMAND_TYPE_DATASET_SCAN_PARTITIONS -> scan(
+                    command.getPayload().unpack(org.pangrova.protocol.v2.DatasetScanPartitionsRequest.class),
+                    catalogs, joined);
             case RUNTIME_COMMAND_TYPE_DATASET_PLAN_PARTITION_READ -> manifest(
                     command.getPayload().unpack(DatasetPlanPartitionReadRequest.class), catalogs, joined);
             case RUNTIME_COMMAND_TYPE_LANCE_BLOB_PLAN -> plan(
@@ -61,6 +74,19 @@ public final class NativeOssBlobReadControl {
                     command.getPayload().unpack(LanceBlobReadRequest.class), catalogs, joined);
             default -> throw new IllegalArgumentException("Expected original OSS Blob read command");
         };
+    }
+
+    private byte[] scan(org.pangrova.protocol.v2.DatasetScanPartitionsRequest request,
+            WorkerCatalogRuntime catalogs, JoinedExecution joined) throws InvalidProtocolBufferException {
+        org.pangrova.protocol.catalog.NativeRetainedManifestScan.requireQualifiedOssBlobMode(request);
+        var owner = request.getOriginalOssBlobOwner();
+        requireCurrent(owner.getTarget(), owner.getExecutionId(), owner.getExecutionOwner(),
+                owner.getControlEpoch(), request.getDeadlineEpochMs());
+        var result = execute(request, request.getAcceptedSnapshot(), request.getSecurity(),
+                request.getMetadataBudgetBytes(), request.getDeadlineEpochMs(), catalogs, joined);
+        requireCurrent(owner.getTarget(), owner.getExecutionId(), owner.getExecutionOwner(),
+                owner.getControlEpoch(), request.getDeadlineEpochMs());
+        return result;
     }
 
     private byte[] manifest(DatasetPlanPartitionReadRequest request, WorkerCatalogRuntime catalogs,

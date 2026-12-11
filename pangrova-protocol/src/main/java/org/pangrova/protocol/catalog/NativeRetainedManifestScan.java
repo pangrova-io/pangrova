@@ -17,6 +17,17 @@ public final class NativeRetainedManifestScan {
     /** The original accepted catalog closure supplies the manifest revision independently of any physical partition. */
     public static void attach(DatasetScanPartitionsRequest.Builder request, AcceptedSourceSnapshot original,
             AcceptedSourceClosure closure, long metadataBudgetBytes) {
+        attach(request, original, closure, metadataBudgetBytes, false);
+    }
+
+    @org.pangrova.common.api.annotation.Internal
+    public static void attachQualifiedOssBlob(DatasetScanPartitionsRequest.Builder request,
+            AcceptedSourceSnapshot original, AcceptedSourceClosure closure, long metadataBudgetBytes) {
+        attach(request, original, closure, metadataBudgetBytes, true);
+    }
+
+    private static void attach(DatasetScanPartitionsRequest.Builder request, AcceptedSourceSnapshot original,
+            AcceptedSourceClosure closure, long metadataBudgetBytes, boolean qualifiedOss) {
         if (request.hasRetainedManifest() || request.getMetadataBudgetBytes() != 0
                 || original.exactRevisionScopeSha256().isEmpty()
                 || !SourceRetentionIdentity.from(original).equals(closure.publication())
@@ -25,11 +36,41 @@ public final class NativeRetainedManifestScan {
         }
         var receipt = NativeDatasetReadReceiptCodec.encodeObject(original.datasetUri(), closure.manifest());
         request.setRetainedManifest(receipt).setMetadataBudgetBytes(metadataBudgetBytes);
-        requireMode(request.build(), original);
+        requireMode(request.build(), original, qualifiedOss);
     }
 
     /** Exact-scope requests never silently enter the ordinary, unversioned storage route. */
     public static void requireMode(DatasetScanPartitionsRequest request, AcceptedSourceSnapshot original) {
+        requireMode(request, original, false);
+    }
+
+    @org.pangrova.common.api.annotation.Internal
+    public static AcceptedSourceSnapshot requireQualifiedOssBlobMode(DatasetScanPartitionsRequest request) {
+        var original = SourceSnapshotCodec.decode(request.getAcceptedSnapshot(), request.getCatalog());
+        requireMode(request, original, true);
+        return original;
+    }
+
+    private static void requireMode(DatasetScanPartitionsRequest request, AcceptedSourceSnapshot original,
+            boolean qualifiedOss) {
+        if (qualifiedOss != request.hasOriginalOssBlobOwner()
+                || (qualifiedOss && !request.getUnknownFields().asMap().isEmpty())) {
+            throw new IllegalArgumentException("Original OSS scan requires its private registered read owner");
+        }
+        if (qualifiedOss) {
+            var owner = request.getOriginalOssBlobOwner();
+            if (original.exactRevisionScopeSha256().isEmpty() || request.getPageSize() != 1
+                    || request.getDeadlineEpochMs() <= 0 || request.getAfterPartitionId() < 0
+                    || (!request.getHasCursor() && request.getAfterPartitionId() != 0)
+                    || !owner.getUnknownFields().asMap().isEmpty() || owner.getExecutionId().isBlank()
+                    || owner.getControlEpoch() <= 0 || !owner.hasExecutionOwner()
+                    || owner.getExecutionOwner().getOwnerId().isBlank()
+                    || owner.getExecutionOwner().getOwnerIncarnation().isBlank()
+                    || owner.getExecutionOwner().getFencingToken() <= 0 || !owner.hasTarget()) {
+                throw new IllegalArgumentException("Original OSS held-media scan requires one bounded owned page");
+            }
+            NativeLanceBlobCodec.requireOssTarget(owner.getTarget());
+        }
         if (original.exactRevisionScopeSha256().isEmpty()) {
             if (request.hasRetainedManifest() || request.getMetadataBudgetBytes() != 0) {
                 throw new IllegalArgumentException("Ordinary discovery has no retained revision or budget");
@@ -41,7 +82,7 @@ public final class NativeRetainedManifestScan {
                 || request.getSecurity().getPrincipal().isBlank()
                 || !original.tenant().equals(request.getSecurity().getTenantId())
                 || !original.datasetUri().equals(request.getDatasetUri()) || original.version() != request.getVersion()
-                || !original.datasetUri().startsWith("s3://")
+                || !original.datasetUri().startsWith(qualifiedOss ? "oss://" : "s3://")
                 || !request.getPhysicalSchemaSha256().equals(request.getAcceptedSnapshot().getPhysicalSchemaSha256())
                 || !SourceSnapshotCodec.encode(original, request.getCatalog()).equals(request.getAcceptedSnapshot())) {
             throw new IllegalArgumentException("Retained scan requires its bounded historical manifest and principal");

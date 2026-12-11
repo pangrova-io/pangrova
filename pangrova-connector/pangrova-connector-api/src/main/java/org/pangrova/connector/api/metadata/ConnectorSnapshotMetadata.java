@@ -73,6 +73,22 @@ public interface ConnectorSnapshotMetadata {
         }
     }
 
+    /** Original admitted same-source held-media definition; this is metadata, not a public scan grant. */
+    default Optional<OriginalRetainedMediaSelection> originalRetainedMediaSelection(
+            ConnectorSession session, ConnectorTableHandle table) {
+        return Optional.empty();
+    }
+
+    record OriginalRetainedMediaSelection(ConnectorReadSelection selection, AcceptedSourceSnapshot snapshot) {
+        public OriginalRetainedMediaSelection {
+            java.util.Objects.requireNonNull(selection);
+            java.util.Objects.requireNonNull(snapshot);
+            if (selection.snapshotId().orElseThrow() != snapshot.version()) {
+                throw new IllegalArgumentException("Retained media differs from its original accepted parent");
+            }
+        }
+    }
+
     /** Qualified metadata-only external source registration; default is not available. */
     default Optional<ExternalSourceRegistrationService> externalSourceRegistration(ConnectorSession session) {
         return Optional.empty();

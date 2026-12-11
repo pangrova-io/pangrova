@@ -5053,6 +5053,7 @@ file {
     field { name: "accepted_snapshot" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.AcceptedSourceSnapshotRef" json_name: "acceptedSnapshot" }
     field { name: "retained_manifest" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "retainedManifest" }
     field { name: "metadata_budget_bytes" number: 12 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "metadataBudgetBytes" }
+    field { name: "original_oss_blob_owner" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceOssBlobManifestOwner" json_name: "originalOssBlobOwner" }
   }
   message_type {
     name: "DatasetScanPartitionsResult"

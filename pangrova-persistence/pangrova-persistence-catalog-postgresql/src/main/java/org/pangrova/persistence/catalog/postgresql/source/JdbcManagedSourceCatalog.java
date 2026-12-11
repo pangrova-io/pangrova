@@ -1027,6 +1027,35 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         });
     }
 
+    @Override public SourceSnapshot pinOriginalOssBlobMedia(
+            org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope, SourceRetentionIdentity identity) {
+        return originalOssBlobMedia(scope, identity, RetainedSourceSnapshotOperation.PIN);
+    }
+
+    @Override public SourceSnapshot validateOriginalOssBlobMedia(
+            org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope, SourceRetentionIdentity identity) {
+        return originalOssBlobMedia(scope, identity, RetainedSourceSnapshotOperation.VALIDATE);
+    }
+
+    private SourceSnapshot originalOssBlobMedia(
+            org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope, SourceRetentionIdentity identity,
+            RetainedSourceSnapshotOperation operation) {
+        var key = initialOssDefinitionKey(scope);
+        var expected = currentOwner.apply(scope.executionId());
+        return transaction(connection -> {
+            requireExecutionOwner(connection, expected);
+            guard.requireCatalog(connection, key.tenant());
+            var owner = SnapshotPinOwner.forOriginalRetainedMedia(scope.executionId());
+            var reads = new JdbcRetainedSourceSnapshotAuthority.ReadAccess(
+                    (c, selected) -> head(c, selected, false), this::mapSnapshot,
+                    (c, selected) -> requireOriginalOssBlobSeal(c, selected.reference(), true));
+            var held = JdbcRetainedSourceSnapshotAuthority.byCurrentOriginalOssBlob(connection, deployment,
+                    new JdbcRetainedSourceSnapshotAuthority.Hold(key, owner, operation), identity, reads);
+            requireExecutionOwner(connection, expected);
+            return held;
+        });
+    }
+
     private SourceTableKey initialOssDefinitionKey(
             org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope) {
         if (!deployment.catalog().equals(scope.table().catalog())) {

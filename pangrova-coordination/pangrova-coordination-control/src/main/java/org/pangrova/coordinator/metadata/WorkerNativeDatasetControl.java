@@ -141,13 +141,37 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     private static final Logger LOG = LoggerFactory.getLogger(WorkerNativeDatasetControl.class);
 
     /** Late-bound process services, unavailable until query ownership and discovery have started. */
-    public record Dependencies(Supplier<List<WorkerInfo>> workers, Supplier<WriteCommitJournal> journal,
-                               Supplier<WriteCommitFencer> fencer, LongSupplier controlEpoch) {
-        public Dependencies {
-            Objects.requireNonNull(workers);
-            Objects.requireNonNull(journal);
-            Objects.requireNonNull(fencer);
-            Objects.requireNonNull(controlEpoch);
+    public static final class Dependencies {
+        private final Supplier<List<WorkerInfo>> workers;
+        private final Supplier<WriteCommitJournal> journal;
+        private final Supplier<WriteCommitFencer> fencer;
+        private final LongSupplier controlEpoch;
+        private final OriginalRetainedMediaHolds originalMediaHolds = new OriginalRetainedMediaHolds();
+
+        /** One shared process owner for controls obtained from separate catalog ports. */
+        public Dependencies(Supplier<List<WorkerInfo>> workers, Supplier<WriteCommitJournal> journal,
+                Supplier<WriteCommitFencer> fencer, LongSupplier controlEpoch) {
+            this.workers = Objects.requireNonNull(workers);
+            this.journal = Objects.requireNonNull(journal);
+            this.fencer = Objects.requireNonNull(fencer);
+            this.controlEpoch = Objects.requireNonNull(controlEpoch);
+        }
+
+        public Supplier<List<WorkerInfo>> workers() { return workers; }
+        public Supplier<WriteCommitJournal> journal() { return journal; }
+        public Supplier<WriteCommitFencer> fencer() { return fencer; }
+        public LongSupplier controlEpoch() { return controlEpoch; }
+
+        OriginalRetainedMediaHolds.Attempt beginOriginalMedia(
+                org.pangrova.connector.api.query.ConnectorQueryAuthority owner, SourceTableKey key,
+                org.pangrova.connector.api.metadata.SourceCatalogDeployment deployment,
+                SourceRetentionIdentity identity, SourceExactClosureAuthority authority) {
+            return originalMediaHolds.begin(owner, key, deployment, identity, authority);
+        }
+
+        void cleanupOriginalMedia(org.pangrova.connector.api.query.ConnectorQueryAuthority owner,
+                org.pangrova.connector.api.metadata.SourceCatalogDeployment deployment) {
+            originalMediaHolds.cleanup(owner, deployment);
         }
     }
 
@@ -234,7 +258,6 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     private final NativeDatasetControlClient client;
     private final SourcePublicationOperations sourceOperations;
     private final ManagedSourceCatalog sourceCatalog;
-    private final OriginalRetainedMediaHolds originalMediaHolds = new OriginalRetainedMediaHolds();
     private final Optional<SourceExactClosureAuthority> readReceiptAuthority;
     private final Optional<SourceSchemaMutationAuthority> schemaMutationAuthority;
     private final Optional<SourceRowDeletionAuthority> rowMutationAuthority;
@@ -244,6 +267,19 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     private final Optional<WorkerRealtimeEventInitializer> realtimeInitializer;
     private final Optional<OfficialIndexWorkerQualification> officialIndexQualification;
     private final Optional<ExternalSourceRegistrationService> externalRegistration;
+    private final Optional<WorkerInfo> originalOssBlobReadWorker;
+
+    @org.pangrova.common.api.annotation.Internal
+    public record OriginalOssBlobReader(WorkerInfo worker,
+            org.pangrova.protocol.catalog.LanceOssBlobReadQualification qualification) {
+        public OriginalOssBlobReader {
+            Objects.requireNonNull(worker);
+            if (worker.workerExecutionIdentity() == null) {
+                throw new IllegalArgumentException("Original OSS read requires its registered Worker");
+            }
+            Objects.requireNonNull(qualification).requireInventory(worker.capabilityInventory());
+        }
+    }
 
     /** The original private installation must qualify each registered process for this exact SDK profile. */
     interface OfficialIndexWorkerQualification {
@@ -330,9 +366,20 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             Optional<WorkerRealtimeEventPublisher> realtimeEvents,
             Optional<ExternalSourceRegistrationService> externalRegistration,
             Optional<WorkerRealtimeEventInitializer> realtimeInitializer) {
+        this(catalog, dependencies, client, sourceCatalog, secrets, realtimeEvents, externalRegistration,
+                realtimeInitializer, Optional.empty());
+    }
+
+    public WorkerNativeDatasetControl(CatalogDescriptor catalog, Dependencies dependencies,
+            NativeDatasetControlClient client, ManagedSourceCatalog sourceCatalog,
+            org.pangrova.security.api.secret.SecretResolver secrets,
+            Optional<WorkerRealtimeEventPublisher> realtimeEvents,
+            Optional<ExternalSourceRegistrationService> externalRegistration,
+            Optional<WorkerRealtimeEventInitializer> realtimeInitializer,
+            Optional<OriginalOssBlobReader> originalReader) {
         this(catalog, dependencies, client, sourceCatalog, Optional.of(new ManagedSourceMutationStorage(secrets)),
                 Optional.of(new OrdinaryPublicationStorage(secrets)), realtimeEvents, Optional.empty(),
-                externalRegistration, realtimeInitializer);
+                externalRegistration, realtimeInitializer, originalReader);
     }
 
     private WorkerNativeDatasetControl(CatalogDescriptor catalog, Dependencies dependencies,
@@ -354,6 +401,20 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             Optional<OfficialIndexWorkerQualification> officialIndexQualification,
             Optional<ExternalSourceRegistrationService> externalRegistration,
             Optional<WorkerRealtimeEventInitializer> realtimeInitializer) {
+        this(catalog, dependencies, client, sourceCatalog, mutationStorage, ordinaryStorage, realtimeEvents,
+                officialIndexQualification, externalRegistration, realtimeInitializer, Optional.empty());
+    }
+
+    private WorkerNativeDatasetControl(CatalogDescriptor catalog, Dependencies dependencies,
+            NativeDatasetControlClient client, ManagedSourceCatalog sourceCatalog,
+            Optional<ManagedSourceMutationStorage> mutationStorage,
+            Optional<OrdinaryPublicationStorage> ordinaryStorage,
+            Optional<WorkerRealtimeEventPublisher> realtimeEvents,
+            Optional<OfficialIndexWorkerQualification> officialIndexQualification,
+            Optional<ExternalSourceRegistrationService> externalRegistration,
+            Optional<WorkerRealtimeEventInitializer> realtimeInitializer,
+            Optional<OriginalOssBlobReader> originalReader) {
+        this.originalOssBlobReadWorker = Objects.requireNonNull(originalReader).map(OriginalOssBlobReader::worker);
         this.realtimeInitializer = Objects.requireNonNull(realtimeInitializer);
         this.externalRegistration = Objects.requireNonNull(externalRegistration);
         this.officialIndexQualification = Objects.requireNonNull(officialIndexQualification);
@@ -825,17 +886,63 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     @Override
     public org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput originalRetainedMedia(ConnectorSession session,
             SourceTableKey key, SnapshotPinOwner pin, AcceptedSourceSnapshot snapshot, RetainedMediaCell requested) {
+        if (snapshot.datasetUri().startsWith("oss://")) {
+            throw new IllegalArgumentException("Original OSS held media requires its independent read owner");
+        }
+        return resolveOriginalRetainedMedia(session, key, pin, snapshot, requested, Optional.empty());
+    }
+
+    @Override
+    public org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput originalPinnedOssRetainedMedia(
+            ConnectorSession session, SourceTableKey key, SnapshotPinOwner pin, AcceptedSourceSnapshot snapshot,
+            RetainedMediaCell requested, org.pangrova.connector.api.metadata.table.TableIdentity identity) {
+        var query = session.getQueryAuthority().orElseThrow();
+        var scope = org.pangrova.connector.api.metadata.ConnectorMetadataScope.require(query)
+                .originalInputDefinition().orElseThrow();
+        if (!scope.executionId().equals(query.queryId()) || !scope.tenant().equals(key.tenant())
+                || !scope.tenant().equals(snapshot.tenant()) || !scope.table().catalog().equals(catalog.name())
+                || !scope.table().schema().equals(key.table().schema())
+                || !scope.table().table().equals(key.table().table())
+                || !session.getCatalog().filter(scope.table().catalog()::equals).isPresent()
+                || !session.getSchema().filter(scope.table().schema()::equals).isPresent()
+                || !SnapshotPinOwner.forOriginalRetainedMedia(query.queryId()).equals(pin)
+                || !snapshot.datasetUri().startsWith("oss://") || !"LANCE".equals(identity.format())
+                || !identity.hasFormatUuid() || !identity.location().equals(snapshot.datasetUri())
+                || !identity.formatTableUuid().equals(snapshot.tableId())
+                || !org.pangrova.common.crypto.Sha256Digests.equalSha256(identity.schemaFingerprint(),
+                        java.util.HexFormat.of().formatHex(snapshot.schemaSha256()))) {
+            throw new IllegalArgumentException("Original OSS media differs from its current exact table and read hold");
+        }
+        var qualified = currentOssBlobWorker(originalOssBlobReadWorker.orElseThrow());
+        try (var permit = query.enterOperation()) {
+            var authority = (org.pangrova.protocol.catalog.LanceBlobStageAuthority) sourceCatalog;
+            var held = authority.pinOriginalOssBlobMedia(scope, SourceRetentionIdentity.from(snapshot));
+            if (!org.pangrova.protocol.source.SourceSnapshotCodec.encode(held.reference(), catalogBinding())
+                    .equals(org.pangrova.protocol.source.SourceSnapshotCodec.encode(snapshot, catalogBinding()))) {
+                throw new IllegalStateException("Original OSS held source differs from its accepted exact parent");
+            }
+            return resolveOriginalRetainedMedia(session, key, pin, snapshot, requested, Optional.of(qualified));
+        }
+    }
+
+    private org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput resolveOriginalRetainedMedia(
+            ConnectorSession session, SourceTableKey key, SnapshotPinOwner pin, AcceptedSourceSnapshot snapshot,
+            RetainedMediaCell requested, Optional<WorkerInfo> qualified) {
         var query = session.getQueryAuthority().orElseThrow();
         var execution = query.queryId();
         if (!SnapshotPinOwner.forOriginalRetainedMedia(execution).equals(pin)) {
             throw new IllegalArgumentException("Original retained-media selection requires its actual write hold");
         }
         try (var permit = query.enterOperation();
-                var attempt = originalMediaHolds.begin(query, key, SourceRetentionIdentity.from(snapshot))) {
-            retainedReadOwner(session, key, pin, snapshot);
+                var attempt = dependencies.beginOriginalMedia(query, key, snapshot.deployment(),
+                        SourceRetentionIdentity.from(snapshot), readReceiptAuthority.orElseThrow())) {
+            var context = retainedReadOwner(session, key, pin, snapshot);
             var after = requested.partitionId() == 0 ? OptionalLong.empty()
                     : OptionalLong.of(requested.partitionId() - 1);
-            var page = scanPartitions(session, snapshot, after, 1, SplitPlanningBudget.standard());
+            var budget = SplitPlanningBudget.standard();
+            var page = qualified.isPresent()
+                    ? scanOriginalOssBlobManifest(snapshot, after, budget, execution, context, qualified.orElseThrow())
+                    : scanPartitions(session, snapshot, after, 1, budget);
             if (page.partitions().size() != 1 || page.partitions().get(0).id() != requested.partitionId()) {
                 throw new IllegalArgumentException("Original retained-media fragment is absent");
             }
@@ -850,16 +957,59 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                             org.pangrova.protocol.source.SourceSnapshotCodec.encode(snapshot, catalogBinding()))
                     .build();
             var cell = openRetainedBlobCell(session, key, pin, snapshot, descriptor, requested.physicalOffset(),
-                    requested.stableRowId(), requested.fieldId(), requested.column());
+                    requested.stableRowId(), requested.fieldId(), requested.column(), qualified);
             var input = cell.originalInput(session, requested);
             attempt.joined();
             return input;
         }
     }
 
+    private org.pangrova.connector.api.metadata.NativeDatasetScanPage scanOriginalOssBlobManifest(
+            AcceptedSourceSnapshot snapshot, OptionalLong after, SplitPlanningBudget budget,
+            String execution, RetainedReadOwner original, WorkerInfo qualified) {
+        budget.check(0);
+        var binding = catalogBinding();
+        var closure = readReceiptAuthority.orElseThrow().acceptedExactClosure(snapshot).orElseThrow();
+        int grant = budget.encodedMetadata().reserve(Math.toIntExact(NativeRetainedManifestScan.MAX_METADATA_BYTES));
+        boolean entered = false;
+        try {
+            if (grant < snapshot.manifestSize()) {
+                throw new IllegalArgumentException("Original retained manifest exceeds its metadata reservation");
+            }
+            long deadline = Math.min(original.deadline(), scanDeadline(budget));
+            var request = DatasetScanPartitionsRequest.newBuilder().setCatalog(binding)
+                    .setSecurity(original.security()).setDatasetUri(snapshot.datasetUri())
+                    .setVersion(snapshot.version())
+                    .setPhysicalSchemaSha256(Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
+                            .setDigest(ByteString.copyFrom(snapshot.schemaSha256())))
+                    .setAcceptedSnapshot(org.pangrova.protocol.source.SourceSnapshotCodec.encode(snapshot, binding))
+                    .setPageSize(1).setHasCursor(after.isPresent()).setDeadlineEpochMs(deadline)
+                    .setOriginalOssBlobOwner(org.pangrova.protocol.v2.LanceOssBlobManifestOwner.newBuilder()
+                            .setExecutionId(execution).setExecutionOwner(original.owner())
+                            .setControlEpoch(original.epoch())
+                            .setTarget(ossBlobTarget(currentOssBlobWorker(qualified))));
+            after.ifPresent(request::setAfterPartitionId);
+            NativeRetainedManifestScan.attachQualifiedOssBlob(request, snapshot, closure, grant);
+            var scan = request.build();
+            entered = true;
+            var response = client.call(workerEndpoint(currentOssBlobWorker(qualified)),
+                    command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_DATASET_SCAN_PARTITIONS, scan), deadline);
+            long consumed = NativeRetainedManifestScan.requireResult(scan, response);
+            var page = NativeDatasetScanPages.decode(response, binding, snapshot, after, 1);
+            requireOwner(original.fencer(), original.anchor(), execution);
+            currentOssBlobWorker(qualified);
+            budget.encodedMetadata().refund(Math.toIntExact(grant - consumed));
+            budget.check(0);
+            return page;
+        } finally {
+            if (!entered) budget.encodedMetadata().refund(grant);
+        }
+    }
+
     @Override
     public void cleanupOriginalRetainedMedia(org.pangrova.connector.api.query.ConnectorQueryAuthority authority) {
-        originalMediaHolds.cleanup(authority, readReceiptAuthority.orElse(null));
+        dependencies.cleanupOriginalMedia(authority, new org.pangrova.connector.api.metadata.SourceCatalogDeployment(
+                catalog.name(), catalog.incarnationId(), catalog.revision()));
     }
 
     /** A cell contains its original joined plan only; each read gets current authorization and ownership. */
@@ -898,7 +1048,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             var query = session.getQueryAuthority().orElseThrow();
             try (var ignored = query.enterOperation()) {
                 var context = retainedReadOwner(session, key, pin, snapshot);
-                if (originalOssWorker.isPresent() || isNull() || !executionId.equals(query.queryId())
+                if (isNull() || !executionId.equals(query.queryId())
                         || !context.security().equals(originalPrincipal)
                         || !requested.column().equals(plan.getFieldName())
                         || plan.getBlobDescriptor().getPlacement()
@@ -911,7 +1061,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                         readReceiptAuthority.orElseThrow());
                 var placement = plan.getBlobDescriptor();
                 Checksum digest;
-                if (requested.rangeOffset() == 0 && placement.getObjectOffset() == 0
+                if (originalOssWorker.isEmpty() && requested.rangeOffset() == 0 && placement.getObjectOffset() == 0
                         && requested.rangeLength() == size()
                         && payload.getRevision().getSizeBytes() == size()) {
                     // A complete immutable carrier already has the original independently witnessed SHA.
@@ -1312,7 +1462,23 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             throw new IllegalStateException("Query owner differs from retained source");
         }
         var identity = SourceRetentionIdentity.from(snapshot);
-        var held = sourceCatalog.validateRetainedSnapshot(key, identity, pin);
+        org.pangrova.connector.api.metadata.SourceSnapshot held;
+        if (snapshot.datasetUri().startsWith("oss://")) {
+            var scope = org.pangrova.connector.api.metadata.ConnectorMetadataScope.require(query)
+                    .originalInputDefinition().orElseThrow();
+            if (!SnapshotPinOwner.forOriginalRetainedMedia(query.queryId()).equals(pin)
+                    || !scope.executionId().equals(query.queryId()) || !scope.tenant().equals(key.tenant())
+                    || !scope.table().catalog().equals(catalog.name())
+                    || !scope.table().schema().equals(key.table().schema())
+                    || !scope.table().table().equals(key.table().table())) {
+                throw new IllegalArgumentException(
+                        "Original OSS retained media requires its same-source current owner");
+            }
+            held = ((org.pangrova.protocol.catalog.LanceBlobStageAuthority) sourceCatalog)
+                    .validateOriginalOssBlobMedia(scope, identity);
+        } else {
+            held = sourceCatalog.validateRetainedSnapshot(key, identity, pin);
+        }
         if (!org.pangrova.protocol.source.SourceSnapshotCodec.encode(held.reference(), catalogBinding())
                 .equals(org.pangrova.protocol.source.SourceSnapshotCodec.encode(snapshot, catalogBinding()))) {
             throw new IllegalStateException("Snapshot differs from its actual durable hold");

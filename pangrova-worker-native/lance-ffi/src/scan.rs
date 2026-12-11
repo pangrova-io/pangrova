@@ -45,6 +45,9 @@ fn require_checksum(value: Option<&CanonicalChecksum>, expected: &[u8]) -> Resul
 pub(crate) async fn enumerate(storage: &StorageContext, bytes: &[u8]) -> Result<Vec<u8>, String> {
     let request =
         Request::decode(bytes).map_err(|_| "Malformed canonical dataset partition request")?;
+    if request.original_oss_blob_owner.is_some() {
+        return Err("Original OSS held-media metadata requires its separate joined owner".into());
+    }
     if request.version == 0
         || request.page_size == 0
         || request.page_size > 256

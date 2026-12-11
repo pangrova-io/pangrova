@@ -42,6 +42,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
     private org.pangrova.coordinator.metadata.WorkerRealtimeEventPublisher realtimeEvents;
     private org.pangrova.coordinator.metadata.WorkerRealtimeEventInitializer realtimeInitializer;
     private ExternalLanceRegistry.ReleaseAuthority externalRegistrations;
+    private WorkerNativeDatasetControl.OriginalOssBlobReader originalOssBlobReader;
 
     NativeDatasetControlBootstrap(String secret, Supplier<QueryBootstrap> queries,
                                  Supplier<HighAvailabilityCoordinationService> coordination,
@@ -68,7 +69,8 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
                     new ExternalLanceRegistry(catalog, source, release, this::observeExternalLance,
                             () -> requireExternalRelease(release)));
         return Optional.of(new WorkerNativeDatasetControl(catalog, dependencies, client, source, secrets,
-                Optional.ofNullable(realtimeEvents), external, Optional.ofNullable(realtimeInitializer)));
+                Optional.ofNullable(realtimeEvents), external, Optional.ofNullable(realtimeInitializer),
+                Optional.ofNullable(originalOssBlobReader)));
     }
 
     /** Only the independent trusted release owner may install the qualified metadata registration role. */
@@ -77,6 +79,21 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
             throw new IllegalStateException("Original external registration release cannot be replaced");
         }
         externalRegistrations = java.util.Objects.requireNonNull(release);
+    }
+
+    /** Existing trusted release owner only: enroll the exact registered read process once. */
+    synchronized void installOriginalOssBlobRead(WorkerNativeDatasetControl.OriginalOssBlobReader release) {
+        if (closed || originalOssBlobReader != null) {
+            throw new IllegalStateException("Original retained OSS read release cannot be replaced");
+        }
+        var original = java.util.Objects.requireNonNull(release).worker();
+        var actual = dependencies.workers().get().stream().filter(worker ->
+                worker.workerId().equals(original.workerId())
+                        && original.workerExecutionIdentity().equals(worker.workerExecutionIdentity())
+                        && worker.host().equals(original.host()) && worker.httpPort() == original.httpPort()
+                        && worker.admittedInventory().equals(original.admittedInventory())).findFirst().orElseThrow();
+        release.qualification().requireInventory(actual.capabilityInventory());
+        originalOssBlobReader = release;
     }
 
     private synchronized void requireExternalRelease(ExternalLanceRegistry.ReleaseAuthority expected) {
@@ -215,7 +232,8 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
             throw new IllegalStateException("Native metadata control bootstrap is closed");
         }
         return Optional.of(new WorkerNativeDatasetControl(
-                catalog, dependencies, client, sourceCatalog(catalog), secrets));
+                catalog, dependencies, client, sourceCatalog(catalog), secrets,
+                Optional.empty(), Optional.empty(), Optional.empty(), Optional.ofNullable(originalOssBlobReader)));
     }
 
     synchronized Optional<org.pangrova.connector.api.metadata.ManagedSourceCatalog> sourceForCatalog(

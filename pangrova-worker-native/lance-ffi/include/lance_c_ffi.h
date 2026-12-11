@@ -146,7 +146,7 @@ int32_t lance_ffi_blob_stage_retire(LanceCBlobStage* stage);
 void lance_ffi_blob_stage_close(LanceCBlobStage* stage);
 
 /** ABI implemented by the pinned Rust crate and required by Native. */
-#define PANGROVA_LANCE_C_FFI_ABI_VERSION 39u
+#define PANGROVA_LANCE_C_FFI_ABI_VERSION 40u
 #define PANGROVA_LANCE_C_FFI_MAX_BLOB_FACTS 4096u
 #define PANGROVA_LANCE_C_FFI_MAX_BATCH_ROWS 1048576u
 
@@ -861,6 +861,15 @@ LanceCBlobStage* lance_ffi_blob_stage_append_from_joined(struct ArrowArrayStream
 int32_t lance_ffi_oss_blob_observe_append_from_joined(const uint8_t* request_bytes, size_t request_len,
     LanceCJoinedReadOwner* parent_owners, size_t parent_count,
     LanceCJoinedReadOwner* candidate_owners, size_t candidate_count, LanceCBuffer* out_result);
+LanceCBlobStage* lance_ffi_blob_stage_append_retained_from_joined(struct ArrowArrayStream* stream,
+    const LanceCBlobStageOptions* options, const uint8_t* parent_proof, size_t parent_len,
+    const uint8_t* media_proof, size_t media_len, LanceCJoinedReadOwner* parent_owners,
+    size_t parent_count, uint64_t deadline_epoch_ms, LanceCBlobStageInfo* info);
+int32_t lance_ffi_oss_blob_observe_retained_append_from_joined(const uint8_t* request_bytes, size_t request_len,
+    LanceCJoinedReadOwner* parent_owners, size_t parent_count,
+    LanceCJoinedReadOwner* candidate_owners, size_t candidate_count, LanceCBuffer* out_result);
+int32_t lance_ffi_scan_oss_blob_manifest_from_joined(const uint8_t* request_bytes, size_t request_len,
+    LanceCJoinedReadOwner* owner, LanceCBuffer* out_result);
 
 
 /**

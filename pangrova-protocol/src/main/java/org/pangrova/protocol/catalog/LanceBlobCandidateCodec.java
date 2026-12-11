@@ -158,9 +158,6 @@ public final class LanceBlobCandidateCodec {
                 || selection.getDataAndMediaCount() == 0 || selection.getDataAndMediaCount() > MAX_DATA_MEMBERS) {
             throw new IllegalArgumentException("Invalid bounded original retired Blob candidate");
         }
-        if (stage.getDatasetUri().startsWith("oss://") && selection.hasRetainedMedia()) {
-            throw new IllegalArgumentException("Original OSS Blob candidate cannot borrow a retained media read grant");
-        }
         var parent = selection.hasAppendBase()
                 ? Optional.of(LanceBlobAppendParent.decode(selection.getAppendBase(), stage.getCatalog(),
                         stage.getDatasetUri(), HexFormat.of().formatHex(stage.getExactRevisionScopeSha256()
@@ -193,6 +190,17 @@ public final class LanceBlobCandidateCodec {
                     || media.getRangeLength() > NativeLanceBlobCodec.MAX_RETAINED_INPUT_BYTES
                     || selection.getInventory().getRows() != old.rows() + 1) {
                 throw new IllegalArgumentException("Blob candidate differs from its original retained-media row");
+            }
+            if (stage.getDatasetUri().startsWith("oss://")) {
+                NativeLanceBlobCodec.requireQualifiedOssSelection(media.getSelection(), stage.getCatalog());
+                NativeLanceBlobCodec.requirePlan(media.getSelection(), media.getOriginalPlan());
+                if (!old.wire().getReceipts().getObjectsList().contains(media.getPayload())
+                        || !old.wire().getReceipts().getObjectsList().containsAll(
+                                media.getSelection().getDescriptorObjectsList())
+                        || !old.wire().getReceipts().getManifest().equals(media.getSelection().getManifest())) {
+                    throw new IllegalArgumentException(
+                            "Original OSS observed held range differs from its exact parent");
+                }
             }
             NativeDatasetReadReceiptCodec.digest(media.getRangeSha256());
         }

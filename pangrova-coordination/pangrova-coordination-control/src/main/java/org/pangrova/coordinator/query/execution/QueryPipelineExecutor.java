@@ -391,7 +391,7 @@ final class QueryPipelineExecutor {
                         && !insert.overwrite())) {
             throw new IllegalArgumentException("Original input admission requires a plain INSERT");
         }
-        if (admission.mediaCell().isEmpty() && originalInitialOssTarget(session, admission)) {
+        if (originalInitialOssTarget(session, admission)) {
             if (!admission.executionId().equals(session.queryId()) || !admission.tenantId().equals(session.tenantId())
                     || session.queryAuthority().orElseThrow() != sm.connectorAuthority()) {
                 throw new IllegalArgumentException("Original input definition requires its actual trusted query");
@@ -451,8 +451,11 @@ final class QueryPipelineExecutor {
         var queryCatalog = catalogRegistry.queryCatalog(source.catalog(), connector);
         var catalog = queryCatalog.handle();
         var metadata = queryCatalog.metadata();
-        var selected = metadata.bindRead(connector, metadata.getTableHandle(connector, table));
-        var snapshot = metadata.retainedPublication(connector, selected).orElseThrow(() ->
+        var handle = metadata.getTableHandle(connector, table);
+        boolean oss = originalInitialOssTarget(session, admission);
+        var original = oss ? metadata.originalRetainedMediaSelection(connector, handle).orElseThrow() : null;
+        var selected = oss ? original.selection() : metadata.bindRead(connector, handle);
+        var snapshot = oss ? original.snapshot() : metadata.retainedPublication(connector, selected).orElseThrow(() ->
                 new IllegalArgumentException("Original media requires the current accepted parent"));
         var relation = compileSelectedAuthorizedRelation(
                 "SELECT " + quoted(cell.column()) + " FROM " + quoted(source.catalog()) + "."
@@ -473,13 +476,17 @@ final class QueryPipelineExecutor {
                 .or(selected.handle()::tableIdentity).orElseThrow();
         var pin = org.pangrova.connector.api.index.SnapshotPinOwner.forOriginalRetainedMedia(session.queryId());
         var port = nativeReadReceipts.forCatalog(catalog.getDescriptor()).orElseThrow();
-        var pins = metadata.getRetainedSnapshotPinProvider(connector).orElseThrow();
-        pins.pinRetainedSnapshot(source.catalog(), source.schema(), source.table(),
-                Long.toString(snapshot.version()), pin, identity);
-        // An uncertain producer/read outcome retains this existing source hold.
-        // Only the original successful publication transaction may release it.
-        var input = port.originalRetainedMedia(connector,
-                new org.pangrova.connector.api.metadata.SourceTableKey(session.tenantId(), table), pin, snapshot, cell);
+        var key = new org.pangrova.connector.api.metadata.SourceTableKey(session.tenantId(), table);
+        org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput input;
+        if (oss) {
+            input = port.originalPinnedOssRetainedMedia(connector, key, pin, snapshot, cell, identity);
+        } else {
+            var pins = metadata.getRetainedSnapshotPinProvider(connector).orElseThrow();
+            pins.pinRetainedSnapshot(source.catalog(), source.schema(), source.table(),
+                    Long.toString(snapshot.version()), pin, identity);
+            // An uncertain producer/read outcome retains this existing source hold.
+            input = port.originalRetainedMedia(connector, key, pin, snapshot, cell);
+        }
         var permission = new org.pangrova.security.api.authorization.DeferredAuthorizationScope.TablePermission(
                 source, java.util.Set.of(cell.column()), org.pangrova.security.api.enums.Privilege.SELECT,
                 org.pangrova.security.api.enums.AuthorizedReadMode.RAW_READ,

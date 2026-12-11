@@ -738,6 +738,15 @@ public final class CoordinatorBootstrap {
         return nativeDatasetControl.forCatalog(catalog).orElseThrow();
     }
 
+    /** Called only by the existing independent release owner after its actual Worker registration. */
+    void installOriginalOssBlobReadRelease(
+            org.pangrova.coordinator.metadata.WorkerNativeDatasetControl.OriginalOssBlobReader qualification) {
+        if (!lifecycle.isRunning() || nativeDatasetControl == null) {
+            throw new IllegalStateException("Original OSS read qualification requires running Native control");
+        }
+        nativeDatasetControl.installOriginalOssBlobRead(qualification);
+    }
+
     org.pangrova.coordinator.query.task.write.OrdinaryFileCustodyExchange ordinaryFileExchange() {
         if (nativeDatasetControl == null || query == null || query.taskTracker() == null
                 || query.writeCommitTracker() == null) {

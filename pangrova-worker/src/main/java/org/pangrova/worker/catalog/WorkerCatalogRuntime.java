@@ -715,8 +715,7 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
         if (!stage.getDatasetUri().startsWith("oss://") || !stage.hasCatalog() || !stage.hasSecurity()
                 || stage.getSecurity().getTenantId().isBlank() || stage.getSecurity().getPrincipal().isBlank()
                 || stage.getExactRevisionScopeSha256().size() != 32
-                || role == org.pangrova.protocol.v2.QualifiedLanceOssBlobWrite.OwnerRole.ORIGINAL_INPUT
-                || stage.getInput().getAllocation().hasRetainedMedia()) {
+                || role == org.pangrova.protocol.v2.QualifiedLanceOssBlobWrite.OwnerRole.ORIGINAL_INPUT) {
             throw new IllegalArgumentException("Original OSS Blob stage requires its private original owner");
         }
         if (stage.getInput().hasAppendBase()) {
@@ -726,6 +725,12 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
             if (!parent.snapshot().tenant().equals(stage.getSecurity().getTenantId())) {
                 throw new IllegalArgumentException("Original OSS Blob stage differs from its accepted parent");
             }
+            if (stage.getInput().getAllocation().hasRetainedMedia()) {
+                org.pangrova.protocol.catalog.NativeLanceBlobCodec.requireOriginalStageInput(stage.getInput(),
+                        stage.getCatalog(), stage.getExecutionId(), parent);
+            }
+        } else if (stage.getInput().getAllocation().hasRetainedMedia()) {
+            throw new IllegalArgumentException("Original retained OSS media requires its exact APPEND parent");
         }
         var lease = catalogs.acquirePrivateDeclaration(stage.getCatalog(), stage.getSecurity().getTenantId());
         try {

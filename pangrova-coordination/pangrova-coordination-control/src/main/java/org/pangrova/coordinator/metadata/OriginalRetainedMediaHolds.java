@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.metadata;
 
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.query.ConnectorQueryAuthority;
@@ -14,29 +15,32 @@ import java.util.concurrent.ConcurrentHashMap;
 final class OriginalRetainedMediaHolds {
     private final ConcurrentHashMap<String, Held> holds = new ConcurrentHashMap<>();
 
-    Attempt begin(ConnectorQueryAuthority authority, SourceTableKey key, SourceRetentionIdentity identity) {
+    Attempt begin(ConnectorQueryAuthority authority, SourceTableKey key, SourceCatalogDeployment deployment,
+            SourceRetentionIdentity identity, SourceExactClosureAuthority catalog) {
         Objects.requireNonNull(authority);
-        var next = new Held(authority, key, identity);
+        var next = new Held(authority, key, deployment, identity, catalog);
         var existing = holds.putIfAbsent(authority.queryId(), next);
         var held = existing == null ? next : existing;
-        if (held.owner != authority || !held.key.equals(key) || !held.identity.equals(identity)) {
+        if (held.owner != authority || !held.key.equals(key) || !held.deployment.equals(deployment)
+                || !held.identity.equals(identity)) {
             throw new IllegalStateException("Original media hold differs from its actual query owner");
         }
         return held.begin();
     }
 
-    void cleanup(ConnectorQueryAuthority authority, SourceExactClosureAuthority catalog) {
+    void cleanup(ConnectorQueryAuthority authority, SourceCatalogDeployment deployment) {
         var held = holds.get(authority.queryId());
         if (held == null) return;
         if (held.owner != authority || !authority.isClosed()) {
             throw new IllegalStateException("Original media cleanup requires its closed query owner");
         }
+        if (!held.deployment.equals(deployment)) return;
         authority.requireDrained();
-        if (held.joined() && catalog != null) {
+        if (held.joined()) {
             try {
                 // False is a valid retained outcome: no release when a durable
                 // write exists or a terminal/no-issuance proof is absent.
-                catalog.releaseOriginalMediaBeforeWrite(held.key, held.identity, authority.queryId());
+                held.catalog.releaseOriginalMediaBeforeWrite(held.key, held.identity, authority.queryId());
             } catch (ExecutionOwnerLostException lost) {
                 // The old process has no release authority. The original hold remains.
             }
@@ -47,15 +51,20 @@ final class OriginalRetainedMediaHolds {
     private static final class Held {
         private final ConnectorQueryAuthority owner;
         private final SourceTableKey key;
+        private final SourceCatalogDeployment deployment;
         private final SourceRetentionIdentity identity;
+        private final SourceExactClosureAuthority catalog;
         private int active;
         private boolean completed;
         private boolean uncertain;
 
-        private Held(ConnectorQueryAuthority owner, SourceTableKey key, SourceRetentionIdentity identity) {
+        private Held(ConnectorQueryAuthority owner, SourceTableKey key, SourceCatalogDeployment deployment,
+                SourceRetentionIdentity identity, SourceExactClosureAuthority catalog) {
             this.owner = owner;
             this.key = Objects.requireNonNull(key);
+            this.deployment = Objects.requireNonNull(deployment);
             this.identity = Objects.requireNonNull(identity);
+            this.catalog = Objects.requireNonNull(catalog);
         }
 
         synchronized Attempt begin() {

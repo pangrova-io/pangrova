@@ -155,8 +155,7 @@ public final class OriginalArrowInputTaskPlan {
         if (oss) {
             // The actual attempt-local input writer cannot obtain any retained-source read grant.
             // APPEND's accepted parent is separately bound by the original connector and publication owner.
-            if (lance.getOriginalInputAllocation().hasRetainedMedia()
-                    || (lance.hasBaseSnapshot() && lance.getBaseSnapshot().getExactRevisionScopeSha256().size() != 32)
+            if ((lance.hasBaseSnapshot() && lance.getBaseSnapshot().getExactRevisionScopeSha256().size() != 32)
                     || !ArtifactStorageAuthorityContract.isOssCandidate(authority)) {
                 throw new IllegalArgumentException("Original OSS Blob input requires its private exact allocation");
             }

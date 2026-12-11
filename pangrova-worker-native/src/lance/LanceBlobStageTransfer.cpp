@@ -199,12 +199,19 @@ LanceBlobStageTransfer::LanceBlobStageTransfer(ArrowArrayStream& input, const La
     throw std::runtime_error("Managed Blob stage requires the matching Lance C ABI");
   }
   if (!joinedParent.empty()) {
-    if (parentStorage || parentProof.empty() || !retainedMediaProof.empty() || deadlineEpochMs == 0) {
+    if (parentStorage || parentProof.empty() || deadlineEpochMs == 0) {
       throw std::invalid_argument("Original OSS Blob APPEND requires only its exact joined parent");
     }
-    stage_.reset(lance_ffi_blob_stage_append_from_joined(&input, &options,
-        reinterpret_cast<const uint8_t*>(parentProof.data()), parentProof.size(),
-        joinedParent.data(), joinedParent.size(), deadlineEpochMs, &info_));
+    if (retainedMediaProof.empty()) {
+      stage_.reset(lance_ffi_blob_stage_append_from_joined(&input, &options,
+          reinterpret_cast<const uint8_t*>(parentProof.data()), parentProof.size(),
+          joinedParent.data(), joinedParent.size(), deadlineEpochMs, &info_));
+    } else {
+      stage_.reset(lance_ffi_blob_stage_append_retained_from_joined(&input, &options,
+          reinterpret_cast<const uint8_t*>(parentProof.data()), parentProof.size(),
+          reinterpret_cast<const uint8_t*>(retainedMediaProof.data()), retainedMediaProof.size(),
+          joinedParent.data(), joinedParent.size(), deadlineEpochMs, &info_));
+    }
   } else if (parentProof.empty()) {
     if (!retainedMediaProof.empty()) throw std::invalid_argument("Retained media requires its original parent");
     stage_.reset(lance_ffi_blob_stage_create(&input, &options, &info_));
@@ -402,9 +409,6 @@ std::unique_ptr<LanceBlobStageTransfer> LanceBlobStageTransfer::fromElectedArrow
   // read. Resolve credentials only from the actual local catalog deployment.
   const auto& local = resource::requireWorkerLocalStorage(workerStorage, catalog, tenant, "");
   const bool oss = datasetUri.starts_with("oss://");
-  if (oss && request.allocation().has_retained_media()) {
-    throw std::invalid_argument("Original OSS Blob APPEND does not borrow a media read grant");
-  }
   for (const auto& winner : request.winners()) {
     const auto& authority = winner.issued_task().storage_authority();
     if (resource::isQualifiedOssArtifact(authority) != oss) {
@@ -477,7 +481,8 @@ std::unique_ptr<LanceBlobStageTransfer> LanceBlobStageTransfer::fromElectedArrow
       withQualifiedOssBlobAppendParent(parent, catalog, tenant, datasetUri, ownerSha256, deadlineEpochMs,
           storage, [&](std::span<LanceCJoinedReadOwner> joined) {
             stage = std::make_unique<LanceBlobStageTransfer>(stream, options, nullptr, bytes,
-                deadlineEpochMs, std::string_view{}, joined);
+                deadlineEpochMs, request.allocation().has_retained_media()
+                    ? request.allocation().retained_media().SerializeAsString() : std::string{}, joined);
           });
     } else {
       LanceStorageContext retainedStorage(storage);

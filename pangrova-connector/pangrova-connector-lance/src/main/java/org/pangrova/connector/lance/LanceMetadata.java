@@ -270,6 +270,18 @@ public final class LanceMetadata implements ConnectorMetadata,
         return LanceReadSelection.capture(snapshots.selectData(session, requireTable(session, table)));
     }
 
+    @Override public Optional<OriginalRetainedMediaSelection> originalRetainedMediaSelection(
+            ConnectorSession session, ConnectorTableHandle handle) {
+        var table = requireTable(session, handle);
+        if (!table.datasetUri().startsWith("oss://") || table.version() <= 0) return Optional.empty();
+        var scope = LanceOriginalInputDefinitions.scope(session, table.catalog(), table.tenantId(), table.table())
+                .orElseThrow();
+        var original = store.get().originalOssBlobAppendDefinition(scope, table);
+        var selected = LanceReadSelection.capture(new LanceSnapshotResolver.Selection(
+                original.table(), Optional.of(original.reference())));
+        return Optional.of(new OriginalRetainedMediaSelection(selected, original.reference()));
+    }
+
     @Override public void validateReadBinding(ConnectorSession session, ConnectorReadSelection binding) {
         LanceReadSelection.requireSame(snapshots.selectData(session, requireTable(session, binding.handle())), binding);
     }

@@ -31,6 +31,19 @@ public interface LanceBlobStageAuthority {
     }
 
     /** Original same-source private APPEND metadata, only its exact current accepted Blob parent. */
+    /** Reopen and pin only the current original accepted OSS Blob APPEND parent. */
+    default org.pangrova.connector.api.metadata.SourceSnapshot pinOriginalOssBlobMedia(
+            org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope,
+            org.pangrova.connector.api.metadata.SourceRetentionIdentity identity) {
+        throw new UnsupportedOperationException("No original OSS Blob held-source owner");
+    }
+
+    default org.pangrova.connector.api.metadata.SourceSnapshot validateOriginalOssBlobMedia(
+            org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope,
+            org.pangrova.connector.api.metadata.SourceRetentionIdentity identity) {
+        throw new UnsupportedOperationException("No original OSS Blob held-source owner");
+    }
+
     default Optional<org.pangrova.connector.api.metadata.SourceSnapshot> loadOriginalOssBlobAppendDefinition(
             org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope) {
         return Optional.empty();

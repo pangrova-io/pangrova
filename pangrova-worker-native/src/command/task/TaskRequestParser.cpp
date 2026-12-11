@@ -2094,7 +2094,10 @@ executor::WriteConfigInfo parseWriteOptions(
     const bool originalAppend = lance.operation() == proto::LANCE_WRITE_OPERATION_APPEND &&
         lance.has_base_snapshot() && lance.expected_read_version() > 0;
     const bool oss = lance.dataset_uri().starts_with("oss://");
-    if ((!originalCreate && !originalAppend) || (oss && input.has_retained_media()) ||
+    if ((!originalCreate && !originalAppend) || (input.has_retained_media() && !originalAppend) ||
+        (oss && input.has_retained_media() && (input.maximum_rows() != 1 ||
+            input.retained_media().selection().accepted_snapshot().SerializeAsString() !=
+                lance.base_snapshot().SerializeAsString())) ||
         (oss && originalAppend && (lance.base_snapshot().exact_revision_scope_sha256().size() != 32 ||
             lance.base_snapshot().dataset_uri() != lance.dataset_uri() ||
             lance.base_snapshot().version() != lance.expected_read_version() ||

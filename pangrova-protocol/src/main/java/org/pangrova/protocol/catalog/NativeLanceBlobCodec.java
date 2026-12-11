@@ -119,7 +119,8 @@ public final class NativeLanceBlobCodec {
                 || !parent.equals(input.getSelection().getAcceptedSnapshot())) {
             throw new IllegalArgumentException("Retained Blob requires an original singleton APPEND allocation");
         }
-        var snapshot = requireSelection(input.getSelection(), catalog);
+        // Only an already issued exact same-parent original APPEND may use the private OSS selection.
+        var snapshot = requireSelection(input.getSelection(), catalog, parent.getDatasetUri().startsWith("oss://"));
         requirePlan(input.getSelection(), input.getOriginalPlan());
         var descriptor = input.getOriginalPlan().getBlobDescriptor();
         if (input.getOriginalPlan().getIsNull()
@@ -146,7 +147,7 @@ public final class NativeLanceBlobCodec {
     }
 
     /** Reopen the same selected evidence from a canonical, already-issued stage request. */
-    static void requireOriginalStageInput(org.pangrova.protocol.v2.LanceBlobStageInputRequest original,
+    public static void requireOriginalStageInput(org.pangrova.protocol.v2.LanceBlobStageInputRequest original,
             CatalogExecutionBinding catalog, String executionId, LanceBlobAppendParent parent) {
         var allocation = original.getAllocation();
         var input = allocation.getRetainedMedia();

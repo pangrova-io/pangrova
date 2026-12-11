@@ -245,8 +245,12 @@ public final class WorkerHttpBootstrap {
                 }
             }
             // A Worker cannot authorize a release: original Coordinator proof is required for every READ.
+            var ossBlobRead = refs.originalOssBlobReadQualification().map(qualification ->
+                    new org.pangrova.worker.dataset.NativeOssBlobReadControl(config.workerId(), refs.taskManager(),
+                            qualification, org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec.decode(
+                                    refs.nativeCapabilityInventory()))).orElse(null);
             return new NativeDatasetControlService(refs.taskManager(), catalogs, memory, ordinary, null, null,
-                    realtime, null, null, null, history);
+                    realtime, null, null, ossBlobRead, history);
         } catch (RuntimeException | Error failure) {
             closeAfterFailure(failure, history, realtime, ordinary);
             throw failure;

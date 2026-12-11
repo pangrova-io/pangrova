@@ -677,19 +677,42 @@ proto::DatasetScanPartitionsResult LanceDatasetPublication::scanPartitions(
         "Retained partition listing differs from its original manifest identity");
   }
   ensureRuntime();
-  LanceStorageContext storage(storageBinding);
   const auto bytes = canonical(request);
-  LanceCBuffer page{};
-  const auto rc = lance_ffi_scan_partitions(storage.get(), reinterpret_cast<const uint8_t*>(bytes.data()),
-                                          bytes.size(), &page);
-  if (rc != 0) {
-    const char* error = lance_ffi_last_error();
-    throw std::runtime_error(std::string("Dataset partition enumeration failed: ") +
-                             (error ? error : "no FFI diagnostic"));
-  }
   proto::DatasetScanPartitionsResult result;
-  const bool parsed = page.len <= kMaxMetadataBytes && result.ParseFromArray(page.data, page.len);
-  lance_ffi_buffer_free(page);
+  bool parsed = false;
+  if (request.has_original_oss_blob_owner()) {
+    const auto& owner = request.original_oss_blob_owner();
+    require(retained && accepted.dataset_uri().starts_with("oss://") && request.page_size() == 1
+        && text(owner.execution_id()) && owner.has_execution_owner() && owner.execution_owner().fencing_token() > 0
+        && owner.control_epoch() > 0 && owner.has_target() && text(owner.target().worker_id())
+        && owner.target().has_worker() && text(owner.target().worker().admission_domain_id())
+        && text(owner.target().worker().incarnation_id()),
+        "Original OSS held-media scan requires its registered read owner");
+    const std::vector<const proto::LanceReadObjectReceipt*> members{&request.retained_manifest()};
+    uint64_t consumed = 0;
+    const auto response = runQualifiedOssBlobRead(accepted, members, request.security(),
+        request.deadline_epoch_ms(), request.metadata_budget_bytes(), bytes, sha256(bytes), storageBinding,
+        [](const uint8_t* input, size_t len, LanceCJoinedReadOwner* owners, size_t count, LanceCBuffer* output) {
+          if (count != 1) return int32_t{-1};
+          return lance_ffi_scan_oss_blob_manifest_from_joined(input, len, owners, output);
+        }, &consumed);
+    parsed = result.ParseFromString(response) && !result.has_retained_metadata_read_bytes();
+    if (parsed) result.set_retained_metadata_read_bytes(consumed);
+  } else {
+    require(!accepted.dataset_uri().starts_with("oss://") || !retained,
+        "Original retained OSS discovery requires its independent read owner");
+    LanceStorageContext storage(storageBinding);
+    LanceCBuffer page{};
+    const auto rc = lance_ffi_scan_partitions(storage.get(), reinterpret_cast<const uint8_t*>(bytes.data()),
+                                            bytes.size(), &page);
+    if (rc != 0) {
+      const char* error = lance_ffi_last_error();
+      throw std::runtime_error(std::string("Dataset partition enumeration failed: ") +
+                               (error ? error : "no FFI diagnostic"));
+    }
+    parsed = page.len <= kMaxMetadataBytes && result.ParseFromArray(page.data, page.len);
+    lance_ffi_buffer_free(page);
+  }
   if (!parsed || result.partitions_size() > static_cast<int>(request.page_size()) ||
       result.version() != request.version() || !checksum(result.manifest_sha256()) ||
       canonical(result.accepted_snapshot()) != canonical(request.accepted_snapshot()) ||

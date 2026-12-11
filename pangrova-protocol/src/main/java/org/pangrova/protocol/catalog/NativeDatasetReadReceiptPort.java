@@ -163,6 +163,14 @@ public interface NativeDatasetReadReceiptPort {
         throw new UnsupportedOperationException("Connector has no qualified retained media input");
     }
 
+    /** Private current original source, with the independent actual retained read owner. */
+    @org.pangrova.common.api.annotation.Internal
+    default OriginalArrowRetainedMediaInput originalPinnedOssRetainedMedia(ConnectorSession session,
+            SourceTableKey table, SnapshotPinOwner owner, AcceptedSourceSnapshot source, RetainedMediaCell cell,
+            org.pangrova.connector.api.metadata.table.TableIdentity identity) {
+        throw new UnsupportedOperationException("Connector has no qualified original OSS held media owner");
+    }
+
     /** The existing authenticated metadata control plans exact SDK requirements, then the same
      * original catalog authority hydrates those selected members. Not a public scan admission. */
     ScanPartitionDetail planPartitionReadReceipts(ConnectorSession session,

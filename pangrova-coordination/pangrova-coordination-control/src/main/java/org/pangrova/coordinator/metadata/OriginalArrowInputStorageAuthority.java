@@ -55,8 +55,12 @@ public final class OriginalArrowInputStorageAuthority {
                     && output.getExpectedReadVersion() == 0 && !output.hasBaseSnapshot();
             boolean append = output.getOperation() == LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND
                     && output.getExpectedReadVersion() > 0 && output.hasBaseSnapshot();
-            if ((!create && !append) || output.getOriginalInputAllocation().hasRetainedMedia()) {
+            if (!create && !append) {
                 throw new IllegalArgumentException("Original OSS Blob input requires its private exact allocation");
+            }
+            if (output.getOriginalInputAllocation().hasRetainedMedia()) {
+                org.pangrova.protocol.catalog.NativeLanceBlobCodec.requireOriginalInput(
+                        output.getOriginalInputAllocation().getRetainedMedia(), output);
             }
         }
         if (oss) CatalogStorageRoutingContract.requireOssRouting(properties);

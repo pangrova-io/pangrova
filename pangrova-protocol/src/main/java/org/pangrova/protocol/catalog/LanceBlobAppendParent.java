@@ -124,8 +124,10 @@ public final class LanceBlobAppendParent {
                     || !lance.hasOriginalInputAllocation()
                     || lance.hasOriginalInputTask() || lance.hasOrdinaryFile()
                     || lance.getOperation() != LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND
-                    || lance.getExpectedReadVersion() <= 0 || !lance.hasBaseSnapshot()
-                    || lance.getOriginalInputAllocation().hasRetainedMedia()) return false;
+                    || lance.getExpectedReadVersion() <= 0 || !lance.hasBaseSnapshot()) return false;
+            if (lance.getOriginalInputAllocation().hasRetainedMedia()) {
+                NativeLanceBlobCodec.requireOriginalInput(lance.getOriginalInputAllocation().getRetainedMedia(), lance);
+            }
             var accepted = SourceSnapshotCodec.decode(lance.getBaseSnapshot(), lance.getCatalog());
             return accepted.datasetUri().equals(lance.getDatasetUri())
                     && accepted.version() == lance.getExpectedReadVersion()

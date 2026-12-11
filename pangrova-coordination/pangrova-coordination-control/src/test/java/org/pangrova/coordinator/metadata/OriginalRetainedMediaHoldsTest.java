@@ -21,14 +21,6 @@ class OriginalRetainedMediaHoldsTest {
         var owner = new Owner();
         var key = new SourceTableKey("tenant", new SchemaTableName("schema", "media"));
         var identity = new SourceRetentionIdentity(2, "1a".repeat(32), "2b".repeat(32), "3c".repeat(32));
-        // Normal repeated same-owner exact range reads all joined before terminal.
-        try (var first = holds.begin(owner, key, identity)) {
-            first.joined();
-        }
-        try (var second = holds.begin(owner, key, identity)) {
-            second.joined();
-        }
-        owner.closed = true;
         var calls = new AtomicInteger();
         var catalog = (SourceExactClosureAuthority) Proxy.newProxyInstance(
                 SourceExactClosureAuthority.class.getClassLoader(),
@@ -39,8 +31,18 @@ class OriginalRetainedMediaHoldsTest {
                     calls.incrementAndGet();
                     return true;
                 });
-        holds.cleanup(owner, catalog);
-        holds.cleanup(owner, catalog);
+        var deployment = new org.pangrova.connector.api.metadata.SourceCatalogDeployment("catalog", "incarnation", 1);
+        try (var first = holds.begin(owner, key, deployment, identity, catalog)) {
+            first.joined();
+        }
+        try (var second = holds.begin(owner, key, deployment, identity, catalog)) {
+            second.joined();
+        }
+        owner.closed = true;
+        holds.cleanup(owner, new org.pangrova.connector.api.metadata.SourceCatalogDeployment("other", "incarnation", 1));
+        assertThat(calls.get()).isZero();
+        holds.cleanup(owner, deployment);
+        holds.cleanup(owner, deployment);
         assertThat(calls.get()).isOne();
     }
 
@@ -50,14 +52,6 @@ class OriginalRetainedMediaHoldsTest {
         var owner = new Owner();
         var key = new SourceTableKey("tenant", new SchemaTableName("schema", "media"));
         var identity = new SourceRetentionIdentity(2, "1a".repeat(32), "2b".repeat(32), "3c".repeat(32));
-        // An ordinary lost RPC completion does not provide Native drain proof.
-        try (var unknown = holds.begin(owner, key, identity)) {
-            assertThat(unknown).isNotNull();
-        }
-        try (var retried = holds.begin(owner, key, identity)) {
-            retried.joined();
-        }
-        owner.closed = true;
         var calls = new AtomicInteger();
         var catalog = (SourceExactClosureAuthority) Proxy.newProxyInstance(
                 SourceExactClosureAuthority.class.getClassLoader(),
@@ -65,7 +59,15 @@ class OriginalRetainedMediaHoldsTest {
                     calls.incrementAndGet();
                     return true;
                 });
-        holds.cleanup(owner, catalog);
+        var deployment = new org.pangrova.connector.api.metadata.SourceCatalogDeployment("catalog", "incarnation", 1);
+        try (var unknown = holds.begin(owner, key, deployment, identity, catalog)) {
+            assertThat(unknown).isNotNull();
+        }
+        try (var retried = holds.begin(owner, key, deployment, identity, catalog)) {
+            retried.joined();
+        }
+        owner.closed = true;
+        holds.cleanup(owner, deployment);
         assertThat(owner.drained).isTrue();
         assertThat(calls.get()).isZero();
     }
