@@ -246,6 +246,7 @@ message LanceScalarIndexReadPlanResult {
   repeated string physical_projection = 5;
   repeated LancePartitionObjectRequirement objects = 6;
   bool sdk_joined = 7;
+  string field_name = 8;
 }
 
 message LancePartitionObjectRequirement {

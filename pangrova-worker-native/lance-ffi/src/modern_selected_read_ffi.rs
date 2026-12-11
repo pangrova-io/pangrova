@@ -412,7 +412,8 @@ pub(crate) unsafe extern "C" fn lance_ffi_selected_scalar_open(
             session.require_scalar_projection(&columns).map_err(|error| error.to_string())?;
             let plan = session.plan_indexed_i64(selection.manifest.sha256, selection.field)
                 .await.map_err(|error| error.to_string())?;
-            if plan.rows != request.physical_rows || plan.segment_uuid.as_bytes().as_slice() != request.segment_uuid.as_slice()
+            if plan.rows != request.physical_rows || plan.field_name != request.field_name
+                || plan.segment_uuid.as_bytes().as_slice() != request.segment_uuid.as_slice()
                 || plan.objects.len() != selection.objects.len()
                 || plan.objects.iter().zip(&selection.objects).any(|(need, original)| need.base.is_some()
                     || need.path != original.path || need.expected_bytes.is_some_and(|size| size != original.bytes))
@@ -483,7 +484,8 @@ pub(crate) unsafe extern "C" fn lance_ffi_plan_scalar_index_read(
             }
             Ok::<_, String>(LanceScalarIndexReadPlanResult { accepted_snapshot: Some(selection.accepted),
                 field_id: Some(selection.field), segment_uuid: plan.segment_uuid.as_bytes().to_vec(),
-                physical_rows: plan.rows, physical_projection: selection.projection, objects, sdk_joined: false })
+                physical_rows: plan.rows, physical_projection: selection.projection, objects, sdk_joined: false,
+                field_name: plan.field_name })
         });
         let joined = task.runtime.block_on(task.task.close()).map_err(|error| error.to_string());
         joined?;

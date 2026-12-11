@@ -413,7 +413,8 @@ fn actual_host_scalar_index_c_abi_projects_original_stable_rows() {
     let task = lance_ffi_selected_read_task_open(now + 60_000, 4096, METADATA_BUDGET, MAX_DECODED_BYTES as u64);
     assert!(!task.is_null());
     let request = LanceScalarIndexReadSelection { accepted_snapshot: Some(accepted), field_id: Some(field), segment_uuid,
-        equals_i64: Some(42), physical_rows: planned.physical_rows, exact_read_receipts: Some(receipts) }.encode_to_vec();
+        equals_i64: Some(42), physical_rows: planned.physical_rows, exact_read_receipts: Some(receipts),
+        field_name: planned.field_name }.encode_to_vec();
     let mut owners = callbacks(&data, &closed);
     let cursor = unsafe { lance_ffi_selected_scalar_open(task, request.as_ptr(), request.len(), owners.as_mut_ptr(), owners.len()) };
     assert!(!cursor.is_null());

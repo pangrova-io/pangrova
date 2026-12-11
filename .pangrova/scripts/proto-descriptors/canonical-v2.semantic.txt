@@ -2342,6 +2342,7 @@ file {
     field { name: "equals_i64" number: 4 label: LABEL_OPTIONAL type: TYPE_SINT64 oneof_index: 1 json_name: "equalsI64" proto3_optional: true }
     field { name: "physical_rows" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "physicalRows" }
     field { name: "exact_read_receipts" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LancePartitionReadReceipts" json_name: "exactReadReceipts" }
+    field { name: "field_name" number: 7 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "fieldName" }
     oneof_decl { name: "_field_id" }
     oneof_decl { name: "_equals_i64" }
   }
@@ -2952,435 +2953,6 @@ file {
   syntax: "proto3"
 }
 file {
-  name: "pangrova/protocol/v2/model.proto"
-  package: "pangrova.protocol.v2"
-  dependency: "pangrova/protocol/v2/capability.proto"
-  dependency: "pangrova/protocol/v2/common.proto"
-  message_type {
-    name: "ModelRef"
-    field { name: "model_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "modelId" }
-    field { name: "version" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "version" }
-    field { name: "signature_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "signatureSha256" }
-    field { name: "service_id" number: 4 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "serviceId" }
-  }
-  message_type {
-    name: "InvocationItem"
-    field { name: "item_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "itemId" }
-    field { name: "arguments" number: 2 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.NamedValue" json_name: "arguments" }
-  }
-  message_type {
-    name: "AiInvocationRequest"
-    field { name: "invocation_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "invocationId" }
-    field { name: "capability" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CapabilityRef" json_name: "capability" }
-    field { name: "model" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ModelRef" json_name: "model" }
-    field { name: "items" number: 4 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.InvocationItem" json_name: "items" }
-    field { name: "options" number: 5 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.NamedValue" json_name: "options" }
-    field { name: "failure_policy" number: 6 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.BatchFailurePolicy" json_name: "failurePolicy" }
-    field { name: "deadline_epoch_ms" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "deadlineEpochMs" }
-    field { name: "idempotency_key" number: 8 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "idempotencyKey" }
-    field { name: "trace_context" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.TraceContext" json_name: "traceContext" }
-    field { name: "budget_reservation_id" number: 10 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "budgetReservationId" }
-  }
-  message_type {
-    name: "InvocationItemResult"
-    field { name: "item_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "itemId" }
-    field { name: "outputs" number: 2 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.NamedValue" json_name: "outputs" }
-    field { name: "error" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExecutionError" json_name: "error" }
-  }
-  message_type {
-    name: "AiInvocationResult"
-    field { name: "invocation_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "invocationId" }
-    field { name: "resolved_model" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ModelRef" json_name: "resolvedModel" }
-    field { name: "items" number: 3 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.InvocationItemResult" json_name: "items" }
-    field { name: "error" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExecutionError" json_name: "error" }
-    reserved_range { start: 4 end: 5 }
-    reserved_name: "usage"
-  }
-  enum_type {
-    name: "BatchFailurePolicy"
-    value { name: "BATCH_FAILURE_POLICY_UNSPECIFIED" number: 0 }
-    value { name: "BATCH_FAILURE_POLICY_ATOMIC" number: 1 }
-    value { name: "BATCH_FAILURE_POLICY_ITEMIZED" number: 2 }
-  }
-  options { java_package: "org.pangrova.protocol.v2" java_multiple_files: true }
-  syntax: "proto3"
-}
-file {
-  name: "pangrova/protocol/v2/plan_extension.proto"
-  package: "pangrova.protocol.v2"
-  dependency: "pangrova/protocol/v2/capability.proto"
-  dependency: "pangrova/protocol/v2/common.proto"
-  dependency: "pangrova/protocol/v2/execution_binding.proto"
-  dependency: "pangrova/protocol/v2/model.proto"
-  dependency: "substrait/algebra.proto"
-  dependency: "substrait/type.proto"
-  message_type {
-    name: "NamedExpressionArgument"
-    field { name: "name" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "name" }
-    field { name: "expression" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".substrait.Expression" json_name: "expression" }
-  }
-  message_type {
-    name: "CapabilityInvocation"
-    field { name: "capability" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CapabilityRef" json_name: "capability" }
-    field { name: "arguments" number: 2 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.NamedExpressionArgument" json_name: "arguments" }
-    field { name: "options" number: 3 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.NamedValue" json_name: "options" }
-  }
-  message_type {
-    name: "CandidateContract"
-    field { name: "schema_version" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "schemaVersion" }
-    field { name: "schema" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".substrait.NamedStruct" json_name: "schema" }
-    field { name: "score_direction" number: 3 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.ScoreDirection" json_name: "scoreDirection" }
-    field { name: "stable_key_fields" number: 4 label: LABEL_REPEATED type: TYPE_STRING json_name: "stableKeyFields" }
-    field { name: "identity_kind" number: 5 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.CandidateIdentityKind" json_name: "identityKind" }
-  }
-  message_type {
-    name: "RetrievalSourceDetail"
-    field { name: "plan_node_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "planNodeId" }
-    field { name: "source_id" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "sourceId" }
-    field { name: "invocation" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CapabilityInvocation" json_name: "invocation" }
-    field { name: "candidate_limit" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "candidateLimit" }
-    field { name: "exact_rescore_limit" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "exactRescoreLimit" }
-    field { name: "output_contract" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CandidateContract" json_name: "outputContract" }
-    field { name: "output_limit" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "outputLimit" }
-  }
-  message_type {
-    name: "RetrievalInputContract"
-    field { name: "source_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "sourceId" }
-    field { name: "contract" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CandidateContract" json_name: "contract" }
-  }
-  message_type {
-    name: "RetrievalMergeDetail"
-    field { name: "plan_node_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "planNodeId" }
-    field { name: "invocation" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CapabilityInvocation" json_name: "invocation" }
-    field { name: "inputs" number: 3 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.RetrievalInputContract" json_name: "inputs" }
-    field { name: "output_limit" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "outputLimit" }
-    field { name: "max_fan_in" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "maxFanIn" }
-    field { name: "output_contract" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CandidateContract" json_name: "outputContract" }
-  }
-  message_type {
-    name: "RerankDetail"
-    field { name: "plan_node_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "planNodeId" }
-    field { name: "invocation" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CapabilityInvocation" json_name: "invocation" }
-    field { name: "input_limit" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "inputLimit" }
-    field { name: "output_limit" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "outputLimit" }
-    field { name: "output_contract" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CandidateContract" json_name: "outputContract" }
-    field { name: "model" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ModelRef" json_name: "model" }
-  }
-  message_type {
-    name: "CandidateFillDetail"
-    field { name: "plan_node_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "planNodeId" }
-    field { name: "invocation" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CapabilityInvocation" json_name: "invocation" }
-    field { name: "requested_columns" number: 3 label: LABEL_REPEATED type: TYPE_STRING json_name: "requestedColumns" }
-    field { name: "output_schema" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".substrait.NamedStruct" json_name: "outputSchema" }
-  }
-  message_type {
-    name: "AiInvokeDetail"
-    field { name: "plan_node_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "planNodeId" }
-    field { name: "invocation" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CapabilityInvocation" json_name: "invocation" }
-    field { name: "output_schema" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".substrait.NamedStruct" json_name: "outputSchema" }
-    field { name: "max_batch_items" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "maxBatchItems" }
-    field { name: "max_batch_bytes" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "maxBatchBytes" }
-  }
-  message_type {
-    name: "TableFunctionDetail"
-    field { name: "plan_node_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "planNodeId" }
-    field { name: "invocation" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CapabilityInvocation" json_name: "invocation" }
-    field { name: "output_schema" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".substrait.NamedStruct" json_name: "outputSchema" }
-  }
-  message_type {
-    name: "ArtifactBuildDetail"
-    field { name: "plan_node_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "planNodeId" }
-    field { name: "invocation" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CapabilityInvocation" json_name: "invocation" }
-    field { name: "input_fields" number: 3 label: LABEL_REPEATED type: TYPE_STRING json_name: "inputFields" }
-    field { name: "report_schema_version" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "reportSchemaVersion" }
-  }
-  message_type {
-    name: "ExchangeInputDetail"
-    field { name: "plan_node_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "planNodeId" }
-    field { name: "exchange_id" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "exchangeId" }
-    field { name: "upstream_stage_id" number: 3 label: LABEL_OPTIONAL type: TYPE_INT32 json_name: "upstreamStageId" }
-    field { name: "downstream_stage_id" number: 4 label: LABEL_OPTIONAL type: TYPE_INT32 json_name: "downstreamStageId" }
-    field { name: "distribution" number: 5 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.ExchangeDistribution" json_name: "distribution" }
-    field { name: "partition_count" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "partitionCount" }
-    field { name: "output_schema" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".substrait.NamedStruct" json_name: "outputSchema" }
-    field { name: "batch_serde" number: 8 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.BatchSerde" json_name: "batchSerde" }
-    field { name: "require_complete" number: 9 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "requireComplete" }
-  }
-  message_type {
-    name: "EnforceSingleRowDetail"
-    field { name: "input_ordinal" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "inputOrdinal" }
-  }
-  message_type {
-    name: "AggregatePhaseDetail"
-    field { name: "implementation_build_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "implementationBuildId" }
-    field { name: "measures" number: 2 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.AggregatePhaseMeasure" json_name: "measures" }
-  }
-  message_type {
-    name: "AggregatePhaseMeasure"
-    field { name: "registration_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "registrationSha256" }
-    field { name: "original_raw_arguments" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".substrait.NamedStruct" json_name: "originalRawArguments" }
-  }
-  message_type {
-    name: "TrainingReadObjectRange"
-    field { name: "object" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ArtifactObject" json_name: "object" }
-    field { name: "start_row" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "startRow" }
-    field { name: "stop_row" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "stopRow" }
-  }
-  message_type {
-    name: "TrainingReadDetail"
-    field { name: "plan_node_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "planNodeId" }
-    field { name: "read_id" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "readId" }
-    field { name: "generation" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "generation" }
-    field { name: "manifest_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "manifestSha256" }
-    field { name: "schema_sha256" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "schemaSha256" }
-    field { name: "split_row_count" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "splitRowCount" }
-    field { name: "range_start" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "rangeStart" }
-    field { name: "range_stop" number: 8 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "rangeStop" }
-    field { name: "source_schema" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".substrait.NamedStruct" json_name: "sourceSchema" }
-    field { name: "output_schema" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".substrait.NamedStruct" json_name: "outputSchema" }
-    field { name: "projection" number: 11 label: LABEL_REPEATED type: TYPE_STRING json_name: "projection" }
-    field { name: "object_ranges" number: 12 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.TrainingReadObjectRange" json_name: "objectRanges" }
-    field { name: "format" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ArtifactFormatRef" json_name: "format" }
-    field { name: "storage_authority" number: 14 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ArtifactStorageAuthority" json_name: "storageAuthority" }
-  }
-  message_type {
-    name: "RelationDetailEnvelope"
-    field { name: "schema_version" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "schemaVersion" }
-    field { name: "retrieval_source" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.RetrievalSourceDetail" oneof_index: 0 json_name: "retrievalSource" }
-    field { name: "retrieval_merge" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.RetrievalMergeDetail" oneof_index: 0 json_name: "retrievalMerge" }
-    field { name: "rerank" number: 12 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.RerankDetail" oneof_index: 0 json_name: "rerank" }
-    field { name: "candidate_fill" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CandidateFillDetail" oneof_index: 0 json_name: "candidateFill" }
-    field { name: "ai_invoke" number: 14 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.AiInvokeDetail" oneof_index: 0 json_name: "aiInvoke" }
-    field { name: "exchange_input" number: 15 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExchangeInputDetail" oneof_index: 0 json_name: "exchangeInput" }
-    field { name: "table_function" number: 16 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.TableFunctionDetail" oneof_index: 0 json_name: "tableFunction" }
-    field { name: "artifact_build" number: 17 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ArtifactBuildDetail" oneof_index: 0 json_name: "artifactBuild" }
-    field { name: "enforce_single_row" number: 18 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.EnforceSingleRowDetail" oneof_index: 0 json_name: "enforceSingleRow" }
-    field { name: "training_read" number: 19 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.TrainingReadDetail" oneof_index: 0 json_name: "trainingRead" }
-    oneof_decl { name: "detail" }
-  }
-  enum_type {
-    name: "ScoreDirection"
-    value { name: "SCORE_DIRECTION_UNSPECIFIED" number: 0 }
-    value { name: "SCORE_DIRECTION_HIGHER_IS_BETTER" number: 1 }
-    value { name: "SCORE_DIRECTION_LOWER_IS_BETTER" number: 2 }
-  }
-  enum_type {
-    name: "CandidateIdentityKind"
-    value { name: "CANDIDATE_IDENTITY_KIND_UNSPECIFIED" number: 0 }
-    value { name: "CANDIDATE_IDENTITY_KIND_VALUE_FIELDS" number: 1 }
-    value { name: "CANDIDATE_IDENTITY_KIND_PHYSICAL_SOURCE_ROW" number: 2 }
-  }
-  enum_type {
-    name: "ExchangeDistribution"
-    value { name: "EXCHANGE_DISTRIBUTION_UNSPECIFIED" number: 0 }
-    value { name: "EXCHANGE_DISTRIBUTION_HASH" number: 1 }
-    value { name: "EXCHANGE_DISTRIBUTION_BROADCAST" number: 2 }
-    value { name: "EXCHANGE_DISTRIBUTION_ROUND_ROBIN" number: 3 }
-    value { name: "EXCHANGE_DISTRIBUTION_SINGLETON" number: 4 }
-  }
-  options { java_package: "org.pangrova.protocol.v2" java_multiple_files: true }
-  syntax: "proto3"
-}
-file {
-  name: "pangrova/protocol/v2/remote_shuffle.proto"
-  package: "pangrova.protocol.v2.shuffle"
-  dependency: "pangrova/protocol/v2/common.proto"
-  message_type {
-    name: "RenewAccessRequest"
-    field { name: "operation" number: 1 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.shuffle.ShuffleAccessOperation" json_name: "operation" }
-    field { name: "shuffle_id" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "shuffleId" }
-    field { name: "query_id" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "queryId" }
-    field { name: "execution_owner" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExecutionOwnerIdentity" json_name: "executionOwner" }
-    field { name: "task_attempt" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.TaskAttemptId" json_name: "taskAttempt" }
-    field { name: "previous_capability" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ShuffleAccessCapability" json_name: "previousCapability" }
-  }
-  message_type {
-    name: "RenewAccessResponse"
-    field { name: "access_capability" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ShuffleAccessCapability" json_name: "accessCapability" }
-  }
-  message_type {
-    name: "RegisterShuffleRequest"
-    field { name: "query_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "queryId" }
-    field { name: "stage_id" number: 2 label: LABEL_OPTIONAL type: TYPE_INT32 json_name: "stageId" }
-    field { name: "num_partitions" number: 3 label: LABEL_OPTIONAL type: TYPE_INT32 json_name: "numPartitions" }
-    field { name: "estimated_bytes_per_partition" number: 4 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "estimatedBytesPerPartition" }
-    field { name: "require_replication" number: 5 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "requireReplication" }
-    field { name: "shuffle_id" number: 6 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "shuffleId" }
-    field { name: "protocol" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ProtocolVersion" json_name: "protocol" }
-    field { name: "plan_epoch" number: 8 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "planEpoch" }
-    field { name: "execution_owner" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExecutionOwnerIdentity" json_name: "executionOwner" }
-    field { name: "expected_producer_partitions" number: 10 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "expectedProducerPartitions" }
-    field { name: "expected_producer_set_checksum" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "expectedProducerSetChecksum" }
-  }
-  message_type {
-    name: "RegisterShuffleResponse"
-    field { name: "shuffle_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "shuffleId" }
-    field { name: "endpoints" number: 2 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ShuffleServiceEndpoint" json_name: "endpoints" }
-    field { name: "read_capability" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ShuffleAccessCapability" json_name: "readCapability" }
-    field { name: "write_capability" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ShuffleAccessCapability" json_name: "writeCapability" }
-    field { name: "cleanup_capability" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ShuffleAccessCapability" json_name: "cleanupCapability" }
-    field { name: "commit_address" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ShuffleServiceAddress" json_name: "commitAddress" }
-    field { name: "finalize_capability" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ShuffleAccessCapability" json_name: "finalizeCapability" }
-  }
-  message_type {
-    name: "WriteBatchRequest"
-    field { name: "shuffle_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "shuffleId" }
-    field { name: "partition_id" number: 2 label: LABEL_OPTIONAL type: TYPE_INT32 json_name: "partitionId" }
-    field { name: "stream_sequence" number: 3 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "streamSequence" }
-    field { name: "chunk" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.BatchChunk" json_name: "chunk" }
-    field { name: "uncompressed_size" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "uncompressedSize" }
-    field { name: "codec" number: 6 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.shuffle.CompressionCodec" json_name: "codec" }
-    field { name: "producer_attempt" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.TaskAttemptId" json_name: "producerAttempt" }
-    field { name: "access_capability" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ShuffleAccessCapability" json_name: "accessCapability" }
-    field { name: "row_count" number: 9 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "rowCount" }
-  }
-  message_type {
-    name: "PartitionWriteAck"
-    field { name: "partition_id" number: 1 label: LABEL_OPTIONAL type: TYPE_INT32 json_name: "partitionId" }
-    field { name: "batches_accepted" number: 2 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "batchesAccepted" }
-    field { name: "bytes_accepted" number: 3 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "bytesAccepted" }
-    field { name: "last_partition_sequence" number: 4 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "lastPartitionSequence" }
-  }
-  message_type {
-    name: "WriteBatchResponse"
-    field { name: "partitions" number: 1 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.shuffle.PartitionWriteAck" json_name: "partitions" }
-    field { name: "total_batches_accepted" number: 2 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "totalBatchesAccepted" }
-    field { name: "total_bytes_accepted" number: 3 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "totalBytesAccepted" }
-  }
-  message_type {
-    name: "PartitionCommitSummary"
-    field { name: "partition_id" number: 1 label: LABEL_OPTIONAL type: TYPE_INT32 json_name: "partitionId" }
-    field { name: "expected_last_sequence" number: 2 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "expectedLastSequence" }
-    field { name: "output_checksum" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "outputChecksum" }
-    field { name: "total_bytes" number: 4 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "totalBytes" }
-    field { name: "total_batches" number: 5 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "totalBatches" }
-    field { name: "total_rows" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "totalRows" }
-  }
-  message_type {
-    name: "CommitProducerAttemptRequest"
-    field { name: "shuffle_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "shuffleId" }
-    field { name: "producer_attempt" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.TaskAttemptId" json_name: "producerAttempt" }
-    field { name: "partitions" number: 3 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.shuffle.PartitionCommitSummary" json_name: "partitions" }
-    field { name: "access_capability" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ShuffleAccessCapability" json_name: "accessCapability" }
-  }
-  message_type {
-    name: "CommitProducerAttemptResponse"
-    field { name: "accepted_partitions" number: 1 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "acceptedPartitions" }
-    field { name: "total_bytes" number: 2 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "totalBytes" }
-    field { name: "committed_attempt_fencing_token" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "committedAttemptFencingToken" }
-  }
-  message_type {
-    name: "FinalizeShuffleRequest"
-    field { name: "shuffle_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "shuffleId" }
-    field { name: "plan_epoch" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "planEpoch" }
-    field { name: "execution_owner" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExecutionOwnerIdentity" json_name: "executionOwner" }
-    field { name: "expected_producer_partitions" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "expectedProducerPartitions" }
-    field { name: "expected_producer_set_checksum" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "expectedProducerSetChecksum" }
-    field { name: "access_capability" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ShuffleAccessCapability" json_name: "accessCapability" }
-  }
-  message_type {
-    name: "PartitionFinalizationSummary"
-    field { name: "partition_id" number: 1 label: LABEL_OPTIONAL type: TYPE_INT32 json_name: "partitionId" }
-    field { name: "total_bytes" number: 2 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "totalBytes" }
-    field { name: "total_rows" number: 3 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "totalRows" }
-    field { name: "committed_last_sequence" number: 4 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "committedLastSequence" }
-    field { name: "output_checksum" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "outputChecksum" }
-    field { name: "read_ranges" number: 6 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ShufflePartitionReadRange" json_name: "readRanges" }
-  }
-  message_type {
-    name: "FinalizeShuffleResponse"
-    field { name: "committed_producer_count" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "committedProducerCount" }
-    field { name: "producer_set_checksum" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "producerSetChecksum" }
-    field { name: "partitions" number: 3 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.shuffle.PartitionFinalizationSummary" json_name: "partitions" }
-    field { name: "total_bytes" number: 4 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "totalBytes" }
-    field { name: "total_rows" number: 5 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "totalRows" }
-  }
-  message_type {
-    name: "ReadPartitionRequest"
-    field { name: "shuffle_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "shuffleId" }
-    field { name: "partition_id" number: 2 label: LABEL_OPTIONAL type: TYPE_INT32 json_name: "partitionId" }
-    field { name: "start_sequence" number: 3 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "startSequence" }
-    field { name: "consumer_attempt" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.TaskAttemptId" json_name: "consumerAttempt" }
-    field { name: "deadline_epoch_ms" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "deadlineEpochMs" }
-    field { name: "access_capability" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ShuffleAccessCapability" json_name: "accessCapability" }
-    field { name: "read_range" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ShufflePartitionReadRange" json_name: "readRange" }
-  }
-  message_type {
-    name: "ReadBatchResponse"
-    field { name: "chunk" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.BatchChunk" oneof_index: 0 json_name: "chunk" }
-    field { name: "terminal" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.shuffle.ReadPartitionTerminal" oneof_index: 0 json_name: "terminal" }
-    field { name: "row_count" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "rowCount" }
-    oneof_decl { name: "frame" }
-  }
-  message_type {
-    name: "ReadPartitionTerminal"
-    field { name: "committed_last_sequence" number: 1 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "committedLastSequence" }
-    field { name: "output_checksum" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "outputChecksum" }
-    field { name: "committed_producer_count" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "committedProducerCount" }
-    field { name: "total_bytes" number: 4 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "totalBytes" }
-    field { name: "total_rows" number: 5 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "totalRows" }
-    field { name: "producer_set_checksum" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "producerSetChecksum" }
-    field { name: "generation_plan_epoch" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "generationPlanEpoch" }
-    field { name: "certified_start_sequence" number: 8 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 0 json_name: "certifiedStartSequence" proto3_optional: true }
-    oneof_decl { name: "_certified_start_sequence" }
-  }
-  message_type {
-    name: "CleanupRequest"
-    field { name: "query_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "queryId" }
-    field { name: "execution_owner" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExecutionOwnerIdentity" json_name: "executionOwner" }
-    field { name: "access_capability" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ShuffleAccessCapability" json_name: "accessCapability" }
-  }
-  message_type {
-    name: "CleanupResponse"
-    field { name: "query_id" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "queryId" }
-    field { name: "revocation_generation" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "revocationGeneration" }
-    field { name: "scope_converged_at_epoch_millis" number: 5 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "scopeConvergedAtEpochMillis" }
-    field { name: "execution_owner" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExecutionOwnerIdentity" json_name: "executionOwner" }
-    field { name: "uncertain_write_handoff" number: 7 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "uncertainWriteHandoff" }
-    reserved_range { start: 1 end: 2 }
-    reserved_range { start: 2 end: 3 }
-    reserved_name: "partitions_cleaned"
-    reserved_name: "bytes_freed"
-  }
-  message_type {
-    name: "HeartbeatRequest"
-    field { name: "worker_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "workerId" }
-    field { name: "timestamp_ms" number: 2 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "timestampMs" }
-  }
-  message_type {
-    name: "HeartbeatResponse"
-    field { name: "accepted" number: 1 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "accepted" }
-  }
-  enum_type {
-    name: "ShuffleAccessOperation"
-    value { name: "SHUFFLE_ACCESS_OPERATION_UNSPECIFIED" number: 0 }
-    value { name: "SHUFFLE_ACCESS_OPERATION_READ" number: 1 }
-    value { name: "SHUFFLE_ACCESS_OPERATION_WRITE" number: 2 }
-    value { name: "SHUFFLE_ACCESS_OPERATION_FINALIZE" number: 3 }
-    value { name: "SHUFFLE_ACCESS_OPERATION_CLEANUP" number: 4 }
-  }
-  enum_type {
-    name: "CompressionCodec"
-    value { name: "COMPRESSION_CODEC_UNSPECIFIED" number: 0 }
-    value { name: "COMPRESSION_CODEC_NONE" number: 1 }
-    value { name: "COMPRESSION_CODEC_LZ4" number: 2 }
-    value { name: "COMPRESSION_CODEC_ZSTD" number: 3 }
-  }
-  service {
-    name: "ShuffleService"
-    method { name: "RegisterShuffle" input_type: ".pangrova.protocol.v2.shuffle.RegisterShuffleRequest" output_type: ".pangrova.protocol.v2.shuffle.RegisterShuffleResponse" }
-    method { name: "WriteBatch" input_type: ".pangrova.protocol.v2.shuffle.WriteBatchRequest" output_type: ".pangrova.protocol.v2.shuffle.WriteBatchResponse" client_streaming: true }
-    method { name: "CommitProducerAttempt" input_type: ".pangrova.protocol.v2.shuffle.CommitProducerAttemptRequest" output_type: ".pangrova.protocol.v2.shuffle.CommitProducerAttemptResponse" }
-    method { name: "FinalizeShuffle" input_type: ".pangrova.protocol.v2.shuffle.FinalizeShuffleRequest" output_type: ".pangrova.protocol.v2.shuffle.FinalizeShuffleResponse" }
-    method { name: "ReadPartition" input_type: ".pangrova.protocol.v2.shuffle.ReadPartitionRequest" output_type: ".pangrova.protocol.v2.shuffle.ReadBatchResponse" server_streaming: true }
-    method { name: "Cleanup" input_type: ".pangrova.protocol.v2.shuffle.CleanupRequest" output_type: ".pangrova.protocol.v2.shuffle.CleanupResponse" }
-    method { name: "RenewAccess" input_type: ".pangrova.protocol.v2.shuffle.RenewAccessRequest" output_type: ".pangrova.protocol.v2.shuffle.RenewAccessResponse" }
-    method { name: "Heartbeat" input_type: ".pangrova.protocol.v2.shuffle.HeartbeatRequest" output_type: ".pangrova.protocol.v2.shuffle.HeartbeatResponse" }
-  }
-  options { java_package: "org.pangrova.protocol.v2.shuffle" java_multiple_files: true }
-  syntax: "proto3"
-}
-file {
   name: "pangrova/protocol/v2/task.proto"
   package: "pangrova.protocol.v2"
   dependency: "pangrova/protocol/v2/common.proto"
@@ -3811,6 +3383,550 @@ file {
     value { name: "SHUFFLE_PERSISTENCE_MODE_MEMORY_AND_REMOTE" number: 3 }
   }
   options { java_package: "org.pangrova.protocol.v2" java_multiple_files: true }
+  syntax: "proto3"
+}
+file {
+  name: "pangrova/protocol/v2/lance_index.proto"
+  package: "pangrova.protocol.v2"
+  dependency: "pangrova/protocol/v2/common.proto"
+  dependency: "pangrova/protocol/v2/connector.proto"
+  dependency: "pangrova/protocol/v2/task.proto"
+  message_type {
+    name: "LanceScalarIndexPrepareRequest"
+    field { name: "catalog" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CatalogExecutionBinding" json_name: "catalog" }
+    field { name: "security" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.SecurityContext" json_name: "security" }
+    field { name: "execution_id" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "executionId" }
+    field { name: "execution_owner" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExecutionOwnerIdentity" json_name: "executionOwner" }
+    field { name: "control_epoch" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "controlEpoch" }
+    field { name: "deadline_epoch_ms" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "deadlineEpochMs" }
+    field { name: "accepted_source" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.AcceptedSourceSnapshotRef" json_name: "acceptedSource" }
+    field { name: "exact_receipts" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LancePartitionReadReceipts" json_name: "exactReceipts" }
+    field { name: "proposal_fingerprint" number: 9 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "proposalFingerprint" }
+    field { name: "index_uuid" number: 10 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "indexUuid" }
+    field { name: "transaction_uuid" number: 11 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "transactionUuid" }
+    field { name: "timestamp_epoch_nanos" number: 12 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "timestampEpochNanos" }
+    field { name: "stable_field_id" number: 13 label: LABEL_OPTIONAL type: TYPE_INT32 json_name: "stableFieldId" }
+    field { name: "field_name" number: 14 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "fieldName" }
+    field { name: "index_name" number: 15 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "indexName" }
+    field { name: "kind" number: 16 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.LanceScalarIndexKind" json_name: "kind" }
+    field { name: "source_read_budget_bytes" number: 17 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "sourceReadBudgetBytes" }
+    field { name: "index_write_budget_bytes" number: 18 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "indexWriteBudgetBytes" }
+    field { name: "maximum_index_members" number: 19 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "maximumIndexMembers" }
+    field { name: "metadata_budget_bytes" number: 20 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "metadataBudgetBytes" }
+    field { name: "target_worker_id" number: 21 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "targetWorkerId" }
+    field { name: "target_worker" number: 22 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.WorkerExecutionIdentity" json_name: "targetWorker" }
+    field { name: "expected_rows" number: 23 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "expectedRows" }
+  }
+  message_type {
+    name: "LanceScalarIndexMemberFact"
+    field { name: "relative_path" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "relativePath" }
+    field { name: "size_bytes" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "sizeBytes" }
+    field { name: "content_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "contentSha256" }
+  }
+  message_type {
+    name: "LanceScalarIndexPrepareResult"
+    field { name: "proposal_fingerprint" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "proposalFingerprint" }
+    field { name: "prepare_request_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "prepareRequestSha256" }
+    field { name: "index_uuid" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "indexUuid" }
+    field { name: "transaction_uuid" number: 4 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "transactionUuid" }
+    field { name: "stable_field_id" number: 5 label: LABEL_OPTIONAL type: TYPE_INT32 json_name: "stableFieldId" }
+    field { name: "indexed_rows" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "indexedRows" }
+    field { name: "manifest_bytes" number: 7 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "manifestBytes" }
+    field { name: "manifest_sha256" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "manifestSha256" }
+    field { name: "transaction_bytes" number: 9 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "transactionBytes" }
+    field { name: "transaction_sha256" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "transactionSha256" }
+    field { name: "index_members" number: 11 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceScalarIndexMemberFact" json_name: "indexMembers" }
+    field { name: "sdk_joined" number: 12 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "sdkJoined" }
+  }
+  message_type {
+    name: "LanceScalarIndexMemberPutRequest"
+    field { name: "original" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceScalarIndexPrepareRequest" json_name: "original" }
+    field { name: "prepare_response_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "prepareResponseSha256" }
+    field { name: "reservation_id" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "reservationId" }
+    field { name: "ordinal" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "ordinal" }
+    field { name: "member" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceScalarIndexMemberFact" json_name: "member" }
+    field { name: "execution_owner" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExecutionOwnerIdentity" json_name: "executionOwner" }
+    field { name: "control_epoch" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "controlEpoch" }
+    field { name: "deadline_epoch_ms" number: 8 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "deadlineEpochMs" }
+  }
+  message_type {
+    name: "LanceScalarIndexMemberPutResult"
+    field { name: "proposal_fingerprint" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "proposalFingerprint" }
+    field { name: "prepare_response_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "prepareResponseSha256" }
+    field { name: "reservation_id" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "reservationId" }
+    field { name: "ordinal" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "ordinal" }
+    field { name: "revision" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExactObjectRevisionRef" json_name: "revision" }
+    field { name: "content_sha256" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "contentSha256" }
+    field { name: "sdk_joined" number: 7 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "sdkJoined" }
+  }
+  message_type {
+    name: "LanceScalarIndexObserveRequest"
+    field { name: "original" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceScalarIndexPrepareRequest" json_name: "original" }
+    field { name: "prepare_response_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "prepareResponseSha256" }
+    field { name: "manifest" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "manifest" }
+    field { name: "transaction" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "transaction" }
+    field { name: "index_members" number: 5 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "indexMembers" }
+    field { name: "execution_owner" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExecutionOwnerIdentity" json_name: "executionOwner" }
+    field { name: "control_epoch" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "controlEpoch" }
+    field { name: "deadline_epoch_ms" number: 8 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "deadlineEpochMs" }
+    field { name: "observer_worker_id" number: 9 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "observerWorkerId" }
+    field { name: "observer_worker" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.WorkerExecutionIdentity" json_name: "observerWorker" }
+  }
+  message_type {
+    name: "LanceScalarIndexObserveResult"
+    field { name: "proposal_fingerprint" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "proposalFingerprint" }
+    field { name: "observe_request_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "observeRequestSha256" }
+    field { name: "prepare_response_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "prepareResponseSha256" }
+    field { name: "index_uuid" number: 4 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "indexUuid" }
+    field { name: "transaction_uuid" number: 5 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "transactionUuid" }
+    field { name: "stable_field_id" number: 6 label: LABEL_OPTIONAL type: TYPE_INT32 json_name: "stableFieldId" }
+    field { name: "field_name" number: 7 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "fieldName" }
+    field { name: "index_name" number: 8 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "indexName" }
+    field { name: "kind" number: 9 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.LanceScalarIndexKind" json_name: "kind" }
+    field { name: "indexed_rows" number: 10 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "indexedRows" }
+    field { name: "complete_coverage" number: 11 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "completeCoverage" }
+    field { name: "manifest_sha256" number: 12 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "manifestSha256" }
+    field { name: "transaction_sha256" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "transactionSha256" }
+    field { name: "original_data_members" number: 14 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "originalDataMembers" }
+    field { name: "index_members" number: 15 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "indexMembers" }
+    field { name: "complete_membership_sha256" number: 16 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "completeMembershipSha256" }
+    field { name: "sdk_joined" number: 17 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "sdkJoined" }
+  }
+  enum_type {
+    name: "LanceScalarIndexKind"
+    value { name: "LANCE_SCALAR_INDEX_KIND_UNSPECIFIED" number: 0 }
+    value { name: "LANCE_SCALAR_INDEX_KIND_BTREE" number: 1 }
+  }
+  options { java_package: "org.pangrova.protocol.v2" java_multiple_files: true }
+  syntax: "proto3"
+}
+file {
+  name: "pangrova/protocol/v2/model.proto"
+  package: "pangrova.protocol.v2"
+  dependency: "pangrova/protocol/v2/capability.proto"
+  dependency: "pangrova/protocol/v2/common.proto"
+  message_type {
+    name: "ModelRef"
+    field { name: "model_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "modelId" }
+    field { name: "version" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "version" }
+    field { name: "signature_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "signatureSha256" }
+    field { name: "service_id" number: 4 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "serviceId" }
+  }
+  message_type {
+    name: "InvocationItem"
+    field { name: "item_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "itemId" }
+    field { name: "arguments" number: 2 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.NamedValue" json_name: "arguments" }
+  }
+  message_type {
+    name: "AiInvocationRequest"
+    field { name: "invocation_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "invocationId" }
+    field { name: "capability" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CapabilityRef" json_name: "capability" }
+    field { name: "model" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ModelRef" json_name: "model" }
+    field { name: "items" number: 4 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.InvocationItem" json_name: "items" }
+    field { name: "options" number: 5 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.NamedValue" json_name: "options" }
+    field { name: "failure_policy" number: 6 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.BatchFailurePolicy" json_name: "failurePolicy" }
+    field { name: "deadline_epoch_ms" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "deadlineEpochMs" }
+    field { name: "idempotency_key" number: 8 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "idempotencyKey" }
+    field { name: "trace_context" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.TraceContext" json_name: "traceContext" }
+    field { name: "budget_reservation_id" number: 10 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "budgetReservationId" }
+  }
+  message_type {
+    name: "InvocationItemResult"
+    field { name: "item_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "itemId" }
+    field { name: "outputs" number: 2 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.NamedValue" json_name: "outputs" }
+    field { name: "error" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExecutionError" json_name: "error" }
+  }
+  message_type {
+    name: "AiInvocationResult"
+    field { name: "invocation_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "invocationId" }
+    field { name: "resolved_model" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ModelRef" json_name: "resolvedModel" }
+    field { name: "items" number: 3 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.InvocationItemResult" json_name: "items" }
+    field { name: "error" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExecutionError" json_name: "error" }
+    reserved_range { start: 4 end: 5 }
+    reserved_name: "usage"
+  }
+  enum_type {
+    name: "BatchFailurePolicy"
+    value { name: "BATCH_FAILURE_POLICY_UNSPECIFIED" number: 0 }
+    value { name: "BATCH_FAILURE_POLICY_ATOMIC" number: 1 }
+    value { name: "BATCH_FAILURE_POLICY_ITEMIZED" number: 2 }
+  }
+  options { java_package: "org.pangrova.protocol.v2" java_multiple_files: true }
+  syntax: "proto3"
+}
+file {
+  name: "pangrova/protocol/v2/plan_extension.proto"
+  package: "pangrova.protocol.v2"
+  dependency: "pangrova/protocol/v2/capability.proto"
+  dependency: "pangrova/protocol/v2/common.proto"
+  dependency: "pangrova/protocol/v2/execution_binding.proto"
+  dependency: "pangrova/protocol/v2/model.proto"
+  dependency: "substrait/algebra.proto"
+  dependency: "substrait/type.proto"
+  message_type {
+    name: "NamedExpressionArgument"
+    field { name: "name" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "name" }
+    field { name: "expression" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".substrait.Expression" json_name: "expression" }
+  }
+  message_type {
+    name: "CapabilityInvocation"
+    field { name: "capability" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CapabilityRef" json_name: "capability" }
+    field { name: "arguments" number: 2 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.NamedExpressionArgument" json_name: "arguments" }
+    field { name: "options" number: 3 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.NamedValue" json_name: "options" }
+  }
+  message_type {
+    name: "CandidateContract"
+    field { name: "schema_version" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "schemaVersion" }
+    field { name: "schema" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".substrait.NamedStruct" json_name: "schema" }
+    field { name: "score_direction" number: 3 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.ScoreDirection" json_name: "scoreDirection" }
+    field { name: "stable_key_fields" number: 4 label: LABEL_REPEATED type: TYPE_STRING json_name: "stableKeyFields" }
+    field { name: "identity_kind" number: 5 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.CandidateIdentityKind" json_name: "identityKind" }
+  }
+  message_type {
+    name: "RetrievalSourceDetail"
+    field { name: "plan_node_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "planNodeId" }
+    field { name: "source_id" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "sourceId" }
+    field { name: "invocation" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CapabilityInvocation" json_name: "invocation" }
+    field { name: "candidate_limit" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "candidateLimit" }
+    field { name: "exact_rescore_limit" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "exactRescoreLimit" }
+    field { name: "output_contract" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CandidateContract" json_name: "outputContract" }
+    field { name: "output_limit" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "outputLimit" }
+  }
+  message_type {
+    name: "RetrievalInputContract"
+    field { name: "source_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "sourceId" }
+    field { name: "contract" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CandidateContract" json_name: "contract" }
+  }
+  message_type {
+    name: "RetrievalMergeDetail"
+    field { name: "plan_node_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "planNodeId" }
+    field { name: "invocation" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CapabilityInvocation" json_name: "invocation" }
+    field { name: "inputs" number: 3 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.RetrievalInputContract" json_name: "inputs" }
+    field { name: "output_limit" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "outputLimit" }
+    field { name: "max_fan_in" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "maxFanIn" }
+    field { name: "output_contract" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CandidateContract" json_name: "outputContract" }
+  }
+  message_type {
+    name: "RerankDetail"
+    field { name: "plan_node_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "planNodeId" }
+    field { name: "invocation" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CapabilityInvocation" json_name: "invocation" }
+    field { name: "input_limit" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "inputLimit" }
+    field { name: "output_limit" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "outputLimit" }
+    field { name: "output_contract" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CandidateContract" json_name: "outputContract" }
+    field { name: "model" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ModelRef" json_name: "model" }
+  }
+  message_type {
+    name: "CandidateFillDetail"
+    field { name: "plan_node_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "planNodeId" }
+    field { name: "invocation" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CapabilityInvocation" json_name: "invocation" }
+    field { name: "requested_columns" number: 3 label: LABEL_REPEATED type: TYPE_STRING json_name: "requestedColumns" }
+    field { name: "output_schema" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".substrait.NamedStruct" json_name: "outputSchema" }
+  }
+  message_type {
+    name: "AiInvokeDetail"
+    field { name: "plan_node_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "planNodeId" }
+    field { name: "invocation" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CapabilityInvocation" json_name: "invocation" }
+    field { name: "output_schema" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".substrait.NamedStruct" json_name: "outputSchema" }
+    field { name: "max_batch_items" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "maxBatchItems" }
+    field { name: "max_batch_bytes" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "maxBatchBytes" }
+  }
+  message_type {
+    name: "TableFunctionDetail"
+    field { name: "plan_node_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "planNodeId" }
+    field { name: "invocation" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CapabilityInvocation" json_name: "invocation" }
+    field { name: "output_schema" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".substrait.NamedStruct" json_name: "outputSchema" }
+  }
+  message_type {
+    name: "ArtifactBuildDetail"
+    field { name: "plan_node_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "planNodeId" }
+    field { name: "invocation" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CapabilityInvocation" json_name: "invocation" }
+    field { name: "input_fields" number: 3 label: LABEL_REPEATED type: TYPE_STRING json_name: "inputFields" }
+    field { name: "report_schema_version" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "reportSchemaVersion" }
+  }
+  message_type {
+    name: "ExchangeInputDetail"
+    field { name: "plan_node_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "planNodeId" }
+    field { name: "exchange_id" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "exchangeId" }
+    field { name: "upstream_stage_id" number: 3 label: LABEL_OPTIONAL type: TYPE_INT32 json_name: "upstreamStageId" }
+    field { name: "downstream_stage_id" number: 4 label: LABEL_OPTIONAL type: TYPE_INT32 json_name: "downstreamStageId" }
+    field { name: "distribution" number: 5 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.ExchangeDistribution" json_name: "distribution" }
+    field { name: "partition_count" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "partitionCount" }
+    field { name: "output_schema" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".substrait.NamedStruct" json_name: "outputSchema" }
+    field { name: "batch_serde" number: 8 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.BatchSerde" json_name: "batchSerde" }
+    field { name: "require_complete" number: 9 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "requireComplete" }
+  }
+  message_type {
+    name: "EnforceSingleRowDetail"
+    field { name: "input_ordinal" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "inputOrdinal" }
+  }
+  message_type {
+    name: "AggregatePhaseDetail"
+    field { name: "implementation_build_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "implementationBuildId" }
+    field { name: "measures" number: 2 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.AggregatePhaseMeasure" json_name: "measures" }
+  }
+  message_type {
+    name: "AggregatePhaseMeasure"
+    field { name: "registration_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "registrationSha256" }
+    field { name: "original_raw_arguments" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".substrait.NamedStruct" json_name: "originalRawArguments" }
+  }
+  message_type {
+    name: "TrainingReadObjectRange"
+    field { name: "object" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ArtifactObject" json_name: "object" }
+    field { name: "start_row" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "startRow" }
+    field { name: "stop_row" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "stopRow" }
+  }
+  message_type {
+    name: "TrainingReadDetail"
+    field { name: "plan_node_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "planNodeId" }
+    field { name: "read_id" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "readId" }
+    field { name: "generation" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "generation" }
+    field { name: "manifest_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "manifestSha256" }
+    field { name: "schema_sha256" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "schemaSha256" }
+    field { name: "split_row_count" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "splitRowCount" }
+    field { name: "range_start" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "rangeStart" }
+    field { name: "range_stop" number: 8 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "rangeStop" }
+    field { name: "source_schema" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".substrait.NamedStruct" json_name: "sourceSchema" }
+    field { name: "output_schema" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".substrait.NamedStruct" json_name: "outputSchema" }
+    field { name: "projection" number: 11 label: LABEL_REPEATED type: TYPE_STRING json_name: "projection" }
+    field { name: "object_ranges" number: 12 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.TrainingReadObjectRange" json_name: "objectRanges" }
+    field { name: "format" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ArtifactFormatRef" json_name: "format" }
+    field { name: "storage_authority" number: 14 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ArtifactStorageAuthority" json_name: "storageAuthority" }
+  }
+  message_type {
+    name: "RelationDetailEnvelope"
+    field { name: "schema_version" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "schemaVersion" }
+    field { name: "retrieval_source" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.RetrievalSourceDetail" oneof_index: 0 json_name: "retrievalSource" }
+    field { name: "retrieval_merge" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.RetrievalMergeDetail" oneof_index: 0 json_name: "retrievalMerge" }
+    field { name: "rerank" number: 12 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.RerankDetail" oneof_index: 0 json_name: "rerank" }
+    field { name: "candidate_fill" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CandidateFillDetail" oneof_index: 0 json_name: "candidateFill" }
+    field { name: "ai_invoke" number: 14 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.AiInvokeDetail" oneof_index: 0 json_name: "aiInvoke" }
+    field { name: "exchange_input" number: 15 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExchangeInputDetail" oneof_index: 0 json_name: "exchangeInput" }
+    field { name: "table_function" number: 16 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.TableFunctionDetail" oneof_index: 0 json_name: "tableFunction" }
+    field { name: "artifact_build" number: 17 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ArtifactBuildDetail" oneof_index: 0 json_name: "artifactBuild" }
+    field { name: "enforce_single_row" number: 18 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.EnforceSingleRowDetail" oneof_index: 0 json_name: "enforceSingleRow" }
+    field { name: "training_read" number: 19 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.TrainingReadDetail" oneof_index: 0 json_name: "trainingRead" }
+    oneof_decl { name: "detail" }
+  }
+  enum_type {
+    name: "ScoreDirection"
+    value { name: "SCORE_DIRECTION_UNSPECIFIED" number: 0 }
+    value { name: "SCORE_DIRECTION_HIGHER_IS_BETTER" number: 1 }
+    value { name: "SCORE_DIRECTION_LOWER_IS_BETTER" number: 2 }
+  }
+  enum_type {
+    name: "CandidateIdentityKind"
+    value { name: "CANDIDATE_IDENTITY_KIND_UNSPECIFIED" number: 0 }
+    value { name: "CANDIDATE_IDENTITY_KIND_VALUE_FIELDS" number: 1 }
+    value { name: "CANDIDATE_IDENTITY_KIND_PHYSICAL_SOURCE_ROW" number: 2 }
+  }
+  enum_type {
+    name: "ExchangeDistribution"
+    value { name: "EXCHANGE_DISTRIBUTION_UNSPECIFIED" number: 0 }
+    value { name: "EXCHANGE_DISTRIBUTION_HASH" number: 1 }
+    value { name: "EXCHANGE_DISTRIBUTION_BROADCAST" number: 2 }
+    value { name: "EXCHANGE_DISTRIBUTION_ROUND_ROBIN" number: 3 }
+    value { name: "EXCHANGE_DISTRIBUTION_SINGLETON" number: 4 }
+  }
+  options { java_package: "org.pangrova.protocol.v2" java_multiple_files: true }
+  syntax: "proto3"
+}
+file {
+  name: "pangrova/protocol/v2/remote_shuffle.proto"
+  package: "pangrova.protocol.v2.shuffle"
+  dependency: "pangrova/protocol/v2/common.proto"
+  message_type {
+    name: "RenewAccessRequest"
+    field { name: "operation" number: 1 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.shuffle.ShuffleAccessOperation" json_name: "operation" }
+    field { name: "shuffle_id" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "shuffleId" }
+    field { name: "query_id" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "queryId" }
+    field { name: "execution_owner" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExecutionOwnerIdentity" json_name: "executionOwner" }
+    field { name: "task_attempt" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.TaskAttemptId" json_name: "taskAttempt" }
+    field { name: "previous_capability" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ShuffleAccessCapability" json_name: "previousCapability" }
+  }
+  message_type {
+    name: "RenewAccessResponse"
+    field { name: "access_capability" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ShuffleAccessCapability" json_name: "accessCapability" }
+  }
+  message_type {
+    name: "RegisterShuffleRequest"
+    field { name: "query_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "queryId" }
+    field { name: "stage_id" number: 2 label: LABEL_OPTIONAL type: TYPE_INT32 json_name: "stageId" }
+    field { name: "num_partitions" number: 3 label: LABEL_OPTIONAL type: TYPE_INT32 json_name: "numPartitions" }
+    field { name: "estimated_bytes_per_partition" number: 4 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "estimatedBytesPerPartition" }
+    field { name: "require_replication" number: 5 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "requireReplication" }
+    field { name: "shuffle_id" number: 6 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "shuffleId" }
+    field { name: "protocol" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ProtocolVersion" json_name: "protocol" }
+    field { name: "plan_epoch" number: 8 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "planEpoch" }
+    field { name: "execution_owner" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExecutionOwnerIdentity" json_name: "executionOwner" }
+    field { name: "expected_producer_partitions" number: 10 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "expectedProducerPartitions" }
+    field { name: "expected_producer_set_checksum" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "expectedProducerSetChecksum" }
+  }
+  message_type {
+    name: "RegisterShuffleResponse"
+    field { name: "shuffle_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "shuffleId" }
+    field { name: "endpoints" number: 2 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ShuffleServiceEndpoint" json_name: "endpoints" }
+    field { name: "read_capability" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ShuffleAccessCapability" json_name: "readCapability" }
+    field { name: "write_capability" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ShuffleAccessCapability" json_name: "writeCapability" }
+    field { name: "cleanup_capability" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ShuffleAccessCapability" json_name: "cleanupCapability" }
+    field { name: "commit_address" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ShuffleServiceAddress" json_name: "commitAddress" }
+    field { name: "finalize_capability" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ShuffleAccessCapability" json_name: "finalizeCapability" }
+  }
+  message_type {
+    name: "WriteBatchRequest"
+    field { name: "shuffle_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "shuffleId" }
+    field { name: "partition_id" number: 2 label: LABEL_OPTIONAL type: TYPE_INT32 json_name: "partitionId" }
+    field { name: "stream_sequence" number: 3 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "streamSequence" }
+    field { name: "chunk" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.BatchChunk" json_name: "chunk" }
+    field { name: "uncompressed_size" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "uncompressedSize" }
+    field { name: "codec" number: 6 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.shuffle.CompressionCodec" json_name: "codec" }
+    field { name: "producer_attempt" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.TaskAttemptId" json_name: "producerAttempt" }
+    field { name: "access_capability" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ShuffleAccessCapability" json_name: "accessCapability" }
+    field { name: "row_count" number: 9 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "rowCount" }
+  }
+  message_type {
+    name: "PartitionWriteAck"
+    field { name: "partition_id" number: 1 label: LABEL_OPTIONAL type: TYPE_INT32 json_name: "partitionId" }
+    field { name: "batches_accepted" number: 2 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "batchesAccepted" }
+    field { name: "bytes_accepted" number: 3 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "bytesAccepted" }
+    field { name: "last_partition_sequence" number: 4 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "lastPartitionSequence" }
+  }
+  message_type {
+    name: "WriteBatchResponse"
+    field { name: "partitions" number: 1 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.shuffle.PartitionWriteAck" json_name: "partitions" }
+    field { name: "total_batches_accepted" number: 2 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "totalBatchesAccepted" }
+    field { name: "total_bytes_accepted" number: 3 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "totalBytesAccepted" }
+  }
+  message_type {
+    name: "PartitionCommitSummary"
+    field { name: "partition_id" number: 1 label: LABEL_OPTIONAL type: TYPE_INT32 json_name: "partitionId" }
+    field { name: "expected_last_sequence" number: 2 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "expectedLastSequence" }
+    field { name: "output_checksum" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "outputChecksum" }
+    field { name: "total_bytes" number: 4 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "totalBytes" }
+    field { name: "total_batches" number: 5 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "totalBatches" }
+    field { name: "total_rows" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "totalRows" }
+  }
+  message_type {
+    name: "CommitProducerAttemptRequest"
+    field { name: "shuffle_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "shuffleId" }
+    field { name: "producer_attempt" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.TaskAttemptId" json_name: "producerAttempt" }
+    field { name: "partitions" number: 3 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.shuffle.PartitionCommitSummary" json_name: "partitions" }
+    field { name: "access_capability" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ShuffleAccessCapability" json_name: "accessCapability" }
+  }
+  message_type {
+    name: "CommitProducerAttemptResponse"
+    field { name: "accepted_partitions" number: 1 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "acceptedPartitions" }
+    field { name: "total_bytes" number: 2 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "totalBytes" }
+    field { name: "committed_attempt_fencing_token" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "committedAttemptFencingToken" }
+  }
+  message_type {
+    name: "FinalizeShuffleRequest"
+    field { name: "shuffle_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "shuffleId" }
+    field { name: "plan_epoch" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "planEpoch" }
+    field { name: "execution_owner" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExecutionOwnerIdentity" json_name: "executionOwner" }
+    field { name: "expected_producer_partitions" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "expectedProducerPartitions" }
+    field { name: "expected_producer_set_checksum" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "expectedProducerSetChecksum" }
+    field { name: "access_capability" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ShuffleAccessCapability" json_name: "accessCapability" }
+  }
+  message_type {
+    name: "PartitionFinalizationSummary"
+    field { name: "partition_id" number: 1 label: LABEL_OPTIONAL type: TYPE_INT32 json_name: "partitionId" }
+    field { name: "total_bytes" number: 2 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "totalBytes" }
+    field { name: "total_rows" number: 3 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "totalRows" }
+    field { name: "committed_last_sequence" number: 4 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "committedLastSequence" }
+    field { name: "output_checksum" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "outputChecksum" }
+    field { name: "read_ranges" number: 6 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ShufflePartitionReadRange" json_name: "readRanges" }
+  }
+  message_type {
+    name: "FinalizeShuffleResponse"
+    field { name: "committed_producer_count" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "committedProducerCount" }
+    field { name: "producer_set_checksum" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "producerSetChecksum" }
+    field { name: "partitions" number: 3 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.shuffle.PartitionFinalizationSummary" json_name: "partitions" }
+    field { name: "total_bytes" number: 4 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "totalBytes" }
+    field { name: "total_rows" number: 5 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "totalRows" }
+  }
+  message_type {
+    name: "ReadPartitionRequest"
+    field { name: "shuffle_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "shuffleId" }
+    field { name: "partition_id" number: 2 label: LABEL_OPTIONAL type: TYPE_INT32 json_name: "partitionId" }
+    field { name: "start_sequence" number: 3 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "startSequence" }
+    field { name: "consumer_attempt" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.TaskAttemptId" json_name: "consumerAttempt" }
+    field { name: "deadline_epoch_ms" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "deadlineEpochMs" }
+    field { name: "access_capability" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ShuffleAccessCapability" json_name: "accessCapability" }
+    field { name: "read_range" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ShufflePartitionReadRange" json_name: "readRange" }
+  }
+  message_type {
+    name: "ReadBatchResponse"
+    field { name: "chunk" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.BatchChunk" oneof_index: 0 json_name: "chunk" }
+    field { name: "terminal" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.shuffle.ReadPartitionTerminal" oneof_index: 0 json_name: "terminal" }
+    field { name: "row_count" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "rowCount" }
+    oneof_decl { name: "frame" }
+  }
+  message_type {
+    name: "ReadPartitionTerminal"
+    field { name: "committed_last_sequence" number: 1 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "committedLastSequence" }
+    field { name: "output_checksum" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "outputChecksum" }
+    field { name: "committed_producer_count" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "committedProducerCount" }
+    field { name: "total_bytes" number: 4 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "totalBytes" }
+    field { name: "total_rows" number: 5 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "totalRows" }
+    field { name: "producer_set_checksum" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "producerSetChecksum" }
+    field { name: "generation_plan_epoch" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "generationPlanEpoch" }
+    field { name: "certified_start_sequence" number: 8 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 0 json_name: "certifiedStartSequence" proto3_optional: true }
+    oneof_decl { name: "_certified_start_sequence" }
+  }
+  message_type {
+    name: "CleanupRequest"
+    field { name: "query_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "queryId" }
+    field { name: "execution_owner" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExecutionOwnerIdentity" json_name: "executionOwner" }
+    field { name: "access_capability" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ShuffleAccessCapability" json_name: "accessCapability" }
+  }
+  message_type {
+    name: "CleanupResponse"
+    field { name: "query_id" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "queryId" }
+    field { name: "revocation_generation" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "revocationGeneration" }
+    field { name: "scope_converged_at_epoch_millis" number: 5 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "scopeConvergedAtEpochMillis" }
+    field { name: "execution_owner" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExecutionOwnerIdentity" json_name: "executionOwner" }
+    field { name: "uncertain_write_handoff" number: 7 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "uncertainWriteHandoff" }
+    reserved_range { start: 1 end: 2 }
+    reserved_range { start: 2 end: 3 }
+    reserved_name: "partitions_cleaned"
+    reserved_name: "bytes_freed"
+  }
+  message_type {
+    name: "HeartbeatRequest"
+    field { name: "worker_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "workerId" }
+    field { name: "timestamp_ms" number: 2 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "timestampMs" }
+  }
+  message_type {
+    name: "HeartbeatResponse"
+    field { name: "accepted" number: 1 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "accepted" }
+  }
+  enum_type {
+    name: "ShuffleAccessOperation"
+    value { name: "SHUFFLE_ACCESS_OPERATION_UNSPECIFIED" number: 0 }
+    value { name: "SHUFFLE_ACCESS_OPERATION_READ" number: 1 }
+    value { name: "SHUFFLE_ACCESS_OPERATION_WRITE" number: 2 }
+    value { name: "SHUFFLE_ACCESS_OPERATION_FINALIZE" number: 3 }
+    value { name: "SHUFFLE_ACCESS_OPERATION_CLEANUP" number: 4 }
+  }
+  enum_type {
+    name: "CompressionCodec"
+    value { name: "COMPRESSION_CODEC_UNSPECIFIED" number: 0 }
+    value { name: "COMPRESSION_CODEC_NONE" number: 1 }
+    value { name: "COMPRESSION_CODEC_LZ4" number: 2 }
+    value { name: "COMPRESSION_CODEC_ZSTD" number: 3 }
+  }
+  service {
+    name: "ShuffleService"
+    method { name: "RegisterShuffle" input_type: ".pangrova.protocol.v2.shuffle.RegisterShuffleRequest" output_type: ".pangrova.protocol.v2.shuffle.RegisterShuffleResponse" }
+    method { name: "WriteBatch" input_type: ".pangrova.protocol.v2.shuffle.WriteBatchRequest" output_type: ".pangrova.protocol.v2.shuffle.WriteBatchResponse" client_streaming: true }
+    method { name: "CommitProducerAttempt" input_type: ".pangrova.protocol.v2.shuffle.CommitProducerAttemptRequest" output_type: ".pangrova.protocol.v2.shuffle.CommitProducerAttemptResponse" }
+    method { name: "FinalizeShuffle" input_type: ".pangrova.protocol.v2.shuffle.FinalizeShuffleRequest" output_type: ".pangrova.protocol.v2.shuffle.FinalizeShuffleResponse" }
+    method { name: "ReadPartition" input_type: ".pangrova.protocol.v2.shuffle.ReadPartitionRequest" output_type: ".pangrova.protocol.v2.shuffle.ReadBatchResponse" server_streaming: true }
+    method { name: "Cleanup" input_type: ".pangrova.protocol.v2.shuffle.CleanupRequest" output_type: ".pangrova.protocol.v2.shuffle.CleanupResponse" }
+    method { name: "RenewAccess" input_type: ".pangrova.protocol.v2.shuffle.RenewAccessRequest" output_type: ".pangrova.protocol.v2.shuffle.RenewAccessResponse" }
+    method { name: "Heartbeat" input_type: ".pangrova.protocol.v2.shuffle.HeartbeatRequest" output_type: ".pangrova.protocol.v2.shuffle.HeartbeatResponse" }
+  }
+  options { java_package: "org.pangrova.protocol.v2.shuffle" java_multiple_files: true }
   syntax: "proto3"
 }
 file {
@@ -4263,6 +4379,7 @@ file {
   dependency: "pangrova/protocol/v2/common.proto"
   dependency: "pangrova/protocol/v2/execution_binding.proto"
   dependency: "pangrova/protocol/v2/index.proto"
+  dependency: "pangrova/protocol/v2/lance_index.proto"
   dependency: "pangrova/protocol/v2/model.proto"
   dependency: "pangrova/protocol/v2/plan_extension.proto"
   dependency: "pangrova/protocol/v2/remote_shuffle.proto"
@@ -4302,6 +4419,7 @@ file {
   public_dependency: 12
   public_dependency: 13
   public_dependency: 14
+  public_dependency: 15
   syntax: "proto3"
 }
 file {
@@ -4458,6 +4576,7 @@ file {
     field { name: "physical_projection" number: 5 label: LABEL_REPEATED type: TYPE_STRING json_name: "physicalProjection" }
     field { name: "objects" number: 6 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LancePartitionObjectRequirement" json_name: "objects" }
     field { name: "sdk_joined" number: 7 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "sdkJoined" }
+    field { name: "field_name" number: 8 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "fieldName" }
     oneof_decl { name: "_field_id" }
   }
   message_type {

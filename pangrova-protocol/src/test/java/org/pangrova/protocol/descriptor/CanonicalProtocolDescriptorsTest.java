@@ -2,7 +2,6 @@ package org.pangrova.protocol.descriptor;
 
 import com.google.protobuf.DescriptorProtos.FileDescriptorSet;
 import com.google.protobuf.Descriptors.Descriptor;
-import com.google.protobuf.Descriptors.FileDescriptor;
 import com.google.protobuf.UnknownFieldSet;
 import io.substrait.proto.Expression;
 import org.junit.jupiter.api.Test;
@@ -43,6 +42,7 @@ class CanonicalProtocolDescriptorsTest {
             "pangrova/protocol/v2/connector.proto",
             "pangrova/protocol/v2/execution_binding.proto",
             "pangrova/protocol/v2/index.proto",
+            "pangrova/protocol/v2/lance_index.proto",
             "pangrova/protocol/v2/model.proto",
             "pangrova/protocol/v2/plan_extension.proto",
             "pangrova/protocol/v2/protocol_manifest.proto",

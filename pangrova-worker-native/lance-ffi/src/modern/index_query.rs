@@ -164,7 +164,7 @@ pub(crate) struct ScalarIndexPlan {
     pub(crate) rows: u64,
     pub(crate) objects: Vec<PartitionObjectRequirement>,
     segment_name: String,
-    field_name: String,
+    pub(crate) field_name: String,
     segment_address_domain: bool,
     stable: bool,
     fragments: Vec<(u32, u64)>,

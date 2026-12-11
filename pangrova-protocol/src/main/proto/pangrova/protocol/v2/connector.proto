@@ -305,6 +305,9 @@ message LanceScalarIndexReadSelection {
   optional sint64 equals_i64 = 4;
   uint64 physical_rows = 5;
   LancePartitionReadReceipts exact_read_receipts = 6;
+  // Format-derived name of field_id in the exact immutable manifest. The
+  // original ReadRel must bind its actual typed equality to this same field.
+  string field_name = 7;
 }
 
 message PhysicalFileScanDetail {
