@@ -81,12 +81,18 @@ public final class IssuedSdkWorkerTestDriver {
     /** All original pages share one Worker session and one original physical allocation. */
     public static byte[] produceBatches(TaskRequest request, ConnectorOutputTableHandle handle,
             CatalogResourceResolver resolver, Runnable afterBind, Long[]... pages) throws IOException {
+        return produceBatches(request, DmlOperation.valueOf(handle.writeMode()), resolver, afterBind, pages);
+    }
+
+    /** The same original Arrow adapter, using the shared DML mode for an installed private format handle. */
+    public static byte[] produceBatches(TaskRequest request, DmlOperation mode, CatalogResourceResolver resolver,
+            Runnable afterBind, Long[]... pages) throws IOException {
         String task = request.getAttempt().getTaskId();
         try (var executor = new NativeWriteExecutor(resolver)) {
             executor.bindTask(task, request);
             try {
                 afterBind.run();
-                long write = executor.beginWrite(new WriteDescriptor(DmlOperation.valueOf(handle.writeMode()),
+                long write = executor.beginWrite(new WriteDescriptor(mode,
                         List.of(new WriteDescriptor.ColumnSchema("id", "BIGINT")),
                         Map.of("taskId", task, WriteDescriptor.FILE_FORMAT_PROPERTY, "PARQUET")));
                 int rows = 0;

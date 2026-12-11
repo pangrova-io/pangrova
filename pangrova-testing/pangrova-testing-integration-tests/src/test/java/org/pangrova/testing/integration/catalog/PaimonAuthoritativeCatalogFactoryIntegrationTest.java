@@ -1,5 +1,18 @@
 package org.pangrova.testing.integration.catalog;
 
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.coordinator.task.TaskJournalEventContext;
+import org.pangrova.coordinator.task.TaskPhysicalWriteInventory;
+import org.pangrova.persistence.query.api.state.StateJournalConfig;
+import org.pangrova.persistence.query.postgresql.state.JdbcQueryStateJournal;
+import org.pangrova.protocol.catalog.OriginalSdkWriteAdmission;
+import org.pangrova.protocol.catalog.PaimonWorkerWriteReceipt;
+import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
+import org.pangrova.protocol.v2.WriteOutputBinding;
+import org.pangrova.query.api.journal.TaskIssuance;
+import org.pangrova.query.api.journal.TaskStateEvent;
+import org.pangrova.testing.integration.e2e.write.IssuedSdkWorkerTestDriver;
+import org.pangrova.worker.enums.DmlOperation;
 import org.pangrova.coordinator.feature.DatasetSelectedSourceEvidence;
 import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
@@ -63,6 +76,7 @@ import java.util.UUID;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -253,6 +267,120 @@ class PaimonAuthoritativeCatalogFactoryIntegrationTest {
         try (var remaining = Files.list(drafts)) {
             assertThat(remaining).isEmpty();
         }
+    }
+
+    /** Actual installed Worker SDK receives the original task and publishes two exact generations. */
+    static void exerciseScopedIssuedPositive(DataSource db, Path scratch, Path coordinatorPlugins,
+            Path workerPlugins) throws Exception {
+        exerciseEndpoint(db, scratch, wire -> {
+            var host = PaimonAuthoritativeCatalogFactoryIntegrationTest.class.getClassLoader();
+            assertThatThrownBy(() -> host.loadClass("org.apache.paimon.catalog.CatalogFactory"))
+                    .isInstanceOf(ClassNotFoundException.class);
+            var warehouse = "oss://pg-issued-" + UUID.randomUUID().toString().replace("-", "") + "/wh";
+            var properties = Map.of("warehouse", warehouse, "native.storage.oss.endpoint", wire.endpoint(),
+                    "native.storage.oss.region", "cn-hangzhou", "native.storage.oss.path-style-access", "true",
+                    "native.storage.oss.tls-enabled", "true", "native.storage.oss.access-key", "fixture",
+                    "native.storage.oss.secret-key", "fixture");
+            var descriptor = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "paimon", CatalogState.ACTIVE,
+                    properties, "", Set.of("tenant"));
+            new PostgresCatalogDeploymentRepository(db).saveCatalogDescriptor(descriptor);
+            var deployment = new SourceCatalogDeployment("lake", descriptor.incarnationId(), 1);
+            PaimonInitialRegistrationFixture.grantCreate(db);
+            var drafts = Files.createDirectory(scratch.resolve("issued-drafts"));
+            var retained = new JdbcPaimonRetainedPublications(db);
+            try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 100, 16, 24, 1024));
+                 var endpoint = new PaimonIssuedWorkerIntegrationTest.OriginalCatalogEndpoint(db)) {
+                var first = scopedCatalog(db, coordinatorPlugins, deployment, (catalog, owner) -> {
+                    var created = PaimonInitialRegistrationFixture.create(db, catalog, "tenant",
+                            "CREATE TABLE lake.db.docs (id BIGINT) WITH ('file.format'='parquet')");
+                    return appendScopedIssued(db, catalog, owner, created.root().tableUuid(), journal,
+                            endpoint, retained, workerPlugins, drafts, 101);
+                });
+                var second = scopedCatalog(db, coordinatorPlugins, deployment, (catalog, owner) -> {
+                    assertThat(owner).isNotSameAs(first.owner());
+                    return appendScopedIssued(db, catalog, owner, first.publication().root().tableUuid(), journal,
+                            endpoint, retained, workerPlugins, drafts, 202);
+                });
+                assertThat(first.publication().snapshot()).isOne();
+                assertThat(second.publication().snapshot()).isEqualTo(2);
+                scopedCatalog(db, coordinatorPlugins, deployment, (catalog, owner) -> {
+                    int requests = wire.requests().size();
+                    assertThat(catalog.replay(first.intent(), first.publication().root().tableUuid()))
+                            .isEqualTo(first.publication());
+                    assertThat(catalog.replay(second.intent(), second.publication().root().tableUuid()))
+                            .isEqualTo(second.publication());
+                    assertThat(wire.requests()).hasSize(requests);
+                    var history = new ArrayList<Long>();
+                    var current = new ArrayList<Long>();
+                    catalog.read(first.publication().reference(), first.pin(), row -> history.add(row.getLong("id")));
+                    catalog.read(second.publication().reference(), second.pin(), row -> current.add(row.getLong("id")));
+                    assertThat(history).containsExactly(101L);
+                    assertThat(current).containsExactlyInAnyOrder(101L, 202L);
+                    catalog.revoke(first.publication(), first.pin());
+                    catalog.revoke(second.publication(), second.pin());
+                    return null;
+                });
+            }
+            assertThat(wire.requests()).noneMatch(request -> "DELETE".equals(request.method()));
+            assertThat(count(db, "paimon_catalog_publications")).isEqualTo(2);
+            try (var remaining = Files.list(drafts)) {
+                assertThat(remaining).isEmpty();
+            }
+        });
+    }
+
+    private static ScopedPublication appendScopedIssued(DataSource db, PaimonAuthoritativeCatalogFactory.Catalog catalog,
+            ClassLoader coordinatorOwner, UUID table, JdbcQueryStateJournal journal,
+            PaimonIssuedWorkerIntegrationTest.OriginalCatalogEndpoint endpoint, JdbcPaimonRetainedPublications retained,
+            Path workerPlugins, Path drafts, long row) throws Exception {
+        var plan = catalog.planAppend("tenant", table);
+        var owner = PaimonIssuedWorkerIntegrationTest.owner(db);
+        var seed = PaimonIssuedWorkerIntegrationTest.seedRequest(WriteOutputBinding.parseFrom(plan.outputWire()),
+                plan, owner, 0);
+        var identity = new WorkerExecutionIdentity("00000000-0000-0000-0000-000000000001",
+                "00000000-0000-0000-0000-000000000002");
+        var request = seed.toBuilder().setAttempt(seed.getAttempt().toBuilder()
+                .setWorkerExecutionIdentity(identity.toProto())).build();
+        var admission = (OriginalSdkWriteAdmission.PaimonAppend) catalog.dispatchPlan(owner, plan).allocate(request);
+        var context = TaskJournalEventContext.create(request.getAttempt(), 0, System.currentTimeMillis());
+        var drain = new TaskIssuance.DrainIdentity(Sha256Digests.sha256Hex(request.getAttempt().toByteArray()), false);
+        var issuance = new TaskIssuance("localhost", 8081, owner.ownerIncarnation(), owner.fencingToken(),
+                admission.original().seal().toByteArray(), TaskPhysicalWriteInventory.projectSdk(request, admission.allocation()),
+                TaskPhysicalWriteInventory.projectSdkReadRoots(request, admission, null), drain);
+        String task = request.getAttempt().getTaskId();
+        journal.appendTaskIssuancesSync(List.of(new TaskStateEvent(context, owner.executionId(), task, "worker-1",
+                "SCHEDULED", 1, 0, issuance)));
+
+        var caller = Thread.currentThread().getContextClassLoader();
+        var workerOwner = new AtomicReference<ClassLoader>();
+        byte[] fragment;
+        try (var runtime = endpoint.scopedRuntime(workerPlugins, retained, drafts)) {
+            fragment = IssuedSdkWorkerTestDriver.produceBatches(request, DmlOperation.INSERT, runtime, () -> {
+                var resources = runtime.resolve(task);
+                var loader = resources.outputHandle().getClass().getClassLoader();
+                assertThat(loader).isNotSameAs(coordinatorOwner).isNotSameAs(caller);
+                try {
+                    var sdk = loader.loadClass("org.apache.paimon.catalog.CatalogFactory");
+                    assertThat(sdk.getClassLoader()).isSameAs(loader);
+                    assertThat(Path.of(sdk.getProtectionDomain().getCodeSource().getLocation().toURI()).toRealPath())
+                            .startsWith(workerPlugins.toRealPath()).hasFileName("paimon-core-2.1.1.jar");
+                } catch (Exception failure) {
+                    throw new IllegalStateException("Cannot prove the issued private Worker SDK owner", failure);
+                }
+                workerOwner.set(loader);
+                assertThat(runtime.cachedCatalogRevisionCount()).isZero();
+            }, new Long[] {row});
+            assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(caller);
+        }
+        assertThat(workerOwner.get().getResource("META-INF/services/" + PaimonCatalogFormat.class.getName())).isNull();
+        assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(caller);
+        assertThat(PaimonWorkerWriteReceipt.decode(fragment).object().uri()).isEqualTo(admission.original().uri());
+        PaimonIssuedWorkerIntegrationTest.finish(journal, owner, task, "FINISHED");
+        PaimonIssuedWorkerIntegrationTest.record(db, plan, owner, List.of(fragment));
+        var publication = catalog.appendIssued(owner, table, drafts);
+        var pin = new SnapshotPinOwner(UUID.randomUUID().toString(), 0, "scoped-original-worker");
+        catalog.pin(publication, pin);
+        return new ScopedPublication(publication, owner, pin, coordinatorOwner);
     }
 
     private static List<String> readRetained(PaimonAuthoritativeCatalogFactory.Catalog catalog,

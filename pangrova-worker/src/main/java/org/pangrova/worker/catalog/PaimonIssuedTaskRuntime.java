@@ -35,6 +35,26 @@ final class PaimonIssuedTaskRuntime implements AutoCloseable {
             Path drafts, long spoolLimit) {
         var format = plugins.acquireBundledService("paimon", PaimonCatalogFormat.class).orElseThrow(
                 () -> new IllegalStateException("Expected one bundled authoritative Paimon format service"));
+        return open(format, authority, drafts, spoolLimit);
+    }
+
+    static PaimonIssuedTaskRuntime qualifyScoped(ConnectorPluginInventory plugins, ClassLoader host,
+            PaimonTaskReadAccess authority, Path drafts, long spoolLimit) {
+        var format = plugins.acquireService("paimon", PaimonCatalogFormat.class).orElseThrow(
+                () -> new IllegalStateException("Expected one installed authoritative Paimon format service"));
+        try {
+            if (format.call(service -> service.getClass().getClassLoader()) == host) {
+                throw new IllegalStateException("Scoped qualification requires the installed private Paimon service");
+            }
+        } catch (RuntimeException | Error failure) {
+            org.pangrova.common.lifecycle.ResourceCloser.closeOnFailure(failure, format);
+            throw failure;
+        }
+        return open(format, authority, drafts, spoolLimit);
+    }
+
+    private static PaimonIssuedTaskRuntime open(ConnectorServiceLease<PaimonCatalogFormat> format,
+            PaimonTaskReadAccess authority, Path drafts, long spoolLimit) {
         try {
             return new PaimonIssuedTaskRuntime(format, authority, drafts, spoolLimit);
         } catch (RuntimeException | Error failure) {

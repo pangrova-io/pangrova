@@ -833,16 +833,7 @@ public class PaimonIssuedWorkerIntegrationTest {
             var output = binding.getConnector().getOutputHandle();
             var handle = (PaimonOutputTableHandle) new PaimonOutputHandleCodec().deserialize(output.getCodecVersion(),
                     output.getPayload().toByteArray());
-            var request = CanonicalTaskRequestTestFixture.builder("paimon-issued-" + part, owner.executionId(), 1, part,
-                    TaskKind.TASK_KIND_WRITE, new byte[]{1, 2, 3});
-            request.setAttempt(request.getAttempt().toBuilder().setExecutionOwner(
-                    ExecutionOwnerIdentity.newBuilder().setOwnerId(owner.ownerId())
-                            .setOwnerIncarnation(owner.ownerIncarnation()).setFencingToken(owner.fencingToken())));
-            request.setSecurity(SecurityContext.newBuilder().setTenantId(plan.root().tenant()).setPrincipal("alice"));
-            request.setExecutionOptions(TaskExecutionOptions.newBuilder().setWrite(WriteTaskOptions.newBuilder()
-                    .setTargetTable("lake.db.docs").setWriteMode("INSERT").setFileFormat(FileFormat.FILE_FORMAT_PARQUET)
-                    .setOutputBinding(binding)));
-            return new PlannedTask(request.build(), handle);
+            return new PlannedTask(seedRequest(binding, plan, owner, part), handle);
         }
 
         private List<Issued> issueCohort(Planned plan, ExecutionAnchor owner, int count) throws Exception {
@@ -914,6 +905,19 @@ public class PaimonIssuedWorkerIntegrationTest {
 
     }
 
+    static TaskRequest seedRequest(WriteOutputBinding binding, Planned plan, ExecutionAnchor owner, int part) {
+        var request = CanonicalTaskRequestTestFixture.builder("paimon-issued-" + part, owner.executionId(), 1, part,
+                TaskKind.TASK_KIND_WRITE, new byte[]{1, 2, 3});
+        request.setAttempt(request.getAttempt().toBuilder().setExecutionOwner(
+                ExecutionOwnerIdentity.newBuilder().setOwnerId(owner.ownerId())
+                        .setOwnerIncarnation(owner.ownerIncarnation()).setFencingToken(owner.fencingToken())));
+        request.setSecurity(SecurityContext.newBuilder().setTenantId(plan.root().tenant()).setPrincipal("alice"));
+        request.setExecutionOptions(TaskExecutionOptions.newBuilder().setWrite(WriteTaskOptions.newBuilder()
+                .setTargetTable("lake.db.docs").setWriteMode("INSERT").setFileFormat(FileFormat.FILE_FORMAT_PARQUET)
+                .setOutputBinding(binding)));
+        return request.build();
+    }
+
     private static void assertBeforeTransport(DataSource db, TaskStateEvent fact,
             org.pangrova.protocol.catalog.OriginalSdkWriteIssuance original) {
         try (var connection = db.getConnection(); var query = connection.prepareStatement("""
@@ -935,8 +939,12 @@ public class PaimonIssuedWorkerIntegrationTest {
     }
 
     private static void finish(JdbcQueryStateJournal journal, ExecutionAnchor owner, Issued issued, String state) {
+        finish(journal, owner, issued.allocation().taskId(), state);
+    }
+
+    static void finish(JdbcQueryStateJournal journal, ExecutionAnchor owner, String task, String state) {
         journal.appendTaskEventSync(new TaskStateEvent(JournalEventContext.create(System.currentTimeMillis(),
-                owner.ownerId()), owner.executionId(), issued.allocation().taskId(), WORKER, state, 1, 1, null,
+                owner.ownerId()), owner.executionId(), task, WORKER, state, 1, 1, null,
                 new TaskStateEvent.ReportAuthority(owner.ownerIncarnation(), owner.fencingToken())));
     }
 
@@ -983,7 +991,7 @@ public class PaimonIssuedWorkerIntegrationTest {
     }
 
     /** Existing authenticated deployment endpoint over the real repository; not a new task transport. */
-    private static final class OriginalCatalogEndpoint implements AutoCloseable {
+    static final class OriginalCatalogEndpoint implements AutoCloseable {
         private static final String INTERNAL_AUTH = "paimon-original-catalog-fixture";
         private final CatalogRegistry catalogs;
         private final AuthenticationManager authentication;
@@ -1025,6 +1033,12 @@ public class PaimonIssuedWorkerIntegrationTest {
                     getClass().getClassLoader(), retained, drafts, 16L * 1024 * 1024);
         }
 
+        WorkerCatalogRuntime scopedRuntime(Path plugins, JdbcPaimonRetainedPublications retained, Path drafts) {
+            return org.pangrova.worker.catalog.PaimonIssuedWorkerFixture.discover(
+                    "http://127.0.0.1:" + EmbeddedHttpServerFactory.getPort(server), INTERNAL_AUTH,
+                    getClass().getClassLoader(), plugins, retained, drafts, 16L * 1024 * 1024);
+        }
+
         @Override public void close() throws Exception {
             try {
                 server.stop();
@@ -1038,12 +1052,12 @@ public class PaimonIssuedWorkerIntegrationTest {
         }
     }
 
-    private static ExecutionAnchor owner(DataSource db) {
+    static ExecutionAnchor owner(DataSource db) {
         return new JdbcExecutionAnchorStore(db).tryAcquire(UUID.randomUUID().toString(), "node", "process",
                 Duration.ofMinutes(10)).orElseThrow();
     }
 
-    private static void record(DataSource db, Planned plan, ExecutionAnchor owner, List<byte[]> fragments) {
+    static void record(DataSource db, Planned plan, ExecutionAnchor owner, List<byte[]> fragments) {
         var table = new QualifiedTableName("lake", "db", "docs");
         var auth = DeferredAuthorizationScopeCodec.encodeWriteReceipt(new DeferredAuthorizationScope(
                 List.of(new DeferredAuthorizationScope.TablePermission(table, Set.of(), Privilege.INSERT,

@@ -87,6 +87,15 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
                 false, false);
     }
 
+    /** Package-local qualification seam; the bundled admission and ordinary bootstrap stay unchanged. */
+    static WorkerCatalogRuntime qualifyScopedIssuedPaimon(String coordinatorUrl, String internalAuthSecret,
+            ClassLoader classLoader, Path pluginDirectory, PaimonTaskReadAccess authority, Path drafts,
+            long spoolLimit) {
+        return open(coordinatorUrl, internalAuthSecret, classLoader, Optional.of(pluginDirectory),
+                plugins -> Optional.of(PaimonIssuedTaskRuntime.qualifyScoped(
+                        plugins, classLoader, authority, drafts, spoolLimit)), false, false);
+    }
+
     /** Trusted, in-process qualification only. Normal Worker bootstrap never installs this owner. */
     @Internal
     public static WorkerCatalogRuntime discoverTrainingArtifactQualification(String coordinatorUrl,

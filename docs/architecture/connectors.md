@@ -124,6 +124,16 @@ retained request signature; the Paimon implementation and its SDK stay
 private. This is an explicit qualification candidate, not a change to the
 bundled production Coordinator/Worker admission or to Native qualification.
 
+To qualify the original issued Worker append adapter in the same controlled
+local test JVM, supply the installed Worker plugin root as the third argument.
+Use a **separate fresh disposable PostgreSQL database** for this invocation;
+the original two-argument qualification remains independent. Neither host
+classpath may contain the Paimon implementation or its SDK. This exercises
+the existing durable task issuance, real catalog deployment endpoint, scoped
+Worker and Coordinator loaders, JVM Arrow batches, SDK-written object receipts,
+two original append publications and historical replay. It does not execute
+the full Native engine or change the ordinary Worker admission.
+
 `ConnectorQueryAuthority` owns operation admission and drain evidence without
 depending on metadata. `.api.metadata.ConnectorMetadataScope` adds retained metadata
 and cleanup to the same state-bound query owner. Metadata consumers require that
