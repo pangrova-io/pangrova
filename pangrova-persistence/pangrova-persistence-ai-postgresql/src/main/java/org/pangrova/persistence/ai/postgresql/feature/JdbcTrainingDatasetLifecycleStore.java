@@ -820,7 +820,7 @@ public final class JdbcTrainingDatasetLifecycleStore
             }
             try (var statement = connection.prepareStatement("UPDATE training_dataset_lifecycle SET state='PUBLISHED',"
                     + "snapshot_manifest_sha256=?,snapshot_source_identity=?,snapshot_published_at=?,updated_at=?,"
-                    + "snapshot_member_vector=CASE WHEN public_snapshot_vector "
+                    + "snapshot_member_vector=CASE WHEN public_source_vector "
                     + "THEN dataset_snapshot_member_vector(training_dataset_lifecycle) END"
                     + WHERE_KEY)) {
                 statement.setString(1, publication.manifestSha256());
@@ -1013,7 +1013,7 @@ public final class JdbcTrainingDatasetLifecycleStore
                 row.getString("output_schema_sha256"), getInstant(row, "retention_until"), row.getString("pin_owner"),
                 TrainingDatasetReadStrategy.valueOf(row.getString("read_strategy")),
                     row.getString("source_catalog_sha256"),
-                row.getBoolean("private_singleton_qualification"), row.getBoolean("public_snapshot_vector"));
+                row.getBoolean("private_singleton_qualification"), row.getBoolean("public_source_vector"));
         var bytes = row.getBytes("authorization_scope_bytes");
         Optional<Intent> intent = bytes == null ? Optional.empty() : Optional.of(new Intent(
                 row.getString("publication_principal"), DeferredAuthorizationScopeCodec.decode(bytes)));

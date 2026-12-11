@@ -71,7 +71,7 @@ public interface TrainingDatasetLifecycleStore {
                       String outputSchemaSha256, Instant retentionUntil, String pinOwner,
                       TrainingDatasetReadStrategy strategy, String sourceCatalogSha256, boolean
                           privateSingletonQualification,
-                      boolean publicSnapshotVector) {
+                      boolean publicSourceVector) {
         public Definition(Key key, Source source, List<String> columns, String outputSchemaBase64,
                 String outputSchemaSha256, Instant retentionUntil, String pinOwner,
                 TrainingDatasetReadStrategy strategy, String sourceCatalogSha256, boolean
@@ -103,9 +103,8 @@ public interface TrainingDatasetLifecycleStore {
             requireText(pinOwner, "pin owner");
             Objects.requireNonNull(strategy);
             requireDigest(sourceCatalogSha256);
-            if (publicSnapshotVector && (privateSingletonQualification
-                || strategy != TrainingDatasetReadStrategy.SNAPSHOT)) {
-                throw new IllegalArgumentException("Public source vectors require ordinary SNAPSHOT definitions");
+            if (publicSourceVector && privateSingletonQualification) {
+                throw new IllegalArgumentException("Public source vectors cannot be private singleton qualifications");
             }
             if (privateSingletonQualification && (strategy != TrainingDatasetReadStrategy.SNAPSHOT
                     || !"PAIMON".equals(source.format()))) {
@@ -114,15 +113,28 @@ public interface TrainingDatasetLifecycleStore {
             }
         }
 
-        /** Materialized vectors are qualified internally only; ordinary materialization remains singleton. */
+        /** A public snapshot vector always retains its original snapshot proof. */
+        public boolean publicSnapshotVector() {
+            return publicSourceVector && strategy == TrainingDatasetReadStrategy.SNAPSHOT;
+        }
+
+        /** A materialized vector uses the original exact retained export, regardless of its admission mode. */
+        public boolean retainedMaterializedVector(int count) {
+            return strategy == TrainingDatasetReadStrategy.MATERIALIZED && !privateSingletonQualification
+                    && count >= 2 && count <= DatasetSourceHold.MAX_SOURCES;
+        }
+
         public boolean privateMaterializedVector(int count) {
-            return strategy == TrainingDatasetReadStrategy.MATERIALIZED && !publicSnapshotVector
-                    && !privateSingletonQualification && count >= 2 && count <= DatasetSourceHold.MAX_SOURCES;
+            return retainedMaterializedVector(count) && !publicSourceVector;
+        }
+
+        public boolean publicMaterializedVector(int count) {
+            return retainedMaterializedVector(count) && publicSourceVector;
         }
 
         /** A singleton is a qualification only with its immutable positive definition mode. */
         public boolean qualifiesMemberCount(int count) {
-            return strategy == TrainingDatasetReadStrategy.SNAPSHOT && !publicSnapshotVector
+            return strategy == TrainingDatasetReadStrategy.SNAPSHOT && !publicSourceVector
                     && (privateSingletonQualification
                     ? count == 1 : count >= 2 && count <= DatasetSourceHold.MAX_SOURCES);
         }

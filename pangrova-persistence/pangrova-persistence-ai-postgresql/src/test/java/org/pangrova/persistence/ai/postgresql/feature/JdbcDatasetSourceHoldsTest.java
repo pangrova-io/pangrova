@@ -76,6 +76,41 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
         verifyPhysicalUnion(MigratedPostgres.create());
     }
 
+    @Test
+    void sourceVectorModeKeepsOrdinaryPrivateAndPublicReadStrategiesDistinct() throws SQLException {
+        verifySourceVectorModes(MigratedPostgres.create());
+    }
+
+    /** Ordinary durable enrollment preserves each explicitly selected immutable definition mode. */
+    static void verifySourceVectorModes(DataSource db) {
+        var first = new Source("cat.raw.a", "4", "ICEBERG", "uuid-a", "s3://bucket/a", "schema-a");
+        var second = new Source("cat.raw.b", "7", "LANCE", "uuid-b", "s3://bucket/b", "schema-b");
+        for (boolean publicVector : List.of(false, true)) {
+            var name = publicVector ? "public_materialized_mode" : "private_materialized_mode";
+            var key = new Key(new TrainingDatasetId("tenant-a", "lake", "ml", name), publicVector ? 314 : 313);
+            var original = definition(key, first);
+            var durable = new Definition(key, first, original.columns(), original.outputSchemaBase64(),
+                    original.outputSchemaSha256(), original.retentionUntil(), original.pinOwner(),
+                    TrainingDatasetReadStrategy.MATERIALIZED, SHA, false, publicVector);
+            var logical = catalog(key, first, second);
+            String json = logical.definitionJson().replace("\"SNAPSHOT\"", "\"MATERIALIZED\"");
+            logical = new TrainingDatasetVersion(key.id(), key.version(), logical.ownerPrincipal(),
+                    logical.sourceSnapshots(), logical.featureVersions(), logical.labelColumn(), logical.normalizedPlan(),
+                    logical.normalizedPlanSha256(), logical.splitKind(), logical.splitSeed(), logical.splitSpecJson(),
+                    logical.schemaJson(), logical.lineageJson(), json, Sha256Digests.sha256Hex(json), NOW);
+            var primary = new DatasetSourceHold(first, SHA, "manifest-a", durable.pinOwner());
+            var owner = store(db);
+            owner.createWithSources(logical, durable, List.of(primary, secondary(durable, second)), false, NOW);
+            var reopened = store(db).find(key).orElseThrow().definition();
+            assertThat(reopened).isEqualTo(durable);
+            assertThat(reopened.retainedMaterializedVector(2)).isTrue();
+            assertThat(reopened.privateMaterializedVector(2)).isEqualTo(!publicVector);
+            assertThat(reopened.publicMaterializedVector(2)).isEqualTo(publicVector);
+            assertThat(reopened.publicSnapshotVector()).isFalse();
+            assertThat(owner.sourceHolds(key)).hasSize(2);
+        }
+    }
+
     /** Two ordinary immutable table selections sharing one physical object retain UNION ALL multiplicity. */
     static void verifyPhysicalUnion(DataSource db) {
         String root = "s3://bucket/table";

@@ -683,6 +683,9 @@ public final class TrainingDatasetStatementService {
         var members = authorizeSource(version, candidate, session);
         authorizeTarget(key, session);
         boolean qualifiedCandidate = version.definition().privateMaterializedVector(members.size());
+        if (version.definition().publicMaterializedVector(members.size())) {
+            throw invalid("Public materialized Dataset requires a qualified release deployment");
+        }
         if (admission == MaterializedReadAdmission.ORDINARY && qualifiedCandidate) {
             throw invalid("Private materialized Dataset qualification has no public description or read route");
         }
@@ -743,9 +746,9 @@ public final class TrainingDatasetStatementService {
         var version = requireExportVersion(job);
         var key = version.definition().key();
         var stored = lifecycle.sourceHolds(key);
-        if (!version.definition().privateMaterializedVector(stored.size())) {
+        if (!version.definition().retainedMaterializedVector(stored.size())) {
             throw new org.pangrova.generation.api.exception.GenerationSourceUnqualifiedException(
-                    "Exact materialized receipt planning requires its original private retained vector");
+                    "Exact materialized receipt planning requires its original retained vector");
         }
         var logical = catalog.findTrainingDataset(key.id(), key.version()).orElseThrow();
         var members = DatasetRetainedSourceAuthority.validate(version, logical, stored);
@@ -900,7 +903,7 @@ public final class TrainingDatasetStatementService {
         var key = version.definition().key();
         var stored = lifecycle.sourceHolds(key);
         if (version.definition().publicSnapshotVector()
-                || version.definition().privateMaterializedVector(stored.size())) {
+                || version.definition().retainedMaterializedVector(stored.size())) {
             var logical = catalog.findTrainingDataset(key.id(), key.version()).orElseThrow();
             var members = DatasetRetainedSourceAuthority.validate(version, logical, stored);
             DatasetRetainedSourceAuthority.requirePinned(version, members);
