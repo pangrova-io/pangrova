@@ -32,6 +32,7 @@ import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import org.pangrova.coordinator.feature.enums.RetainedDescriptorUse;
 
 class DatasetPhysicalSplitPlanTest {
@@ -303,17 +304,26 @@ class DatasetPhysicalSplitPlanTest {
             }
         };
         var enumerations = new AtomicInteger();
-        var first = DatasetPhysicalSplitManifest.openOrSeal(context(), route, store, key, intent, clock, visitor -> {
+        DatasetPhysicalManifest.Members inventory = visitor -> {
             enumerations.incrementAndGet();
             original.members().forEach(member ->
                     visitor.accept(new DatasetPhysicalManifest.Member(member.id(), member.file().encoded())));
-        });
-        var reopened = DatasetPhysicalSplitManifest.openOrSeal(context(), route, store, key, intent, clock, visitor -> {
-            enumerations.incrementAndGet();
-            var file = new DatasetPhysicalSplitPlan.QualifiedFile(exactFile("a.parquet", "v3"));
-            visitor.accept(new DatasetPhysicalManifest.Member(DatasetPhysicalSplitPlan.memberId(context(), file),
-                    file.encoded()));
-        });
+        };
+        var prior = plan(List.of(exactFile("prior.parquet", "v1"))).begin().orElseThrow();
+        var priorPlan = Optional.of(prior.planSha256());
+        assertThatThrownBy(() -> DatasetPhysicalSplitManifest.open(
+                context(), route, store, key, intent, clock, priorPlan, inventory))
+                .isInstanceOf(IllegalStateException.class).hasMessage("Checkpoint belongs to another Dataset plan");
+        assertThat(enumerations.get()).isZero();
+        assertThat(storedHeader.get()).isNull();
+        assertThat(storedPages).isEmpty();
+        var first = DatasetPhysicalSplitManifest.open(context(), route, store, key, intent, clock,
+                Optional.empty(), inventory);
+        assertThatThrownBy(() -> DatasetPhysicalSplitManifest.open(
+                context(), route, store, key, intent, clock, priorPlan, inventory))
+                .isInstanceOf(IllegalStateException.class).hasMessage("Checkpoint belongs to another Dataset plan");
+        var reopened = DatasetPhysicalSplitManifest.open(context(), route, store, key, intent, clock,
+                Optional.of(first.sha256()), inventory);
         assertThat(enumerations.get()).isEqualTo(1);
         assertThat(storedPages).hasSize(2);
         assertThat(readPages.get()).isZero();
@@ -347,7 +357,10 @@ class DatasetPhysicalSplitPlanTest {
         int readsBefore = readPages.get() + pointReads.get();
         while (true) {
             int before = readPages.get() + pointReads.get();
-            var page = reopened.metadataPage(cursor, 100);
+            var cursorPlan = cursor.map(DatasetPhysicalSplitPlan.MetadataCursor::planSha256);
+            var discoveredPlan = DatasetPhysicalSplitManifest.open(
+                    context(), route, store, key, intent, clock, cursorPlan, inventory);
+            var page = discoveredPlan.metadataPage(cursor, 100);
             assertThat(page.memberIds()).hasSizeBetween(1, 100);
             assertThat(readPages.get() + pointReads.get() - before).isBetween(1, 2);
             discovered.addAll(page.memberIds());

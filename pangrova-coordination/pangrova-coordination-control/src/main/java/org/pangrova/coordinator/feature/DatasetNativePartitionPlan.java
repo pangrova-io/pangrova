@@ -40,7 +40,7 @@ final class DatasetNativePartitionPlan {
 
     static Stored prepare(TrainingDatasetStatementService.SnapshotRead read,
             CatalogRegistry registry, TrainingDatasetSourceRetention retention,
-            TrainingDatasetLifecycleStore lifecycle, Clock clock) {
+            TrainingDatasetLifecycleStore lifecycle, Clock clock, Optional<String> expectedPlanSha256) {
         var source = read.version().definition().source();
         var fence = read.session().snapshotReadFence().orElseThrow();
         if (ExactSourceReadContract.locatorKind(source.format())
@@ -70,8 +70,9 @@ final class DatasetNativePartitionPlan {
                     scan.readBinding().orElseThrow(), session);
             DatasetPhysicalLocator.requireAcceptedPublication(read.version(), route.revisionScopeSha256(),
                     SourceSnapshotCodec.publication(accepted));
-            var manifest = DatasetStoredManifest.openOrSeal(context, lifecycle.physicalManifests(),
-                    read.version().definition().key(), read.intent(), clock, visitor ->
+            var manifest = DatasetStoredManifest.open(context.manifestSha256(), context.storageScopeSha256(),
+                    lifecycle.physicalManifests(), read.version().definition().key(), read.intent(), clock,
+                    expectedPlanSha256, visitor ->
                             DatasetRetainedSourceAuthority.visitRetainedSplits(read.version(), read.members(),
                                     read.session(), read.relation(), registry, retention, read.validateOwner(),
                                     DatasetPhysicalSplitPlan.durableEnrollmentBudget(),

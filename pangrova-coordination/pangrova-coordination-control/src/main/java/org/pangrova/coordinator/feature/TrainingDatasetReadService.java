@@ -574,11 +574,12 @@ public final class TrainingDatasetReadService {
     public CompletionStage<PhysicalMember> discoverPhysicalMember(Key key, String manifestSha256,
             java.util.Optional<DatasetPhysicalSplitPlan.Checkpoint> checkpoint, QuerySession caller) {
         Objects.requireNonNull(checkpoint);
-        return discoverPhysicalMetadata(key, manifestSha256, caller, plan -> {
-            var next = checkpoint.isEmpty() ? plan.begin() : plan.resume(checkpoint.orElseThrow());
-            return new PhysicalMember(manifestSha256, plan.sha256(),
-                    next.map(DatasetPhysicalSplitPlan.Checkpoint::token).orElse(null), next.isEmpty());
-        });
+        return discoverPhysicalMetadata(key, manifestSha256, caller,
+                checkpoint.map(DatasetPhysicalSplitPlan.Checkpoint::planSha256), plan -> {
+                    var next = checkpoint.isEmpty() ? plan.begin() : plan.resume(checkpoint.orElseThrow());
+                    return new PhysicalMember(manifestSha256, plan.sha256(),
+                            next.map(DatasetPhysicalSplitPlan.Checkpoint::token).orElse(null), next.isEmpty());
+                }, false);
     }
 
     /** Private metadata-only work allocation. Tokens are starts, not consumption or read receipts. */
@@ -626,25 +627,23 @@ public final class TrainingDatasetReadService {
         if (limit <= 0 || limit > DatasetPhysicalManifest.MAX_PAGE_MEMBERS) {
             throw new IllegalArgumentException("Invalid Dataset metadata page limit");
         }
-        return discoverPhysicalMetadata(key, manifestSha256, caller, plan -> {
-            var page = plan.metadataPage(after, limit);
-            var tokens = page.memberIds().stream()
-                    .map(id -> new DatasetPhysicalSplitPlan.Checkpoint(plan.sha256(), id, -1).token()).toList();
-            return new PhysicalMemberPage(manifestSha256, plan.sha256(), tokens,
-                    page.next().map(DatasetPhysicalSplitPlan.MetadataCursor::lastMemberId).orElse(null));
-        }, publicSupply);
+        return discoverPhysicalMetadata(key, manifestSha256, caller,
+                after.map(DatasetPhysicalSplitPlan.MetadataCursor::planSha256), plan -> {
+                    var page = plan.metadataPage(after, limit);
+                    var tokens = page.memberIds().stream()
+                            .map(id -> new DatasetPhysicalSplitPlan.Checkpoint(plan.sha256(), id, -1).token())
+                            .toList();
+                    return new PhysicalMemberPage(manifestSha256, plan.sha256(), tokens,
+                            page.next().map(DatasetPhysicalSplitPlan.MetadataCursor::lastMemberId).orElse(null));
+                }, publicSupply);
     }
 
     private <T> CompletionStage<T> discoverPhysicalMetadata(Key key, String manifestSha256, QuerySession caller,
-            Function<DatasetPhysicalManifestCursor, T> discover) {
-        return discoverPhysicalMetadata(key, manifestSha256, caller, discover, false);
-    }
-
-    private <T> CompletionStage<T> discoverPhysicalMetadata(Key key, String manifestSha256, QuerySession caller,
-            Function<DatasetPhysicalManifestCursor, T> discover, boolean publicSupply) {
+            Optional<String> expectedPlanSha256, Function<DatasetPhysicalManifestCursor, T> discover,
+            boolean publicSupply) {
         return discoverRetainedMetadata(key, manifestSha256, caller, "DATASET PHYSICAL MEMBER",
-                session -> discover.apply(statements.prepareQualificationManifest(key, manifestSha256, session,
-                        publicSupply ? this::requirePublicPhysical : ignored -> {})));
+                session -> discover.apply(statements.qualificationManifest(key, manifestSha256, session,
+                        expectedPlanSha256, publicSupply ? this::requirePublicPhysical : ignored -> {})));
     }
 
     private <T> CompletionStage<T> discoverRetainedMetadata(Key key, String manifestSha256, QuerySession caller,
@@ -974,7 +973,7 @@ public final class TrainingDatasetReadService {
             DatasetPhysicalSplitPlan.Checkpoint from, int maxRows, PhysicalLocatorPagePlan.Projection projection,
             Consumer<PhysicalPageScope> admittedScope, boolean publicSupply) {
         if (!state.tryTransition(QueryState.PLANNING)) return cancelled();
-        var plan = statements.prepareVectorManifest(read);
+        var plan = statements.vectorManifest(read, Optional.of(from.planSha256()));
         var page = plan.preparePage(from, maxRows, projection.columns(), lease.expiresAt(), nativeReadReceipts);
         admittedScope.accept(PhysicalPageScope.of(lease, read.version().definition().outputSchemaSha256(),
                 page.from(), maxRows, projection.columns()));
@@ -993,7 +992,7 @@ public final class TrainingDatasetReadService {
             DatasetPhysicalSplitPlan.Checkpoint from, int maxRows, PhysicalLocatorPagePlan.Projection projection,
             Consumer<PhysicalPageScope> admittedScope) {
         if (!state.tryTransition(QueryState.PLANNING)) return cancelled();
-        var plan = statements.preparePhysicalManifest(read);
+        var plan = statements.physicalManifest(read, Optional.of(from.planSha256()));
         var page = plan.preparePage(from, read.relation(), maxRows, projection.columns());
         admittedScope.accept(PhysicalPageScope.of(lease, read.version().definition().outputSchemaSha256(),
                 page.from(), maxRows, projection.columns()));
@@ -1012,7 +1011,7 @@ public final class TrainingDatasetReadService {
             DatasetPhysicalSplitPlan.Checkpoint from, int maxRows, PhysicalLocatorPagePlan.Projection projection,
             Consumer<PhysicalPageScope> admittedScope) {
         if (!state.tryTransition(QueryState.PLANNING)) return cancelled();
-        var plan = statements.preparePartitionManifest(read);
+        var plan = statements.partitionManifest(read, Optional.of(from.planSha256()));
         var page = plan.preparePage(from, maxRows, projection.columns(), lease.expiresAt(), nativeReadReceipts);
         admittedScope.accept(PhysicalPageScope.of(lease, read.version().definition().outputSchemaSha256(),
                 page.from(), maxRows, projection.columns()));

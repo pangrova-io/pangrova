@@ -180,7 +180,7 @@ public final class DatasetPhysicalSplitPlan {
     /** Internal durable preparation, not a read lease or an exposed stable-cursor capability. */
     static DatasetPhysicalSplitManifest.StoredPlan prepareStored(TrainingDatasetStatementService.SnapshotRead read,
             CatalogRegistry registry, TrainingDatasetSourceRetention retention,
-            TrainingDatasetLifecycleStore lifecycle, java.time.Clock clock) {
+            TrainingDatasetLifecycleStore lifecycle, java.time.Clock clock, Optional<String> expectedPlanSha256) {
         var version = read.version();
         var guarded = read.session();
         var relation = read.relation();
@@ -209,9 +209,8 @@ public final class DatasetPhysicalSplitPlan {
             throw new IllegalStateException("Physical Dataset manifest requires one retained source");
         }
         retention.requirePhysicalPublicationScope(version, read.members().get(0), route);
-        return DatasetPhysicalSplitManifest.openOrSeal(context, route, lifecycle.physicalManifests(),
-                version.definition().key(),
-                version.intent().orElseThrow(), clock,
+        return DatasetPhysicalSplitManifest.open(context, route, lifecycle.physicalManifests(),
+                version.definition().key(), version.intent().orElseThrow(), clock, expectedPlanSha256,
                 visitor -> {
                     var publication = requireRoute(context, route);
                     var verifier = new DatasetPhysicalManifest.MemberVerifier(version, context.storageScopeSha256());

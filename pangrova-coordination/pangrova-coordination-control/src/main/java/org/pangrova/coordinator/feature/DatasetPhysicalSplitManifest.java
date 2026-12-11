@@ -100,12 +100,13 @@ final class DatasetPhysicalSplitManifest {
      * point-look up only the selected bounded page. The original seal verified the complete
      * ordered commitment under the retained lifecycle row lock.
      */
-    static StoredPlan openOrSeal(DatasetPhysicalSplitPlan.Context context, ObjectLocation route,
+    static StoredPlan open(DatasetPhysicalSplitPlan.Context context, ObjectLocation route,
             DatasetPhysicalManifest.Store store, TrainingDatasetLifecycleStore.Key key,
             TrainingDatasetLifecycleStore.Intent intent, java.time.Clock clock,
-            DatasetPhysicalManifest.Members enumerate) {
+            Optional<String> expectedPlanSha256, DatasetPhysicalManifest.Members enumerate) {
         var publication = DatasetPhysicalSplitPlan.requireRoute(context, route);
-        var manifest = DatasetStoredManifest.openOrSeal(context, store, key, intent, clock, enumerate,
+        var manifest = DatasetStoredManifest.open(context.manifestSha256(), context.storageScopeSha256(),
+                store, key, intent, clock, expectedPlanSha256, enumerate,
                 member -> decodeFile(context, route, publication, member));
         return new StoredPlan(context, manifest);
     }

@@ -94,17 +94,20 @@ public final class TrainingDatasetStatementService {
 
     @FunctionalInterface
     private interface PhysicalManifestPlanner {
-        DatasetPhysicalSplitManifest.StoredPlan prepare(SnapshotRead read, Clock clock);
+        DatasetPhysicalSplitManifest.StoredPlan prepare(SnapshotRead read, Clock clock,
+                Optional<String> expectedPlanSha256);
     }
 
     @FunctionalInterface
     private interface PartitionManifestPlanner {
-        DatasetNativePartitionPlan.Stored prepare(SnapshotRead read, Clock clock);
+        DatasetNativePartitionPlan.Stored prepare(SnapshotRead read, Clock clock,
+                Optional<String> expectedPlanSha256);
     }
 
     @FunctionalInterface
     private interface VectorManifestPlanner {
-        DatasetVectorPhysicalManifest.Stored prepare(SnapshotRead read, Clock clock);
+        DatasetVectorPhysicalManifest.Stored prepare(SnapshotRead read, Clock clock,
+                Optional<String> expectedPlanSha256);
     }
 
     @FunctionalInterface
@@ -207,12 +210,12 @@ public final class TrainingDatasetStatementService {
         qualification = DatasetRetainedSourceAuthority.qualificationPlanner(catalogs, retention);
         storageAuthority = version -> TrainingDatasetStorageAuthority.requireCurrent(catalogs, version,
                 lifecycle.sourceHolds(version.definition().key()).size());
-        physicalManifestPlanner = (read, lifecycleClock) -> DatasetPhysicalSplitPlan.prepareStored(
-                read, catalogs, retention, lifecycle, lifecycleClock);
-        partitionManifestPlanner = (read, lifecycleClock) -> DatasetNativePartitionPlan.prepare(
-                read, catalogs, retention, lifecycle, lifecycleClock);
-        vectorManifestPlanner = (read, lifecycleClock) -> DatasetVectorPhysicalManifest.prepare(
-                read, catalogs, retention, lifecycle, lifecycleClock);
+        physicalManifestPlanner = (read, lifecycleClock, expectedPlan) -> DatasetPhysicalSplitPlan.prepareStored(
+                read, catalogs, retention, lifecycle, lifecycleClock, expectedPlan);
+        partitionManifestPlanner = (read, lifecycleClock, expectedPlan) -> DatasetNativePartitionPlan.prepare(
+                read, catalogs, retention, lifecycle, lifecycleClock, expectedPlan);
+        vectorManifestPlanner = (read, lifecycleClock, expectedPlan) -> DatasetVectorPhysicalManifest.prepare(
+                read, catalogs, retention, lifecycle, lifecycleClock, expectedPlan);
         vectorManifestDescription = (version, logical, members) -> DatasetVectorPhysicalManifest.describe(
                 version, logical, members, catalogs, lifecycle, clock);
         this.clock = Objects.requireNonNull(clock);
@@ -1400,22 +1403,18 @@ public final class TrainingDatasetStatementService {
      * This API does not activate a read, return a Flight endpoint or qualify additional storage formats.
      */
     @org.pangrova.common.api.annotation.Internal
-    DatasetPhysicalManifestCursor prepareQualificationManifest(Key key, String manifestSha256, QuerySession caller) {
-        return prepareQualificationManifest(key, manifestSha256, caller, ignored -> {});
-    }
-
-    DatasetPhysicalManifestCursor prepareQualificationManifest(Key key, String manifestSha256, QuerySession caller,
-            Consumer<SnapshotRead> requireCohort) {
+    DatasetPhysicalManifestCursor qualificationManifest(Key key, String manifestSha256, QuerySession caller,
+            Optional<String> expectedPlanSha256, Consumer<SnapshotRead> requireCohort) {
         try (var operation = caller.queryAuthority().orElseThrow().enterOperation()) {
             var read = snapshotRead(key, caller, manifestSha256);
             requireCohort.accept(read);
             if (caller.queryAuthority().orElseThrow().isClosed()) {
                 throw invalid("Dataset physical metadata query closed during compilation");
             }
-            if (read.members().size() > 1) return prepareVectorManifest(read);
+            if (read.members().size() > 1) return vectorManifest(read, expectedPlanSha256);
             return switch (locatorDomain(read)) {
-                case OBJECT_REVISION -> preparePhysicalManifest(read);
-                case MANIFEST_PARTITION -> preparePartitionManifest(read);
+                case OBJECT_REVISION -> physicalManifest(read, expectedPlanSha256);
+                case MANIFEST_PARTITION -> partitionManifest(read, expectedPlanSha256);
             };
         }
     }
@@ -1426,17 +1425,17 @@ public final class TrainingDatasetStatementService {
     }
 
     /** The read service already owns the guarded compilation and its durable read lease. */
-    DatasetPhysicalSplitManifest.StoredPlan preparePhysicalManifest(SnapshotRead read) {
-        return physicalManifestPlanner.prepare(read, clock);
+    DatasetPhysicalSplitManifest.StoredPlan physicalManifest(SnapshotRead read, Optional<String> expectedPlanSha256) {
+        return physicalManifestPlanner.prepare(read, clock, expectedPlanSha256);
     }
 
     /** The private page dispatch already holds its admitted read operation and durable lease. */
-    DatasetNativePartitionPlan.Stored preparePartitionManifest(SnapshotRead read) {
-        return partitionManifestPlanner.prepare(read, clock);
+    DatasetNativePartitionPlan.Stored partitionManifest(SnapshotRead read, Optional<String> expectedPlanSha256) {
+        return partitionManifestPlanner.prepare(read, clock, expectedPlanSha256);
     }
 
-    DatasetVectorPhysicalManifest.Stored prepareVectorManifest(SnapshotRead read) {
-        return vectorManifestPlanner.prepare(read, clock);
+    DatasetVectorPhysicalManifest.Stored vectorManifest(SnapshotRead read, Optional<String> expectedPlanSha256) {
+        return vectorManifestPlanner.prepare(read, clock, expectedPlanSha256);
     }
 
     private static ConnectorReadSelection exactSelection(AuthorizedRelation relation, SourceSelector selector) {

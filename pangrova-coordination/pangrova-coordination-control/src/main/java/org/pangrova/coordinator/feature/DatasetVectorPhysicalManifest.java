@@ -43,7 +43,8 @@ final class DatasetVectorPhysicalManifest {
     private record Route(CatalogDescriptor catalog, ObjectLocation location, Optional<WholeObjectRoute> wholeObject) {}
 
     static Stored prepare(TrainingDatasetStatementService.SnapshotRead read, CatalogRegistry catalogs,
-            TrainingDatasetSourceRetention retention, TrainingDatasetLifecycleStore lifecycle, Clock clock) {
+            TrainingDatasetSourceRetention retention, TrainingDatasetLifecycleStore lifecycle, Clock clock,
+            Optional<String> expectedPlanSha256) {
         return owned(read, () -> {
             var version = read.version();
             var relation = read.relation();
@@ -97,9 +98,9 @@ final class DatasetVectorPhysicalManifest {
                     org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec.sha256(
                             read.intent().authorizationScope()));
             var verifier = new DatasetPhysicalManifest.MemberVerifier(version, vector);
-            var manifest = DatasetStoredManifest.openOrSeal(version.snapshot().orElseThrow().manifestSha256(),
+            var manifest = DatasetStoredManifest.open(version.snapshot().orElseThrow().manifestSha256(),
                     vector.sha256(), lifecycle.physicalManifests().forSourceVector(vector),
-                    version.definition().key(), read.intent(), clock, visitor ->
+                    version.definition().key(), read.intent(), clock, expectedPlanSha256, visitor ->
                             DatasetRetainedSourceAuthority.visitRetainedSplits(version, read.members(), read.session(),
                                     relation, catalogs, retention, read.validateOwner(),
                                     DatasetPhysicalSplitPlan.durableEnrollmentBudget(),

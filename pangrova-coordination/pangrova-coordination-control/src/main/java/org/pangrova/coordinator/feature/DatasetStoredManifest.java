@@ -2,6 +2,7 @@ package org.pangrova.coordinator.feature;
 
 import org.pangrova.ai.control.feature.DatasetPhysicalManifest;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
+import org.pangrova.common.crypto.Sha256Digests;
 
 import java.time.Clock;
 import java.util.List;
@@ -58,6 +59,25 @@ final class DatasetStoredManifest<T> {
                 enumerate, decoder);
     }
 
+    /**
+     * Only first discovery may seal a manifest. A prior cursor resolves one already sealed
+     * plan or fails without starting a new source enumeration or intake.
+     */
+    static <T> DatasetStoredManifest<T> open(String logicalManifest, String storageScope,
+            DatasetPhysicalManifest.Store store, TrainingDatasetLifecycleStore.Key key,
+            TrainingDatasetLifecycleStore.Intent intent, Clock clock, Optional<String> expectedPlanSha256,
+            DatasetPhysicalManifest.Members enumerate, Decoder<T> decoder) {
+        if (expectedPlanSha256.isEmpty()) {
+            return openOrSeal(logicalManifest, storageScope, store, key, intent, clock, enumerate, decoder);
+        }
+        var header = store.find(key, intent, clock.instant()).orElseThrow(DatasetStoredManifest::wrongPlan);
+        if (!Sha256Digests.equalSha256(header.planSha256(), expectedPlanSha256.orElseThrow())) {
+            throw wrongPlan();
+        }
+        return new DatasetStoredManifest<>(requireContext(header, logicalManifest, storageScope),
+                store, key, intent, clock, decoder);
+    }
+
     static <T> DatasetStoredManifest<T> openOrSeal(String logicalManifest, String storageScope,
             DatasetPhysicalManifest.Store store, TrainingDatasetLifecycleStore.Key key,
             TrainingDatasetLifecycleStore.Intent intent, Clock clock,
@@ -70,11 +90,8 @@ final class DatasetStoredManifest<T> {
             }
             return reopened;
         });
-        if (!header.logicalManifestSha256().equals(logicalManifest)
-                || !header.storageScopeSha256().equals(storageScope)) {
-            throw new IllegalStateException("Stored physical Dataset manifest differs from its admitted context");
-        }
-        return new DatasetStoredManifest<>(header, store, key, intent, clock, decoder);
+        return new DatasetStoredManifest<>(requireContext(header, logicalManifest, storageScope),
+                store, key, intent, clock, decoder);
     }
 
     /** Reopen an existing immutable root without ever re-entering original provider observation. */
@@ -83,11 +100,21 @@ final class DatasetStoredManifest<T> {
             TrainingDatasetLifecycleStore.Intent intent, Clock clock, Decoder<T> decoder) {
         var header = store.find(key, intent, clock.instant()).orElseThrow(
                 () -> new IllegalStateException("No sealed original physical Dataset manifest"));
+        return new DatasetStoredManifest<>(requireContext(header, logicalManifest, storageScope),
+                store, key, intent, clock, decoder);
+    }
+
+    private static DatasetPhysicalManifest.Header requireContext(DatasetPhysicalManifest.Header header,
+            String logicalManifest, String storageScope) {
         if (!header.logicalManifestSha256().equals(logicalManifest)
                 || !header.storageScopeSha256().equals(storageScope)) {
             throw new IllegalStateException("Stored physical Dataset manifest differs from its admitted context");
         }
-        return new DatasetStoredManifest<>(header, store, key, intent, clock, decoder);
+        return header;
+    }
+
+    private static IllegalStateException wrongPlan() {
+        return new IllegalStateException("Checkpoint belongs to another Dataset plan");
     }
 
     String sha256() { return header.planSha256(); }
@@ -157,7 +184,7 @@ final class DatasetStoredManifest<T> {
 
     private Located<T> locate(DatasetPhysicalSplitPlan.Checkpoint checkpoint, boolean retainDescriptor) {
         if (!sha256().equals(checkpoint.planSha256())) {
-            throw new IllegalStateException("Checkpoint belongs to another Dataset plan");
+            throw wrongPlan();
         }
         var stored = store.pageContaining(key, intent, sha256(), checkpoint.memberId(), clock.instant())
                 .orElseThrow(() -> new IllegalStateException("Checkpoint does not address an admitted member"));
