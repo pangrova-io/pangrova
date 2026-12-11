@@ -4,6 +4,7 @@ from hashlib import sha256
 from threading import Thread
 from time import monotonic
 import unittest
+from unittest.mock import patch
 
 import pyarrow as pa
 import pyarrow.flight as flight
@@ -26,7 +27,7 @@ import sqlite3
 import sys
 from pangrova._flight import FlightBatchStream
 from pangrova.client import QueryBatchStream
-from pangrova.dataset import DatasetReadError
+from pangrova.dataset import DatasetReadError, _check_expiry, _epoch_ms
 from pangrova.errors import QueryError
 from pangrova.models import QueryStatus, ResultEndpoint
 
@@ -131,7 +132,16 @@ class LocatorPageTest(unittest.TestCase):
                           "version": manifest.version, "schemaSha256": manifest.schema_sha256,
                           "columns": list(manifest.columns), "checkpointToken": second.to_token(), "maxRows": 3}}]
             with rest.client() as client:
-                page = discover_physical_members(client, manifest, limit=2)
+                checks = []
+                def observe_expiry(expiry):
+                    _check_expiry(expiry)
+                    checks.append((expiry, tuple(rest.events)))
+                with patch("pangrova._dataset_locator._check_expiry", side_effect=observe_expiry):
+                    page = discover_physical_members(client, manifest, limit=2)
+                self.assertEqual([expiry for expiry, _ in checks], [manifest.retention_until] * 2)
+                self.assertFalse(any(event[0] == "POST" for event in checks[0][1]))
+                self.assertTrue(any(event[0] == "POST" and event[1].endswith("/physical-members")
+                                    for event in checks[1][1]))
                 self.assertEqual((INITIAL, second), page.starts)
                 self.assertIsNotNone(page.next)
                 self.assertEqual(0, rest.opened)
@@ -429,7 +439,15 @@ class LocatorPageTest(unittest.TestCase):
                     self.assertIn(("DELETE", "/v1/training-datasets/reads/fixture-snapshot"), rest.events)
                     delivered.extend(value for batch in batches for value in batch.column(0).to_pylist())
                     persisted.write_text(candidate.to_token())
-                confirmed = read_and_confirm_physical_page(client, manifest, initial, SCHEMA, 3, 4096, commit)
+                checks = []
+                def observe_expiry(expiry):
+                    _check_expiry(expiry)
+                    checks.append((expiry, tuple(rest.events)))
+                with patch("pangrova._dataset_locator._check_expiry", side_effect=observe_expiry):
+                    confirmed = read_and_confirm_physical_page(client, manifest, initial, SCHEMA, 3, 4096, commit)
+                self.assertEqual(len(checks), 3)
+                self.assertEqual(checks[-1][0], _epoch_ms(rest.read_expiry, "read expiry"))
+                self.assertIn(("DELETE", "/v1/training-datasets/reads/fixture-snapshot"), checks[-1][1])
                 self.assertEqual(delivered, ["row-2", "row-5"])
                 self.assertEqual(confirmed.confirmed_position, 5)
                 self.assertTrue(confirmed.exhausted)

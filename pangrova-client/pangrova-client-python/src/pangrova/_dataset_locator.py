@@ -234,6 +234,7 @@ def _consume_locator_receipt(
                 raise
             raise primary from cleanup
     _remaining_timeout(deadline)
+    _check_expiry(expires)
     # The query owner acknowledged close intent, not an application commit or GC drain proof.
     return page
 
@@ -273,6 +274,7 @@ def discover_physical_member(
             or (complete != (token is None))
             or (checkpoint is not None and checkpoint.plan_sha256 != plan)):
         raise ProtocolError("Physical Dataset member differs from its exact manifest or plan")
+    _check_expiry(manifest.retention_until)
     if complete:
         if checkpoint is not None and not checkpoint.exhausted:
             raise ProtocolError("Physical Dataset member completion differs from the confirmed checkpoint")
@@ -361,6 +363,7 @@ def discover_physical_members(
         starts.append(start)
     if next_id is not None and (not starts or next_id != starts[-1].member_id):
         raise ProtocolError("Physical Dataset member continuation differs from its page")
+    _check_expiry(manifest.retention_until)
     return LocatorMemberPage(plan, tuple(starts),
                              None if next_id is None else LocatorMetadataCursor(plan, next_id))
 
