@@ -55,11 +55,14 @@ public final class OrdinaryPublicationNativeQualification {
     public static void main(String[] args) throws Exception {
         boolean empty = args.length == 3 && "empty".equals(args[2]);
         boolean multi = args.length == 3 && "multi".equals(args[2]);
+        boolean variable = args.length == 3 && "utf8".equals(args[2]);
+        var initialText = variable ? OrdinaryPublicationNativeProducer.textRows(1, 97)
+                : List.<OrdinaryPublicationNativeProducer.TextRow>of();
         var initialRows = empty ? List.<Integer>of() : multi
                 ? java.util.stream.IntStream.range(0, 24_576).map(i -> Math.multiplyExact(i, 7919)).boxed().toList()
                 : OrdinaryPublicationNativeProducer.INITIAL_ROWS;
-        var limits = multi ? new org.pangrova.connector.api.metadata.NativeDatasetFileLimits(
-                128 * 1024, 1024 * 1024, 32 * 1024, 5) : null;
+        var limits = multi || variable ? new org.pangrova.connector.api.metadata.NativeDatasetFileLimits(
+                128 * 1024, 1024 * 1024, 32 * 1024, variable ? 12 : 5) : null;
         Path directory = Path.of(args[0]).toRealPath();
         Path caFile = directory.resolve("oss-test-ca.pem");
         if (!caFile.toString().equals(System.getenv("PANGROVA_NATIVE_OSS_CA_BUNDLE"))) {
@@ -95,10 +98,20 @@ public final class OrdinaryPublicationNativeQualification {
                         secret -> { throw new IllegalArgumentException("Unknown qualification secret"); },
                         () -> new OssObjectStoreAccessorProvider(
                                 new StaticCredentialsProvider("fixture", "fixture"), trust));
-                var original = LanceOrdinaryFileOwnerIntegrationTest.original(db, wire.endpoint(), worker,
-                        OrdinaryPublicationNativeProducer::physicalFence,
-                        OrdinaryPublicationNativeProducer.inputPlan(initialRows),
-                        192L * 1024 * 1024, physical, java.time.Duration.ofMinutes(10), limits);
+                var original = variable ? LanceOrdinaryFileOwnerIntegrationTest.original(db, wire.endpoint(), worker,
+                        OrdinaryPublicationNativeProducer::textPhysicalFence,
+                        OrdinaryPublicationNativeProducer.textPlan(initialText), 192L * 1024 * 1024, physical,
+                        java.time.Duration.ofMinutes(10), limits, List.of(
+                                new org.pangrova.connector.lance.LanceColumn("id",
+                                        org.pangrova.types.enums.PangrovaType.INTEGER,
+                                        org.pangrova.types.primitive.IntegerType.INSTANCE.getTypeSignature()),
+                                new org.pangrova.connector.lance.LanceColumn("payload",
+                                        org.pangrova.types.enums.PangrovaType.VARCHAR,
+                                        org.pangrova.types.primitive.VarcharType.UNBOUNDED.getTypeSignature())))
+                        : LanceOrdinaryFileOwnerIntegrationTest.original(db, wire.endpoint(), worker,
+                                OrdinaryPublicationNativeProducer::physicalFence,
+                                OrdinaryPublicationNativeProducer.inputPlan(initialRows), 192L * 1024 * 1024, physical,
+                                java.time.Duration.ofMinutes(10), limits);
                 var enrollment = new WorkerRegistrationIdentity(worker.id(), process.ownershipDomainId(), process.incarnationId());
                 try (var control = new OrdinaryFileCustodyTestTransport(ca, new JdbcWorkerRegistry(db), enrollment,
                         original.exchange()); var deployment = new Deployment(original.descriptor())) {
@@ -111,6 +124,11 @@ public final class OrdinaryPublicationNativeQualification {
                             nativeWorker.admissionIncarnation(), TaskLifecycleMetrics.disabled())) {
                         manager.requireControlEpochHandshake();
                         var cohort = new Cohort(db, wire, deployment, nativeWorker, manager, trust);
+                        if (variable) {
+                            verifyVariableGenerations(cohort, original, control, worker, enrollment, physical,
+                                    directory, initialText);
+                            return;
+                        }
                         var first = publish(cohort, original, control, initialRows, Optional.empty());
                         verifyRows(cohort, original, first, directory.resolve("first-accepted-oracle"), 2);
                         if (multi) {
@@ -165,9 +183,60 @@ public final class OrdinaryPublicationNativeQualification {
         }
     }
 
+    /** Real skewed nullable UTF8 CREATE/empty APPEND/APPEND with independent historical official SDK reads. */
+    private static void verifyVariableGenerations(Cohort cohort,
+            LanceOrdinaryFileOwnerIntegrationTest.Original original,
+            OrdinaryFileCustodyTestTransport initialControl, LanceOrdinaryFileOwnerIntegrationTest.Worker worker,
+            WorkerRegistrationIdentity enrollment, OrdinaryPublicationStorage physical, Path directory,
+            List<OrdinaryPublicationNativeProducer.TextRow> initial) throws Exception {
+        var first = publishInputs(cohort, original, initialControl, initial,
+                OrdinaryPublicationNativeProducer.textPlan(initial), Optional.empty(), Optional.empty());
+        assertThat(first.members().size()).isBetween(2, 12);
+        assertThat(first.members()).allSatisfy(receipt ->
+                assertThat(receipt.revision().sizeBytes()).isPositive().isLessThanOrEqualTo(128 * 1024L));
+        assertThat(first.rows()).contains(new OrdinaryPublicationNativeProducer.TextRow(1, null),
+                new OrdinaryPublicationNativeProducer.TextRow(2, ""),
+                new OrdinaryPublicationNativeProducer.TextRow(3, "短文本🌏"));
+        verifyTextRows(cohort, original, first, directory.resolve("utf8-first-oracle"));
+        var current = first;
+        var prior = original;
+        var nextBatches = List.of(List.<OrdinaryPublicationNativeProducer.TextRow>of(),
+                OrdinaryPublicationNativeProducer.textRows(10_001, 83));
+        for (var input : nextBatches) {
+            var plan = OrdinaryPublicationNativeProducer.textPlan(input);
+            var append = LanceOrdinaryFileOwnerIntegrationTest.appendOriginal(cohort.db(), prior, current.accepted(),
+                    worker, plan, 192L * 1024 * 1024, physical);
+            try (var ca = new TestTlsAuthority(directory);
+                    var control = new OrdinaryFileCustodyTestTransport(ca, new JdbcWorkerRegistry(cohort.db()),
+                            enrollment, append.exchange())) {
+                var accepted = publishInputs(cohort, append, control, input, plan,
+                        Optional.of(current), Optional.empty());
+                assertThat(accepted.accepted().version()).isEqualTo(current.accepted().version() + 1);
+                assertThat(accepted.members()).containsAll(current.members());
+                if (input.isEmpty()) {
+                    assertThat(accepted.members()).isEqualTo(current.members());
+                    assertThat(accepted.rows()).isEqualTo(current.rows());
+                } else {
+                    assertThat(accepted.members().size() - current.members().size()).isBetween(2, 12);
+                }
+                assertThat(accepted.members()).allSatisfy(receipt ->
+                        assertThat(receipt.revision().sizeBytes()).isPositive().isLessThanOrEqualTo(128 * 1024L));
+                verifyTextRows(cohort, append, accepted,
+                        directory.resolve("utf8-generation-" + accepted.accepted().version()));
+                verifyTextRows(cohort, append, first,
+                        directory.resolve("utf8-history-" + accepted.accepted().version()));
+                prior = append;
+                current = accepted;
+            }
+        }
+        assertThat(current.accepted().version()).isEqualTo(3L);
+        assertThat(current.rows()).hasSize(initial.size() + 83);
+    }
+
     /** A bounded original roster produces real multiple DATA objects in both CREATE and APPEND. */
     private static void verifyMultiAppend(Cohort cohort, LanceOrdinaryFileOwnerIntegrationTest.Original original,
-            Accepted first, LanceOrdinaryFileOwnerIntegrationTest.Worker worker, WorkerRegistrationIdentity enrollment,
+            Accepted<Integer> first, LanceOrdinaryFileOwnerIntegrationTest.Worker worker,
+            WorkerRegistrationIdentity enrollment,
             OrdinaryPublicationStorage physical, Path directory, List<Integer> originalRows) throws Exception {
         var input = originalRows.stream().map(i -> -i).toList();
         var append = LanceOrdinaryFileOwnerIntegrationTest.appendOriginal(cohort.db(), original, first.accepted(),
@@ -186,14 +255,15 @@ public final class OrdinaryPublicationNativeQualification {
 
     /** Every generation is a separately admitted real task, including both legitimate empty APPEND cases. */
     private static void verifyEmptyGenerations(Cohort cohort, LanceOrdinaryFileOwnerIntegrationTest.Original original,
-            Accepted first, LanceOrdinaryFileOwnerIntegrationTest.Worker worker, WorkerRegistrationIdentity enrollment,
+            Accepted<Integer> first, LanceOrdinaryFileOwnerIntegrationTest.Worker worker,
+            WorkerRegistrationIdentity enrollment,
             OrdinaryPublicationStorage physical, Path directory) throws Exception {
         assertThat(first.accepted().version()).isEqualTo(1);
         assertThat(first.members()).isEmpty();
         assertThat(first.rows()).isEmpty();
         var current = first;
         var prior = original;
-        Accepted nonempty = null;
+        Accepted<Integer> nonempty = null;
         var batches = List.of(List.<Integer>of(), OrdinaryPublicationNativeProducer.INITIAL_ROWS, List.<Integer>of());
         for (var input : batches) {
             var append = LanceOrdinaryFileOwnerIntegrationTest.appendOriginal(cohort.db(), prior, current.accepted(),
@@ -226,16 +296,24 @@ public final class OrdinaryPublicationNativeQualification {
     private record Cohort(DataSource db, OssVersionedObjectFixture wire, Deployment deployment,
             ActualNativeTaskFixture nativeWorker, TaskManager manager, SSLContext trust) {}
 
-    private record Accepted(AcceptedSourceSnapshot accepted, List<ExactReceipt> members, List<Integer> rows) {}
+    private record Accepted<R>(AcceptedSourceSnapshot accepted, List<ExactReceipt> members, List<R> rows) {}
 
-    private static Accepted publish(Cohort cohort, LanceOrdinaryFileOwnerIntegrationTest.Original original,
-            OrdinaryFileCustodyTestTransport control, List<Integer> input, Optional<Accepted> base) throws Exception {
+    private static Accepted<Integer> publish(Cohort cohort, LanceOrdinaryFileOwnerIntegrationTest.Original original,
+            OrdinaryFileCustodyTestTransport control, List<Integer> input, Optional<Accepted<Integer>> base)
+            throws Exception {
         return publish(cohort, original, control, input, base, Optional.empty());
     }
 
-    private static Accepted publish(Cohort cohort, LanceOrdinaryFileOwnerIntegrationTest.Original original,
-            OrdinaryFileCustodyTestTransport control, List<Integer> input, Optional<Accepted> base,
+    private static Accepted<Integer> publish(Cohort cohort, LanceOrdinaryFileOwnerIntegrationTest.Original original,
+            OrdinaryFileCustodyTestTransport control, List<Integer> input, Optional<Accepted<Integer>> base,
             Optional<OrdinaryPublicationRecoveryQualification> recovery) throws Exception {
+        return publishInputs(cohort, original, control, input,
+                OrdinaryPublicationNativeProducer.inputPlan(input), base, recovery);
+    }
+
+    private static <R> Accepted<R> publishInputs(Cohort cohort, LanceOrdinaryFileOwnerIntegrationTest.Original original,
+            OrdinaryFileCustodyTestTransport control, List<R> input, io.substrait.proto.Plan plan,
+            Optional<Accepted<R>> base, Optional<OrdinaryPublicationRecoveryQualification> recovery) throws Exception {
         var wire = cohort.wire();
         wire.clearRequests();
         var task = TaskRequest.parseFrom(original.task().task());
@@ -244,7 +322,7 @@ public final class OrdinaryPublicationNativeQualification {
         var priorManifest = base.map(value -> original.catalog().acceptedExactClosure(value.accepted())
                 .orElseThrow().manifest());
         var fragment = OrdinaryPublicationNativeProducer.run(cohort.nativeWorker(), cohort.deployment().catalogs,
-                control.reporter(), cohort.deployment().writer, task, input);
+                control.reporter(), cohort.deployment().writer, task, plan, input.size());
         priorManifest.ifPresent(manifest -> assertExactRead(wire, manifest));
         var prepared = LanceOrdinaryFileOwnerIntegrationTest.prepareOriginal(cohort.db(), original, task, fragment, control);
         var proof = prepared.proof();
@@ -291,7 +369,7 @@ public final class OrdinaryPublicationNativeQualification {
         assertThat(accepted.manifestSha256()).containsExactly(candidate.getManifestSha256().toByteArray());
         assertThat(puts(wire)).isEqualTo(recovery.isPresent() ? 0 : 2);
         var members = new java.util.ArrayList<ExactReceipt>();
-        var rows = new java.util.ArrayList<Integer>();
+        var rows = new java.util.ArrayList<R>();
         base.ifPresent(value -> {
             members.addAll(value.members());
             rows.addAll(value.rows());
@@ -299,7 +377,7 @@ public final class OrdinaryPublicationNativeQualification {
         members.addAll(publication.winners().stream().flatMap(value -> value.data().stream()).toList());
         rows.addAll(input);
         assertThat(publication.rows()).isEqualTo(rows.size());
-        return new Accepted(accepted, List.copyOf(members), List.copyOf(rows));
+        return new Accepted<>(accepted, List.copyOf(members), List.copyOf(rows));
     }
 
     private static OrdinaryInitialCandidate prepare(Cohort cohort, OrdinaryFileCustodyTestTransport control,
@@ -355,7 +433,7 @@ public final class OrdinaryPublicationNativeQualification {
     }
 
     private static void verifyRows(Cohort cohort, LanceOrdinaryFileOwnerIntegrationTest.Original original,
-            Accepted accepted, Path directory, long expectedPuts) throws Exception {
+            Accepted<Integer> accepted, Path directory, long expectedPuts) throws Exception {
         try (var provider = new OssObjectStoreAccessorProvider(new StaticCredentialsProvider("fixture", "fixture"),
                 cohort.trust())) {
             OrdinaryAcceptedReadQualification.verify(original.catalog(), accepted.accepted(), accepted.members(),
@@ -363,6 +441,16 @@ public final class OrdinaryPublicationNativeQualification {
         }
         // Independent read is not a new provider object or publication.
         assertThat(puts(cohort.wire())).isEqualTo(expectedPuts);
+    }
+
+    private static void verifyTextRows(Cohort cohort, LanceOrdinaryFileOwnerIntegrationTest.Original original,
+            Accepted<OrdinaryPublicationNativeProducer.TextRow> accepted, Path directory) throws Exception {
+        try (var provider = new OssObjectStoreAccessorProvider(new StaticCredentialsProvider("fixture", "fixture"),
+                cohort.trust())) {
+            OrdinaryAcceptedReadQualification.verifyText(original.catalog(), accepted.accepted(), accepted.members(),
+                    original.location(), provider.accessor(original.location().profile()), directory, accepted.rows());
+        }
+        assertThat(puts(cohort.wire())).isEqualTo(2);
     }
 
     private static long puts(OssVersionedObjectFixture wire) {

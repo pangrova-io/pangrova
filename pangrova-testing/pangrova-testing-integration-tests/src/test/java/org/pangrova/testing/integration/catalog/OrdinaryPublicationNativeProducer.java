@@ -38,6 +38,41 @@ final class OrdinaryPublicationNativeProducer {
                     .addTypes(Type.newBuilder().setI32(Type.I32.newBuilder()
                             .setNullability(Type.Nullability.NULLABILITY_NULLABLE)))).build();
 
+    private static final NamedStruct TEXT_SCHEMA = SCHEMA.toBuilder().addNames("payload")
+            .setStruct(SCHEMA.getStruct().toBuilder().addTypes(Type.newBuilder().setString(Type.String.newBuilder()
+                    .setNullability(Type.Nullability.NULLABILITY_NULLABLE)))).build();
+
+    record TextRow(int id, String payload) {}
+
+    /** Uneven positive UTF8 data, null and empty values, including a small set of long rows. */
+    static java.util.List<TextRow> textRows(int firstId, int count) {
+        return java.util.stream.IntStream.range(0, count).mapToObj(index -> {
+            int id = Math.addExact(firstId, index);
+            String payload = switch (index % 19) {
+                case 0 -> null;
+                case 1 -> "";
+                case 2 -> "短文本🌏";
+                case 18 -> mixedText(id, 16_000 + index * 7);
+                default -> mixedText(id, 120 + (index * 37) % 900);
+            };
+            return new TextRow(id, payload);
+        }).toList();
+    }
+
+    private static String mixedText(int seed, int count) {
+        var random = new java.util.Random(seed);
+        var result = new StringBuilder(count);
+        for (int i = 0; i < count; i++) {
+            int point = switch (random.nextInt(12)) {
+                case 0 -> 0x4e00 + random.nextInt(0x500);
+                case 1 -> 0x1f600 + random.nextInt(48);
+                default -> 33 + random.nextInt(94);
+            };
+            result.appendCodePoint(point);
+        }
+        return result.toString();
+    }
+
     private OrdinaryPublicationNativeProducer() {}
 
     static Plan inputPlan() {
@@ -52,15 +87,40 @@ final class OrdinaryPublicationNativeProducer {
         return plan.build();
     }
 
+    static Plan textPlan(java.util.List<TextRow> rows) {
+        var plan = Plan.newBuilder().setVersion(SubstraitProtocolVersion.build());
+        var root = plan.addRelationsBuilder().getRootBuilder().addAllNames(TEXT_SCHEMA.getNamesList());
+        var values = root.getInputBuilder().getReadBuilder().setBaseSchema(TEXT_SCHEMA).getVirtualTableBuilder();
+        for (var row : rows) {
+            var fields = values.addExpressionsBuilder();
+            fields.addFieldsBuilder().getLiteralBuilder().setI32(row.id());
+            var value = fields.addFieldsBuilder().getLiteralBuilder();
+            if (row.payload() == null) value.setNull(TEXT_SCHEMA.getStruct().getTypes(1));
+            else value.setString(row.payload());
+        }
+        return plan.build();
+    }
+
     static byte[] physicalFence(CatalogDescriptor descriptor) {
+        return physicalFence(descriptor, SCHEMA, java.util.List.of("INTEGER"));
+    }
+
+    static byte[] textPhysicalFence(CatalogDescriptor descriptor) {
+        return physicalFence(descriptor, TEXT_SCHEMA, java.util.List.of("INTEGER", "VARCHAR"));
+    }
+
+    private static byte[] physicalFence(CatalogDescriptor descriptor, NamedStruct schema,
+            java.util.List<String> types) {
         var request = DatasetSchemaFingerprintRequest.newBuilder()
-                .setCatalog(CatalogExecutionBindingFactory.from(descriptor)).setSchema(SCHEMA)
+                .setCatalog(CatalogExecutionBindingFactory.from(descriptor)).setSchema(schema)
                 .setSecurity(SecurityContext.newBuilder().setTenantId("tenant").setPrincipal("alice"))
-                .setDeadlineEpochMs(System.currentTimeMillis() + 60_000L)
-                .addColumnTypes(LogicalType.newBuilder().setCanonicalSql("INTEGER")
-                        .setSubstraitType(SCHEMA.getStruct().getTypes(0))).build();
+                .setDeadlineEpochMs(System.currentTimeMillis() + 60_000L);
+        for (int i = 0; i < types.size(); i++) {
+            request.addColumnTypes(LogicalType.newBuilder().setCanonicalSql(types.get(i))
+                    .setSubstraitType(schema.getStruct().getTypes(i)));
+        }
         var runtime = NativeCommandBuilder.buildCommand(
-                RuntimeCommandType.RUNTIME_COMMAND_TYPE_DATASET_SCHEMA_FINGERPRINT, request);
+                RuntimeCommandType.RUNTIME_COMMAND_TYPE_DATASET_SCHEMA_FINGERPRINT, request.build());
         var response = NativeCommandBuilder.requireSuccess(NativeRuntime.nativeCommand(0, runtime), "schema fingerprint");
         try {
             var digest = response.getPayload().unpack(DatasetSchemaFingerprintResult.class).getPhysicalSchemaSha256();
@@ -72,12 +132,13 @@ final class OrdinaryPublicationNativeProducer {
     }
 
     static LanceWriteFragment run(ActualNativeTaskFixture nativeWorker, WorkerCatalogRuntime catalogs,
-            RemoteTaskStatusReporter reporter, NativeWriteExecutor write, TaskRequest task, java.util.List<Integer> rows) throws Exception {
+            RemoteTaskStatusReporter reporter, NativeWriteExecutor write, TaskRequest task, Plan plan, int rows)
+            throws Exception {
         var attempt = task.getAttempt();
         var localIdentity = nativeWorker.admissionIncarnation().identity();
         assertThat(attempt.getWorkerExecutionIdentity().getAdmissionDomainId()).isEqualTo(localIdentity.ownershipDomainId());
         assertThat(attempt.getWorkerExecutionIdentity().getIncarnationId()).isEqualTo(localIdentity.incarnationId());
-        assertThat(task.getSubstraitPlan()).isEqualTo(inputPlan(rows).toByteString());
+        assertThat(task.getSubstraitPlan()).isEqualTo(plan.toByteString());
         assertThat(task.getWorkerLocalStorageBindingsCount()).isZero();
         var executor = nativeWorker.executor();
         executor.setCatalogRuntime(catalogs);
@@ -95,8 +156,8 @@ final class OrdinaryPublicationNativeProducer {
                 var bytes = write.drainCommitMetadataForTask(attempt.getTaskId());
                 var fragment = LanceWriteFragment.parseFrom(bytes);
                 assertThat(fragment.getTaskAttempt()).isEqualTo(attempt);
-                assertThat(fragment.getRowsWritten()).isEqualTo(rows.size());
-                if (rows.isEmpty()) assertThat(fragment.getInputBytes()).isZero();
+                assertThat(fragment.getRowsWritten()).isEqualTo(rows);
+                if (rows == 0) assertThat(fragment.getInputBytes()).isZero();
                 else assertThat(fragment.getInputBytes()).isPositive();
                 assertThat(fragment.getTransaction().hasExactRevision()).isTrue();
                 assertThat(fragment.getSchemaFenceSha256()).isEqualTo(task.getExecutionOptions().getWrite()

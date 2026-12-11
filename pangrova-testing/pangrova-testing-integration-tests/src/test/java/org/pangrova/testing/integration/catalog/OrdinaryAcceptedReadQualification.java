@@ -34,6 +34,20 @@ final class OrdinaryAcceptedReadQualification {
     static void verify(SourceExactClosureAuthority authority, AcceptedSourceSnapshot accepted,
             List<ExactReceipt> originalWinners, ObjectLocation location, ObjectStoreAccessor objects,
             Path oracleDirectory, List<Integer> expectedRows) throws Exception {
+        var root = reopen(authority, accepted, originalWinners, location, objects, oracleDirectory);
+        assertThat(readOfficialRows(root, accepted.version())).containsExactlyInAnyOrderElementsOf(expectedRows);
+    }
+
+    static void verifyText(SourceExactClosureAuthority authority, AcceptedSourceSnapshot accepted,
+            List<ExactReceipt> originalWinners, ObjectLocation location, ObjectStoreAccessor objects,
+            Path oracleDirectory, List<OrdinaryPublicationNativeProducer.TextRow> expectedRows) throws Exception {
+        var root = reopen(authority, accepted, originalWinners, location, objects, oracleDirectory);
+        assertThat(readOfficialTextRows(root, accepted.version())).containsExactlyInAnyOrderElementsOf(expectedRows);
+    }
+
+    private static Path reopen(SourceExactClosureAuthority authority, AcceptedSourceSnapshot accepted,
+            List<ExactReceipt> originalWinners, ObjectLocation location, ObjectStoreAccessor objects,
+            Path oracleDirectory) throws Exception {
         // The original accepted publication owns this complete seal. A latest HEAD or local copy
         // cannot produce new membership or select a different generation.
         var originalClosure = authority.acceptedExactClosure(accepted).orElseThrow();
@@ -65,7 +79,7 @@ final class OrdinaryAcceptedReadQualification {
             AcceptedSourceSnapshot.requireRelativePath(path);
             copyExact(location, objects, file, root.resolve(path), 64 * MIB);
         }
-        assertThat(readOfficialRows(root, accepted.version())).containsExactlyInAnyOrderElementsOf(expectedRows);
+        return root;
     }
 
     private static void copyExact(ObjectLocation location, ObjectStoreAccessor objects, ExactReceipt receipt,
@@ -102,6 +116,31 @@ final class OrdinaryAcceptedReadQualification {
                 var batch = batches.getVectorSchemaRoot();
                 var values = (IntVector) batch.getVector("id");
                 for (int row = 0; row < batch.getRowCount(); row++) rows.add(values.get(row));
+            }
+            assertThat(sdk.countRows()).isEqualTo(rows.size());
+        }
+        return rows;
+    }
+    static List<OrdinaryPublicationNativeProducer.TextRow> readOfficialTextRows(Path root, long version)
+            throws Exception {
+        var rows = new ArrayList<OrdinaryPublicationNativeProducer.TextRow>();
+        try (var allocator = new RootAllocator(16 * MIB);
+                var sdk = Dataset.open(allocator, root.toString(), new ReadOptions.Builder()
+                        .setVersion(Math.toIntExact(version)).build());
+                var scan = sdk.newScan(new ScanOptions.Builder()
+                        .columns(List.of("id", "payload")).batchSize(11).build());
+                var batches = scan.scanBatches()) {
+            while (batches.loadNextBatch()) {
+                var batch = batches.getVectorSchemaRoot();
+                var ids = (IntVector) batch.getVector("id");
+                var values = batch.getVector("payload");
+                assertThat(values).isInstanceOfAny(org.apache.arrow.vector.VarCharVector.class,
+                        org.apache.arrow.vector.LargeVarCharVector.class);
+                for (int row = 0; row < batch.getRowCount(); row++) {
+                    var value = values.getObject(row);
+                    rows.add(new OrdinaryPublicationNativeProducer.TextRow(ids.get(row),
+                            value == null ? null : value.toString()));
+                }
             }
             assertThat(sdk.countRows()).isEqualTo(rows.size());
         }

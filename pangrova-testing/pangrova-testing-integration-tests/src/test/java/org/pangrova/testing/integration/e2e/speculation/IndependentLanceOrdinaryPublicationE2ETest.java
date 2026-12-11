@@ -33,6 +33,10 @@ class IndependentLanceOrdinaryPublicationE2ETest {
         run(directory, "multi");
     }
 
+    @Test void actualSkewedUtf8NullAndEmptyRowsPreserveBothGenerations(@TempDir Path directory) throws Exception {
+        run(directory, "utf8");
+    }
+
     private static void run(Path directory, String scenario) throws Exception {
         var roles = LocalRuntimeArtifacts.fromRequiredProperties();
         String test = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));

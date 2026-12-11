@@ -151,6 +151,62 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
         exerciseMultiple(MigratedPostgres.create(), temporary);
     }
 
+    @Test
+    void officialUtf8OracleKeepsNullEmptyLongValuesAndHistoricalVersions() throws Exception {
+        exerciseVariableOracle(temporary);
+    }
+
+    static void exerciseVariableOracle(Path directory) throws Exception {
+        var first = OrdinaryPublicationNativeProducer.textRows(1, 97);
+        var second = OrdinaryPublicationNativeProducer.textRows(10_001, 83);
+        Path uri = directory.resolve("variable-oracle.lance");
+        long initial = writeVariableSdk(uri, first, WriteParams.WriteMode.CREATE);
+        long appended = writeVariableSdk(uri, second, WriteParams.WriteMode.APPEND);
+        assertThat(initial).isEqualTo(1L);
+        assertThat(appended).isEqualTo(2L);
+        var all = new java.util.ArrayList<>(first);
+        all.addAll(second);
+        assertThat(OrdinaryAcceptedReadQualification.readOfficialTextRows(uri, initial))
+                .containsExactlyInAnyOrderElementsOf(first);
+        assertThat(OrdinaryAcceptedReadQualification.readOfficialTextRows(uri, appended))
+                .containsExactlyInAnyOrderElementsOf(all);
+    }
+
+    private static long writeVariableSdk(Path uri, List<OrdinaryPublicationNativeProducer.TextRow> rows,
+            WriteParams.WriteMode mode) throws Exception {
+        var schema = new Schema(List.of(Field.nullable("id", new ArrowType.Int(32, true)),
+                Field.nullable("payload", new ArrowType.Utf8())));
+        var buffer = new ByteArrayOutputStream();
+        try (var allocator = new RootAllocator(16 * MIB)) {
+            try (var root = VectorSchemaRoot.create(schema, allocator);
+                    var writer = new ArrowStreamWriter(root, null, buffer)) {
+                root.allocateNew();
+                var ids = (IntVector) root.getVector("id");
+                var payload = (org.apache.arrow.vector.VarCharVector) root.getVector("payload");
+                for (int i = 0; i < rows.size(); i++) {
+                    var row = rows.get(i);
+                    ids.setSafe(i, row.id());
+                    if (row.payload() == null) payload.setNull(i);
+                    else payload.setSafe(i, row.payload().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                }
+                root.setRowCount(rows.size());
+                writer.start();
+                writer.writeBatch();
+                writer.end();
+            }
+            try (var reader = new ArrowStreamReader(new ByteArrayInputStream(buffer.toByteArray()), allocator);
+                    var stream = ArrowArrayStream.allocateNew(allocator)) {
+                Data.exportArrayStream(allocator, reader, stream);
+                try (var sdk = Dataset.create(allocator, stream, uri.toString(), new WriteParams.Builder()
+                        .withDataStorageVersion(WriteParams.LanceFileVersion.V2_0).withEnableStableRowIds(true)
+                        .withMode(mode).withMaxRowsPerFile(16).withMaxRowsPerGroup(16).build())) {
+                    assertThat(sdk.getFragments().size()).isGreaterThan(1);
+                    return sdk.version();
+                }
+            }
+        }
+    }
+
     /** Real official compatibility SDK encodes one closed ordinary V2.0 file; it does not publish Pangrova. */
     public static Path localSdkFile(Path directory) throws Exception {
         return localSdkFile(directory, 32);
@@ -588,6 +644,16 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
             io.substrait.proto.Plan plan, long nativeMemory,
             org.pangrova.coordinator.metadata.OrdinaryPublicationStorage finalStorage, Duration ownerLease,
             org.pangrova.connector.api.metadata.NativeDatasetFileLimits limits) throws Exception {
+        return original(db, endpoint, worker, schemaFence, plan, nativeMemory, finalStorage, ownerLease, limits,
+                List.of(new LanceColumn("id", PangrovaType.INTEGER, IntegerType.INSTANCE.getTypeSignature())));
+    }
+
+    static Original original(DataSource db, String endpoint, Worker worker,
+            java.util.function.Function<CatalogDescriptor, byte[]> schemaFence,
+            io.substrait.proto.Plan plan, long nativeMemory,
+            org.pangrova.coordinator.metadata.OrdinaryPublicationStorage finalStorage, Duration ownerLease,
+            org.pangrova.connector.api.metadata.NativeDatasetFileLimits limits, List<LanceColumn> columns)
+            throws Exception {
         var descriptor = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "lance", CatalogState.ACTIVE,
                 Map.of("warehouse", WAREHOUSE, "native.storage.oss.endpoint", endpoint,
                         "native.storage.oss.region", "cn-hangzhou", "native.storage.oss.path-style-access", "true",
@@ -604,12 +670,12 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
                 new PostgresTableControlWriteAuthority(new MetadataTableControlPolicyProjections()));
         String tableId = UUID.randomUUID().toString();
         String root = WAREHOUSE + "/" + tableId + ".lance";
-        var column = new LanceColumn("id", PangrovaType.INTEGER, IntegerType.INSTANCE.getTypeSignature());
-        var base = new LanceTableHandle("lake", "tenant", TABLE, tableId, root, List.of(column), Map.of(),
+        var base = new LanceTableHandle("lake", "tenant", TABLE, tableId, root, columns, Map.of(),
                 schemaFence.apply(descriptor), 0, 1, 0);
         var output = new LanceOutputHandle(base, new NativeWriteAllocation(root, NativeWriteOperation.CREATE, 0,
                 base.schemaFence(), UUID.randomUUID().toString(), "_pangrova/write-staging/original",
-                UUID.randomUUID().toString(), List.of("id")), "INSERT", null, null, null, limits);
+                UUID.randomUUID().toString(), columns.stream().map(LanceColumn::name).toList()),
+                "INSERT", null, null, null, limits);
         catalog.createSchema("tenant", "db");
         // Isolated original managed metadata fixture. Public OSS definition CREATE remains unqualified.
         provisionDefinition(db, deployment, output.nativeDatasetFileSource().orElseThrow());
@@ -657,7 +723,8 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
         String writeId = UUID.randomUUID().toString();
         var output = new LanceOutputHandle(base, new NativeWriteAllocation(base.datasetUri(), NativeWriteOperation.APPEND,
                 base.version(), base.schemaFence(), writeId, "_pangrova/write-staging/" + writeId,
-                UUID.randomUUID().toString(), List.of("id")), "INSERT", reopened.snapshot().reference(), null,
+                UUID.randomUUID().toString(), base.columns().stream().map(LanceColumn::name).toList()),
+                "INSERT", reopened.snapshot().reference(), null,
                 reopened.manifest().revision(), prior.output().ordinaryLimits());
         assertThat(output.nativeDatasetFileSource().orElseThrow().payload()).containsExactly(current.payload());
         return issueOriginal(db, descriptor, deployment, catalog, output, owner, worker, plan, nativeMemory,
@@ -672,9 +739,14 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
         String root = output.table().datasetUri();
         var logical = ConnectorWriteBindingFactory.create(new ConnectorCatalogHandle(descriptor, codecConnector()),
                 output);
-        var declaration = WriteDeclarationSnapshot.capture(TARGET, new ConnectorTableMetadata(TABLE, List.of("id"),
-                List.of(new ConnectorTableMetadata.Column("id", PangrovaType.INTEGER, OptionalInt.empty(),
-                        IntegerType.INSTANCE)), Map.of()), new byte[0], false);
+        var columns = output.table().columns().stream().map(column -> {
+            var type = org.pangrova.types.mapping.PangrovaTypeConverter.toType(column.type());
+            assertThat(type.getTypeSignature()).isEqualTo(column.signature());
+            return new ConnectorTableMetadata.Column(column.name(), column.type(), OptionalInt.empty(), type);
+        }).toList();
+        var declaration = WriteDeclarationSnapshot.capture(TARGET, new ConnectorTableMetadata(TABLE,
+                columns.stream().map(ConnectorTableMetadata.Column::name).toList(), columns, Map.of()),
+                new byte[0], false);
         var authorization = DeferredAuthorizationScopeCodec.encodeWriteReceipt(new DeferredAuthorizationScope(
                 List.of(new DeferredAuthorizationScope.TablePermission(TARGET, Set.of(), Privilege.INSERT,
                         AuthorizedReadMode.NONE, DeferredAuthorizationScope.PolicySnapshot.empty())),
