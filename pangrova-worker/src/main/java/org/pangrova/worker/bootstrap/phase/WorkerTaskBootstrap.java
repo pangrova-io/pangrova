@@ -407,7 +407,7 @@ public final class WorkerTaskBootstrap {
                                     + "PANGROVA_WORKER_COORDINATOR_URL env var"));
         }
         warnIfSingleHostUrl(coordinatorUrl);
-        return parseReporterFromUrl(coordinatorUrl, observability, config.internalAuthSecret());
+        return parseReporterFromUrl(coordinatorUrl, observability, config);
     }
 
     static void warnIfSingleHostUrl(String coordinatorUrl) {
@@ -444,10 +444,30 @@ public final class WorkerTaskBootstrap {
     }
 
     private static RemoteTaskStatusReporter parseReporterFromUrl(
-            String url, WorkerTelemetryInitializer observability, String internalAuthSecret) {
+            String url, WorkerTelemetryInitializer observability, WorkerBootstrapConfig config) {
         try {
-            return new RemoteTaskStatusReporter(
-                    url, observability.tracingProvider(), observability.metricsProvider(), internalAuthSecret);
+            var reporter = new RemoteTaskStatusReporter(
+                    url, observability.tracingProvider(), observability.metricsProvider(), config.internalAuthSecret());
+            try {
+                var settings = config.transportSecurityConfig();
+                if (settings.fileCustodyTlsPort() != 0) {
+                    if (config.internalAuthSecret() == null || config.internalAuthSecret().isBlank()) {
+                        throw new IllegalArgumentException("Task custody requires existing internal authentication");
+                    }
+                    var uri = java.net.URI.create(url);
+                    var origin = new java.net.URI("https", null, uri.getHost(), settings.fileCustodyTlsPort(),
+                            null, null, null);
+                    var tls = org.pangrova.transport.http.tls.PemMutualTls.context(
+                            java.nio.file.Path.of(settings.certificateChainPath()),
+                            java.nio.file.Path.of(settings.privateKeyPath()),
+                            java.nio.file.Path.of(settings.rootCaPath()));
+                    reporter.installFileTransport(origin.toString(), tls);
+                }
+                return reporter;
+            } catch (Exception | Error failure) {
+                org.pangrova.common.lifecycle.ResourceCloser.closeOnFailure(failure, reporter);
+                throw failure;
+            }
         } catch (org.pangrova.common.exception.BootstrapFailedException e) {
             throw e;
         } catch (Exception e) {

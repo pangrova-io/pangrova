@@ -179,7 +179,8 @@ public final class PangrovaCoordinatorMain {
         String rootCa = config.getString(CoordinatorOptions.TRANSPORT_TLS_ROOT_CA_PATH);
         String serverIdentity = config.getString(
                 CoordinatorOptions.SHUFFLE_TLS_SERVER_IDENTITY);
-        boolean materialConfigured = !certificate.isBlank()
+        String roster = config.getString(CoordinatorOptions.ORDINARY_FILE_PEER_ROSTER);
+        boolean materialConfigured = !roster.isBlank() || !certificate.isBlank()
                 || !privateKey.isBlank() || !rootCa.isBlank()
                 || !serverIdentity.isBlank();
         if (!enabled) {
@@ -202,7 +203,8 @@ public final class PangrovaCoordinatorMain {
                 serverIdentity);
         return new CoordinatorBootstrapConfig.TransportConfig(
                 transport.port(), transport.allocatorLimitBytes(),
-                transport.advertisedHost(), tls);
+                transport.advertisedHost(), tls,
+                roster.isEmpty() ? java.util.Optional.empty() : java.util.Optional.of(Path.of(roster)));
     }
 
     private static CoordinatorBootstrapConfig.FeatureFlags buildFeatureFlags(PangrovaConfiguration config) {

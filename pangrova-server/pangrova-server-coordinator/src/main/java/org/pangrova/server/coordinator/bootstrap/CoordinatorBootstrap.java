@@ -661,6 +661,17 @@ public final class CoordinatorBootstrap {
         }
         return nativeDatasetControl.forCatalog(catalog).orElseThrow();
     }
+
+    org.pangrova.coordinator.query.task.write.OrdinaryFileCustodyExchange ordinaryFileExchange() {
+        if (nativeDatasetControl == null || query == null || query.taskTracker() == null
+                || query.writeCommitTracker() == null) {
+            throw new IllegalStateException("Ordinary file custody requires the original query and catalog owners");
+        }
+        return new org.pangrova.coordinator.query.task.write.OrdinaryFileCustodyExchange(
+                query.taskTracker()::getTaskRequest, query.writeCommitTracker(),
+                nativeDatasetControl::catalogAuthority);
+    }
+
     DataSource metadataDataSource() { return metadataDataSource; }
     QueryBootstrap.DatasetQualificationServices datasetQualificationServices() {
         return query.datasetQualificationServices();

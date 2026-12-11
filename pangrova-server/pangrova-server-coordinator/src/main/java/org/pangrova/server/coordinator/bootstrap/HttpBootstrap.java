@@ -109,7 +109,18 @@ final class HttpBootstrap {
             }
             httpServer = new CoordinatorHttpServer(
                     new java.net.InetSocketAddress(config.httpHost(), config.httpPort()), httpDeps,
-                    coordinatorBootstrap::queryOwnerEndpoint, queryPeers);
+                    coordinatorBootstrap::queryOwnerEndpoint, queryPeers,
+                    config.transport().fileCustodyPeerRoster().map(path -> {
+                        if (authenticationManager == null || config.internalAuthSecret() == null
+                                || config.internalAuthSecret().isBlank()
+                                || coordinatorBootstrap.metadataDataSource() == null) {
+                            throw new IllegalStateException("Ordinary custody requires authenticated durable owners");
+                        }
+                        return OrdinaryFileDeployment.load(path, config.transport().shuffleTls(),
+                                new org.pangrova.persistence.coordination.postgresql.membership.JdbcWorkerRegistry(
+                                        coordinatorBootstrap.metadataDataSource()), config.workerHealth(),
+                                coordinatorBootstrap.ordinaryFileExchange());
+                    }));
             httpServer.bind();
             return httpServer.getPort();
         } catch (Exception e) {

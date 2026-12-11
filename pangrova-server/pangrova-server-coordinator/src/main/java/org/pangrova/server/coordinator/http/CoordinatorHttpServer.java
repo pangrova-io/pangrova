@@ -82,6 +82,13 @@ public final class CoordinatorHttpServer {
     /** Issues query owner locations using the actual bound HTTP port. */
     public CoordinatorHttpServer(InetSocketAddress address, CoordinatorHttpServerContext deps,
             IntFunction<QueryOwnerEndpoint> ownerEndpointFactory, QueryPeerRouting queryPeers) {
+        this(address, deps, ownerEndpointFactory, queryPeers, java.util.Optional.empty());
+    }
+
+    /** Enables an independent mTLS port on this server solely for the original task custody operation. */
+    public CoordinatorHttpServer(InetSocketAddress address, CoordinatorHttpServerContext deps,
+            IntFunction<QueryOwnerEndpoint> ownerEndpointFactory, QueryPeerRouting queryPeers,
+            java.util.Optional<FileControl> fileControl) {
         checkNotNull(deps, "deps must not be null");
         if (queryPeers != null && (ownerEndpointFactory == null || deps.queryManager() == null
                 || deps.authenticationManager() == null)) {
@@ -94,9 +101,14 @@ public final class CoordinatorHttpServer {
         handler.setContextPath("/");
         this.server = EmbeddedHttpServerFactory.create(address, handler, COORDINATOR_MAX_THREADS);
 
+        if (fileControl.isPresent() && (deps.authenticationManager() == null || deps.internalAuthSecret() == null
+                || deps.internalAuthSecret().isBlank())) {
+            throw new IllegalArgumentException("File receipts require existing internal service authentication");
+        }
+        fileControl.ifPresent(control -> control.install(server, address, handler));
         var statusWaits = new QueryStatusWaits(server.getThreadPool(), deps.metricsProvider());
         ResourceConfig config = buildResourceConfig(deps, statusWaits,
-                () -> getQueryOwnerEndpoint(ownerEndpointFactory), queryPeers);
+                () -> getQueryOwnerEndpoint(ownerEndpointFactory), queryPeers, fileControl.map(FileControl::custody));
         handler.addServlet(new ServletHolder(new ServletContainer(config)), "/*");
     }
 
@@ -135,7 +147,12 @@ public final class CoordinatorHttpServer {
 
     /** Reserves the real endpoint while the Coordinator prepares its execution authority. */
     public void bind() throws java.io.IOException {
-        connector().open();
+        try {
+            for (var connector : server.getConnectors()) ((ServerConnector) connector).open();
+        } catch (java.io.IOException | RuntimeException | Error failure) {
+            closeConnectors();
+            throw failure;
+        }
     }
 
     /** Starts the Jetty server. */
@@ -162,7 +179,7 @@ public final class CoordinatorHttpServer {
         try {
             server.stop();
         } finally {
-            connector().close();
+            closeConnectors();
         }
     }
 
@@ -171,8 +188,8 @@ public final class CoordinatorHttpServer {
         return EmbeddedHttpServerFactory.getPort(server);
     }
 
-    private ServerConnector connector() {
-        return (ServerConnector) server.getConnectors()[0];
+    private void closeConnectors() {
+        for (var connector : server.getConnectors()) ((ServerConnector) connector).close();
     }
 
     private QueryOwnerEndpoint getQueryOwnerEndpoint(IntFunction<QueryOwnerEndpoint> ownerEndpointFactory) {
@@ -185,11 +202,51 @@ public final class CoordinatorHttpServer {
         return endpoint;
     }
 
+    /** Uses the existing server, resource, token check and PKI. The public connector keeps its prior behavior. */
+    public record FileControl(int port, javax.net.ssl.SSLContext tls, CoordinatorTaskResource.FileCustody custody) {
+        public FileControl {
+            org.pangrova.common.validation.Preconditions.checkPort(port, "Invalid mTLS task port");
+            java.util.Objects.requireNonNull(tls);
+            java.util.Objects.requireNonNull(custody);
+        }
+
+        private void install(Server server, InetSocketAddress address, ServletContextHandler handler) {
+            if (address.getPort() == port) throw new IllegalArgumentException("Task mTLS port must be distinct");
+            var ssl = new org.eclipse.jetty.util.ssl.SslContextFactory.Server();
+            ssl.setSslContext(tls);
+            ssl.setNeedClientAuth(true);
+            ssl.setIncludeProtocols("TLSv1.3", "TLSv1.2");
+            var https = new org.eclipse.jetty.server.HttpConfiguration();
+            https.addCustomizer(new org.eclipse.jetty.server.SecureRequestCustomizer());
+            var tlsFactory = new org.eclipse.jetty.server.SslConnectionFactory(ssl, "http/1.1");
+            var channel = new ServerConnector(server, tlsFactory,
+                    new org.eclipse.jetty.server.HttpConnectionFactory(https));
+            channel.setHost(address.getHostString());
+            channel.setPort(port);
+            server.addConnector(channel);
+            jakarta.servlet.Filter route = (request, response, chain) -> {
+                boolean privatePort = request.getLocalPort() == port;
+                boolean receipt = request instanceof jakarta.servlet.http.HttpServletRequest http
+                        && "/v1/task/file-custody".equals(http.getRequestURI());
+                if ((privatePort != receipt) || (privatePort && (!request.isSecure()
+                        || !"POST".equals(((jakarta.servlet.http.HttpServletRequest) request).getMethod())))) {
+                    ((jakarta.servlet.http.HttpServletResponse) response)
+                            .sendError(jakarta.servlet.http.HttpServletResponse.SC_NOT_FOUND);
+                    return;
+                }
+                chain.doFilter(request, response);
+            };
+            handler.addFilter(new org.eclipse.jetty.servlet.FilterHolder(route), "/*",
+                    java.util.EnumSet.of(jakarta.servlet.DispatcherType.REQUEST));
+        }
+    }
+
     private static ResourceConfig buildResourceConfig(CoordinatorHttpServerContext deps, QueryStatusWaits statusWaits,
-            Supplier<QueryOwnerEndpoint> ownerEndpoint, QueryPeerRouting queryPeers) {
+            Supplier<QueryOwnerEndpoint> ownerEndpoint, QueryPeerRouting queryPeers,
+            java.util.Optional<CoordinatorTaskResource.FileCustody> custody) {
         ResourceConfig config = new ResourceConfig();
 
-        registerResources(config, deps, statusWaits, ownerEndpoint, queryPeers);
+        registerResources(config, deps, statusWaits, ownerEndpoint, queryPeers, custody);
         registerFilters(config, deps, queryPeers != null);
         registerInfrastructure(config);
 
@@ -197,10 +254,11 @@ public final class CoordinatorHttpServer {
     }
 
     private static void registerResources(ResourceConfig config, CoordinatorHttpServerContext deps,
-            QueryStatusWaits statusWaits, Supplier<QueryOwnerEndpoint> ownerEndpoint, QueryPeerRouting queryPeers) {
+            QueryStatusWaits statusWaits, Supplier<QueryOwnerEndpoint> ownerEndpoint, QueryPeerRouting queryPeers,
+            java.util.Optional<CoordinatorTaskResource.FileCustody> custody) {
         config.register(new org.pangrova.server.coordinator.http.endpoint.ServerInfoResource(
                 CoordinatorHttpServer.class.getPackage().getImplementationVersion()));
-        config.register(new CoordinatorTaskResource(deps.receiver()));
+        config.register(new CoordinatorTaskResource(deps.receiver(), custody));
         registerIfPresent(config, deps.healthCheckEndpoint(), CoordinatorHealthResource::new);
         registerIfPresent(config, deps.workerManager(),
                 manager -> new WorkerResource(manager, deps.coordinatorEpochSupplier()));

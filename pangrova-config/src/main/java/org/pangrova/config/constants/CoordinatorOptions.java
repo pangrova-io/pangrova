@@ -88,6 +88,13 @@ public final class CoordinatorOptions {
                     .withDescription("Coordinator-only signing key for query owner forwarding")
                     .build();
 
+    /** Optional trusted deployment enrollment for the existing ordinary task receipt endpoint. */
+    public static final ConfigOption<String> ORDINARY_FILE_PEER_ROSTER =
+            ConfigOptions.key("coordinator.task.file-custody.peer-roster")
+                    .stringType().defaultValue("")
+                    .withDescription("Absolute path to the ordinary task mTLS port and pinned Worker incarnations")
+                    .build();
+
     public static final ConfigOption<Boolean> TRANSPORT_TLS_ENABLED =
             ConfigOptions.key("coordinator.transport.tls.enabled")
                     .booleanType()

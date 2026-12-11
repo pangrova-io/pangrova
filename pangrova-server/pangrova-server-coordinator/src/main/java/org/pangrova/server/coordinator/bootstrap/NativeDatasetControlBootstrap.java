@@ -59,9 +59,15 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
     }
 
     private org.pangrova.connector.api.metadata.ManagedSourceCatalog sourceCatalog(CatalogDescriptor catalog) {
+        return catalogAuthority(new org.pangrova.connector.api.metadata.SourceCatalogDeployment(
+                catalog.name(), catalog.incarnationId(), catalog.revision()));
+    }
+
+    synchronized org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog catalogAuthority(
+            org.pangrova.connector.api.metadata.SourceCatalogDeployment deployment) {
+        if (closed) throw new IllegalStateException("Native metadata control bootstrap is closed");
         return new org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog(metadataDataSource,
-                new org.pangrova.connector.api.metadata.SourceCatalogDeployment(
-                        catalog.name(), catalog.incarnationId(), catalog.revision()),
+                deployment,
                 executionId -> requireStarted(dependencies.fencer().get()).currentAnchor(executionId),
                 new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence(),
                         modelAuthority,

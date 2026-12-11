@@ -82,6 +82,12 @@ public final class WorkerOptions {
             .withDescription("Require mutual TLS for native shuffle and result transport")
             .build();
 
+    public static final ConfigOption<Integer> FILE_CUSTODY_TLS_PORT =
+            ConfigOptions.key("worker.task.file-custody.coordinator-tls-port")
+                    .intType().defaultValue(0)
+                    .withDescription("Original Coordinator private task receipt port (0 disables it)")
+                    .build();
+
     public static final ConfigOption<Integer> COPY_TASK_TLS_PORT =
             ConfigOptions.key("worker.copy.task-tls-port")
             .intType()

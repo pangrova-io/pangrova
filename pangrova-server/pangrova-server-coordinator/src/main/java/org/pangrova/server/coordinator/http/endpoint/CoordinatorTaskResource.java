@@ -52,6 +52,14 @@ public final class CoordinatorTaskResource {
             Objects.requireNonNull(exchange);
         }
 
+        /** Require both a trusted deployment certificate binding and the same live registered process. */
+        public static FileCustody registered(java.util.Map<String,
+                org.pangrova.coordination.api.membership.WorkerRegistrationIdentity> enrollment,
+                org.pangrova.persistence.coordination.api.membership.WorkerRegistry registry,
+                java.time.Duration maxHeartbeatAge, OrdinaryFileCustodyExchange exchange) {
+            return new FileCustody(new RegisteredWorkerCertificates(enrollment, registry, maxHeartbeatAge), exchange);
+        }
+
         /** The caller supplies the actual leaf from its authenticated TLS connection. */
         public TaskFileCustodyReply receive(X509Certificate peer, InputStream body) throws IOException {
             var worker = verifiedPeers.apply(Objects.requireNonNull(peer))

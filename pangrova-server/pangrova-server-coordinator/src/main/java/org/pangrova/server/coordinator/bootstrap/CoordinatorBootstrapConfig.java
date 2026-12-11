@@ -366,13 +366,21 @@ public record CoordinatorBootstrapConfig(
             int port,
             long allocatorLimitBytes,
             String advertisedHost,
-            ShuffleTlsConfig shuffleTls) {
+            ShuffleTlsConfig shuffleTls, Optional<Path> fileCustodyPeerRoster) {
+        public TransportConfig(int port, long allocatorLimitBytes, String advertisedHost, ShuffleTlsConfig shuffleTls) {
+            this(port, allocatorLimitBytes, advertisedHost, shuffleTls, Optional.empty());
+        }
         public static final int DEFAULT_PORT = 0;
         private static final int MAX_PORT = 65_535;
         public static final long DEFAULT_ALLOCATOR_LIMIT_BYTES = 256L * 1024 * 1024;
         public static final String DEFAULT_ADVERTISED_HOST = "localhost";
 
         public TransportConfig {
+            java.util.Objects.requireNonNull(fileCustodyPeerRoster);
+            if (fileCustodyPeerRoster.isPresent() && (shuffleTls == null
+                    || !fileCustodyPeerRoster.orElseThrow().isAbsolute())) {
+                throw new IllegalArgumentException("File custody requires existing mutual TLS and an absolute roster");
+            }
             if (port < 0 || port > MAX_PORT) {
                 throw new IllegalArgumentException("transport port must be in 0..65535");
             }

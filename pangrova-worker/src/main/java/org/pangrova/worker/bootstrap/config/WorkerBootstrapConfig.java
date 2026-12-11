@@ -179,7 +179,11 @@ public record WorkerBootstrapConfig(
             String privateKeyPath,
             String rootCaPath,
             String tlsIdentity,
-            int copyTaskTlsPort) {
+            int copyTaskTlsPort, int fileCustodyTlsPort) {
+        public TransportSecurityConfig(boolean enabled, String certificateChainPath, String privateKeyPath,
+                String rootCaPath, String tlsIdentity, int copyTaskTlsPort) {
+            this(enabled, certificateChainPath, privateKeyPath, rootCaPath, tlsIdentity, copyTaskTlsPort, 0);
+        }
         private static final int MAX_TCP_PORT = 65535;
 
         public TransportSecurityConfig(boolean enabled, String certificateChainPath,
@@ -194,6 +198,9 @@ public record WorkerBootstrapConfig(
             privateKeyPath = normalize(privateKeyPath);
             rootCaPath = normalize(rootCaPath);
             tlsIdentity = normalize(tlsIdentity);
+            if (fileCustodyTlsPort < 0 || fileCustodyTlsPort > MAX_TCP_PORT || (!enabled && fileCustodyTlsPort != 0)) {
+                throw new IllegalArgumentException("Task custody requires a configured private mTLS port");
+            }
             if (copyTaskTlsPort < 0 || copyTaskTlsPort > MAX_TCP_PORT) {
                 throw new IllegalArgumentException("COPY task TLS port must be in [0, 65535]");
             }

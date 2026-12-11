@@ -103,5 +103,28 @@ worker:
   internal-auth-secret: "${PANGROVA_INTERNAL_AUTH_SECRET}"
 ```
 
+## Private Native file receipts
+
+The optional ordinary-write receipt channel is separate from SQL, task status and heartbeat traffic.
+It does not grant access to storage, enable OSS writes, or enroll a Worker by itself. Leave both
+options unset for deployments that do not use the original-task receipt route.
+
+- **Coordinator:** set `coordinator.task.file-custody.peer-roster` to the absolute path of an
+  operator-controlled local JSON file. Its version-1 fields are `version`, `port` (a distinct
+  internal TCP port) and `peers`. Each `peers` key is the lowercase SHA-256 of the complete DER
+  leaf certificate. Its value contains the exact `workerId`, `admissionDomainId` and `incarnationId`
+  from the existing Worker registration. The Coordinator requires its configured TLS identity, CA,
+  internal authentication and durable membership registry. Stale or replaced registrations cannot
+  authorize receipts.
+- **Worker:** set `worker.task.file-custody.coordinator-tls-port` to that port (default `0`, off).
+  The endpoint uses the configured Coordinator hostname, not a URL provided by a task. Existing
+  Worker certificate, private key, trusted CA and internal authentication are reused. The server
+  certificate must cover that hostname. Only the original task's file receipt operation is served
+  on this listener.
+- Keep the roster writable only by deployment administrators. On certificate or Worker incarnation
+  rotation, re-enroll the new pair and restart the Coordinator to load it. Do not copy enrollment
+  from a task request. A receipt requires a live registration **and** an already-issued task;
+  neither an enrollment nor a successful TLS handshake substitutes for those authorities.
+
 **See Also:** [Coordinator](coordinator.md), [Worker](worker.md),
 [Configuration model](index.md)

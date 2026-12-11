@@ -81,6 +81,21 @@ public class RemoteTaskStatusReporter implements TaskStatusReporter, AutoCloseab
     private final Semaphore progressSlots = new Semaphore(TerminalAttempts.MAX_ACTIVE);
     private final Set<CompletableFuture<HttpResponse<byte[]>>> progressRequests = ConcurrentHashMap.newKeySet();
     private volatile boolean progressClosed;
+    private volatile FileTransport fileTransport;
+
+    private record FileTransport(String origin, org.pangrova.transport.http.client.ManagedHttpClient client) {}
+
+    /** Separates the scoped mTLS client from ordinary reports, including across Coordinator failover. */
+    public synchronized void installFileTransport(String origin, javax.net.ssl.SSLContext tls) {
+        var uri = URI.create(origin);
+        if (progressClosed || fileTransport != null || !uri.isAbsolute() || !"https".equals(uri.getScheme())
+                || uri.getHost() == null || uri.getRawUserInfo() != null || uri.getRawQuery() != null
+                || uri.getRawFragment() != null || !uri.getRawPath().isEmpty()) {
+            throw new IllegalArgumentException("Expected the trusted ordinary file receipt origin");
+        }
+        fileTransport = new FileTransport(origin, org.pangrova.transport.http.client.HttpClientFactory.create(
+                org.pangrova.transport.http.client.HttpClientConfig.DEFAULT, java.util.Objects.requireNonNull(tls)));
+    }
 
     /**
      * Creates and owns the HTTP client and registers the terminal delivery failure counter.
@@ -91,13 +106,23 @@ public class RemoteTaskStatusReporter implements TaskStatusReporter, AutoCloseab
     public RemoteTaskStatusReporter(
             String coordinatorBaseUrl, TracingProvider tracingProvider,
             MetricsProvider metricsProvider, String internalAuthSecret) {
+        this(coordinatorBaseUrl, tracingProvider, metricsProvider, internalAuthSecret, null);
+    }
+
+    /** Uses the existing managed HTTP transport and the deployment's own mutually authenticated TLS context. */
+    public RemoteTaskStatusReporter(String coordinatorBaseUrl, TracingProvider tracingProvider,
+            MetricsProvider metricsProvider, String internalAuthSecret, javax.net.ssl.SSLContext tls) {
+        if (tls != null && !"https".equals(URI.create(coordinatorBaseUrl).getScheme())) {
+            throw new IllegalArgumentException("Mutually authenticated task reporting requires HTTPS");
+        }
         checkNotNull(coordinatorBaseUrl, "coordinatorBaseUrl must not be null");
         checkNotNull(tracingProvider, "tracingProvider must not be null");
         this.baseUrl = coordinatorBaseUrl;
         this.tracingProvider = tracingProvider;
         this.internalAuthSecret = normalizeSecret(internalAuthSecret);
         this.reportFailedCounter = deliveryFailures(metricsProvider);
-        this.managedClient = org.pangrova.transport.http.client.HttpClientFactory.createDefault();
+        this.managedClient = org.pangrova.transport.http.client.HttpClientFactory.create(
+                org.pangrova.transport.http.client.HttpClientConfig.DEFAULT, tls);
         this.httpClient = managedClient.httpClient();
     }
 
@@ -143,12 +168,18 @@ public class RemoteTaskStatusReporter implements TaskStatusReporter, AutoCloseab
      * An externally provided HttpClient remains open.
      */
     @Override
-    public void close() {
+    public synchronized void close() {
         progressClosed = true;
-        progressRequests.forEach(request -> request.cancel(true));
-        if (managedClient != null) {
-            managedClient.close();
-        }
+        var file = fileTransport;
+        org.pangrova.common.lifecycle.ResourceCloser.closeAll(null,
+                () -> progressRequests.forEach(request -> request.cancel(true)),
+                () -> {
+                    if (file != null) {
+                        file.client().close();
+                        fileTransport = null;
+                    }
+                },
+                () -> { if (managedClient != null) managedClient.close(); });
     }
 
     @Override
@@ -360,9 +391,11 @@ public class RemoteTaskStatusReporter implements TaskStatusReporter, AutoCloseab
      */
     public TaskFileCustodyReply exchangeFile(TaskFileCustodyWire file, TaskFileCustodyRequest request,
             long deadlineEpochMs) {
-        String origin = baseUrl;
+        var fileClient = fileTransport;
+        String origin = fileClient != null ? fileClient.origin() : baseUrl;
+        var transportClient = fileClient != null ? fileClient.client().httpClient() : httpClient;
         if (progressClosed || internalAuthSecret == null || !"https".equals(URI.create(origin).getScheme())
-                || httpClient.followRedirects() != HttpClient.Redirect.NEVER
+                || transportClient.followRedirects() != HttpClient.Redirect.NEVER
                 || request.getSerializedSize() > TaskFileCustodyWire.MAX_BODY_BYTES) {
             throw new IllegalStateException("No qualified bounded task receipt transport");
         }
@@ -373,7 +406,7 @@ public class RemoteTaskStatusReporter implements TaskStatusReporter, AutoCloseab
                 HttpRequest.BodyPublishers.ofByteArray(request.toByteArray())).timeout(Duration.ofMillis(remaining));
         injectTraceContext(builder);
         var bytes = new java.io.ByteArrayOutputStream();
-        var pending = httpClient.sendAsync(builder.build(), info -> {
+        var pending = transportClient.sendAsync(builder.build(), info -> {
             if (info.statusCode() != HTTP_OK) return HttpResponse.BodySubscribers.discarding();
             return HttpResponse.BodySubscribers.ofByteArrayConsumer(next -> next.ifPresent(chunk -> {
                 if (chunk.length > TaskFileCustodyWire.MAX_BODY_BYTES - bytes.size()) {
