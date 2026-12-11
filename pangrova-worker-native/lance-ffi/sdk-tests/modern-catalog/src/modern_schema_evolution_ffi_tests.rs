@@ -645,10 +645,10 @@ fn official_schema_rename_drop_and_historical_reads_via_c_abi() {
     assert_eq!(original.receipts.objects, renamed.receipts.objects);
     assert_eq!(renamed.receipts.objects, dropped.receipts.objects);
     assert_eq!(dropped.receipts.objects, added.receipts.objects);
-    // Independently exercise the actual official ABI25 exact member opener
+    // Independently exercise the actual official ABI26 exact member opener
     // and selected partition cursor on original and evolved historical S3
     // snapshots, without changing ordinary reader/task admission.
-    assert_eq!(crate::modern_read_ffi::lance_ffi_abi_version(), 25);
+    assert_eq!(crate::modern_read_ffi::lance_ffi_abi_version(), 26);
     verify_original_members(&fixture, &original);
     assert_eq!(read_selected(&fixture, &original, &["id", "value"]), expected);
     assert_eq!(read_selected(&fixture, &renamed, &["id", "category"]), expected);

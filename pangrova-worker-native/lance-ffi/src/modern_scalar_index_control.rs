@@ -603,3 +603,121 @@ impl PreparedScalarStage {
         self.stage.retire().map_err(|error| error.to_string())
     }
 }
+
+
+use std::{ffi::{c_char, CStr}, ptr, slice};
+use crate::{
+    modern_read_ffi::{ffi, runtime},
+    modern_storage_ffi::{into_c_buffer, LanceCBuffer, LanceCStorage},
+    physical_payload::NativePayload,
+};
+
+#[repr(C)]
+pub struct LanceCScalarIndexStageOptions {
+    spill_directory: *const c_char,
+    source_read_bytes: u64,
+    spill_bytes: u64,
+    decoded_bytes: u64,
+}
+
+pub struct LanceCScalarIndexStage {
+    stage: PreparedScalarStage,
+}
+
+unsafe fn canonical_bytes<'a>(data: *const u8, len: usize, maximum: usize) -> Result<&'a [u8]> {
+    if data.is_null() || len == 0 || len > maximum {
+        return Err("Private scalar command exceeds its exact wire envelope".into());
+    }
+    Ok(unsafe { slice::from_raw_parts(data, len) })
+}
+
+unsafe fn initialize_output(output: *mut LanceCBuffer) -> Result<()> {
+    if output.is_null() { return Err("Private scalar command lacks its original result buffer".into()); }
+    unsafe { *output = LanceCBuffer { data: ptr::null_mut(), len: 0, capacity: 0 }; }
+    Ok(())
+}
+unsafe fn original_storage<'a>(storage: *const LanceCStorage) -> Result<&'a StorageContext> {
+    unsafe { storage.as_ref() }.map(LanceCStorage::context)
+        .ok_or_else(|| "Private scalar command lacks its already resolved Worker-local storage".to_owned())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lance_ffi_scalar_index_stage_prepare(
+    storage: *const LanceCStorage, request: *const u8, request_len: usize,
+    options: *const LanceCScalarIndexStageOptions, result: *mut LanceCBuffer,
+) -> *mut LanceCScalarIndexStage {
+    ffi(ptr::null_mut(), || {
+        unsafe { initialize_output(result)?; }
+        let options = unsafe { options.as_ref() }.ok_or("Missing actual scalar Worker-local stage grants")?;
+        if options.spill_directory.is_null() { return Err("Missing actual scalar spill owner".into()); }
+        let spill = unsafe { CStr::from_ptr(options.spill_directory) }.to_str()
+            .map_err(|_| "Scalar spill directory must have a valid local path")?;
+        let decoded = usize::try_from(options.decoded_bytes).map_err(|_| "Invalid scalar decoded memory grant")?;
+        let request = decode_prepare(unsafe { canonical_bytes(request, request_len, MAX_PREPARE_BYTES)? })?;
+        let stage = runtime()?.block_on(prepare_scalar_stage(
+            unsafe { original_storage(storage)? }, request, FsPath::new(spill),
+            options.source_read_bytes, options.spill_bytes, decoded))?;
+        unsafe { *result = into_c_buffer(stage.response.encode_to_vec()); }
+        Ok(Box::into_raw(Box::new(LanceCScalarIndexStage { stage })))
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lance_ffi_scalar_index_stage_member_put(
+    stage: *mut LanceCScalarIndexStage, storage: *const LanceCStorage,
+    request: *const u8, request_len: usize, payload: NativePayload, result: *mut LanceCBuffer,
+) -> i32 {
+    ffi(-1, || {
+        let payload = if payload.data.is_null() && payload.len == 0 && payload.owner.is_null() && payload.release.is_none() {
+            None
+        } else {
+            // Consume the actual Native owner on entry, including all errors.
+            Some(unsafe { OwnedPayload::take(payload)? })
+        };
+        unsafe { initialize_output(result)?; }
+        let request = decode_member_put(unsafe { canonical_bytes(request, request_len, 2 * MAX_PREPARE_BYTES)? })?;
+        let stage = unsafe { stage.as_mut() }.ok_or("Original scalar stage owner is absent")?;
+        let actual = stage.stage.put_member(unsafe { original_storage(storage)? }, &request, payload)?;
+        unsafe { *result = into_c_buffer(actual.encode_to_vec()); }
+        Ok(0)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lance_ffi_scalar_index_observe(
+    storage: *const LanceCStorage, request: *const u8, request_len: usize,
+    local_read_bytes: u64, local_decoded_bytes: u64, result: *mut LanceCBuffer,
+) -> i32 {
+    ffi(-1, || {
+        unsafe { initialize_output(result)?; }
+        let request = decode_observe(unsafe { canonical_bytes(request, request_len, 2 * MAX_PREPARE_BYTES)? })?;
+        let decoded = usize::try_from(local_decoded_bytes).map_err(|_| "Invalid scalar observer decoded grant")?;
+        let actual = runtime()?.block_on(observe_scalar_index(
+            unsafe { original_storage(storage)? }, &request, local_read_bytes, decoded))?;
+        unsafe { *result = into_c_buffer(actual.encode_to_vec()); }
+        Ok(0)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lance_ffi_scalar_index_stage_validate_retire(
+    stage: *const LanceCScalarIndexStage, request: *const u8, request_len: usize,
+) -> i32 {
+    ffi(-1, || {
+        let request = decode_retire(unsafe { canonical_bytes(request, request_len, 4 * MAX_PREPARE_BYTES)? })?;
+        let stage = unsafe { stage.as_ref() }.ok_or("Original scalar stage owner is absent")?;
+        stage.stage.require_retirement(&request)?;
+        Ok(0)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lance_ffi_scalar_index_stage_close(stage: *mut LanceCScalarIndexStage) -> i32 {
+    ffi(-1, || {
+        let actual = unsafe { stage.as_mut() }.ok_or("Original scalar stage is absent")?;
+        actual.stage.retire_local()?;
+        // Only destroy after actual local cleanup and Native payload joins.
+        drop(unsafe { Box::from_raw(stage) });
+        Ok(0)
+    })
+}

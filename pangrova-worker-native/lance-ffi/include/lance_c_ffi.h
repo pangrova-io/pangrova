@@ -137,7 +137,7 @@ int32_t lance_ffi_blob_stage_retire(LanceCBlobStage* stage);
 void lance_ffi_blob_stage_close(LanceCBlobStage* stage);
 
 /** ABI implemented by the pinned Rust crate and required by Native. */
-#define PANGROVA_LANCE_C_FFI_ABI_VERSION 25u
+#define PANGROVA_LANCE_C_FFI_ABI_VERSION 26u
 #define PANGROVA_LANCE_C_FFI_MAX_BLOB_FACTS 4096u
 #define PANGROVA_LANCE_C_FFI_MAX_BATCH_ROWS 1048576u
 
@@ -187,6 +187,37 @@ int32_t lance_ffi_ordinary_file_prepare_transaction(LanceCOrdinaryFileStage* sta
 
 /** Exact Native pool allocation from the shared filesystem ABI. */
 typedef PangrovaFsNativePayload LanceCNativePayload;
+
+/** Private original scalar INDEX stage. No candidate or permission is
+ * published by prepare. The same original owner serializes every call. */
+typedef struct LanceCScalarIndexStage LanceCScalarIndexStage;
+typedef struct LanceCScalarIndexStageOptions {
+  const char* spill_directory;
+  uint64_t source_read_bytes;
+  uint64_t spill_bytes;
+  uint64_t decoded_bytes;
+} LanceCScalarIndexStageOptions;
+LanceCScalarIndexStage* lance_ffi_scalar_index_stage_prepare(
+    const LanceCStorage* storage, const uint8_t* request, size_t request_len,
+    const LanceCScalarIndexStageOptions* options, LanceCBuffer* result);
+/** Actual original V192 START or a separately confirmed durable ACK reopen.
+ * First START consumes the original Native allocation on entry. ACK reopen
+ * accepts only an empty payload and never performs another physical PUT. */
+int32_t lance_ffi_scalar_index_stage_member_put(
+    LanceCScalarIndexStage* stage, const LanceCStorage* storage,
+    const uint8_t* request, size_t request_len, LanceCNativePayload payload, LanceCBuffer* result);
+/** Independent joined exact retained candidate observation on the actual
+ * local read and decoded-byte grants. No stage pointer is used. */
+int32_t lance_ffi_scalar_index_observe(const LanceCStorage* storage,
+    const uint8_t* request, size_t request_len, uint64_t local_read_bytes,
+    uint64_t local_decoded_bytes, LanceCBuffer* result);
+/** Verify typed, already durable original observation against real stage
+ * version receipts. Does not itself clean spill or report retirement. */
+int32_t lance_ffi_scalar_index_stage_validate_retire(
+    const LanceCScalarIndexStage* stage, const uint8_t* request, size_t request_len);
+/** True local cleanup joins actual body owners before destroying the handle.
+ * Failure retains the original handle. No durable provider object is deleted. */
+int32_t lance_ffi_scalar_index_stage_close(LanceCScalarIndexStage* stage);
 
 /** Canonical allocation/attempt are metadata only. Disk and object bytes come
  * from actual task grants; encoder TOTAL buffer hint is frozen in the binding. */
@@ -438,7 +469,7 @@ int32_t lance_ffi_selected_partition_next(LanceCSelectedPartition* reader,
 // Release this cursor only, not the governing task or sibling cursor.
 void lance_ffi_selected_partition_close(LanceCSelectedPartition* reader);
 
-// Private ordinary maintenance role of the same official ABI25 candidate.
+// Private ordinary maintenance role of the same official ABI26 candidate.
 // Host holds complete original accepted source receipts, canonical plan and
 // V249 attempt authority, resource grants and actual retirement. No public
 // COMPACT admission, provider mutation, publication or terminal receipt.

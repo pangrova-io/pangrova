@@ -201,7 +201,7 @@ void verify_selected(const std::filesystem::path& root) {
   std::unique_ptr<LanceCSelectedReadTask, decltype(&lance_ffi_selected_read_task_close)> task(
       lance_ffi_selected_read_task_open(static_cast<uint64_t>(deadline), 1048576, 64 * 1024 * 1024,
           64 * 1024 * 1024), lance_ffi_selected_read_task_close);
-  require(task != nullptr, "Cannot open official ABI25 selected SDK task");
+  require(task != nullptr, "Cannot open official ABI26 selected SDK task");
   auto open = [&] {
     SelectedSlots slots(data, closed);
     std::unique_ptr<LanceCSelectedPartition, decltype(&lance_ffi_selected_partition_close)> cursor(
@@ -346,7 +346,7 @@ void verify_ordinary_rewrite(const std::filesystem::path& root) {
   require(total > 0 && lance_ffi_ordinary_rewrite_close(worker.release()) == 0 && closed.load() == 2 * count,
       "Original rewrite output/source owner did not join");
   require(std::filesystem::is_empty(spill), "Original local rewrite stage was not retired");
-  std::cout << "Official ordinary rewrite ABI25: replan " << groups << " groups, streamed " << output_count
+  std::cout << "Official ordinary rewrite ABI26: replan " << groups << " groups, streamed " << output_count
       << " closed members / " << total << " bytes, joined " << closed.load() << " exact source owners\n";
 }
 
@@ -355,11 +355,18 @@ void verify_ordinary_rewrite(const std::filesystem::path& root) {
 int main(int argc, char** argv) {
   try {
     if (argc != 2) throw std::runtime_error("Usage: modern-managed-abi-probe <fixture-root>");
-    require(lance_ffi_abi_version() == 25u, "Expected single official Lance ABI25");
+    require(lance_ffi_abi_version() == 26u, "Expected single official Lance ABI26");
     auto* volatile event_observe = &lance_ffi_realtime_event_store_observe;
     auto* volatile event_publish = &lance_ffi_realtime_events_publish;
     require(event_observe != nullptr && event_publish != nullptr,
             "Expected the official realtime event observation and publication symbols");
+    auto* volatile scalar_prepare = &lance_ffi_scalar_index_stage_prepare;
+    auto* volatile scalar_put = &lance_ffi_scalar_index_stage_member_put;
+    auto* volatile scalar_observe = &lance_ffi_scalar_index_observe;
+    auto* volatile scalar_retire = &lance_ffi_scalar_index_stage_validate_retire;
+    auto* volatile scalar_close = &lance_ffi_scalar_index_stage_close;
+    require(scalar_prepare && scalar_put && scalar_observe && scalar_retire && scalar_close,
+            "Expected the complete same-version original scalar stage ABI");
     require(lance_ffi_runtime_init() == 0, "Cannot initialize official Lance runtime");
     const std::filesystem::path root(argv[1]);
     verify(root / "legacy-dataset", false);
@@ -367,7 +374,7 @@ int main(int argc, char** argv) {
     verify_selected(root / "selected");
     verify_ordinary_rewrite(root / "ordinary-rewrite");
     lance_ffi_runtime_shutdown();
-    std::cout << "Official ordinary and exact selected Dataset ABI25 C++: original rows/positions and joined owner release verified\n";
+    std::cout << "Official ordinary and exact selected Dataset ABI26 C++: original rows/positions and joined owner release verified\n";
     return 0;
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

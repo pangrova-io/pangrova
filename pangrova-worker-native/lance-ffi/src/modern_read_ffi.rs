@@ -79,7 +79,7 @@ pub extern "C" fn lance_ffi_last_error() -> *const c_char {
 // Must stay in lockstep with PANGROVA_LANCE_C_FFI_ABI_VERSION in lance_c_ffi.h.
 #[no_mangle]
 pub extern "C" fn lance_ffi_abi_version() -> u32 {
-    25
+    26
 }
 
 /// Preserve the established public V1 physical schema fence. The modern
