@@ -38,7 +38,20 @@ final class PaimonRetainedReadSelection {
 
     private static ConnectorReadSelection fromSchema(PaimonRetainedPublication publication, TableSchema schema,
             int files) {
-        var root = publication.root();
+        return fromDeclaration(publication.root(), schema, files, ReadSnapshotState.SNAPSHOT,
+                OptionalLong.of(publication.snapshot()), publication.reference().readIdentity());
+    }
+
+    static ConnectorReadSelection fromInitial(org.pangrova.protocol.catalog.PaimonServingCatalog.Initial initial,
+            TableSchema schema) {
+        var root = initial.root();
+        String identity = "paimon-empty-v1:" + root.tableUuid() + ":" + initial.revision()
+                + ":" + root.schemaFingerprint();
+        return fromDeclaration(root, schema, 0, ReadSnapshotState.EMPTY, OptionalLong.empty(), identity);
+    }
+
+    private static ConnectorReadSelection fromDeclaration(PaimonRetainedPublication.Root root, TableSchema schema,
+            int files, ReadSnapshotState state, OptionalLong snapshot, String selectedIdentity) {
         if (root.schemaId() != schema.id()
                 || !root.schemaFingerprint().equals(PaimonTableIdentity.schemaFingerprint(schema))) {
             throw new IllegalStateException("Retained Paimon selected schema differs from the accepted publication");
@@ -59,12 +72,12 @@ final class PaimonRetainedReadSelection {
                 TableDeclarationEvidence.EXACT);
         var identity = new TableIdentity("PAIMON", root.tableUuid().toString(), root.scope().tableRoot(),
                 root.schemaFingerprint());
-        var handle = new Handle(identity, publication.reference().readIdentity(), publication.snapshot(),
-                schema.partitionKeys());
+        var handle = new Handle(identity, selectedIdentity, snapshot.orElse(-1), schema.partitionKeys());
         var schemaIdentity = new ConnectorReadSchemaIdentity(identity, "paimon.branch-fields.v1:" + root.branch(),
                 fields, FieldIdStability.SELECTED_SOURCE);
-        return new ConnectorReadSelection(handle, declaration, new TableStatistics(-1, -1, files, Map.of()),
-                ReadSnapshotState.SNAPSHOT, OptionalLong.of(publication.snapshot()), handle.readIdentity(),
+        var statistics = state == ReadSnapshotState.EMPTY ? new TableStatistics(0, 0, 0, Map.of())
+                : new TableStatistics(-1, -1, files, Map.of());
+        return new ConnectorReadSelection(handle, declaration, statistics, state, snapshot, handle.readIdentity(),
                 Optional.of(schemaIdentity), Optional.empty(), Optional.empty());
     }
 

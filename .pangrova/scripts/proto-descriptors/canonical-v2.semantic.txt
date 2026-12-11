@@ -2959,7 +2959,7 @@ file {
   dependency: "pangrova/protocol/v2/common.proto"
   dependency: "pangrova/protocol/v2/connector.proto"
   message_type {
-    name: "RealtimeEventOutputBinding"
+    name: "RealtimeEventOutputAllocation"
     field { name: "accepted_base" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.AcceptedSourceSnapshotRef" json_name: "acceptedBase" }
     field { name: "event_store_incarnation" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "eventStoreIncarnation" }
     field { name: "allocation_id" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "allocationId" }
@@ -3148,7 +3148,7 @@ file {
     field { name: "base_snapshot_id" number: 11 label: LABEL_OPTIONAL type: TYPE_SINT64 json_name: "baseSnapshotId" }
     field { name: "allowed_operations" number: 12 label: LABEL_REPEATED type: TYPE_ENUM type_name: ".pangrova.protocol.v2.CdcWriteOperation" json_name: "allowedOperations" }
     field { name: "source_incarnation" number: 13 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "sourceIncarnation" }
-    field { name: "realtime_output" number: 14 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.RealtimeEventOutputBinding" json_name: "realtimeOutput" }
+    field { name: "realtime_output" number: 14 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.RealtimeEventOutputAllocation" json_name: "realtimeOutput" }
   }
   message_type {
     name: "CdcSourceRange"

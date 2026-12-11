@@ -2,6 +2,7 @@ package org.pangrova.connector.paimon;
 
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.operation.FileSystemWriteRestore;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
@@ -38,7 +39,16 @@ final class PaimonFixedAppendDraftSession {
 
     /** This writer is shared by the page sink and the original SDK draft qualification below. */
     BatchTableWrite writer() {
-        return table.copy(Map.of("write-only", "true")).newWrite(targets.identity().generation());
+        var writerTable = table.copy(Map.of("write-only", "true"));
+        var writer = writerTable.newWrite(targets.identity().generation());
+        if (targets.primaryKeyInsert() && targets.identity().baseSnapshot() >= 0) {
+            // The SDK's default restore searches filesystem snapshots. The accepted
+            // catalog exposes precisely one immutable original snapshot, not a latest pointer.
+            writer.withWriteRestore(new FileSystemWriteRestore(writerTable.coreOptions(),
+                    writerTable.snapshotManager(), writerTable.store().newScan(),
+                    writerTable.store().newIndexFileHandler(), targets.identity().baseSnapshot()));
+        }
+        return writer;
     }
 
     void write(BatchTableWrite writer, InternalRow row) throws Exception {

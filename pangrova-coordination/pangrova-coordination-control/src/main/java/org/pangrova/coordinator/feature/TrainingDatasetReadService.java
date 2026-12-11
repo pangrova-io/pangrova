@@ -84,7 +84,6 @@ public final class TrainingDatasetReadService {
     private final Consumer<List<TaskStateEvent>> journal;
     private final Duration timeout;
     private final Clock clock;
-    private final DatasetPhysicalServingPolicy physicalPolicy;
     private final ConcurrentSkipListMap<String, PendingRead> localReads = new ConcurrentSkipListMap<>();
     private final TrainingDatasetReadReconciler readReconciler = new TrainingDatasetReadReconciler();
 
@@ -117,16 +116,6 @@ public final class TrainingDatasetReadService {
     public TrainingDatasetReadService(TrainingDatasetStatementService statements, QueryManager queries,
             QueryDispatcher execution, CoordinatorTaskTracker tracker,
             Consumer<List<TaskStateEvent>> journal, Duration timeout, Clock clock) {
-        this(statements, queries, execution, tracker, journal, timeout, clock,
-                DatasetPhysicalServingPolicy.unavailable());
-    }
-
-    /** An explicitly reviewed release can supply its own exact same-version evidence policy. */
-    public TrainingDatasetReadService(TrainingDatasetStatementService statements, QueryManager queries,
-            QueryDispatcher execution, CoordinatorTaskTracker tracker,
-            Consumer<List<TaskStateEvent>> journal, Duration timeout, Clock clock,
-            DatasetPhysicalServingPolicy physicalPolicy) {
-        this.physicalPolicy = Objects.requireNonNull(physicalPolicy);
         this.statements = Objects.requireNonNull(statements);
         lifecycle = this.statements.lifecycle();
         QueryManager queryOwner = Objects.requireNonNull(queries);
@@ -209,7 +198,8 @@ public final class TrainingDatasetReadService {
     /** Public metadata observes only admitted current cohort capability, never creates a manifest or lease. */
     public Optional<DatasetPhysicalRead> describePhysicalRead(Key key, QuerySession caller,
             TrainingDatasetStatementService.VersionDescription description) {
-        if (!physicalPolicy.approves(description.sourceVersions()) || !qualifiedPhysicalWorker(caller.tenantId())) {
+        if (!statements.servingPolicy().approves(description.sourceVersions())
+                || !qualifiedPhysicalWorker(caller.tenantId())) {
             return Optional.empty();
         }
         return statements.describePhysicalVector(key, caller, description);
@@ -218,7 +208,7 @@ public final class TrainingDatasetReadService {
     private boolean qualifiedPhysicalWorker(String tenant) {
         try {
             workerPlacement.get().selectMatching(tenant, candidate ->
-                    physicalPolicy.supports(candidate.capabilityInventory()));
+                    statements.servingPolicy().supports(candidate.capabilityInventory()));
             return true;
         } catch (NoAvailableWorkerException unavailable) {
             return false;
@@ -231,7 +221,7 @@ public final class TrainingDatasetReadService {
             return new TrainingDatasetStatementService.SourceVersion(source.id(), source.format(), source.snapshot());
         }).toList();
         if (!read.version().definition().publicSnapshotVector()
-                || !physicalPolicy.approves(sources)
+                || !statements.servingPolicy().approves(sources)
                 || read.members().stream().anyMatch(member -> !member.hold().source().location().startsWith("s3://"))
                 || !qualifiedPhysicalWorker(read.session().tenantId())) {
             throw new IllegalStateException("Stable physical Dataset supply is not qualified for this deployment");
@@ -239,7 +229,7 @@ public final class TrainingDatasetReadService {
     }
 
     private void requirePublicPhysicalPolicy() {
-        if (!physicalPolicy.enabled()) {
+        if (!statements.servingPolicy().enabled()) {
             throw new IllegalStateException("Stable physical Dataset supply is not qualified for this release");
         }
     }
@@ -634,7 +624,8 @@ public final class TrainingDatasetReadService {
                 page.from(), maxRows, projection.columns()));
         var selector = workerPlacement.get().bindStagePlacement(read.session().tenantId());
         var placement = selectPageWorker(selector, read.session().tenantId(),
-                page.objectBytes(), publicSupply ? physicalPolicy::supports : PhysicalLocatorPagePlan::supportsPage);
+                page.objectBytes(), publicSupply ? statements.servingPolicy()::supports
+                        : PhysicalLocatorPagePlan::supportsPage);
         var logicalTypes = projection.logicalTypes(read.relation().stageGraph().stages().get(0).resultColumnTypes());
         var task = DatasetReadPageTasks.vector(read.session(), page, placement.grant(), lease, logicalTypes,
                 clock.instant());

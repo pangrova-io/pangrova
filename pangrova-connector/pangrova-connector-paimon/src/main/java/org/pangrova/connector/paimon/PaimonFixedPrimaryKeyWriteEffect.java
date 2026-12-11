@@ -1,6 +1,9 @@
 package org.pangrova.connector.paimon;
 
+import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
+import org.apache.paimon.options.Options;
+import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.data.serializer.InternalRowSerializer;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.io.DataFileMeta;
@@ -25,9 +28,15 @@ import java.util.Optional;
 final class PaimonFixedPrimaryKeyWriteEffect {
     private PaimonFixedPrimaryKeyWriteEffect() {}
 
+    static boolean supportsInsert(TableSchema schema) {
+        return PaimonFixedPrimaryKeyCompaction.supports(schema)
+                && new CoreOptions(Options.fromMap(schema.options())).writeSequenceNumberInitMode()
+                        == CoreOptions.SequenceNumberInitMode.SCAN;
+    }
+
     static Map<Integer, Long> parentSequences(FileStoreTable table, Optional<Snapshot> parent,
             FileIO retained, Runnable checkpoint) throws IOException {
-        if (!PaimonFixedPrimaryKeyCompaction.supports(table)) {
+        if (!supportsInsert(table.schema())) {
             throw new IOException("Paimon primary-key INSERT differs from its qualified SDK declaration");
         }
         if (parent.isEmpty()) return Map.of();
@@ -66,7 +75,7 @@ final class PaimonFixedPrimaryKeyWriteEffect {
     /** Read solely the actual SDK-authored new group; the accepted historical parent is not counted twice. */
     static PaimonFixedWorkerWriteReceipt.PrimaryKeyEffect inspect(FileStoreTable table, CommitMessageImpl message,
             long parentSnapshot, long priorMax, long inputRows, long maxRowBytes) throws IOException {
-        if (!PaimonFixedPrimaryKeyCompaction.supports(table) || maxRowBytes <= 0) {
+        if (!supportsInsert(table.schema()) || maxRowBytes <= 0) {
             throw new IOException("Paimon primary-key INSERT needs its original bounded SDK reader");
         }
         var files = message.newFilesIncrement().newFiles();

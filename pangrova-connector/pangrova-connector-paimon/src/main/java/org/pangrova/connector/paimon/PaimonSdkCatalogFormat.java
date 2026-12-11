@@ -158,7 +158,7 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
     private static void requireIssuedSchema(TableSchema schema) {
         if (schema.primaryKeys().isEmpty()) {
             requireInitial(schema);
-        } else if (!PaimonFixedPrimaryKeyCompaction.supports(schema)) {
+        } else if (!PaimonFixedPrimaryKeyWriteEffect.supportsInsert(schema)) {
             throw new IllegalArgumentException(
                     "Initial Paimon primary-key declaration is outside its fixed SDK cohort");
         }
@@ -400,26 +400,43 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
     @Override public void read(PaimonAcceptedRequest accepted, Iterator<CatalogObjectMembership.Receipt> members,
             Map<String, String> resolvedCatalog, Consumer<PaimonRetainedPublication> requireOwner,
             Consumer<TypedRow> consumer) throws Exception {
-        try (var scan = retainedScan(accepted, members, resolvedCatalog, requireOwner)) {
-            var fields = scan.rowType().getFields();
-            for (var split : scan.splits()) {
-                scan.read(split, row -> {
-                    var result = TypedRow.builder();
-                    for (int i = 0; i < fields.size(); i++) {
-                        var field = fields.get(i);
-                        result.put(field.name(), PaimonRowExtractor.getColumnValue(row, i, field.type()));
-                    }
-                    consumer.accept(result.build());
-                });
+        var publication = accepted.accepted();
+        requireOwner.accept(publication);
+        var location = PaimonObjectStoreCatalog.retainedRoute(resolvedCatalog, publication.root().scope().tableRoot());
+        try (var input = PaimonCatalogAppendSession.openAccepted(accepted, members, location,
+                () -> ObjectStoreProviders.openExplicit(location.profile()))) {
+            var snapshot = input.loader().load().orElseThrow();
+            var bound = PaimonRetainedSchema.open(input.head(), publication.root().schemaFingerprint(), snapshot,
+                    input.io(), PaimonManifestClosure.Budget.maximum());
+            var fields = bound.schema().logicalRowType().getFields();
+            Consumer<org.apache.paimon.data.InternalRow> rows = row -> {
+                var result = TypedRow.builder();
+                for (int i = 0; i < fields.size(); i++) {
+                    var field = fields.get(i);
+                    result.put(field.name(), PaimonRowExtractor.getColumnValue(row, i, field.type()));
+                }
+                consumer.accept(result.build());
+            };
+            if (PaimonFixedPrimaryKeyCompaction.supports(bound.schema())) {
+                PaimonRetainedMergeScan.readAcceptedRows(accepted, input, snapshot, bound, requireOwner, rows);
+            } else {
+                PaimonRetainedFileScan.readAcceptedRows(accepted, input, location, snapshot, bound, requireOwner, rows);
             }
         }
     }
 
     @Override public ConnectorReadSelection metadataSelection(PaimonRetainedPublication publication,
             PaimonInitialSchema seed) {
-        var root = publication.root();
+        return PaimonRetainedReadSelection.fromMetadata(publication, metadataSchema(publication.root(), seed));
+    }
+
+    ConnectorReadSelection metadataInitial(org.pangrova.protocol.catalog.PaimonServingCatalog.Initial initial) {
+        return PaimonRetainedReadSelection.fromInitial(initial, metadataSchema(initial.root(), initial.seed()));
+    }
+
+    private static TableSchema metadataSchema(PaimonRetainedPublication.Root root, PaimonInitialSchema seed) {
         var schema = TableSchema.fromJson(seed.json());
-        if (!PaimonFixedPrimaryKeyCompaction.supports(schema)) requireInitial(schema);
+        requireIssuedSchema(schema);
         String expectedUri = new org.apache.paimon.schema.FileSystemSchemaManager(null,
                 new org.apache.paimon.fs.Path(root.scope().tableRoot()), root.branch())
                 .toSchemaPath(schema.id()).toString();
@@ -428,7 +445,7 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
                 || !seed.objectUri().equals(expectedUri)) {
             throw new IllegalStateException("Paimon accepted metadata differs from its immutable SDK declaration");
         }
-        return PaimonRetainedReadSelection.fromMetadata(publication, schema);
+        return schema;
     }
 
     @Override public ConnectorReadSelection inspect(PaimonAcceptedRequest accepted,

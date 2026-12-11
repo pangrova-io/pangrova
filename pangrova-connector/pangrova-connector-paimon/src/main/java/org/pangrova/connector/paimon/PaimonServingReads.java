@@ -90,6 +90,14 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
         @Override public List<String> partitionKeys() { return schema.handle().partitionKeys(); }
     }
 
+    private record InitialHandle(PaimonServingCatalog.Initial original, ConnectorReadSelection schema)
+            implements ConnectorTableHandle {
+        @Override public TableCapabilities capabilities() { return CAPABILITIES; }
+        @Override public Optional<TableIdentity> tableIdentity() { return schema.handle().tableIdentity(); }
+        @Override public List<String> partitionKeys() { return schema.handle().partitionKeys(); }
+        @Override public String toString() { return "PaimonRegisteredEmptyTable"; }
+    }
+
     private String tenant(ConnectorSession session) {
         var tenant = session.getProperties().get("tenant_id");
         if (tenant == null || tenant.isBlank() || session.getUser() == null || session.getUser().isBlank()
@@ -134,8 +142,11 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
     }
 
     @Override public ConnectorTableHandle getTableHandle(ConnectorSession session, SchemaTableName table) {
-        return host.select(new SourceTableKey(tenant(session), table), OptionalLong.empty())
-                .map(selected -> handle(selected, false)).orElse(null);
+        var key = new SourceTableKey(tenant(session), table);
+        var selected = host.select(key, OptionalLong.empty());
+        if (selected.isPresent()) return handle(selected.orElseThrow(), false);
+        return host.initial(key).map(initial -> new InitialHandle(initial, format.metadataInitial(initial)))
+                .orElse(null);
     }
 
     private Handle selected(ConnectorSession session, ConnectorTableHandle table) {
@@ -151,8 +162,27 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
         return handle(selection, requested.timeTravel());
     }
 
+    private InitialHandle currentInitial(ConnectorSession session, InitialHandle observed) {
+        var root = observed.original().root();
+        var authorized = tenant(session);
+        if (!authorized.equals(root.tenant()) || !catalog.equals(root.deployment().catalog())) {
+            throw new IllegalArgumentException("Paimon initial declaration belongs to another tenant or catalog");
+        }
+        var key = new SourceTableKey(authorized, new SchemaTableName(root.schema(), root.table()));
+        var current = host.initial(key).orElseThrow();
+        if (!current.equals(observed.original())) {
+            throw new IllegalStateException("Original Paimon empty head changed");
+        }
+        return new InitialHandle(current, format.metadataInitial(current));
+    }
+
+    private ConnectorReadSelection selection(ConnectorSession session, ConnectorTableHandle table) {
+        return table instanceof InitialHandle initial ? currentInitial(session, initial).schema()
+                : selected(session, table).schema();
+    }
+
     @Override public ConnectorTableMetadata getTableMetadata(ConnectorSession session, ConnectorTableHandle table) {
-        return selected(session, table).schema().declaration().metadata();
+        return selection(session, table).declaration().metadata();
     }
 
     @Override public Map<String, ColumnHandle> getColumnHandles(ConnectorSession session, ConnectorTableHandle table) {
@@ -164,14 +194,18 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
     }
 
     @Override public TableStatistics getTableStatistics(ConnectorSession session, ConnectorTableHandle table) {
-        return selected(session, table).schema().statistics();
+        return selection(session, table).statistics();
     }
 
     @Override public Optional<TableIdentity> getTableIdentity(ConnectorSession session, ConnectorTableHandle table) {
-        return selected(session, table).tableIdentity();
+        return selection(session, table).handle().tableIdentity();
     }
 
     @Override public Optional<TableVersionToken> observeVersion(ConnectorSession session, ConnectorTableHandle table) {
+        if (table instanceof InitialHandle initial) {
+            currentInitial(session, initial);
+            return Optional.empty();
+        }
         return Optional.of(PaimonCompactionAuthority.version(selected(session, table).observed().publication()));
     }
 
@@ -183,7 +217,7 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
 
     @Override public Optional<CompactionMaintenance> compactionMaintenance(
             ConnectorSession session, ConnectorTableHandle table, ConnectorMaintenanceRun run) {
-        if (compaction.isEmpty()) return Optional.empty();
+        if (compaction.isEmpty() || table instanceof InitialHandle) return Optional.empty();
         var current = currentTarget(session, selected(session, table).observed());
         var root = current.publication().root();
         var key = new SourceTableKey(root.tenant(), new SchemaTableName(root.schema(), root.table()));
@@ -196,6 +230,11 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
 
     /** Planning allocates names only. The host must still admit the writer and issue its exact journal. */
     @Override public ConnectorOutputTableHandle beginInsert(ConnectorSession session, ConnectorTableHandle table) {
+        if (table instanceof InitialHandle initial) {
+            var current = currentInitial(session, initial).original();
+            return format.planAppendHandle(current.declaration(), new PaimonAppendSelection(current.root(),
+                    current.revision(), 0, current.seed(), Optional.empty()));
+        }
         var requested = (Handle) table;
         if (requested.timeTravel()) {
             throw new IllegalArgumentException("A Paimon historical selection cannot be an insert target");
@@ -225,6 +264,10 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
     }
 
     @Override public ConnectorReadSelection bindRead(ConnectorSession session, ConnectorTableHandle table) {
+        if (table instanceof InitialHandle initial) {
+            var chosen = currentInitial(session, initial);
+            return chosen.schema().withHandle(chosen);
+        }
         var chosen = selected(session, table);
         return chosen.schema().withHandle(chosen);
     }
@@ -275,6 +318,9 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
         var authority = session.getQueryAuthority().orElseThrow();
         try (var operation = authority.enterOperation()) {
             validateReadBinding(session, binding);
+            if (binding.handle() instanceof InitialHandle) {
+                return ConnectorSplitSource.fixed(List.of());
+            }
             var selected = ((Handle) binding.handle()).observed();
             var publication = selected.publication();
             var owner = hold(authority, publication);

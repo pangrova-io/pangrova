@@ -213,7 +213,7 @@ message CdcIngestBinding {
   // The actual Worker data consumer must observe this incarnation before and after staging.
   string source_incarnation = 13;
   // Only the separately qualified independent event-table output carries this original allocation.
-  RealtimeEventOutputBinding realtime_output = 14;
+  RealtimeEventOutputAllocation realtime_output = 14;
 }
 
 enum CdcWriteOperation {

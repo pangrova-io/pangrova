@@ -31,6 +31,10 @@ public final class JdbcPaimonServingCatalog implements PaimonServingCatalog {
         return selection.read(key.tenant(), (c, catalog) -> selection.select(c, key, snapshot, catalog));
     }
 
+    @Override public Optional<Initial> initial(SourceTableKey key) {
+        return selection.read(key.tenant(), (c, declaration) -> selection.initial(c, key, declaration));
+    }
+
     @Override public List<SchemaTableName> tables(String tenant) {
         return selection.tables(tenant);
     }

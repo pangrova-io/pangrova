@@ -143,7 +143,7 @@ public final class PaimonIssuedPageSink implements ColumnarPageSink {
     private static void requireHandle(PaimonRetainedPublication.Root root, PaimonOutputTableHandle handle) {
         var schema = TableSchema.fromJson(handle.authoritativeAppend().orElseThrow().seed().json());
         if (!"INSERT".equals(handle.writeMode()) || !schema.primaryKeys().equals(handle.primaryKeys())
-                || (!handle.primaryKeys().isEmpty() && !PaimonFixedPrimaryKeyCompaction.supports(schema))
+                || (!handle.primaryKeys().isEmpty() && !PaimonFixedPrimaryKeyWriteEffect.supportsInsert(schema))
                 || !handle.partitionKeys().isEmpty()
                 || handle.nativePhysicalWriteAllocation().isPresent() || !handle.overwritePartition().isEmpty()
                 || !root.schema().equals(handle.schemaName()) || !root.table().equals(handle.tableName())
@@ -292,7 +292,8 @@ public final class PaimonIssuedPageSink implements ColumnarPageSink {
                 new org.apache.paimon.fs.Path(allocation.scope().tableRoot()), "main").toSchemaPath(schema.id());
         if (!seed.objectUri().equals(expectedSchemaPath.toString())
                 || !schema.primaryKeys().equals(handle.primaryKeys())
-                || (!schema.primaryKeys().isEmpty() && (!fixed || !PaimonFixedPrimaryKeyCompaction.supports(schema)))
+                || (!schema.primaryKeys().isEmpty()
+                        && (!fixed || !PaimonFixedPrimaryKeyWriteEffect.supportsInsert(schema)))
                 || !schema.partitionKeys().isEmpty()
                 || (!fixed && !"-1".equals(schema.options().get("bucket")))
                 || !"parquet".equals(schema.options().get("file.format"))

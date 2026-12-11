@@ -418,6 +418,9 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
         var store = new JdbcTrainingDatasetLifecycleStore(db, jobs, artifacts.authority(),
                 new JdbcExecutionTransactionFence());
         var service = services.apply(store);
+        // Both the ordinary public materialization and its read dispatcher
+        // consume this exact installed original release policy.
+        assertThat(service.servingPolicy()).isSameAs(releasePolicy);
         var tracker = new CoordinatorTaskTracker();
         var state = new QueryStateMachine();
         String queryId = "materialized-qualification-owner";

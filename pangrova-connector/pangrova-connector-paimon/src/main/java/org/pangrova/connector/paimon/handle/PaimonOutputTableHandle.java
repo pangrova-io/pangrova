@@ -1,5 +1,6 @@
 package org.pangrova.connector.paimon.handle;
 
+import org.apache.paimon.schema.TableSchema;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.metadata.NativePhysicalWriteAllocation;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
@@ -69,9 +70,14 @@ public record PaimonOutputTableHandle(
             String tableUuid, String schemaFingerprint, Layout layout, WriteSemantics write) {
         var selected = write.authoritativeAppend().orElseThrow();
         if (write.physicalAllocation().isPresent() || !"INSERT".equals(write.mode())
-                || !write.overwritePartition().isEmpty() || !layout.primaryKeys().isEmpty()
+                || !write.overwritePartition().isEmpty()
                 || write.baseSnapshotId() != selected.workerBaseSnapshot()) {
             throw new IllegalArgumentException("Authoritative Paimon append requires the exclusive ordinary layout");
+        }
+        var schema = TableSchema.fromJson(selected.seed().json());
+        if (!schema.primaryKeys().equals(layout.primaryKeys())
+                || !schema.partitionKeys().equals(layout.partitionKeys())) {
+            throw new IllegalArgumentException("Authoritative Paimon output layout differs from its exact SDK seed");
         }
         var root = selected.root();
         if (!schemaName.equals(root.schema()) || !tableName.equals(root.table())

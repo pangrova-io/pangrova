@@ -288,6 +288,12 @@ public final class PaimonRetainedFileScan implements AutoCloseable {
         checkpoint.run();
         var bound = PaimonRetainedSchema.open(input.head(), accepted.accepted().root().schemaFingerprint(), snapshot,
                 input.io(), PaimonManifestClosure.Budget.maximum());
+        return prepare(accepted, input, location, checkpoint, snapshot, bound);
+    }
+
+    private static Prepared prepare(PaimonAcceptedRequest accepted, PaimonCatalogAppendSession.AcceptedInput input,
+            ObjectLocation location, Runnable checkpoint, Snapshot snapshot, PaimonRetainedSchema.Bound bound)
+            throws IOException {
         checkpoint.run();
         var verified = PaimonCatalogAppendSession.requireAcceptedClosure(accepted, input, snapshot, bound, checkpoint);
         checkpoint.run();
@@ -299,6 +305,18 @@ public final class PaimonRetainedFileScan implements AutoCloseable {
                 checkpoint);
         checkpoint.run();
         return Prepared.of(table, builder, splits);
+    }
+
+    /** Borrow an already-open original input; its caller retains the close and owner obligations. */
+    static void readAcceptedRows(PaimonAcceptedRequest accepted, PaimonCatalogAppendSession.AcceptedInput input,
+            ObjectLocation location, Snapshot snapshot, PaimonRetainedSchema.Bound bound,
+            Consumer<PaimonRetainedPublication> owner, Consumer<InternalRow> rows) throws Exception {
+        var publication = accepted.accepted();
+        owner.accept(publication);
+        var scan = new PaimonRetainedFileScan(input, prepare(accepted, input, location, () -> {}, snapshot, bound),
+                publication, owner);
+        for (var split : scan.splits()) scan.read(split, rows);
+        owner.accept(publication);
     }
 
     private static List<File> reconcile(PaimonRetainedPublication accepted, Snapshot snapshot,

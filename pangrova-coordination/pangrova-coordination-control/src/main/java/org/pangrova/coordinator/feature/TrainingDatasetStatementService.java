@@ -219,6 +219,11 @@ public final class TrainingDatasetStatementService {
                 clock);
     }
 
+    /** Read dispatch borrows precisely the release policy already owned by this Dataset service. */
+    DatasetPhysicalServingPolicy servingPolicy() {
+        return servingPolicy;
+    }
+
     /** Shared lifecycle authority used by exact fenced read dispatch. */
     public TrainingDatasetLifecycleStore lifecycle() {
         return lifecycle;

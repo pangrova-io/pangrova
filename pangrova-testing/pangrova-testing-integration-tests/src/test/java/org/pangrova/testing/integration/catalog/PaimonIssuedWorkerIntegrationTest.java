@@ -508,6 +508,107 @@ public class PaimonIssuedWorkerIntegrationTest {
                         .create(Optional.of(db)).control()).orElseThrow();
     }
 
+    @ParameterizedTest
+    @CsvSource({"S3", "OSS"})
+    @Timeout(360)
+    void fixedPrimaryKeyOriginalWorkerInsertsAcrossAcceptedGenerations(StorageType provider) throws Exception {
+        exercisePrimaryKey(MigratedPostgres.createCoLocatedWithShuffle("fixed-primary-key"), directory, provider);
+    }
+
+    static void exercisePrimaryKey(DataSource db, Path scratch, StorageType provider) throws Exception {
+        PaimonCatalogAuthorityIntegrationTest.installSecurity(db);
+        if (provider == StorageType.S3) {
+            S3SdkWireFixture.exercise(scratch, "session-test", fixture -> {
+                var properties = Map.of("warehouse", "s3://session-test/wh",
+                        "native.storage.s3.endpoint", fixture.wire().endpoint(), "native.storage.s3.region", "us-west-1",
+                        "native.storage.s3.path-style-access", "true", "native.storage.s3.tls-enabled", "true",
+                        "native.storage.s3.access-key", "fixture", "native.storage.s3.secret-key", "fixture");
+                primaryKeyGenerations(db, scratch, properties, () -> fixture.wire().requests().size());
+            });
+        } else {
+            OssSdkWireFixture.exerciseDefaultTrust(scratch, "pk-ordinary-wire", fixture -> {
+                var properties = Map.of("warehouse", "oss://session-test/wh",
+                        "native.storage.oss.endpoint", fixture.wire().endpoint(), "native.storage.oss.region", "cn-hangzhou",
+                        "native.storage.oss.path-style-access", "true", "native.storage.oss.tls-enabled", "true",
+                        "native.storage.oss.access-key", "fixture", "native.storage.oss.secret-key", "fixture");
+                primaryKeyGenerations(db, scratch, properties, () -> fixture.wire().requests().size());
+            });
+        }
+    }
+
+    private static void primaryKeyGenerations(DataSource db, Path scratch, Map<String, String> properties,
+            java.util.function.IntSupplier providerRequests) throws Exception {
+        var serving = new java.util.HashMap<>(properties);
+        serving.put("metastore", "pangrova");
+        var descriptor = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "paimon", CatalogState.ACTIVE,
+                serving, "", Set.of("tenant"));
+        new PostgresCatalogDeploymentRepository(db).saveCatalogDescriptor(descriptor);
+        var deployment = new SourceCatalogDeployment("lake", descriptor.incarnationId(), 1);
+        var catalog = discover(db).open(deployment);
+        PaimonInitialRegistrationFixture.grantCreate(db);
+        var created = PaimonInitialRegistrationFixture.create(db, catalog, "tenant",
+                "CREATE TABLE lake.db.docs (id BIGINT, PRIMARY KEY (id) NOT ENFORCED) WITH "
+                        + "('file.format'='parquet','manifest.merge-min-count'='1000','bucket'='2')");
+        var table = created.root().tableUuid();
+        var drafts = Files.createDirectory(scratch.resolve("primary-drafts"));
+        var publications = new ArrayList<PaimonRetainedPublication>();
+        var owners = new ArrayList<ExecutionAnchor>();
+        var pins = new ArrayList<SnapshotPinOwner>();
+        try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 100, 16,
+                Math.toIntExact(Duration.ofDays(1).toHours()), 1024));
+                var endpoint = new OriginalCatalogEndpoint(db)) {
+            var retained = new JdbcPaimonRetainedPublications(db);
+            for (int round = 0; round < 2; round++) {
+                var plan = servingAppend(db, descriptor, catalog, table);
+                var owner = owner(db);
+                owners.add(owner);
+                var issuer = new Issuer(db, journal, catalog, false);
+                var issued = issuer.issue(plan, owner, 0);
+                var fixed = (OriginalSdkWriteAdmission.PaimonFixed) issued.accepted();
+                assertThat(fixed.allocation().requiresExclusiveWriter()).isTrue();
+                long start = round * 8L;
+                Long[] rows = java.util.stream.LongStream.range(start, start + 16L).boxed().toArray(Long[]::new);
+                byte[] wire;
+                try (var runtime = endpoint.runtime(retained, drafts)) {
+                    wire = IssuedSdkWorkerTestDriver.produceBatches(issued.request(), issued.handle(), runtime, () -> {},
+                            rows, rows);
+                }
+                var receipt = org.pangrova.protocol.catalog.PaimonFixedWorkerWriteReceipt.decode(wire);
+                receipt.requireAllocation(fixed.allocation());
+                assertThat(receipt.results().stream().mapToLong(b -> b.primaryKeyEffect().inputRows()).sum()).isEqualTo(32);
+                assertThat(receipt.results().stream().mapToLong(b -> b.primaryKeyEffect().logicalRows()).sum()).isEqualTo(16);
+                final int generation = round;
+                assertThat(receipt.results()).allMatch(b -> generation == 0 ? b.primaryKeyEffect().priorMaxSequence() == -1
+                        : b.primaryKeyEffect().priorMaxSequence() >= 0);
+                finish(journal, owner, issued, "FINISHED");
+                record(db, plan, owner, List.of(wire));
+                var published = catalog.appendIssued(owner, table, drafts);
+                assertThat(published.snapshot()).isEqualTo(round + 1L);
+                publications.add(published);
+                catalog = discover(db).open(deployment);
+                assertThat(catalog.replay(owner, table)).isEqualTo(published);
+                var pin = new SnapshotPinOwner(UUID.randomUUID().toString(), 0, "fixed-primary-key-" + round);
+                catalog.pin(published, pin);
+                pins.add(pin);
+            }
+        }
+        int requests = providerRequests.getAsInt();
+        for (int i = 0; i < publications.size(); i++) {
+            assertThat(catalog.appendIssued(owners.get(i), table, drafts)).isEqualTo(publications.get(i));
+        }
+        assertThat(providerRequests.getAsInt()).isEqualTo(requests);
+        for (int i = 0; i < publications.size(); i++) {
+            var values = new ArrayList<Long>();
+            catalog.read(publications.get(i).reference(), pins.get(i), row -> values.add(row.getLong("id")));
+            assertThat(values).containsExactlyInAnyOrderElementsOf(
+                    java.util.stream.LongStream.range(0, 16L + i * 8L).boxed().toList());
+            catalog.revoke(publications.get(i), pins.get(i));
+        }
+        try (var remaining = Files.list(drafts)) {
+            assertThat(remaining).isEmpty();
+        }
+    }
+
     private record FixedPublished(PaimonRetainedPublication publication, SourceCatalogDeclaration declaration) {}
 
     private static FixedPublished verifyFixedStorage(DataSource db, Path scratch, Map<String, String> properties,
@@ -631,7 +732,7 @@ public class PaimonIssuedWorkerIntegrationTest {
                     new org.pangrova.metadata.connector.ConnectorCatalogHandle(descriptor, connector), handle);
             var plan = catalog.bindAppend("tenant", table, wire);
             assertThat(plan.outputWire()).containsExactly(wire.toByteArray());
-            assertThat(plan.snapshot()).isEqualTo(handle.writeBaseSnapshotId().orElseThrow());
+            assertThat(plan.snapshot()).isEqualTo(handle.writeBaseSnapshotId().orElse(0));
             return plan;
         } finally {
             connector.shutdown();

@@ -10,7 +10,7 @@ import org.pangrova.connector.api.metadata.RealtimeCdcEventAllocation;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.CdcIngestBinding;
-import org.pangrova.protocol.v2.RealtimeEventOutputBinding;
+import org.pangrova.protocol.v2.RealtimeEventOutputAllocation;
 import org.pangrova.protocol.v2.TaskRequest;
 
 import java.util.HexFormat;
@@ -22,9 +22,9 @@ public final class RealtimeEventTaskContract {
     private RealtimeEventTaskContract() {}
 
     /** Projects the exact connector allocation and original admitted authorization digest. */
-    public static RealtimeEventOutputBinding encode(RealtimeCdcEventAllocation allocation,
+    public static RealtimeEventOutputAllocation encode(RealtimeCdcEventAllocation allocation,
             CatalogExecutionBinding catalog, String target, String checkpointId, byte[] authorization) {
-        return RealtimeEventOutputBinding.newBuilder()
+        return RealtimeEventOutputAllocation.newBuilder()
                 .setAcceptedBase(SourceSnapshotCodec.encode(allocation.acceptedBase(), catalog))
                 .setEventStoreIncarnation(allocation.eventStoreIncarnation())
                 .setAllocationId(allocation.writeId().toString()).setQualifiedTarget(target)

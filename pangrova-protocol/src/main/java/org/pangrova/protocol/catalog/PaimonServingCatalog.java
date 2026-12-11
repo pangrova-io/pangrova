@@ -17,7 +17,25 @@ public interface PaimonServingCatalog {
     record Selected(PaimonRetainedPublication publication, PaimonInitialSchema seed,
             SourceCatalogDeclaration declaration) {}
 
+    /** An original registered schema and empty head, not a manufactured publication or object owner. */
+    record Initial(PaimonRetainedPublication.Root root, java.util.UUID revision,
+            PaimonInitialSchema seed, SourceCatalogDeclaration declaration) {
+        public Initial {
+            java.util.Objects.requireNonNull(root);
+            java.util.Objects.requireNonNull(revision);
+            java.util.Objects.requireNonNull(seed);
+            java.util.Objects.requireNonNull(declaration);
+            if (!root.deployment().equals(declaration.deployment())
+                    || !root.schemaFingerprint().equals(seed.fingerprint())) {
+                throw new IllegalArgumentException("Paimon initial declaration differs from its registered owner");
+            }
+        }
+    }
+
     Optional<Selected> select(SourceTableKey key, OptionalLong snapshot);
+
+    /** Metadata-only empty observation; the same host must revalidate it before planning the first write. */
+    default Optional<Initial> initial(SourceTableKey key) { return Optional.empty(); }
     List<SchemaTableName> tables(String tenant);
     void pin(PaimonRetainedPublication publication, SnapshotPinOwner owner);
     void validate(PaimonRetainedPublication publication, SnapshotPinOwner owner);
