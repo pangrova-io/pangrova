@@ -1,7 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.common.api.annotation.Internal;
-import org.pangrova.coordinator.query.statement.PaimonWorkerStageOperations;
 import org.pangrova.coordinator.query.statement.WorkerCompactionAdmissionSelector;
 import org.pangrova.coordinator.query.statement.WorkerCompactionRunHost;
 
@@ -18,7 +17,14 @@ import java.util.Optional;
 @Internal
 public record CoordinatorCompactionDeployment(WorkerCompactionRunHost.Policy policy,
         WorkerCompactionAdmissionSelector.QualifiedGrantPolicy grants, int maxActiveRuns,
-        Duration leaseTtl, StageControlFactory stageControl, Optional<PreparedRecoveryPolicy> preparedRecovery) {
+        Duration leaseTtl, StageControlFactory stageControl, Optional<PreparedRecoveryPolicy> preparedRecovery,
+        java.util.List<IcebergCompactionQualification> ordinaryIceberg) {
+
+    public CoordinatorCompactionDeployment(WorkerCompactionRunHost.Policy policy,
+            WorkerCompactionAdmissionSelector.QualifiedGrantPolicy grants, int maxActiveRuns, Duration leaseTtl,
+            StageControlFactory stageControl, Optional<PreparedRecoveryPolicy> recovery) {
+        this(policy, grants, maxActiveRuns, leaseTtl, stageControl, recovery, java.util.List.of());
+    }
 
     public CoordinatorCompactionDeployment(WorkerCompactionRunHost.Policy policy,
             WorkerCompactionAdmissionSelector.QualifiedGrantPolicy grants, int maxActiveRuns,
@@ -27,6 +33,7 @@ public record CoordinatorCompactionDeployment(WorkerCompactionRunHost.Policy pol
     }
 
     public CoordinatorCompactionDeployment {
+        ordinaryIceberg = java.util.List.copyOf(ordinaryIceberg);
         Objects.requireNonNull(policy, "deployment qualification");
         Objects.requireNonNull(grants, "qualified Worker grants");
         Objects.requireNonNull(leaseTtl, "maintenance lease ttl");
@@ -48,13 +55,13 @@ public record CoordinatorCompactionDeployment(WorkerCompactionRunHost.Policy pol
 
     /**
      * Starts the supplied deployment's independent, authenticated Worker control transport.
-     * The operations are one format's stage protocol, so the embedding owner and the deployed
-     * catalog must be the same format; a second format needs its own operations and transport.
+     * Each selected format borrows its own role from the existing host; the same listener
+     * can serve independent qualified roles without sharing catalog or publication authority.
      * Startup must be atomic: a factory failure must close any partially opened resources.
      */
     @FunctionalInterface
     public interface StageControlFactory {
-        StageControlLifetime start(PaimonWorkerStageOperations operations);
+        StageControlLifetime start(CoordinatorStageServices roles);
     }
 
     /** Actual stage transport lifetime: close seals admission and joins every admitted call. */

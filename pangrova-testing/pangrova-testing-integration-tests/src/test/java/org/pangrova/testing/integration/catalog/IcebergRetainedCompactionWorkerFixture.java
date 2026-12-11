@@ -15,7 +15,7 @@ import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.connector.iceberg.IcebergCompactionWorkerResources;
 import org.pangrova.connector.iceberg.IcebergReservedFileIO;
 import org.pangrova.server.coordinator.bootstrap.IcebergCompactionFinalizationArtifact;
-import org.pangrova.server.coordinator.bootstrap.IcebergOriginalStageGroups;
+import org.pangrova.server.coordinator.bootstrap.IcebergCompactionCatalogs;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog;
 import org.pangrova.protocol.catalog.IcebergCompactionTerminalEvidence;
 import org.pangrova.connector.iceberg.IcebergReservedWritePlan;
@@ -113,7 +113,7 @@ final class IcebergRetainedCompactionWorkerFixture {
     }
 
     record FinalizationCall(IcebergCompactionFinalizationArtifact artifact, WorkerCompactionPlanningLease planner,
-            IcebergOriginalStageGroups stageInputs) {}
+            IcebergCompactionCatalogs catalogs) {}
 
     static Optional<FinalRun> verify(DataSource db, IcebergWriteObjectAuthorityIntegrationTest.Fixture first,
             IcebergCatalogPublication.Retained retained, S3SdkWireFixture.Session wire,

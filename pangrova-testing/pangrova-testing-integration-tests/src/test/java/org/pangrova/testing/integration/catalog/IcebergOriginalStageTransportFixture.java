@@ -37,14 +37,8 @@ record IcebergOriginalStageTransportFixture(TestTlsAuthority ca, CompactionStage
             IcebergRetainedCompactionPlanningFixture.PlanningContext context,
             IcebergRetainedCompactionWorkerFixture.FinalizationCall finalization) throws Exception {
         var ca = new TestTlsAuthority(Files.createTempDirectory("iceberg-original-stage-tls-"));
-        var operations = new IcebergWorkerStageOperations(new IssuedCompactionStages(
-                new JdbcCompactionWorkerAuthority(db)), (deployment, tenant) -> {
-                    if (!context.source().declaration().deployment().equals(deployment)
-                            || !context.source().request().tenant().equals(tenant)) {
-                        throw new IllegalArgumentException("Iceberg original deployment differs");
-                    }
-                    return context.host()::openIcebergCompactionStage;
-                }, finalization.stageInputs()::open);
+        var operations = finalization.catalogs().operations(new IssuedCompactionStages(
+                new JdbcCompactionWorkerAuthority(db)));
         CompactionStageControlTransport host = null;
         ConnectorPluginInventory inventory = null;
         ConnectorServiceLease<IcebergCompactionCatalogFormat> workerFormat = null;

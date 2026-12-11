@@ -1,7 +1,7 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.common.api.annotation.Internal;
-import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
+import org.pangrova.connector.runtime.lifecycle.ConnectorServiceAccess;
 import org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease;
 import org.pangrova.protocol.catalog.IcebergCompactionAdmission;
 import org.pangrova.protocol.catalog.IcebergCompactionPlanningFormat;
@@ -12,13 +12,13 @@ import java.util.Objects;
 /** Coordinator-side original-task input selection. A remote Worker never supplies an object list to this port. */
 @Internal
 public final class IcebergOriginalStageGroups {
-    private final ConnectorPluginInventory plugins;
+    private final ConnectorServiceAccess plugins;
     private final Map<String, String> resolved;
     private final int windowBytes;
     private final int readStreams;
 
     /** The already qualified host supplies its isolated artifacts and bounded metadata reader. */
-    public IcebergOriginalStageGroups(ConnectorPluginInventory plugins, Map<String, String> resolved,
+    public IcebergOriginalStageGroups(ConnectorServiceAccess plugins, Map<String, String> resolved,
             int windowBytes, int readStreams) {
         this.plugins = Objects.requireNonNull(plugins);
         this.resolved = Map.copyOf(resolved);

@@ -6,6 +6,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.coordinator.query.statement.IssuedCompactionStages;
+import org.pangrova.coordinator.query.statement.PaimonWorkerStageOperations;
 import org.pangrova.protocol.catalog.PaimonStageMessages;
 import org.pangrova.protocol.catalog.PaimonStageExchange;
 import org.pangrova.coordinator.query.statement.WorkerCompactionRunHost;
@@ -47,7 +48,8 @@ public final class PaimonCompactionDeploymentFactory implements CoordinatorCompa
         var limits = manifest.run().limits();
         var policy = new PaimonCompactionDeploymentPolicy(limits, manifest.catalogs(), manifest.workers());
         return new CoordinatorCompactionDeployment(policy::qualify, policy::grant,
-                manifest.run().maxActiveRuns(), millis(manifest.run().leaseTtlMs()), operations -> {
+                manifest.run().maxActiveRuns(), millis(manifest.run().leaseTtlMs()), roles -> {
+                    var operations = roles.require(PaimonWorkerStageOperations.class);
                     var peers = qualifiedPeers(manifest.workers(), credentials);
                     var listener = manifest.listener();
                     var settings = new CompactionStageControlTransport.Settings(

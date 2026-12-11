@@ -105,7 +105,7 @@ class PaimonCompactionDeploymentFactoryTest {
                         config.transport(), config.workerHealth(), null,
                         CoordinatorBootstrapConfig.SecurityConfig.internalRequestsOnly(peerCredential), null);
                 var invalid = CoordinatorCompactionDeployments.prepare(configured, conflicting).orElseThrow();
-                assertThatThrownBy(() -> invalid.stageControl().start(operations))
+                assertThatThrownBy(() -> invalid.stageControl().start(services(operations)))
                         .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("independently provisioned");
                 verifyControlRoundTrip(deployment, operations, original, port, peerCredential, ca.root());
             }
@@ -155,10 +155,14 @@ class PaimonCompactionDeploymentFactoryTest {
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
+    private static CoordinatorStageServices services(PaimonWorkerStageOperations operations) {
+        return new CoordinatorStageServices(Map.of(PaimonWorkerStageOperations.class, () -> operations));
+    }
+
     private static void verifyControlRoundTrip(CoordinatorCompactionDeployment deployment,
             PaimonWorkerStageOperations operations, OriginalWire original, int port,
             String peerCredential, Path trustRoot) throws Exception {
-        try (var transport = deployment.stageControl().start(operations);
+        try (var transport = deployment.stageControl().start(services(operations));
                 var client = new PaimonStageControlClient(URI.create("https://localhost:" + port),
                         peerCredential, 1, PemTlsTrust.context(trustRoot))) {
             assertThat(transport).isInstanceOf(CompactionStageControlTransport.class);

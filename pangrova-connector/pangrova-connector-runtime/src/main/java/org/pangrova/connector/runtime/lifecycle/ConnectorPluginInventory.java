@@ -29,7 +29,7 @@ import java.util.ServiceLoader;
 import java.util.Set;
 
 /** Role inventory; closing admission retains undrained plugin installations for a sequential retry. */
-public final class ConnectorPluginInventory implements AutoCloseable {
+public final class ConnectorPluginInventory implements ConnectorServiceAccess, AutoCloseable {
     private final List<ConnectorPluginInstallation> installations;
     private ConnectorFactoryRegistry registry;
     // Bundled providers borrow the host loader, but their executable service
@@ -193,6 +193,7 @@ public final class ConnectorPluginInventory implements AutoCloseable {
      * inventory; isolated leases additionally pin the owning installation's loader.
      */
     @Internal
+    @Override
     public synchronized <T> Optional<ConnectorServiceLease<T>> acquireService(String provider, Class<T> service) {
         Objects.requireNonNull(service);
         if (ConnectorFactory.class.isAssignableFrom(service)) {

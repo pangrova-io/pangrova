@@ -4,7 +4,7 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
-import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
+import org.pangrova.connector.runtime.lifecycle.ConnectorServiceAccess;
 import org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease;
 import org.pangrova.coordinator.query.statement.WorkerCompactionPlanningLease;
 import org.pangrova.coordinator.query.statement.WorkerCompactionRunHost;
@@ -28,11 +28,11 @@ import java.util.UUID;
 @Internal
 public final class IcebergCompactionFinalizationArtifact
         implements IcebergCompactionAdmission.FinalPublicationVerifier {
-    private final ConnectorPluginInventory inventory;
+    private final ConnectorServiceAccess inventory;
     private final Map<String, String> resolvedCatalog;
     private final IcebergCompactionFinalizationFormat.MetadataResources resources;
 
-    public IcebergCompactionFinalizationArtifact(ConnectorPluginInventory inventory,
+    public IcebergCompactionFinalizationArtifact(ConnectorServiceAccess inventory,
             Map<String, String> resolvedCatalog, IcebergCompactionFinalizationFormat.MetadataResources resources) {
         this.inventory = Objects.requireNonNull(inventory);
         this.resolvedCatalog = Map.copyOf(resolvedCatalog);

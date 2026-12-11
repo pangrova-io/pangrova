@@ -32,7 +32,7 @@ class CoordinatorCompactionDeploymentsTest {
     void configuredProviderReceivesOnlyItsScopedPropertiesBeforeStartup() {
         var prepares = new AtomicInteger();
         var expected = deployment();
-        var provider = new Provider("fleet", 1, properties -> {
+        var provider = new Provider("fleet", CoordinatorCompactionDeploymentFactory.API_VERSION, properties -> {
             assertThat(properties).isEqualTo(Map.of("deployment-file", "/deployment/settings"));
             prepares.incrementAndGet();
             return expected;
@@ -40,7 +40,7 @@ class CoordinatorCompactionDeploymentsTest {
         var configuration = PangrovaConfiguration.fromYaml(Map.of(OPTION, "fleet",
                 PROPERTY, "/deployment/settings", "coordinator.id", "other"));
         assertThat(CoordinatorCompactionDeployments.prepare(configuration, CONFIG, List.of(
-                new Provider("other", 1, unused -> { throw new AssertionError("Not selected"); }), provider)))
+                new Provider("other", CoordinatorCompactionDeploymentFactory.API_VERSION, unused -> { throw new AssertionError("Not selected"); }), provider)))
                 .containsSame(expected);
         assertThat(prepares).hasValue(1);
     }
@@ -57,12 +57,12 @@ class CoordinatorCompactionDeploymentsTest {
     @Test
     void duplicateOrIncompatibleProviderFailsBeforePreparation() {
         var configured = PangrovaConfiguration.fromYaml(Map.of(OPTION, "fleet"));
-        var provider = new Provider("fleet", 1, unused -> { throw new AssertionError("Cannot prepare"); });
+        var provider = new Provider("fleet", CoordinatorCompactionDeploymentFactory.API_VERSION, unused -> { throw new AssertionError("Cannot prepare"); });
         assertThatThrownBy(() -> CoordinatorCompactionDeployments.prepare(
                 configured, CONFIG, List.of(provider, provider)))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("Duplicate");
         assertThatThrownBy(() -> CoordinatorCompactionDeployments.prepare(configured, CONFIG, List.of(
-                provider, new Provider("incompatible", 2, unused -> deployment()))))
+                provider, new Provider("incompatible", 1, unused -> deployment()))))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("Invalid compaction");
     }
 

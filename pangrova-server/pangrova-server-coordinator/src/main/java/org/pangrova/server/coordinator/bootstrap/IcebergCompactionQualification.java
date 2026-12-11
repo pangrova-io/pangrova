@@ -1,0 +1,25 @@
+package org.pangrova.server.coordinator.bootstrap;
+
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.protocol.catalog.IcebergCompactionFinalizationFormat;
+import org.pangrova.protocol.v2.CatalogExecutionBinding;
+import org.pangrova.protocol.v2.Checksum;
+
+import java.util.Objects;
+
+/** Independent opt-in for one ordinary Iceberg original, never inferred from a Worker or another format. */
+@Internal
+public record IcebergCompactionQualification(CatalogExecutionBinding catalog, String tenant,
+        IcebergCompactionFinalizationFormat.MetadataResources metadata) {
+    public IcebergCompactionQualification {
+        Objects.requireNonNull(metadata);
+        if (!"iceberg".equals(catalog.getConnectorProvider()) || catalog.getCatalogName().isBlank()
+                || catalog.getCatalogRevision() <= 0 || catalog.getCatalogIncarnationId().isBlank()
+                || catalog.getConfigurationFingerprint().getAlgorithm() != Checksum.Algorithm.ALGORITHM_SHA256
+                || catalog.getConfigurationFingerprint().getDigest().size() != 32
+                || tenant == null || tenant.isBlank() || !tenant.equals(tenant.strip())) {
+            throw new IllegalArgumentException(
+                    "An exact independently qualified Iceberg catalog and tenant are required");
+        }
+    }
+}

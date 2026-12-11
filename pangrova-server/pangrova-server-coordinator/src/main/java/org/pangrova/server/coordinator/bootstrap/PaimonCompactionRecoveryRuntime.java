@@ -25,7 +25,7 @@ final class PaimonCompactionRecoveryRuntime implements RecoveredTaskDrainPoll.Co
     private final TableControlMaintenanceService history;
     private final TableControlService tables;
     private final JdbcPaimonCompactionRecoveryRetirement retirement;
-    private final PaimonAuthoritativeCatalogFactory factory;
+    private final Optional<PaimonAuthoritativeCatalogFactory> factory;
     private final Optional<CoordinatorCompactionDeployment.PreparedRecoveryPolicy> publication;
     private final Duration leaseTtl;
     private final Semaphore concurrent;
@@ -33,14 +33,17 @@ final class PaimonCompactionRecoveryRuntime implements RecoveredTaskDrainPoll.Co
 
     PaimonCompactionRecoveryRuntime(HighAvailabilityCoordinationService coordination, DistributedLease leases,
             TableControlMaintenanceService history, TableControlService tables,
-            JdbcPaimonCompactionRecoveryRetirement retirement, PaimonAuthoritativeCatalogFactory factory,
+            JdbcPaimonCompactionRecoveryRetirement retirement, Optional<PaimonAuthoritativeCatalogFactory> factory,
             CoordinatorCompactionDeployment deployment) {
         this.coordination = coordination;
         this.leases = leases;
         this.history = history;
         this.tables = tables;
         this.retirement = retirement;
-        this.factory = factory;
+        this.factory = java.util.Objects.requireNonNull(factory);
+        if (factory.isEmpty() && deployment.preparedRecovery().isPresent()) {
+            throw new IllegalStateException("No authoritative Paimon catalog recovery owner");
+        }
         publication = deployment.preparedRecovery();
         leaseTtl = deployment.leaseTtl();
         concurrent = new Semaphore(Math.min(deployment.maxActiveRuns(), RecoveredTaskDrainPoll.MAX_IN_FLIGHT_PAGES));
@@ -96,7 +99,7 @@ final class PaimonCompactionRecoveryRuntime implements RecoveredTaskDrainPoll.Co
                 defer(claim);
                 return CompactionVisit.DEFERRED;
             }
-            var recovery = factory.preparedRecovery(table.orElseThrow(), run, publication.orElseThrow());
+            var recovery = factory.orElseThrow().preparedRecovery(table.orElseThrow(), run, publication.orElseThrow());
             if (recovery.isEmpty()) {
                 defer(claim);
                 return CompactionVisit.DEFERRED;

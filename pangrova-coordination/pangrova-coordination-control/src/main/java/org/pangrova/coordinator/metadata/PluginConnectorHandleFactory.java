@@ -30,7 +30,8 @@ import java.util.function.Function;
 /**
  * Creates Coordinator catalog handles from the role-owned connector inventory.
  */
-public final class PluginConnectorHandleFactory implements ConnectorHandleFactory {
+public final class PluginConnectorHandleFactory implements ConnectorHandleFactory,
+        org.pangrova.connector.runtime.lifecycle.ConnectorServiceAccess {
 
     private static final Logger LOG = LoggerFactory.getLogger(PluginConnectorHandleFactory.class);
 
@@ -97,6 +98,12 @@ public final class PluginConnectorHandleFactory implements ConnectorHandleFactor
     @Internal
     public <T> Optional<ConnectorServiceLease<T>> acquireBundledService(String provider, Class<T> service) {
         return plugins.acquireBundledService(provider, service);
+    }
+
+    /** Borrow from the exact Coordinator role, including a separately installed catalog plugin. */
+    @Override
+    public <T> Optional<ConnectorServiceLease<T>> acquireService(String provider, Class<T> service) {
+        return plugins.acquireService(provider, service);
     }
 
     @Override

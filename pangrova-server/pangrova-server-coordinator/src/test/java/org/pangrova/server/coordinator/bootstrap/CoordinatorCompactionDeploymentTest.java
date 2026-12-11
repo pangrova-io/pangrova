@@ -32,7 +32,7 @@ class CoordinatorCompactionDeploymentTest {
     void missingDurableOwnersDoNotOpenStageChannel() {
         var owner = query();
         try {
-            assertThatThrownBy(() -> owner.startQualifiedCompaction(deployment(), null))
+            assertThatThrownBy(() -> owner.startQualifiedCompaction(deployment(), Optional.empty(), Optional.empty()))
                     .isInstanceOf(IllegalStateException.class).hasMessageContaining("composition is unavailable");
         } finally {
             owner.shutdown();

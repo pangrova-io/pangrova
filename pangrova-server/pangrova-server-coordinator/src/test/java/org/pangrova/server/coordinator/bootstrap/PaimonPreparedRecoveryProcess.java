@@ -129,7 +129,7 @@ public final class PaimonPreparedRecoveryProcess {
                         return candidate.equals(binding) && candidateTenant.equals(tenant);
                     }));
             var runtime = new PaimonCompactionRecoveryRuntime(ha, leases, history, tables, retirement,
-                    factory, qualification);
+                    Optional.of(factory), qualification);
             assertThat(retirement.hasRetainedPreparation(runId)).isTrue();
             assertThat(history.requireRun(runId).state()).isEqualTo(MaintenanceRunState.RUNNING);
             poll.installCompactionRecovery(runtime);

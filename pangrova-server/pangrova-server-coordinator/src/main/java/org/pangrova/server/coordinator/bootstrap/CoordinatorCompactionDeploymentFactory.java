@@ -11,7 +11,7 @@ import java.util.Map;
  */
 @Experimental
 public interface CoordinatorCompactionDeploymentFactory {
-    int API_VERSION = 1;
+    int API_VERSION = 2;
 
     String providerId();
 

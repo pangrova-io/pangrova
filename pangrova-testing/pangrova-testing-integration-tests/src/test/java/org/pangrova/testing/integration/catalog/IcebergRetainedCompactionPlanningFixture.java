@@ -2,8 +2,8 @@ package org.pangrova.testing.integration.catalog;
 
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
-import org.pangrova.connector.api.enums.ConnectorRole;
-import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
+import org.pangrova.coordinator.metadata.PluginConnectorHandleFactory;
+import org.pangrova.coordinator.query.statement.WorkerCompactionRunHost;
 import org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease;
 import org.pangrova.coordinator.query.statement.WorkerCompactionPlanningLease;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
@@ -32,7 +32,9 @@ import org.pangrova.testing.nativefixture.ActualNativeTaskFixture;
 import org.pangrova.protocol.catalog.IcebergCompactionPlanningFormat;
 import org.pangrova.protocol.catalog.IcebergCompactionFinalizationFormat;
 import org.pangrova.server.coordinator.bootstrap.IcebergCompactionFinalizationArtifact;
-import org.pangrova.server.coordinator.bootstrap.IcebergOriginalStageGroups;
+import org.pangrova.server.coordinator.bootstrap.IcebergCompactionQualification;
+import org.pangrova.server.coordinator.bootstrap.IcebergCompactionCatalogs;
+import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
 import org.pangrova.protocol.catalog.CompactionPlanningRequest;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.SecurityContext;
@@ -71,17 +73,22 @@ final class IcebergRetainedCompactionPlanningFixture {
             IcebergCatalogPublication.Retained retained, S3SdkWireFixture.Session wire,
             int expectedFiles, Optional<ActualNativeTaskFixture> nativeRuntime, Optional<Path> finalSpool)
             throws Exception {
-        try (var inventory = ConnectorPluginInventory.open(
-                IcebergRetainedCompactionPlanningFixture.class.getClassLoader(), ConnectorRole.COORDINATOR,
-                Optional.empty())) {
+        var inventory = new PluginConnectorHandleFactory(IcebergRetainedCompactionPlanningFixture.class.getClassLoader(),
+                secret -> {
+                    assertThat(secret.tenantId()).isEqualTo(first.plan().tenant());
+                    return "fixture";
+                }, descriptor -> Optional.empty());
+        try {
             return verifyWithArtifact(db, first, retained, wire, expectedFiles, nativeRuntime, finalSpool, inventory);
+        } finally {
+            inventory.shutdown();
         }
     }
 
     private static Optional<IcebergRetainedCompactionWorkerFixture.FinalRun> verifyWithArtifact(DataSource db,
             IcebergWriteObjectAuthorityIntegrationTest.Fixture first, IcebergCatalogPublication.Retained retained,
             S3SdkWireFixture.Session wire, int expectedFiles, Optional<ActualNativeTaskFixture> nativeRuntime,
-            Optional<Path> finalSpool, ConnectorPluginInventory inventory) throws Exception {
+            Optional<Path> finalSpool, PluginConnectorHandleFactory inventory) throws Exception {
         var resolved = new HashMap<>(first.declaration().properties());
         resolved.put("native.storage.s3.access-key", "fixture");
         resolved.put("native.storage.s3.secret-key", "fixture");
@@ -89,6 +96,11 @@ final class IcebergRetainedCompactionPlanningFixture {
                 new IcebergCompactionFinalizationFormat.MetadataResources(spool, 2 * MIB, 4 * MIB, 4096, 4)));
         var context = planningSource(db, first, retained, finalArtifact);
         var source = context.source();
+        var catalogs = finalSpool.map(spool -> qualifiedCatalogs(db, inventory, spool, context));
+        var deploymentTarget = new WorkerCompactionRunHost.Target(new JdbcTableControlStore(db)
+                .findById(retained.plan().controlTableId()).orElseThrow(), MaintenanceOperation.COMPACT, "MANUAL",
+                source.request().run().versionBefore(), source.request().table(), source.request().catalog(),
+                source.request().security(), ignored -> Optional.empty(), source.requireActive());
         var lookups = Collections.synchronizedList(new ArrayList<String>());
         var host = ConnectorServiceLease.captureHostContext();
         var counted = new IcebergCompactionAdmission.PlanningSource(source.original(), source.declaration(),
@@ -102,8 +114,9 @@ final class IcebergRetainedCompactionPlanningFixture {
         CompactionPlan plan;
         var original = source.request();
         try (var planner = finalArtifact.isPresent()
-                ? finalArtifact.orElseThrow().recordedPlanner(source.declaration(), context.host())
-                        .open(original, checkpoints::incrementAndGet)
+                ? catalogs.orElseThrow().policy(candidate -> Optional.of(new WorkerCompactionRunHost.Limits(
+                        BUDGET, Duration.ofMinutes(10), 1, 2, Duration.ofSeconds(2), Duration.ofMillis(5))))
+                        .recordedPlanner(deploymentTarget).orElseThrow().open(original, checkpoints::incrementAndGet)
                 : WorkerCompactionPlanningLease.open(inventory.acquireService(source.declaration().provider(),
                         IcebergCompactionPlanningFormat.class).orElseThrow(), original, counted, resolved,
                         checkpoints::incrementAndGet)) {
@@ -161,7 +174,7 @@ final class IcebergRetainedCompactionPlanningFixture {
                 var completed = IcebergRetainedCompactionWorkerFixture.verify(db, first, retained, wire, context,
                         prepared.page(CompactionPlanPage.Cursor.start(plan)), resolved, nativeRuntime,
                         finalArtifact.map(artifact -> new IcebergRetainedCompactionWorkerFixture.FinalizationCall(
-                                artifact, planner, new IcebergOriginalStageGroups(inventory, resolved, 4096, 4))));
+                                artifact, planner, catalogs.orElseThrow())));
                 if (finalSpool.isPresent()) {
                     try (var drafts = java.nio.file.Files.list(finalSpool.orElseThrow())) {
                         assertThat(drafts).isEmpty();
@@ -171,6 +184,23 @@ final class IcebergRetainedCompactionPlanningFixture {
             }
             return Optional.empty();
         }
+    }
+
+    private static IcebergCompactionCatalogs qualifiedCatalogs(DataSource db, PluginConnectorHandleFactory inventory,
+            Path spool, PlanningContext context) {
+        var request = context.source().request();
+        var exact = new IcebergCompactionQualification(request.catalog(), request.tenant(),
+                new IcebergCompactionFinalizationFormat.MetadataResources(spool, 2 * MIB, 4 * MIB, 4096, 4));
+        var ownership = new PostgresTableControlWriteAuthority(new MetadataTableControlPolicyProjections());
+        return new IcebergCompactionCatalogs(java.util.List.of(exact),
+                new PostgresCatalogDeploymentRepository(db)::getCatalogDescriptor, inventory,
+                secret -> {
+                    assertThat(secret.tenantId()).isEqualTo(request.tenant());
+                    return "fixture";
+                },
+                (deployment, verifier) -> new JdbcManagedSourceCatalog(db, deployment, ignored -> context.anchor(),
+                        new JdbcExecutionTransactionFence(), new JdbcCurrentModelAuthority(), ownership, verifier),
+                deployment -> context.host()::openIcebergCompactionStage);
     }
 
     record PlanningContext(IcebergCompactionAdmission.PlanningSource source,

@@ -72,6 +72,7 @@ public final class CoordinatorBootstrap {
     private MetadataBootstrap metadataBootstrap;
     private PluginConnectorHandleFactory connectorHandleFactory;
     private NativeDatasetControlBootstrap nativeDatasetControl;
+    private java.util.Optional<IcebergCompactionCatalogs> icebergCompactionCatalogs = java.util.Optional.empty();
     private org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease<
             org.pangrova.protocol.catalog.PaimonCatalogFormat> paimonFormatLease;
     private java.util.Optional<PaimonAuthoritativeCatalogFactory> paimonCatalogFactory = java.util.Optional.empty();
@@ -187,8 +188,7 @@ public final class CoordinatorBootstrap {
         query.setNativeReadReceiptPorts(nativeReadReceiptPorts);
         query.start(processStore == null ? null : processStore.identity());
         if (compactionDeployment != null) {
-            query.prepareQualifiedCompactionRecovery(compactionDeployment, paimonCatalogFactory.orElseThrow(
-                    () -> new IllegalStateException("No authoritative Paimon catalog recovery owner")));
+            query.prepareQualifiedCompactionRecovery(compactionDeployment, paimonCatalogFactory);
         }
         http = buildHttpBootstrap();
         int boundPort = http.bind();
@@ -199,8 +199,7 @@ public final class CoordinatorBootstrap {
         }
         query.startCoordinationLoops();
         if (compactionDeployment != null) {
-            query.startQualifiedCompaction(compactionDeployment, paimonCatalogFactory.orElseThrow(
-                    () -> new IllegalStateException("No authoritative Paimon catalog stage owner")));
+            query.startQualifiedCompaction(compactionDeployment, paimonCatalogFactory, icebergCompactionCatalogs);
             if (config.role().isMaintenance()) startMaintenanceLeadership();
         }
         startCdcWorkerRuntime();
@@ -398,6 +397,13 @@ public final class CoordinatorBootstrap {
             connectorHandleFactory = new PluginConnectorHandleFactory(
                     cl, secretResolver, nativeDatasetControl::forCatalog, nativeDatasetControl::sourceForCatalog,
                     config.core().pluginDirectory());
+            if (compactionDeployment != null && !compactionDeployment.ordinaryIceberg().isEmpty()) {
+                icebergCompactionCatalogs = java.util.Optional.of(new IcebergCompactionCatalogs(
+                        compactionDeployment.ordinaryIceberg(), deployments::getCatalogDescriptor,
+                        connectorHandleFactory, secretResolver,
+                        nativeDatasetControl::qualifiedIcebergAuthority,
+                        deployment -> nativeDatasetControl.catalogAuthority(deployment)::openIcebergCompactionStage));
+            }
             paimonFormatLease = connectorHandleFactory.acquireBundledService("paimon",
                     org.pangrova.protocol.catalog.PaimonCatalogFormat.class).orElse(null);
             paimonCatalogFactory = PaimonAuthoritativeCatalogFactory.create(metadataDataSource, secretResolver,

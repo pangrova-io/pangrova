@@ -74,6 +74,17 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
                 CoordinatorTableWriteAuthority.create()::requireCurrent);
     }
 
+    /** Separate original-task authority. Ordinary source catalog handles retain their disabled verifier. */
+    synchronized org.pangrova.protocol.catalog.IcebergCompactionAdmission.Provider qualifiedIcebergAuthority(
+            org.pangrova.connector.api.metadata.SourceCatalogDeployment deployment,
+            org.pangrova.protocol.catalog.IcebergCompactionAdmission.FinalPublicationVerifier verifier) {
+        if (closed) throw new IllegalStateException("Native metadata control bootstrap is closed");
+        return new org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog(metadataDataSource,
+                deployment, executionId -> requireStarted(dependencies.fencer().get()).currentAnchor(executionId),
+                new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence(),
+                modelAuthority, CoordinatorTableWriteAuthority.create()::requireCurrent, verifier);
+    }
+
     private static <T> T requireStarted(T service) {
         if (service == null) {
             throw new IllegalStateException("Native metadata control dependencies are not started");

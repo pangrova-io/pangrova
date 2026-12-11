@@ -1,5 +1,11 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.coordinator.query.statement.IssuedCompactionStages;
+
+import org.pangrova.coordinator.query.statement.PaimonWorkerStageOperations;
+
+import org.pangrova.coordinator.query.statement.IcebergWorkerStageOperations;
+
 import org.pangrova.coordinator.feature.TrainingDatasetStatementService.PaimonSourceAuthority;
 
 import org.pangrova.common.lifecycle.ResourceCloser;
@@ -128,16 +134,17 @@ final class QueryBootstrap {
     private SqlSessionStore sqlSessions;
     private CoordinatorSpeculativeTaskRegistry speculativeTaskRegistry;
     private QueryExecutionBootstrap queryExecutionBootstrap;
-    private org.pangrova.coordinator.query.statement.PaimonWorkerStageOperations paimonStageOperations;
+    private PaimonWorkerStageOperations paimonStageOperations;
     private boolean paimonStageControlClosed;
+    private IcebergWorkerStageOperations icebergStageOperations;
 
-    synchronized org.pangrova.coordinator.query.statement.PaimonWorkerStageOperations paimonStageOperations(
+    synchronized PaimonWorkerStageOperations paimonStageOperations(
             PaimonAuthoritativeCatalogFactory factory) {
         if (paimonStageControlClosed || metadataDataSource == null || stateJournal == null) {
             throw new IllegalStateException("Qualified compaction stage control is unavailable");
         }
         if (paimonStageOperations == null) {
-            paimonStageOperations = new org.pangrova.coordinator.query.statement.PaimonWorkerStageOperations(
+            paimonStageOperations = new PaimonWorkerStageOperations(
                     new org.pangrova.persistence.workflow.postgresql.maintenance.JdbcCompactionWorkerAuthority(
                             metadataDataSource),
                     factory::stageAccess);
@@ -148,6 +155,7 @@ final class QueryBootstrap {
     private synchronized void closePaimonStageOperations() {
         paimonStageControlClosed = true;
         if (paimonStageOperations != null) paimonStageOperations.close();
+        if (icebergStageOperations != null) icebergStageOperations.close();
     }
 
     private org.pangrova.coordinator.query.statement.WorkerCompactionRunHost workerCompactionHost;
@@ -159,7 +167,7 @@ final class QueryBootstrap {
 
     /** Route exact old maintenance anchors before HA can classify them as ordinary SQL. */
     synchronized void prepareQualifiedCompactionRecovery(CoordinatorCompactionDeployment deployment,
-            PaimonAuthoritativeCatalogFactory factory) {
+            java.util.Optional<PaimonAuthoritativeCatalogFactory> factory) {
         if (compactionRecovery != null || recoveredTaskDrains == null || metadataDataSource == null
                 || coordinationService == null || moduleBootstrap == null
                 || moduleBootstrap.getDistributedLease() == null) {
@@ -175,14 +183,25 @@ final class QueryBootstrap {
 
     /** The transport and Worker route become live before any public query or maintenance entry. */
     synchronized void startQualifiedCompaction(CoordinatorCompactionDeployment deployment,
-            PaimonAuthoritativeCatalogFactory factory) {
+            java.util.Optional<PaimonAuthoritativeCatalogFactory> factory,
+            java.util.Optional<IcebergCompactionCatalogs> iceberg) {
         requireWorkerCompactionAvailable();
         config.requireAuthenticatedTenancy();
+        var roles = new java.util.HashMap<Class<?>, java.util.function.Supplier<?>>();
+        factory.ifPresent(paimon -> roles.put(PaimonWorkerStageOperations.class,
+                () -> paimonStageOperations(paimon)));
+        iceberg.ifPresent(catalogs -> {
+            icebergStageOperations = catalogs.operations(new IssuedCompactionStages(
+                    new org.pangrova.persistence.workflow.postgresql.maintenance.JdbcCompactionWorkerAuthority(
+                            metadataDataSource)));
+            roles.put(IcebergWorkerStageOperations.class, () -> icebergStageOperations);
+        });
         compactionStageTransport = java.util.Objects.requireNonNull(
-                deployment.stageControl().start(paimonStageOperations(factory)), "qualified stage transport");
+                deployment.stageControl().start(new CoordinatorStageServices(roles)), "qualified stage transport");
         // Retain the opened owner if host installation fails. Bootstrap rollback joins
         // it before stage operations, catalog or persistence can be closed.
-        installWorkerCompaction(deployment.policy(), deployment.grants(), deployment.maxActiveRuns(),
+        var policy = iceberg.map(catalogs -> catalogs.policy(deployment.policy())).orElse(deployment.policy());
+        installWorkerCompaction(policy, deployment.grants(), deployment.maxActiveRuns(),
                 deployment.leaseTtl());
         if (compactionRecovery != null) compactionRecovery.enable();
     }
