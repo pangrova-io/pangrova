@@ -93,7 +93,8 @@ public interface RealtimeEventHistoryAuthority {
                 }
                 previous = stage.stageSha256();
             }
-            if (!nextStageSha256.isEmpty() && (stages.isEmpty() || !nextStageSha256.equals(previous))) {
+            if (!nextStageSha256.isEmpty()
+                    && (stages.isEmpty() || !Sha256Digests.equalSha256(nextStageSha256, previous))) {
                 throw new IllegalArgumentException("Original event page cursor differs");
             }
         }
@@ -105,7 +106,8 @@ public interface RealtimeEventHistoryAuthority {
             requireIdentity(selection);
             requireCursor(after, limit);
             for (var stage : stages) {
-                if (!stage.original().scopeSha256().equals(selection.base().exactRevisionScopeSha256())) {
+                if (!Sha256Digests.equalSha256(stage.original().scopeSha256(),
+                        selection.base().exactRevisionScopeSha256())) {
                     throw new IllegalArgumentException("Original event stage differs from its retained storage scope");
                 }
             }
