@@ -813,4 +813,93 @@ mod tests {
             std::fs::remove_dir_all(directory).unwrap();
         });
     }
+
+    #[test]
+    fn exact_retained_stream_crosses_key_groups_and_consumes_borrowed_rows_in_source_order() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let directory = std::env::temp_dir().join(format!("pangrova-event-groups-{}", Uuid::new_v4()));
+            let uri = directory.to_string_lossy().into_owned();
+            let ordinary = Schema::new(event_fields().into_iter()
+                .map(|(name, kind, _)| Field::new(name, kind, true)).collect::<Vec<_>>());
+            let schema = Arc::new(event_table_schema(&ordinary).unwrap());
+            let empty = RecordBatch::new_empty(schema.clone());
+            let mut dataset = Dataset::write(RecordBatchIterator::new([Ok(empty)], schema.clone()),
+                uri.as_str(), Some(WriteParams::default())).await.unwrap();
+            dataset.initialize_mem_wal().execute().await.unwrap();
+            let rows = POINT_LOOKUP_KEYS + 2;
+            let start = 20_i64;
+            let end = start + rows as i64;
+            let offsets = (start..end).collect::<Vec<_>>();
+            let ids = offsets.iter().map(|offset| event_id("fixture", "fixture-group-source", "orders", 0,
+                *offset, 0)).collect::<Vec<_>>();
+            let digests = offsets.iter().map(|offset| format!("{:x}", Sha256::digest(offset.to_be_bytes())))
+                .collect::<Vec<_>>();
+            let image = typed_image(100);
+            let expected = RecordBatch::try_new(schema.clone(), vec![
+                Arc::new(StringArray::from(ids)),
+                Arc::new(StringArray::from(vec!["fixture"; rows])),
+                Arc::new(StringArray::from(vec!["fixture-group-source"; rows])),
+                Arc::new(StringArray::from(vec!["orders"; rows])),
+                Arc::new(Int32Array::from(vec![0; rows])),
+                Arc::new(Int64Array::from(offsets)),
+                Arc::new(Int32Array::from(vec![0; rows])),
+                Arc::new(StringArray::from(vec!["INSERT"; rows])),
+                Arc::new(BinaryArray::from(vec![None::<&[u8]>; rows])),
+                Arc::new(BinaryArray::from(vec![Some(image.as_slice()); rows])),
+                Arc::new(StringArray::from(vec!["orders"; rows])),
+                Arc::new(StringArray::from(vec![format!("{:x}", Sha256::digest(b"schema")); rows])),
+                Arc::new(StringArray::from(digests)),
+            ]).unwrap();
+            let root = Path::from_filesystem_path(&directory).unwrap();
+            let shard = source_shard("fixture", "fixture-group-source", "orders", 0);
+            let extent = OriginalFragmentExtent { rows, first_offset: start, last_offset_exclusive: end };
+            let first = publish_events(&dataset, &root, shard, expected.clone(), extent, 4 << 20, || {
+                let uri = uri.clone();
+                async move { Ok(Arc::new(Dataset::open(&uri).await?)) }
+            }).await.unwrap();
+            assert_eq!((first.matched_rows, first.inserted_rows), (rows, rows));
+
+            let mut later_fields = expected.slice(0, 1).columns().to_vec();
+            let later_key = event_id("fixture", "fixture-group-source", "orders", 0, end, 0);
+            later_fields[schema.index_of(EVENT_KEY).unwrap()] = Arc::new(StringArray::from(vec![later_key]));
+            later_fields[schema.index_of("offset").unwrap()] = Arc::new(Int64Array::from(vec![end]));
+            later_fields[schema.index_of("source_record_sha256").unwrap()] = Arc::new(StringArray::from(vec![
+                format!("{:x}", Sha256::digest(end.to_be_bytes()))]));
+            let later_event = RecordBatch::try_new(schema, later_fields).unwrap();
+            let later = publish_events(&dataset, &root, shard, later_event,
+                OriginalFragmentExtent { rows: 1, first_offset: end, last_offset_exclusive: end + 1 },
+                4 << 20, || {
+                    let uri = uri.clone();
+                    async move { Ok(Arc::new(Dataset::open(&uri).await?)) }
+                }).await.unwrap();
+            assert_eq!((later.matched_rows, later.inserted_rows), (1, 1));
+            assert!(later.shard_version > first.shard_version);
+            let reader = Arc::new(Dataset::open(&uri).await.unwrap());
+            let details = reader.mem_wal_index_details().await.unwrap().unwrap();
+            let mut seen = 0;
+            let mut batches = 0;
+            // Consume and compare the borrowed SDK rows during the callback;
+            // do not clone Arrow arrays or retain later group buffers.
+            let mut sink = |actual: &RecordBatch| {
+                assert!(actual.num_rows() > 0 && actual.num_rows() <= POINT_LOOKUP_KEYS);
+                for row in 0..actual.num_rows() {
+                    compare_row(&expected, seen, actual, row)?;
+                    seen += 1;
+                }
+                batches += 1;
+                Ok(())
+            };
+            let retained = observe_retained_events(&dataset, reader, &root, &details.dir_id,
+                shard, expected.clone(), extent, 4 << 20, first.shard_version, first.writer_epoch,
+                Some(&mut sink)).await.unwrap();
+            assert_eq!(seen, rows);
+            assert!(batches > 1);
+            assert_eq!(retained.shard_version, first.shard_version);
+            assert_eq!(retained.writer_epoch, first.writer_epoch);
+            assert_eq!((retained.matched_rows, retained.inserted_rows), (rows, 0));
+            std::fs::remove_dir_all(directory).unwrap();
+        });
+    }
+
 }

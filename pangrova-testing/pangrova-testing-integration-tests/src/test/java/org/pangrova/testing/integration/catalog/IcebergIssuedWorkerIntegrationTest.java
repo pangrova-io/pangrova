@@ -165,7 +165,7 @@ public class IcebergIssuedWorkerIntegrationTest {
     public static void exerciseOriginalCdcS3(DataSource db, Path directory) throws Exception {
         S3SdkWireFixture.exercise(directory, "fixture-bucket", fixture ->
                 exerciseOriginalCdcRole(db, StorageType.S3, fixture.wire().endpoint(), fixture::provider,
-                        Files.createDirectory(directory.resolve("spool")), false));
+                        Files.createDirectory(directory.resolve("spool")), CdcCase.UPDATE));
     }
 
     @Test
@@ -177,7 +177,7 @@ public class IcebergIssuedWorkerIntegrationTest {
     public static void exerciseOriginalCdcOss(DataSource db, Path directory) throws Exception {
         OssSdkWireFixture.exerciseDefaultTrust(directory, "original-iceberg-cdc-role", fixture ->
                 exerciseOriginalCdcRole(db, StorageType.OSS, fixture.wire().endpoint(), fixture::provider,
-                        Files.createDirectory(directory.resolve("spool")), false));
+                        Files.createDirectory(directory.resolve("spool")), CdcCase.UPDATE));
     }
 
     @Test
@@ -189,7 +189,7 @@ public class IcebergIssuedWorkerIntegrationTest {
     public static void exerciseOriginalEmptyCdcS3(DataSource db, Path directory) throws Exception {
         S3SdkWireFixture.exercise(directory, "fixture-bucket", fixture ->
                 exerciseOriginalCdcRole(db, StorageType.S3, fixture.wire().endpoint(), fixture::provider,
-                        Files.createDirectory(directory.resolve("spool")), true));
+                        Files.createDirectory(directory.resolve("spool")), CdcCase.EMPTY));
     }
 
     @Test
@@ -201,12 +201,100 @@ public class IcebergIssuedWorkerIntegrationTest {
     public static void exerciseOriginalEmptyCdcOss(DataSource db, Path directory) throws Exception {
         OssSdkWireFixture.exerciseDefaultTrust(directory, "original-iceberg-empty-cdc-role", fixture ->
                 exerciseOriginalCdcRole(db, StorageType.OSS, fixture.wire().endpoint(), fixture::provider,
-                        Files.createDirectory(directory.resolve("spool")), true));
+                        Files.createDirectory(directory.resolve("spool")), CdcCase.EMPTY));
+    }
+
+    @Test
+    @Timeout(120)
+    void originalCdcDataOnlyOfficialS3WorkerRole() throws Exception {
+        exerciseOriginalCdcSingleSlotS3(MigratedPostgres.create(), directory, true);
+    }
+
+    @Test
+    @Timeout(120)
+    void originalCdcDeleteOnlyOfficialS3WorkerRole() throws Exception {
+        exerciseOriginalCdcSingleSlotS3(MigratedPostgres.create(), directory, false);
+    }
+
+    public static void exerciseOriginalCdcSingleSlotS3(DataSource db, Path directory, boolean data) throws Exception {
+        S3SdkWireFixture.exercise(directory, "fixture-bucket", fixture ->
+                exerciseOriginalCdcRole(db, StorageType.S3, fixture.wire().endpoint(), fixture::provider,
+                        Files.createDirectory(directory.resolve("spool")), data ? CdcCase.DATA : CdcCase.DELETE));
+    }
+
+    @Test
+    @Timeout(120)
+    void originalCdcDataOnlyOfficialOssWorkerRole() throws Exception {
+        exerciseOriginalCdcSingleSlotOss(MigratedPostgres.create(), directory, true);
+    }
+
+    @Test
+    @Timeout(120)
+    void originalCdcDeleteOnlyOfficialOssWorkerRole() throws Exception {
+        exerciseOriginalCdcSingleSlotOss(MigratedPostgres.create(), directory, false);
+    }
+
+    public static void exerciseOriginalCdcSingleSlotOss(DataSource db, Path directory, boolean data) throws Exception {
+        OssSdkWireFixture.exerciseDefaultTrust(directory, "original-iceberg-single-slot-cdc-role", fixture ->
+                exerciseOriginalCdcRole(db, StorageType.OSS, fixture.wire().endpoint(), fixture::provider,
+                        Files.createDirectory(directory.resolve("spool")), data ? CdcCase.DATA : CdcCase.DELETE));
+    }
+
+    /** DATA-only remains a MERGE-declared stream; it does not claim the separate INSERT-only public contract. */
+    private enum CdcCase {
+        UPDATE(List.of("UPDATE"), 2, DataOperations.OVERWRITE, List.of(9L)),
+        EMPTY(List.of("UPDATE"), 0, null, List.of(7L)),
+        DATA(List.of("INSERT", "UPDATE"), 1, DataOperations.APPEND, List.of(7L, 9L)),
+        DELETE(List.of("DELETE"), 1, DataOperations.DELETE, List.of());
+
+        private final List<String> privileges;
+        private final int slots;
+        private final String operation;
+        private final List<Long> current;
+
+        CdcCase(List<String> privileges, int slots, String operation, List<Long> current) {
+            this.privileges = privileges;
+            this.slots = slots;
+            this.operation = operation;
+            this.current = current;
+        }
+
+        private List<org.pangrova.protocol.v2.CdcWriteOperation> operations() {
+            return privileges.stream().map(name -> org.pangrova.protocol.v2.CdcWriteOperation.valueOf(
+                    "CDC_WRITE_OPERATION_" + name)).toList();
+        }
+
+        private List<String> expectedOutputs(org.pangrova.protocol.catalog.IcebergCdcIssuedWrite allocation) {
+            return switch (this) {
+                case UPDATE -> allocation.uris();
+                case EMPTY -> List.of();
+                case DATA -> List.of(allocation.uri());
+                case DELETE -> List.of(allocation.uri(org.pangrova.protocol.catalog.IcebergCdcIssuedWrite.Slot.POSITION_DELETE));
+            };
+        }
+
+        private void emit(org.pangrova.connector.api.data.ConnectorCdcPageSink sink) {
+            switch (this) {
+                case UPDATE -> {
+                    sink.appendRow(TypedRow.builder().putLong("id", 7L).build(),
+                            org.pangrova.connector.api.enums.CdcRowKind.UPDATE_BEFORE);
+                    sink.appendRow(TypedRow.builder().putLong("id", 9L).build(),
+                            org.pangrova.connector.api.enums.CdcRowKind.UPDATE_AFTER);
+                }
+                case DATA -> sink.appendRow(TypedRow.builder().putLong("id", 9L).build(),
+                        org.pangrova.connector.api.enums.CdcRowKind.INSERT);
+                case DELETE -> sink.appendRow(TypedRow.builder().putLong("id", 7L).build(),
+                        org.pangrova.connector.api.enums.CdcRowKind.DELETE);
+                case EMPTY -> { }
+                default -> throw new AssertionError("Unexpected CDC test case");
+            }
+        }
     }
 
     /** Exercise the same original task tracker, real registered TLS and immutable accepted SDK parent. */
     private static void exerciseOriginalCdcRole(DataSource db, StorageType provider, String endpoint,
-            Supplier<ObjectStoreAccessorProvider> stores, Path spool, boolean empty) throws Exception {
+            Supplier<ObjectStoreAccessorProvider> stores, Path spool, CdcCase scenario) throws Exception {
+        boolean empty = scenario == CdcCase.EMPTY;
         var parent = appendParent(db, provider, endpoint, stores, spool, null);
         var planned = IcebergWriteObjectAuthorityIntegrationTest.planAppend(
                 db, parent.fixture(), parent.metadata(), stores);
@@ -229,7 +317,7 @@ public class IcebergIssuedWorkerIntegrationTest {
         var format = new org.pangrova.connector.iceberg.IcebergSdkOriginalWriteFormat();
         var authority = new org.pangrova.persistence.catalog.postgresql.source.JdbcIcebergOriginalWriteReads(db);
         var owner = planned.owner();
-        var stream = originalCdcStream(db, owner);
+        var stream = originalCdcStream(db, owner, scenario);
         var physicalSource = new org.pangrova.common.cdc.CdcSourceIncarnation("kafka", "original-cdc-source");
         var source = new org.pangrova.connector.api.commit.CdcSourceCommitIdentity(
                 stream.streamName(), stream.checkpointId(),
@@ -257,7 +345,7 @@ public class IcebergIssuedWorkerIntegrationTest {
                 .setCommitIntentId("original-cdc-range").setTargetTableUuid(meta.uuid())
                 .setBaseSnapshotId(handle.baseSnapshotId())
                 .setCommitIdentitySha256(org.pangrova.protocol.checksum.ProtocolChecksums.sha256(new byte[] {1}))
-                .addAllowedOperations(org.pangrova.protocol.v2.CdcWriteOperation.CDC_WRITE_OPERATION_UPDATE)
+                .addAllAllowedOperations(scenario.operations())
                 .setWrite(binding).addRanges(org.pangrova.protocol.v2.CdcSourceRange.newBuilder()
                         .setTopic("events").setPartition(0).setStartOffset(10).setEndOffset(11)));
         var request = builder.build();
@@ -297,17 +385,12 @@ public class IcebergIssuedWorkerIntegrationTest {
                 var real = format.cdcWorkerResources(request, planned.declaration(), resolved, session,
                         access, spool, 16L * 1024 * 1024);
                 try (var sink = real.pageSinkProvider().createCdcPageSink(null, session, real.handle())) {
-                    if (!empty) {
-                        sink.appendRow(TypedRow.builder().putLong("id", 7L).build(),
-                                org.pangrova.connector.api.enums.CdcRowKind.UPDATE_BEFORE);
-                        sink.appendRow(TypedRow.builder().putLong("id", 9L).build(),
-                                org.pangrova.connector.api.enums.CdcRowKind.UPDATE_AFTER);
-                    }
+                    scenario.emit(sink);
                     elected = sink.finishWithMetadata();
                     var receipt = org.pangrova.protocol.catalog.IcebergCdcWorkerWriteReceipt.decode(elected);
                     receipt.requireAllocation(original.allocation());
                     assertThat(receipt.outputs()).extracting(row -> row.object().uri())
-                            .containsExactlyElementsOf(empty ? List.of() : original.allocation().uris());
+                            .containsExactlyElementsOf(scenario.expectedOutputs(original.allocation()));
                     assertThat(receipt.task()).isEqualTo(request);
                 }
                 taskJournal.appendTaskEventSync(new TaskStateEvent(JournalEventContext.create(
@@ -320,7 +403,7 @@ public class IcebergIssuedWorkerIntegrationTest {
                 new org.pangrova.connector.api.metadata.SourceTableKey("tenant",
                         new org.pangrova.connector.api.metadata.table.SchemaTableName("db", "docs")),
                 java.util.OptionalLong.empty()).parent().identity().snapshot()).isEqualTo(handle.baseSnapshotId());
-        var auth = originalCdcAuthorization(planned);
+        var auth = originalCdcAuthorization(planned, scenario);
         var fragments = List.of(elected);
         String fingerprint = org.pangrova.persistence.query.api.commit.WriteCommitFingerprint.compute(
                 new org.pangrova.persistence.query.api.commit.WriteCommitFingerprint.Intent(owner.executionId(),
@@ -360,7 +443,7 @@ public class IcebergIssuedWorkerIntegrationTest {
             assertThat(offsets.acknowledgeCommitted(stream, key)).isEqualTo(Map.of(partition, 11L));
         });
         commit.commit(intent);
-        assertThat(adoptedCount(db, owner.executionId())).isEqualTo(empty ? 0 : 2);
+        assertThat(adoptedCount(db, owner.executionId())).isEqualTo(scenario.slots);
         var members = new HashMap<>(parent.members());
         if (!empty) members.putAll(inventory(fixture));
         try (var io = fileIo(fixture, stores, spool, members); var catalog = catalog(fixture, io)) {
@@ -373,8 +456,8 @@ public class IcebergIssuedWorkerIntegrationTest {
             } else {
                 assertThat(published.get()).isNotNull();
                 assertThat(table.currentSnapshot().parentId()).isEqualTo(handle.baseSnapshotId());
-                assertThat(table.currentSnapshot().operation()).isEqualTo(DataOperations.OVERWRITE);
-                assertCdcRows(table, table.currentSnapshot().snapshotId(), 9L);
+                assertThat(table.currentSnapshot().operation()).isEqualTo(scenario.operation);
+                assertCdcRows(table, table.currentSnapshot().snapshotId(), scenario.current.toArray(Long[]::new));
             }
         }
         if (empty) {
@@ -398,15 +481,21 @@ public class IcebergIssuedWorkerIntegrationTest {
     }
 
     private static org.pangrova.streaming.api.checkpoint.StreamState originalCdcStream(DataSource db,
-            org.pangrova.execution.api.ownership.ExecutionAnchor owner) throws Exception {
-        try (var c = db.getConnection(); var sql = c.createStatement()) {
-            sql.execute("INSERT INTO security_grants(role_name,privilege,object_type,catalog_name,schema_name,table_name)"
-                    + " VALUES('writer','UPDATE','TABLE','lake','db','docs')");
+            org.pangrova.execution.api.ownership.ExecutionAnchor owner, CdcCase scenario) throws Exception {
+        try (var c = db.getConnection(); var sql = c.prepareStatement(
+                "INSERT INTO security_grants(role_name,privilege,object_type,catalog_name,schema_name,table_name)"
+                        + " VALUES('writer',?,'TABLE','lake','db','docs')")) {
+            for (String privilege : scenario.privileges) {
+                if ("INSERT".equals(privilege)) continue;
+                sql.setString(1, privilege);
+                sql.executeUpdate();
+            }
         }
         var stream = new org.pangrova.streaming.api.checkpoint.StreamState("original-cdc", "tenant",
                 "original-cdc-checkpoint", org.pangrova.streaming.api.enums.StreamLifecycleState.RUNNING,
                 "lake.db.docs", "kafka", Map.of("topic", "events"), "debezium-json",
-                Map.of(org.pangrova.coordinator.streaming.CdcWriteAuthority.PRIVILEGES_PROPERTY, "UPDATE"),
+                Map.of(org.pangrova.coordinator.streaming.CdcWriteAuthority.PRIVILEGES_PROPERTY,
+                        String.join(",", scenario.privileges)),
                 "alice", owner.ownerId(), 1L, 1, null, 0L, 0L, 0L, null,
                 java.time.Instant.EPOCH, java.time.Instant.EPOCH);
         assertThat(new org.pangrova.persistence.streaming.postgresql.JdbcStreamStateStore(db).createState(stream))
@@ -423,14 +512,16 @@ public class IcebergIssuedWorkerIntegrationTest {
     }
 
     private static org.pangrova.connector.api.commit.WriteAuthorizationReceipt originalCdcAuthorization(
-            IcebergWriteObjectAuthorityIntegrationTest.Planned planned) {
+            IcebergWriteObjectAuthorityIntegrationTest.Planned planned, CdcCase scenario) {
         var target = new org.pangrova.connector.api.metadata.table.QualifiedTableName("lake", "db", "docs");
-        var permission = new org.pangrova.security.api.authorization.DeferredAuthorizationScope.TablePermission(
-                target, java.util.Set.of(), org.pangrova.security.api.enums.Privilege.UPDATE,
-                org.pangrova.security.api.enums.AuthorizedReadMode.NONE,
-                org.pangrova.security.api.authorization.DeferredAuthorizationScope.PolicySnapshot.empty());
+        var permissions = scenario.privileges.stream().map(name ->
+                new org.pangrova.security.api.authorization.DeferredAuthorizationScope.TablePermission(
+                        target, java.util.Set.of(), org.pangrova.security.api.enums.Privilege.valueOf(name),
+                        org.pangrova.security.api.enums.AuthorizedReadMode.NONE,
+                        org.pangrova.security.api.authorization.DeferredAuthorizationScope.PolicySnapshot.empty()))
+                .toList();
         return org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec.encodeWriteReceipt(
-                new org.pangrova.security.api.authorization.DeferredAuthorizationScope(List.of(permission),
+                new org.pangrova.security.api.authorization.DeferredAuthorizationScope(permissions,
                         java.util.Optional.of(
                                 new org.pangrova.security.api.authorization.DeferredAuthorizationScope.DefinitionSnapshot(
                                         planned.auth().declaration(), List.of()))));
