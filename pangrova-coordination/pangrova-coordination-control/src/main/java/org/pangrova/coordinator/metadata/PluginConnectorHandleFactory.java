@@ -18,6 +18,7 @@ import org.pangrova.connector.api.plugin.ConnectorFactory;
 import org.pangrova.connector.api.metadata.ConnectorStorageContract;
 import org.pangrova.connector.api.enums.ConnectorRole;
 import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
+import org.pangrova.connector.api.metadata.ExternalSourceRegistrationService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -38,6 +39,7 @@ public final class PluginConnectorHandleFactory implements ConnectorHandleFactor
     private final ConnectorPluginInventory plugins;
     private final SecretResolver secretResolver;
     private final Function<CatalogDescriptor, Optional<NativeDatasetControlPlane>> nativeControl;
+    private final Function<CatalogDescriptor, Optional<ExternalSourceRegistrationService>> externalRegistration;
     private final Function<CatalogDescriptor, Optional<org.pangrova.connector.api.metadata.ManagedSourceCatalog>>
             sourceCatalog;
 
@@ -62,9 +64,20 @@ public final class PluginConnectorHandleFactory implements ConnectorHandleFactor
             Function<CatalogDescriptor, Optional<org.pangrova.connector.api.metadata.ManagedSourceCatalog>>
                     sourceCatalog,
             Optional<Path> pluginDirectory) {
+        this(spiClassLoader, secretResolver, nativeControl, sourceCatalog, pluginDirectory,
+                descriptor -> Optional.empty());
+    }
+
+    /** Explicit qualified host metadata-only registration; existing constructors remain unavailable. */
+    public PluginConnectorHandleFactory(ClassLoader spiClassLoader, SecretResolver secretResolver,
+            Function<CatalogDescriptor, Optional<NativeDatasetControlPlane>> nativeControl,
+            Function<CatalogDescriptor, Optional<org.pangrova.connector.api.metadata.ManagedSourceCatalog>>
+                    sourceCatalog, Optional<Path> pluginDirectory,
+            Function<CatalogDescriptor, Optional<ExternalSourceRegistrationService>> externalRegistration) {
         this.secretResolver = secretResolver;
         this.nativeControl = java.util.Objects.requireNonNull(nativeControl, "nativeControl");
         this.sourceCatalog = java.util.Objects.requireNonNull(sourceCatalog);
+        this.externalRegistration = java.util.Objects.requireNonNull(externalRegistration);
         this.plugins = ConnectorPluginInventory.open(spiClassLoader, ConnectorRole.COORDINATOR, pluginDirectory);
     }
 
@@ -129,8 +142,10 @@ public final class PluginConnectorHandleFactory implements ConnectorHandleFactor
         CatalogStorageRoutingContract.validateResolved(storage, descriptor.properties(), resolvedProps);
         Optional<NativeDatasetControlPlane> port = java.util.Objects.requireNonNull(nativeControl.apply(descriptor));
         var source = java.util.Objects.requireNonNull(sourceCatalog.apply(descriptor));
+        var external = java.util.Objects.requireNonNull(externalRegistration.apply(descriptor));
         ConnectorContext context = new ConnectorContext() {
             @Override public Optional<NativeDatasetControlPlane> nativeDatasetControlPlane() { return port; }
+            @Override public Optional<ExternalSourceRegistrationService> externalSourceRegistration() { return external; }
             @Override public Optional<org.pangrova.connector.api.metadata.ManagedSourceCatalog> managedSourceCatalog() { return source; }
         };
         factory.validateConfiguration(resolvedProps);

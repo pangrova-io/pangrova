@@ -1,9 +1,21 @@
 package org.pangrova.connector.runtime.lifecycle;
 
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.data.ConnectorPageSinkProvider;
+import org.pangrova.connector.runtime.classloader.PluginClassLoader;
 
 import java.util.Objects;
+import java.util.HexFormat;
+import java.util.HashSet;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.io.UncheckedIOException;
+import java.net.URISyntaxException;
+import java.net.URL;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.DigestInputStream;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -25,6 +37,72 @@ public final class ConnectorServiceLease<S> implements AutoCloseable {
         this.service = Objects.requireNonNull(service);
         this.owner = Objects.requireNonNull(owner);
         this.release = Objects.requireNonNull(release);
+    }
+
+    /** Exact provider artifact and private loader's ordered SDK dependency closure. */
+    public record ArtifactIdentity(String serviceArtifactSha256, String loaderClosureSha256) {}
+
+    /**
+     * Measure the admitted isolated service's actual artifact and its private classpath.
+     * Loose classes and bundled roles without an independently pinned private closure are unavailable.
+     */
+    public ArtifactIdentity requireIsolatedArtifactIdentity() {
+        return call(instance -> {
+            if (!(owner instanceof PluginClassLoader plugin)) {
+                throw new IllegalStateException("Connector service requires its isolated release artifact closure");
+            }
+            var code = instance.getClass().getProtectionDomain().getCodeSource();
+            if (code == null || code.getLocation() == null) {
+                throw new IllegalStateException("Connector service has no verifiable release artifact");
+            }
+            Path serviceArtifact = artifact(code.getLocation());
+            String serviceSha = null;
+            var closure = Sha256Digests.sha256();
+            Sha256Digests.updateUtf8Frame(closure, "pangrova-connector-role-artifact-closure-v1");
+            var names = new HashSet<String>();
+            for (URL url : plugin.getURLs()) {
+                Path file = artifact(url);
+                String name = file.getFileName().toString();
+                if (!names.add(name)) {
+                    throw new IllegalStateException("Connector release contains duplicate artifact names");
+                }
+                String digest = artifactDigest(file);
+                Sha256Digests.updateUtf8Frame(closure, name);
+                Sha256Digests.updateUtf8Frame(closure, digest);
+                if (file.equals(serviceArtifact)) serviceSha = digest;
+            }
+            if (serviceSha == null) {
+                throw new IllegalStateException("Connector service artifact is outside its actual isolated classpath");
+            }
+            return new ArtifactIdentity(serviceSha, HexFormat.of().formatHex(closure.digest()));
+        });
+    }
+
+    private static Path artifact(URL location) {
+        if (!"file".equals(location.getProtocol())) {
+            throw new IllegalStateException("Connector service has no verifiable local artifact");
+        }
+        try {
+            var path = Path.of(location.toURI()).toAbsolutePath().normalize();
+            if (!Files.isRegularFile(path)) {
+                throw new IllegalStateException("Connector service is not loaded from a file artifact");
+            }
+            return path;
+        } catch (URISyntaxException invalid) {
+            throw new IllegalStateException("Connector service artifact location is invalid", invalid);
+        }
+    }
+
+    private static String artifactDigest(Path path) {
+        var digest = Sha256Digests.sha256();
+        try (var input = new DigestInputStream(Files.newInputStream(path), digest)) {
+            if (input.transferTo(OutputStream.nullOutputStream()) == 0) {
+                throw new IOException("Connector service artifact is empty");
+            }
+            return HexFormat.of().formatHex(digest.digest());
+        } catch (IOException failed) {
+            throw new UncheckedIOException("Cannot measure the original connector service artifact", failed);
+        }
     }
 
     /** All plugin entry points, including the close of objects obtained from the service, use this owner scope. */

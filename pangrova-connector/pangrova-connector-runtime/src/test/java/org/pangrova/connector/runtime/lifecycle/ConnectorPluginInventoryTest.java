@@ -494,10 +494,18 @@ class ConnectorPluginInventoryTest {
 
     @Test
     void leasedServicePinsItsArtifactAndRestoresCallerDuringRetryableDrain() throws Exception {
-        writePluginJar("service", true);
+        var artifact = writePluginJar("service", true);
         var caller = Thread.currentThread().getContextClassLoader();
         var plugins = open(ConnectorRole.COORDINATOR);
         try (var lease = plugins.acquireService("test-plugin", java.util.function.Supplier.class).orElseThrow()) {
+            var sha = org.pangrova.common.crypto.Sha256Digests.sha256Hex(Files.readAllBytes(artifact));
+            var closure = org.pangrova.common.crypto.Sha256Digests.sha256();
+            org.pangrova.common.crypto.Sha256Digests.updateUtf8Frame(closure,
+                    "pangrova-connector-role-artifact-closure-v1");
+            org.pangrova.common.crypto.Sha256Digests.updateUtf8Frame(closure, artifact.getFileName().toString());
+            org.pangrova.common.crypto.Sha256Digests.updateUtf8Frame(closure, sha);
+            assertThat(lease.requireIsolatedArtifactIdentity()).isEqualTo(new ConnectorServiceLease.ArtifactIdentity(
+                    sha, java.util.HexFormat.of().formatHex(closure.digest())));
             assertThat(plugins.acquireService("missing", java.util.function.Supplier.class)).isEmpty();
             assertThat(lease.<Boolean>call(service -> Thread.currentThread().getContextClassLoader()
                     == service.getClass().getClassLoader())).isTrue();

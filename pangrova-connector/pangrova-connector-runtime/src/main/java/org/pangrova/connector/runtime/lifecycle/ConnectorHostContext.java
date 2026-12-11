@@ -1,6 +1,7 @@
 package org.pangrova.connector.runtime.lifecycle;
 
 import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
+import org.pangrova.connector.api.metadata.ExternalSourceRegistrationService;
 import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
 import org.pangrova.connector.api.plugin.ConnectorContext;
 import org.pangrova.connector.runtime.enums.SharedPackagePolicy;
@@ -26,6 +27,7 @@ final class ConnectorHostContext implements ConnectorContext {
     private final ClassLoader owner;
     private final Map<Object, ManagedSourceCatalog> sources = new IdentityHashMap<>();
     private final Map<Object, NativeDatasetControlPlane> nativePorts = new IdentityHashMap<>();
+    private final Map<Object, ExternalSourceRegistrationService> externalRegistrations = new IdentityHashMap<>();
 
     private ConnectorHostContext(ConnectorContext context, ClassLoader owner) {
         this.context = context;
@@ -47,6 +49,12 @@ final class ConnectorHostContext implements ConnectorContext {
     public Optional<NativeDatasetControlPlane> nativeDatasetControlPlane() {
         return host.call(context::nativeDatasetControlPlane)
                 .map(port -> rootPort(NativeDatasetControlPlane.class, port, nativePorts));
+    }
+
+    @Override
+    public Optional<ExternalSourceRegistrationService> externalSourceRegistration() {
+        return host.call(context::externalSourceRegistration)
+                .map(port -> rootPort(ExternalSourceRegistrationService.class, port, externalRegistrations));
     }
 
     /** Cache only original initialization ports, not per-operation nested resources. */
