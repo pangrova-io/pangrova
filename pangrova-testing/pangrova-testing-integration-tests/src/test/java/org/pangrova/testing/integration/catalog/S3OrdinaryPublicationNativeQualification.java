@@ -138,7 +138,7 @@ public final class S3OrdinaryPublicationNativeQualification {
                     verifyRead(cohort, append, second, credentials, directory.resolve("second"));
                     verifyRead(cohort, append, first, credentials, directory.resolve("history"));
                     if (scalar) {
-                        ScalarIndexSameRunnerQualification.verify(db, wire, deployment, manager, append,
+                        ScalarIndexSameRunnerQualification.verify(db, wire, deployment, nativeWorker, manager, append,
                                 second.members(), second.rows(), credentials, directory);
                     }
                 }

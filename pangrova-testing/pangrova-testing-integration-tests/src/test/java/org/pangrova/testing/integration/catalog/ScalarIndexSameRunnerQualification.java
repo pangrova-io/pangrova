@@ -17,6 +17,7 @@ import org.pangrova.persistence.coordination.postgresql.membership.JdbcWorkerReg
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
 import org.pangrova.persistence.workflow.postgresql.security.PostgresTableControlWriteAuthority;
+import org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.LanceScalarIndexEvidence;
 import org.pangrova.protocol.catalog.LanceScalarIndexProposal;
@@ -24,8 +25,10 @@ import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
 import org.pangrova.protocol.v2.SecurityContext;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
 import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec;
+import org.pangrova.testing.nativefixture.ActualNativeTaskFixture;
 import org.pangrova.testing.testkit.file.S3VersionedMultipartFixture;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
+import org.pangrova.worker.jni.NativeCapabilityLoader;
 import org.pangrova.worker.task.TaskManager;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 
@@ -50,7 +53,8 @@ final class ScalarIndexSameRunnerQualification {
     private ScalarIndexSameRunnerQualification() {}
 
     static void verify(DataSource db, S3VersionedMultipartFixture wire,
-            OrdinaryPublicationNativeQualification.Deployment deployment, TaskManager producerTasks,
+            OrdinaryPublicationNativeQualification.Deployment deployment, ActualNativeTaskFixture nativeWorker,
+            TaskManager producerTasks,
             LanceOrdinaryFileOwnerIntegrationTest.Original original, List<ExactReceipt> priorData,
             List<Integer> rows, StaticCredentialsProvider credentials, Path directory) throws Exception {
         // These are ordinary legitimate grants on the isolated original source, not a replacement permission model.
@@ -103,16 +107,21 @@ final class ScalarIndexSameRunnerQualification {
                     var producerWorker = new ScalarIndexNativeWorkerFixture()) {
                 // Both actual local endpoints are installed on the same existing isolated registry.
                 var producerEndpoint = producerWorker.endpoint();
-                assertThat(registry.refreshRegistration(snapshot(registrySource, producerIdentity, producerEndpoint)))
-                        .isTrue();
-                assertThat(registry.refreshRegistration(snapshot(registrySource, observer, observerEndpoint))).isTrue();
+                String producerInventory = CapabilityInventoryCodec.encode(NativeCapabilityLoader.loadInventory().inventory());
+                String observerInventory = actual.getProperty("inventory");
+                assertThat(CapabilityInventoryCodec.decode(observerInventory).getProtocol())
+                        .isEqualTo(CapabilityInventoryCodec.decode(producerInventory).getProtocol());
+                assertThat(registry.refreshRegistration(snapshot(registrySource, producerIdentity, producerEndpoint,
+                        producerInventory, nativeWorker.resultPort()))).isTrue();
+                assertThat(registry.refreshRegistration(snapshot(registrySource, observer, observerEndpoint,
+                        observerInventory, Integer.parseInt(actual.getProperty("resultPort"))))).isTrue();
                 observerControl.writePeerConfig(observerDirectory.resolve("proof.tmp"));
                 Files.move(observerDirectory.resolve("proof.tmp"), observerDirectory.resolve("proof.properties"),
                         java.nio.file.StandardCopyOption.ATOMIC_MOVE);
                 ScalarIndexNativeWorkerFixture.await(observerDirectory.resolve("running"), Duration.ofMinutes(2),
                         child);
                 producerWorker.start(producer.id(), producerTasks, deployment.catalogs(),
-                        producerControl.reporter(), secret);
+                        producerControl.reporter(), secret, true);
                 var accepted = publish(catalog, proposal, owner, anchors, original, credentials, secret,
                         producerEndpoint, producerIdentity, observerEndpoint, observer, wire);
                 assertThat(accepted.reference().version()).isEqualTo(proposal.source().reference().version() + 1);
@@ -121,6 +130,12 @@ final class ScalarIndexSameRunnerQualification {
                 catalog.visitAcceptedExactMembers(accepted.reference(), members::add);
                 assertThat(members).containsAll(priorData);
                 assertThat(members).anyMatch(member -> member.uri().contains("/_indices/"));
+                var readOwner = anchors.tryAcquire(UUID.randomUUID().toString(), "coordinator", "instance",
+                        Duration.ofMinutes(5)).orElseThrow();
+                var retainedCatalog = sourceAuthority(db, original, readOwner);
+                ScalarIndexSelectedReadQualification.verify(nativeWorker, producerTasks, registry, retainedCatalog,
+                        original.descriptor(), accepted, proposal.fieldId(),
+                        new ScalarIndexSelectedReadQualification.ReadOwner(anchors, readOwner), secret, rows);
                 try (var provider = new S3ObjectStoreAccessorProvider(credentials)) {
                     OrdinaryAcceptedReadQualification.verifyI64(catalog, accepted.reference(), members,
                             original.location(), provider.accessor(original.location().profile()),
@@ -173,12 +188,12 @@ final class ScalarIndexSameRunnerQualification {
     }
 
     private static WorkerSnapshot snapshot(WorkerSnapshot installed, LanceScalarIndexEvidence.Worker identity,
-            URI endpoint) {
+            URI endpoint, String inventory, int resultPort) {
         long now = System.currentTimeMillis();
         return new WorkerSnapshot(identity.id(), endpoint.getHost(), endpoint.getPort(), installed.transportPort(),
                 installed.protocolVersion(), installed.rackId(), installed.dataLocality(), installed.memoryPressure(),
-                installed.cpuUtilization(), 0, installed.availableMemoryBytes(), now, now, installed.resultServerPort(),
-                installed.cacheSummary(), installed.capabilityInventory(), identity.admissionDomainId(),
+                installed.cpuUtilization(), 0, installed.availableMemoryBytes(), now, now, resultPort,
+                installed.cacheSummary(), inventory, identity.admissionDomainId(),
                 identity.incarnationId());
     }
 

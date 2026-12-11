@@ -3,13 +3,16 @@ package org.pangrova.testing.integration.catalog;
 import com.sun.net.httpserver.HttpServer;
 import org.pangrova.observability.noop.NoOpMetricsProvider;
 import org.pangrova.observability.noop.NoOpTracingProvider;
+import org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec;
 import org.pangrova.testing.nativefixture.ActualNativeTaskFixture;
 import org.pangrova.transport.http.tls.PemMutualTls;
 import org.pangrova.worker.catalog.WorkerCatalogRuntime;
 import org.pangrova.worker.dataset.NativeDatasetControlService;
 import org.pangrova.worker.dataset.NativeScalarIndexControl;
+import org.pangrova.worker.dataset.NativeScalarIndexReadControl;
 import org.pangrova.worker.function.NativeFunctionConfig;
 import org.pangrova.worker.jni.NativeRuntime;
+import org.pangrova.worker.jni.NativeCapabilityLoader;
 import org.pangrova.worker.resource.ResourceManager;
 import org.pangrova.worker.resource.spill.SpillManager;
 import org.pangrova.worker.resource.thread.ThreadBudgetTracker;
@@ -19,6 +22,8 @@ import org.pangrova.worker.task.TaskManagerContext;
 import org.pangrova.worker.task.memory.MemoryRefs;
 import org.pangrova.worker.task.report.RemoteTaskStatusReporter;
 import org.pangrova.worker.write.NativeWriteExecutor;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.net.InetSocketAddress;
 import java.net.URI;
@@ -34,6 +39,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /** Existing Native control service using real process-local ownership and the original mTLS callback. */
 public final class ScalarIndexNativeWorkerFixture implements AutoCloseable {
+    private static final Logger LOG = LoggerFactory.getLogger(ScalarIndexNativeWorkerFixture.class);
     private final HttpServer server;
     private NativeDatasetControlService service;
     private boolean closed;
@@ -48,10 +54,17 @@ public final class ScalarIndexNativeWorkerFixture implements AutoCloseable {
 
     void start(String workerId, TaskManager tasks, WorkerCatalogRuntime catalogs,
             RemoteTaskStatusReporter reporter, String secret) {
+        start(workerId, tasks, catalogs, reporter, secret, false);
+    }
+
+    /** Install only on the actual private selected-read qualification process. */
+    void start(String workerId, TaskManager tasks, WorkerCatalogRuntime catalogs,
+            RemoteTaskStatusReporter reporter, String secret, boolean qualifiedRead) {
         var memory = NativeRuntime.activeAllocationListener();
         var scalar = new NativeScalarIndexControl(workerId, tasks, catalogs, memory,
                 reporter.scalarIndexProof().orElseThrow());
-        service = new NativeDatasetControlService(tasks, catalogs, memory, null, scalar);
+        var read = qualifiedRead ? new NativeScalarIndexReadControl(workerId, tasks, catalogs, memory) : null;
+        service = new NativeDatasetControlService(tasks, catalogs, memory, null, scalar, read);
         server.createContext("/v1/native-dataset/control", exchange -> {
             try (exchange) {
                 if (!"POST".equals(exchange.getRequestMethod())
@@ -65,7 +78,7 @@ public final class ScalarIndexNativeWorkerFixture implements AutoCloseable {
                 exchange.getResponseBody().write(response);
             } catch (RuntimeException | java.io.IOException failure) {
                 // The original client regards a closed incomplete response as an unknown outcome.
-                failure.printStackTrace();
+                LOG.error("Original Native control fixture failed", failure);
             }
         });
         server.start();
@@ -95,13 +108,14 @@ public final class ScalarIndexNativeWorkerFixture implements AutoCloseable {
     }
 
     static void await(Path path, Duration limit, Process process) throws Exception {
-        long deadline = System.nanoTime() + limit.toNanos();
-        while (!Files.isRegularFile(path)) {
-            if ((process != null && !process.isAlive()) || System.nanoTime() >= deadline) {
-                throw new IllegalStateException("Original independent Worker did not reach " + path.getFileName());
-            }
-            Thread.sleep(50);
-        }
+        org.awaitility.Awaitility.await("Original independent Worker " + path.getFileName())
+                .atMost(limit).pollInterval(Duration.ofMillis(50)).until(() -> {
+                    if (Files.isRegularFile(path)) return true;
+                    if (process != null && !process.isAlive()) {
+                        throw new IllegalStateException("Original independent Worker exited");
+                    }
+                    return false;
+                });
     }
 
     /** Separate actual native Worker JVM; no second identity is manufactured inside the producer process. */
@@ -117,6 +131,9 @@ public final class ScalarIndexNativeWorkerFixture implements AutoCloseable {
             readiness.setProperty("domain", process.ownershipDomainId());
             readiness.setProperty("incarnation", process.incarnationId());
             readiness.setProperty("endpoint", worker.endpoint().toString());
+            readiness.setProperty("inventory", CapabilityInventoryCodec.encode(
+                    NativeCapabilityLoader.loadInventory().inventory()));
+            readiness.setProperty("resultPort", Integer.toString(nativeWorker.resultPort()));
             writeProperties(directory.resolve("identity.properties"), readiness);
             await(directory.resolve("proof.properties"), Duration.ofMinutes(2), null);
             var proof = readProperties(directory.resolve("proof.properties"));
