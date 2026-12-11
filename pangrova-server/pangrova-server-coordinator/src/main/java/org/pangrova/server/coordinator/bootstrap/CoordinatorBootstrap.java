@@ -165,7 +165,8 @@ public final class CoordinatorBootstrap {
                 || releasePolicies.datasetPhysicalServing().isPresent()
                 || releasePolicies.retainedRealtimeHistory().isPresent()
                 || releasePolicies.realtimeEvents().present()
-                || releasePolicies.generatedSource().isPresent()) && !config.role().isQuery()) {
+                || releasePolicies.generatedSource().isPresent()
+                || releasePolicies.externalRegistration().isPresent()) && !config.role().isQuery()) {
             throw new IllegalArgumentException("Qualified query releases require the query owner");
         }
         if ((ordinaryWrites != null || icebergWrites != null) && !config.role().isQuery()) {
@@ -296,6 +297,8 @@ public final class CoordinatorBootstrap {
     }
 
     private QueryBootstrap buildQueryBootstrap() {
+        releasePolicies.externalRegistration().ifPresent(role -> role.requireDeployment(config,
+                metadataDataSource != null && ha.haService() != null));
         if (releasePolicies.retainedRealtimeHistory().isPresent()) {
             config.requireAuthenticatedTenancy();
             if (metadataDataSource == null || ha.haService() == null
@@ -456,9 +459,29 @@ public final class CoordinatorBootstrap {
         }
     }
 
+    private ExternalLanceReleaseAuthority.Dependencies externalRegistrationDependencies() {
+        return new ExternalLanceReleaseAuthority.Dependencies(
+                executionId -> requireExternalRegistrationQuery().queryManager().getStateMachine(executionId),
+                () -> requireExternalRegistrationQuery().queryDispatcher().workerSelector(),
+                workerId -> requireExternalRegistrationQuery().workerManager().getWorker(workerId),
+                (catalog, tenant) -> {
+                    var current = org.pangrova.coordinator.metadata.RetainedCatalogDeployment.open(
+                            metadataBootstrap.catalogRegistry(), catalog.name(), tenant);
+                    var binding = org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory.from(catalog);
+                    current.requireExpected(org.pangrova.common.crypto.Sha256Digests.sha256Hex(binding.toByteArray()));
+                }, anchor -> ha.haService().validateDurableExecutionToken(anchor.executionId(), anchor.fencingToken()));
+    }
+
+    private QueryBootstrap requireExternalRegistrationQuery() {
+        if (!lifecycle.isRunning() || query == null || ha == null || metadataBootstrap == null) {
+            throw new IllegalStateException("External registration requires its running original query owner");
+        }
+        return query;
+    }
+
     private void startMetadata() {
         if (!config.metadataEnabled()) {
-            if (releasePolicies.realtimeEvents().present()) {
+            if (releasePolicies.realtimeEvents().present() || releasePolicies.externalRegistration().isPresent()) {
                 throw new IllegalStateException("Qualified realtime event roles require the durable metadata owner");
             }
             if (releasePolicies.generatedSource().isPresent()) {
@@ -492,6 +515,9 @@ public final class CoordinatorBootstrap {
                             : compactionDeployment.paimonMow()).catalogPolicy());
             releasePolicies.realtimeEvents().install(nativeDatasetControl);
             releasePolicies.generatedSource().ifPresent(role -> role.install(nativeDatasetControl));
+            releasePolicies.externalRegistration().ifPresent(role -> role.install(nativeDatasetControl,
+                    java.time.Duration.ofSeconds(config.queryTimeoutSeconds()), externalRegistrationDependencies(),
+                    java.time.Clock.systemUTC()));
             nativeReadReceiptPorts.bind(nativeDatasetControl::receiptPortForCatalog);
             connectorHandleFactory = new PluginConnectorHandleFactory(
                     cl, secretResolver, nativeDatasetControl::forCatalog, nativeDatasetControl::sourceForCatalog,

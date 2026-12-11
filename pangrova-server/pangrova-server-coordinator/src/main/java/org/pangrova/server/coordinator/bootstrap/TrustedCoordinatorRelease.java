@@ -11,16 +11,25 @@ import java.util.Optional;
 public record TrustedCoordinatorRelease(Optional<TrustedReleaseEvidence.VerifiedRole> synchronous,
         TrustedDatasetRelease datasets, Optional<TrustedReleaseEvidence.VerifiedRole> retainedHistory,
         TrustedRealtimeEventRelease realtimeEvents,
-        Optional<TrustedReleaseEvidence.VerifiedRole> generatedSource) {
+        Optional<TrustedReleaseEvidence.VerifiedRole> generatedSource,
+        TrustedExternalLanceRegistration externalRegistration) {
     public TrustedCoordinatorRelease {
         Objects.requireNonNull(synchronous);
         Objects.requireNonNull(datasets);
         Objects.requireNonNull(retainedHistory);
         Objects.requireNonNull(realtimeEvents);
         Objects.requireNonNull(generatedSource);
+        Objects.requireNonNull(externalRegistration);
     }
 
     /** Preserve the prior independently qualified roles without enabling generated-source observation. */
+    public TrustedCoordinatorRelease(Optional<TrustedReleaseEvidence.VerifiedRole> synchronous,
+            TrustedDatasetRelease datasets, Optional<TrustedReleaseEvidence.VerifiedRole> retainedHistory,
+            TrustedRealtimeEventRelease realtimeEvents, Optional<TrustedReleaseEvidence.VerifiedRole> generatedSource) {
+        this(synchronous, datasets, retainedHistory, realtimeEvents, generatedSource,
+                TrustedExternalLanceRegistration.unavailable());
+    }
+
     public TrustedCoordinatorRelease(Optional<TrustedReleaseEvidence.VerifiedRole> synchronous,
             TrustedDatasetRelease datasets, Optional<TrustedReleaseEvidence.VerifiedRole> retainedHistory,
             TrustedRealtimeEventRelease realtimeEvents) {

@@ -12,13 +12,23 @@ import java.util.Optional;
 record CoordinatorQueryReleasePolicies(Optional<SynchronousGeneratedWritePolicy> synchronousGeneratedWrites,
         Optional<DatasetPhysicalServingPolicy> datasetPhysicalServing,
         Optional<HistoryReadRole> retainedRealtimeHistory,
-        TrustedRealtimeEventRelease.Roles realtimeEvents, Optional<GeneratedSourceRole> generatedSource) {
+        TrustedRealtimeEventRelease.Roles realtimeEvents, Optional<GeneratedSourceRole> generatedSource,
+        Optional<TrustedExternalLanceRegistration.Enrollment> externalRegistration) {
     CoordinatorQueryReleasePolicies {
         Objects.requireNonNull(synchronousGeneratedWrites);
         Objects.requireNonNull(datasetPhysicalServing);
         Objects.requireNonNull(retainedRealtimeHistory);
         Objects.requireNonNull(realtimeEvents);
         Objects.requireNonNull(generatedSource);
+        Objects.requireNonNull(externalRegistration);
+    }
+
+    CoordinatorQueryReleasePolicies(Optional<SynchronousGeneratedWritePolicy> synchronousGeneratedWrites,
+            Optional<DatasetPhysicalServingPolicy> datasetPhysicalServing,
+            Optional<HistoryReadRole> retainedRealtimeHistory, TrustedRealtimeEventRelease.Roles realtimeEvents,
+            Optional<GeneratedSourceRole> generatedSource) {
+        this(synchronousGeneratedWrites, datasetPhysicalServing, retainedRealtimeHistory, realtimeEvents,
+                generatedSource, Optional.empty());
     }
 
     CoordinatorQueryReleasePolicies(Optional<SynchronousGeneratedWritePolicy> synchronousGeneratedWrites,

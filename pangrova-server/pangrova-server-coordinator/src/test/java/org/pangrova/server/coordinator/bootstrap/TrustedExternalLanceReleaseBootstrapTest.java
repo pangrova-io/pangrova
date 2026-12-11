@@ -1,0 +1,95 @@
+package org.pangrova.server.coordinator.bootstrap;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.config.PangrovaConfiguration;
+import org.pangrova.connector.api.query.ConnectorQueryAuthority;
+import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.persistence.ai.postgresql.embedding.JdbcCurrentModelAuthority;
+import org.pangrova.metadata.api.catalog.CatalogDescriptor;
+import org.pangrova.metadata.api.enums.CatalogState;
+import org.pangrova.metadata.api.enums.CatalogType;
+import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
+import org.postgresql.ds.PGSimpleDataSource;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.KeyPairGenerator;
+import java.security.Signature;
+import java.time.Clock;
+import java.time.Duration;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/** Actual independent signed metadata-only role handoff; fixture is not production admission evidence. */
+class TrustedExternalLanceReleaseBootstrapTest {
+    @Test
+    void independentlyAcceptedExternalMetadataRoleReachesExistingNativeControl(@TempDir Path directory)
+            throws Exception {
+        var proof = signed(directory);
+        long bytes = 32L * 1024 * 1024;
+        var external = new TrustedExternalLanceRegistration(Optional.of(proof), bytes);
+        var release = new TrustedCoordinatorRelease(Optional.empty(), TrustedDatasetRelease.unavailable(),
+                Optional.empty(), TrustedRealtimeEventRelease.unavailable(), Optional.empty(), external);
+        var role = external.resolve(release).orElseThrow();
+        assertThat(role.observedCoordinatorSha256()).isEqualTo(proof.observedArtifacts().coordinatorSha256());
+        assertThat(role.qualification().acceptanceEvidenceSha256()).isEqualTo(proof.acceptance().acceptanceSha256());
+        assertThat(role.qualification().nativeInventorySha256()).isEqualTo(proof.observedArtifacts().inventorySha256());
+        assertThat(role.totalObservationBytes()).isEqualTo(bytes);
+        var catalog = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "lance", CatalogState.ACTIVE,
+                Map.of(), "", Set.of("tenant"));
+        try (var control = new NativeDatasetControlBootstrap("fixture-credential", () -> null, () -> null,
+                new PGSimpleDataSource(), new JdbcCurrentModelAuthority(), ignored -> "fixture")) {
+            var session = metadataSession();
+            assertThat(control.forCatalog(catalog).orElseThrow().externalSourceRegistration(session)).isEmpty();
+            // The actual role is installed before the format owner is assembled; no actual query or I/O here.
+            role.install(control, Duration.ofMinutes(1), new ExternalLanceReleaseAuthority.Dependencies(
+                    unused -> { throw new AssertionError(); }, () -> { throw new AssertionError(); },
+                    unused -> { throw new AssertionError(); }, (unused, tenant) -> { throw new AssertionError(); },
+                    unused -> { throw new AssertionError(); }), Clock.systemUTC());
+            assertThat(control.forCatalog(catalog).orElseThrow().externalSourceRegistration(session)).isPresent();
+        }
+        assertThat(TrustedExternalLanceRegistration.unavailable().resolve(release)).isEmpty();
+        var config = CoordinatorBootstrapConfig.withDefaults("external-fixture", 0);
+        assertThat(PangrovaCoordinatorMain.configuredBootstrap(PangrovaConfiguration.fromYaml(Map.of()), config,
+                Optional.empty(), Optional.empty(), release).isStarted()).isFalse();
+    }
+
+    private static ConnectorSession metadataSession() {
+        return new ConnectorSession() {
+            @Override public String getUser() { return "fixture"; }
+            @Override public Optional<String> getCatalog() { return Optional.of("lake"); }
+            @Override public Optional<String> getSchema() { return Optional.of("db"); }
+            @Override public Map<String, String> getProperties() { return Map.of("tenant_id", "tenant"); }
+            @Override public Optional<ConnectorQueryAuthority> getQueryAuthority() { return Optional.empty(); }
+        };
+    }
+
+    private static TrustedReleaseEvidence.VerifiedRole signed(Path directory) throws Exception {
+        var coordinator = Files.writeString(directory.resolve("coordinator"), "fixture coordinator");
+        var worker = Files.writeString(directory.resolve("worker"), "fixture worker");
+        var nativeArtifact = Files.writeString(directory.resolve("native"), "fixture native");
+        var inventory = Files.writeString(directory.resolve("inventory"), "fixture registered inventory");
+        var report = Files.writeString(directory.resolve("report"), "fixture independent positive metadata role");
+        var release = new TrustedReleaseEvidence.Release("d".repeat(40), "fixture", "linux-x86_64", "1", "1");
+        var artifacts = new TrustedReleaseEvidence.Artifacts(digest(coordinator), digest(worker),
+                digest(nativeArtifact), digest(inventory));
+        var acceptance = new TrustedReleaseEvidence.Acceptance(TrustedReleaseEvidence.Role.LANCE_EXTERNAL_REGISTRATION,
+                release, artifacts, "fixture-external", digest(report), Set.of("S3"));
+        var keys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var signer = Signature.getInstance("Ed25519");
+        signer.initSign(keys.getPrivate());
+        signer.update(acceptance.canonicalPayload());
+        return TrustedReleaseEvidence.verify(keys.getPublic(), acceptance, signer.sign(),
+                new TrustedReleaseEvidence.Observation(release, coordinator, worker, nativeArtifact,
+                        inventory, report));
+    }
+
+    private static String digest(Path path) throws Exception {
+        return Sha256Digests.sha256Hex(Files.readAllBytes(path));
+    }
+}

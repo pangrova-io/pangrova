@@ -137,7 +137,8 @@ public final class PangrovaCoordinatorMain {
         var roles = new CoordinatorQueryReleasePolicies(
                 synchronous.map(PangrovaCoordinatorMain::synchronousPolicy), datasets.policy(synchronous),
                 history.map(proof -> retainedHistoryPolicy(proof, config.trainingDatasetSourceReadBytesPerTask())),
-                release.realtimeEvents().resolve(synchronous, datasets, history), generated);
+                release.realtimeEvents().resolve(synchronous, datasets, history), generated,
+                release.externalRegistration().resolve(release));
         var deployment = CoordinatorCompactionDeployments.prepare(configuration, config);
         return new CoordinatorBootstrap(config,
                 Path.of(configuration.getString(CoordinatorOptions.ADMISSION_STATE_DIRECTORY)),
