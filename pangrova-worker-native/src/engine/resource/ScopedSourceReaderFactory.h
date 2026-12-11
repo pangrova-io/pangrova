@@ -8,7 +8,10 @@
 #include "engine/resource/ScopedObjectVersionReader.h"
 #include "pangrova/protocol/v2/task.pb.h"
 
-namespace pangrova::split { class ExactPaimonMorReadContext; }
+namespace pangrova::split {
+class ExactPaimonMorReadContext;
+struct ExactSourceReadContext;
+}
 
 namespace pangrova::resource {
 
@@ -27,5 +30,9 @@ std::unique_ptr<ScopedObjectVersionReader> openScopedSourceReader(
 // original group. The normal whole-file injected factory is unchanged.
 std::unique_ptr<ScopedObjectVersionReader> openScopedPaimonMorSourceReader(
     const split::ExactPaimonMorReadContext& group, size_t ordinal);
+
+// Fixed MOW sidecar of the same admitted logical source and S3 owner.
+std::unique_ptr<ScopedObjectVersionReader> openScopedPaimonDeletionVectorReader(
+    const split::ExactSourceReadContext& context);
 
 }  // namespace pangrova::resource

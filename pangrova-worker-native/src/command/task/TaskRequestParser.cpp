@@ -760,12 +760,12 @@ void requireRetainedExportReadBudget(const proto::TaskRequest& request) {
 
 SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& request,
     std::string_view originalAdmissionDigest) {
-  // The new fixed-PK group is an ordinary logical READ, not a physical
-  // row locator or a retained export/compute qualification.
-  if ((pangrova::split::hasPaimonExactMembers(split)
-          || pangrova::split::requiresPaimonExactMorReader(split))
+  // Fixed-PK MOR and MOW are logical READs, not retained physical export/compute qualification.
+  if ((pangrova::split::hasPaimonExactMembers(split) || pangrova::split::hasPaimonExactDeletionVector(split)
+          || pangrova::split::requiresPaimonExactMorReader(split)
+          || (pangrova::split::isPaimonMow(split) && pangrova::split::requiresExactSourceReader(split)))
       && request.task_kind() != proto::TASK_KIND_READ) {
-    throw std::runtime_error("Exact Paimon MOR group requires the original logical READ task");
+    throw std::runtime_error("Exact Paimon primary-key source requires the original logical READ task");
   }
   // The ordinary DWIO path opens current keys and caches by path. It cannot
   // honor an exact provider revision, even if the file length still matches.
@@ -2343,6 +2343,10 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request,
       const auto& storage = resource::requireWorkerLocalStorage(request.worker_local_storage_bindings(),
           split.catalog(), tenant, source.table_root);
       (void)pangrova::split::requireExactSourceStorageRoute(source, storage, tenant);
+      if (pangrova::split::isPaimonMow(split) && detail.physical_file_scan().has_deletion_vector()) {
+        const auto vector = pangrova::split::requirePaimonExactDeletionVectorIdentity(split);
+        (void)pangrova::split::requireExactSourceStorageRoute(vector, storage, tenant);
+      }
       auto [binding, inserted] = exact_storage.try_emplace(&storage);
       if (inserted) binding->second = std::make_shared<const proto::ObjectStoreExecutionBinding>(storage);
       parsed.exact_source = std::make_shared<const pangrova::split::ExactSourceReadContext>(
@@ -2383,7 +2387,7 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request,
       parsed.storage_binding = pangrova::resource::workerLocalStorage(request.worker_local_storage_bindings(),
           split.catalog(), request.security().tenant_id(), split.opaque_location());
     }
-    if (parsed.paimon.has_value()) {
+    if (parsed.paimon.has_value() && !parsed.exact_source) {
       for (const auto& level : detail.paimon().lsm_levels()) {
         for (const auto& file : level.files()) {
           const auto& scan = file.scan();

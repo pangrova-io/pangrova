@@ -71,6 +71,8 @@ final class PaimonManifestClosure {
             new TreeMap<>(PaimonManifestClosure::utf8Order);
     private final TreeMap<String, DataFile> dataFiles = new TreeMap<>(PaimonManifestClosure::utf8Order);
     private final Map<String, DataFileMeta> fixedPrimaryKeyFiles = new LinkedHashMap<>();
+    private final Map<String, org.apache.paimon.table.source.DeletionFile> mowVectors = new LinkedHashMap<>();
+    private final java.util.Set<Integer> mowVectorBuckets = new java.util.HashSet<>();
     private long pathBytes;
     private long encoded;
     private int opens;
@@ -176,6 +178,30 @@ final class PaimonManifestClosure {
                 walk.selection(), walk.fixedPrimaryKeyFiles);
     }
 
+    /** Independent original fixed MOW closure: data and official DV-index members are both mandatory. */
+    record MowSelection(Selection physical, Map<String, DataFileMeta> sdkFiles,
+            Map<String, org.apache.paimon.table.source.DeletionFile> vectors) {
+        MowSelection {
+            sdkFiles = Map.copyOf(sdkFiles);
+            vectors = Map.copyOf(vectors);
+            if (!physical.dataFiles().keySet().equals(sdkFiles.keySet())
+                    || !sdkFiles.keySet().containsAll(vectors.keySet())) {
+                throw new IllegalArgumentException("Fixed MOW inventory differs from its official manifest");
+            }
+        }
+    }
+
+    static MowSelection inspectFixedMowSelection(FileStoreTable table, Snapshot snapshot, FileIO reader,
+            Budget budget, Runnable checkpoint) throws IOException {
+        var kind = switch (snapshot.commitKind()) {
+            case APPEND -> PaimonManifestSelectionKind.FIXED_MOW_APPEND;
+            case COMPACT -> PaimonManifestSelectionKind.FIXED_MOW_COMPACT;
+            default -> throw new UnsupportedOperationException("Unsupported fixed MOW snapshot kind");
+        };
+        var closure = walk(table, snapshot, reader, budget, checkpoint, kind);
+        return new MowSelection(closure.selection(), closure.fixedPrimaryKeyFiles, closure.mowVectors);
+    }
+
     static Selection inspectAppendSelection(FileStoreTable table, Snapshot s, FileIO reader, Budget budget)
             throws IOException {
         return inspectAppendSelection(table, s, reader, budget, () -> {});
@@ -225,21 +251,27 @@ final class PaimonManifestClosure {
         readList(s.baseManifestList(), s.baseManifestListSize(), true);
         readList(s.deltaManifestList(), s.deltaManifestListSize(), false);
         if (kind.mergesHistory()) addCompactedMembers();
+        if (kind.fixedMow() && s.indexManifest() != null) readMowIndexes(s.indexManifest());
     }
 
     private void requireSnapshotScope(Snapshot s) {
         if (s.version() != 3 || s.commitKind() != kind.commitKind()
-                || (kind.fixedPrimaryKey() ? !PaimonFixedPrimaryKeyCompaction.supports(table)
-                        : !table.primaryKeys().isEmpty())
+                || !supportsTable()
                 || s.changelogManifestList() != null || s.changelogManifestListSize() != null
-                || s.indexManifest() != null || s.statistics() != null
+                || (!kind.fixedMow() && s.indexManifest() != null) || s.statistics() != null
                 || table.schema().id() != s.schemaId() || !ordinarySchema(table.rowType())
                 || !table.schemaManager().toSchemaPath(s.schemaId()).equals(new FileSystemSchemaManager(
                         reader, table.location(), "main").toSchemaPath(s.schemaId()))) {
             throw unsupported();
         }
         if (!ordinaryStorage(table.coreOptions())) throw unsupported();
-        if (kind.mergesHistory()) requireOrdinaryCompaction();
+        if (kind.mergesHistory() && !kind.fixedMow()) requireOrdinaryCompaction();
+    }
+
+    private boolean supportsTable() {
+        if (kind.fixedMow()) return PaimonRetainedMowScan.supports(table);
+        if (kind.fixedPrimaryKey()) return PaimonFixedPrimaryKeyCompaction.supports(table);
+        return table.primaryKeys().isEmpty();
     }
 
     private void addCompactedMembers() {
@@ -284,6 +316,59 @@ final class PaimonManifestClosure {
                     TIMESTAMP_WITH_LOCAL_TIME_ZONE -> true;
             default -> false;
         });
+    }
+
+    private void readMowIndexes(String indexManifest) throws IOException {
+        name(indexManifest);
+        var manifest = table.store().indexManifestFileFactory().create();
+        var path = manifest.indexManifestFilePath(indexManifest);
+        long bytes = reader.getFileStatus(path).getLen();
+        beforeOpen(manifest, path, bytes);
+        var codec = new org.apache.paimon.manifest.IndexManifestEntrySerializer();
+        readRows(manifest, path, bytes, row -> addMowIndex(codec.fromRow(row)));
+    }
+
+    private void addMowIndex(org.apache.paimon.manifest.IndexManifestEntry entry) {
+        var index = entry.indexFile();
+        int bucket = entry.bucket();
+        if (entry.kind() != FileKind.ADD || entry.partition().getFieldCount() != 0
+                || bucket < 0 || bucket >= table.coreOptions().bucket() || !mowVectorBuckets.add(bucket)
+                || !org.apache.paimon.deletionvectors.DeletionVectorsIndexFile.DELETION_VECTORS_INDEX
+                        .equals(index.indexType())
+                || index.externalPath() != null || index.globalIndexMeta() != null || index.fileSize() <= 0
+                || index.dvRanges() == null || index.dvRanges().size() > budget.records() - records) {
+            throw unsupported();
+        }
+        name(index.fileName());
+        var indexPaths = paths.indexFileFactory(entry.partition(), bucket);
+        if (indexPaths.isExternalPath()) throw unsupported();
+        var path = indexPaths.toPath(index);
+        if (!add(path, index.fileSize())) throw unsupported();
+        var dataPaths = paths.createDataFilePathFactory(entry.partition(), bucket);
+        for (var range : index.dvRanges().entrySet()) {
+            record();
+            checkpoint.run();
+            addMowVector(range, path, index.fileSize(), dataPaths.parent());
+        }
+    }
+
+    private void addMowVector(Map.Entry<String, org.apache.paimon.index.DeletionVectorMeta> range,
+            Path index, long bytes, Path bucketPath) {
+        var vector = range.getValue();
+        name(vector.dataFileName());
+        if (!range.getKey().equals(vector.dataFileName()) || vector.offset() < 0 || vector.length() < 4
+                || vector.offset() > bytes || vector.length() > bytes - vector.offset()) {
+            throw unsupported();
+        }
+        String dataUri = new Path(bucketPath, vector.dataFileName()).toString();
+        var selectedFile = fixedPrimaryKeyFiles.get(dataUri);
+        if (selectedFile == null || selectedFile.level() <= 0 || (vector.cardinality() != null
+                && (vector.cardinality() < 0 || vector.cardinality() > selectedFile.rowCount()))) {
+            throw unsupported();
+        }
+        var selectedVector = new org.apache.paimon.table.source.DeletionFile(index.toString(),
+                vector.offset(), vector.length(), vector.cardinality());
+        if (mowVectors.putIfAbsent(dataUri, selectedVector) != null) throw unsupported();
     }
 
     private void readList(String name, Long bytes, boolean base) throws IOException {
@@ -377,7 +462,7 @@ final class PaimonManifestClosure {
         String primary = members.get(0).toString();
         dataFiles.put(primary, new DataFile(primary, file.fileSize(), file.rowCount(), file.schemaId(),
                 entry.partition(), entry.bucket(), entry.totalBuckets(), physicalFingerprint(entry), aligned));
-        if (kind.fixedPrimaryKey()) fixedPrimaryKeyFiles.put(primary, file);
+        if (kind.fixedPrimaryKey() || kind.fixedMow()) fixedPrimaryKeyFiles.put(primary, file);
     }
 
     private org.apache.paimon.io.DataFilePathFactory requireFile(ManifestEntry entry) {
@@ -395,7 +480,7 @@ final class PaimonManifestClosure {
     private void mergeCompactionEntry(ManifestEntry entry) throws IOException {
         requireFile(entry);
         var file = entry.file();
-        if ((!kind.fixedPrimaryKey() && !SimpleStats.EMPTY_STATS.equals(file.keyStats()))
+        if ((!kind.fixedPrimaryKey() && !kind.fixedMow() && !SimpleStats.EMPTY_STATS.equals(file.keyStats()))
                 || file.firstRowId() != null
                 || (file.writeCols() != null && !file.writeCols().isEmpty())
                 || (file.writeColsSequences() != null && file.writeColsSequences().length != 0)) {
@@ -410,6 +495,9 @@ final class PaimonManifestClosure {
         accountMergedIdentity(detached);
         if (kind.fixedPrimaryKey()) {
             PaimonFixedPrimaryKeyCompaction.descriptor(table, detached.partition(), detached.bucket(),
+                    detached.totalBuckets(), detached.file());
+        } else if (kind.fixedMow()) {
+            PaimonRetainedMowScan.requireDataFile(table, detached.partition(), detached.bucket(),
                     detached.totalBuckets(), detached.file());
         }
         if (!merged.containsKey(detached.identifier()) && merged.size() >= budget.uniqueObjects()) {

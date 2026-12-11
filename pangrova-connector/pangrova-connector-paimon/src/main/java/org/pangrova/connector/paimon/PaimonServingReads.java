@@ -245,7 +245,8 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
 
     @Override public Optional<CompactionMaintenance> compactionMaintenance(
             ConnectorSession session, ConnectorTableHandle table, ConnectorMaintenanceRun run) {
-        if (compaction.isEmpty() || table instanceof InitialHandle) return Optional.empty();
+        if (compaction.isEmpty() || table instanceof InitialHandle
+                || table instanceof Handle handle && isMow(handle)) return Optional.empty();
         var current = currentTarget(session, selected(session, table).observed());
         var root = current.publication().root();
         var key = new SourceTableKey(root.tenant(), new SchemaTableName(root.schema(), root.table()));
@@ -257,7 +258,8 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
     }
 
     @Override public boolean supportsOriginalSdkInsert(ConnectorSession session, ConnectorTableHandle table) {
-        return table instanceof InitialHandle || table instanceof Handle handle && !handle.timeTravel();
+        return table instanceof InitialHandle || table instanceof Handle handle && !handle.timeTravel()
+                && !isMow(handle);
     }
 
     @Override public boolean supportsOriginalSdkMerge(ConnectorSession session, ConnectorTableHandle table) {
@@ -298,13 +300,19 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
                     current.revision(), 0, current.seed(), Optional.empty()));
         }
         var requested = (Handle) table;
-        if (requested.timeTravel()) {
-            throw new IllegalArgumentException("A Paimon historical selection cannot be an insert target");
+        if (requested.timeTravel() || isMow(requested)) {
+            throw new IllegalArgumentException(
+                    "Paimon historical or read-only MOW selection cannot be an insert target");
         }
         var current = currentTarget(session, requested.observed());
         var parent = current.publication();
         return format.planAppendHandle(current.declaration(), new PaimonAppendSelection(parent.root(),
                 parent.revision(), parent.snapshot(), current.seed(), Optional.of(parent)));
+    }
+
+    private static boolean isMow(Handle handle) {
+        return PaimonRetainedMowScan.supports(
+                org.apache.paimon.schema.TableSchema.fromJson(handle.observed().seed().json()));
     }
 
     private Selected currentTarget(ConnectorSession session, Selected observed) {
@@ -404,13 +412,13 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
                         for (var file : host.requireFiles(publication, owner, candidates)) {
                             checkpoint.run();
                             var descriptor = file.submissionSplit();
-                            if (org.pangrova.protocol.source.ExactSourceReadContract.isPaimonMerge(descriptor)) {
+                            if (org.pangrova.protocol.source.ExactSourceReadContract.isPaimonLogicalRead(descriptor)) {
                                 int size = descriptor.getSerializedSize();
                                 int granted = budget.encodedMetadata().reserve(size);
                                 if (granted != size) {
                                     budget.encodedMetadata().refund(granted);
                                     throw new IllegalStateException(
-                                            "Paimon merge split exceeds the original metadata grant");
+                                            "Paimon logical split exceeds the original metadata grant");
                                 }
                             }
                             splits.add(new Split(descriptor));
@@ -432,6 +440,12 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
 
     private record Split(DataSplit toDataSplit) implements CanonicalConnectorSplit {
         @Override public long estimatedScanBytes() {
+            if (org.pangrova.protocol.source.ExactSourceReadContract.isPaimonMow(toDataSplit)) {
+                var scan = toDataSplit.getFileDetail().getPhysicalFileScan();
+                long additional = scan.hasDeletionVector()
+                        ? Math.addExact(scan.getDeletionVector().getByteLength(), 16) : 0L;
+                return Math.addExact(toDataSplit.getLength(), additional);
+            }
             if (!org.pangrova.protocol.source.ExactSourceReadContract.isPaimonMerge(toDataSplit)) {
                 return toDataSplit.getLength();
             }

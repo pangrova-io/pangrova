@@ -437,7 +437,9 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
                 }
                 consumer.accept(result.build());
             };
-            if (PaimonFixedPrimaryKeyCompaction.supports(bound.schema())) {
+            if (PaimonRetainedMowScan.supports(bound.schema())) {
+                PaimonRetainedMowScan.readAcceptedRows(accepted, input, snapshot, bound, requireOwner, rows);
+            } else if (PaimonFixedPrimaryKeyCompaction.supports(bound.schema())) {
                 PaimonRetainedMergeScan.readAcceptedRows(accepted, input, snapshot, bound, requireOwner, rows);
             } else {
                 PaimonRetainedFileScan.readAcceptedRows(accepted, input, location, snapshot, bound, requireOwner, rows);
@@ -447,16 +449,19 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
 
     @Override public ConnectorReadSelection metadataSelection(PaimonRetainedPublication publication,
             PaimonInitialSchema seed) {
-        return PaimonRetainedReadSelection.fromMetadata(publication, metadataSchema(publication.root(), seed));
+        return PaimonRetainedReadSelection.fromMetadata(publication,
+                metadataSchema(publication.root(), seed, true));
     }
 
     ConnectorReadSelection metadataInitial(org.pangrova.protocol.catalog.PaimonServingCatalog.Initial initial) {
-        return PaimonRetainedReadSelection.fromInitial(initial, metadataSchema(initial.root(), initial.seed()));
+        return PaimonRetainedReadSelection.fromInitial(initial,
+                metadataSchema(initial.root(), initial.seed(), false));
     }
 
-    private static TableSchema metadataSchema(PaimonRetainedPublication.Root root, PaimonInitialSchema seed) {
+    private static TableSchema metadataSchema(PaimonRetainedPublication.Root root, PaimonInitialSchema seed,
+            boolean acceptedRead) {
         var schema = TableSchema.fromJson(seed.json());
-        requireIssuedSchema(schema);
+        if (!acceptedRead || !PaimonRetainedMowScan.supports(schema)) requireIssuedSchema(schema);
         String expectedUri = new org.apache.paimon.schema.FileSystemSchemaManager(null,
                 new org.apache.paimon.fs.Path(root.scope().tableRoot()), root.branch())
                 .toSchemaPath(schema.id()).toString();
@@ -487,11 +492,18 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
             SourceCatalogDeclaration declaration, PaimonInitialSchema seed,
             Consumer<PaimonRetainedPublication> requireOwner, Runnable checkpoint,
             Consumer<List<PaimonRetainedFileRead.Candidate>> visitor) throws Exception {
-        if (!PaimonFixedPrimaryKeyCompaction.supports(TableSchema.fromJson(seed.json()))) {
+        var schema = TableSchema.fromJson(seed.json());
+        boolean mow = PaimonRetainedMowScan.supports(schema);
+        if (!mow && !PaimonFixedPrimaryKeyCompaction.supports(schema)) {
             return inspect(accepted, members, resolvedCatalog, declaration, requireOwner, checkpoint, visitor);
         }
         var location = PaimonObjectStoreCatalog.retainedRoute(resolvedCatalog,
                 accepted.accepted().root().scope().tableRoot());
+        if (mow) {
+            return PaimonRetainedMowScan.inspect(accepted, members, location,
+                    () -> ObjectStoreProviders.openExplicit(location.profile()), declaration, requireOwner, checkpoint,
+                    visitor);
+        }
         return PaimonRetainedMergeScan.inspect(accepted, members, location,
                 () -> ObjectStoreProviders.openExplicit(location.profile()), declaration, requireOwner, checkpoint,
                 visitor);

@@ -44,6 +44,10 @@ ExactSourceIdentity requireExactSourceIdentity(const protocol::v2::DataSplit& sp
 // Submission additionally requires the original publication root.
 std::string inspectPaimonExactSourceIdentity(const protocol::v2::DataSplit& split);
 
+// The already admitted MOW split is the sole owner of its optional exact vector.
+// A separate provider read neither creates a new split nor changes its task budget.
+ExactSourceIdentity requirePaimonExactDeletionVectorIdentity(const protocol::v2::DataSplit& split);
+
 // One original canonical fixed-PK LSM merge group, admitted once before
 // any member is opened. Its ordinal is process-local, never a new source
 // split or a separate task/read grant.

@@ -299,7 +299,7 @@ fn sstable_dependencies(root: &Path, manifest: &Manifest, manifest_path: &Path,
         receipts: HashMap::new(),
     };
     let mut dependencies = Vec::new();
-    for fragment in &manifest.fragments {
+    for fragment in manifest.fragments.iter() {
         for file in &fragment.files {
             dependencies.push((paths.file_path(manifest, file)?,
                 file.file_size_bytes.get().map(|size| size.get())));

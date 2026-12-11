@@ -7,6 +7,7 @@
 #include "engine/resource/TaskBudgetReadFile.h"
 #include "lance/SelectedLanceTaskFactory.h"
 #include "engine/resource/ExactSourceReadFile.h"
+#include "engine/resource/TaskReadBuffer.h"
 
 #include <algorithm>
 #include <charconv>
@@ -444,8 +445,25 @@ void PangrovaVeloxDataSource::prepareSplitState(
   }
 
   if (config.deletion_vector) {
-    delete_filters_.push_back(std::make_unique<delete_filter::PaimonSnapshotDeletionFilter>(
-        *config.deletion_vector, config.storage_binding));
+    if (config.deletion_vector->has_exact_revision()) {
+      if (!config.exact_source) {
+        throw std::invalid_argument("Exact Paimon vector requires its original logical task source");
+      }
+      auto taskPool = pool_ ? pool_->shared_from_this() : nullptr;
+      auto vector = resource::ExactSourceReadFile::openPaimonDeletionVector(*config.exact_source, read_budget_,
+          taskPool, cancellation_token_);
+      delete_filters_.push_back(std::make_unique<delete_filter::PaimonSnapshotDeletionFilter>(
+          *config.deletion_vector, [vector, taskPool](uint64_t offset, uint64_t length,
+              const delete_filter::PaimonSnapshotDeletionFilter::ConsumeRange& consume) {
+            resource::TaskReadBuffer buffer(taskPool, length);
+            // Original borrowed read uses bounded provider windows and one
+            // total read-meter attempt, while the decoder needs contiguous bytes.
+            consume(vector->pread(offset, length, buffer.data()));
+          }));
+    } else {
+      delete_filters_.push_back(std::make_unique<delete_filter::PaimonSnapshotDeletionFilter>(
+          *config.deletion_vector, config.storage_binding));
+    }
   }
 }
 

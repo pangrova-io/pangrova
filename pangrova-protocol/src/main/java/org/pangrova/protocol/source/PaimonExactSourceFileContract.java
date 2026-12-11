@@ -34,6 +34,10 @@ final class PaimonExactSourceFileContract {
                         .setPaimon(paimon).setPhysicalFileScan(scan).build())) {
             throw unsupported();
         }
+        if (PaimonMowExactSourceFileContract.isMow(split)) {
+            PaimonMowExactSourceFileContract.require(split, revision);
+            return;
+        }
         requireScan(scan);
         if (PaimonMergeExactSourceFileContract.isMerge(split)) {
             PaimonMergeExactSourceFileContract.require(split, revision);

@@ -2,6 +2,7 @@
 #include "TestMemoryHelper.h"
 #include "engine/resource/ExactRangePlan.h"
 #include "engine/resource/ExactSourceReadFile.h"
+#include "engine/resource/TaskReadBuffer.h"
 
 #include <gtest/gtest.h>
 #include <algorithm>
@@ -311,6 +312,42 @@ TEST(ExactSourceReadFileTest, ExactBorrowedAdjacentReadsJoinWithoutFetchingSkipp
   const auto counts = budget->snapshot();
   EXPECT_EQ(counts.requested_bytes, 8);
   EXPECT_EQ(counts.returned_bytes, 8);
+  EXPECT_EQ(counts.payload_calls, 2);
+  EXPECT_EQ(budget->activeReads(), 0);
+  reader.reset();
+  EXPECT_TRUE(probe->destroyed);
+  budget->stopAndDrain();
+}
+
+TEST(ExactSourceReadFileTest, ExactBorrowedDecoderWindowUsesOriginalTaskPoolAndBoundedCalls) {
+  const auto split = qualifiedOss();
+  constexpr uint64_t length = kExactReadRangeBytes + 137;
+  auto budget = std::make_shared<TaskObjectReadBudget>(length);
+  auto root = pangrova::test::testRootPool("exact-decoder-window-root");
+  auto pool = root->addLeafChild("exact-decoder-window");
+  folly::CancellationSource cancelled;
+  auto probe = std::make_shared<ReaderProbe>();
+  ScopedSourceReaderFactory provider = [&](const DataSplit&, const ObjectStoreExecutionBinding&,
+      const std::string&) -> std::unique_ptr<ScopedObjectVersionReader> {
+    return std::make_unique<ProbeReader>(probe);
+  };
+  auto reader = ExactSourceReadFile::open(task(split, ossAuthority(split)), 0, budget, pool,
+      cancelled.getToken(), provider);
+  {
+    TaskReadBuffer window(pool, length);
+    const auto bytes = reader->pread(0, length, window.data());
+    ASSERT_EQ(bytes.size(), length);
+    EXPECT_EQ(bytes.data(), window.data());
+    EXPECT_TRUE(std::all_of(bytes.begin(), bytes.end(), [](char byte) { return byte == 'r'; }));
+    EXPECT_GE(pool->usedBytes(), static_cast<int64_t>(length));
+  }
+  EXPECT_EQ(pool->usedBytes(), 0);
+  EXPECT_EQ(root->usedBytes(), 0);
+  EXPECT_EQ(probe->calls, 2);
+  EXPECT_EQ(probe->bytes, length);
+  const auto counts = budget->snapshot();
+  EXPECT_EQ(counts.requested_bytes, length);
+  EXPECT_EQ(counts.returned_bytes, length);
   EXPECT_EQ(counts.payload_calls, 2);
   EXPECT_EQ(budget->activeReads(), 0);
   reader.reset();

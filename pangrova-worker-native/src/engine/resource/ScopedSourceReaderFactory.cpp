@@ -50,4 +50,17 @@ std::unique_ptr<ScopedObjectVersionReader> openScopedPaimonMorSourceReader(
   throw std::invalid_argument("Native retained Paimon member provider is unavailable");
 }
 
+std::unique_ptr<ScopedObjectVersionReader> openScopedPaimonDeletionVectorReader(
+    const split::ExactSourceReadContext& context) {
+  if (!context.storage) throw std::invalid_argument("Exact Paimon vector requires its original storage owner");
+  const auto source = split::requirePaimonExactDeletionVectorIdentity(context.split);
+  const auto& storage = *context.storage;
+  const auto& tenant = storage.tenant_id();
+  (void)split::requireExactSourceStorageRoute(source, storage, tenant);
+  if (source.provider != protocol::v2::ExactObjectRevisionRef::PROVIDER_S3) {
+    throw std::invalid_argument("Retained Paimon MOW vector provider is not qualified");
+  }
+  return openScopedS3SourceReader(source, storage, tenant);
+}
+
 }  // namespace pangrova::resource

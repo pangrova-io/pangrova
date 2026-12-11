@@ -186,6 +186,20 @@ public final class PaimonSnapshotCommitPolicy {
                 sealSelection(head, snapshot, fixed.physical(), historical, checkpoint));
     }
 
+    record MowVerified(org.apache.paimon.table.FileStoreTable table,
+            PaimonManifestClosure.MowSelection inventory, VerifiedSelection sealed) {}
+
+    /** The same original immutable membership owner, with the SDK index dependency closure included. */
+    static MowVerified mowReadMembership(Head head, Snapshot snapshot, PaimonRetainedSchema.Bound bound,
+            PaimonSharedObjectFileIO historical, Runnable checkpoint) throws IOException {
+        checkpoint.run();
+        historical.requireRetainedScope(head.scope());
+        var selected = PaimonManifestClosure.inspectFixedMowSelection(
+                bound.table(), snapshot, historical, bound.remaining(), checkpoint);
+        return new MowVerified(bound.table(), selected,
+                sealSelection(head, snapshot, selected.physical(), historical, checkpoint));
+    }
+
     private static VerifiedSelection sealSelection(Head head, Snapshot snapshot,
             PaimonManifestClosure.Selection selected, PaimonSharedObjectFileIO historical, Runnable checkpoint)
             throws IOException {

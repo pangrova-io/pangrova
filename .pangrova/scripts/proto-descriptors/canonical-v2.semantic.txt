@@ -2468,6 +2468,7 @@ file {
     field { name: "byte_length" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "byteLength" }
     field { name: "cardinality" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "cardinality" proto3_optional: true }
     field { name: "physical_rows" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "physicalRows" }
+    field { name: "exact_revision" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExactObjectRevisionRef" json_name: "exactRevision" }
     oneof_decl { name: "_cardinality" }
   }
   message_type {

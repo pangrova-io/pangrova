@@ -8,6 +8,7 @@ import org.pangrova.protocol.v2.PhysicalFileScanDetail;
 import org.pangrova.protocol.v2.PhysicalFileReference;
 import org.pangrova.protocol.v2.LsmLevelDetail;
 import org.pangrova.protocol.v2.PaimonSplitDetail;
+import org.pangrova.protocol.v2.PaimonReadMode;
 import org.pangrova.protocol.v2.ScanPartitionDetail;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -48,6 +49,19 @@ class SplitPlacementWeightTest {
         assertThat(SplitPlacementWeight.forBoundSplit(restored)).isEqualTo(expected);
         assertThat(SplitPlacementWeight.estimate(restored, 1_750, 12)).isEqualTo(expected);
         assertThat(SplitPlacementWeight.estimate(restored, 2_000, 12)).isEqualTo(expected + 250);
+    }
+
+    @Test
+    void restoredMowAccountsForTheOriginalDataAndVectorRangesOnce() {
+        var scan = PhysicalFileScanDetail.newBuilder().setPhysicalRows(5).setRowEnd(5)
+                .setDeletionVector(DeletionVectorReference.newBuilder().setByteLength(20).setCardinality(2));
+        var detail = FileSplitDetail.newBuilder().setPhysicalFileScan(scan)
+                .setPaimon(PaimonSplitDetail.newBuilder().setDeletionVectorsEnabled(true)
+                        .setReadMode(PaimonReadMode.PAIMON_READ_MODE_PRIMARY_KEY));
+        var restored = split(detail).toBuilder().setConnectorId("paimon").setLength(200).build();
+        long expected = 2 * OPEN + 200 + 20 + 16 + 7 * 32L;
+        assertThat(SplitPlacementWeight.forBoundSplit(restored)).isEqualTo(expected);
+        assertThat(SplitPlacementWeight.estimate(restored, 236, 5)).isEqualTo(expected);
     }
 
     @Test

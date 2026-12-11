@@ -35,7 +35,9 @@ final class PaimonMergeExactSourceFileContract {
         return split.hasFileDetail() && split.getFileDetail().hasPaimon()
                 && split.getFileDetail().getPaimon().getLsmLevelsList().stream()
                         .anyMatch(level -> level.getFilesList().stream()
-                                .anyMatch(PhysicalFileReference::hasExactRevision));
+                                .anyMatch(file -> file.hasExactRevision() || file.hasScan()
+                                        && file.getScan().hasDeletionVector()
+                                        && file.getScan().getDeletionVector().hasExactRevision()));
     }
 
     static void require(DataSplit split, ExactObjectRevision primary) {

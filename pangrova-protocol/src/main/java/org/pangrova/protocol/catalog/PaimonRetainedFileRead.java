@@ -42,7 +42,7 @@ public record PaimonRetainedFileRead(PaimonRetainedPublication publication, Cand
 
         /** Raw physical file callers cannot reinterpret a logical merge as one physical locator. */
         public long ordinal() {
-            if (ExactSourceReadContract.isPaimonMerge(descriptor)) {
+            if (ExactSourceReadContract.isPaimonLogicalRead(descriptor)) {
                 throw new IllegalArgumentException("Paimon merge has multiple logical input members");
             }
             return ordinals.get(0);
@@ -64,11 +64,7 @@ public record PaimonRetainedFileRead(PaimonRetainedPublication publication, Cand
         if (exacts.size() != members.size()) {
             throw new IllegalArgumentException("Paimon selected members differ from accepted immutable membership");
         }
-        var locations = ExactSourceReadContract.isPaimonMerge(split)
-                ? split.getFileDetail().getPaimon().getLsmLevelsList().stream()
-                        .flatMap(level -> level.getFilesList().stream())
-                        .map(org.pangrova.protocol.v2.PhysicalFileReference::getOpaqueLocation).toList()
-                : List.of(split.getOpaqueLocation());
+        var locations = ExactSourceReadContract.memberLocations(split);
         for (int i = 0; i < members.size(); i++) {
             requireMember(publication, members.get(i), exacts.get(i), locations.get(i));
         }
@@ -76,7 +72,7 @@ public record PaimonRetainedFileRead(PaimonRetainedPublication publication, Cand
 
     /** Existing physical file operations still require one independent whole-file receipt. */
     public CatalogObjectMembership.Receipt member() {
-        if (ExactSourceReadContract.isPaimonMerge(candidate.descriptor())) {
+        if (ExactSourceReadContract.isPaimonLogicalRead(candidate.descriptor())) {
             throw new IllegalArgumentException("Paimon logical merge has no independent physical row locator");
         }
         return members.get(0);

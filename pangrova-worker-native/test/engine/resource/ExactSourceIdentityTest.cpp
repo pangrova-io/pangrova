@@ -235,6 +235,55 @@ TEST(ExactSourceIdentityTest, PreservesOfficialPaimonPrimaryKeyGroupsAndEveryOri
   EXPECT_GT(multipleMemberGroups, 0U);
 }
 
+// Canonical positive shape emitted by the actual Java retained MOW contract.
+// This neutral contract fixture is not an official SDK data-format qualification.
+TEST(ExactSourceIdentityTest, RetainedPaimonMowBindsBothOriginalExactFileVersions) {
+  const auto path = std::filesystem::path(__FILE__).parent_path().parent_path().parent_path() /
+      "resources" / "paimon" / "exact-mow-contract.tsv";
+  std::ifstream fixture(path);
+  ASSERT_TRUE(fixture.good());
+  size_t count = 0;
+  for (std::string line; std::getline(fixture, line);) {
+    std::array<std::string, 7> fields;
+    std::istringstream row(line);
+    for (auto& field : fields) {
+      ASSERT_TRUE(static_cast<bool>(std::getline(row, field, '\t')));
+    }
+    if (fields[0] == "capture") continue;
+    SCOPED_TRACE(fields[0]);
+    DataSplit source;
+    ObjectStoreExecutionBinding binding;
+    ASSERT_TRUE(source.ParseFromString(unhex(fields[5])));
+    ASSERT_TRUE(binding.ParseFromString(unhex(fields[6])));
+    ASSERT_EQ(fields[1], "S3");
+    ASSERT_EQ(source.source_snapshot(), fields[2]);
+    auto data = split::requireExactSourceIdentity(source);
+    EXPECT_EQ(data.read_name, fields[3]);
+    EXPECT_EQ(data.provider_version, "data-v5");
+    EXPECT_EQ(data.size, 200);
+    EXPECT_EQ(split::requireExactSourceStorageRoute(data, binding, "fixture").bucket, "bucket");
+    const auto& scan = source.file_detail().physical_file_scan();
+    if (fields[0] == "MOW_WITH_DV") {
+      ASSERT_EQ(fields[4], "2");
+      ASSERT_TRUE(scan.has_deletion_vector());
+      auto vector = split::requirePaimonExactDeletionVectorIdentity(source);
+      EXPECT_EQ(vector.uri, scan.deletion_vector().opaque_location());
+      EXPECT_EQ(vector.provider_version, "vector-v5");
+      EXPECT_EQ(vector.size, 64);
+      EXPECT_EQ(vector.read_name, data.read_name + ":deletion-vector");
+      EXPECT_EQ(vector.scope_sha256, data.scope_sha256);
+      EXPECT_EQ(vector.table_root, data.table_root);
+      EXPECT_EQ(split::requireExactSourceStorageRoute(vector, binding, "fixture").bucket, "bucket");
+    } else {
+      ASSERT_EQ(fields[0], "MOW_WITHOUT_DV");
+      EXPECT_EQ(fields[4], "1");
+      EXPECT_FALSE(scan.has_deletion_vector());
+    }
+    ++count;
+  }
+  EXPECT_EQ(count, 2);
+}
+
 TEST(ExactSourceIdentityTest, RangePlanningBoundsEachBackendCallWithoutOverflow) {
   const uint64_t start = 8ULL * 1024 * 1024 * 1024 + 17;
   std::vector<std::pair<uint64_t, uint64_t>> ranges;

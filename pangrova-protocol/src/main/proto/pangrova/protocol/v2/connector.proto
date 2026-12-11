@@ -391,6 +391,8 @@ message DeletionVectorReference {
   uint64 byte_length = 3;
   optional uint64 cardinality = 4;
   uint64 physical_rows = 5;
+  // Independent immutable index member for original retained MOW reads.
+  ExactObjectRevisionRef exact_revision = 6;
 }
 
 // A partition-result type and transform frozen at the selected Iceberg snapshot.

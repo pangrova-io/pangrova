@@ -65,12 +65,12 @@ public final class ExactSourceReadContract {
             }
             return split;
         }
-        if (PaimonMergeExactSourceFileContract.isMerge(split)) {
+        if (isPaimonLogicalRead(split)) {
             String ordinary = DataSplitProtoCodec.stableSplitId(split.getConnectorId(), split.getSourceId(),
                     split.getSourceSnapshot(), split.getDataObjectId(), split.getOpaqueLocation(),
                     split.getStartOffset(), split.getLength());
             if (!ordinary.equals(split.getSplitId()) || publicationRoot(split).isPresent()) {
-                throw new IllegalArgumentException("Paimon merge candidate must have its original unbound identity");
+                throw new IllegalArgumentException("Paimon logical candidate must have its original unbound identity");
             }
         } else {
             DataSplitProtoCodec.requireStableSplitId(split);
@@ -189,7 +189,7 @@ public final class ExactSourceReadContract {
                             new PublicationScope(domain.format(), tableRoot)::equals).isPresent()) {
                 throw new IllegalArgumentException("Physical split differs from its qualified publication");
             }
-            if (isPaimonMerge(split)) {
+            if (isPaimonLogicalRead(split)) {
                 throw new IllegalArgumentException("Paimon logical merge has no stable physical row locator");
             }
             // require() already validated the domain's canonical whole-file shape.
@@ -208,13 +208,44 @@ public final class ExactSourceReadContract {
         return PaimonMergeExactSourceFileContract.isMerge(split);
     }
 
+    /** A retained MOW file is logically filtered and is not an independently exportable physical locator. */
+    public static boolean isPaimonMow(DataSplit split) {
+        return PaimonMowExactSourceFileContract.isMow(split);
+    }
+
+    public static boolean isPaimonLogicalRead(DataSplit split) {
+        return isPaimonMerge(split) || isPaimonMow(split);
+    }
+
     /** Exact member receipts in the original canonical order; ordinary whole-file receipts remain singletons. */
     public static java.util.List<ExactObjectRevision> memberRevisions(DataSplit split) {
         var primary = require(split);
+        if (isPaimonMow(split)) {
+            var scan = split.getFileDetail().getPhysicalFileScan();
+            return scan.hasDeletionVector() ? java.util.List.of(primary,
+                    ObjectRevisionCodec.decode(scan.getDeletionVector().getExactRevision()))
+                    : java.util.List.of(primary);
+        }
         if (!isPaimonMerge(split)) return java.util.List.of(primary);
         return split.getFileDetail().getPaimon().getLsmLevelsList().stream()
                 .flatMap(level -> level.getFilesList().stream())
                 .map(file -> ObjectRevisionCodec.decode(file.getExactRevision())).toList();
+    }
+
+    /** The same original order as memberRevisions, including a retained MOW dependent sidecar when present. */
+    public static java.util.List<String> memberLocations(DataSplit split) {
+        require(split);
+        if (isPaimonMow(split)) {
+            var scan = split.getFileDetail().getPhysicalFileScan();
+            return scan.hasDeletionVector() ? java.util.List.of(split.getOpaqueLocation(),
+                    scan.getDeletionVector().getOpaqueLocation()) : java.util.List.of(split.getOpaqueLocation());
+        }
+        if (isPaimonMerge(split)) {
+            return split.getFileDetail().getPaimon().getLsmLevelsList().stream()
+                    .flatMap(level -> level.getFilesList().stream())
+                    .map(org.pangrova.protocol.v2.PhysicalFileReference::getOpaqueLocation).toList();
+        }
+        return java.util.List.of(split.getOpaqueLocation());
     }
 
     /** The qualified S3 whole-file read consumes its original publication receipt under a local Worker lease. */
@@ -226,10 +257,12 @@ public final class ExactSourceReadContract {
         requireOrdinaryReaderSupported(split);
     }
 
+    /** Whether the selected descriptor requires an original immutable file reader. */
     public static boolean requiresExactFileReader(DataSplit split) {
         return publicationRoot(split).isPresent() || split.hasExactSourceRevision()
                 || split.getSplitId().startsWith(ID_PREFIX)
-                || PaimonMergeExactSourceFileContract.hasMemberRevisions(split);
+                || PaimonMergeExactSourceFileContract.hasMemberRevisions(split)
+                || PaimonMowExactSourceFileContract.hasSidecarRevision(split);
     }
 
     /** Exact selected partition metadata remains distinct from an ordinary unqualified Lance scan. */
@@ -257,7 +290,7 @@ public final class ExactSourceReadContract {
             var source = publicationScope(split).orElseThrow(() ->
                     new IllegalArgumentException("Retained exact file requires its original retained table root"));
             if (locatorKind(source.format().name()) != ExactSourceLocatorKind.OBJECT_REVISION
-                    || isPaimonMerge(split) || require(split).provider() != StorageType.S3) {
+                    || isPaimonLogicalRead(split) || require(split).provider() != StorageType.S3) {
                 throw new IllegalArgumentException("Retained exact file must use its qualified original S3 reader");
             }
         }
@@ -394,7 +427,8 @@ public final class ExactSourceReadContract {
         if ("paimon".equals(split.getConnectorId())) {
             // Preserve the already committed Iceberg v1 identity. Paimon's new private
             // cohort also commits its exact physical schema/row/partition declaration.
-            field(digest, isPaimonMerge(split) ? "paimon-primary-key-mor-v1" : "paimon-append-whole-file-v1");
+            field(digest, isPaimonMerge(split) ? "paimon-primary-key-mor-v1"
+                    : isPaimonMow(split) ? "paimon-primary-key-mow-v1" : "paimon-append-whole-file-v1");
             field(digest, split.getFileDetail().toByteArray());
         }
         if ("paimon".equals(split.getConnectorId()) || split.hasIcebergExactTableRoot()) {

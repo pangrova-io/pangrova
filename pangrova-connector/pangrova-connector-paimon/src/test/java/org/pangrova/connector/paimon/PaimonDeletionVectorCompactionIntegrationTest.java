@@ -119,6 +119,90 @@ class PaimonDeletionVectorCompactionIntegrationTest {
         }
     }
 
+    @Test
+    void fixedMowRetainsTheOfficialVisibleDataAndIndependentIndexManifestAcrossHistory() throws Exception {
+        var options = new Options();
+        options.setString("warehouse", directory.resolve("mow-warehouse").toUri().toString());
+        try (var catalog = CatalogFactory.createCatalog(CatalogContext.create(options))) {
+            catalog.createDatabase("db", false);
+            catalog.createTable(TABLE, Schema.newBuilder().column("id", DataTypes.INT())
+                    .column("value", DataTypes.STRING()).primaryKey("id").option("bucket", "1")
+                    .option("file.format", "parquet").option("deletion-vectors.enabled", "true")
+                    .option("deletion-vectors.merge-on-read", "false").option("changelog-producer", "none")
+                    .option("lookup-wait", "true").option("compaction.min.file-num", "2")
+                    .option("target-file-size", "16 kb").build(), false);
+            Map<Integer, String> initial = new HashMap<>();
+            for (int index = 0; index < 1000; index++) {
+                String value = "base-" + index + "-" + UUID.nameUUIDFromBytes((index + "mow")
+                        .getBytes(StandardCharsets.UTF_8));
+                initial.put(index + 1, value);
+            }
+            write(reload(catalog), initial.entrySet().stream().sorted(Map.Entry.comparingByKey())
+                    .map(entry -> GenericRow.of(entry.getKey(), BinaryString.fromString(entry.getValue())))
+                    .toArray(GenericRow[]::new));
+            var original = reload(catalog).latestSnapshot().orElseThrow();
+            verifyMowClosure(catalog, original, initial, false);
+            write(reload(catalog), row(RowKind.UPDATE_AFTER, 1, "aa"));
+            write(reload(catalog), row(RowKind.DELETE, 2, initial.get(2)), row(RowKind.UPDATE_AFTER, 3, "c"));
+            var selected = reload(catalog).latestSnapshot().orElseThrow();
+            var updated = new HashMap<>(initial);
+            updated.put(1, "aa");
+            updated.remove(2);
+            updated.put(3, "c");
+            assertThat(selected.indexManifest()).isNotNull();
+            verifyMowClosure(catalog, selected, updated, true);
+            verifyMowClosure(catalog, original, initial, false);
+        }
+    }
+
+    private static void verifyMowClosure(Catalog catalog, Snapshot snapshot, Map<Integer, String> expected,
+            boolean expectsVector) throws Exception {
+        var table = reload(catalog);
+        assertThat(PaimonRetainedMowScan.supports(table)).isTrue();
+        var selected = PaimonManifestClosure.inspectFixedMowSelection(table, snapshot, table.fileIO(),
+                PaimonManifestClosure.Budget.maximum(), () -> {});
+        var view = table.copy(Map.of("scan.snapshot-id", Long.toString(snapshot.id())));
+        var builder = view.newReadBuilder();
+        var planned = builder.newScan().plan();
+        var visible = new java.util.HashSet<String>();
+        Map<String, DeletionFile> vectors = new HashMap<>();
+        for (var split : planned.splits()) {
+            var raw = (DataSplit) split;
+            assertThat(raw.rawConvertible()).isTrue();
+            for (int i = 0; i < raw.dataFiles().size(); i++) {
+                var file = raw.dataFiles().get(i);
+                assertThat(file.level()).isPositive();
+                String path = PaimonDataFileExtractor.buildFilePath(raw, file);
+                assertThat(visible.add(path)).isTrue();
+                var deletion = raw.deletionFiles().isPresent() ? raw.deletionFiles().orElseThrow().get(i) : null;
+                if (deletion != null) vectors.put(path, deletion);
+            }
+        }
+        assertThat(visible).containsExactlyInAnyOrderElementsOf(selected.sdkFiles().entrySet().stream()
+                .filter(entry -> entry.getValue().level() > 0).map(Map.Entry::getKey).toList());
+        assertThat(vectors.keySet()).containsExactlyInAnyOrderElementsOf(selected.vectors().keySet());
+        assertThat(vectors.isEmpty()).isEqualTo(!expectsVector);
+        for (var entry : vectors.entrySet()) {
+            var official = entry.getValue();
+            var found = selected.vectors().get(entry.getKey());
+            assertThat(found.path()).isEqualTo(official.path());
+            assertThat(found.offset()).isEqualTo(official.offset());
+            assertThat(found.length()).isEqualTo(official.length());
+            assertThat(found.cardinality()).isEqualTo(official.cardinality());
+            assertThat(selected.physical().objects()).anyMatch(object ->
+                    object.uri().equals(official.path()) && object.expectedBytes() >= official.offset()
+                            + official.length());
+        }
+        var rows = new HashMap<Integer, String>();
+        try (var reader = builder.newRead().createReader(planned).toCloseableIterator()) {
+            while (reader.hasNext()) {
+                var row = reader.next();
+                assertThat(rows.put(row.getInt(0), row.getString(1).toString())).isNull();
+            }
+        }
+        assertThat(rows).isEqualTo(expected);
+    }
+
     private record SdkFile(DataFileMeta file, DeletionFile deletion) {}
 
     private static void verifyRead(Catalog catalog, Snapshot snapshot, Map<Integer, String> expected,
