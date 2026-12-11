@@ -52,10 +52,18 @@ final class LanceBlobStageDispatcher {
 
     record Prepared(LanceBlobStageAuthority.StageGrant grant, LanceBlobStageEvidence evidence) {}
 
+    record ObserverTarget(URI endpoint, org.pangrova.protocol.v2.WorkerExecutionIdentity identity) {
+        ObserverTarget {
+            java.util.Objects.requireNonNull(endpoint);
+            org.pangrova.protocol.execution.identity.WorkerExecutionIdentity.from(identity);
+        }
+    }
+
     /** Continue one durable private write from its original elected task cohort, not a fresh producer. */
     Optional<LanceBlobCandidateObserveResult> complete(SourcePublicationReservation reservation,
             LanceBlobStageEvidence.Expected expected, Execution execution, Supplier<URI> worker,
-            Function<URI, URI> observer, Runnable requireCurrent) {
+            Function<URI, ObserverTarget> observer,
+            Runnable requireCurrent) {
         requireCurrent.run();
         var existing = authority.reopenBlobCandidate(reservation);
         if (existing.isPresent()) {
@@ -65,7 +73,8 @@ final class LanceBlobStageDispatcher {
             return existing.map(LanceBlobStageAuthority.ObservedCandidate::observation);
         }
         if (prepare(reservation, expected, execution, worker, requireCurrent).isEmpty()
-                || transferMembers(reservation, execution, observer, requireCurrent).isEmpty()
+                || transferMembers(reservation, execution, producer -> observer.apply(producer).endpoint(),
+                        requireCurrent).isEmpty()
                 || retire(reservation, execution, requireCurrent).isEmpty()) {
             return Optional.empty();
         }
@@ -75,7 +84,8 @@ final class LanceBlobStageDispatcher {
     /** Prepare source publication only after the original independent Native observation is durable. */
     Optional<org.pangrova.connector.api.metadata.PreparedSourcePublication> completePublication(
             SourcePublicationReservation reservation, LanceBlobStageEvidence.Expected expected,
-            Execution execution, Supplier<URI> worker, Function<URI, URI> observer, Runnable requireCurrent) {
+            Execution execution, Supplier<URI> worker, Function<URI, ObserverTarget> observer,
+            Runnable requireCurrent) {
         if (complete(reservation, expected, execution, worker, observer, requireCurrent).isEmpty()) {
             return Optional.empty();
         }
@@ -295,13 +305,18 @@ final class LanceBlobStageDispatcher {
 
     /** Read the actual durable candidate independently of the original retired SDK Worker. */
     Optional<LanceBlobCandidateObserveResult> observeCandidate(SourcePublicationReservation reservation,
-            Execution execution, Function<URI, URI> selectWorker, Runnable requireCurrent) {
+            Execution execution, Function<URI, ObserverTarget> selectWorker, Runnable requireCurrent) {
         requireCurrent.run();
         if (!execution.security().getTenantId().equals(reservation.base().key().tenant())) {
             throw new IllegalArgumentException("Blob candidate differs from its original publication tenant");
         }
         var durable = authority.reopenBlobCandidate(reservation);
         if (durable.isPresent()) return durable.map(LanceBlobStageAuthority.ObservedCandidate::observation);
+        if (authority.reopenBlobCandidateObserver(reservation).isPresent()) {
+            // The original call may still be active or returned only an unconfirmed response.
+            // Its durable one-shot issuance is not another dispatch grant.
+            return Optional.empty();
+        }
         var issued = authority.reopenBlobStage(reservation).orElseThrow();
         var proof = authority.reopenBlobRetirement(reservation);
         if (proof.isEmpty()) return Optional.empty();
@@ -318,21 +333,31 @@ final class LanceBlobStageDispatcher {
                 .map(org.pangrova.protocol.v2.OriginalArrowInputAllocation::getRetainedMedia);
         var selection = LanceBlobCandidateCodec.selection(candidate, issued.expected(), proof.orElseThrow(),
                 parent, media);
-        var request = LanceBlobCandidateObserveRequest.newBuilder().setStage(request(reservation, issued, execution))
-                .setSelection(selection.wireSelection()).build();
-        LanceBlobCandidateCodec.requireRequest(request);
+        var candidateRequest = LanceBlobCandidateObserveRequest.newBuilder()
+                .setStage(request(reservation, issued, execution)).setSelection(selection.wireSelection()).build();
+        LanceBlobCandidateCodec.requireRequest(candidateRequest);
         requireCurrent.run();
         try {
-            URI observer = observer(issued, selectWorker);
-            var response = client.call(observer, RuntimeCommand.newBuilder()
+            URI producer = URI.create(issued.invocation().workerEndpoint());
+            var target = selectWorker.apply(producer);
+            if (target == null || target.endpoint().equals(producer)) {
+                throw new NativeDatasetWorkerUnavailableException();
+            }
+            var call = LanceBlobCandidateCodec.observerCall(candidateRequest, target.identity());
+            var grant = authority.issueBlobCandidateObserver(reservation, call, target.endpoint().toString());
+            if (!grant.firstDispatch()) return Optional.empty();
+            var request = call.issue(grant.invocation());
+            LanceBlobCandidateCodec.requireRequest(request);
+            requireCurrent.run();
+            var response = client.call(target.endpoint(), RuntimeCommand.newBuilder()
                     .setProtocol(CanonicalProtocolIdentity.current())
                     .setCommandType(RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_CANDIDATE_OBSERVE)
                     .setPayload(Any.pack(request)).build(), execution.deadline());
             LanceBlobCandidateCodec.requireResult(request,
                     response.getPayload().unpack(LanceBlobCandidateObserveResult.class));
             requireCurrent.run();
-            var retained = authority.observeBlobCandidate(reservation, issued.invocation(), observer.toString(),
-                    selection, response.getPayload().getValue().toByteArray());
+            var retained = authority.observeBlobCandidate(reservation, grant.invocation(),
+                    call, response.getPayload().getValue().toByteArray());
             return Optional.of(retained.observation());
         } catch (NativeDatasetControlRpcException | NativeDatasetWorkerUnavailableException deferred) {
             return Optional.empty();

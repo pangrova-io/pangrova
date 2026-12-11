@@ -32,7 +32,8 @@ final class JdbcLanceBlobStages {
     private JdbcLanceBlobStages() {}
 
     private record Stage(StageGrant issued, byte[] inventory, byte[] retirement,
-            byte[] observation, byte[] selectionSha256, String observerEndpoint) {}
+            byte[] observation, byte[] selectionSha256, String observerEndpoint,
+            Optional<SourcePrepareInvocation> observer) {}
 
     private record CandidateSelection(LanceBlobStageEvidence.Candidate candidate,
             OriginalSelection selection) {}
@@ -87,8 +88,12 @@ final class JdbcLanceBlobStages {
 
     private static Optional<Stage> read(Connection c, SourcePublicationReservation reservation) throws SQLException {
         try (var query = c.prepareStatement("""
-                SELECT s.*,i.execution_id,i.worker_endpoint,i.request_sha256,i.page_index,i.after_path
+                SELECT s.*,i.execution_id,i.worker_endpoint,i.request_sha256,i.page_index,i.after_path,
+                    o.invocation_id AS observer_id,o.execution_id AS observer_execution,
+                    o.worker_endpoint AS observer_worker,o.request_sha256 AS observer_sha,
+                    o.page_index AS observer_page,o.after_path AS observer_after
                 FROM managed_lance_blob_stages s JOIN managed_source_prepare_invocations i USING(invocation_id)
+                LEFT JOIN managed_source_prepare_invocations o ON o.invocation_id=s.candidate_observer_invocation_id
                 WHERE s.fingerprint=? FOR UPDATE OF s
                 """)) {
             query.setString(1, reservation.fingerprint());
@@ -99,10 +104,16 @@ final class JdbcLanceBlobStages {
                         row.getString("after_path"), row.getString("worker_endpoint"), row.getBytes("request_sha256"));
                 var expected = new Expected(row.getObject("transaction_uuid", UUID.class),
                         row.getLong("timestamp_nanos"), row.getLong("stage_bytes"), row.getLong("metadata_bytes"));
+                String observerId = row.getString("observer_id");
+                Optional<SourcePrepareInvocation> observer = observerId == null ? Optional.empty()
+                        : Optional.of(new SourcePrepareInvocation(row.getString("observer_execution"),
+                                reservation.fingerprint(), observerId, row.getInt("observer_page"),
+                                row.getString("observer_after"), row.getString("observer_worker"),
+                                row.getBytes("observer_sha")));
                 return Optional.of(new Stage(new StageGrant(invocation, expected, false),
                         row.getBytes("inventory_bytes"), row.getBytes("retirement_bytes"),
                         row.getBytes("candidate_observation_bytes"), row.getBytes("candidate_selection_sha256"),
-                        row.getString("candidate_observer_endpoint")));
+                        row.getString("candidate_observer_endpoint"), observer));
             }
         }
     }
@@ -187,32 +198,88 @@ final class JdbcLanceBlobStages {
     }
 
     /** The original private candidate is immutable; no accepted-source rows are constructed. */
+    static Optional<org.pangrova.protocol.catalog.LanceBlobStageAuthority.ObserverGrant> observer(
+            Connection c, SourcePublicationReservation reservation) throws SQLException {
+        return read(c, reservation).flatMap(Stage::observer).map(value ->
+                new org.pangrova.protocol.catalog.LanceBlobStageAuthority.ObserverGrant(value, false));
+    }
+
+    static org.pangrova.protocol.catalog.LanceBlobStageAuthority.ObserverGrant issueObserver(
+            Connection c, SourcePublicationReservation reservation, ExecutionAnchor current,
+            LanceBlobCandidateCodec.OriginalObserverCall call, String endpoint) throws SQLException {
+        var stage = read(c, reservation).orElseThrow();
+        var selected = candidateSelection(c, reservation, stage);
+        if (!call.matches(reservation, stage.issued(), selected.selection())
+                || stage.issued().invocation().workerEndpoint().equals(endpoint)) {
+            throw new IllegalArgumentException("Original Blob observer differs from its durable retired candidate");
+        }
+        if (stage.observer().isPresent()) {
+            // Even an identical pending call is not permission for another dispatch.
+            return new org.pangrova.protocol.catalog.LanceBlobStageAuthority.ObserverGrant(
+                    stage.observer().orElseThrow(), false);
+        }
+        if (stage.observation() != null) {
+            throw new IllegalStateException("Historical observed Blob cannot issue another observer");
+        }
+        var observer = JdbcSourcePreparationInvocations.issue(c, reservation, current, 0, "", endpoint, call.sha256());
+        try (var update = c.prepareStatement("""
+                UPDATE managed_lance_blob_stages SET candidate_observer_invocation_id=?
+                WHERE fingerprint=? AND candidate_observer_invocation_id IS NULL
+                    AND candidate_observation_bytes IS NULL
+                """)) {
+            update.setString(1, observer.invocationId());
+            update.setString(2, reservation.fingerprint());
+            if (update.executeUpdate() != 1) throw new IllegalStateException("Original Blob observer lost its owner");
+        }
+        return new org.pangrova.protocol.catalog.LanceBlobStageAuthority.ObserverGrant(observer, true);
+    }
+
+    /** Only independently witnessed original producer and candidate reader permit an exact hold release. */
+    static boolean originalReadersJoined(Connection c, SourcePublicationReservation reservation) throws SQLException {
+        var loaded = read(c, reservation);
+        if (loaded.isEmpty()) return false;
+        var stage = loaded.orElseThrow();
+        if (stage.retirement() == null || stage.observation() == null || stage.observer().isEmpty()) {
+            // A historical, absent or unknown observer is not evidence of no read.
+            return false;
+        }
+        retirement(c, reservation).orElseThrow();
+        JdbcSourcePreparationInvocations.requireJoinedResponse(c, stage.observer().orElseThrow(),
+                Sha256Digests.sha256().digest(stage.observation()));
+        return true;
+    }
+
     static Optional<ObservedCandidate> candidate(Connection c, SourcePublicationReservation reservation)
             throws SQLException {
         var existing = read(c, reservation);
         if (existing.isEmpty() || existing.orElseThrow().observation() == null) return Optional.empty();
         var stage = existing.orElseThrow();
         var selection = candidateSelection(c, reservation, stage);
-        return Optional.of(reopenCandidate(stage, selection));
+        return Optional.of(reopenCandidate(c, stage, selection));
     }
 
     static ObservedCandidate observeCandidate(Connection c, SourcePublicationReservation reservation,
-            SourcePrepareInvocation invocation, String endpoint, OriginalSelection selection,
+            SourcePrepareInvocation invocation, LanceBlobCandidateCodec.OriginalObserverCall call,
             byte[] originalResponse) throws SQLException {
         var stage = read(c, reservation).orElseThrow();
-        requireInvocation(stage.issued().invocation(), invocation);
+        var observer = stage.observer().orElseThrow(() ->
+                new IllegalStateException("Blob candidate requires its independently issued observer"));
+        requireInvocation(observer, invocation);
         var retained = candidateSelection(c, reservation, stage);
-        if (!retained.selection().equals(selection)) {
+        if (!call.matches(reservation, stage.issued(), retained.selection())) {
             throw new IllegalArgumentException("Blob candidate differs from original durable retired selection");
         }
-        var receipt = LanceBlobCandidateCodec.observeOriginal(retained.candidate(), endpoint,
+        var receipt = LanceBlobCandidateCodec.observeOriginal(retained.candidate(), observer.workerEndpoint(),
                 retained.selection(), originalResponse);
+        LanceBlobCandidateCodec.requireResult(call.issue(observer), receipt.observation());
         if (stage.observation() != null) {
             if (!Arrays.equals(stage.observation(), originalResponse)) {
                 throw new IllegalArgumentException("Blob candidate differs from original joined observation");
             }
-            return reopenCandidate(stage, retained);
+            return reopenCandidate(c, stage, retained);
         }
+        JdbcSourcePreparationInvocations.acknowledge(c, reservation, observer,
+                Sha256Digests.sha256().digest(originalResponse));
         try (var update = c.prepareStatement("""
                 UPDATE managed_lance_blob_stages SET candidate_observation_bytes=?,
                     candidate_selection_sha256=?,candidate_observer_endpoint=? WHERE fingerprint=?
@@ -220,7 +287,7 @@ final class JdbcLanceBlobStages {
                 """)) {
             update.setBytes(1, originalResponse);
             update.setBytes(2, receipt.selectionSha256());
-            update.setString(3, endpoint);
+            update.setString(3, observer.workerEndpoint());
             update.setString(4, reservation.fingerprint());
             if (update.executeUpdate() != 1) {
                 throw new IllegalStateException("Original Blob candidate observation lost its durable owner");
@@ -246,9 +313,17 @@ final class JdbcLanceBlobStages {
                 LanceBlobCandidateCodec.selection(candidate, stage.issued().expected(), proof, parent, media));
     }
 
-    private static ObservedCandidate reopenCandidate(Stage stage, CandidateSelection retained) {
+    private static ObservedCandidate reopenCandidate(Connection c, Stage stage, CandidateSelection retained)
+            throws SQLException {
         var original = LanceBlobCandidateCodec.observeOriginal(retained.candidate(), stage.observerEndpoint(),
                 retained.selection(), stage.observation());
+        if (stage.observer().isPresent()) {
+            var observer = stage.observer().orElseThrow();
+            LanceBlobCandidateCodec.requireStoredObserver(observer, original.observation());
+            JdbcSourcePreparationInvocations.requireJoinedResponse(c, observer, original.observationSha256());
+        } else if (original.observation().hasOriginalObserver()) {
+            throw new IllegalStateException("Original independent Blob response has no retained issuance");
+        }
         if (!MessageDigest.isEqual(stage.selectionSha256(), original.selectionSha256())) {
             throw new IllegalStateException("Stored Blob observation selection digest differs");
         }

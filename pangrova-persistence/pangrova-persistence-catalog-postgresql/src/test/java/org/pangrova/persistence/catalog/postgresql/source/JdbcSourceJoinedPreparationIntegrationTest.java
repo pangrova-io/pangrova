@@ -230,7 +230,7 @@ class JdbcSourceJoinedPreparationIntegrationTest {
                 .setState(org.pangrova.protocol.v2.LanceBlobStageControlResult.State.RETIRED).build().toByteArray();
         assertThat(authority.retireBlobStage(reservation, issued.invocation(), retirement)).isEqualTo(retirement);
         assertThat(authority.reopenBlobRetirement(reservation).orElseThrow()).isEqualTo(retirement);
-        var observed = observeRetiredCandidate(reservation, authority, evidence, issued, receipts, retirement);
+        var observed = observeRetiredCandidate(fixture, evidence, issued, receipts, retirement);
         if (publish) {
             assertOriginalBlobPublication(fixture, receipts, observed);
             return fixture;
@@ -449,29 +449,65 @@ class JdbcSourceJoinedPreparationIntegrationTest {
     }
 
     private static LanceBlobStageAuthority.ObservedCandidate observeRetiredCandidate(
-            SourcePublicationReservation reservation, JdbcManagedSourceCatalog authority, LanceBlobStageEvidence evidence,
-            LanceBlobStageAuthority.StageGrant grant, LanceBlobStageEvidence.StageReceipts receipts, byte[] retirement) {
+            Fixture fixture, LanceBlobStageEvidence evidence, LanceBlobStageAuthority.StageGrant grant,
+            LanceBlobStageEvidence.StageReceipts receipts, byte[] retirement) throws Exception {
+        var reservation = fixture.reservation();
+        var authority = fixture.authority();
         assertThat(authority.reopenBlobCandidate(reservation)).isEmpty();
         var candidate = evidence.candidate(receipts);
         var selection = LanceBlobCandidateCodec.selection(candidate, grant.expected(), retirement);
         var inventory = candidate.inventory();
+        var stage = org.pangrova.protocol.v2.LanceBlobStageControlRequest.newBuilder().setCatalog(fixture.catalog())
+                .setSecurity(SecurityContext.newBuilder().setTenantId(TENANT).setPrincipal(PRINCIPAL))
+                .setExecutionId(reservation.executionId())
+                .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId(fixture.owner().ownerId())
+                        .setOwnerIncarnation(fixture.owner().ownerIncarnation())
+                        .setFencingToken(fixture.owner().fencingToken()))
+                .setControlEpoch(1).setDeadlineEpochMs(System.currentTimeMillis() + 60000)
+                .setInvocationId(grant.invocation().invocationId())
+                .setRequestSha256(ByteString.copyFrom(grant.invocation().requestSha256()))
+                .setPublicationIntentSha256(ByteString.copyFrom(HexFormat.of().parseHex(reservation.fingerprint())))
+                .setDatasetUri(reservation.base().datasetUri()).setExactRevisionScopeSha256(
+                        ByteString.copyFrom(HexFormat.of().parseHex(reservation.exactRevisionScopeSha256())))
+                .build();
+        var request = org.pangrova.protocol.v2.LanceBlobCandidateObserveRequest.newBuilder().setStage(stage)
+                .setSelection(selection.wireSelection()).build();
+        var target = WorkerExecutionIdentity.newBuilder()
+                .setAdmissionDomainId("00000000-0000-0000-0000-000000000005")
+                .setIncarnationId("00000000-0000-0000-0000-000000000006").build();
+        var original = LanceBlobCandidateCodec.observerCall(request, target);
+        assertThat(authority.reopenBlobCandidateObserver(reservation)).isEmpty();
+        try (var connection = fixture.source().getConnection()) {
+            assertThat(JdbcLanceBlobStages.originalReadersJoined(connection, reservation)).isFalse();
+        }
+        var observer = authority.issueBlobCandidateObserver(reservation, original, "https://observer.invalid");
+        assertThat(observer.firstDispatch()).isTrue();
+        assertThat(observer.invocation().invocationId()).isNotEqualTo(grant.invocation().invocationId());
+        assertThat(authority.issueBlobCandidateObserver(reservation, original, "https://observer.invalid")
+                .firstDispatch()).isFalse();
+        try (var connection = fixture.source().getConnection()) {
+            assertThat(JdbcLanceBlobStages.originalReadersJoined(connection, reservation)).isFalse();
+        }
         var actual = LanceBlobCandidateObserveResult.newBuilder().setSdkJoined(true)
+                .setOriginalObserver(original.issue(observer.invocation()).getOriginalObserver())
                 .setSelectionSha256(ProtocolChecksums.sha256(selection.wireSelection().toByteArray()).getDigest())
                 .setInventorySha256(inventory.getInventorySha256())
                 .setPhysicalSchemaSha256(inventory.getPhysicalSchemaSha256())
                 .setSemanticSchemaSha256(inventory.getSemanticSchemaSha256())
                 .setRows(inventory.getRows()).addFieldRows(LanceBlobCandidateObserveResult.FieldRows.newBuilder()
                         .setFieldId(0).setRowsSha256(ByteString.copyFrom(SCHEMA_BYTES))).build();
-        var observed = authority.observeBlobCandidate(reservation, grant.invocation(), "https://observer.invalid",
-                selection, actual.toByteArray());
+        var observed = authority.observeBlobCandidate(reservation, observer.invocation(),
+                original, actual.toByteArray());
         assertThat(observed.candidate()).isEqualTo(candidate);
         assertThat(observed.observation()).isEqualTo(actual);
         assertThat(observed.observerEndpoint()).isEqualTo("https://observer.invalid");
         assertThat(authority.reopenBlobCandidate(reservation)).contains(observed);
-        // Reopening another qualified observer's identical read preserves the
-        // first exact durable result and original observer endpoint.
-        assertThat(authority.observeBlobCandidate(reservation, grant.invocation(), "https://second.invalid",
-                selection, actual.toByteArray())).isEqualTo(observed);
+        try (var connection = fixture.source().getConnection()) {
+            assertThat(JdbcLanceBlobStages.originalReadersJoined(connection, reservation)).isTrue();
+        }
+        // Exact original joined replay returns the immutable receipt without a new observer dispatch.
+        assertThat(authority.observeBlobCandidate(reservation, observer.invocation(),
+                original, actual.toByteArray())).isEqualTo(observed);
         return observed;
     }
 
@@ -568,7 +604,7 @@ class JdbcSourceJoinedPreparationIntegrationTest {
                 });
         var base = authority.load(KEY).orElseThrow();
         var reservation = authority.reserve(base, entry.fragments(), entry.commitContext());
-        return new Fixture(source, authority, reservation, catalog);
+        return new Fixture(source, authority, reservation, catalog, owner);
     }
 
     private static OriginalFixture originalFixture(DataSource source, ExecutionAnchor owner,
@@ -729,5 +765,5 @@ class JdbcSourceJoinedPreparationIntegrationTest {
     }
 
     private record Fixture(DataSource source, JdbcManagedSourceCatalog authority,
-            SourcePublicationReservation reservation, CatalogExecutionBinding catalog) { }
+            SourcePublicationReservation reservation, CatalogExecutionBinding catalog, ExecutionAnchor owner) { }
 }

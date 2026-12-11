@@ -5606,9 +5606,16 @@ file {
     field { name: "retained_media" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.OriginalArrowRetainedMediaInput" json_name: "retainedMedia" }
   }
   message_type {
+    name: "LanceBlobObserverInvocation"
+    field { name: "invocation_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "invocationId" }
+    field { name: "request_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "requestSha256" }
+    field { name: "target_worker" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.WorkerExecutionIdentity" json_name: "targetWorker" }
+  }
+  message_type {
     name: "LanceBlobCandidateObserveRequest"
     field { name: "stage" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobStageControlRequest" json_name: "stage" }
     field { name: "selection" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobCandidateSelection" json_name: "selection" }
+    field { name: "original_observer" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobObserverInvocation" json_name: "originalObserver" }
   }
   message_type {
     name: "LanceBlobCandidateObserveResult"
@@ -5619,6 +5626,7 @@ file {
     field { name: "rows" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "rows" }
     field { name: "sdk_joined" number: 7 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "sdkJoined" }
     field { name: "field_rows" number: 8 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobCandidateObserveResult.FieldRows" json_name: "fieldRows" }
+    field { name: "original_observer" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobObserverInvocation" json_name: "originalObserver" }
     nested_type {
       name: "FieldRows"
       field { name: "field_id" number: 1 label: LABEL_OPTIONAL type: TYPE_INT32 oneof_index: 0 json_name: "fieldId" proto3_optional: true }

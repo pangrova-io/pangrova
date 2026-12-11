@@ -54,13 +54,14 @@ final class JdbcLanceOriginalInputs {
 
     /** The original abort barrier is already durable in this transaction. The selected media
      * source read completed before V156 allocation; absence of a V269 stage proves no later
-     * private media producer (or candidate observer) was dispatched. An issued stage retains
-     * the hold, even if its local producer retirement has been recorded. */
+     * private media producer (or candidate observer) was dispatched. An issued stage must
+     * independently prove both the original producer retirement and the exact joined candidate reader. */
     static void releaseAfterUnissuedAbort(Connection c, WriteCommitEntry intent,
             SourcePublicationReservation reservation) throws SQLException {
         if (reservation.base().version() == 0) return;
         var retained = LanceOriginalInputCohort.retainedMedia(intent.writeOutputBinding());
-        if (retained.isPresent() && JdbcLanceBlobStages.reopen(c, reservation).isEmpty()) {
+        if (retained.isPresent() && (JdbcLanceBlobStages.reopen(c, reservation).isEmpty()
+                || JdbcLanceBlobStages.originalReadersJoined(c, reservation))) {
             var media = retained.orElseThrow();
             requireSource(intent, reservation, media);
             JdbcRetainedSourceSnapshotAuthority.apply(c, new SourceSnapshot(reservation.base(),
@@ -78,6 +79,10 @@ final class JdbcLanceOriginalInputs {
         if (retained.isPresent()) {
             var media = retained.orElseThrow();
             requireSource(intent, reservation, media);
+            if (operation == RetainedSourceSnapshotOperation.RELEASE
+                    && !JdbcLanceBlobStages.originalReadersJoined(c, reservation)) {
+                return; // Historical or unconfirmed independent reader remains held.
+            }
             JdbcRetainedSourceSnapshotAuthority.apply(c, new SourceSnapshot(reservation.base(),
                     reservation.baseSnapshot().orElseThrow()), media.owner(), operation);
         }

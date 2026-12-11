@@ -357,6 +357,19 @@ async fn run_candidate(
     use crate::canonical::pangrova::protocol::v2::lance_blob_stage_inventory::member::Role;
     const MIB: u64 = 1024 * 1024;
     const MAX_CANDIDATE_READ: u64 = 768 * MIB;
+    let observer = request.original_observer.as_ref().ok_or("Missing original independent Blob observer")?;
+    let worker = observer.target_worker.as_ref().ok_or("Missing original registered observer process")?;
+    let mut unissued = request.clone();
+    let unissued_observer = unissued.original_observer.as_mut().unwrap();
+    unissued_observer.invocation_id.clear();
+    unissued_observer.request_sha256.clear();
+    if observer.invocation_id.len() != 32
+        || !observer.invocation_id.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        || observer.request_sha256.len() != 32
+        || observer.request_sha256.as_slice() != Sha256::digest(unissued.encode_to_vec()).as_slice()
+        || worker.admission_domain_id.is_empty() || worker.incarnation_id.is_empty() {
+        return Err("Independent Blob observer differs from its original canonical invocation".into());
+    }
     let stage = request.stage.as_ref().ok_or("Missing original Blob invocation")?;
     let selection = request.selection.as_ref().ok_or("Missing original Blob candidate selection")?;
     let inventory = selection.inventory.as_ref().ok_or("Missing original SDK sealed inventory")?;
@@ -498,6 +511,7 @@ async fn run_candidate(
             field_rows: observation.field_rows().map_err(|error| error.to_string())?.into_iter()
                 .map(|(id, rows)| FieldRows { field_id: Some(id), rows_sha256: rows.to_vec() }).collect(),
             rows: observation.manifest.next_row_id, sdk_joined: true,
+            original_observer: request.original_observer.clone(),
         })
     }.await;
     task.close().await.map_err(|error| error.to_string())?;

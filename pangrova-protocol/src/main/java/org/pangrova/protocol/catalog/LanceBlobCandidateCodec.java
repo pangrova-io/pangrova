@@ -27,8 +27,125 @@ public final class LanceBlobCandidateCodec {
 
     private LanceBlobCandidateCodec() {}
 
-    /** Validate one original qualified candidate and exact member receipts. */
+    /** Validate an issued original observer; legacy observations remain readable as historical evidence. */
     public static void requireRequest(LanceBlobCandidateObserveRequest request) {
+        requireBaseRequest(request);
+        if (request.hasOriginalObserver()) {
+            var observer = request.getOriginalObserver();
+            var original = new OriginalObserverCall(request.toBuilder().setOriginalObserver(
+                    observer.toBuilder().clearInvocationId().clearRequestSha256()).build());
+            if (!observer.getInvocationId().matches("[0-9a-f]{32}")
+                    || observer.getRequestSha256().size() != 32
+                    || !java.security.MessageDigest.isEqual(original.sha256(),
+                            observer.getRequestSha256().toByteArray())) {
+                throw new IllegalArgumentException("Blob observation differs from its exact original issuance");
+            }
+        }
+    }
+
+    /** Original immutable observer request before the existing journal issues its one invocation ID. */
+    public static final class OriginalObserverCall {
+        private final byte[] canonical;
+
+        private OriginalObserverCall(LanceBlobCandidateObserveRequest request) {
+            requireBaseRequest(request);
+            if (!request.getUnknownFields().asMap().isEmpty() || !request.hasOriginalObserver()
+                    || !request.getOriginalObserver().hasTargetWorker()
+                    || !request.getOriginalObserver().getInvocationId().isEmpty()
+                    || !request.getOriginalObserver().getRequestSha256().isEmpty()
+                    || !request.getOriginalObserver().getUnknownFields().asMap().isEmpty()) {
+                throw new IllegalArgumentException("Blob observer requires its actual original Worker target");
+            }
+            org.pangrova.protocol.execution.identity.WorkerExecutionIdentity.from(
+                    request.getOriginalObserver().getTargetWorker());
+            canonical = request.toByteArray();
+        }
+
+        private LanceBlobCandidateObserveRequest request() {
+            try {
+                return LanceBlobCandidateObserveRequest.parseFrom(canonical);
+            } catch (InvalidProtocolBufferException malformed) {
+                throw new IllegalStateException("Stored original Blob observer request is malformed", malformed);
+            }
+        }
+
+        public byte[] sha256() {
+            return org.pangrova.common.crypto.Sha256Digests.sha256().digest(canonical);
+        }
+
+        /** Match the original durable candidate, producer and exact source selection. */
+        public boolean matches(org.pangrova.connector.api.metadata.SourcePublicationReservation reservation,
+                LanceBlobStageAuthority.StageGrant producer, OriginalSelection selection) {
+            var request = request();
+            var stage = request.getStage();
+            var original = producer.invocation();
+            return original.executionId().equals(stage.getExecutionId())
+                    && reservation.executionId().equals(stage.getExecutionId())
+                    && original.invocationId().equals(stage.getInvocationId())
+                    && java.security.MessageDigest.isEqual(original.requestSha256(),
+                            stage.getRequestSha256().toByteArray())
+                    && java.security.MessageDigest.isEqual(HexFormat.of().parseHex(reservation.fingerprint()),
+                            stage.getPublicationIntentSha256().toByteArray())
+                    && reservation.base().datasetUri().equals(stage.getDatasetUri())
+                    && java.security.MessageDigest.isEqual(
+                            HexFormat.of().parseHex(reservation.exactRevisionScopeSha256()),
+                            stage.getExactRevisionScopeSha256().toByteArray())
+                    && selection.wireSelection().equals(request.getSelection());
+        }
+
+        /** Confirm the original execution owner, principal and catalog deployment. */
+        public boolean ownedBy(String owner, String incarnation, long token, String tenant, String principal,
+                org.pangrova.connector.api.metadata.SourceCatalogDeployment deployment) {
+            var request = request();
+            var stage = request.getStage();
+            return stage.getExecutionOwner().getOwnerId().equals(owner)
+                    && stage.getExecutionOwner().getOwnerIncarnation().equals(incarnation)
+                    && stage.getExecutionOwner().getFencingToken() == token
+                    && stage.getSecurity().getTenantId().equals(tenant)
+                    && stage.getSecurity().getPrincipal().equals(principal)
+                    && stage.getCatalog().getCatalogName().equals(deployment.catalog())
+                    && stage.getCatalog().getCatalogIncarnationId().equals(deployment.incarnation())
+                    && stage.getCatalog().getCatalogRevision() == deployment.revision();
+        }
+
+        /** Bind the journal-issued identifier to the immutable original request. */
+        public LanceBlobCandidateObserveRequest issue(
+                org.pangrova.connector.api.metadata.SourcePrepareInvocation invocation) {
+            var request = request();
+            if (!invocation.executionId().equals(request.getStage().getExecutionId())
+                    || !java.security.MessageDigest.isEqual(HexFormat.of().parseHex(invocation.fingerprint()),
+                            request.getStage().getPublicationIntentSha256().toByteArray())
+                    || !java.security.MessageDigest.isEqual(invocation.requestSha256(), sha256())) {
+                throw new IllegalArgumentException("Blob observer differs from its original journal issuance");
+            }
+            return request.toBuilder().setOriginalObserver(request.getOriginalObserver().toBuilder()
+                    .setInvocationId(invocation.invocationId())
+                    .setRequestSha256(ByteString.copyFrom(invocation.requestSha256()))).build();
+        }
+    }
+
+    /** Designated independent Worker identity is captured from its actual existing registration. */
+    public static OriginalObserverCall observerCall(LanceBlobCandidateObserveRequest request,
+            org.pangrova.protocol.v2.WorkerExecutionIdentity target) {
+        return new OriginalObserverCall(request.toBuilder().setOriginalObserver(
+                org.pangrova.protocol.v2.LanceBlobObserverInvocation.newBuilder().setTargetWorker(target)).build());
+    }
+
+    /** Reopen an immutable independently joined observer result against its original journal identity. */
+    public static void requireStoredObserver(org.pangrova.connector.api.metadata.SourcePrepareInvocation invocation,
+            LanceBlobCandidateObserveResult result) {
+        if (!result.hasOriginalObserver() || !result.getOriginalObserver().hasTargetWorker()
+                || !invocation.invocationId().equals(result.getOriginalObserver().getInvocationId())
+                || !java.security.MessageDigest.isEqual(invocation.requestSha256(),
+                        result.getOriginalObserver().getRequestSha256().toByteArray())) {
+            throw new IllegalArgumentException("Blob observation differs from its original independent receipt");
+        }
+        org.pangrova.protocol.execution.identity.WorkerExecutionIdentity.from(
+                result.getOriginalObserver().getTargetWorker());
+    }
+
+    /** Validate one original qualified candidate and exact member receipts. */
+    private static void requireBaseRequest(LanceBlobCandidateObserveRequest request) {
         var stage = request.getStage();
         LanceBlobStageControlCodec.requireRequest(RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE,
                 stage);
@@ -230,6 +347,11 @@ public final class LanceBlobCandidateCodec {
     public static LanceBlobCandidateObserveResult requireResult(LanceBlobCandidateObserveRequest request,
             LanceBlobCandidateObserveResult result) {
         requireRequest(request);
+        if (request.hasOriginalObserver() != result.hasOriginalObserver()
+                || (request.hasOriginalObserver()
+                        && !request.getOriginalObserver().equals(result.getOriginalObserver()))) {
+            throw new IllegalArgumentException("Blob observation does not join its original observer invocation");
+        }
         return requireObservation(request.getSelection(), result);
     }
 

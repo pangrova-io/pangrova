@@ -19,7 +19,6 @@ import org.pangrova.protocol.catalog.LanceBlobStageAuthority;
 import org.pangrova.protocol.catalog.LanceBlobCandidateCodec;
 import org.pangrova.protocol.v2.LanceBlobCandidateObserveRequest;
 import org.pangrova.protocol.v2.LanceBlobCandidateObserveResult;
-import org.pangrova.protocol.catalog.LanceBlobCandidateCodec.OriginalSelection;
 import org.pangrova.protocol.catalog.LanceOriginalInputCohort.InputRequest;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
@@ -97,6 +96,7 @@ class LanceBlobStageDispatcherTest {
                             .addFieldRows(LanceBlobCandidateObserveResult.FieldRows.newBuilder()
                                     .setFieldId(0).setRowsSha256(bytes("93".repeat(32))))
                             .setRows(inventory().getRows())
+                            .setOriginalObserver(candidate.getOriginalObserver())
                             .setSdkJoined(true).build();
                     byte[] body = RuntimeCommandResponse.newBuilder().setSuccess(true)
                             .setPayload(Any.pack(observed)).build().toByteArray();
@@ -205,9 +205,10 @@ class LanceBlobStageDispatcherTest {
                 assertThat(producer).isEqualTo(endpoint);
                 return observerEndpoint;
             };
+            var observerTarget = candidateObserver(observer);
             assertThat(dispatcher.reconcileRetirement(reservation, execution, () -> {})).isEmpty();
             assertThat(calls).isEmpty();
-            var first = dispatcher.complete(reservation, GRANT, execution, () -> endpoint, observer, () -> {});
+            var first = dispatcher.complete(reservation, GRANT, execution, () -> endpoint, observerTarget, () -> {});
             assertThat(first).isEmpty();
             assertThat(authority.issues).isEqualTo(1);
             var second = dispatcher.prepare(reservation, GRANT, execution,
@@ -240,7 +241,7 @@ class LanceBlobStageDispatcherTest {
             assertThat(calls.stream().filter(type -> type
                     == RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_OBSERVE).count()).isEqualTo(1);
             assertThat(dispatcher.transferMembers(reservation, execution, observer, () -> {})).isPresent();
-            assertThat(dispatcher.observeCandidate(reservation, execution, observer, () -> {})).isEmpty();
+            assertThat(dispatcher.observeCandidate(reservation, execution, observerTarget, () -> {})).isEmpty();
             assertThat(candidateRequests).isEmpty();
             int beforeRetire = calls.size();
             var retired = dispatcher.retire(reservation, execution, () -> {}).orElseThrow();
@@ -278,13 +279,16 @@ class LanceBlobStageDispatcherTest {
                     .isEqualTo(ProtocolChecksums.sha256(retired.receipt()).getDigest());
             assertThat(authority.retirements).isEqualTo(1);
             // Candidate re-open may also wait for a second process without changing the retired proof.
-            assertThat(dispatcher.observeCandidate(reservation, execution, original -> original, () -> {})).isEmpty();
+            assertThat(dispatcher.observeCandidate(reservation, execution, candidateObserver(original -> original), () -> {})).isEmpty();
             assertThat(candidateRequests).isEmpty();
             assertThat(authority.retirement).isEqualTo(retired.receipt());
-            var observed = dispatcher.observeCandidate(reservation, execution, observer, () -> {}).orElseThrow();
+            var observed = dispatcher.observeCandidate(reservation, execution, observerTarget, () -> {}).orElseThrow();
             assertThat(observed.getRows()).isEqualTo(inventory().getRows());
             assertThat(observed.getSdkJoined()).isTrue();
             assertThat(candidateRequests).hasSize(1);
+            assertThat(authority.observer.firstDispatch()).isTrue();
+            assertThat(candidateRequests.get(0).getOriginalObserver().getInvocationId())
+                    .isEqualTo(authority.observer.invocation().invocationId());
             var selected = candidateRequests.get(0).getSelection();
             assertThat(selected.getManifest()).isEqualTo(recovered.candidate().manifest());
             assertThat(selected.getTransaction()).isEqualTo(recovered.candidate().transaction());
@@ -362,6 +366,14 @@ class LanceBlobStageDispatcherTest {
 
     private static ByteString bytes(String hex) { return ByteString.copyFrom(HexFormat.of().parseHex(hex)); }
 
+    private static Function<URI, LanceBlobStageDispatcher.ObserverTarget> candidateObserver(
+            Function<URI, URI> endpoint) {
+        var identity = org.pangrova.protocol.v2.WorkerExecutionIdentity.newBuilder()
+                .setAdmissionDomainId("00000000-0000-0000-0000-000000000005")
+                .setIncarnationId("00000000-0000-0000-0000-000000000006").build();
+        return producer -> new LanceBlobStageDispatcher.ObserverTarget(endpoint.apply(producer), identity);
+    }
+
     private static final class RecordingAuthority implements LanceBlobStageAuthority {
         private StageGrant original;
         private LanceBlobStageEvidence evidence;
@@ -370,6 +382,7 @@ class LanceBlobStageDispatcherTest {
         private byte[] retirement;
         private int retirements;
         private ObservedCandidate candidateObservation;
+        private ObserverGrant observer;
         private final java.util.Map<Integer, Progress> members = new java.util.concurrent.ConcurrentHashMap<>();
         private int memberStarts;
         private int memberAcks;
@@ -450,14 +463,31 @@ class LanceBlobStageDispatcherTest {
         @Override public Optional<byte[]> reopenBlobRetirement(SourcePublicationReservation reservation) {
             return Optional.ofNullable(retirement).map(byte[]::clone);
         }
-        @Override public ObservedCandidate observeBlobCandidate(SourcePublicationReservation reservation,
-                SourcePrepareInvocation invocation, String endpoint, OriginalSelection selection,
-                byte[] originalObservation) {
-            assertThat(invocation.invocationId()).isEqualTo(original.invocation().invocationId());
+        @Override public ObserverGrant issueBlobCandidateObserver(SourcePublicationReservation reservation,
+                LanceBlobCandidateCodec.OriginalObserverCall call, String endpoint) {
+            if (observer != null) return new ObserverGrant(observer.invocation(), false);
             var candidate = evidence.candidate(verifiedBlobStage(reservation));
-            assertThat(selection).isEqualTo(LanceBlobCandidateCodec.selection(candidate, GRANT, retirement));
-            candidateObservation = new ObservedCandidate(candidate, endpoint,
-                    LanceBlobCandidateCodec.requireOriginalResult(selection, originalObservation));
+            var selection = LanceBlobCandidateCodec.selection(candidate, GRANT, retirement);
+            assertThat(call.matches(reservation, original, selection)).isTrue();
+            observer = new ObserverGrant(new SourcePrepareInvocation(reservation.executionId(),
+                    reservation.fingerprint(), "bc".repeat(16), 0, "", endpoint, call.sha256()), true);
+            return observer;
+        }
+
+        @Override public Optional<ObserverGrant> reopenBlobCandidateObserver(SourcePublicationReservation reservation) {
+            return Optional.ofNullable(observer).map(value -> new ObserverGrant(value.invocation(), false));
+        }
+
+        @Override public ObservedCandidate observeBlobCandidate(SourcePublicationReservation reservation,
+                SourcePrepareInvocation invocation, LanceBlobCandidateCodec.OriginalObserverCall call,
+                byte[] originalObservation) {
+            assertThat(invocation.invocationId()).isEqualTo(observer.invocation().invocationId());
+            var candidate = evidence.candidate(verifiedBlobStage(reservation));
+            var selection = LanceBlobCandidateCodec.selection(candidate, GRANT, retirement);
+            assertThat(call.matches(reservation, original, selection)).isTrue();
+            var result = LanceBlobCandidateCodec.requireOriginalResult(selection, originalObservation);
+            LanceBlobCandidateCodec.requireResult(call.issue(invocation), result);
+            candidateObservation = new ObservedCandidate(candidate, invocation.workerEndpoint(), result);
             return candidateObservation;
         }
 

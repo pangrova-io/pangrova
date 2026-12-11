@@ -33,11 +33,13 @@ import java.util.Optional;
 @ThreadSafe
 final class NativeLanceStageControl implements AutoCloseable {
     private static final long MIB = 1024L * 1024;
+    private static final int MAX_RETAINED_OBSERVERS = 256;
     private final TaskManager tasks;
     private final WorkerCatalogRuntime catalogs;
     private final AllocationListener allocation;
     private Active active;
     private final LanceBlobRetirementCache retirements = new LanceBlobRetirementCache();
+    private final java.util.Map<String, Long> observerDeadlines = new java.util.HashMap<>();
 
     NativeLanceStageControl(TaskManager tasks, WorkerCatalogRuntime catalogs, AllocationListener allocation) {
         this.tasks = tasks;
@@ -201,6 +203,11 @@ final class NativeLanceStageControl implements AutoCloseable {
         LanceBlobCandidateCodec.requireRequest(request);
         var stage = request.getStage();
         requireCurrent(stage);
+        if (!request.hasOriginalObserver() || !request.getOriginalObserver().getTargetWorker()
+                .equals(tasks.workerExecutionIdentity().toProto())) {
+            throw new ControlAdmissionRejectedException();
+        }
+        claimOriginalObserver(request);
         if (allocation == null) throw new ControlAdmissionRejectedException();
         try (var lease = catalogs.leaseControl(stage.getCatalog(), stage.getSecurity(), Optional.empty())) {
             requireStageScope(stage, lease);
@@ -236,6 +243,19 @@ final class NativeLanceStageControl implements AutoCloseable {
             } finally {
                 if (granted > 0) allocation.unreserve(granted);
             }
+        }
+    }
+
+    /** The real registered process executes each durable one-shot observer at most once.
+     * An unresolved call is not a new local grant, even before its original deadline. */
+    private synchronized void claimOriginalObserver(LanceBlobCandidateObserveRequest request) {
+        long now = System.currentTimeMillis();
+        observerDeadlines.entrySet().removeIf(entry -> entry.getValue() <= now);
+        if (request.getStage().getDeadlineEpochMs() <= now
+                || observerDeadlines.size() >= MAX_RETAINED_OBSERVERS
+                || observerDeadlines.putIfAbsent(request.getOriginalObserver().getInvocationId(),
+                        request.getStage().getDeadlineEpochMs()) != null) {
+            throw new ControlAdmissionRejectedException();
         }
     }
 

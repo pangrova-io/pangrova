@@ -1399,7 +1399,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 stageBytes, LanceBlobCandidateCodec.MAX_METADATA_BYTES);
         var dispatch = blobStageDispatch(session, reservation);
         var publication = dispatch.dispatcher().completePublication(reservation, grant, dispatch.execution(),
-                this::endpoint, this::independentObservationEndpoint, dispatch.current());
+                this::endpoint, this::independentObservationTarget, dispatch.current());
         // Only the existing catalog CAS can establish a committed source. Public
         // managed Blob CREATE admission remains independently gated.
         return publication.isPresent()
@@ -1490,7 +1490,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             ConnectorSession session, SourcePublicationReservation reservation) {
         var context = blobStageDispatch(session, reservation);
         return context.dispatcher().observeCandidate(
-                reservation, context.execution(), this::independentObservationEndpoint, context.current());
+                reservation, context.execution(), this::independentObservationTarget, context.current());
     }
 
     private record BlobStageDispatch(LanceBlobStageDispatcher dispatcher, LanceBlobStageDispatcher.Execution execution,
@@ -2145,7 +2145,18 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         return selectIndependentObserver(dependencies.workers().get(), producer);
     }
 
+    private LanceBlobStageDispatcher.ObserverTarget independentObservationTarget(URI producer) {
+        var target = selectIndependentObserverWorker(dependencies.workers().get().stream()
+                .filter(worker -> worker.workerExecutionIdentity() != null).toList(), producer);
+        return new LanceBlobStageDispatcher.ObserverTarget(workerEndpoint(target),
+                target.workerExecutionIdentity().toProto());
+    }
+
     static URI selectIndependentObserver(List<WorkerInfo> workers, URI producer) {
+        return workerEndpoint(selectIndependentObserverWorker(workers, producer));
+    }
+
+    private static WorkerInfo selectIndependentObserverWorker(List<WorkerInfo> workers, URI producer) {
         var original = workers.stream().filter(worker -> workerEndpoint(worker).equals(producer))
                 .map(WorkerInfo::workerExecutionIdentity).findFirst();
         return workers.stream()
@@ -2153,7 +2164,6 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 .filter(worker -> !workerEndpoint(worker).equals(producer))
                 .filter(worker -> original.filter(worker.workerExecutionIdentity()::equals).isEmpty())
                 .min(Comparator.comparingInt(WorkerInfo::inFlightTaskCount).thenComparing(WorkerInfo::workerId))
-                .map(WorkerNativeDatasetControl::workerEndpoint)
                 .orElseThrow(NativeDatasetWorkerUnavailableException::new);
     }
 

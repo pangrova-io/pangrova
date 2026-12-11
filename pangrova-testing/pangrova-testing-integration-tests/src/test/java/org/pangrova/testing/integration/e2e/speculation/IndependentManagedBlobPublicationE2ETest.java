@@ -8,6 +8,7 @@ import org.pangrova.coordinator.metadata.ManagedBlobRetainedQualification;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
 import org.pangrova.protocol.v2.LanceBlobCandidateObserveResult;
+import org.pangrova.protocol.v2.WorkerExecutionIdentity;
 import org.pangrova.server.coordinator.bootstrap.ManagedBlobQualificationMain;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.E2ETest;
@@ -26,6 +27,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.time.Duration;
 import java.util.HexFormat;
+import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -84,10 +86,13 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
                             .map(delivery -> delivery.request()).toList();
                     assertThat(registrations.stream().map(worker -> worker.workerExecutionIdentity()).distinct())
                             .hasSize(2);
-                    var registered = registrations.stream()
-                            .map(worker -> "http://" + worker.httpHost() + ":" + worker.httpPort()
-                                    + "/v1/native-dataset/control")
-                            .collect(Collectors.toSet());
+                    var registered = registrations.stream().collect(Collectors.toMap(
+                            worker -> "http://" + worker.httpHost() + ":" + worker.httpPort()
+                                    + "/v1/native-dataset/control",
+                            worker -> worker.workerExecutionIdentity().toProto(), (first, replay) -> {
+                                assertThat(replay).isEqualTo(first);
+                                return first;
+                            }));
                     assertThat(registered).hasSize(2);
                     verifyGenerations(processes.metadataDataSource(), generations, s3, registered);
                     assertThat(processes.reports().forwardingFailures()).isEmpty();
@@ -101,7 +106,7 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
     }
 
     private static void verifyGenerations(DataSource db, ManagedBlobQualificationMain.Generations generations,
-            S3Client s3, Set<String> workers) throws Exception {
+            S3Client s3, Map<String, WorkerExecutionIdentity> workers) throws Exception {
         var initial = generations.initial();
         var appended = generations.appended();
         var inherited = generations.inherited();
@@ -128,7 +133,8 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
     }
 
     private static long verifyPublication(DataSource db, ManagedBlobQualificationMain.Receipt receipt, S3Client s3,
-            Set<String> registeredWorkers, int version, long priorData, String inherited) throws Exception {
+            Map<String, WorkerExecutionIdentity> registeredWorkers, int version, long priorData, String inherited)
+            throws Exception {
         var entry = new JdbcWriteCommitJournal(db).getEntry(receipt.executionId()).orElseThrow();
         assertThat(entry.state()).isEqualTo(WriteCommitState.COMMITTED);
         assertThat(entry.commitFingerprint()).isEqualTo(receipt.fingerprint());
@@ -138,11 +144,16 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
                 SELECT h.visible_version,h.row_count AS current_rows,p.state,p.published_version,p.row_count,
                        p.inherited_membership,b.member_count,b.candidate_observation_bytes,
                        b.retirement_bytes,s.candidate_observation_sha256,s.data_count,
-                       b.candidate_observer_endpoint,i.worker_endpoint
+                       b.candidate_observer_endpoint,i.worker_endpoint,i.invocation_id AS producer_invocation,
+                       i.state AS producer_state,o.invocation_id AS observer_invocation,
+                       o.state AS observer_state,o.worker_endpoint AS observer_worker,
+                       o.execution_id AS observer_execution,o.request_sha256 AS observer_request,
+                       o.response_sha256 AS observer_response
                 FROM managed_source_heads h JOIN managed_source_publications p
                     ON p.catalog_name=h.catalog_name AND p.table_id=h.table_id
                 JOIN managed_lance_blob_stages b USING(fingerprint)
                 JOIN managed_source_prepare_invocations i ON i.invocation_id=b.invocation_id
+                JOIN managed_source_prepare_invocations o ON o.invocation_id=b.candidate_observer_invocation_id
                 JOIN managed_source_exact_closure_seals s ON s.fingerprint=p.fingerprint
                 WHERE p.fingerprint=? AND h.catalog_name=? AND h.table_name=?
                 """)) {
@@ -164,12 +175,13 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
                 String observer = row.getString("candidate_observer_endpoint");
                 assertThat(producer).isNotBlank();
                 assertThat(observer).isNotBlank().isNotEqualTo(producer);
-                assertThat(Set.of(producer, observer)).isEqualTo(registeredWorkers);
+                assertThat(Set.of(producer, observer)).isEqualTo(registeredWorkers.keySet());
                 byte[] observationBytes = row.getBytes("candidate_observation_bytes");
                 assertThat(row.getBytes("candidate_observation_sha256"))
                         .isEqualTo(Sha256Digests.sha256().digest(observationBytes));
                 var observed = LanceBlobCandidateObserveResult.parseFrom(observationBytes);
                 assertThat(observed.getSdkJoined()).isTrue();
+                verifyIndependentObserver(row, receipt, registeredWorkers.get(observer), observed, observationBytes);
                 assertThat(observed.getRows()).isEqualTo(version);
                 assertThat(observed.getFieldRowsCount()).isEqualTo(1);
                 assertThat(observed.getFieldRows(0).hasFieldId()).isTrue();
@@ -181,6 +193,22 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
                 return dataCount;
             }
         }
+    }
+
+    private static void verifyIndependentObserver(java.sql.ResultSet row,
+            ManagedBlobQualificationMain.Receipt receipt, WorkerExecutionIdentity registered,
+            LanceBlobCandidateObserveResult observed, byte[] observationBytes) throws Exception {
+        assertThat(row.getString("producer_state")).isEqualTo("DRAINED");
+        assertThat(row.getString("observer_state")).isEqualTo("DRAINED");
+        assertThat(row.getString("observer_worker")).isEqualTo(row.getString("candidate_observer_endpoint"));
+        assertThat(row.getString("observer_execution")).isEqualTo(receipt.executionId());
+        assertThat(row.getString("observer_invocation")).isNotEqualTo(row.getString("producer_invocation"));
+        assertThat(observed.hasOriginalObserver()).isTrue();
+        var proof = observed.getOriginalObserver();
+        assertThat(proof.getInvocationId()).isEqualTo(row.getString("observer_invocation"));
+        assertThat(proof.getRequestSha256().toByteArray()).isEqualTo(row.getBytes("observer_request"));
+        assertThat(proof.getTargetWorker()).isEqualTo(registered);
+        assertThat(row.getBytes("observer_response")).isEqualTo(Sha256Digests.sha256().digest(observationBytes));
     }
 
     private static void verifyInheritedMembers(DataSource db, String initial, String next, long expected)

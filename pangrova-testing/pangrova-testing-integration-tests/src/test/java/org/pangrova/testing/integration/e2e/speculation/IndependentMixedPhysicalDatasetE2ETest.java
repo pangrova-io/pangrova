@@ -1,0 +1,327 @@
+package org.pangrova.testing.integration.e2e.speculation;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.common.client.enums.ResultProtocol;
+import org.pangrova.common.json.JsonMapperFactory;
+import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.coordinator.feature.DatasetPhysicalSplitPlan;
+import org.pangrova.filesystem.s3.object.S3ObjectStoreAccessorProvider;
+import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
+import org.pangrova.protocol.v2.DataSplit;
+import org.pangrova.testing.integration.catalog.IcebergJdbcPublicationIntegrationTest;
+import org.pangrova.testing.integration.catalog.PaimonIssuedWorkerIntegrationTest;
+import org.pangrova.testing.testkit.ContainerTestBase;
+import org.pangrova.testing.testkit.E2ETest;
+import org.pangrova.testing.testkit.MinioContainer;
+import org.pangrova.worker.function.NativeFunctionConfig;
+import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.regions.Region;
+import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.model.BucketVersioningStatus;
+
+import java.net.URI;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
+import javax.sql.DataSource;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/** Original private physical qualification over real mixed retained sources, never a public release proof. */
+@E2ETest
+class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
+    private static final ResultProtocol FLIGHT = ResultProtocol.GRPC_TLS;
+    private static final String WHOLE_SOURCE = "lake.db.docs";
+    private static final String PARTITION_SOURCE = "lance_physical.default.records";
+    private static final String DATASET = "spec_catalog.default.mixed_physical_dataset";
+    private static final String API = "/v1/training-datasets/spec_catalog/default/mixed_physical_dataset/versions/1";
+    private static final String MEMBERS = API + "/qualification/physical-members";
+    private static final String PAGE = API + "/qualification/physical-page";
+    private static final int MAX_MEMBERS = 16;
+    private static final int MAX_PAGES_PER_MEMBER = 16;
+    private static final List<Long> EXPECTED = List.of(7L, 101L, 102L, 103L, 104L, 105L);
+
+    @TempDir Path drafts;
+
+    @Test
+    void exactIcebergAndLanceMembersReopenAcrossIndependentNativeProcesses() throws Exception {
+        qualify("iceberg");
+    }
+
+    @Test
+    void exactPaimonAppendAndLanceMembersReopenAcrossIndependentNativeProcesses() throws Exception {
+        qualify("paimon");
+    }
+
+    private void qualify(String connector) throws Exception {
+        var firstTarget = new AtomicReference<URI>();
+        var secondTarget = new AtomicReference<URI>();
+        try (var objects = MinioContainer.create().withExposedPorts(9000)
+                .withEnv("MINIO_ROOT_USER", "minioadmin").withEnv("MINIO_ROOT_PASSWORD", "minioadmin")
+                .withCommand("server", "/data");
+             var firstWorker = new ProcessWorkerHttpRelay(firstTarget::get);
+             var secondWorker = new ProcessWorkerHttpRelay(secondTarget::get);
+             var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
+            processes.reports().mapWorkerHttpPorts(worker -> {
+                boolean initial = worker.workerId().equals("local-worker-1");
+                (initial ? firstTarget : secondTarget).set(
+                        URI.create("http://" + worker.httpHost() + ":" + worker.httpPort()));
+                return (initial ? firstWorker : secondWorker).port();
+            });
+            var relays = List.of(firstWorker, secondWorker);
+            objects.start();
+            var endpoint = URI.create("http://" + objects.getHost() + ":" + objects.getMappedPort(9000));
+            var credentials = StaticCredentialsProvider.create(AwsBasicCredentials.create("minioadmin", "minioadmin"));
+            try (var s3 = S3Client.builder().endpointOverride(endpoint).forcePathStyle(true)
+                    .region(Region.US_EAST_1).credentialsProvider(credentials).build()) {
+                s3.createBucket(r -> r.bucket("fixture-bucket"));
+                s3.putBucketVersioning(r -> r.bucket("fixture-bucket").versioningConfiguration(v ->
+                        v.status(BucketVersioningStatus.ENABLED)));
+            }
+            try {
+                processes.allowCatalog("lake", "db");
+                processes.allowCatalog("lance_physical", "default");
+                processes.enablePhysicalDatasetQualification();
+                processes.startCoordinatorAndFirstWorker();
+                processes.createSourceCatalog();
+                var db = processes.metadataDataSource();
+                String whole = Long.toString(publishWholeSource(processes, db, connector, endpoint, credentials));
+                String partition = Long.toString(publishLanceSource(processes, db, endpoint));
+                var snapshots = Map.of(WHOLE_SOURCE, whole, PARTITION_SOURCE, partition);
+                publishDataset(processes, snapshots);
+                var api = new IndependentDatasetSnapshotE2ETest.Api(processes);
+                String manifest = assertMetadata(api, snapshots);
+                var allocated = discoverMembers(api, manifest);
+                assertSealed(db, manifest, allocated);
+                var first = read(processes, api, manifest, allocated.get(0));
+                assertThat(first.ids()).hasSize(1);
+                assertThat(first.checkpoint().exhausted()).isFalse();
+                var original = observedSplit(relays, first.readId(), snapshots);
+
+                processes.restartQueryCoordinator();
+                processes.startSecondWorker();
+                var reopened = new IndependentDatasetSnapshotE2ETest.Api(processes);
+                // The original process is absent during replay and all remaining pages.
+                processes.stopAndRestartFirstWorker(() -> resume(processes, reopened, manifest, snapshots,
+                        connector, allocated, first, original, relays));
+                assertThat(assertMetadata(reopened, snapshots)).isEqualTo(manifest);
+                assertSealed(db, manifest, allocated);
+                assertThat(processes.reports().forwardingFailures()).isEmpty();
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException("Mixed physical Dataset diagnostics at "
+                        + processes.retainDiagnostics()));
+                throw failure;
+            }
+        }
+    }
+
+    private long publishWholeSource(IndependentLocalProcesses processes, DataSource db, String connector,
+            URI endpoint, StaticCredentialsProvider credentials) throws Exception {
+        String configuration;
+        if ("iceberg".equals(connector)) {
+            String database;
+            String schema;
+            try (var connection = db.getConnection()) {
+                database = connection.getMetaData().getURL().split("\\?", 2)[0];
+                schema = connection.getSchema();
+            }
+            configuration = "'connector'='iceberg','type'='jdbc','uri'='" + database.replace("'", "''")
+                    + "','jdbc.user'='pangrova','jdbc.password'='pangrova_test','jdbc.schema-version'='V1',"
+                    + "'jdbc.currentSchema'='" + schema + "',";
+        } else {
+            configuration = "'connector'='paimon','metastore'='pangrova',";
+        }
+        processes.command("CREATE CATALOG lake WITH (" + configuration + storage("warehouse", endpoint) + ")", FLIGHT);
+        var deployed = new PostgresCatalogDeploymentRepository(db).getCatalogDescriptor("lake").orElseThrow();
+        var catalog = new SourceCatalogDeclaration(new SourceCatalogDeployment("lake", deployed.incarnationId(),
+                deployed.revision()), connector, deployed.properties(), deployed.allowedTenants());
+        if ("iceberg".equals(connector)) {
+            var history = IcebergJdbcPublicationIntegrationTest.publishForSql(db, catalog,
+                    ProcessSecurityAuthority.TENANT, ProcessSecurityAuthority.USER,
+                    () -> new S3ObjectStoreAccessorProvider(credentials), drafts);
+            assertThat(history.second()).isNotEqualTo(history.first());
+            return history.first();
+        }
+        var history = PaimonIssuedWorkerIntegrationTest.publishForSql(db, catalog, ProcessSecurityAuthority.TENANT, drafts);
+        assertThat(history.get(0).sdkRows(db)).containsExactly(7L);
+        assertThat(history.get(1).sdkRows(db)).containsExactly(7L, 9L);
+        return history.get(0).publication().snapshot();
+    }
+
+    private static long publishLanceSource(IndependentLocalProcesses processes, DataSource db, URI endpoint)
+            throws Exception {
+        processes.command("CREATE CATALOG lance_physical WITH ('connector'='lance',"
+                + storage("lance", endpoint) + ")", FLIGHT);
+        processes.command("CREATE SCHEMA IF NOT EXISTS lance_physical.default", FLIGHT);
+        processes.command("CREATE TABLE " + PARTITION_SOURCE + " (id BIGINT)", FLIGHT);
+        processes.command("INSERT INTO " + PARTITION_SOURCE + " VALUES (101), (102), (103)", FLIGHT);
+        processes.command("INSERT INTO " + PARTITION_SOURCE + " VALUES (104), (105)", FLIGHT);
+        long snapshot = acceptedLanceVersion(db);
+        processes.command("INSERT INTO " + PARTITION_SOURCE + " VALUES (999)", FLIGHT);
+        assertThat(acceptedLanceVersion(db)).isGreaterThan(snapshot);
+        return snapshot;
+    }
+
+    private static String storage(String prefix, URI endpoint) {
+        return "'warehouse'='s3://fixture-bucket/" + prefix + "','native.storage.s3.endpoint'='" + endpoint
+                + "','native.storage.s3.region'='us-east-1','native.storage.s3.path-style-access'='true',"
+                + "'native.storage.s3.tls-enabled'='false','native.storage.s3.access-key'='minioadmin',"
+                + "'native.storage.s3.secret-key'='minioadmin'";
+    }
+
+    private static long acceptedLanceVersion(DataSource db) throws Exception {
+        try (var c = db.getConnection(); var q = c.prepareStatement("""
+                SELECT visible_version FROM managed_source_heads
+                WHERE catalog_name='lance_physical' AND schema_name='default' AND table_name='records'
+                """); var rows = q.executeQuery()) {
+            assertThat(rows.next()).isTrue();
+            long version = rows.getLong(1);
+            assertThat(version).isPositive();
+            assertThat(rows.next()).isFalse();
+            return version;
+        }
+    }
+
+    private static void publishDataset(IndependentLocalProcesses processes, Map<String, String> snapshots)
+            throws Exception {
+        String definition = JsonMapperFactory.shared().writeValueAsString(Map.of(
+                "source_snapshots", snapshots,
+                "source_query", "SELECT id FROM " + WHOLE_SOURCE + " UNION ALL SELECT id FROM " + PARTITION_SOURCE,
+                "schema", Map.of("id", "BIGINT"), "lineage", List.of(WHOLE_SOURCE, PARTITION_SOURCE),
+                "retention_until_epoch_ms", Instant.now().plus(Duration.ofMinutes(15)).toEpochMilli(),
+                "read_strategy", "SNAPSHOT"));
+        processes.query("CREATE TRAINING DATASET " + DATASET + " VERSION 1 AS '"
+                + definition.replace("'", "''") + "'", FLIGHT);
+        processes.query("ALTER TRAINING DATASET " + DATASET + " PUBLISH VERSION 1", FLIGHT);
+    }
+
+    private static String assertMetadata(IndependentDatasetSnapshotE2ETest.Api api, Map<String, String> snapshots)
+            throws Exception {
+        var metadata = api.get(API);
+        assertThat(metadata.path("state").asText()).isEqualTo("PUBLISHED");
+        assertThat(metadata.path("readCapability").asText()).isEqualTo("SNAPSHOT_SQL");
+        assertThat(metadata.path("physicalRead").isMissingNode()).isTrue();
+        var sources = new HashMap<String, String>();
+        metadata.path("sourceVersions").forEach(source ->
+                sources.put(source.path("sourceId").asText(), source.path("snapshot").asText()));
+        assertThat(sources).containsExactlyInAnyOrderEntriesOf(snapshots);
+        String manifest = metadata.path("manifestSha256").asText();
+        assertThat(manifest).matches("[0-9a-f]{64}");
+        return manifest;
+    }
+
+    private static List<DatasetPhysicalSplitPlan.Checkpoint> discoverMembers(
+            IndependentDatasetSnapshotE2ETest.Api api, String manifest) throws Exception {
+        var request = JsonMapperFactory.shared().createObjectNode().put("manifestSha256", manifest)
+                .putNull("after").put("limit", 1);
+        var result = new ArrayList<DatasetPhysicalSplitPlan.Checkpoint>();
+        for (int count = 0; count < MAX_MEMBERS; count++) {
+            var page = api.json("POST", MEMBERS, request);
+            assertThat(page.path("manifestSha256").asText()).isEqualTo(manifest);
+            assertThat(page.path("checkpointTokens").size()).isOne();
+            var cursor = DatasetPhysicalSplitPlan.Checkpoint.fromToken(page.path("checkpointTokens").get(0).asText());
+            assertThat(cursor.confirmedPosition()).isEqualTo(-1);
+            assertThat(cursor.planSha256()).isEqualTo(page.path("planSha256").asText());
+            assertThat(result).doesNotContain(cursor);
+            if (!result.isEmpty()) assertThat(cursor.planSha256()).isEqualTo(result.get(0).planSha256());
+            result.add(cursor);
+            if (page.path("nextMemberId").isNull()) {
+                assertThat(result).hasSizeGreaterThanOrEqualTo(2);
+                return List.copyOf(result);
+            }
+            assertThat(page.path("nextMemberId").asText()).isEqualTo(cursor.memberId());
+            request.putObject("after").put("planSha256", cursor.planSha256()).put("lastMemberId", cursor.memberId());
+        }
+        throw new AssertionError("Fixture did not reach the final immutable physical member");
+    }
+
+    private static IndependentPhysicalDatasetE2ETest.ObservedPage read(IndependentLocalProcesses processes,
+            IndependentDatasetSnapshotE2ETest.Api api, String manifest, DatasetPhysicalSplitPlan.Checkpoint cursor)
+            throws Exception {
+        return IndependentPhysicalDatasetE2ETest.readAndObservePage(
+                processes, api, PAGE, manifest, cursor, 1, List.of("id"), true);
+    }
+
+    private static DataSplit observedSplit(List<ProcessWorkerHttpRelay> relays, String readId,
+            Map<String, String> snapshots) throws Exception {
+        var result = new ArrayList<DataSplit>();
+        for (var relay : relays) {
+            for (var transfer : relay.transfers()) {
+                if (!transfer.isTaskSubmission()) continue;
+                var task = transfer.submittedTask().taskRequest();
+                if (!task.getAttempt().getQueryOrJobId().equals(readId)) continue;
+                assertThat(transfer.response().get().statusCode()).isEqualTo(200);
+                assertThat(task.getSplitsList()).singleElement().satisfies(split -> {
+                    assertThat(snapshots).containsKey(split.getSourceId());
+                    assertThat(split.getSourceSnapshot()).isEqualTo(snapshots.get(split.getSourceId()));
+                    if (PARTITION_SOURCE.equals(split.getSourceId())) {
+                        assertThat(split.getFileDetail().getScanPartition().hasExactReadReceipts()).isTrue();
+                    } else {
+                        assertThat(split.hasExactSourceRevision()).isTrue();
+                    }
+                    result.add(split);
+                });
+            }
+        }
+        assertThat(result).hasSize(1);
+        return result.get(0);
+    }
+
+    private static void resume(IndependentLocalProcesses processes, IndependentDatasetSnapshotE2ETest.Api api,
+            String manifest, Map<String, String> snapshots, String connector,
+            List<DatasetPhysicalSplitPlan.Checkpoint> allocated, IndependentPhysicalDatasetE2ETest.ObservedPage first,
+            DataSplit original, List<ProcessWorkerHttpRelay> relays) throws Exception {
+        assertThat(discoverMembers(api, manifest)).isEqualTo(allocated);
+        var replay = read(processes, api, manifest, allocated.get(0));
+        assertThat(replay.checkpoint()).isEqualTo(first.checkpoint());
+        assertThat(replay.ids()).isEqualTo(first.ids());
+        var split = observedSplit(relays, replay.readId(), snapshots);
+        assertThat(split.getSplitId()).isEqualTo(original.getSplitId());
+        assertThat(split.getDataObjectId()).isEqualTo(original.getDataObjectId());
+        var values = new ArrayList<>(replay.ids());
+        var sourceRows = new HashMap<String, List<Long>>();
+        sourceRows.computeIfAbsent(split.getConnectorId(), ignored -> new ArrayList<>()).addAll(replay.ids());
+        for (int i = 0; i < allocated.size(); i++) {
+            var cursor = i == 0 ? replay.checkpoint() : allocated.get(i);
+            for (int pages = 0; !cursor.exhausted() && pages < MAX_PAGES_PER_MEMBER; pages++) {
+                var observed = read(processes, api, manifest, cursor);
+                cursor = observed.checkpoint();
+                var admitted = observedSplit(relays, observed.readId(), snapshots);
+                sourceRows.computeIfAbsent(admitted.getConnectorId(), ignored -> new ArrayList<>()).addAll(observed.ids());
+                values.addAll(observed.ids());
+            }
+            assertThat(cursor.exhausted()).isTrue();
+        }
+        assertThat(values).containsExactlyInAnyOrderElementsOf(EXPECTED);
+        assertThat(sourceRows.keySet()).isEqualTo(Set.of(connector, "lance"));
+        assertThat(sourceRows.get(connector)).containsExactly(7L);
+        assertThat(sourceRows.get("lance")).containsExactlyInAnyOrder(101L, 102L, 103L, 104L, 105L);
+    }
+
+    private static void assertSealed(DataSource db, String manifest, List<DatasetPhysicalSplitPlan.Checkpoint> members)
+            throws Exception {
+        try (var c = db.getConnection(); var q = c.prepareStatement("""
+                SELECT plan_sha256, logical_manifest_sha256, member_count FROM dataset_physical_split_manifests
+                WHERE tenant_id=? AND catalog_name='spec_catalog' AND schema_name='default'
+                    AND dataset_name='mixed_physical_dataset' AND version=1
+                """)) {
+            q.setString(1, ProcessSecurityAuthority.TENANT);
+            try (var rows = q.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getString(1)).isEqualTo(members.get(0).planSha256());
+                assertThat(rows.getString(2)).isEqualTo(manifest);
+                assertThat(rows.getInt(3)).isEqualTo(members.size());
+                assertThat(rows.next()).isFalse();
+            }
+        }
+    }
+}

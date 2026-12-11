@@ -992,6 +992,16 @@ proto::LanceBlobCandidateObserveResult LanceDatasetPublication::observeBlobCandi
   const auto& stage = request.stage();
   const auto& selection = request.selection();
   const auto& inventory = selection.inventory();
+  const auto& observer = request.original_observer();
+  require(request.has_original_observer() && observer.has_target_worker() &&
+      text(observer.target_worker().admission_domain_id()) && text(observer.target_worker().incarnation_id()) &&
+      observer.invocation_id().size() == 32 && observer.request_sha256().size() == 32,
+      "Blob observation requires its original independent Worker invocation");
+  auto unissued = request;
+  unissued.mutable_original_observer()->clear_invocation_id();
+  unissued.mutable_original_observer()->clear_request_sha256();
+  require(equal(sha256(canonical(unissued)), observer.request_sha256()),
+      "Blob observation differs from the original canonical observer request");
   const bool append = selection.has_append_base();
   require(!append || selection.append_base().has_snapshot(),
       "Blob APPEND candidate requires its original accepted parent version");
@@ -1017,7 +1027,9 @@ proto::LanceBlobCandidateObserveResult LanceDatasetPublication::observeBlobCandi
       "Blob candidate observation requires bounded original retained stage");
   auto result = blobCommand<proto::LanceBlobCandidateObserveRequest, proto::LanceBlobCandidateObserveResult>(
       request, storageBinding, lance_ffi_blob_observe_candidate);
-  require(result.sdk_joined() && equal(sha256(canonical(selection)), result.selection_sha256()) &&
+  require(result.sdk_joined() && result.has_original_observer() &&
+      canonical(result.original_observer()) == canonical(observer) &&
+      equal(sha256(canonical(selection)), result.selection_sha256()) &&
       result.inventory_sha256() == inventory.inventory_sha256() &&
       result.physical_schema_sha256() == inventory.physical_schema_sha256() &&
       result.semantic_schema_sha256() == inventory.semantic_schema_sha256() &&

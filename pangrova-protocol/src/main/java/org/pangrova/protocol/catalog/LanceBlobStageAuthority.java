@@ -25,6 +25,11 @@ public interface LanceBlobStageAuthority {
         }
     }
 
+    /** A distinct one-shot original observer in the existing source invocation journal. */
+    record ObserverGrant(SourcePrepareInvocation invocation, boolean firstDispatch) {
+        public ObserverGrant { Objects.requireNonNull(invocation); }
+    }
+
     /** One original sealed SDK member, with an immutable provider receipt only after ACK. */
     record Member(int ordinal, CatalogObjectMembership.ExactReceipt receipt) {
         public Member {
@@ -103,10 +108,17 @@ public interface LanceBlobStageAuthority {
 
     /** Reopen the exact durable retirement, not a newly observed absence. */
     Optional<byte[]> reopenBlobRetirement(SourcePublicationReservation reservation);
-    /** Preserve one actual joined observation of the exact retired original cohort. */
+    /** Issue exactly one independent observation only after original stage retirement. */
+    ObserverGrant issueBlobCandidateObserver(SourcePublicationReservation reservation,
+            LanceBlobCandidateCodec.OriginalObserverCall original, String workerEndpoint);
+
+    /** An issued but unconfirmed observer is not permission to dispatch it again. */
+    Optional<ObserverGrant> reopenBlobCandidateObserver(SourcePublicationReservation reservation);
+
+    /** Preserve one actual independently joined response of the exact original candidate. */
     ObservedCandidate observeBlobCandidate(SourcePublicationReservation reservation,
-            SourcePrepareInvocation invocation, String observerEndpoint,
-            LanceBlobCandidateCodec.OriginalSelection selection, byte[] originalObservation);
+            SourcePrepareInvocation invocation, LanceBlobCandidateCodec.OriginalObserverCall original,
+            byte[] originalObservation);
 
     /** Reopen original candidate evidence without rerunning a completed SDK observation. */
     Optional<ObservedCandidate> reopenBlobCandidate(SourcePublicationReservation reservation);

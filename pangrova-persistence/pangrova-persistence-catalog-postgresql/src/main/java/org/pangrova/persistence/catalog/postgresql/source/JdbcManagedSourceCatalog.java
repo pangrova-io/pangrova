@@ -3339,9 +3339,36 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         return blobStageTransaction(reservation, c -> JdbcLanceBlobStages.retirement(c, reservation));
     }
 
+    @Override
+    public LanceBlobStageAuthority.ObserverGrant issueBlobCandidateObserver(
+            SourcePublicationReservation reservation,
+            org.pangrova.protocol.catalog.LanceBlobCandidateCodec.OriginalObserverCall original,
+            String workerEndpoint) {
+        var expected = currentOwner.apply(reservation.executionId());
+        return preparationTransaction(reservation, expected, c -> {
+            if (!"PREPARING".equals(requireReservation(c, reservation, true))) {
+                throw new IllegalStateException("Blob observer issuance requires PREPARING");
+            }
+            requireScopedReservation(c, reservation);
+            requireBase(head(c, reservation.base().key(), true), reservation.base());
+            var intent = JdbcWriteCommitJournal.lockIntent(c, reservation.executionId());
+            if (!original.ownedBy(expected.ownerId(), expected.ownerIncarnation(), expected.fencingToken(),
+                    intent.tenantId(), intent.principal(), deployment)) {
+                throw new IllegalArgumentException("Blob observer requires its actual current original owner");
+            }
+            return JdbcLanceBlobStages.issueObserver(c, reservation, expected, original, workerEndpoint);
+        });
+    }
+
+    @Override
+    public Optional<LanceBlobStageAuthority.ObserverGrant> reopenBlobCandidateObserver(
+            SourcePublicationReservation reservation) {
+        return blobStageTransaction(reservation, c -> JdbcLanceBlobStages.observer(c, reservation));
+    }
+
     @Override public LanceBlobStageAuthority.ObservedCandidate observeBlobCandidate(
-            SourcePublicationReservation reservation, SourcePrepareInvocation invocation, String observerEndpoint,
-            org.pangrova.protocol.catalog.LanceBlobCandidateCodec.OriginalSelection selection,
+            SourcePublicationReservation reservation, SourcePrepareInvocation invocation,
+            org.pangrova.protocol.catalog.LanceBlobCandidateCodec.OriginalObserverCall original,
             byte[] originalObservation) {
         return blobStageTransaction(reservation, c -> {
             if (!"PREPARING".equals(requireReservation(c, reservation, false))) {
@@ -3349,7 +3376,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             }
             requireBase(head(c, reservation.base().key(), true), reservation.base());
             return JdbcLanceBlobStages.observeCandidate(c, reservation, invocation,
-                    observerEndpoint, selection, originalObservation);
+                    original, originalObservation);
         });
     }
 
