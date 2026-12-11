@@ -42,6 +42,7 @@ import java.util.Optional;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Official SDK snapshots and ordinary connector split planning across PK/DV maintenance. */
 class PaimonDeletionVectorCompactionIntegrationTest {
@@ -179,6 +180,8 @@ class PaimonDeletionVectorCompactionIntegrationTest {
         assertThat(proof.logicalRows().count()).isEqualTo(expected.size());
         assertThat(result.input().physicalObjects()).isEqualTo(group.inputs().size());
         assertThat(result.output().physicalObjects()).isEqualTo(proof.effect().physicalOutputs().size());
+        verifyMowReceiptBoundary(result.message());
+        assertThat(reload(catalog).latestSnapshot().orElseThrow().uuid()).isEqualTo(parent.uuid());
         try (var commit = table.newCommit(user)) {
             commit.withOperation(Snapshot.Operation.WRITE);
             commit.commit(List.of(PaimonCommitMessageCodec.decode(result.message().wire())));
@@ -187,6 +190,19 @@ class PaimonDeletionVectorCompactionIntegrationTest {
         assertThat(compacted.id()).isGreaterThan(parent.id());
         assertThat(compacted.commitKind()).isEqualTo(Snapshot.CommitKind.COMPACT);
         verifyMowClosure(catalog, compacted, expected, !proof.effect().resultVectors().isEmpty());
+    }
+
+    private static void verifyMowReceiptBoundary(PaimonCompactionStageMessage.Encoded message) throws Exception {
+        var reference = PaimonMowStageReceipt.encode(message, 64 * 1024);
+        int exactBytes = reference.getBytes(StandardCharsets.UTF_8).length;
+        assertThat(PaimonMowStageReceipt.encode(message, exactBytes)).isEqualTo(reference);
+        var decoded = PaimonMowStageReceipt.decode(reference, exactBytes);
+        assertThat(decoded.wire()).isEqualTo(message.wire());
+        assertThat(decoded.logicalRows()).isEqualTo(message.mow().orElseThrow().logicalRows());
+        assertThatThrownBy(() -> PaimonMowStageReceipt.encode(message, exactBytes - 1))
+                .isInstanceOf(java.io.IOException.class).hasMessage("MOW receipt exceeds admitted reference bytes");
+        assertThatThrownBy(() -> PaimonMowStageReceipt.decode(reference, exactBytes - 1))
+                .isInstanceOf(java.io.IOException.class).hasMessage("MOW receipt exceeds admitted reference bytes");
     }
 
     private static void verifyMowClosure(Catalog catalog, Snapshot snapshot, Map<Integer, String> expected,

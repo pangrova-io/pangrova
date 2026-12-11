@@ -716,13 +716,13 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
     }
 
     static CompactionStage.Receipt receiptFor(CompactionStage.Attempt attempt,
-            PaimonAppendCompactionStage.Result result) {
+            PaimonAppendCompactionStage.Result result) throws IOException {
         if (result.input().bytes() != attempt.group().inputBytes()) {
             throw new IllegalStateException("Paimon actual stage input differs from the original planned bytes");
         }
         var message = result.message();
         String receiptReference = message.mow().isPresent()
-                ? PaimonMowStageReceipt.encode(message)
+                ? PaimonMowStageReceipt.encode(message, attempt.plan().budget().maxReferenceBytesPerGroup())
                 : Base64.getEncoder().encodeToString(message.wire());
         String outputInventorySha256 = receiptDigest(receiptReference);
         long outputBytes = result.output().bytes();

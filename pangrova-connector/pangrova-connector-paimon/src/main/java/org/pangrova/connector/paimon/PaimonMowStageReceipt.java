@@ -16,14 +16,16 @@ final class PaimonMowStageReceipt {
         @Override public byte[] wire() { return wire.clone(); }
     }
 
-    static String encode(PaimonCompactionStageMessage.Encoded message) {
+    static String encode(PaimonCompactionStageMessage.Encoded message, int byteLimit) throws IOException {
         var logical = message.mow().orElseThrow().logicalRows();
-        return PREFIX + ":" + logical.count() + ":" + logical.digest() + ":"
+        String reference = PREFIX + ":" + logical.count() + ":" + logical.digest() + ":"
                 + Base64.getEncoder().encodeToString(message.wire());
+        requireBound(reference, byteLimit);
+        return reference;
     }
 
     static Decoded decode(String reference, int byteLimit) throws IOException {
-        if (reference.length() > byteLimit) throw new IOException("MOW receipt exceeds admitted reference bytes");
+        requireBound(reference, byteLimit);
         var fields = reference.split(":", 4);
         if (fields.length != 4 || !PREFIX.equals(fields[0])) throw new IOException("Expected MOW stage receipt");
         try {
@@ -40,5 +42,10 @@ final class PaimonMowStageReceipt {
         } catch (IllegalArgumentException failure) {
             throw new IOException("Invalid MOW executed receipt", failure);
         }
+    }
+
+    private static void requireBound(String reference, int byteLimit) throws IOException {
+        // The canonical PMR1 wire uses ASCII exclusively, so characters are exact UTF-8 bytes.
+        if (reference.length() > byteLimit) throw new IOException("MOW receipt exceeds admitted reference bytes");
     }
 }
