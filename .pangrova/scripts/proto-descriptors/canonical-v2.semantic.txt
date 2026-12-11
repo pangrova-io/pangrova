@@ -4476,6 +4476,8 @@ file {
     field { name: "after_object_path" number: 15 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "afterObjectPath" }
     field { name: "object_page_size" number: 16 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "objectPageSize" }
     field { name: "invocation_id" number: 17 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "invocationId" }
+    field { name: "ordinary_target_worker" number: 18 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.WorkerExecutionIdentity" json_name: "ordinaryTargetWorker" }
+    field { name: "ordinary_target_worker_id" number: 19 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "ordinaryTargetWorkerId" }
     reserved_range { start: 9 end: 10 }
     reserved_range { start: 10 end: 11 }
     reserved_range { start: 11 end: 12 }
