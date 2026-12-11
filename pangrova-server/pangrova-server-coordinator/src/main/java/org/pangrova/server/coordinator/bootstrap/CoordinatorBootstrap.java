@@ -161,6 +161,7 @@ public final class CoordinatorBootstrap {
         this.originalSdkWriteDeployment = ordinaryWrites;
         this.originalIcebergWriteDeployment = icebergWrites;
         this.releasePolicies = java.util.Objects.requireNonNull(releasePolicies, "releasePolicies");
+        releasePolicies.externalMetadata().requireDeployment(config);
         if ((releasePolicies.synchronousGeneratedWrites().isPresent()
                 || releasePolicies.datasetPhysicalServing().isPresent()
                 || releasePolicies.retainedRealtimeHistory().isPresent()
@@ -296,9 +297,14 @@ public final class CoordinatorBootstrap {
         return new JdbcRunningStreamFeed(jdbc.jdbcUrl(), jdbc.username(), jdbc.password());
     }
 
+    private boolean hasDurableExternalRegistrationOwner() {
+        return metadataDataSource != null && ha != null && ha.haService() != null;
+    }
+
     private QueryBootstrap buildQueryBootstrap() {
-        releasePolicies.externalRegistration().ifPresent(role -> role.requireDeployment(config,
-                metadataDataSource != null && ha.haService() != null));
+        releasePolicies.externalRegistration().ifPresent(role ->
+                role.requireDeployment(config, hasDurableExternalRegistrationOwner()));
+        releasePolicies.externalMetadata().requireDurableOwner(hasDurableExternalRegistrationOwner());
         if (releasePolicies.retainedRealtimeHistory().isPresent()) {
             config.requireAuthenticatedTenancy();
             if (metadataDataSource == null || ha.haService() == null
@@ -459,24 +465,46 @@ public final class CoordinatorBootstrap {
         }
     }
 
-    private ExternalLanceReleaseAuthority.Dependencies externalRegistrationDependencies() {
-        return new ExternalLanceReleaseAuthority.Dependencies(
+    private ExternalRegistrationQuery.Dependencies externalRegistrationQueryDependencies() {
+        return new ExternalRegistrationQuery.Dependencies(
                 executionId -> requireExternalRegistrationQuery().queryManager().getStateMachine(executionId),
+                this::requireExternalRegistrationCatalog,
+                anchor -> ha.haService().validateDurableExecutionToken(anchor.executionId(), anchor.fencingToken()));
+    }
+
+    private ExternalLanceReleaseAuthority.Dependencies externalRegistrationDependencies() {
+        var original = externalRegistrationQueryDependencies();
+        return new ExternalLanceReleaseAuthority.Dependencies(original.queries(),
                 () -> requireExternalRegistrationQuery().queryDispatcher().workerSelector(),
                 workerId -> requireExternalRegistrationQuery().workerManager().getWorker(workerId),
-                (catalog, tenant) -> {
-                    var current = org.pangrova.coordinator.metadata.RetainedCatalogDeployment.open(
-                            metadataBootstrap.catalogRegistry(), catalog.name(), tenant);
-                    var binding = org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory.from(catalog);
-                    current.requireExpected(org.pangrova.common.crypto.Sha256Digests.sha256Hex(binding.toByteArray()));
-                }, anchor -> ha.haService().validateDurableExecutionToken(anchor.executionId(), anchor.fencingToken()));
+                original.currentCatalog(), original.currentExecution());
+    }
+
+    private void requireExternalRegistrationCatalog(org.pangrova.metadata.api.catalog.CatalogDescriptor catalog,
+            String tenant) {
+        requireExternalRegistrationQuery();
+        var current = org.pangrova.coordinator.metadata.RetainedCatalogDeployment.open(
+                metadataBootstrap.catalogRegistry(), catalog.name(), tenant);
+        var binding = org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory.from(catalog);
+        current.requireExpected(org.pangrova.common.crypto.Sha256Digests.sha256Hex(binding.toByteArray()));
     }
 
     private QueryBootstrap requireExternalRegistrationQuery() {
-        if (!lifecycle.isRunning() || query == null || ha == null || metadataBootstrap == null) {
+        if (!lifecycle.isRunning() || query == null || metadataBootstrap == null
+                || !hasDurableExternalRegistrationOwner()) {
             throw new IllegalStateException("External registration requires its running original query owner");
         }
         return query;
+    }
+
+    private java.util.Optional<ExternalTableMetadataControl> externalMetadataControl() {
+        var roles = releasePolicies.externalMetadata();
+        if (!roles.present()) return java.util.Optional.empty();
+        var originalQueries = new ExternalRegistrationQuery(externalRegistrationQueryDependencies(),
+                java.time.Duration.ofSeconds(config.queryTimeoutSeconds()), java.time.Clock.systemUTC());
+        var dependencies = new ExternalTableMetadataControl.Dependencies(
+                () -> connectorHandleFactory, nativeDatasetControl::catalogAuthority, secretResolver, originalQueries);
+        return java.util.Optional.of(roles.control(dependencies));
     }
 
     private void startMetadata() {
@@ -519,9 +547,12 @@ public final class CoordinatorBootstrap {
                     java.time.Duration.ofSeconds(config.queryTimeoutSeconds()), externalRegistrationDependencies(),
                     java.time.Clock.systemUTC()));
             nativeReadReceiptPorts.bind(nativeDatasetControl::receiptPortForCatalog);
+            var externalMetadata = externalMetadataControl();
             connectorHandleFactory = new PluginConnectorHandleFactory(
                     cl, secretResolver, nativeDatasetControl::forCatalog, nativeDatasetControl::sourceForCatalog,
-                    config.core().pluginDirectory());
+                    config.core().pluginDirectory(),
+                    catalog -> externalMetadata.flatMap(role -> role.forCatalog(catalog)));
+            externalMetadata.ifPresent(ExternalTableMetadataControl::requireInstalledArtifacts);
             if (compactionDeployment != null && !compactionDeployment.ordinaryIceberg().isEmpty()) {
                 icebergCompactionCatalogs = java.util.Optional.of(new IcebergCompactionCatalogs(
                         compactionDeployment.ordinaryIceberg(), deployments::getCatalogDescriptor,

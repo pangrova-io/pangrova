@@ -13,6 +13,7 @@ import java.security.PublicKey;
 import java.security.Signature;
 import java.util.HexFormat;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
 
@@ -48,7 +49,9 @@ public final class TrustedReleaseEvidence {
         OFFICIAL_INDEX_INDEPENDENT_OBSERVE,
         OFFICIAL_INDEX_SELECTED_READ,
         LANCE_GENERATED_SOURCE,
-        LANCE_EXTERNAL_REGISTRATION
+        LANCE_EXTERNAL_REGISTRATION,
+        ICEBERG_EXTERNAL_METADATA,
+        PAIMON_EXTERNAL_METADATA
     }
 
     /** Release identity observed by the deployment owner, and included in independent acceptance. */
@@ -102,10 +105,15 @@ public final class TrustedReleaseEvidence {
                 case REALTIME_HISTORY_READ, REALTIME_EVENT_INITIALIZATION, REALTIME_EVENT_PUBLICATION,
                         OSS_RETAINED_BLOB_READ, LANCE_GENERATED_SOURCE, LANCE_EXTERNAL_REGISTRATION -> 1;
                 case OFFICIAL_INDEX_BUILD, OFFICIAL_INDEX_INDEPENDENT_OBSERVE, OFFICIAL_INDEX_SELECTED_READ -> 2;
+                case ICEBERG_EXTERNAL_METADATA, PAIMON_EXTERNAL_METADATA -> 1;
             };
             if (cohorts.isEmpty() || cohorts.size() > maximum || cohorts.stream().anyMatch(
                     cohort -> !validToken(cohort))) {
                 throw new IllegalArgumentException("Expected explicit independent accepted cohort");
+            }
+            var externalCohort = externalMetadataCohort(role);
+            if (externalCohort != null && !cohorts.equals(Set.of(externalCohort))) {
+                throw new IllegalArgumentException("External metadata role requires its exact isolated S3 cohort");
             }
         }
 
@@ -159,18 +167,26 @@ public final class TrustedReleaseEvidence {
         }
     }
 
+    /** Exact independently observed plugin artifact closure from the signed metadata-only report. */
+    public record ExternalMetadataArtifact(String cohort, String serviceArtifactSha256, String loaderClosureSha256,
+            String qualificationEvidenceSha256) {}
+
     /** A verified, immutable role statement; no public constructor or unchecked conversion. */
     public static final class VerifiedRole {
         private final Acceptance acceptance;
         private final Artifacts observed;
+        private final Optional<ExternalMetadataArtifact> externalMetadataArtifact;
 
-        private VerifiedRole(Acceptance acceptance, Artifacts observed) {
+        private VerifiedRole(Acceptance acceptance, Artifacts observed,
+                Optional<ExternalMetadataArtifact> externalMetadataArtifact) {
             this.acceptance = acceptance;
             this.observed = observed;
+            this.externalMetadataArtifact = externalMetadataArtifact;
         }
 
         public Acceptance acceptance() { return acceptance; }
         public Artifacts observedArtifacts() { return observed; }
+        public Optional<ExternalMetadataArtifact> externalMetadataArtifact() { return externalMetadataArtifact; }
     }
 
     /**
@@ -196,11 +212,29 @@ public final class TrustedReleaseEvidence {
         if (!equalDigest(observed.coordinatorSha256(), expected.coordinatorSha256())
                 || !equalDigest(observed.workerSha256(), expected.workerSha256())
                 || !equalDigest(observed.nativeSha256(), expected.nativeSha256())
-                || !equalDigest(observed.inventorySha256(), expected.inventorySha256())
-                || !equalDigest(digest(observation.acceptanceReport()), acceptance.acceptanceSha256())) {
+                || !equalDigest(observed.inventorySha256(), expected.inventorySha256())) {
             throw new GeneralSecurityException("Independent role acceptance does not match observed evidence");
         }
-        return new VerifiedRole(acceptance, observed);
+        var externalCohort = externalMetadataCohort(acceptance.role());
+        if (externalCohort == null) {
+            if (!equalDigest(digest(observation.acceptanceReport()), acceptance.acceptanceSha256())) {
+                throw new GeneralSecurityException("Independent role acceptance does not match observed evidence");
+            }
+            return new VerifiedRole(acceptance, observed, Optional.empty());
+        }
+        var report = ExternalMetadataArtifactReport.verify(
+                observation.acceptanceReport(), externalCohort, acceptance.acceptanceSha256());
+        return new VerifiedRole(acceptance, observed, Optional.of(new ExternalMetadataArtifact(
+                report.cohort(), report.serviceArtifactSha256(), report.loaderClosureSha256(),
+                report.qualificationEvidenceSha256())));
+    }
+
+    private static String externalMetadataCohort(Role role) {
+        return switch (role) {
+            case ICEBERG_EXTERNAL_METADATA -> "ICEBERG_S3";
+            case PAIMON_EXTERNAL_METADATA -> "PAIMON_S3";
+            default -> null;
+        };
     }
 
     private static String digest(Path artifact) throws IOException, GeneralSecurityException {

@@ -12,7 +12,8 @@ public record TrustedCoordinatorRelease(Optional<TrustedReleaseEvidence.Verified
         TrustedDatasetRelease datasets, Optional<TrustedReleaseEvidence.VerifiedRole> retainedHistory,
         TrustedRealtimeEventRelease realtimeEvents,
         Optional<TrustedReleaseEvidence.VerifiedRole> generatedSource,
-        TrustedExternalLanceRegistration externalRegistration) {
+        TrustedExternalLanceRegistration externalRegistration,
+        TrustedExternalTableMetadataRelease externalMetadata) {
     public TrustedCoordinatorRelease {
         Objects.requireNonNull(synchronous);
         Objects.requireNonNull(datasets);
@@ -20,9 +21,18 @@ public record TrustedCoordinatorRelease(Optional<TrustedReleaseEvidence.Verified
         Objects.requireNonNull(realtimeEvents);
         Objects.requireNonNull(generatedSource);
         Objects.requireNonNull(externalRegistration);
+        Objects.requireNonNull(externalMetadata);
     }
 
     /** Preserve the prior independently qualified roles without enabling generated-source observation. */
+    public TrustedCoordinatorRelease(Optional<TrustedReleaseEvidence.VerifiedRole> synchronous,
+            TrustedDatasetRelease datasets, Optional<TrustedReleaseEvidence.VerifiedRole> retainedHistory,
+            TrustedRealtimeEventRelease realtimeEvents, Optional<TrustedReleaseEvidence.VerifiedRole> generatedSource,
+            TrustedExternalLanceRegistration externalRegistration) {
+        this(synchronous, datasets, retainedHistory, realtimeEvents, generatedSource, externalRegistration,
+                TrustedExternalTableMetadataRelease.unavailable());
+    }
+
     public TrustedCoordinatorRelease(Optional<TrustedReleaseEvidence.VerifiedRole> synchronous,
             TrustedDatasetRelease datasets, Optional<TrustedReleaseEvidence.VerifiedRole> retainedHistory,
             TrustedRealtimeEventRelease realtimeEvents, Optional<TrustedReleaseEvidence.VerifiedRole> generatedSource) {

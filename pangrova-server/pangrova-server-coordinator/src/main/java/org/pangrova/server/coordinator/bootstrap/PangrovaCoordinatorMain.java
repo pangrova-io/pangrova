@@ -138,7 +138,7 @@ public final class PangrovaCoordinatorMain {
                 synchronous.map(PangrovaCoordinatorMain::synchronousPolicy), datasets.policy(synchronous),
                 history.map(proof -> retainedHistoryPolicy(proof, config.trainingDatasetSourceReadBytesPerTask())),
                 release.realtimeEvents().resolve(synchronous, datasets, history), generated,
-                release.externalRegistration().resolve(release));
+                release.externalRegistration().resolve(release), externalMetadataRoles(release));
         var deployment = CoordinatorCompactionDeployments.prepare(configuration, config);
         return new CoordinatorBootstrap(config,
                 Path.of(configuration.getString(CoordinatorOptions.ADMISSION_STATE_DIRECTORY)),
@@ -167,6 +167,16 @@ public final class PangrovaCoordinatorMain {
         return new CoordinatorQueryReleasePolicies.GeneratedSourceRole(observedCoordinator,
                 new LanceGeneratedSourceQualification(accepted.artifacts().coordinatorSha256(),
                         accepted.acceptanceSha256(), verified.observedArtifacts().inventorySha256()));
+    }
+
+    private static TrustedExternalTableMetadataRelease.Roles externalMetadataRoles(TrustedCoordinatorRelease release) {
+        var datasets = release.datasets();
+        var events = release.realtimeEvents();
+        return release.externalMetadata().resolve(java.util.stream.Stream.of(
+                release.synchronous(), release.retainedHistory(), release.generatedSource(),
+                release.externalRegistration().acceptance(), datasets.physicalVector(), datasets.terminalExport(),
+                datasets.computeExport(), datasets.publicMaterialized(), events.initializeS3(), events.initializeOss(),
+                events.publishS3()).flatMap(java.util.Optional::stream));
     }
 
     private static void requireSameHistoryCoordinatorRelease(TrustedReleaseEvidence.VerifiedRole history,
