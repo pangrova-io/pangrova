@@ -18,6 +18,8 @@ import org.pangrova.execution.api.stage.MaterializationReadScope;
 import org.pangrova.connector.api.metadata.table.SnapshotRange;
 import org.pangrova.execution.authority.MaterializationScanScope;
 import org.pangrova.materialization.api.enums.RefreshKind;
+import org.pangrova.materialization.api.domain.Generation;
+import org.pangrova.materialization.api.domain.GenerationId;
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds;
 import org.pangrova.materialization.api.enums.RetainedReadRole;
 import org.pangrova.materialization.api.refresh.RefreshContext;
@@ -40,7 +42,7 @@ import java.util.function.Function;
 /** Original exact retained Iceberg admission, shared by the qualified FULL and private incremental cohorts. */
 final class MaterializationRetainedAdmission implements MaterializationInsertAdmission {
     record RuntimeAuthority(MaterializationPlanAdmissionStore store, MaterializationRetainedReadHoldStore holds,
-            NativeMaterializationCommits commits,
+            NativeMaterializationCommits commits, Function<GenerationId, Optional<Generation>> generation,
             Function<String, ExecutionAnchor> currentAnchor, BiPredicate<String, Long> durablyCurrent,
             MaterializationExtensionRegistry extensions, Function<QuerySession, SqlCompiler> definitionCompiler,
             AccessControl accessControl) {
@@ -48,6 +50,7 @@ final class MaterializationRetainedAdmission implements MaterializationInsertAdm
             java.util.Objects.requireNonNull(store, "store");
             java.util.Objects.requireNonNull(holds, "holds");
             java.util.Objects.requireNonNull(commits, "commits");
+            java.util.Objects.requireNonNull(generation, "generation");
             java.util.Objects.requireNonNull(currentAnchor, "currentAnchor");
             java.util.Objects.requireNonNull(durablyCurrent, "durablyCurrent");
             java.util.Objects.requireNonNull(extensions, "extensions");
@@ -90,6 +93,17 @@ final class MaterializationRetainedAdmission implements MaterializationInsertAdm
                     "Admitted base does not match the held physical generation");
         }
         requireCurrent();
+    }
+
+    /** Only an already enrolled interval can enter the protected CTAS route; ordinary planning is unchanged. */
+    static Optional<MaterializationRetainedAdmission> select(ExecutionRequest request, QuerySession requester,
+            CatalogRegistry catalogs, RuntimeAuthority runtime) {
+        var kind = request.attempt().refreshKind();
+        if (request.retainedRead().isPresent() && (kind == RefreshKind.INCREMENTAL_APPEND_ONLY
+                || kind == RefreshKind.INCREMENTAL_PARTITION_REPLACE)) {
+            return Optional.of(qualifyInterval(request, requester, catalogs, runtime));
+        }
+        return selectFull(request, requester, catalogs, runtime);
     }
 
     /** Legacy numeric tokens use the existing route; an exact token never silently falls back. */
@@ -174,9 +188,9 @@ final class MaterializationRetainedAdmission implements MaterializationInsertAdm
                 provider, Optional.of(base), Optional.empty());
     }
 
-    /** Unregistered exact connector interval cohort; production CTAS still calls only selectFull. */
-    static MaterializationRetainedAdmission qualifyInterval(ExecutionRequest request, QuerySession requester,
-            CatalogRegistry catalogs, RuntimeAuthority runtime, MaterializationAdmissionEvidence.BaseRead base) {
+    /** Validate the durable role set before resolving its original producing generation. */
+    private static MaterializationRetainedAdmission qualifyInterval(ExecutionRequest request, QuerySession requester,
+            CatalogRegistry catalogs, RuntimeAuthority runtime) {
         var kind = request.attempt().refreshKind();
         if (runtime == null || (kind != RefreshKind.INCREMENTAL_PARTITION_REPLACE
                 && kind != RefreshKind.INCREMENTAL_APPEND_ONLY)
@@ -206,6 +220,14 @@ final class MaterializationRetainedAdmission implements MaterializationInsertAdm
             throw MaterializationException.capabilityUnavailable(
                     "Connector interval admission requires original exact SDK tokens");
         }
+        var scope = reservation.scope();
+        var reference = scope.base().orElseThrow();
+        var generation = runtime.generation().apply(reference.generation())
+                .filter(value -> value.producingAttempt().equals(reference.producingAttempt())).orElseThrow(() ->
+                        MaterializationException.evidenceMismatch("Original retained base generation is absent"));
+        var base = new MaterializationAdmissionEvidence.BaseRead(generation,
+                reservation.selection(RetainedReadRole.BASE_PHYSICAL).expectedPin(scope),
+                reservation.selection(RetainedReadRole.BEFORE).expectedPin(scope));
         return new MaterializationRetainedAdmission(catalogs, runtime, request, requester, target, provider,
                 Optional.of(base), Optional.of(reservation));
     }
@@ -230,6 +252,11 @@ final class MaterializationRetainedAdmission implements MaterializationInsertAdm
             throw MaterializationException.capabilityUnavailable(
                     "Qualified retained materialization requires the original requesting definer");
         }
+    }
+
+    /** Replace both selector sets with the exact members of this original protected execution. */
+    QuerySession bindReadSession(QuerySession session) {
+        return session.withSourceSnapshots(selectors()).withSourceIncrementalRanges(ranges());
     }
 
     Map<String, Long> selectors() {

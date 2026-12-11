@@ -83,7 +83,7 @@ public final class NativeCtasExecutionEngine implements ExecutionEngine {
         // Revalidate durable attempts as well as newly planned definitions before any Native dispatch.
         request.attempt().sourceVector().snapshots().forEach(MaterializationSourceReadAdmission::requireSource);
         String catalog = request.attempt().candidateTable().catalog();
-        var qualified = MaterializationRetainedAdmission.selectFull(
+        var qualified = MaterializationRetainedAdmission.select(
                 request, context.session(), catalogs, admissionAuthority);
         if (qualified.isEmpty()) {
             request.attempt().sourceVector().snapshots()
@@ -136,14 +136,17 @@ public final class NativeCtasExecutionEngine implements ExecutionEngine {
         Map<SourceRef, ChangeSetPlan> changeSets = request.plan()
                 .map(RefreshPlan::changeSets).orElse(Map.of());
         requireQualifiedSelection(changeSets);
-        Map<String, Long> snapshots = qualified.map(MaterializationRetainedAdmission::selectors)
-                .orElseGet(() -> exactSnapshots(request, rangedSources(changeSets)));
-        Map<String, SnapshotRange> ranges = incrementalRanges(changeSets);
         UserIdentity definer = new UserIdentity(request.definition().definer().name(),
                 request.definition().definerGroups(), Map.of(), Instant.now());
         org.pangrova.query.api.session.QuerySession session =
                 context.session().withUserIdentity(definer)
                         .withInternalMaterializationExecution();
+        if (qualified.isPresent()) {
+            return new StatementExecutionContext(context.stateMachine(), context.queryId(),
+                    qualified.orElseThrow().bindReadSession(session));
+        }
+        var snapshots = exactSnapshots(request, rangedSources(changeSets));
+        var ranges = incrementalRanges(changeSets);
         if (!snapshots.isEmpty()) {
             session = session.withSourceSnapshots(snapshots);
         }

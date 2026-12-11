@@ -101,6 +101,7 @@ public final class MaterializationKernelFactory {
                 new NativeCtasExecutionEngine(context, catalogs, ctas, commits, compiler,
                         new MaterializationRetainedAdmission.RuntimeAuthority(
                                 retainedAuthority.admissions(), retainedAuthority.holds(), commits,
+                                repository::findGeneration,
                                 coordination::requireExecutionAnchor, coordination::validateDurableExecutionToken,
                                 extensions, selected -> compiler.get().forSession(
                                         SessionContextConverter.toConnectorSession(selected)), accessControl)),

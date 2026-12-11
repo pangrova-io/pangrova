@@ -16,6 +16,7 @@ import org.pangrova.materialization.api.port.ExecutionRequest;
 import org.pangrova.materialization.strategy.RefreshSql;
 import org.pangrova.persistence.materialization.api.lifecycle.MaterializationPlanAdmissionStore;
 import org.pangrova.persistence.materialization.postgresql.JdbcMaterializationPlanAdmissions;
+import org.pangrova.persistence.materialization.postgresql.JdbcMaterializationRepository;
 import org.pangrova.persistence.materialization.postgresql.JdbcNativeMaterializationCommits;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.security.policy.authorization.DynamicRbacAccessControl;
@@ -196,12 +197,13 @@ final class RetainedMaterializationSchedulerFixture {
                 ? concurrentOriginalAdmission(input) : input.store();
         var authority = new MaterializationRetainedAdmission.RuntimeAuthority(admissions,
                 holdStore, new JdbcNativeMaterializationCommits(fixture.db()),
+                new JdbcMaterializationRepository(fixture.db())::findGeneration,
                 query -> anchors.current(query).orElseThrow(), (query, token) -> anchors.current(query)
                         .filter(current -> current.fencingToken() == token).isPresent(),
                 org.pangrova.materialization.extension.MaterializationExtensionRegistry.discover(
                         RetainedMaterializationSchedulerFixture.class.getClassLoader()), fixture::compiler, access);
         MaterializationRetainedAdmission admission = choose(input, base, request, authority);
-        var session = fixture.actor().withSourceSnapshots(admission.selectors()).withSourceIncrementalRanges(admission.ranges());
+        var session = admission.bindReadSession(fixture.actor());
         assertThat(session.snapshotReadFence()).isEmpty(); // separate internal route, not a weakened Dataset fence
         return new Qualified(admission, session, retainedRead);
     }
@@ -255,8 +257,8 @@ final class RetainedMaterializationSchedulerFixture {
                 == org.pangrova.materialization.api.enums.RefreshKind.INCREMENTAL_PARTITION_REPLACE
                 || request.attempt().refreshKind()
                         == org.pangrova.materialization.api.enums.RefreshKind.INCREMENTAL_APPEND_ONLY) {
-            return MaterializationRetainedAdmission.qualifyInterval(request, fixture.actor(),
-                    fixture.registry(), authority, base.orElseThrow());
+            return MaterializationRetainedAdmission.select(request, fixture.actor(), fixture.registry(), authority)
+                    .orElseThrow();
         }
         // Public CTAS selection still rejects the affected-key kind even with all genuine SDK holds.
         assertThatThrownBy(() -> MaterializationRetainedAdmission.selectFull(

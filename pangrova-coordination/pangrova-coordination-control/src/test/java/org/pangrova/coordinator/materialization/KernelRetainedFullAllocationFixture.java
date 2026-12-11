@@ -263,7 +263,7 @@ final class KernelRetainedFullAllocationFixture {
                 PartitionSpec.unpartitioned(), Map.of("format-version", "2"));
         fixture.adopt(candidate.schema(), candidate.table());
         var authority = new MaterializationRetainedAdmission.RuntimeAuthority(runtime.admissions(), runtime.holds(),
-                new JdbcNativeMaterializationCommits(fixture.db()),
+                new JdbcNativeMaterializationCommits(fixture.db()), runtime.repository()::findGeneration,
                 query -> runtime.anchors().current(query).orElseThrow(), (query, token) -> runtime.anchors().current(query)
                         .filter(current -> current.fencingToken() == token).isPresent(), extensions,
                 fixture::compiler, runtime.access());
