@@ -6,6 +6,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
+import java.util.concurrent.TimeUnit;
 
 import org.eclipse.jetty.server.Server;
 import org.pangrova.transport.http.EmbeddedHttpServerFactory;
@@ -120,6 +121,41 @@ class HttpClientFactoryTest {
                 assertThat(response.body()).isEqualTo("OK");
                 assertThat(response.headers().firstValue("X-Observed-H2c-Upgrade")).contains("false");
             }
+        }
+    }
+
+    @Test
+    void lazyTransportWorkersKeepTheirCreationContextAcrossCallerContexts() throws Exception {
+        var current = Thread.currentThread();
+        var previous = current.getContextClassLoader();
+        var owner = new ClassLoader(previous) {};
+        var caller = new ClassLoader(previous) {};
+        var request = HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/echo")).GET().build();
+        var config = new HttpClientConfig("owner", 2, Duration.ofSeconds(3), Duration.ofSeconds(10));
+        Thread worker;
+        try {
+            current.setContextClassLoader(owner);
+            try (ManagedHttpClient managed = HttpClientFactory.create(config)) {
+                current.setContextClassLoader(caller);
+                // Trigger actual lazy pool creation from a different SDK caller.
+                worker = managed.executor().submit(Thread::currentThread).get(5, TimeUnit.SECONDS);
+                assertThat(worker.getContextClassLoader()).isSameAs(owner);
+                assertThat(worker.getName()).startsWith("owner-http-client-");
+                for (int call = 0; call < 3; call++) {
+                    var response = managed.httpClient().send(request, HttpResponse.BodyHandlers.ofString());
+                    assertThat(response.statusCode()).isEqualTo(200);
+                    assertThat(response.version()).isEqualTo(HttpClient.Version.HTTP_1_1);
+                    assertThat(response.body()).isEqualTo("OK");
+                    assertThat(response.headers().firstValue("X-Observed-H2c-Upgrade")).contains("false");
+                    assertThat(current.getContextClassLoader()).isSameAs(caller);
+                }
+                assertThat(managed.executor().submit(() -> Thread.currentThread().getContextClassLoader())
+                        .get(5, TimeUnit.SECONDS)).isSameAs(owner);
+            }
+            worker.join(TimeUnit.SECONDS.toMillis(5));
+            assertThat(worker.isAlive()).isFalse();
+        } finally {
+            current.setContextClassLoader(previous);
         }
     }
 

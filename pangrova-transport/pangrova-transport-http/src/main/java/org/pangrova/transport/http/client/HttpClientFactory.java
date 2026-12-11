@@ -26,8 +26,12 @@ public final class HttpClientFactory {
         int poolSize = Math.min(config.maxConnections(), Runtime.getRuntime().availableProcessors());
         String threadPrefix = config.name() + "-http-client";
         AtomicInteger counter = new AtomicInteger(0);
+        // The transport owns its lazy executor threads, not the thread that first
+        // submits a request or the independently managed connector's SDK scope.
+        ClassLoader owner = Thread.currentThread().getContextClassLoader();
         ExecutorService executor = Executors.newFixedThreadPool(poolSize, r -> {
             Thread t = new Thread(r, threadPrefix + "-" + counter.getAndIncrement());
+            t.setContextClassLoader(owner);
             t.setDaemon(true);
             return t;
         });
