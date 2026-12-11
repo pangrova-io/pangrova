@@ -226,6 +226,43 @@ class JdbcRealtimeEventStageAuthorityTest {
                 .isEqualTo(org.pangrova.persistence.query.api.enums.WriteCommitState.PENDING);
 
         verifyTerminalReceipt(db, request, claim, authority, verified, journal, intent);
+        verifyRetainedHistory(db, base, anchor, models, fingerprint, ranges);
+    }
+
+    private static void verifyRetainedHistory(DataSource db, AcceptedSourceSnapshot base,
+            org.pangrova.execution.api.ownership.ExecutionAnchor anchor,
+            org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority models, String fingerprint,
+            List<org.pangrova.connector.api.commit.CdcSourceCommitIdentity.OffsetRange> ranges) throws Exception {
+        var key = new org.pangrova.connector.api.metadata.SourceTableKey("tenant",
+                new org.pangrova.connector.api.metadata.table.SchemaTableName("db", "records"));
+        var owner = org.pangrova.connector.api.index.SnapshotPinOwner.forTrainingDataset("b".repeat(64));
+        var identity = org.pangrova.connector.api.metadata.SourceRetentionIdentity.from(base);
+        // Actual catalog-owned original source pin, not a second staging or read authority.
+        var catalog = new JdbcManagedSourceCatalog(db, base.deployment(), ignored -> anchor,
+                new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence(), models,
+                (connection, principal, scope) -> { throw new AssertionError("History cannot acquire write authority"); });
+        assertThat(catalog.pinRetainedSnapshot(key, identity, owner).reference().membershipId())
+                .isEqualTo(base.membershipId());
+        var selection = new JdbcRetainedRealtimeEventStages.Selection(key, base, owner, fingerprint,
+                "events", "event-checkpoint", new CdcSourceIncarnation("fixture", "actual-source-incarnation"));
+        try (var connection = db.getConnection()) {
+            connection.setAutoCommit(false);
+            var first = JdbcRetainedRealtimeEventStages.read(connection, selection, "", 1);
+            assertThat(first.stages()).hasSize(1);
+            assertThat(first.nextStageSha256()).isEqualTo(first.stages().get(0).terminal().stageSha256());
+            var second = JdbcRetainedRealtimeEventStages.read(connection, selection, first.nextStageSha256(), 1);
+            assertThat(second.stages()).hasSize(1);
+            assertThat(second.nextStageSha256()).isEmpty();
+            var stages = List.of(first.stages().get(0), second.stages().get(0));
+            assertThat(stages).extracting(item -> item.extent().firstOffset())
+                    .containsExactlyInAnyOrder(ranges.get(0).startOffset(), ranges.get(1).startOffset());
+            assertThat(stages).extracting(item -> item.terminal().shardVersion()).containsExactlyInAnyOrder(2L, 3L);
+            assertThat(stages).extracting(item -> item.original().versionId()).doesNotHaveDuplicates();
+            assertThat(stages).extracting(JdbcRetainedRealtimeEventStages.Stage::originalObjectReadBytes)
+                    .containsOnly(128L);
+            connection.commit();
+        }
+        catalog.unpinRetainedSnapshot(key, identity, owner);
     }
 
     private static void verifyTerminalReceipt(DataSource db, TaskRequest request,

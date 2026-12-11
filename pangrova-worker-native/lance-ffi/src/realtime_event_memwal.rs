@@ -314,6 +314,21 @@ pub(crate) async fn observe_admitted_event_version(storage: &StorageContext,
     reference: &AcceptedSourceSnapshotRef, original_dir: &str, shard: Uuid,
     expected: RecordBatch, extent: OriginalFragmentExtent, memory_bytes: usize,
     retained_version: u64, retained_epoch: u64) -> std::result::Result<EventPublication, String> {
+    stream_admitted_event_version(storage, reference, original_dir, shard, expected, extent,
+        memory_bytes, retained_version, retained_epoch, None).await
+}
+
+/// Streams only rows actually read from the exact retained SDK shard version.
+/// The caller supplies the immutable original stage roster, holds its original
+/// accepted publication, and must not checkpoint the stage until this returns
+/// a complete observation. The sink consumes each borrowed Arrow batch before
+/// returning; one bounded key group, not the whole shard, is retained here.
+pub(crate) async fn stream_admitted_event_version(storage: &StorageContext,
+    reference: &AcceptedSourceSnapshotRef, original_dir: &str, shard: Uuid,
+    expected: RecordBatch, extent: OriginalFragmentExtent, memory_bytes: usize,
+    retained_version: u64, retained_epoch: u64,
+    output: Option<&mut (dyn FnMut(&RecordBatch) -> Result<()> + Send)>)
+        -> std::result::Result<EventPublication, String> {
     if memory_bytes == 0 || memory_bytes > MAX_EVENT_BYTES || retained_version == 0 || retained_epoch == 0 {
         return Err("Invalid original historical MemWAL observation grant".into());
     }
@@ -322,12 +337,13 @@ pub(crate) async fn observe_admitted_event_version(storage: &StorageContext,
     let (_, base) = LanceStore::from_uri_and_params(Arc::new(ObjectStoreRegistry::default()),
         &reference.dataset_uri, &storage.static_params()).await.map_err(|error| error.to_string())?;
     observe_retained_events(&original, reader, &base, original_dir, shard, expected, extent,
-        memory_bytes, retained_version, retained_epoch).await.map_err(|error| error.to_string())
+        memory_bytes, retained_version, retained_epoch, output).await.map_err(|error| error.to_string())
 }
 
 async fn observe_retained_events(original: &Dataset, reader: Arc<Dataset>, base: &Path,
     original_dir: &str, shard: Uuid, expected: RecordBatch, extent: OriginalFragmentExtent,
-    memory_bytes: usize, retained_version: u64, retained_epoch: u64) -> Result<EventPublication> {
+    memory_bytes: usize, retained_version: u64, retained_epoch: u64,
+    output: Option<&mut (dyn FnMut(&RecordBatch) -> Result<()> + Send)>) -> Result<EventPublication> {
     if event_store_incarnation(original).await? != original_dir {
         return Err(invalid("Historical event store differs from its original Native observation"));
     }
@@ -339,7 +355,7 @@ async fn observe_retained_events(original: &Dataset, reader: Arc<Dataset>, base:
         epoch: retained_epoch, expected: &expected, expected_keys: &keys, memory_bytes,
     };
     let store = lookup.open_store(reader.as_ref()).await?;
-    let (_, observation) = lookup.observe_version(reader, &store, retained_version, None).await?;
+    let (_, observation) = lookup.visit_version(reader, &store, retained_version, None, output).await?;
     if observation.found.len() != keys.len() {
         return Err(invalid("Original retained shard version lacks its complete historical stage"));
     }
@@ -515,6 +531,13 @@ impl EventLookup<'_> {
     /// This does not infer active visibility or acquire a retention hold for the version.
     async fn observe_version(&self, reader: Arc<Dataset>, store: &ShardManifestStore, version: u64,
         required_manifest: Option<&ShardManifest>) -> Result<(ShardManifest, Observation)> {
+        self.visit_version(reader, store, version, required_manifest, None).await
+    }
+
+    async fn visit_version(&self, reader: Arc<Dataset>, store: &ShardManifestStore, version: u64,
+        required_manifest: Option<&ShardManifest>,
+        mut output: Option<&mut (dyn FnMut(&RecordBatch) -> Result<()> + Send)>)
+        -> Result<(ShardManifest, Observation)> {
         let Self { shard, dir_id, epoch, expected, expected_keys, memory_bytes, .. } = self;
         let (shard, epoch, memory_bytes, dir_id) = (*shard, *epoch, *memory_bytes, *dir_id);
         let (manifest, snapshot) = reopen_original_shard(store, shard, version, epoch).await?;
@@ -527,8 +550,16 @@ impl EventLookup<'_> {
         let mut found = HashSet::new();
         // The official 15.0.0 LsmScanner recognizes this literal IN primary
         // key predicate as point lookup, not a full dataset scan.
-        let keys = expected_keys.keys().copied().collect::<Vec<_>>();
+        let mut keys = expected_keys.keys().copied().collect::<Vec<_>>();
+        if output.is_some() {
+            // Point lookup order is intentionally independent of the SDK's
+            // physical scan order. The original stage defines source order.
+            keys.sort_unstable_by_key(|key| expected_keys.get(key).copied());
+        }
         for group in keys.chunks(POINT_LOOKUP_KEYS) {
+            let mut returned = Vec::new();
+            let mut ordered = Vec::new();
+            let mut retained_bytes = expected.get_array_memory_size();
             let literals = group.iter().map(|key| format!("'{}'", key)).collect::<Vec<_>>();
             let filter = format!("{} IN ({})", EVENT_KEY, literals.join(","));
             let scanner = LsmScanner::new(reader.clone(), vec![snapshot.clone()],
@@ -547,12 +578,56 @@ impl EventLookup<'_> {
                         return Err(invalid("MemWAL returned repeated or out-of-group event identity"));
                     }
                     compare_row(expected, *expected_row, &batch, actual_row)?;
+                    if output.is_some() {
+                        ordered.push((*expected_row, returned.len(), actual_row));
+                    }
                 }
+                if output.is_some() {
+                    retained_bytes = retained_bytes.checked_add(batch.get_array_memory_size())
+                        .filter(|bytes| *bytes <= memory_bytes)
+                        .ok_or_else(|| invalid("Historical event stream exceeds its original decoded grant"))?;
+                    // Only actual SDK-returned arrays are carried to the sink.
+                    // Arrange fields in the original declared order without
+                    // copying the complete batch or substituting stage values.
+                    let schema = batch.schema();
+                    let columns = columns.iter().map(|name| schema.index_of(name))
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    let projected = batch.project(&columns)?;
+                    if !same_fields(&expected_schema, &projected.schema()) {
+                        return Err(invalid("Historical event stream differs from the declared Arrow profile"));
+                    }
+                    returned.push(projected);
+                }
+            }
+            if let Some(sink) = output.as_deref_mut() {
+                if ordered.len() != group.len() {
+                    return Err(invalid("Historical event stream lacks its complete original key group"));
+                }
+                ordered.sort_unstable_by_key(|row| row.0);
+                emit_source_order(&returned, &ordered, sink)?;
             }
         }
         let observation = Observation { base_version: reader.version_id(), shard_version: manifest.version, found };
         Ok((manifest, observation))
     }
+}
+
+/// Coalesce consecutive SDK rows without making a second copy of their payloads.
+/// The borrowed batch is consumed within the current key-group memory grant.
+fn emit_source_order(batches: &[RecordBatch], ordered: &[(usize, usize, usize)],
+    sink: &mut (dyn FnMut(&RecordBatch) -> Result<()> + Send)) -> Result<()> {
+    let mut next = 0;
+    while next < ordered.len() {
+        let (source, batch, row) = ordered[next];
+        let mut length = 1;
+        while next + length < ordered.len()
+            && ordered[next + length] == (source + length, batch, row + length) {
+            length += 1;
+        }
+        sink(&batches[batch].slice(row, length))?;
+        next += length;
+    }
+    Ok(())
 }
 
 fn compare_row(expected: &RecordBatch, expected_row: usize, actual: &RecordBatch,
@@ -712,8 +787,21 @@ mod tests {
             assert_eq!(observation.base_version, first.base_version);
             assert_eq!(observation.shard_version, first.shard_version);
             assert_eq!(observation.found, ids.into_iter().map(str::to_owned).collect::<HashSet<_>>());
+            // Actual historical SDK rows are returned in source-record order,
+            // not the point lookup's physical/key order or the latest shard's data.
+            let mut returned = Vec::new();
+            let mut sink = |batch: &RecordBatch| {
+                returned.push(batch.clone());
+                Ok(())
+            };
             let retained = observe_retained_events(&dataset, reader.clone(), &root, &details.dir_id,
-                shard, events, extent, 4 << 20, first.shard_version, first.writer_epoch).await.unwrap();
+                shard, events.clone(), extent, 4 << 20, first.shard_version, first.writer_epoch,
+                Some(&mut sink)).await.unwrap();
+            let actual = arrow_select::concat::concat_batches(&schema, returned.iter()).unwrap();
+            assert_eq!(actual.num_rows(), events.num_rows());
+            for row in 0..events.num_rows() {
+                compare_row(&events, row, &actual, row).unwrap();
+            }
             assert_eq!(retained.base_version, first.base_version);
             assert_eq!(retained.shard_version, first.shard_version);
             assert_eq!(retained.writer_epoch, first.writer_epoch);
