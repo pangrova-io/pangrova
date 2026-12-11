@@ -27,6 +27,7 @@ import org.pangrova.connector.api.metadata.ConnectorSplitSource;
 import org.pangrova.connector.api.metadata.Constraint;
 import org.pangrova.connector.api.metadata.DynamicFilter;
 import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.RetainedGenerationOutput;
 import org.pangrova.connector.api.metadata.SplitPlanningBudget;
 import org.pangrova.connector.api.metadata.table.ColumnHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
@@ -285,6 +286,10 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
 
     @Override public TableCapabilities getTableCapabilities(ConnectorSession session, ConnectorTableHandle table) {
         return table.capabilities();
+    }
+
+    @Override public Optional<RetainedGenerationOutput> generationOutputRetention(ConnectorSession session) {
+        return Optional.of(new PaimonGenerationOutputRetention(host, tenant(session)));
     }
 
     @Override public ConnectorReadSelection bindRead(ConnectorSession session, ConnectorTableHandle table) {

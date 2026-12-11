@@ -40,6 +40,17 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
+import org.pangrova.connector.api.metadata.RetainedGenerationOutput;
+import org.pangrova.connector.api.plugin.ConnectorContext;
+import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
+import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
+import org.pangrova.connector.paimon.PaimonConnectorFactory;
+import org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog;
+import org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority;
+import org.pangrova.protocol.catalog.PaimonRetainedPublication;
+import org.pangrova.security.api.authorization.DeferredAuthorizationScope.ModelSnapshot;
+import java.sql.Connection;
+import java.util.UUID;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
@@ -87,6 +98,21 @@ class PaimonPublicDatasetLifecycleIntegrationTest {
         var db = MigratedPostgres.create();
         S3SdkWireFixture.exercise(directory, "fixture-bucket", fixture ->
                 verify(db, directory, fixture.wire().endpoint()));
+    }
+
+    @Test
+    @Timeout(180)
+    void historicalGenerationHoldsItsExactAcceptedSdkOutput() throws Exception {
+        var db = MigratedPostgres.create();
+        S3SdkWireFixture.exercise(directory, "fixture-bucket", fixture ->
+                verifyGeneration(db, directory, fixture.wire().endpoint()));
+    }
+
+    static void verifyGeneration(DataSource db, Path directory, String endpoint) throws Exception {
+        var descriptor = descriptor(endpoint, StorageType.S3, CatalogDeploymentUse.SERVING);
+        new PostgresCatalogDeploymentRepository(db).saveCatalogDescriptor(descriptor);
+        var proof = publishPaimon(db, directory, descriptor).publication();
+        verifyGenerationOutput(db, descriptor, proof);
     }
 
     @Test
@@ -279,6 +305,54 @@ class PaimonPublicDatasetLifecycleIntegrationTest {
         }
         table.newAppend().appendFile(writer.toDataFile()).commit();
         return table;
+    }
+
+    private static void verifyGenerationOutput(DataSource db, CatalogDescriptor descriptor,
+            PaimonRetainedPublication old) {
+        // The actual accepted SDK publication is already historical; its producing digest and version are unchanged.
+        var source = new JdbcManagedSourceCatalog(db, old.root().deployment(), ignored -> {
+            throw new AssertionError("Metadata retention requires no new execution owner");
+        }, (c, execution, owner, incarnation, fence) -> {
+            throw new AssertionError("Metadata retention creates no mutation grant");
+        }, new CurrentModelAuthority() {
+            @Override public List<ModelSnapshot> observe(Connection c, String user, Set<String> names) {
+                throw new AssertionError();
+            }
+            @Override public void requireCurrent(Connection c, String user, List<ModelSnapshot> expected) {
+                throw new AssertionError();
+            }
+        }, (c, user, scope) -> { throw new AssertionError(); });
+        var connector = new PaimonConnectorFactory().create(descriptor.name(), descriptor.properties(),
+                new ConnectorContext() {
+                    @Override public Optional<NativeDatasetControlPlane> nativeDatasetControlPlane() {
+                        return Optional.empty();
+                    }
+                    @Override public Optional<ManagedSourceCatalog> managedSourceCatalog() {
+                        return Optional.of(source);
+                    }
+                });
+        try {
+            var session = DefaultConnectorSession.fromSessionContext(new MetadataSessionContext("owner", "lake",
+                    old.root().schema(), "UTC", "en", Map.of(), "tenant", "", "generation-retention"));
+            var name = new SchemaTableName(old.root().schema(), old.root().table());
+            var metadata = connector.getMetadata(session);
+            var hold = metadata.generationOutputRetention(session).orElseThrow();
+            var owner = SnapshotPinOwner.forMaterializationGeneration(UUID.randomUUID(), UUID.randomUUID());
+            var receipt = new RetainedGenerationOutput.Receipt(name, old.snapshot(), old.fingerprint(),
+                    old.requestSha256(), owner);
+            hold.acquire(receipt);
+            hold.acquire(receipt);
+            var selection = hold.restore(receipt).orElseThrow();
+            assertThat(selection.version()).isEqualTo(old.snapshot());
+            assertThat(selection.readIdentity()).isEqualTo(old.reference().readIdentity());
+            var selected = metadata.getTableHandle(session, name).withTimeTravelSnapshot(Long.toString(old.snapshot()));
+            hold.requireSelection(receipt, metadata.bindRead(session, selected));
+            hold.release(receipt);
+            hold.release(receipt);
+            assertThat(hold.restore(receipt)).isEmpty();
+        } finally {
+            connector.shutdown();
+        }
     }
 
     private static PaimonIssuedWorkerIntegrationTest.Published publishPaimon(DataSource db, Path directory,

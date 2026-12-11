@@ -4,6 +4,8 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.UUID;
+import org.pangrova.connector.api.metadata.RetainedGenerationOutput;
 import javax.sql.DataSource;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
@@ -29,6 +31,32 @@ public final class JdbcPaimonServingCatalog implements PaimonServingCatalog {
 
     @Override public Optional<Selected> select(SourceTableKey key, OptionalLong snapshot) {
         return selection.read(key.tenant(), (c, catalog) -> selection.select(c, key, snapshot, catalog));
+    }
+
+    @Override public Optional<PaimonRetainedPublication> retainedGenerationOutput(SourceTableKey key,
+            RetainedGenerationOutput.Receipt receipt) {
+        if (!key.table().equals(receipt.table())) {
+            throw new IllegalArgumentException("Generation owner differs from its original Paimon table");
+        }
+        receipt.owner().requireMaterializationGeneration();
+        return selection.read(key.tenant(), (c, catalog) -> {
+            try (var query = c.prepareStatement("""
+                    SELECT p.table_uuid,p.branch,p.snapshot_id,o.revoked_at FROM paimon_retained_publication_owners o
+                    JOIN paimon_catalog_publications p ON p.fingerprint=o.fingerprint
+                    WHERE o.tenant_id=? AND o.owner_id=? FOR SHARE OF o
+                    """)) {
+                query.setString(1, key.tenant());
+                query.setString(2, receipt.owner().id());
+                try (var rows = query.executeQuery()) {
+                    if (!rows.next()) return Optional.empty();
+                    var accepted = JdbcPaimonAcceptedRequests.requireSnapshot(c, rows.getObject(1, UUID.class),
+                            rows.getString(2), rows.getLong(3));
+                    PaimonServingCatalog.requireGenerationReceipt(key, receipt, scoped(accepted));
+                    // Terminal owner tombstones remain; an already released generation never acquires again.
+                    return rows.getTimestamp(4) == null ? Optional.of(accepted) : Optional.empty();
+                }
+            }
+        });
     }
 
     @Override public Optional<Initial> initial(SourceTableKey key) {

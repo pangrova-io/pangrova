@@ -5,6 +5,8 @@ import java.util.Optional;
 import java.util.OptionalLong;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
+import org.pangrova.connector.api.metadata.RetainedGenerationOutput;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 
@@ -36,6 +38,26 @@ public interface PaimonServingCatalog {
 
     /** Metadata-only empty observation; the same host must revalidate it before planning the first write. */
     default Optional<Initial> initial(SourceTableKey key) { return Optional.empty(); }
+    /** Look up only an existing active generation hold, never acquire a new owner or use the current head. */
+    default Optional<PaimonRetainedPublication> retainedGenerationOutput(SourceTableKey key,
+            RetainedGenerationOutput.Receipt receipt) {
+        throw new UnsupportedOperationException("Paimon generation retention is unsupported");
+    }
+
+    /** Paimon journal publication records the original SDK request digest, not the membership digest. */
+    static PaimonRetainedPublication requireGenerationReceipt(SourceTableKey key,
+            RetainedGenerationOutput.Receipt receipt, PaimonRetainedPublication publication) {
+        var root = publication.root();
+        if (!key.table().equals(receipt.table()) || !root.tenant().equals(key.tenant())
+                || !root.schema().equals(key.table().schema()) || !root.table().equals(key.table().table())
+                || receipt.version() != publication.snapshot()
+                || !Sha256Digests.equalSha256(receipt.fingerprint(), publication.fingerprint())
+                || !Sha256Digests.equalSha256(receipt.manifestSha256(), publication.requestSha256())) {
+            throw new IllegalStateException("Paimon generation differs from its original accepted SDK receipt");
+        }
+        return publication;
+    }
+
     List<SchemaTableName> tables(String tenant);
     void pin(PaimonRetainedPublication publication, SnapshotPinOwner owner);
     void validate(PaimonRetainedPublication publication, SnapshotPinOwner owner);
