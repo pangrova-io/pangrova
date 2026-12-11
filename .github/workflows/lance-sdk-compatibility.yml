@@ -123,6 +123,7 @@ jobs:
           "$pinned" -m pip check
           "$pinned" "$fixture/ordinary_sequence_sdk.py" "$work/official-sequence" | tee "$work/official-sequence.log"
           "$pinned" "$fixture/ordinary_managed_blob_sdk.py" "$work/official-media" | tee "$work/official-media.log"
+          "$pinned" "$fixture/scalar_index_fixtures.py" "$work/official-scalar-index" | tee "$work/official-scalar-index.log"
           src=pangrova-worker-native/src
           arrow_include="$("$pinned" -c 'import pyarrow; print(pyarrow.get_include())')"
           arrow_lib="$("$pinned" -c 'import pyarrow; print(pyarrow.get_library_dirs()[0])')"
@@ -211,6 +212,11 @@ jobs:
             modern_artifact_storage_ffi::tests::shared_filesystem_abi_put_and_read_preserve_actual_provider_receipt \
             -- --exact --test-threads=1 2>&1 | tee "$work/shared-filesystem-artifact.log"
           grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/shared-filesystem-artifact.log"
+          PANGROVA_LANCE_PARTITION_FIXTURE_ROOT="$work/official-scalar-index" \
+            cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
+              --features qualification modern_read::tests::exact_selected_sdk_scalar_count_consumes_real_index_receipts \
+              -- --exact --test-threads=1 2>&1 | tee "$work/official-scalar-index-query.log"
+          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/official-scalar-index-query.log"
           for test in \
             managed_blob_write::tests::actual_sdk_managed_blob_create_closes_candidate_and_reads_only_original_members \
             managed_blob_lease_ffi::tests::original_mixed_media_arrow_stream_is_moved_into_one_readable_sealed_stage; do
@@ -306,6 +312,8 @@ jobs:
             pangrova-worker-native/lance-ffi/target/*/release/liblance_c_ffi.a.provenance.json
             ${{ runner.temp }}/lance-ordinary-dataset/official-sequence.log
             ${{ runner.temp }}/lance-ordinary-dataset/official-media.log
+            ${{ runner.temp }}/lance-ordinary-dataset/official-scalar-index.log
+            ${{ runner.temp }}/lance-ordinary-dataset/official-scalar-index-query.log
             ${{ runner.temp }}/lance-ordinary-dataset/ordinary-dataset-test.log
             ${{ runner.temp }}/lance-ordinary-dataset/shared-filesystem-range.log
             ${{ runner.temp }}/lance-ordinary-dataset/shared-filesystem-abi.log
