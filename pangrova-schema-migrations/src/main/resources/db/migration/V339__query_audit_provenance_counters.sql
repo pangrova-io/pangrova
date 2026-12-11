@@ -35,3 +35,8 @@ ALTER TABLE query_audit_records
     ALTER COLUMN wall_time_ms DROP DEFAULT,
     ALTER COLUMN output_rows DROP DEFAULT,
     ALTER COLUMN output_rows DROP NOT NULL;
+
+-- The split-profile ledger had no publisher: the Native runtime never emitted a split completion
+-- event, so the table V102 created was decorative. It is retired forward rather than rewritten
+-- in place, because published migration bytes are immutable.
+DROP TABLE IF EXISTS query_split_profiles;

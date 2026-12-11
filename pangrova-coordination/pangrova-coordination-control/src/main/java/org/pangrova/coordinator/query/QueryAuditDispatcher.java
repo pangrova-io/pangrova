@@ -171,7 +171,7 @@ final class QueryAuditDispatcher implements org.pangrova.query.lifecycle.QueryAu
     }
 
     private void emitTerminal(String queryId, QueryStateMachine state, QueryState finalState,
-            Optional<String> error, org.pangrova.query.api.audit.QueryAuditRecord audit) {
+            Optional<String> error, QueryAuditRecord audit) {
         QueryLineageFact fact = terminalFact(queryId, state, state.getState());
         QueryLineageMetadata lineage = terminalLineage(queryId, state);
         // Cleanup already published both facts for unjournaled work. The durable journal publishes owned facts.
