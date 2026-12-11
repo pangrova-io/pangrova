@@ -124,7 +124,8 @@ class StatementDispatcherPropertyTest {
                         List.of(new CreateTableStatement.ColumnDefinition("id", org.pangrova.parser.build.type.RawSqlTypeParser.parse("INTEGER"))),
                         false, List.of(), List.of(), Optional.empty(), Map.of()),
                 new DropTableStatement(name, false),
-                new AlterTableStatement.AddColumn(name, "col", org.pangrova.parser.build.type.RawSqlTypeParser.parse("VARCHAR")),
+                new AlterTableStatement.AddColumn(name, "col", org.pangrova.parser.build.type.RawSqlTypeParser.parse("VARCHAR"),
+                        Optional.empty(), Optional.empty()),
                 new AlterTableStatement.DropColumn(name, "col"),
                 new AlterTableStatement.RenameColumn(name, "old", "new_col"),
                 new AlterTableStatement.ChangeColumnType(name, "col", org.pangrova.parser.build.type.RawSqlTypeParser.parse("BIGINT")),
@@ -140,7 +141,7 @@ class StatementDispatcherPropertyTest {
         return qualifiedNames().flatMap(name -> Arbitraries.of(
                 new InsertStatement(name, Optional.of(List.of("id")),
                         List.of(List.of(Literal.ofInteger(1)))),
-                new InsertOverwriteStatement(name, Optional.of(List.of("id")),
+                new InsertOverwriteStatement(name, Optional.of(List.of("id")), Optional.empty(),
                         List.of(List.of(Literal.ofInteger(1)))),
                 new InsertSelectStatement(name, Optional.empty(), false,
                         new SetQuery(List.of(minimalQuery()))),
@@ -204,7 +205,7 @@ class StatementDispatcherPropertyTest {
     Arbitrary<Statement> indexStatements() {
         return qualifiedNames().flatMap(name -> Arbitraries.of(
                 new CreateIndexStatement("idx", name, List.of("col"),
-                        "VECTOR", false, Map.of()),
+                        "VECTOR", false, Map.of(), false),
                 new DropIndexStatement("idx", name, false),
                 new ShowIndexesStatement(name),
                 new AlterIndexStatement("idx", name)
@@ -429,7 +430,7 @@ class StatementDispatcherPropertyTest {
         return qualifiedNames().flatMap(name -> Arbitraries.of(
                 new InsertStatement(name, Optional.of(List.of("id")),
                         List.of(List.of(Literal.ofInteger(1)))),
-                new InsertOverwriteStatement(name, Optional.of(List.of("id")),
+                new InsertOverwriteStatement(name, Optional.of(List.of("id")), Optional.empty(),
                         List.of(List.of(Literal.ofInteger(1)))),
                 new InsertSelectStatement(name, Optional.empty(), false,
                         new SetQuery(List.of(minimalQuery()))),
@@ -470,7 +471,7 @@ class StatementDispatcherPropertyTest {
         return qualifiedNames().flatMap(name -> Arbitraries.of(
                 new InsertStatement(name, Optional.of(List.of("id")),
                         List.of(List.of(Literal.ofInteger(1)))),
-                new InsertOverwriteStatement(name, Optional.of(List.of("id")),
+                new InsertOverwriteStatement(name, Optional.of(List.of("id")), Optional.empty(),
                         List.of(List.of(Literal.ofInteger(1)))),
                 new InsertSelectStatement(name, Optional.empty(), false,
                         new SetQuery(List.of(minimalQuery())))
@@ -489,7 +490,8 @@ class StatementDispatcherPropertyTest {
                         name,
                         List.of(new CreateTableStatement.ColumnDefinition("id", org.pangrova.parser.build.type.RawSqlTypeParser.parse("INTEGER"))),
                         false, List.of(), List.of(), Optional.empty(), Map.of()),
-                new AlterTableStatement.AddColumn(name, "col", org.pangrova.parser.build.type.RawSqlTypeParser.parse("VARCHAR")),
+                new AlterTableStatement.AddColumn(name, "col", org.pangrova.parser.build.type.RawSqlTypeParser.parse("VARCHAR"),
+                        Optional.empty(), Optional.empty()),
                 new AlterTableStatement.DropColumn(name, "col"),
                 new AlterTableStatement.RenameColumn(name, "old", "new_col"),
                 new AlterTableStatement.ChangeColumnType(name, "col", org.pangrova.parser.build.type.RawSqlTypeParser.parse("BIGINT"))
@@ -500,7 +502,7 @@ class StatementDispatcherPropertyTest {
     Arbitrary<Statement> indexWithTableName() {
         return qualifiedNames().flatMap(name -> Arbitraries.of(
                 new CreateIndexStatement("idx", name, List.of("col"),
-                        "VECTOR", false, Map.of()),
+                        "VECTOR", false, Map.of(), false),
                 new DropIndexStatement("idx", name, false),
                 new AlterIndexStatement("idx", name)
         ));

@@ -26,11 +26,6 @@ public record WindowSpec(
         this(Optional.empty(), partitionBy, orderBy, frame);
     }
 
-    /** Backward-compatible constructor without frame. */
-    public WindowSpec(List<Expression> partitionBy, List<SortItem> orderBy) {
-        this(Optional.empty(), partitionBy, orderBy, Optional.empty());
-    }
-
     /** Named window reference (OVER window_name). */
     public static WindowSpec ofNamedReference(String windowName) {
         return new WindowSpec(Optional.of(windowName), List.of(), List.of(), Optional.empty());

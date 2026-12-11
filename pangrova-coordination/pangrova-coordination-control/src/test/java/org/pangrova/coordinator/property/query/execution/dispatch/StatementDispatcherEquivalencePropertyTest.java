@@ -93,7 +93,8 @@ class StatementDispatcherEquivalencePropertyTest {
                         new DropTableStatement(TABLE_ID, false),
                         StatementCategory.DDL),
                 new StatementWithExpected(
-                        new AlterTableStatement.AddColumn(TABLE_ID, "col", org.pangrova.parser.build.type.RawSqlTypeParser.parse("STRING")),
+                        new AlterTableStatement.AddColumn(TABLE_ID, "col", org.pangrova.parser.build.type.RawSqlTypeParser.parse("STRING"),
+                                Optional.empty(), Optional.empty()),
                         StatementCategory.DDL),
                 new StatementWithExpected(
                         new AlterTableStatement.DropColumn(TABLE_ID, "col"),
@@ -111,7 +112,7 @@ class StatementDispatcherEquivalencePropertyTest {
                         new InsertStatement(TABLE_ID, Optional.empty(), List.of()),
                         StatementCategory.DML),
                 new StatementWithExpected(
-                        new InsertOverwriteStatement(TABLE_ID, Optional.empty(), List.of()),
+                        new InsertOverwriteStatement(TABLE_ID, Optional.empty(), Optional.empty(), List.of()),
                         StatementCategory.DML));
     }
 

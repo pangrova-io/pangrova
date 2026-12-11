@@ -171,7 +171,7 @@ class AstToSqlNodeConverterPropertyTest {
 
     private Arbitrary<Expression> starFunctionCallExpressions() {
         return Arbitraries.of("COUNT", "SUM").map(n ->
-                new StarFunctionCall(Identifier.of(n), Optional.empty()));
+                new StarFunctionCall(Identifier.of(n), Optional.empty(), Optional.empty()));
     }
 
     private Arbitrary<Expression> windowedFunctionCallExpressions() {
@@ -301,8 +301,9 @@ class AstToSqlNodeConverterPropertyTest {
                         simpleQueries(),
                         simpleQueries())
                 .as((name, cteBody, mainBody) -> {
-                    CteQuery.CteDefinition def = new CteQuery.CteDefinition(name, cteBody);
-                    return (Statement) new CteQuery(List.of(def), mainBody);
+                    CteQuery.CteDefinition def = new CteQuery.CteDefinition(name, List.of(), cteBody,
+                            Optional.empty(), Optional.empty());
+                    return (Statement) new CteQuery(false, List.of(def), mainBody);
                 });
     }
 
@@ -312,7 +313,9 @@ class AstToSqlNodeConverterPropertyTest {
                         List.of(new CreateTableStatement.ColumnDefinition("id", org.pangrova.parser.build.type.RawSqlTypeParser.parse("BIGINT"))),
                         false, List.of(), List.of(), Optional.empty(), Map.of())),
                 identifiers().map(id -> new DropTableStatement(id, false)),
-                identifiers().map(id -> new AlterTableStatement.AddColumn(id, "col", org.pangrova.parser.build.type.RawSqlTypeParser.parse("VARCHAR"))),
+                identifiers().map(id -> new AlterTableStatement.AddColumn(id, "col",
+                        org.pangrova.parser.build.type.RawSqlTypeParser.parse("VARCHAR"),
+                        Optional.empty(), Optional.empty())),
                 identifiers().map(id -> new AlterTableStatement.DropColumn(id, "col")),
                 identifiers().map(id -> new AlterTableStatement.RenameColumn(id, "old_col", "new_col")),
                 identifiers().map(id -> new AlterTableStatement.ChangeColumnType(id, "col", org.pangrova.parser.build.type.RawSqlTypeParser.parse("BIGINT"))),
@@ -324,7 +327,7 @@ class AstToSqlNodeConverterPropertyTest {
         return Arbitraries.oneOf(
                 identifiers().map(id -> new InsertStatement(id, Optional.empty(),
                         List.of(List.of(Literal.ofInteger(1))))),
-                identifiers().map(id -> new InsertOverwriteStatement(id, Optional.empty(),
+                identifiers().map(id -> new InsertOverwriteStatement(id, Optional.empty(), Optional.empty(),
                         List.of(List.of(Literal.ofInteger(1))))),
                 Combinators.combine(identifiers(), simpleQueries())
                         .as((id, q) -> (Statement) new InsertSelectStatement(id, Optional.empty(),
@@ -405,7 +408,7 @@ class AstToSqlNodeConverterPropertyTest {
         return Combinators.combine(
                         identifierExpressions().list().ofMinSize(0).ofMaxSize(2),
                         Arbitraries.just(List.<SortItem>of()))
-                .as((partBy, orderBy) -> new WindowSpec(partBy, orderBy));
+                .as((partBy, orderBy) -> new WindowSpec(Optional.empty(), partBy, orderBy, Optional.empty()));
     }
 
     private Arbitrary<String> validDates() {

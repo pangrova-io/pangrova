@@ -123,6 +123,7 @@ class StatementDispatcherRoutingPropertyTest {
                 new InsertOverwriteStatement(
                         Identifier.of("cat", "sch", "tbl"),
                         Optional.of(List.of("id")),
+                        Optional.empty(),
                         List.of(List.of(Literal.ofInteger(1)))),
                 new DeleteStatement(
                         Identifier.of("cat", "sch", "tbl"),

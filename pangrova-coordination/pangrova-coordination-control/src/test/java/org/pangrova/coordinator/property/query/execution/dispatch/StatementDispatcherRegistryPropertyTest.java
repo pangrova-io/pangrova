@@ -70,14 +70,15 @@ class StatementDispatcherRegistryPropertyTest {
                 new CreateTableStatement(TABLE_ID, List.of(), false,
                         List.of(), List.of(), Optional.empty(), Map.of()),
                 new DropTableStatement(TABLE_ID, false),
-                new AlterTableStatement.AddColumn(TABLE_ID, "col", org.pangrova.parser.build.type.RawSqlTypeParser.parse("STRING")),
+                new AlterTableStatement.AddColumn(TABLE_ID, "col", org.pangrova.parser.build.type.RawSqlTypeParser.parse("STRING"),
+                        Optional.empty(), Optional.empty()),
                 new AlterTableStatement.DropColumn(TABLE_ID, "col"),
                 new AlterTableStatement.RenameColumn(TABLE_ID, "old", "new_col"),
                 new AlterTableStatement.ChangeColumnType(TABLE_ID, "col", org.pangrova.parser.build.type.RawSqlTypeParser.parse("BIGINT")),
                 new AlterTableStatement.SetPartitionSpec(TABLE_ID, List.of()),
                 new CreateSchemaStatement(Identifier.of("cat", "sch"), false),
                 new InsertStatement(TABLE_ID, Optional.empty(), List.of()),
-                new InsertOverwriteStatement(TABLE_ID, Optional.empty(), List.of()),
+                new InsertOverwriteStatement(TABLE_ID, Optional.empty(), Optional.empty(), List.of()),
                 new DeleteStatement(TABLE_ID, Optional.empty()),
                 new UpdateStatement(TABLE_ID, List.of(), Optional.empty()));
     }

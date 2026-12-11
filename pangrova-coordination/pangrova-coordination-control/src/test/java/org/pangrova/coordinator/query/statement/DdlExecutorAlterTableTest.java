@@ -76,7 +76,8 @@ class DdlExecutorAlterTableTest {
     void addColumnCallsConnectorMetadataAddColumn() {
         AlterTableStatement stmt = new AlterTableStatement.AddColumn(
                 Identifier.of("test_cat", "default", "users"),
-                "email", org.pangrova.parser.build.type.RawSqlTypeParser.parse("VARCHAR"));
+                "email", org.pangrova.parser.build.type.RawSqlTypeParser.parse("VARCHAR"),
+                Optional.empty(), Optional.empty());
 
         ddlExecutor.executeAlterTable(stmt, statementSession());
 

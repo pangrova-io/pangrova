@@ -129,7 +129,8 @@ class AstToSqlNodeConverterTest {
 
     @Test
     void convertFunctionCall() {
-        FunctionCall fn = new FunctionCall(Identifier.of("ABS"), List.of(Literal.ofInteger(1)));
+        FunctionCall fn = new FunctionCall(Identifier.of("ABS"), List.of(Literal.ofInteger(1)),
+                false, Optional.empty());
         Query query = selectExpr(fn);
         SqlNode node = converter.convert(query);
         assertThat(node.toString()).contains("ABS");
@@ -192,7 +193,7 @@ class AstToSqlNodeConverterTest {
     @Test
     void convertInsertOverwriteStatement() {
         InsertOverwriteStatement stmt = new InsertOverwriteStatement(
-                Identifier.of("db", "tbl"), Optional.empty(),
+                Identifier.of("db", "tbl"), Optional.empty(), Optional.empty(),
                 List.of(List.of(Literal.ofInteger(1))));
         SqlNode node = converter.convert(stmt);
         assertThat(node).isInstanceOf(SqlInsert.class);
@@ -261,7 +262,8 @@ class AstToSqlNodeConverterTest {
                                 Literal.ofDecimal(new java.math.BigDecimal("0.25")),
                                 Literal.ofDecimal(new java.math.BigDecimal("0.75")))),
                         new FunctionCall(Identifier.of("FILE_FROM_URL"),
-                                List.of(Literal.ofString("https://example.invalid/a.pdf"))))));
+                                List.of(Literal.ofString("https://example.invalid/a.pdf")),
+                                false, Optional.empty()))));
 
         String sql = converter.convert(stmt).toString();
 
@@ -349,7 +351,8 @@ class AstToSqlNodeConverterTest {
     @Test
     void convertAlterTableAddColumn() {
         AlterTableStatement.AddColumn stmt = new AlterTableStatement.AddColumn(
-                Identifier.of("db", "tbl"), "new_col", org.pangrova.parser.build.type.RawSqlTypeParser.parse("VARCHAR"));
+                Identifier.of("db", "tbl"), "new_col", org.pangrova.parser.build.type.RawSqlTypeParser.parse("VARCHAR"),
+                Optional.empty(), Optional.empty());
         SqlNode node = converter.convert(stmt);
         assertThat(node).isInstanceOf(SqlBasicCall.class);
     }

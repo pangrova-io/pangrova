@@ -16,11 +16,6 @@ public record CteQuery(boolean recursive, List<CteDefinition> ctes, Statement bo
         ctes = List.copyOf(ctes);
     }
 
-    /** Backward-compatible constructor without recursive flag. */
-    public CteQuery(List<CteDefinition> ctes, Statement body) {
-        this(false, ctes, body);
-    }
-
     /**
      * A single CTE definition: name [(columns)] AS (query) [SEARCH ...] [CYCLE ...].
      */
@@ -35,11 +30,6 @@ public record CteQuery(boolean recursive, List<CteDefinition> ctes, Statement bo
             columnList = columnList != null ? List.copyOf(columnList) : List.of();
             searchClause = searchClause != null ? searchClause : Optional.empty();
             cycleClause = cycleClause != null ? cycleClause : Optional.empty();
-        }
-
-        /** Backward-compatible constructor without search/cycle/columns. */
-        public CteDefinition(String name, Statement query) {
-            this(name, List.of(), query, Optional.empty(), Optional.empty());
         }
     }
 

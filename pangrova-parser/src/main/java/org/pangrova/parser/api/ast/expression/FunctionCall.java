@@ -25,11 +25,6 @@ public record FunctionCall(Identifier name, List<Expression> arguments, boolean 
         this(name, arguments, distinct, Optional.empty());
     }
 
-    /** Convenience constructor without distinct flag (backward compatible). */
-    public FunctionCall(Identifier name, List<Expression> arguments) {
-        this(name, arguments, false, Optional.empty());
-    }
-
     @Override
     public ExpressionType type() {
         return ExpressionType.FUNCTION_CALL;

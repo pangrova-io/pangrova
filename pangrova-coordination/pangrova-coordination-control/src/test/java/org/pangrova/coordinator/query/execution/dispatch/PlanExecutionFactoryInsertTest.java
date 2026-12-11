@@ -70,7 +70,8 @@ class PlanExecutionFactoryInsertTest {
                         new ArrayConstructor(List.of(Literal.ofDecimal(new BigDecimal("0.5")),
                                 Literal.ofDecimal(new BigDecimal("1.5")))),
                         new FunctionCall(Identifier.of("FILE_FROM_URL"),
-                                List.of(Literal.ofString("https://example.invalid/a.pdf")))),
+                                List.of(Literal.ofString("https://example.invalid/a.pdf")),
+                                false, Optional.empty())),
                 List.of(Literal.ofInteger(2), Literal.ofNull(), Literal.ofNull(),
                         new ArrayConstructor(List.of(Literal.ofDecimal(new BigDecimal("2.5")),
                                 Literal.ofDecimal(new BigDecimal("3.5")))), Literal.ofNull()));

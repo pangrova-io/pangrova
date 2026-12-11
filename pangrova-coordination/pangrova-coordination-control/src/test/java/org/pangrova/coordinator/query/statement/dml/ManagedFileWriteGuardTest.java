@@ -53,6 +53,7 @@ class ManagedFileWriteGuardTest {
         return List.of(
                 Literal.ofInteger(1L),
                 new FunctionCall(Identifier.of("FILE_FROM_URL"),
-                        List.<Expression>of(Literal.ofString("s3://b/photo.jpg"))));
+                        List.<Expression>of(Literal.ofString("s3://b/photo.jpg")),
+                        false, java.util.Optional.empty()));
     }
 }

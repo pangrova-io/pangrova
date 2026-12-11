@@ -53,7 +53,7 @@ class AstTypeCompletenessTest {
     private static final Query DUMMY_QUERY = new Query(
             false, List.of(new ExpressionItem(DUMMY_ID)), List.of(), List.of(),
             java.util.Optional.empty(), List.of(), java.util.Optional.empty(),
-            java.util.Optional.empty(), List.of(), java.util.Optional.empty(),
+            java.util.Optional.empty(), List.of(), List.of(), java.util.Optional.empty(),
             java.util.Optional.empty(), java.util.Optional.empty());
 
     @Test
@@ -81,7 +81,7 @@ class AstTypeCompletenessTest {
                 new NotExpression(DUMMY_LIT),
                 new NotInExpression(DUMMY_LIT, List.of()),
                 new NotInSubqueryExpression(DUMMY_LIT, DUMMY_QUERY),
-                new StarFunctionCall(DUMMY_ID, java.util.Optional.empty()),
+                new StarFunctionCall(DUMMY_ID, java.util.Optional.empty(), java.util.Optional.empty()),
                 new SubqueryExpression(DUMMY_QUERY),
                 new SubstringExpression(DUMMY_LIT, DUMMY_LIT, DUMMY_LIT),
                 new UnaryMinusExpression(DUMMY_LIT),

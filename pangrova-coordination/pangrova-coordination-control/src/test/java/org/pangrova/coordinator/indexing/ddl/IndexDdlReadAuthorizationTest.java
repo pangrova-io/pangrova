@@ -99,7 +99,7 @@ class IndexDdlReadAuthorizationTest {
         var checkedColumns = new AtomicReference<Set<String>>();
         executor = executor(accessControl(checkedColumns, false, false, true), metadataStore(null));
         var statement = new CreateIndexStatement("idx", TABLE, List.of("COL1"),
-                "BLOOM_FILTER", false, Map.of());
+                "BLOOM_FILTER", false, Map.of(), false);
 
         assertThatThrownBy(() -> executor.executeCreateIndex(statement, SESSION))
                 .isInstanceOf(AccessDeniedException.class)
@@ -113,7 +113,7 @@ class IndexDdlReadAuthorizationTest {
         executor = executor(accessControl(checkedColumns, true, false, false), metadataStore(null),
                 table("value", "Value"));
         var statement = new CreateIndexStatement("idx", TABLE, List.of("Value"),
-                "BLOOM_FILTER", false, Map.of());
+                "BLOOM_FILTER", false, Map.of(), false);
 
         assertThatThrownBy(() -> executor.executeCreateIndex(statement, SESSION))
                 .isInstanceOf(AccessDeniedException.class).hasMessageContaining("source SELECT denied");
@@ -126,7 +126,7 @@ class IndexDdlReadAuthorizationTest {
         executor = executor(accessControl(checkedColumns, false, false, false), metadataStore(null),
                 table("value", "Value"));
         var statement = new CreateIndexStatement("idx", TABLE, List.of("VALUE"),
-                "BLOOM_FILTER", false, Map.of());
+                "BLOOM_FILTER", false, Map.of(), false);
 
         assertThatThrownBy(() -> executor.executeCreateIndex(statement, SESSION))
                 .isInstanceOf(org.pangrova.common.exception.PangrovaException.class)
@@ -207,7 +207,7 @@ class IndexDdlReadAuthorizationTest {
                 metadataStore(index(), true));
 
         var rows = executor.executeCreateIndex(new CreateIndexStatement(
-                "idx", TABLE, List.of("col1"), "BLOOM_FILTER", true, Map.of()), SESSION);
+                "idx", TABLE, List.of("col1"), "BLOOM_FILTER", true, Map.of(), false), SESSION);
 
         assertThat(rows).hasSize(1);
         assertThat(rows.get(0).getString("index_id")).isEqualTo("index-1");
@@ -233,7 +233,7 @@ class IndexDdlReadAuthorizationTest {
         executor = executor(accessControl(new AtomicReference<>(), false, false, false), store);
 
         executor.executeCreateIndex(new CreateIndexStatement(
-                "idx", TABLE, List.of("col1"), "BLOOM_FILTER", true, Map.of()), SESSION);
+                "idx", TABLE, List.of("col1"), "BLOOM_FILTER", true, Map.of(), false), SESSION);
 
         assertThat(admission.get()).isNotNull();
         assertThat(admission.get().updatedAt().getNano() % 1000).isZero();
@@ -256,7 +256,7 @@ class IndexDdlReadAuthorizationTest {
                 metadataStore(index(), true));
 
         var rows = executor.executeCreateIndex(new CreateIndexStatement(
-                "idx", TABLE, List.of("col1"), "BLOOM_FILTER", true, Map.of()), SESSION);
+                "idx", TABLE, List.of("col1"), "BLOOM_FILTER", true, Map.of(), false), SESSION);
 
         assertThat(rows).hasSize(1);
         assertThat(rows.get(0).getString("index_id")).isEqualTo("index-1");
@@ -328,7 +328,7 @@ class IndexDdlReadAuthorizationTest {
 
     private static CreateIndexStatement create() {
         return new CreateIndexStatement("idx", TABLE, List.of("col1"),
-                "BLOOM_FILTER", false, Map.of());
+                "BLOOM_FILTER", false, Map.of(), false);
     }
 
     private static IndexDescriptor index() {
