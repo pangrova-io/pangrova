@@ -1225,6 +1225,8 @@ mod tests {
                 after_object_path: String::new(),
                 object_page_size: PAGE_SIZE as u32,
                 invocation_id: "b".repeat(32),
+                ordinary_target_worker: None,
+                ordinary_target_worker_id: String::new(),
             };
             let runtime = crate::modern_read_ffi::runtime().expect("runtime");
             let expected_inputs = request.clone();
@@ -1972,6 +1974,44 @@ mod tests {
         assert_eq!(fixture.rows(&appended), appended_rows);
         assert_eq!(fixture.rows_at(&child), survivors);
         assert_eq!(fixture.rows_at(parent), before);
+    }
+
+    #[test]
+    fn empty_ordinary_append_keeps_history_and_never_claims_data_files() {
+        let fixture = OrdinaryWriterFixture::new();
+        let empty = fixture.prepare("empty-table", LanceWriteOperation::Create, None, &[&[]]);
+        let empty_append = fixture.prepare("empty-on-empty", LanceWriteOperation::Append,
+            empty.candidate.as_ref(), &[&[], &[]]);
+        assert_eq!(empty_append.row_count, 0);
+        // Two genuine winner sidecars, the aggregate transaction, and the manifest.
+        assert_eq!(empty_append.objects_count, 4);
+        assert_eq!(empty_append.inherited_membership, empty.candidate.as_ref().unwrap().membership_id);
+        let empty_manifest = fixture.snapshot(&empty_append);
+        assert!(empty_manifest.fragments.is_empty());
+        assert_sdk_row_ids(&empty_manifest, &[], 0);
+
+        let mixed = fixture.prepare("mixed-first-append", LanceWriteOperation::Append,
+            empty_append.candidate.as_ref(), &[&[], &[7, 8, 9]]);
+        assert_eq!(mixed.row_count, 3);
+        // Only the nonempty writer contributes a data file; both contribute real sidecars.
+        assert_eq!(mixed.objects_count, 5);
+        let original = fixture.snapshot(&mixed);
+        let rows = fixture.rows(&mixed);
+        assert_sdk_row_ids(&original, &[0, 1, 2], 3);
+        assert_visible_rows(&rows, &[(7, Some(7.0)), (8, None), (9, Some(9.0))], &[0, 1, 2]);
+
+        let appended = fixture.prepare("empty-on-data", LanceWriteOperation::Append,
+            mixed.candidate.as_ref(), &[&[]]);
+        assert_eq!(appended.row_count, 3);
+        assert_eq!(appended.objects_count, 3);
+        assert_eq!(appended.inherited_membership, mixed.candidate.as_ref().unwrap().membership_id);
+        let current = fixture.snapshot(&appended);
+        assert_eq!(current.fragments, original.fragments);
+        assert_sdk_row_ids(&current, &[0, 1, 2], 3);
+        assert_eq!(fixture.rows(&appended), rows);
+        assert_eq!(fixture.rows(&mixed), rows);
+        assert!(fixture.rows(&empty_append).is_empty());
+        assert!(fixture.rows(&empty).is_empty());
     }
 
     #[test]
