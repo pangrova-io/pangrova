@@ -149,6 +149,25 @@ public final class PaimonSnapshotCommitPolicy {
         return sealSelection(head, snapshot, selected, historical, checkpoint);
     }
 
+    /** The fixed-key metadata closure reuses the same immutable provider membership owner. */
+    record FixedKeyVerified(org.apache.paimon.table.FileStoreTable table,
+            PaimonManifestClosure.FixedPrimaryKeySelection inventory, VerifiedSelection sealed) {}
+
+    static FixedKeyVerified fixedPrimaryKeyCompactionMembership(Head head, String schemaFingerprint,
+            Snapshot snapshot, PaimonSharedObjectFileIO historical, PaimonManifestClosure.Budget budget,
+            Runnable checkpoint) throws IOException {
+        checkpoint.run();
+        historical.requireRetainedScope(head.scope());
+        if (snapshot.commitKind() != Snapshot.CommitKind.COMPACT) {
+            throw new IOException("Expected an original fixed primary-key compaction candidate");
+        }
+        var bound = PaimonRetainedSchema.open(head, schemaFingerprint, snapshot, historical, budget);
+        var fixed = PaimonManifestClosure.inspectFixedPrimaryKeySelection(
+                bound.table(), snapshot, historical, bound.remaining(), checkpoint);
+        return new FixedKeyVerified(bound.table(), fixed,
+                sealSelection(head, snapshot, fixed.physical(), historical, checkpoint));
+    }
+
     private static VerifiedSelection sealSelection(Head head, Snapshot snapshot,
             PaimonManifestClosure.Selection selected, PaimonSharedObjectFileIO historical, Runnable checkpoint)
             throws IOException {

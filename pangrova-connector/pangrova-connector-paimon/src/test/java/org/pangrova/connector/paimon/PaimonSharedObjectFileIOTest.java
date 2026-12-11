@@ -615,7 +615,7 @@ class PaimonSharedObjectFileIOTest {
         return snapshotInput(table, head, selected);
     }
 
-    private static PaimonSharedObjectFileIO snapshotInput(org.apache.paimon.table.FileStoreTable table,
+    static PaimonSharedObjectFileIO snapshotInput(org.apache.paimon.table.FileStoreTable table,
             PaimonSnapshotCommitPolicy.Head head, PaimonManifestClosure.Selection selected) throws IOException {
         var owner = new Owner(StorageType.S3, false);
         var route = location(owner);

@@ -27,9 +27,14 @@ final class PaimonPreparedCompactionCommit implements SnapshotCommit {
 
     private final PaimonStagedObject.Plan plan;
     private final String baseUuid;
-    private final Snapshot original;
-    private final PaimonManifestClosure.Selection originalSelection;
-    private final List<PaimonCompactionStageMessage.FileEffect> stages;
+
+    @FunctionalInterface
+    private interface CandidateProof {
+        PaimonSnapshotCommitPolicy.VerifiedSelection verify(PaimonSnapshotCommitPolicy.Head head,
+                Snapshot snapshot, PaimonSharedObjectFileIO read, Runnable checkpoint) throws IOException;
+    }
+
+    private final CandidateProof proof;
     private final PaimonCompactionAuthority.Preparation owner;
     private final Candidate candidate;
     private final Runnable active;
@@ -40,14 +45,50 @@ final class PaimonPreparedCompactionCommit implements SnapshotCommit {
     PaimonPreparedCompactionCommit(PaimonStagedObject.Plan plan, String baseUuid, Snapshot original,
             PaimonManifestClosure.Selection originalSelection, List<PaimonCompactionStageMessage.FileEffect> stages,
             PaimonCompactionAuthority.Preparation owner, Candidate candidate, Runnable active) {
+        this(plan, baseUuid, owner, candidate, active,
+                appendProof(plan.root().schemaFingerprint(), original, originalSelection, stages));
+    }
+
+    private PaimonPreparedCompactionCommit(PaimonStagedObject.Plan plan, String baseUuid,
+            PaimonCompactionAuthority.Preparation owner, Candidate candidate, Runnable active, CandidateProof proof) {
         this.plan = plan;
         this.baseUuid = baseUuid;
-        this.original = original;
-        this.originalSelection = originalSelection;
-        this.stages = List.copyOf(stages);
         this.owner = owner;
         this.candidate = candidate;
         this.active = active;
+        this.proof = proof;
+    }
+
+    /** Same catalog publication callback; fixed-key effects have their independent SDK metadata proof. */
+    static PaimonPreparedCompactionCommit fixedPrimaryKey(PaimonStagedObject.Plan plan, String baseUuid,
+            Snapshot original, PaimonManifestClosure.FixedPrimaryKeySelection originalSelection,
+            List<PaimonCompactionStageMessage.Verified> stages, PaimonCompactionAuthority.Preparation owner,
+            Candidate candidate, Runnable active) {
+        var settled = List.copyOf(stages);
+        return new PaimonPreparedCompactionCommit(plan, baseUuid, owner, candidate, active,
+                (head, snapshot, read, checkpoint) -> {
+                    var fixed = PaimonSnapshotCommitPolicy.fixedPrimaryKeyCompactionMembership(head,
+                            plan.root().schemaFingerprint(), snapshot, read,
+                            PaimonManifestClosure.Budget.maximum(), checkpoint);
+                    PaimonCompactionDelta.inspectFixedPrimaryKey(fixed.table(), original, originalSelection,
+                            snapshot, fixed.inventory(), settled, checkpoint);
+                    return fixed.sealed();
+                });
+    }
+
+    private static CandidateProof appendProof(String schemaFingerprint, Snapshot original,
+            PaimonManifestClosure.Selection originalSelection,
+            List<PaimonCompactionStageMessage.FileEffect> stages) {
+        var settled = List.copyOf(stages);
+        return (head, snapshot, read, checkpoint) -> {
+            var selection = PaimonSnapshotCommitPolicy.compactionMembership(head,
+                    schemaFingerprint, snapshot, read, PaimonManifestClosure.Budget.maximum(), checkpoint);
+            var manifest = new PaimonManifestClosure.Selection(selection.receipts().stream()
+                    .map(row -> new CatalogObjectMembership.Required(row.uri(), row.bytes())).toList(),
+                    selection.dataFiles());
+            PaimonCompactionDelta.inspect(original, originalSelection, snapshot, manifest, settled, checkpoint);
+            return selection;
+        };
     }
 
     @Override
@@ -69,12 +110,7 @@ final class PaimonPreparedCompactionCommit implements SnapshotCommit {
         PaimonCatalogProposal proposal;
         List<CatalogObjectMembership.Receipt> members;
         try (var read = candidate.open(snapshot)) {
-            var selection = PaimonSnapshotCommitPolicy.compactionMembership(head, plan.root().schemaFingerprint(),
-                    snapshot, read, PaimonManifestClosure.Budget.maximum(), active);
-            var manifest = new PaimonManifestClosure.Selection(selection.receipts().stream()
-                    .map(row -> new CatalogObjectMembership.Required(row.uri(), row.bytes())).toList(),
-                    selection.dataFiles());
-            PaimonCompactionDelta.inspect(original, originalSelection, snapshot, manifest, stages, active);
+            var selection = proof.verify(head, snapshot, read, active);
             var marked = PaimonSnapshotCommitPolicy.mark(snapshot,
                     PaimonSnapshotCommitPolicy.properties(head, selection.membership(), true));
             var request = new CommitTableRequest(head.tableId().toString(), baseUuid, marked,
