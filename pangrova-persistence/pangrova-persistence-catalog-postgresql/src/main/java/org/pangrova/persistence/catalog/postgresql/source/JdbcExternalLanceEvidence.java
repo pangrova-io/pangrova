@@ -88,8 +88,19 @@ public final class JdbcExternalLanceEvidence {
      */
     public ExternalSourceRegistration observeAndRegister(ObservationIntent intent, ManifestObserver observer)
             throws IOException {
+        return observeAndRegister(intent, observer, () -> {});
+    }
+
+    /** The admitted original host keeps its exact query and release current through both reads and final CAS. */
+    public ExternalSourceRegistration observeAndRegister(ObservationIntent intent, ManifestObserver observer,
+            Runnable requireOwner) throws IOException {
         Objects.requireNonNull(observer);
-        requireDeadline(intent);
+        Objects.requireNonNull(requireOwner);
+        Runnable requireCurrent = () -> {
+            requireDeadline(intent);
+            requireOwner.run();
+        };
+        requireCurrent.run();
         // Both independent complete body observations consume the same explicit total I/O grant.
         long observationLimit = intent.byteBudget() / 2;
         if (observationLimit == 0) throw new IllegalArgumentException("External observation exceeds its total budget");
@@ -101,22 +112,24 @@ public final class JdbcExternalLanceEvidence {
             if (!source.supportsExactVersionReads()) {
                 throw new IllegalStateException("External observation requires exact provider version reads");
             }
-            observation = observe(intent, source, observer, observationLimit);
+            observation = observe(intent, source, observer, observationLimit, requireCurrent);
         }
-        requireDeadline(intent);
+        requireCurrent.run();
         // Independent exact provider readback and original current deployment/registration CAS.
         long consumed = observation.objects().stream().mapToLong(Receipt::bytes).reduce(0L, Math::addExact);
         long remaining = Math.subtractExact(intent.byteBudget(), consumed);
-        enroll(observation, intent.location(), remaining, true, () -> requireDeadline(intent));
+        enroll(observation, intent.location(), remaining, true, requireCurrent);
         return observation.registration();
     }
 
     private ExternalLanceObservation observe(ObservationIntent intent, ObjectStoreAccessor source,
-            ManifestObserver observer, long observationLimit) throws IOException {
+            ManifestObserver observer, long observationLimit, Runnable requireCurrent) throws IOException {
         var location = intent.location();
         String modern = LanceExternalManifestCodec.manifestPath(intent.version(), true);
         String legacy = LanceExternalManifestCodec.manifestPath(intent.version(), false);
+        requireCurrent.run();
         var modernReceipt = observeIfPresent(source, location, modern);
+        requireCurrent.run();
         var legacyReceipt = observeIfPresent(source, location, legacy);
         if (modernReceipt.isPresent() == legacyReceipt.isPresent()) {
             throw new IllegalStateException("External selected manifest is absent or has ambiguous version paths");
@@ -127,22 +140,29 @@ public final class JdbcExternalLanceEvidence {
                 || manifest.sizeBytes() > observationLimit) {
             throw new IllegalArgumentException("External selected manifest exceeds its original budget");
         }
-        byte[] bytes;
+        requireCurrent.run();
+        byte[] bytes = new byte[Math.toIntExact(manifest.sizeBytes())];
         try (var input = source.openRevisionRange(location, manifest, 0, manifest.sizeBytes())) {
-            bytes = input.readNBytes(Math.toIntExact(manifest.sizeBytes()) + 1);
+            int offset = 0;
+            while (offset < bytes.length) {
+                requireCurrent.run();
+                int count = input.read(bytes, offset, Math.min(64 * 1024, bytes.length - offset));
+                if (count <= 0) throw new IOException("External selected manifest ended before its observed length");
+                offset += count;
+            }
+            requireCurrent.run();
+            if (input.read() != -1) throw new IOException("External selected manifest exceeded its observed length");
         }
-        if (bytes.length != manifest.sizeBytes()) {
-            throw new IOException("External selected manifest differs from its exact observed length");
-        }
-        requireDeadline(intent);
+        requireCurrent.run();
         var observed = observer.observe(manifestPath, bytes, intent.version(), intent.deadlineEpochMs());
         observed.requireOriginal(deployment, intent.key().tenant(), intent.version(), intent.deadlineEpochMs(),
                 manifestPath, bytes);
+        requireCurrent.run();
 
         var receipts = new ArrayList<Receipt>(observed.requiredPaths().size());
         long remaining = observationLimit - manifest.sizeBytes();
         for (String path : observed.requiredPaths()) {
-            requireDeadline(intent);
+            requireCurrent.run();
             if (path.equals(manifestPath)) {
                 receipts.add(receipt(intent, path, manifest, Sha256Digests.sha256Hex(bytes)));
                 continue;
@@ -152,7 +172,7 @@ public final class JdbcExternalLanceEvidence {
                 throw new IllegalArgumentException("External dependency inventory exceeds its original budget");
             }
             remaining -= revision.sizeBytes();
-            receipts.add(receipt(intent, path, revision, hashExact(intent, source, revision)));
+            receipts.add(receipt(intent, path, revision, hashExact(intent, source, revision, requireCurrent)));
         }
         var registration = new ExternalSourceRegistration(intent.key(), intent.registrationId(), intent.datasetUri(),
                 intent.version(), observed.schemaSha256(),
@@ -192,8 +212,9 @@ public final class JdbcExternalLanceEvidence {
                 revision.sizeBytes(), sha);
     }
 
-    private static String hashExact(ObservationIntent intent, ObjectStoreAccessor source, ExactObjectRevision revision)
-            throws IOException {
+    private static String hashExact(ObservationIntent intent, ObjectStoreAccessor source, ExactObjectRevision revision,
+            Runnable requireCurrent) throws IOException {
+        requireCurrent.run();
         var digest = Sha256Digests.sha256();
         var location = intent.location();
         source.statRevision(location, revision);
@@ -203,7 +224,7 @@ public final class JdbcExternalLanceEvidence {
                 byte[] page = new byte[64 * 1024];
                 long remaining = revision.sizeBytes();
                 while (remaining > 0) {
-                    requireDeadline(intent);
+                    requireCurrent.run();
                     int count = hashing.read(page, 0, (int) Math.min(remaining, page.length));
                     if (count <= 0) throw new IOException("External provider object ended before its observed length");
                     remaining -= count;
@@ -213,6 +234,7 @@ public final class JdbcExternalLanceEvidence {
                 }
             }
         }
+        requireCurrent.run();
         return HexFormat.of().formatHex(digest.digest());
     }
 

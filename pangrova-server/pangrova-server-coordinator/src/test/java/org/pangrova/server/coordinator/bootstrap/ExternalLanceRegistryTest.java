@@ -82,18 +82,21 @@ class ExternalLanceRegistryTest {
                 assertThat(expected.sameRegistration(current.get())).isTrue();
             }
         };
-        return new ExternalLanceRegistry(catalog, registrations, release, (descriptor, session, request) -> {
-            invocations.incrementAndGet();
-            assertThat(request.key()).isEqualTo(KEY);
-            assertThat(request.workerId()).isEqualTo(budget.workerId());
-            assertThat(request.workerIdentity()).isEqualTo(budget.workerIdentity());
-            assertThat(request.byteBudget()).isEqualTo(budget.bytes());
-            var registered = new ExternalSourceRegistration(request.key(), request.registrationId(),
-                    request.datasetUri(), request.version(), new byte[32], new byte[32], new byte[] {1},
-                    descriptor.revision());
-            current.set(registered);
-            return registered;
-        }, () -> { });
+        return new ExternalLanceRegistry(catalog, registrations, release,
+                (descriptor, session, request, requireCurrent) -> {
+                requireCurrent.run();
+                invocations.incrementAndGet();
+                assertThat(request.key()).isEqualTo(KEY);
+                assertThat(request.workerId()).isEqualTo(budget.workerId());
+                assertThat(request.workerIdentity()).isEqualTo(budget.workerIdentity());
+                assertThat(request.byteBudget()).isEqualTo(budget.bytes());
+                var registered = new ExternalSourceRegistration(request.key(), request.registrationId(),
+                        request.datasetUri(), request.version(), new byte[32], new byte[32], new byte[] {1},
+                        descriptor.revision());
+                current.set(registered);
+                requireCurrent.run();
+                return registered;
+            }, () -> { });
     }
 
     private static ConnectorSession session() {

@@ -5,6 +5,7 @@ import org.pangrova.connector.api.clustering.ClusteringMaintenance;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.connector.api.compaction.CompactionMaintenanceProvider;
 import org.pangrova.connector.api.data.ColumnarPageSink;
+import org.pangrova.connector.api.data.MutationPageSink;
 import org.pangrova.connector.api.data.ConnectorCdcPageSink;
 import org.pangrova.connector.api.data.ConnectorPageSink;
 import org.pangrova.connector.api.data.ConnectorPageSinkProvider;
@@ -77,7 +78,7 @@ final class ConnectorInvocationScope {
             TableProcedure.class,
             ConnectorSplitManager.class, ConnectorSplitSource.class,
             ConnectorPageSinkProvider.class, ConnectorPageSink.class, ConnectorCdcPageSink.class,
-            ColumnarPageSink.class,
+            ColumnarPageSink.class, MutationPageSink.class,
             ConnectorPageSourceProvider.class, ConnectorPageSource.class, ConnectorOutputHandleCodec.class,
             NativePhysicalWriteProvider.class, IncrementalScanCapability.class,
             SourceProvider.class, ConnectorIndexCapabilities.class, FileSystemAccessor.class, ColumnValueReader.class,

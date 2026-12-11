@@ -31,7 +31,7 @@ final class MutationPolicyInputs {
             Function<TableScan, RelNode> targetTransform) {
         RelNode input = modify.getInput();
         if (modify.getOperation() == TableModify.Operation.MERGE) {
-            LogicalProject project = mergeProject(input);
+            LogicalProject project = mergeProject(modify, input);
             LogicalJoin join = (LogicalJoin) project.getInput();
             var target = PhysicalMutationTarget.extract(join.getRight());
             RelNode protectedTarget = targetTransform.apply(target.scan());
@@ -57,7 +57,7 @@ final class MutationPolicyInputs {
             Function<TableScan, RelNode> targetTransform) {
         RelNode input = modify.getInput();
         if (modify.getOperation() == TableModify.Operation.MERGE) {
-            LogicalProject project = mergeProject(input);
+            LogicalProject project = mergeProject(modify, input);
             LogicalJoin join = (LogicalJoin) project.getInput();
             var target = PhysicalMutationTarget.extract(join.getRight());
             int offset = join.getLeft().getRowType().getFieldCount();
@@ -82,7 +82,11 @@ final class MutationPolicyInputs {
         return modify.copy(modify.getTraitSet(), List.of(input));
     }
 
-    private static LogicalProject mergeProject(RelNode input) {
+    private static LogicalProject mergeProject(LogicalTableModify modify, RelNode input) {
+        if (org.pangrova.planner.metadata.PlanTable.mergeMutationMode(modify)
+                == org.pangrova.connector.api.metadata.table.ConnectorTableHandle.MergeMutationMode.ORDERED_ACTIONS) {
+            return org.pangrova.planner.metadata.PlanTable.originalMergeProjection(modify);
+        }
         if (!(input instanceof LogicalProject project) || !(project.getInput() instanceof LogicalJoin)) {
             throw new IllegalArgumentException("Protected MERGE requires a project over its source/target join");
         }

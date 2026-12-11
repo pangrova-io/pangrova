@@ -468,6 +468,9 @@ public interface ConnectorMetadata
     }
 
     /** A separate original-SDK INSERT route requires explicit host deployment qualification. */
+    /** The original SDK MERGE consumes the protected planner's distinct ordered-action batch. */
+    default boolean supportsOriginalSdkMerge(ConnectorSession session, ConnectorTableHandle table) { return false; }
+
     /** An exact original SDK DELETE keeps the same publication owner as its matched-row plan. */
     default boolean supportsOriginalSdkDelete(ConnectorSession session, ConnectorTableHandle table) {
         return false;

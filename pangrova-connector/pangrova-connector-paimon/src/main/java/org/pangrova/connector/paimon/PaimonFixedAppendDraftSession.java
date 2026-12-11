@@ -27,6 +27,7 @@ final class PaimonFixedAppendDraftSession {
     private final Map<Integer, Long> observed = new HashMap<>();
     private final Map<Integer, Long> parentSequences;
     private final long logicalRowLimit;
+    private final MutationOrder mutationOrder;
 
     private PaimonFixedAppendDraftSession(FileStoreTable table, PaimonAppendOutputSlots targets,
             PaimonIssuedDraft drafts, Map<Integer, Long> parentSequences, long logicalRowLimit) {
@@ -35,6 +36,7 @@ final class PaimonFixedAppendDraftSession {
         this.drafts = drafts;
         this.parentSequences = Map.copyOf(parentSequences);
         this.logicalRowLimit = logicalRowLimit;
+        this.mutationOrder = targets.primaryKeyMerge() ? new MutationOrder(table) : null;
     }
 
     /** This writer is shared by the page sink and the original SDK draft qualification below. */
@@ -52,14 +54,52 @@ final class PaimonFixedAppendDraftSession {
     }
 
     void write(BatchTableWrite writer, InternalRow row) throws Exception {
+        var kind = row.getRowKind();
         var expected = targets.primaryKeyDelete() ? RowKind.DELETE : RowKind.INSERT;
-        if (row.getRowKind() != expected) {
+        if (targets.primaryKeyMerge() ? !List.of(RowKind.INSERT, RowKind.UPDATE_AFTER, RowKind.DELETE).contains(kind)
+                : kind != expected) {
             throw new IOException("Paimon fixed draft differs from its original operation rows");
         }
+        if (mutationOrder != null) mutationOrder.require(row);
         int bucket = writer.getBucket(row);
         targets.requireSlot(bucket, 0);
         writer.write(row, bucket);
         observed.merge(bucket, 1L, Math::addExact);
+    }
+
+    /** Uses the official SDK's key comparator and retains one detached key across borrowed batches. */
+    private static final class MutationOrder {
+        private final org.apache.paimon.utils.KeyProjectedRow keys;
+        private final org.apache.paimon.data.serializer.InternalRowSerializer serializer;
+        private final java.util.Comparator<InternalRow> comparator;
+        private int phase = -1;
+        private org.apache.paimon.data.BinaryRow previous;
+
+        MutationOrder(FileStoreTable table) {
+            keys = new org.apache.paimon.utils.KeyProjectedRow(table.rowType().getFieldIndices(
+                    table.schema().primaryKeys()));
+            serializer = new org.apache.paimon.data.serializer.InternalRowSerializer(
+                    table.schema().logicalPrimaryKeysType());
+            if (!(table.store() instanceof org.apache.paimon.KeyValueFileStore keyStore)) {
+                throw new IllegalArgumentException("Original Paimon MERGE requires its exact key store");
+            }
+            comparator = keyStore.newKeyComparator();
+        }
+
+        void require(InternalRow row) throws IOException {
+            int current = row.getRowKind() == RowKind.DELETE ? 0 : 1;
+            var projected = keys.replaceRow(row);
+            for (int field = 0; field < projected.getFieldCount(); field++) {
+                if (projected.isNullAt(field)) throw new IOException("Original MERGE key cannot be null");
+            }
+            var key = serializer.toBinaryRow(projected).copy();
+            if (current < phase || (current == phase && comparator.compare(previous, key) >= 0)) {
+                throw new IOException("Original MERGE action keys are duplicated"
+                        + " or not in exact ascending phase order");
+            }
+            phase = current;
+            previous = key;
+        }
     }
 
     List<PaimonFixedAppendMessages.Prepared> reconcile(List<CommitMessage> messages) throws IOException {

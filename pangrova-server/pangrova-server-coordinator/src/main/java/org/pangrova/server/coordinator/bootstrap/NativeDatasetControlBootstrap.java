@@ -90,7 +90,8 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
      * independent same-version external registration qualification; ordinary startup never calls this method.
      */
     ExternalSourceRegistration observeExternalLance(CatalogDescriptor catalog, ConnectorSession session,
-            ExternalLanceRegistration registration) throws IOException {
+            ExternalLanceRegistration registration, Runnable requireCurrent) throws IOException {
+        requireCurrent.run();
         JdbcManagedSourceCatalog source;
         WorkerNativeDatasetControl control;
         synchronized (this) {
@@ -113,15 +114,18 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
                 registration.registrationId(), registration.datasetUri(), registration.version(),
                 externalLanceRoute(catalog, registration), registration.byteBudget(), registration.deadlineEpochMs());
         return source.externalLanceEvidence().observeAndRegister(intent, (path, bytes, version, deadline) -> {
+            requireCurrent.run();
             var request = LanceExternalManifestObservationRequest.newBuilder()
                     .setCatalog(CatalogExecutionBindingFactory.from(catalog)).setSecurity(security)
                     .setVersion(version).setManifestRelativePath(path).setManifestBytes(ByteString.copyFrom(bytes))
                     .setManifestSha256(ProtocolChecksums.sha256(bytes)).setMetadataBudgetBytes(bytes.length)
                     .setDeadlineEpochMs(deadline).build();
-            return org.pangrova.protocol.catalog.LanceExternalManifestCodec.observed(
+            var observed = org.pangrova.protocol.catalog.LanceExternalManifestCodec.observed(
                     request, control.observeExternalManifest(session, request,
                             registration.workerId(), registration.workerIdentity()));
-        });
+            requireCurrent.run();
+            return observed;
+        }, requireCurrent);
     }
 
     /** No provider route, credential or fabricated observation enters the host registration adapter. */

@@ -25,7 +25,7 @@ namespace pangrova::write {
 
 // C++ mirror of Java WriteDescriptor — passed to beginWrite().
 struct WriteDescriptor {
-  int32_t writeMode;  // 0=INSERT, 1=OVERWRITE, 2=DELETE
+  int32_t writeMode;  // 0=INSERT, 1=OVERWRITE, 2=DELETE, 3=MERGE typed actions
   std::vector<std::pair<std::string, std::string>> columns;  // (name, type)
   std::vector<std::pair<std::string, std::string>> properties;  // (key, value)
 };

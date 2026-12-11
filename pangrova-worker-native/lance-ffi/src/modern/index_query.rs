@@ -12,6 +12,76 @@ use lance_file::reader::FileReaderOptions;
 pub(crate) const MAX_QUERY_ROWS: u64 = 4096;
 pub(super) const MAX_QUERY_FRAGMENTS: usize = 64;
 const SDK_IO_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Immutable manifest facts only. Physical coverage is not proof that the
+/// SDK returns the correct visible values: the original independent observer
+/// must still verify every admitted typed row and exact stored object.
+struct IndexCoverageFacts {
+    covered_rows: u64,
+    uncovered_fragments: Vec<(u32, u64)>,
+}
+
+fn exact_index_coverage<'a>(
+    fragments: &[(u32, u64)],
+    segments: impl IntoIterator<Item = (uuid::Uuid, &'a roaring::RoaringBitmap)>,
+) -> Result<IndexCoverageFacts> {
+    let mut original = BTreeMap::new();
+    for &(id, rows) in fragments {
+        if original.insert(id, rows).is_some() {
+            return Err(invalid("Index coverage repeats an original fragment"));
+        }
+    }
+    if original.is_empty() || original.len() > MAX_QUERY_FRAGMENTS {
+        return Err(invalid("Index coverage exceeds its bounded original fragment cohort"));
+    }
+    let mut segment_ids = HashSet::new();
+    let mut covered = HashSet::new();
+    let mut covered_rows = 0u64;
+    for (segment, bitmap) in segments {
+        if !segment_ids.insert(segment) || segment_ids.len() > MAX_QUERY_FRAGMENTS
+            || bitmap.is_empty() || bitmap.len() > original.len() as u64 {
+            return Err(invalid("Index coverage differs from an exact bounded segment cohort"));
+        }
+        for fragment in bitmap.iter() {
+            let rows = original.get(&fragment)
+                .ok_or_else(|| invalid("Index segment refers outside the original manifest"))?;
+            if !covered.insert(fragment) {
+                return Err(invalid("Index segments repeat an original fragment"));
+            }
+            covered_rows = covered_rows.checked_add(*rows)
+                .ok_or_else(|| invalid("Index coverage physical row count overflow"))?;
+        }
+    }
+    let uncovered_fragments = original.into_iter()
+        .filter(|(id, _)| !covered.contains(id)).collect();
+    Ok(IndexCoverageFacts { covered_rows, uncovered_fragments })
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    use roaring::RoaringBitmap;
+
+    #[test]
+    fn reports_original_fragment_rows_for_disjoint_and_uncovered_segments() {
+        // A complete historical segment and its independent append segment
+        // describe exact, non-contiguous immutable fragment IDs.  The next
+        // original fragment is intentionally not indexed yet.
+        let original = [(19, 3), (4, 9), (38, 7), (7, 5)];
+        let first = RoaringBitmap::from_iter([4, 7]);
+        let second = RoaringBitmap::from_iter([19]);
+        let third = RoaringBitmap::from_iter([38]);
+        let a = uuid::Uuid::from_u128(1);
+        let b = uuid::Uuid::from_u128(2);
+        let c = uuid::Uuid::from_u128(3);
+        let partial = exact_index_coverage(&original, [(a, &first), (b, &second)]).unwrap();
+        assert_eq!(partial.covered_rows, 17);
+        assert_eq!(partial.uncovered_fragments, vec![(38, 7)]);
+        let complete = exact_index_coverage(&original, [(a, &first), (b, &second), (c, &third)]).unwrap();
+        assert_eq!(complete.covered_rows, 24);
+        assert!(complete.uncovered_fragments.is_empty());
+    }
+}
 // Keep both bounded SDK row-domain conversion and the independently validated
 // stable scope within the caller's decoded reservation. A current physical
 // address is not itself the stable ID, even for one immutable snapshot.
@@ -533,9 +603,8 @@ impl SnapshotReadSession {
         }
         let coverage = segment.fragment_bitmap.as_ref()
             .ok_or_else(|| invalid("Selected scalar segment has unknown coverage"))?;
-        if coverage.len() != fragments.len() as u64
-            || fragments.iter().any(|(id, _)| !coverage.contains(*id))
-        {
+        let facts = exact_index_coverage(&fragments, [(segment.uuid, coverage)])?;
+        if facts.covered_rows != rows || !facts.uncovered_fragments.is_empty() {
             return Err(invalid("Selected scalar segment does not cover the whole snapshot"));
         }
 

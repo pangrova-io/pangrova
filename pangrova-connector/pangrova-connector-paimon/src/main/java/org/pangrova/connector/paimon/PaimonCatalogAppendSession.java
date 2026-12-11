@@ -278,7 +278,8 @@ public final class PaimonCatalogAppendSession {
         requireFixedSchema(decoder, options, primaryKey, fixed.size());
         var mode = fixed.get(0).receipt().mode();
         if (primaryKey == (mode == org.pangrova.protocol.catalog.PaimonFixedIssuedOutputs.Mode.APPEND)
-                || (mode == org.pangrova.protocol.catalog.PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_DELETE
+                || ((mode == org.pangrova.protocol.catalog.PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_DELETE
+                        || mode == org.pangrova.protocol.catalog.PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_MERGE)
                         && plan.parentSnapshot() <= 0)) {
             throw new IllegalArgumentException("Fixed Paimon mutation mode differs from original SDK schema");
         }
@@ -289,7 +290,7 @@ public final class PaimonCatalogAppendSession {
             for (var bucket : worker.receipt().results()) {
                 messages.add(PaimonFixedAppendMessages.decode(bucket, options.bucket(),
                         plan.root().schemaId(), plan.parentSnapshot(), plan.root().scope().tableRoot(),
-                        mode == org.pangrova.protocol.catalog.PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_DELETE));
+                        mode));
             }
         }
         for (var worker : fixed) {
@@ -327,8 +328,7 @@ public final class PaimonCatalogAppendSession {
             var message = (org.apache.paimon.table.sink.CommitMessageImpl) messages.get(i);
             var actual = PaimonFixedPrimaryKeyWriteEffect.inspect(table, message, plan.parentSnapshot(),
                     sequences.getOrDefault(message.bucket(), -1L), expected.inputRows(), logicalRowLimit,
-                    worker.receipt().mode() == org.pangrova.protocol.catalog.PaimonFixedIssuedOutputs
-                            .Mode.PRIMARY_KEY_DELETE);
+                    worker.receipt().mode());
             if (!actual.equals(expected)) {
                 throw new IOException("Paimon primary-key original SDK logical output differs after readback");
             }

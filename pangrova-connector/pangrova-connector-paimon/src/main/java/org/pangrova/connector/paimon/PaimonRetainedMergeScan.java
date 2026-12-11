@@ -4,7 +4,6 @@ import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.table.source.DataSplit;
-import org.apache.paimon.types.RowKind;
 import org.apache.paimon.io.DataFileMeta;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
@@ -110,7 +109,9 @@ final class PaimonRetainedMergeScan {
             for (var batch = reader.readBatch(); batch != null; batch = reader.readBatch()) {
                 try {
                     for (var row = batch.next(); row != null; row = batch.next()) {
-                        if (logical == physical || row.getRowKind() != RowKind.INSERT) {
+                        // A bounded snapshot read includes the official visible add row kinds
+                        // INSERT and UPDATE_AFTER, never UPDATE_BEFORE or DELETE.
+                        if (logical == physical || !row.getRowKind().isAdd()) {
                             throw new IOException("Retained Paimon logical group differs from its physical bound");
                         }
                         consumer.accept(row);

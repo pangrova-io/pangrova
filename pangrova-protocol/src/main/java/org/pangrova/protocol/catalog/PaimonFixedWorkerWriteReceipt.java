@@ -25,6 +25,7 @@ public final class PaimonFixedWorkerWriteReceipt {
     private static final int MAGIC = 0x50504631; // PPF1: ordinary append unchanged
     private static final int PRIMARY_KEY_MAGIC = 0x50504b31; // PPK1: one original PK writer
     private static final int PRIMARY_KEY_DELETE_MAGIC = 0x50504431; // PPD1: original primary-key DELETE
+    private static final int PRIMARY_KEY_MERGE_MAGIC = 0x50504d31; // PPM1: original primary-key MERGE
     private static final int MAX_SEAL_BYTES = 65536;
     private static final int MAX_URI_BYTES = 8192;
     private static final int MAX_REVISION_BYTES = 16384;
@@ -93,7 +94,7 @@ public final class PaimonFixedWorkerWriteReceipt {
                 || !Sha256Digests.isSha256Hex(allocationSha256) || !Sha256Digests.isSha256Hex(seedSha256)
                 || dataPrefix == null || dataPrefix.length() > 128 || buckets <= 0 || slots <= 0
                 || buckets > PaimonFixedIssuedOutputs.MAX_SLOTS / slots || buckets * slots < 2
-                || (results.isEmpty() && mode != PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_DELETE)
+                || (results.isEmpty() && !mutationMode(mode))
                 || results.size() > buckets) {
             throw new IllegalArgumentException("Incomplete original fixed Paimon Worker receipt");
         }
@@ -146,6 +147,11 @@ public final class PaimonFixedWorkerWriteReceipt {
     public boolean emptyDelete() {
         return mode == PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_DELETE && results.isEmpty();
     }
+    public boolean emptyMutation() { return mutationMode(mode) && results.isEmpty(); }
+    private static boolean mutationMode(PaimonFixedIssuedOutputs.Mode mode) {
+        return mode == PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_DELETE
+                || mode == PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_MERGE;
+    }
 
     /** Reconstructs the immutable original allocation from the locked plan and handle. */
     public PaimonFixedIssuedOutputs restoreAllocation(PaimonStagedObject.Plan plan, String handleSha256) {
@@ -185,6 +191,7 @@ public final class PaimonFixedWorkerWriteReceipt {
                     case APPEND -> MAGIC;
                     case PRIMARY_KEY_INSERT -> PRIMARY_KEY_MAGIC;
                     case PRIMARY_KEY_DELETE -> PRIMARY_KEY_DELETE_MAGIC;
+                    case PRIMARY_KEY_MERGE -> PRIMARY_KEY_MERGE_MAGIC;
                 });
                 field(out, seal, MAX_SEAL_BYTES);
                 text(out, allocationSha256, 64);
@@ -228,10 +235,12 @@ public final class PaimonFixedWorkerWriteReceipt {
         }
     }
 
+    /** Recognizes a fixed ordinary write receipt without changing its mode semantics. */
     public static boolean isEnvelope(byte[] bytes) {
         return SdkWorkerWriteReceipt.isEnvelope(MAGIC, bytes)
                 || SdkWorkerWriteReceipt.isEnvelope(PRIMARY_KEY_MAGIC, bytes)
-                || SdkWorkerWriteReceipt.isEnvelope(PRIMARY_KEY_DELETE_MAGIC, bytes);
+                || SdkWorkerWriteReceipt.isEnvelope(PRIMARY_KEY_DELETE_MAGIC, bytes)
+                || SdkWorkerWriteReceipt.isEnvelope(PRIMARY_KEY_MERGE_MAGIC, bytes);
     }
 
     /** Decodes the exact canonical complete receipt without a legacy fallback. */
@@ -244,6 +253,7 @@ public final class PaimonFixedWorkerWriteReceipt {
                 case MAGIC -> PaimonFixedIssuedOutputs.Mode.APPEND;
                 case PRIMARY_KEY_MAGIC -> PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_INSERT;
                 case PRIMARY_KEY_DELETE_MAGIC -> PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_DELETE;
+                case PRIMARY_KEY_MERGE_MAGIC -> PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_MERGE;
                 default -> throw new IOException("Invalid original fixed Paimon receipt mode");
             };
             byte[] seal = field(in, MAX_SEAL_BYTES);
@@ -253,7 +263,7 @@ public final class PaimonFixedWorkerWriteReceipt {
             int buckets = in.readInt();
             int slots = in.readInt();
             int count = in.readInt();
-            if (count != 0 || mode != PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_DELETE) {
+            if (count != 0 || !mutationMode(mode)) {
                 count = boundedCount(count);
             }
             var results = new ArrayList<Bucket>(count);

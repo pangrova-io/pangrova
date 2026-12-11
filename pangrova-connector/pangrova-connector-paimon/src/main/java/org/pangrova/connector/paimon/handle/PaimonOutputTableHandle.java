@@ -69,8 +69,8 @@ public record PaimonOutputTableHandle(
     private static void requireAuthoritativeAppend(String schemaName, String tableName, String tableLocation,
             String tableUuid, String schemaFingerprint, Layout layout, WriteSemantics write) {
         var selected = write.authoritativeAppend().orElseThrow();
-        if (write.physicalAllocation().isPresent() || !List.of("INSERT", "DELETE").contains(write.mode())
-                || ("DELETE".equals(write.mode()) && (layout.primaryKeys().isEmpty() || selected.snapshot() <= 0))
+        if (write.physicalAllocation().isPresent() || !List.of("INSERT", "DELETE", "MERGE").contains(write.mode())
+                || (!"INSERT".equals(write.mode()) && (layout.primaryKeys().isEmpty() || selected.snapshot() <= 0))
                 || !write.overwritePartition().isEmpty()
                 || write.baseSnapshotId() != selected.workerBaseSnapshot()) {
             throw new IllegalArgumentException("Authoritative Paimon append requires the exclusive ordinary layout");
@@ -158,7 +158,7 @@ public record PaimonOutputTableHandle(
      */
     @Override
     public boolean requiresSingleCdcRange() {
-        return "MERGE".equals(mode());
+        return "MERGE".equals(mode()) && authoritativeAppend().isEmpty();
     }
 
     @Override

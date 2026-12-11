@@ -2,6 +2,7 @@ package org.pangrova.coordinator.query.execution;
 
 import static org.pangrova.common.validation.Preconditions.checkNotNull;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle.DeleteMutationMode;
+import org.pangrova.connector.api.metadata.table.ConnectorTableHandle.MergeMutationMode;
 
 /**
  * Carries DML operation metadata through the dispatch chain so that
@@ -19,11 +20,20 @@ public record DmlWriteContext(
         org.pangrova.connector.api.metadata.table.QualifiedTableName targetTable,
         String writeMode,
         java.util.List<String> partitionSpec,
-        java.util.Optional<WritePolicyObservation> policyObservation, DeleteMutationMode deleteMutationMode) {
+        java.util.Optional<WritePolicyObservation> policyObservation, DeleteMutationMode deleteMutationMode,
+        MergeMutationMode mergeMutationMode) {
 
     public DmlWriteContext(org.pangrova.connector.api.metadata.table.QualifiedTableName targetTable, String writeMode,
             java.util.List<String> partitionSpec, java.util.Optional<WritePolicyObservation> policyObservation) {
-        this(targetTable, writeMode, partitionSpec, policyObservation, DeleteMutationMode.COPY_ON_WRITE);
+        this(targetTable, writeMode, partitionSpec, policyObservation, DeleteMutationMode.COPY_ON_WRITE,
+                MergeMutationMode.COPY_ON_WRITE);
+    }
+
+    public DmlWriteContext(org.pangrova.connector.api.metadata.table.QualifiedTableName targetTable, String writeMode,
+            java.util.List<String> partitionSpec, java.util.Optional<WritePolicyObservation> policyObservation,
+            DeleteMutationMode deleteMutationMode) {
+        this(targetTable, writeMode, partitionSpec, policyObservation, deleteMutationMode,
+                MergeMutationMode.COPY_ON_WRITE);
     }
 
     public DmlWriteContext {
@@ -42,6 +52,10 @@ public record DmlWriteContext(
         partitionSpec = java.util.List.copyOf(partitionSpec);
         policyObservation = java.util.Objects.requireNonNull(policyObservation, "policyObservation");
         deleteMutationMode = java.util.Objects.requireNonNull(deleteMutationMode, "deleteMutationMode");
+        mergeMutationMode = java.util.Objects.requireNonNull(mergeMutationMode, "mergeMutationMode");
+        if (mergeMutationMode == MergeMutationMode.ORDERED_ACTIONS && !"MERGE".equals(writeMode)) {
+            throw new IllegalArgumentException("Ordered-action mutation requires the original MERGE mode");
+        }
         if (deleteMutationMode == DeleteMutationMode.MATCHED_ROWS && !"DELETE".equals(writeMode)) {
             throw new IllegalArgumentException("Matched-row mutation requires the original DELETE mode");
         }

@@ -78,6 +78,45 @@ public final class IssuedSdkWorkerTestDriver {
         return produceBatches(request, handle, resolver, afterBind, new Long[] {value});
     }
 
+    /** Actual typed ordinary Native write input; MERGE control is an extra canonical INTEGER vector. */
+    public static byte[] produceKeyPayload(TaskRequest request, ConnectorOutputTableHandle handle,
+            CatalogResourceResolver resolver, long[][]... pages) throws IOException {
+        var mode = DmlOperation.valueOf(handle.writeMode());
+        boolean mutation = mode == DmlOperation.MERGE;
+        String task = request.getAttempt().getTaskId();
+        var columns = new java.util.ArrayList<WriteDescriptor.ColumnSchema>();
+        columns.add(new WriteDescriptor.ColumnSchema(mutation ? physical(0) : "id", "BIGINT"));
+        columns.add(new WriteDescriptor.ColumnSchema(mutation ? physical(1) : "payload", "BIGINT"));
+        if (mutation) columns.add(new WriteDescriptor.ColumnSchema(physical(2), "INTEGER"));
+        try (var executor = new NativeWriteExecutor(resolver)) {
+            executor.bindTask(task, request);
+            try {
+                long write = executor.beginWrite(new WriteDescriptor(mode, columns,
+                        Map.of("taskId", task, WriteDescriptor.FILE_FORMAT_PROPERTY, "PARQUET")));
+                long rows = 0;
+                for (long[][] page : pages) {
+                    byte[] arrow = NativeWriteBatchStreams.keyPayload(page, mutation);
+                    executor.appendDirectBatch(write, NativeWriteBatchStreams.range(arrow, true), page.length,
+                            columns.size());
+                    rows = Math.addExact(rows, page.length);
+                }
+                var result = executor.commitWrite(write);
+                assertThat(result.rowsWritten()).isEqualTo(rows);
+                var retained = new java.util.concurrent.atomic.AtomicReference<byte[]>();
+                executor.releaseTask(task, retained::set);
+                assertThat(retained.get()).containsExactly(result.commitMetadata());
+                assertThat(executor.drainCommitMetadataForTask(task)).isEmpty();
+                return retained.get();
+            } finally {
+                executor.releaseTask(task);
+            }
+        }
+    }
+
+    private static String physical(int ordinal) {
+        return org.pangrova.protocol.substrait.SubstraitRelationLayout.physicalAlias(ordinal);
+    }
+
     /** All original pages share one Worker session and one original physical allocation. */
     public static byte[] produceBatches(TaskRequest request, ConnectorOutputTableHandle handle,
             CatalogResourceResolver resolver, Runnable afterBind, Long[]... pages) throws IOException {

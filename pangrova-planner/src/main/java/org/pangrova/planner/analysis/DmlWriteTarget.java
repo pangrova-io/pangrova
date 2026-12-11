@@ -27,18 +27,28 @@ public record DmlWriteTarget(
         List<String> qualifiedTableName,
         PlannedDmlOperation operation,
         Optional<WriteDeclarationSnapshot> declaration,
-        org.pangrova.connector.api.metadata.table.ConnectorTableHandle.DeleteMutationMode deleteMutationMode
+        org.pangrova.connector.api.metadata.table.ConnectorTableHandle.DeleteMutationMode deleteMutationMode,
+        org.pangrova.connector.api.metadata.table.ConnectorTableHandle.MergeMutationMode mergeMutationMode
 ) {
     public DmlWriteTarget(List<String> qualifiedTableName, PlannedDmlOperation operation,
             Optional<WriteDeclarationSnapshot> declaration) {
         this(qualifiedTableName, operation, declaration,
-                org.pangrova.connector.api.metadata.table.ConnectorTableHandle.DeleteMutationMode.COPY_ON_WRITE);
+                org.pangrova.connector.api.metadata.table.ConnectorTableHandle.DeleteMutationMode.COPY_ON_WRITE,
+                org.pangrova.connector.api.metadata.table.ConnectorTableHandle.MergeMutationMode.COPY_ON_WRITE);
+    }
+
+    public DmlWriteTarget(List<String> name, PlannedDmlOperation operation,
+            Optional<WriteDeclarationSnapshot> declaration,
+            org.pangrova.connector.api.metadata.table.ConnectorTableHandle.DeleteMutationMode deleteMode) {
+        this(name, operation, declaration, deleteMode,
+                org.pangrova.connector.api.metadata.table.ConnectorTableHandle.MergeMutationMode.COPY_ON_WRITE);
     }
 
     public DmlWriteTarget {
         qualifiedTableName = List.copyOf(qualifiedTableName);
         Objects.requireNonNull(declaration, "declaration");
         Objects.requireNonNull(deleteMutationMode, "deleteMutationMode");
+        Objects.requireNonNull(mergeMutationMode, "mergeMutationMode");
         if (operation == null) {
             throw new NullPointerException("operation must not be null");
         }

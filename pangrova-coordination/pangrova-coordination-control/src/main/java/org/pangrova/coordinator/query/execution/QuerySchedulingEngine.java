@@ -317,6 +317,9 @@ final class QuerySchedulingEngine {
             case "DELETE" -> context.deleteMutationMode() == ConnectorTableHandle.DeleteMutationMode.MATCHED_ROWS
                     && table.plannedDeleteMode() == context.deleteMutationMode()
                     && metadata.supportsOriginalSdkDelete(connectorSession, table);
+            case "MERGE" -> context.mergeMutationMode() == ConnectorTableHandle.MergeMutationMode.ORDERED_ACTIONS
+                    && table.mergeMutationMode() == context.mergeMutationMode()
+                    && metadata.supportsOriginalSdkMerge(connectorSession, table);
             default -> false;
         };
     }
@@ -474,7 +477,12 @@ final class QuerySchedulingEngine {
             throw new PangrovaException(PangrovaErrorCode.CONNECTOR_UNSUPPORTED_OPERATION,
                     "Matched-row DELETE requires its explicitly qualified original SDK role");
         }
-        if (requiresDelete && !capabilities.supportsDelete() && !("DELETE".equals(mode) && sdkWrite)) {
+        if (context.mergeMutationMode() == ConnectorTableHandle.MergeMutationMode.ORDERED_ACTIONS
+                && (!sdkWrite || table.mergeMutationMode() != context.mergeMutationMode())) {
+            throw new PangrovaException(PangrovaErrorCode.CONNECTOR_UNSUPPORTED_OPERATION,
+                    "Ordered-action MERGE requires its explicitly qualified original SDK role");
+        }
+        if (requiresDelete && !capabilities.supportsDelete() && !sdkWrite) {
             throw new PangrovaException(PangrovaErrorCode.CONNECTOR_UNSUPPORTED_OPERATION,
                     metadata.getClass().getSimpleName() + " does not support "
                             + mode + " on " + target + " (no delete capability declared)");
@@ -493,7 +501,9 @@ final class QuerySchedulingEngine {
             case "INSERT" -> metadata.beginInsert(session, table);
             case "DELETE" -> context.deleteMutationMode() == ConnectorTableHandle.DeleteMutationMode.MATCHED_ROWS
                     ? metadata.beginDelete(session, table) : overwrite(metadata, session, table, context);
-            case "OVERWRITE", "UPDATE", "MERGE" -> overwrite(metadata, session, table, context);
+            case "MERGE" -> context.mergeMutationMode() == ConnectorTableHandle.MergeMutationMode.ORDERED_ACTIONS
+                    ? metadata.beginMerge(session, table) : overwrite(metadata, session, table, context);
+            case "OVERWRITE", "UPDATE" -> overwrite(metadata, session, table, context);
             default -> throw new IllegalArgumentException(
                     "Unsupported distributed write mode: " + context.writeMode());
         };

@@ -50,7 +50,8 @@ import java.util.function.Supplier;
 
 /** Private original-inventory Worker SDK PageSink. No mutable Paimon catalog, data rename or public route. */
 @Internal
-public final class PaimonIssuedPageSink implements ColumnarPageSink {
+public final class PaimonIssuedPageSink implements ColumnarPageSink,
+        org.pangrova.connector.api.data.MutationPageSink {
     @Internal
     public static final class Permit {
         private final PaimonIssuedWrite allocation;
@@ -144,8 +145,8 @@ public final class PaimonIssuedPageSink implements ColumnarPageSink {
 
     private static void requireHandle(PaimonRetainedPublication.Root root, PaimonOutputTableHandle handle) {
         var schema = TableSchema.fromJson(handle.authoritativeAppend().orElseThrow().seed().json());
-        if (!List.of("INSERT", "DELETE").contains(handle.writeMode())
-                || ("DELETE".equals(handle.writeMode()) && (handle.primaryKeys().isEmpty()
+        if (!List.of("INSERT", "DELETE", "MERGE").contains(handle.writeMode())
+                || (!"INSERT".equals(handle.writeMode()) && (handle.primaryKeys().isEmpty()
                         || handle.baseSnapshotId() <= 0)) || !schema.primaryKeys().equals(handle.primaryKeys())
                 || (!handle.primaryKeys().isEmpty() && !PaimonFixedPrimaryKeyWriteEffect.supportsInsert(schema))
                 || !handle.partitionKeys().isEmpty()
@@ -339,6 +340,7 @@ public final class PaimonIssuedPageSink implements ColumnarPageSink {
 
     @Override public synchronized void appendPage(Page page) {
         requireOpen();
+        requireOrdinaryRows();
         try {
             for (var row : page.rows()) {
                 if (!java.util.Set.copyOf(columns).equals(row.columnNames())) {
@@ -360,6 +362,7 @@ public final class PaimonIssuedPageSink implements ColumnarPageSink {
 
     @Override public synchronized void appendColumnarBatch(ReadableBatch batch) {
         requireOpen();
+        requireOrdinaryRows();
         if (!columns.equals(batch.columns())) {
             stopped = true;
             throw new IllegalArgumentException("Paimon Worker columnar schema differs");
@@ -375,6 +378,35 @@ public final class PaimonIssuedPageSink implements ColumnarPageSink {
         }
     }
 
+    private void requireOrdinaryRows() {
+        if (fixed != null && fixed.output().slots().primaryKeyMerge()) {
+            throw new IllegalArgumentException("Original Paimon MERGE requires distinct typed actions");
+        }
+    }
+
+    @Override public synchronized void appendMutationBatch(ReadableBatch batch,
+            java.util.function.IntFunction<org.pangrova.connector.api.data.RowMutationAction> actions) {
+        requireOpen();
+        if (fixed == null || !fixed.output().slots().primaryKeyMerge() || !columns.equals(batch.columns())) {
+            stopped = true;
+            throw new IllegalArgumentException("Original Paimon mutation batch differs from its exact task");
+        }
+        int[] ordinals = java.util.stream.IntStream.range(0, columns.size()).toArray();
+        try {
+            for (int row = 0; row < batch.rowCount(); row++) {
+                RowKind kind = switch (actions.apply(row)) {
+                    case INSERT -> RowKind.INSERT;
+                    case UPDATE_AFTER -> RowKind.UPDATE_AFTER;
+                    case DELETE -> RowKind.DELETE;
+                };
+                write(converter.convertColumnarRow(batch, row, ordinals, kind));
+            }
+        } catch (Exception failure) {
+            stopped = true;
+            throw new IllegalStateException("Paimon original SQL mutation batch failed", failure);
+        }
+    }
+
     @Override public synchronized byte[] finishWithMetadata() {
         if (finished != null) return finished.clone();
         requireOpen();
@@ -382,7 +414,8 @@ public final class PaimonIssuedPageSink implements ColumnarPageSink {
         try {
             if (rows == 0) {
                 closeWriter();
-                if (fixed != null && fixed.output().slots().primaryKeyDelete()) {
+                if (fixed != null && (fixed.output().slots().primaryKeyDelete()
+                        || fixed.output().slots().primaryKeyMerge())) {
                     var output = fixed.output();
                     output.admission().requireOriginal(output.authority());
                     if (!draft.completedSlots().isEmpty()) {

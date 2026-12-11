@@ -107,6 +107,16 @@ public final class SubstraitConverter {
             // its Substrait input is the relation consumed by the Native writer.
             List<String> targetNames = SubstraitFieldNames.flatten(
                     PlanTable.require(modify).getRowType(), List.of());
+            if (OriginalMergeAction.selected(modify) != OriginalMergeAction.NONE) {
+                if (emittedNameCount != targetNames.size() + 1) {
+                    throw new SubstraitConversionException(org.pangrova.common.enums.PangrovaErrorCode
+                            .SUBSTRAIT_TYPE_MAPPING_FAILURE,
+                            "Original MERGE output lacks its exact typed action field");
+                }
+                var actionNames = new java.util.ArrayList<>(targetNames);
+                actionNames.add(MergeMutationLowering.ACTION_FIELD);
+                return java.util.List.copyOf(actionNames);
+            }
             if (targetNames.size() == emittedNameCount) {
                 return targetNames;
             }

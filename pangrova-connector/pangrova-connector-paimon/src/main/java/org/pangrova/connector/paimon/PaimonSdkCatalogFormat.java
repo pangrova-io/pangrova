@@ -196,6 +196,10 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
         return appendHandle(declaration, selection, java.util.UUID.randomUUID(), "DELETE");
     }
 
+    PaimonOutputTableHandle planMergeHandle(SourceCatalogDeclaration declaration, PaimonAppendSelection selection) {
+        return appendHandle(declaration, selection, java.util.UUID.randomUUID(), "MERGE");
+    }
+
     private PaimonOutputTableHandle appendHandle(SourceCatalogDeclaration declaration, PaimonAppendSelection selection,
             java.util.UUID allocation, String writeMode) {
         var root = selection.root();
@@ -205,9 +209,9 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
         }
         var schema = TableSchema.fromJson(selection.seed().json());
         requireIssuedSchema(schema);
-        if ("DELETE".equals(writeMode) && (selection.snapshot() <= 0
+        if (!"INSERT".equals(writeMode) && (selection.snapshot() <= 0
                 || !PaimonFixedPrimaryKeyWriteEffect.supportsInsert(schema))) {
-            throw new IllegalArgumentException("Expected existing exact fixed-primary-key Paimon DELETE");
+            throw new IllegalArgumentException("Expected existing exact fixed-primary-key Paimon mutation");
         }
         var options = new org.apache.paimon.CoreOptions(org.apache.paimon.options.Options.fromMap(schema.options()));
         String suffix = "pg-" + allocation + "-";

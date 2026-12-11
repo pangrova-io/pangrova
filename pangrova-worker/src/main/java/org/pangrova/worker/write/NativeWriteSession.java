@@ -17,6 +17,8 @@ final class NativeWriteSession {
     private final List<String> columnNames;
     private final String catalogName;
     private final boolean physicalColumns;
+    private final boolean mutationActions;
+    private int mutationPhase = -1;
     private final long startTimeNanos = System.nanoTime();
     private final AtomicLong rowsAppended = new AtomicLong();
     private final AtomicLong batchCount = new AtomicLong();
@@ -29,10 +31,16 @@ final class NativeWriteSession {
 
     NativeWriteSession(
             String taskId, List<String> columnNames, String catalogName, boolean physicalColumns) {
+        this(taskId, columnNames, catalogName, physicalColumns, false);
+    }
+
+    NativeWriteSession(String taskId, List<String> columnNames, String catalogName, boolean physicalColumns,
+            boolean mutationActions) {
         this.taskId = taskId;
         this.columnNames = List.copyOf(columnNames);
         this.catalogName = catalogName;
         this.physicalColumns = physicalColumns;
+        this.mutationActions = mutationActions;
     }
 
     /**
@@ -64,6 +72,15 @@ final class NativeWriteSession {
 
     boolean physicalColumns() {
         return physicalColumns;
+    }
+
+    boolean mutationActions() { return mutationActions; }
+
+    void requireMutationPhase(org.pangrova.connector.api.data.RowMutationAction action) {
+        if (action.phase() < mutationPhase) {
+            throw new IllegalArgumentException("Original MERGE retractions must precede additions");
+        }
+        mutationPhase = action.phase();
     }
 
     long startTimeNanos() {

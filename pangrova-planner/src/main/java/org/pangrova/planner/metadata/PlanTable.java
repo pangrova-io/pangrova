@@ -9,6 +9,8 @@ import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle.DeleteMutationMode;
+import org.pangrova.connector.api.metadata.table.ConnectorTableHandle.MergeMutationMode;
+import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.planner.metadata.catalog.MetadataResolvedTable;
 import org.pangrova.planner.metadata.catalog.PlanningRelationAuthority;
 
@@ -57,10 +59,39 @@ public final class PlanTable {
 
     /** Mutation planning follows the immutable selected connector handle, not a format-name heuristic. */
     public static DeleteMutationMode deleteMutationMode(TableModify modify) {
-        var table = require(modify);
-        var selected = table.unwrap(MetadataResolvedTable.class);
-        return selected == null ? DeleteMutationMode.COPY_ON_WRITE : selected.selectedReadBinding()
-                .map(binding -> binding.handle().plannedDeleteMode()).orElse(DeleteMutationMode.COPY_ON_WRITE);
+        return selectedHandle(modify).map(ConnectorTableHandle::plannedDeleteMode)
+                .orElse(DeleteMutationMode.COPY_ON_WRITE);
+    }
+
+    public static MergeMutationMode mergeMutationMode(TableModify modify) {
+        return selectedHandle(modify).map(ConnectorTableHandle::mergeMutationMode)
+                .orElse(MergeMutationMode.COPY_ON_WRITE);
+    }
+
+    public static java.util.List<String> mutationKeyColumns(TableModify modify) {
+        return selectedHandle(modify).map(ConnectorTableHandle::mutationKeyColumns).orElse(java.util.List.of());
+    }
+
+    /** The optimizer may remove only an identity projection from an original ordered MERGE join. */
+    public static org.apache.calcite.rel.logical.LogicalProject originalMergeProjection(TableModify modify) {
+        var input = modify.getInput();
+        if (input instanceof org.apache.calcite.rel.logical.LogicalProject project
+                && project.getInput() instanceof org.apache.calcite.rel.logical.LogicalJoin) return project;
+        if (mergeMutationMode(modify) == MergeMutationMode.ORDERED_ACTIONS
+                && input instanceof org.apache.calcite.rel.logical.LogicalJoin join) {
+            var fields = java.util.stream.IntStream.range(0, join.getRowType().getFieldCount())
+                    .mapToObj(index -> (org.apache.calcite.rex.RexNode) org.apache.calcite.rex.RexInputRef.of(
+                            index, join.getRowType())).toList();
+            return org.apache.calcite.rel.logical.LogicalProject.create(join, java.util.List.of(), fields,
+                    join.getRowType());
+        }
+        throw invalid("Protected MERGE requires a project over its source/target join");
+    }
+
+    private static java.util.Optional<ConnectorTableHandle> selectedHandle(TableModify modify) {
+        var selected = require(modify).unwrap(MetadataResolvedTable.class);
+        return selected == null ? java.util.Optional.empty() : selected.selectedReadBinding()
+                .map(org.pangrova.connector.api.metadata.table.ConnectorReadSelection::handle);
     }
 
     private static PangrovaException invalid(String message) {

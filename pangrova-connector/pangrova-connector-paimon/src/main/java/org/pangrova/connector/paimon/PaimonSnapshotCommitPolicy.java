@@ -332,7 +332,8 @@ public final class PaimonSnapshotCommitPolicy {
 
     private static boolean supportsJournal(JournalIntent intent, String branch) {
         return "main".equals(branch) && intent.ordinary()
-                && ("INSERT".equals(intent.writeMode()) || ("DELETE".equals(intent.writeMode())
+                && ("INSERT".equals(intent.writeMode())
+                        || (java.util.List.of("DELETE", "MERGE").contains(intent.writeMode())
                         && intent.baseSnapshotId() > 0));
     }
 
@@ -342,7 +343,7 @@ public final class PaimonSnapshotCommitPolicy {
                 && handle.targetTable().orElseThrow().toString().equals(intent.tableName())
                 && handle.schemaFingerprint().equals(schemaFingerprint) && handle.writeMode().equals(intent.writeMode())
                 && handle.baseSnapshotId() == intent.baseSnapshotId()
-                && (!"DELETE".equals(intent.writeMode()) || (handle.authoritativeAppend().isPresent()
+                && ("INSERT".equals(intent.writeMode()) || (handle.authoritativeAppend().isPresent()
                         && PaimonFixedPrimaryKeyWriteEffect.supportsInsert(org.apache.paimon.schema.TableSchema
                                 .fromJson(handle.authoritativeAppend().orElseThrow().seed().json()))));
     }

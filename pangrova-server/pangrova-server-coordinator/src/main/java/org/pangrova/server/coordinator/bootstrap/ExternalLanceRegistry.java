@@ -37,7 +37,8 @@ final class ExternalLanceRegistry implements ExternalSourceRegistrationService {
     @FunctionalInterface
     interface Observer {
         ExternalSourceRegistration observe(CatalogDescriptor catalog, ConnectorSession session,
-                NativeDatasetControlBootstrap.ExternalLanceRegistration request) throws IOException;
+                NativeDatasetControlBootstrap.ExternalLanceRegistration request,
+                Runnable requireCurrent) throws IOException;
     }
 
     private final CatalogDescriptor catalog;
@@ -57,8 +58,9 @@ final class ExternalLanceRegistry implements ExternalSourceRegistrationService {
 
     @Override public void register(ConnectorSession session, SchemaTableName table, String location, long version) {
         var key = key(session, table);
+        var currentOwner = currentOwner(session);
         var budget = release.requireRegistration(catalog, session, key, location, version);
-        requireCurrent.run();
+        currentOwner.run();
         var current = source.loadExternal(key);
         String registrationId = current.map(old -> {
             if (!old.datasetUri().equals(location) || old.version() != version
@@ -71,13 +73,13 @@ final class ExternalLanceRegistry implements ExternalSourceRegistrationService {
             var request = new NativeDatasetControlBootstrap.ExternalLanceRegistration(key, registrationId,
                     location, version, budget.bytes(), budget.deadlineEpochMs(),
                     budget.workerId(), budget.workerIdentity());
-            var registered = observer.observe(catalog, session, request);
+            var registered = observer.observe(catalog, session, request, currentOwner);
             if (!key.equals(registered.key()) || !registrationId.equals(registered.registrationId())
                     || !location.equals(registered.datasetUri()) || registered.version() != version
                     || registered.originRevision() != catalog.revision()) {
                 throw new IllegalStateException("External observation returned a different original registration");
             }
-            requireCurrent.run();
+            currentOwner.run();
         } catch (IOException failure) {
             throw new UncheckedIOException("Cannot observe the original external source revision", failure);
         }
@@ -88,8 +90,18 @@ final class ExternalLanceRegistry implements ExternalSourceRegistrationService {
         var original = source.loadExternal(key).orElseThrow(
                 () -> new IllegalStateException("External table is not registered"));
         release.requireUnregister(catalog, session, original);
-        requireCurrent.run();
+        currentOwner(session).run();
         source.unregisterExternal(original);
+    }
+
+    private Runnable currentOwner(ConnectorSession session) {
+        var query = session.getQueryAuthority().orElseThrow();
+        return () -> {
+            requireCurrent.run();
+            if (query.isClosed()) {
+                throw new IllegalStateException("Original external registration query has closed");
+            }
+        };
     }
 
     private SourceTableKey key(ConnectorSession session, SchemaTableName table) {

@@ -232,6 +232,18 @@ final class DmlOperationConverter {
      * Write mode: INSERT (set by coordinator).</p>
      */
     private Rel convertMerge(LogicalTableModify modify) {
+        var original = OriginalMergeAction.selected(modify);
+        if (original != OriginalMergeAction.NONE) {
+            if (PlanTable.mergeMutationMode(modify) != org.pangrova.connector.api.metadata.table.ConnectorTableHandle
+                    .MergeMutationMode.ORDERED_ACTIONS) {
+                throw unsupportedMergeShape("ordered action capability changed before serialization");
+            }
+            return visitFn.apply(MergeMutationLowering.lower(modify, original, requireSingleMatch));
+        }
+        if (PlanTable.mergeMutationMode(modify) == org.pangrova.connector.api.metadata.table.ConnectorTableHandle
+                .MergeMutationMode.ORDERED_ACTIONS) {
+            throw unsupportedMergeShape("the original typed action contract is absent");
+        }
         RelNode input = modify.getInput();
         List<String> updateColumns = modify.getUpdateColumnList();
         boolean hasUpdateColumns = updateColumns != null && !updateColumns.isEmpty();

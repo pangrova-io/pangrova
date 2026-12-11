@@ -217,6 +217,7 @@ class ExternalLanceEvidenceIntegrationTest {
         var intent = new JdbcExternalLanceEvidence.ObservationIntent(registration.key(),
                 UUID.randomUUID().toString(), registration.datasetUri(), registration.version(), storage.location(),
                 totalBudget, deadline);
+        var currentChecks = new java.util.concurrent.atomic.AtomicInteger();
         var verified = registry.externalLanceEvidence().observeAndRegister(intent, (path, bytes, version, end) -> {
             var selected = input.path("snapshots").path("1");
             assertThat(path).isEqualTo(selected.path("manifest").asText());
@@ -243,7 +244,8 @@ class ExternalLanceEvidenceIntegrationTest {
                     .setRowCount(selected.path("rows").size());
             selected.path("paths").forEach(value -> result.addRequiredRelativePaths(value.asText()));
             return org.pangrova.protocol.catalog.LanceExternalManifestCodec.observed(request, result.build());
-        });
+        }, currentChecks::incrementAndGet);
+        assertThat(currentChecks.get()).isGreaterThan(10);
         assertThat(registry.loadExternal(verified.key()).orElseThrow().sameRegistration(verified)).isTrue();
         assertThat(verified.version()).isEqualTo(registration.version());
         assertThat(verified.manifestSha256()).isEqualTo(registration.manifestSha256());

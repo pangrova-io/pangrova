@@ -43,10 +43,11 @@ namespace pangrova::executor {
 namespace {
 
 // Maps write_mode string from WriteConfig to WriteDescriptor int32_t.
-// 0=INSERT, 1=OVERWRITE (used for UPDATE/MERGE), 2=DELETE.
+// 0=INSERT, 1=OVERWRITE (copy-on-write), 2=DELETE, 3=MERGE typed actions.
 int32_t mapWriteMode(const std::string& mode) {
   if (mode == "DELETE") return 2;
-  if (mode == "UPDATE" || mode == "MERGE" || mode == "OVERWRITE") return 1;
+  if (mode == "MERGE") return 3;
+  if (mode == "UPDATE" || mode == "OVERWRITE") return 1;
   if (mode == "INSERT" || mode == "APPEND") return 0;
   throw std::invalid_argument("Unsupported write mode: " + mode);
 }

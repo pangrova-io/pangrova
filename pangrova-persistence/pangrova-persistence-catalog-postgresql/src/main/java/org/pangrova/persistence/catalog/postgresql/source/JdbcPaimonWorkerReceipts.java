@@ -77,10 +77,11 @@ final class JdbcPaimonWorkerReceipts {
     }
 
     /** Same exact FINISHED original winner and retained parent, but no physical output is admissible. */
-    static void requireEmptyDelete(Connection c, WriteCommitEntry intent, PaimonStagedObject.Plan plan)
+    static void requireEmptyMutation(Connection c, WriteCommitEntry intent, PaimonStagedObject.Plan plan)
             throws SQLException {
         var workers = originalFixedWorkers(c, intent, plan);
-        if (!"DELETE".equals(intent.writeMode()) || workers.size() != 1 || !workers.get(0).receipt().emptyDelete()) {
+        if (!java.util.List.of("DELETE", "MERGE").contains(intent.writeMode()) || workers.size() != 1
+                || !workers.get(0).receipt().emptyMutation()) {
             throw new IllegalArgumentException("No exact original zero-row Paimon DELETE receipt");
         }
         requireNoDeletePublication(c, intent);
@@ -133,8 +134,7 @@ final class JdbcPaimonWorkerReceipts {
         for (byte[] wire : fragments) {
             var receipt = PaimonFixedWorkerWriteReceipt.decode(wire);
             var allocation = receipt.restoreAllocation(plan, handle);
-            if (("DELETE".equals(intent.writeMode()) != (allocation.mode()
-                    == PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_DELETE))
+            if (!matchesMode(intent.writeMode(), allocation.mode())
                     || !allocation.seedSha256().equals(seed.sha256())
                     || !intent.queryId().equals(allocation.executionId())
                     || !allocation.matchesOriginalOwner(intent.ownerId(), intent.ownerIncarnation(),
@@ -147,6 +147,14 @@ final class JdbcPaimonWorkerReceipts {
             workers.add(new FixedWorker(event, allocation, receipt));
         }
         return List.copyOf(workers);
+    }
+
+    private static boolean matchesMode(String original, PaimonFixedIssuedOutputs.Mode mode) {
+        return switch (mode) {
+            case APPEND, PRIMARY_KEY_INSERT -> "INSERT".equals(original);
+            case PRIMARY_KEY_DELETE -> "DELETE".equals(original);
+            case PRIMARY_KEY_MERGE -> "MERGE".equals(original);
+        };
     }
 
     private record Worker(UUID event, PaimonWorkerWriteReceipt receipt) {}
@@ -201,8 +209,8 @@ final class JdbcPaimonWorkerReceipts {
     private static List<byte[]> recognizedOriginal(WriteCommitEntry intent,
             java.util.function.Predicate<byte[]> receiptType) {
         var fragments = intent.fragments();
-        if (!java.util.List.of("INSERT", "DELETE").contains(intent.writeMode())
-                || ("DELETE".equals(intent.writeMode()) && (intent.baseSnapshotId() <= 0 || fragments.size() != 1
+        if (!java.util.List.of("INSERT", "DELETE", "MERGE").contains(intent.writeMode())
+                || (!"INSERT".equals(intent.writeMode()) && (intent.baseSnapshotId() <= 0 || fragments.size() != 1
                         || !PaimonFixedWorkerWriteReceipt.isEnvelope(fragments.get(0))))
                 || intent.copyFile() != null || intent.cdcSource() != null
                 || fragments.isEmpty() || fragments.size() > MAX_WINNERS) {

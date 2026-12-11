@@ -387,7 +387,35 @@ public final class PlannedQuery {
                         org.pangrova.planner.declaration.CompiledWriteDeclaration.capture(modify),
                         modify.getOperation() == TableModify.Operation.DELETE ? PlanTable.deleteMutationMode(modify)
                                 : org.pangrova.connector.api.metadata.table.ConnectorTableHandle
-                                        .DeleteMutationMode.COPY_ON_WRITE));
+                                        .DeleteMutationMode.COPY_ON_WRITE,
+                        mergeMutationMode(modify)));
+    }
+
+    private static org.pangrova.connector.api.metadata.table.ConnectorTableHandle.MergeMutationMode
+            mergeMutationMode(TableModify modify) {
+        return modify instanceof org.apache.calcite.rel.logical.LogicalTableModify logical
+                && org.pangrova.planner.substrait.OriginalMergeAction.selected(logical)
+                        != org.pangrova.planner.substrait.OriginalMergeAction.NONE
+                ? org.pangrova.connector.api.metadata.table.ConnectorTableHandle.MergeMutationMode.ORDERED_ACTIONS
+                : org.pangrova.connector.api.metadata.table.ConnectorTableHandle.MergeMutationMode.COPY_ON_WRITE;
+    }
+
+    /** Captures the original parsed MERGE actions only after the normal protected compilation. */
+    public PlannedQuery withOriginalMergeActions(org.pangrova.parser.api.ast.statement.dml.MergeStatement statement) {
+        if (!(plan instanceof org.apache.calcite.rel.logical.LogicalTableModify modify)
+                || modify.getOperation() != TableModify.Operation.MERGE) {
+            throw new IllegalArgumentException("Original MERGE requires one protected root modification");
+        }
+        var selected = org.pangrova.planner.substrait.OriginalMergeAction.attach(modify, statement);
+        if (selected == plan) {
+            return this;
+        }
+        // Each action branch may re-evaluate the same source. The original fixed
+        // snapshot contract permits only stable protected inputs, not volatile calls.
+        if (!RelationalReplaySafety.cacheable(modify.getInput())) {
+            throw new IllegalArgumentException("Original MERGE requires stable protected source expressions");
+        }
+        return withPlan(selected);
     }
 
     /**

@@ -80,14 +80,15 @@ final class PaimonOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
     @Override public CommittedWrite commit(ExecutionAnchor owner, CatalogDescriptor descriptor,
             ConnectorOutputTableHandle handle, WriteCommitEntry intent) {
         if (!sameOwner(owner, intent) || !handle.writeMode().equals(intent.writeMode())
-                || !java.util.List.of("INSERT", "DELETE").contains(intent.writeMode()) || intent.copyFile() != null
+                || !java.util.List.of("INSERT", "DELETE", "MERGE").contains(intent.writeMode())
+                || intent.copyFile() != null
                 || intent.cdcSource() != null || !descriptor.name().equals(intent.catalogName())) {
             throw new IllegalStateException("Original Paimon publication differs from its admitted write owner");
         }
         try {
             var catalog = catalog(descriptor, intent.tenantId());
-            if ("DELETE".equals(intent.writeMode()) && hasEmptyDelete(intent)) {
-                catalog.finishEmptyDelete(owner, table(handle));
+            if (!"INSERT".equals(intent.writeMode()) && hasEmptyMutation(intent)) {
+                catalog.finishEmptyMutation(owner, table(handle));
                 return new CommittedWrite(0L, 0L);
             }
             catalog.appendIssued(owner, table(handle), deployment.drafts());
@@ -120,7 +121,7 @@ final class PaimonOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
 
     private static UUID table(ConnectorOutputTableHandle handle) {
         if (!handle.requiresOriginalSdkPublication()
-                || !java.util.List.of("INSERT", "DELETE").contains(handle.writeMode())) {
+                || !java.util.List.of("INSERT", "DELETE", "MERGE").contains(handle.writeMode())) {
             throw new IllegalArgumentException("Expected the exact original SDK write handle");
         }
         var identity = handle.tableIdentity().filter(value -> "PAIMON".equals(value.format())).orElseThrow();
@@ -133,9 +134,9 @@ final class PaimonOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
                 && owner.fencingToken() == intent.executionFencingToken();
     }
 
-    private static boolean hasEmptyDelete(WriteCommitEntry intent) {
+    private static boolean hasEmptyMutation(WriteCommitEntry intent) {
         return intent.fragments().size() == 1 && PaimonFixedWorkerWriteReceipt.isEnvelope(intent.fragments().get(0))
-                && PaimonFixedWorkerWriteReceipt.decode(intent.fragments().get(0)).emptyDelete();
+                && PaimonFixedWorkerWriteReceipt.decode(intent.fragments().get(0)).emptyMutation();
     }
 
     private static CommittedWrite committedEvidence(WriteCommitEntry intent) {

@@ -317,18 +317,23 @@ final class QueryPipelineExecutor {
         LOG.info("event=dml_plan_dump sql_preview={} plan=\n{}",
                 sql.length() > SQL_PREVIEW_LIMIT ? sql.substring(0, SQL_PREVIEW_LIMIT) + "..." : sql,
                 plan.planExplanation());
+        Statement statement = compiler.parseToAst(sql);
+        if (statement instanceof MergeStatement merge) {
+            plan = plan.withOriginalMergeActions(merge);
+            observed = new SecurityPolicyApplier.ObservedPlan(plan, observed.policies());
+        }
         DispatchQueryContext ctx = new DispatchQueryContext(Map.of(), sql, compiler);
         ctx = enrichWithDmlWriteContext(plan, ctx);
-        Statement statement = compiler.parseToAst(sql);
         ctx = withWriteObservation(ctx, WritePolicyObservation.capture(observed, compiler, statement));
         if (writeModeOverride != null && ctx.dmlWriteContext().isPresent()) {
-            if (matchedDelete(plan) && !"DELETE".equals(writeModeOverride)) {
-                throw new IllegalArgumentException("Matched-row DELETE cannot use a copy-on-write output");
+            if ((matchedDelete(plan) && !"DELETE".equals(writeModeOverride))
+                    || (orderedMerge(ctx) && !"MERGE".equals(writeModeOverride))) {
+                throw new IllegalArgumentException("Original row mutations cannot use a copy-on-write output");
             }
             ctx = ctx.withDmlWriteContext(new DmlWriteContext(
                     ctx.dmlWriteContext().get().targetTable(), writeModeOverride,
                     ctx.dmlWriteContext().get().partitionSpec(), ctx.dmlWriteContext().get().policyObservation(),
-                    ctx.dmlWriteContext().get().deleteMutationMode()));
+                    ctx.dmlWriteContext().get().deleteMutationMode(), ctx.dmlWriteContext().get().mergeMutationMode()));
         }
         return schedulingEngine.startQuery(sm, session, plan, ctx, statement);
     }
@@ -354,8 +359,9 @@ final class QueryPipelineExecutor {
                 org.pangrova.coordinator.query.session.SessionContextConverter.toConnectorSession(session),
                 session.publicationRevision());
 
-        // A MERGE must be dispatched as one Native write and one catalog commit.
-        if (stmt instanceof MergeStatement merge) {
+        var prepared = compileProtectedDml(securityPolicyApplier, compiler, stmt, session);
+        // Existing COW MERGE retains its original single-write lowering and supported action set.
+        if (stmt instanceof MergeStatement merge && !orderedMerge(prepared.context())) {
             boolean hasUpdate = merge.clauses().stream().anyMatch(
                     c -> c instanceof MergeStatement.MergeClause.WhenMatchedUpdate);
             boolean hasDelete = merge.clauses().stream().anyMatch(
@@ -374,7 +380,6 @@ final class QueryPipelineExecutor {
             }
         }
 
-        var prepared = compileProtectedDml(securityPolicyApplier, compiler, stmt, session);
         return schedulingEngine.startQuery(sm, session, prepared.plan(), prepared.context(), stmt,
                 materialization.map(admission -> admission.prepare(session, prepared.plan(), compiler)));
     }
@@ -479,6 +484,10 @@ final class QueryPipelineExecutor {
             Statement stmt, QuerySession session) {
         var observed = security.applyPoliciesObserved(compiler.compileStatementToPlannedQuery(stmt), session);
         PlannedQuery plan = observed.plan();
+        if (stmt instanceof MergeStatement merge) {
+            plan = plan.withOriginalMergeActions(merge);
+            observed = new SecurityPolicyApplier.ObservedPlan(plan, observed.policies());
+        }
         String sqlForRetry = new org.pangrova.parser.format.AstPrinter().print(stmt);
         DispatchQueryContext ctx = new DispatchQueryContext(Map.of(), sqlForRetry, compiler);
         ctx = enrichWithDmlWriteContext(plan, ctx);
@@ -493,7 +502,7 @@ final class QueryPipelineExecutor {
             return ctx;
         }
         if (stmt instanceof MergeStatement merge) {
-            return withMergeWriteMode(merge, ctx);
+            return orderedMerge(ctx) ? ctx : withMergeWriteMode(merge, ctx);
         }
         if (stmt instanceof DeleteStatement) {
             return withWriteMode(ctx, matchedDelete(plan) ? "DELETE" : "OVERWRITE");
@@ -516,6 +525,12 @@ final class QueryPipelineExecutor {
                 .orElse(false);
     }
 
+    private static boolean orderedMerge(DispatchQueryContext ctx) {
+        return ctx.dmlWriteContext().map(write -> write.mergeMutationMode()
+                == org.pangrova.connector.api.metadata.table.ConnectorTableHandle.MergeMutationMode.ORDERED_ACTIONS)
+                .orElse(false);
+    }
+
     private static DispatchQueryContext withMergeWriteMode(
             MergeStatement merge, DispatchQueryContext ctx) {
         boolean hasWhenMatched = merge.clauses().stream().anyMatch(
@@ -529,14 +544,15 @@ final class QueryPipelineExecutor {
         return ctx.withDmlWriteContext(new DmlWriteContext(
                 ctx.dmlWriteContext().get().targetTable(), writeMode,
                 ctx.dmlWriteContext().get().partitionSpec(), ctx.dmlWriteContext().get().policyObservation(),
-                    ctx.dmlWriteContext().get().deleteMutationMode()));
+                    ctx.dmlWriteContext().get().deleteMutationMode(), ctx.dmlWriteContext().get().mergeMutationMode()));
     }
 
     private static DispatchQueryContext withWriteModeAndPartitions(
             DispatchQueryContext ctx, String writeMode, List<String> partitionSpec) {
         return ctx.withDmlWriteContext(new DmlWriteContext(
                 ctx.dmlWriteContext().get().targetTable(), writeMode, partitionSpec,
-                ctx.dmlWriteContext().get().policyObservation(), ctx.dmlWriteContext().get().deleteMutationMode()));
+                ctx.dmlWriteContext().get().policyObservation(), ctx.dmlWriteContext().get().deleteMutationMode(),
+                ctx.dmlWriteContext().get().mergeMutationMode()));
     }
 
     private static DispatchQueryContext withWriteObservation(
@@ -544,7 +560,8 @@ final class QueryPipelineExecutor {
         var write = ctx.dmlWriteContext().orElseThrow(() ->
                 new IllegalStateException("Compiled mutation lacks a write target"));
         return ctx.withDmlWriteContext(new DmlWriteContext(write.targetTable(), write.writeMode(),
-                write.partitionSpec(), Optional.of(observation), write.deleteMutationMode()));
+                write.partitionSpec(), Optional.of(observation),
+                write.deleteMutationMode(), write.mergeMutationMode()));
     }
 
     private static List<String> staticPartitionSpec(
@@ -688,7 +705,7 @@ final class QueryPipelineExecutor {
                             parts.get(0), parts.get(1), parts.get(2));
                     return ctx.withDmlWriteContext(new DmlWriteContext(
                             tableName, target.operation().name(), List.of(), Optional.empty(),
-                            target.deleteMutationMode()));
+                            target.deleteMutationMode(), target.mergeMutationMode()));
                 })
                 .orElse(ctx);
     }

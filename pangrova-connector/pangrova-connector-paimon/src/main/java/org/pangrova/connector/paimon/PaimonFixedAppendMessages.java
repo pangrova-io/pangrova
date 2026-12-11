@@ -77,7 +77,7 @@ final class PaimonFixedAppendMessages {
                     || !file.fileName().equals(draft.draft().sdkName()) || file.fileSize() != draft.draft().bytes()) {
                 throw new IOException("Paimon fixed SDK message differs from the authored bucket draft");
             }
-            PaimonIssuedMessage.requireFile(file, slots.identity().root().schemaId(), slots.primaryKeyDelete());
+            PaimonIssuedMessage.requireFile(file, slots.identity().root().schemaId(), slots.mode());
             observed.merge(original.bucket(), file.rowCount(), Math::addExact);
             renamed.add(file.rename(new Path(draft.target().uri()).getName()));
             outputs.add(draft);
@@ -93,7 +93,7 @@ final class PaimonFixedAppendMessages {
         }
         var effect = slots.primaryKeyWrite() ? PaimonFixedPrimaryKeyWriteEffect.inspect(table, original,
                 Math.max(0, slots.identity().baseSnapshot()), parentSequences.getOrDefault(original.bucket(), -1L),
-                rows.getOrDefault(original.bucket(), 0L), logicalRowLimit, slots.primaryKeyDelete()) : null;
+                rows.getOrDefault(original.bucket(), 0L), logicalRowLimit, slots.mode()) : null;
         return new Prepared(original.bucket(), PaimonCommitMessageCodec.encode(relocated), outputs, effect);
     }
 
@@ -117,11 +117,13 @@ final class PaimonFixedAppendMessages {
 
     static CommitMessage decode(PaimonFixedWorkerWriteReceipt.Bucket bucket, int expectedBuckets,
             long schema, long parentSnapshot, String tableRoot) throws IOException {
-        return decode(bucket, expectedBuckets, schema, parentSnapshot, tableRoot, false);
+        return decode(bucket, expectedBuckets, schema, parentSnapshot, tableRoot,
+                org.pangrova.protocol.catalog.PaimonFixedIssuedOutputs.Mode.APPEND);
     }
 
     static CommitMessage decode(PaimonFixedWorkerWriteReceipt.Bucket bucket, int expectedBuckets,
-            long schema, long parentSnapshot, String tableRoot, boolean delete) throws IOException {
+            long schema, long parentSnapshot, String tableRoot,
+            org.pangrova.protocol.catalog.PaimonFixedIssuedOutputs.Mode mode) throws IOException {
         byte[] wire = bucket.sdkMessage();
         var decoded = PaimonCommitMessageCodec.decode(wire);
         var message = requireFixedReceiptMessage(decoded, bucket, expectedBuckets, parentSnapshot);
@@ -129,7 +131,7 @@ final class PaimonFixedAppendMessages {
         var byUri = new HashMap<String, org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt>();
         for (var output : bucket.outputs()) byUri.put(output.object().uri(), output.object());
         for (var file : increment.newFiles()) {
-            PaimonIssuedMessage.requireFile(file, schema, delete);
+            PaimonIssuedMessage.requireFile(file, schema, mode);
             var uri = tableRoot + "/bucket-" + message.bucket() + "/" + file.fileName();
             var exact = byUri.remove(uri);
             if (exact == null || exact.revision().sizeBytes() != file.fileSize()) {

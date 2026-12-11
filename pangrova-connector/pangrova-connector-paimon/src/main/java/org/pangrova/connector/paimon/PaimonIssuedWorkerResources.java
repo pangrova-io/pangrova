@@ -83,6 +83,11 @@ final class PaimonIssuedWorkerResources implements ConnectorPageSinkProvider {
         return create(current, output, "DELETE");
     }
 
+    @Override public org.pangrova.connector.api.data.MutationPageSink createMergePageSink(
+            ConnectorTransactionHandle transaction, ConnectorSession current, ConnectorOutputTableHandle output) {
+        return (org.pangrova.connector.api.data.MutationPageSink) create(current, output, "MERGE");
+    }
+
     private Iterator<CatalogObjectMembership.Receipt> members(PaimonRetainedPublication parent) {
         if (parent.memberCount() > PaimonRetainedPublication.MAX_SDK_INVENTORY_OBJECTS) {
             throw new IllegalArgumentException("Paimon original parent exceeds the SDK membership bound");

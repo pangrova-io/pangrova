@@ -85,12 +85,13 @@ final class PaimonAppendOutputSlots {
         var mode = switch (writeMode) {
             case "INSERT" -> primaryKey ? PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_INSERT
                     : PaimonFixedIssuedOutputs.Mode.APPEND;
-            case "DELETE" -> {
+            case "DELETE", "MERGE" -> {
                 if (!primaryKey || original.baseSnapshot() < 1
                         || !PaimonFixedPrimaryKeyWriteEffect.supportsInsert(schema)) {
-                    throw new IllegalArgumentException("Expected existing exact primary-key DELETE parent");
+                    throw new IllegalArgumentException("Expected existing exact primary-key mutation parent");
                 }
-                yield PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_DELETE;
+                yield "DELETE".equals(writeMode) ? PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_DELETE
+                        : PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_MERGE;
             }
             default -> throw new IllegalArgumentException("Unsupported original fixed Paimon operation");
         };
@@ -107,6 +108,12 @@ final class PaimonAppendOutputSlots {
     boolean primaryKeyWrite() { return fixedOutputs != null && fixedOutputs.requiresExclusiveWriter(); }
     boolean primaryKeyDelete() {
         return fixedOutputs != null && fixedOutputs.mode() == PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_DELETE;
+    }
+    boolean primaryKeyMerge() {
+        return fixedOutputs != null && fixedOutputs.mode() == PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_MERGE;
+    }
+    PaimonFixedIssuedOutputs.Mode mode() {
+        return fixedOutputs == null ? PaimonFixedIssuedOutputs.Mode.APPEND : fixedOutputs.mode();
     }
     boolean matchesSeed(PaimonInitialSchema seed) {
         return seedSha256.isEmpty() || seedSha256.equals(seed.sha256());

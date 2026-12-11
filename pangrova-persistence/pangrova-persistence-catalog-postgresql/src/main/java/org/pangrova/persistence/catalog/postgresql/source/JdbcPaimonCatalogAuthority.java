@@ -322,9 +322,9 @@ public final class JdbcPaimonCatalogAuthority {
     }
 
     /** Completes a zero-effect original DELETE in its existing journal without publishing any new snapshot. */
-    public void finishEmptyDelete(ExecutionAnchor owner, UUID table) {
+    public void finishEmptyMutation(ExecutionAnchor owner, UUID table) {
         authorized(owner, (c, intent) -> {
-            if (!"DELETE".equals(intent.writeMode()) || intent.baseSnapshotId() <= 0
+            if (!java.util.List.of("DELETE", "MERGE").contains(intent.writeMode()) || intent.baseSnapshotId() <= 0
                     || !sameOwner(owner, intent) || owner.fencingToken() != intent.executionFencingToken()
                     || intent.publication() != null || intent.state() == WriteCommitState.ABORTED) {
                 throw new IllegalStateException("No original fenced zero-effect Paimon DELETE");
@@ -337,7 +337,7 @@ public final class JdbcPaimonCatalogAuthority {
             requireOriginalPlan(owner, root, parent.snapshot(), intent);
             security.plan().verify(project(intent), guard.currentDeclaration(c), root,
                     parent.revision(), parent.snapshot());
-            JdbcPaimonWorkerReceipts.requireEmptyDelete(c, intent, plan);
+            JdbcPaimonWorkerReceipts.requireEmptyMutation(c, intent, plan);
             if (intent.state() == WriteCommitState.COMMITTED) return null;
             requireOriginalParent(c, owner, root, parent.revision(), parent.snapshot(), intent);
             try (var terminal = c.prepareStatement("UPDATE write_commit_journal SET state='COMMITTED' "

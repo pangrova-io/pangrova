@@ -91,6 +91,15 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
                     org.apache.paimon.schema.TableSchema.fromJson(observed.seed().json()))
                     ? DeleteMutationMode.MATCHED_ROWS : DeleteMutationMode.COPY_ON_WRITE;
         }
+        @Override public MergeMutationMode mergeMutationMode() {
+            return plannedDeleteMode() == DeleteMutationMode.MATCHED_ROWS
+                    ? MergeMutationMode.ORDERED_ACTIONS : MergeMutationMode.COPY_ON_WRITE;
+        }
+        @Override public List<String> mutationKeyColumns() {
+            return mergeMutationMode() == MergeMutationMode.ORDERED_ACTIONS
+                    ? List.copyOf(org.apache.paimon.schema.TableSchema.fromJson(observed.seed().json()).primaryKeys())
+                    : List.of();
+        }
         @Override public TableCapabilities capabilities() { return CAPABILITIES; }
         @Override public Optional<TableIdentity> tableIdentity() { return schema.handle().tableIdentity(); }
         @Override public List<String> partitionKeys() { return schema.handle().partitionKeys(); }
@@ -236,6 +245,21 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
 
     @Override public boolean supportsOriginalSdkInsert(ConnectorSession session, ConnectorTableHandle table) {
         return table instanceof InitialHandle || table instanceof Handle handle && !handle.timeTravel();
+    }
+
+    @Override public boolean supportsOriginalSdkMerge(ConnectorSession session, ConnectorTableHandle table) {
+        return table instanceof Handle handle && handle.mergeMutationMode() == ConnectorTableHandle
+                .MergeMutationMode.ORDERED_ACTIONS;
+    }
+
+    @Override public ConnectorOutputTableHandle beginMerge(ConnectorSession session, ConnectorTableHandle table) {
+        if (!supportsOriginalSdkMerge(session, table)) {
+            throw new IllegalArgumentException("Paimon MERGE requires its exact fixed-primary-key serving snapshot");
+        }
+        var current = currentTarget(session, ((Handle) table).observed());
+        var parent = current.publication();
+        return format.planMergeHandle(current.declaration(), new PaimonAppendSelection(parent.root(),
+                parent.revision(), parent.snapshot(), current.seed(), Optional.of(parent)));
     }
 
     @Override public boolean supportsOriginalSdkDelete(ConnectorSession session, ConnectorTableHandle table) {

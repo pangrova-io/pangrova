@@ -520,6 +520,9 @@ public class PaimonIssuedWorkerIntegrationTest {
         new org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore(db).addGrant(
                 org.pangrova.security.api.policy.PrivilegeGrant.of(
                         "writer", Privilege.DELETE, "TABLE", "lake", "db", "docs", null));
+        new org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore(db).addGrant(
+                org.pangrova.security.api.policy.PrivilegeGrant.of(
+                        "writer", Privilege.UPDATE, "TABLE", "lake", "db", "docs", null));
         if (provider == StorageType.S3) {
             S3SdkWireFixture.exercise(scratch, "session-test", fixture -> {
                 var properties = Map.of("warehouse", "s3://session-test/wh",
@@ -555,7 +558,7 @@ public class PaimonIssuedWorkerIntegrationTest {
         var originalRole = new org.pangrova.server.coordinator.bootstrap.PaimonOriginalSdkWriteDeployment(
                 (actual, tenant) -> binding.equals(actual) && "tenant".equals(tenant), drafts);
         var original = originalRole.open(authority, db);
-        String sql = "CREATE TABLE lake.db.docs (id BIGINT, PRIMARY KEY (id) NOT ENFORCED) WITH "
+        String sql = "CREATE TABLE lake.db.docs (id BIGINT, payload BIGINT, PRIMARY KEY (id) NOT ENFORCED) WITH "
                 + "('file.format'='parquet','manifest.merge-min-count'='1000','bucket'='2')";
         try (var statement = new PaimonInitialRegistrationFixture(db, "tenant", sql, true)) {
             assertThat(original.qualifies(descriptor, "tenant")).isTrue();
@@ -584,12 +587,16 @@ public class PaimonIssuedWorkerIntegrationTest {
                 var ca = new TestTlsAuthority(scratch);
                 var control = new OrdinaryFileCustodyTestTransport(ca, registry, worker, uninstalledLance,
                         Optional.of(reads))) {
-            for (int round = 0; round < 4; round++) {
-                boolean delete = round >= 2;
-                boolean empty = round == 3;
-                var plan = servingWrite(db, descriptor, catalog, table, delete);
+            for (int round = 0; round < 6; round++) {
+                boolean delete = round == 2 || round == 3;
+                boolean merge = round >= 4;
+                boolean empty = round == 3 || round == 5;
+                String mode = merge ? "MERGE" : delete ? "DELETE" : "INSERT";
+                var plan = servingMutation(db, descriptor, catalog, table, mode);
                 var owner = owner(db);
-                owners.add(owner);
+                if (!empty) {
+                    owners.add(owner);
+                }
                 var issuer = new Issuer(db, journal, catalog, false, (anchor, planned, handle, output) ->
                         original.prepare(anchor, "tenant", descriptor, handle, output));
                 var issued = issuer.issue(plan, owner, 0);
@@ -597,24 +604,34 @@ public class PaimonIssuedWorkerIntegrationTest {
                 var fixed = (OriginalSdkWriteAdmission.PaimonFixed) issued.accepted();
                 assertThat(fixed.allocation().requiresExclusiveWriter()).isTrue();
                 long start = round * 8L;
-                Long[] rows = java.util.stream.LongStream.range(delete ? 4L : start, delete ? 12L : start + 16L)
-                        .boxed().toArray(Long[]::new);
+                final int generationForRows = round;
+                long[][] rows = java.util.stream.LongStream.range(delete ? 4L : start, delete ? 12L : start + 16L)
+                        .mapToObj(id -> new long[] {id, id * 10 + (delete ? (id >= 8 ? 1 : 0) : generationForRows)})
+                        .toArray(long[][]::new);
                 byte[] wire;
                 try (var runtime = endpoint.runtime(control.reporter().paimonOriginalReadAccess().orElseThrow(), drafts)) {
-                    wire = empty ? IssuedSdkWorkerTestDriver.produceBatches(issued.request(), issued.handle(), runtime,
-                            () -> {}) : (delete ? IssuedSdkWorkerTestDriver.produceBatches(issued.request(),
-                            issued.handle(), runtime, () -> {}, rows) : IssuedSdkWorkerTestDriver.produceBatches(
-                            issued.request(), issued.handle(), runtime, () -> {}, rows, rows));
+                    if (empty) {
+                        wire = IssuedSdkWorkerTestDriver.produceKeyPayload(issued.request(), issued.handle(), runtime);
+                    } else if (merge) {
+                        wire = IssuedSdkWorkerTestDriver.produceKeyPayload(issued.request(), issued.handle(),
+                                runtime, new long[][] {{0, 0, 0}, {1, 10, 0}},
+                                new long[][] {{2, 222, 1}, {30, 10, 2}, {40, 400, 2}});
+                    } else {
+                        wire = delete ? IssuedSdkWorkerTestDriver.produceKeyPayload(issued.request(), issued.handle(),
+                                runtime, rows) : IssuedSdkWorkerTestDriver.produceKeyPayload(issued.request(),
+                                issued.handle(), runtime, rows, rows);
+                    }
                 }
                 var receipt = org.pangrova.protocol.catalog.PaimonFixedWorkerWriteReceipt.decode(wire);
                 receipt.requireAllocation(fixed.allocation());
-                assertThat(receipt.mode()).isEqualTo(delete
-                        ? org.pangrova.protocol.catalog.PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_DELETE
+                assertThat(receipt.mode()).isEqualTo(merge
+                        ? org.pangrova.protocol.catalog.PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_MERGE
+                        : delete ? org.pangrova.protocol.catalog.PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_DELETE
                         : org.pangrova.protocol.catalog.PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_INSERT);
                 assertThat(receipt.results().stream().mapToLong(b -> b.primaryKeyEffect().inputRows()).sum())
-                        .isEqualTo(empty ? 0L : delete ? 8L : 32L);
+                        .isEqualTo(empty ? 0L : merge ? 5L : delete ? 8L : 32L);
                 assertThat(receipt.results().stream().mapToLong(b -> b.primaryKeyEffect().logicalRows()).sum())
-                        .isEqualTo(empty ? 0L : delete ? 8L : 16L);
+                        .isEqualTo(empty ? 0L : merge ? 5L : delete ? 8L : 16L);
                 final int generation = round;
                 assertThat(receipt.results()).allMatch(b -> generation == 0 ? b.primaryKeyEffect().priorMaxSequence() == -1
                         : b.primaryKeyEffect().priorMaxSequence() >= 0);
@@ -623,22 +640,27 @@ public class PaimonIssuedWorkerIntegrationTest {
                 var intent = new JdbcWriteCommitJournal(db).getEntry(owner.executionId()).orElseThrow();
                 int beforeCommit = providerRequests.getAsInt();
                 var committed = original.commit(owner, descriptor, issued.handle(), intent);
-                assertThat(committed.rowsWritten()).isEqualTo(empty ? 0L : delete ? 8L : 16L);
-                if (delete) assertThat(committed.affectedRows()).isEqualTo(empty ? 0L : 8L);
-                else assertThat(committed.affectedRows()).isNull();
+                assertThat(committed.rowsWritten()).isEqualTo(empty ? 0L : merge ? 5L : delete ? 8L : 16L);
+                if (empty) {
+                    assertThat(committed.affectedRows()).isEqualTo(0L);
+                } else if (delete) {
+                    assertThat(committed.affectedRows()).isEqualTo(8L);
+                } else {
+                    assertThat(committed.affectedRows()).isNull();
+                }
                 assertThat(original.recover(descriptor, issued.handle(), intent, owner.fencingToken()))
                         .isEqualTo(org.pangrova.coordinator.enums.WriteRecoveryOutcome.COMMITTED);
                 if (empty) {
-                    assertThat(receipt.emptyDelete()).isTrue();
+                    assertThat(receipt.emptyMutation()).isTrue();
                     assertThat(providerRequests.getAsInt()).isEqualTo(beforeCommit);
                     var terminal = new JdbcWriteCommitJournal(db).getEntry(owner.executionId()).orElseThrow();
                     assertThat(terminal.state()).isEqualTo(WriteCommitState.COMMITTED);
                     assertThat(terminal.publication()).isNull();
-                    assertThat(catalog.planAppend("tenant", table).snapshot()).isEqualTo(3L);
+                    assertThat(catalog.planAppend("tenant", table).snapshot()).isEqualTo(merge ? 4L : 3L);
                     continue;
                 }
                 var published = catalog.replay(owner, table);
-                assertThat(published.snapshot()).isEqualTo(round + 1L);
+                assertThat(published.snapshot()).isEqualTo(merge ? 4L : round + 1L);
                 publications.add(published);
                 catalog = discover(db).open(deployment);
                 assertThat(catalog.replay(owner, table)).isEqualTo(published);
@@ -653,11 +675,22 @@ public class PaimonIssuedWorkerIntegrationTest {
         }
         assertThat(providerRequests.getAsInt()).isEqualTo(requests);
         for (int i = 0; i < publications.size(); i++) {
-            var values = new ArrayList<Long>();
-            catalog.read(publications.get(i).reference(), pins.get(i), row -> values.add(row.getLong("id")));
-            var expected = java.util.stream.LongStream.range(0, i == 0 ? 16L : 24L);
-            if (i == 2) expected = expected.filter(value -> value < 4L || value >= 12L);
-            assertThat(values).containsExactlyInAnyOrderElementsOf(expected.boxed().toList());
+            var values = new java.util.TreeMap<Long, Long>();
+            catalog.read(publications.get(i).reference(), pins.get(i), row ->
+                    values.put(row.getLong("id"), row.getLong("payload")));
+            var expected = new java.util.TreeMap<Long, Long>();
+            for (long id = 0; id < (i == 0 ? 16L : 24L); id++) {
+                if (i >= 2 && id >= 4L && id < 12L) continue;
+                expected.put(id, id * 10 + (i > 0 && id >= 8L ? 1 : 0));
+            }
+            if (i == 3) {
+                expected.remove(0L);
+                expected.remove(1L);
+                expected.put(2L, 222L);
+                expected.put(30L, 10L);
+                expected.put(40L, 400L);
+            }
+            assertThat(values).containsExactlyEntriesOf(expected);
             catalog.revoke(publications.get(i), pins.get(i));
         }
         try (var remaining = Files.list(drafts)) {
@@ -769,11 +802,11 @@ public class PaimonIssuedWorkerIntegrationTest {
     }
 
     private static Planned servingAppend(DataSource db, CatalogDescriptor descriptor, Catalog catalog, UUID table) {
-        return servingWrite(db, descriptor, catalog, table, false);
+        return servingMutation(db, descriptor, catalog, table, "INSERT");
     }
 
-    private static Planned servingWrite(DataSource db, CatalogDescriptor descriptor, Catalog catalog, UUID table,
-            boolean delete) {
+    private static Planned servingMutation(DataSource db, CatalogDescriptor descriptor, Catalog catalog, UUID table,
+            String mode) {
         var deployment = new SourceCatalogDeployment(descriptor.name(), descriptor.incarnationId(),
                 descriptor.revision());
         var models = new JdbcCurrentModelAuthority();
@@ -800,7 +833,11 @@ public class PaimonIssuedWorkerIntegrationTest {
             var target = metadata.getTableHandle(session, name);
             assertThat(target).isNotNull();
             assertThat(metadata.getTableCapabilities(session, target).supportsWrite()).isFalse();
-            var handle = delete ? metadata.beginDelete(session, target) : metadata.beginInsert(session, target);
+            var handle = switch (mode) {
+                case "DELETE" -> metadata.beginDelete(session, target);
+                case "MERGE" -> metadata.beginMerge(session, target);
+                default -> metadata.beginInsert(session, target);
+            };
             var wire = org.pangrova.coordinator.metadata.ConnectorWriteBindingFactory.create(
                     new org.pangrova.metadata.connector.ConnectorCatalogHandle(descriptor, connector), handle);
             var plan = catalog.bindAppend("tenant", table, wire);
@@ -1254,10 +1291,11 @@ public class PaimonIssuedWorkerIntegrationTest {
 
     static void record(DataSource db, Planned plan, ExecutionAnchor owner, List<byte[]> fragments, String mode) {
         var table = new QualifiedTableName("lake", "db", "docs");
-        var privilege = "DELETE".equals(mode) ? Privilege.DELETE : Privilege.INSERT;
+        var privileges = "MERGE".equals(mode) ? List.of(Privilege.INSERT, Privilege.DELETE, Privilege.UPDATE)
+                : List.of("DELETE".equals(mode) ? Privilege.DELETE : Privilege.INSERT);
         var auth = DeferredAuthorizationScopeCodec.encodeWriteReceipt(new DeferredAuthorizationScope(
-                List.of(new DeferredAuthorizationScope.TablePermission(table, Set.of(), privilege,
-                        AuthorizedReadMode.NONE, DeferredAuthorizationScope.PolicySnapshot.empty())),
+                privileges.stream().map(privilege -> new DeferredAuthorizationScope.TablePermission(table, Set.of(),
+                        privilege, AuthorizedReadMode.NONE, DeferredAuthorizationScope.PolicySnapshot.empty())).toList(),
                 Optional.of(new DeferredAuthorizationScope.DefinitionSnapshot(
                         new WriteDeclarationSnapshot(table, HASH, HASH, false), List.of()))));
         long base = plan.snapshot() == 0 ? -1 : plan.snapshot();

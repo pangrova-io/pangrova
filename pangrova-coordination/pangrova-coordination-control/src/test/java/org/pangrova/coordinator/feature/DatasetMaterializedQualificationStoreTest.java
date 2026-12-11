@@ -374,6 +374,7 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
             String query, String destination, String destinationRoot, boolean publish, boolean sharedObject,
             boolean publicMode) throws Exception {
         var profileReads = new AtomicInteger();
+        var ownerOperations = new AtomicInteger();
         var relation = relation(selections, query);
         var name = Identifier.of(destination, "ml", "materialized_qualification");
         var snapshots = Map.of("lake.raw.a", "42", "lake.raw.b", "17");
@@ -403,6 +404,7 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
         Function<JdbcTrainingDatasetLifecycleStore, TrainingDatasetStatementService> services =
                 lifecycle -> new TrainingDatasetStatementService(new JdbcFeatureCatalogStore(db), lifecycle, jobs,
                         access(destination), (sql, session, selected, metadataOnly) -> {
+                            if (publicMode) assertThat(ownerOperations.get()).isPositive();
                             assertThat(sql).isEqualTo(query);
                             assertThat(selected).isEmpty();
                             assertThat(metadataOnly).isEmpty();
@@ -424,7 +426,8 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
         var tracker = new CoordinatorTaskTracker();
         var state = new QueryStateMachine();
         String queryId = "materialized-qualification-owner";
-        var authority = state.bindConnectorAuthority(tracker.openQueryIssuance(queryId));
+        var authority = state.bindConnectorAuthority(observeOperations(
+                tracker.openQueryIssuance(queryId), ownerOperations));
         var session = new QuerySession(queryId, Map.of("catalog", destination, "schema", "ml"),
                 new UserIdentity(PRINCIPAL, Set.of(), Map.of(), Instant.EPOCH), TENANT, Optional.empty(),
                 new OtelExecutionTraceContextFactory().capture()).withQueryAuthority(authority);
@@ -494,6 +497,7 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
                         .hasMessageContaining("no public description");
             }
             assertThat(reopened.sourceHolds(key)).isEqualTo(store.sourceHolds(key));
+            assertThat(ownerOperations.get()).isZero();
             if (publish) {
                 DatasetMaterializedOutputFixture.verify(db, jobs, reopened, restarted, key, session, job);
             }
@@ -503,6 +507,26 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
             authority.cleanupMetadata().requireSuccess();
             tracker.retireQueryIssuance(queryId);
         }
+    }
+
+    private static org.pangrova.connector.api.query.ConnectorQueryAuthority observeOperations(
+            org.pangrova.connector.api.query.ConnectorQueryAuthority issued, AtomicInteger active) {
+        return new org.pangrova.connector.api.query.ConnectorQueryAuthority() {
+            @Override public String queryId() { return issued.queryId(); }
+            @Override public boolean isClosed() { return issued.isClosed(); }
+            @Override public void requireDrained() { issued.requireDrained(); }
+            @Override public org.pangrova.connector.api.query.ConnectorQueryOperation enterOperation() {
+                var operation = issued.enterOperation();
+                active.incrementAndGet();
+                return () -> {
+                    try {
+                        operation.close();
+                    } finally {
+                        active.decrementAndGet();
+                    }
+                };
+            }
+        };
     }
 
     private static void verifyReopenedBinding(TrainingDatasetStatementService restarted,
