@@ -2,7 +2,7 @@
 //! The canonical caller supplies its exact warehouse and explicit SDK
 //! options. All methods preserve that scope and share the same one-attempt
 //! client across artifact reads, writes and cleanup.
-use std::{collections::HashMap, sync::{Arc, Mutex}};
+use std::{collections::HashMap, sync::{Arc, Mutex, atomic::AtomicBool}};
 use object_store::{aws::{AmazonS3, AmazonS3Builder, S3ConditionalPut},
     client::HttpClient, path::Path, ObjectStore, ObjectStoreScheme, PutMode, PutOptions, RetryConfig};
 use sha2::{Digest, Sha256};
@@ -78,15 +78,32 @@ impl S3Session {
             || Sha256::digest(owned.as_ref()).as_slice() != expected_sha256 {
             return Err("Artifact create requires a bounded exact S3 payload".into());
         }
-        self.runtime.block_on(async {
-            let (store, _, path) = self.transport(uri)?;
-            let result = store.put_opts(&path, owned.into_bytes().into(),
-                PutOptions::from(PutMode::Create)).await
-                .map_err(|_| "Immutable artifact create was not acknowledged".to_owned())?;
-            result.version.filter(|value| crate::exact_s3_transport::require_version(value).is_ok())
-                .map(String::into_bytes)
-                .ok_or_else(|| "Immutable artifact create returned no authoritative version".to_owned())
-        })
+        self.runtime.block_on(self.create_versioned_body(uri, owned.into_bytes()))
+    }
+
+    // The original managed source owner may retain the actual Native payload
+    // release evidence separately from the authoritative version. A successful
+    // provider acknowledgement cannot be replaced by a resource-drain guess.
+    // This is the same existing one-attempt conditional S3 create, not an
+    // admission, alternate resolver or additional physical write route.
+    pub fn put_versioned_tracked(&self, uri: &str, expected_sha256: &[u8], owned: OwnedPayload)
+        -> Result<(Result<Vec<u8>, String>, Arc<AtomicBool>), String> {
+        if owned.as_ref().len() > MAX_PUT_BYTES
+            || Sha256::digest(owned.as_ref()).as_slice() != expected_sha256 {
+            return Err("Scoped create requires a bounded exact S3 payload".into());
+        }
+        let (bytes, released) = owned.into_tracked_bytes();
+        let returned = self.runtime.block_on(self.create_versioned_body(uri, bytes));
+        Ok((returned, released))
+    }
+
+    async fn create_versioned_body(&self, uri: &str, bytes: bytes::Bytes) -> Result<Vec<u8>, String> {
+        let (store, _, path) = self.transport(uri)?;
+        let result = store.put_opts(&path, bytes.into(), PutOptions::from(PutMode::Create)).await
+            .map_err(|_| "Immutable artifact create was not acknowledged".to_owned())?;
+        result.version.filter(|value| crate::exact_s3_transport::require_version(value).is_ok())
+            .map(String::into_bytes)
+            .ok_or_else(|| "Immutable artifact create returned no authoritative version".to_owned())
     }
 
     pub fn read_version_range(&self, uri: &str, version: &str, object_size: u64,

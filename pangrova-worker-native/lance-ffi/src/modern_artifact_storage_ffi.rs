@@ -29,7 +29,7 @@ pub unsafe extern "C" fn lance_ffi_artifact_put_versioned(
         unsafe { *out_version = LanceCBuffer { data: ptr::null_mut(), len: 0, capacity: 0 }; }
         let uri = unsafe { text(uri)? };
         let scoped = scoped_storage(storage, uri, None)?;
-        let version = scoped.artifact_session()?.put_versioned(uri,
+        let version = scoped.scoped_s3_session()?.put_versioned(uri,
             unsafe { slice::from_raw_parts(expected_sha256, 32) }, owned)?;
         unsafe { *out_version = into_c_buffer(version); }
         Ok(0)
@@ -49,7 +49,7 @@ pub unsafe extern "C" fn lance_ffi_artifact_read_version_range(
         let uri = unsafe { text(uri)? };
         let version = unsafe { text(version)? };
         let scoped = scoped_storage(storage, uri, None)?;
-        let bytes = scoped.artifact_session()?.read_version_range(uri, version, object_size, offset, length)?;
+        let bytes = scoped.scoped_s3_session()?.read_version_range(uri, version, object_size, offset, length)?;
         unsafe { *out_buffer = into_c_buffer(bytes); }
         Ok(0)
     })

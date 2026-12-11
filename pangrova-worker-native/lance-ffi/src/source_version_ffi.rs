@@ -61,7 +61,7 @@ fn source_version_reader_open(
     open_original_source(uri, version, object_size, scope, catalog, catalog_len, tenant, publication,
         |uri, tenant| {
             let scoped = scoped_storage(storage, uri, Some(tenant))?;
-            Ok((scoped.filesystem_source_context().clone(), scoped.artifact_session()?.clone()))
+            Ok((scoped.filesystem_source_context().clone(), scoped.scoped_s3_session()?.clone()))
         })
 }
 

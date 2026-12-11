@@ -59,7 +59,7 @@ pub(crate) struct StorageContext {
     #[cfg(pangrova_sdk_modern_storage)]
     registry: Arc<ObjectStoreRegistry>,
     #[cfg(pangrova_sdk_modern_storage)]
-    artifact_session: Option<S3Session>,
+    scoped_s3_session: Option<S3Session>,
     #[cfg(pangrova_sdk_modern_storage)]
     runtime: Arc<tokio::runtime::Runtime>,
 }
@@ -83,7 +83,7 @@ impl StorageContext {
             #[cfg(pangrova_sdk_modern_storage)]
             registry: Arc::new(ObjectStoreRegistry::default()),
             #[cfg(pangrova_sdk_modern_storage)]
-            artifact_session: None,
+            scoped_s3_session: None,
             #[cfg(pangrova_sdk_modern_storage)]
             runtime: crate::modern_read_ffi::runtime().expect("local test runtime"),
         }
@@ -99,7 +99,7 @@ impl StorageContext {
         #[cfg(pangrova_sdk_modern_storage)]
         let runtime = crate::modern_read_ffi::runtime()?;
         #[cfg(pangrova_sdk_modern_storage)]
-        let artifact_session = if binding.warehouse.starts_with("s3://") {
+        let scoped_s3_session = if binding.warehouse.starts_with("s3://") {
             Some(S3Session::new(binding.warehouse.clone(), binding.options.clone(), runtime.clone())?)
         } else { None };
         Ok(Self {
@@ -107,7 +107,7 @@ impl StorageContext {
             #[cfg(pangrova_sdk_modern_storage)]
             registry: Arc::new(ObjectStoreRegistry::default()),
             #[cfg(pangrova_sdk_modern_storage)]
-            artifact_session,
+            scoped_s3_session,
             #[cfg(pangrova_sdk_modern_storage)]
             runtime,
         })
@@ -140,7 +140,7 @@ impl StorageContext {
         #[cfg(pangrova_sdk_modern_storage)]
         {
             self.require_uri(uri, None)?;
-            self.artifact_session()?.open_exact_version_reader(uri, version, size).await
+            self.scoped_s3_session()?.open_exact_version_reader(uri, version, size).await
         }
     }
 
@@ -165,12 +165,12 @@ impl StorageContext {
     pub(crate) fn artifact_transport(&self, uri: &str)
             -> Result<(AmazonS3, HttpClient, object_store::path::Path), String> {
         self.require_uri(uri, Some(&self.binding.tenant))?;
-        self.artifact_session()?.transport(uri)
+        self.scoped_s3_session()?.transport(uri)
     }
 
     #[cfg(pangrova_sdk_modern_storage)]
-    pub(crate) fn artifact_session(&self) -> Result<&S3Session, String> {
-        self.artifact_session.as_ref().ok_or_else(|| "Storage generations require the bound S3 backend".into())
+    pub(crate) fn scoped_s3_session(&self) -> Result<&S3Session, String> {
+        self.scoped_s3_session.as_ref().ok_or_else(|| "Storage generations require the bound S3 backend".into())
     }
 
     fn s3_backend(&self, dataset_uri: &str, tenant: &str, artifact: bool)

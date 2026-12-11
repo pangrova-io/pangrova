@@ -23,7 +23,7 @@ pub unsafe extern "C" fn pangrova_fs_s3_open(bytes: *const u8, length: usize)
             return Err("Worker-local storage binding violates its pointer/size contract".into());
         }
         let context = StorageContext::decode(unsafe { slice::from_raw_parts(bytes, length) })?;
-        Ok(Box::into_raw(Box::new(context.artifact_session()?.clone())))
+        Ok(Box::into_raw(Box::new(context.scoped_s3_session()?.clone())))
     })
 }
 

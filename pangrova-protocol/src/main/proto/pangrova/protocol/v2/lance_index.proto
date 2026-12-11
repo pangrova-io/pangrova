@@ -77,6 +77,9 @@ message LanceScalarIndexMemberPutRequest {
   ExecutionOwnerIdentity execution_owner = 6;
   uint64 control_epoch = 7;
   uint64 deadline_epoch_ms = 8;
+  // Present only for an original durably acknowledged provider version. Reopen the same
+  // stage's actual receipt and join state; this branch must never submit a PUT.
+  ExactObjectRevisionRef acknowledged_revision = 9;
 }
 
 message LanceScalarIndexMemberPutResult {

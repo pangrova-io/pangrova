@@ -1,7 +1,7 @@
 //! Actual private canonical scalar-index preparation and observation. Reopen
 //! the original immutable retained S3 members through the same joined source
 //! transport, and never echo a request as proof of SDK completion.
-use std::{path::Path as FsPath, sync::Arc};
+use std::{path::Path as FsPath, sync::{Arc, atomic::{AtomicBool, Ordering}}};
 use futures::TryStreamExt;
 use prost::Message;
 use sha2::{Digest, Sha256};
@@ -12,6 +12,9 @@ use crate::{
         checksum::Algorithm, AcceptedSourceSnapshotRef, Checksum, LanceScalarIndexKind,
         LanceScalarIndexPrepareRequest, LanceScalarIndexPrepareResult, LanceScalarIndexMemberFact,
         LanceScalarIndexObserveRequest, LanceScalarIndexObserveResult, LanceReadObjectReceipt,
+        LanceScalarIndexMemberPutRequest, LanceScalarIndexMemberPutResult,
+        LanceScalarIndexRetireRequest, LanceScalarIndexRetireResult, ExactObjectRevisionRef,
+        exact_object_revision_ref::Provider,
     },
     exact_object::ExactObject,
     joined_owner::JoinedReadTask,
@@ -24,6 +27,7 @@ use crate::{
     modern_read::scalar_index_build::{observe_scalar_candidate, ScalarBuildGrant, ScalarIndexStage},
     modern_retained_source::{digest32, joined_source, manifest_input, RetainedSource},
     storage::StorageContext,
+    physical_payload::OwnedPayload,
 };
 
 type Result<T> = std::result::Result<T, String>;
@@ -170,6 +174,7 @@ pub(crate) struct PreparedScalarStage {
     pub(crate) response: LanceScalarIndexPrepareResult,
     pub(crate) response_sha256: [u8; 32],
     pub(crate) stage: ScalarIndexStage,
+    uploads: Vec<Option<MemberUpload>>,
 }
 
 /// The host passes actual separately reserved local memory/spill/read limits.
@@ -220,7 +225,8 @@ pub(crate) async fn prepare_scalar_stage(
         sdk_joined: true,
     };
     let response_sha256 = Sha256::digest(response.encode_to_vec()).into();
-    Ok(PreparedScalarStage { original: request, request_sha256, response, response_sha256, stage })
+    let uploads = (0..stage.outputs().len()).map(|_| None).collect();
+    Ok(PreparedScalarStage { original: request, request_sha256, response, response_sha256, stage, uploads })
 }
 
 async fn require_exact_payload(object: &ExactObject, receipt: &LanceReadObjectReceipt) -> Result<()> {
@@ -396,4 +402,204 @@ pub(crate) async fn observe_scalar_index(
     task.close().await.map_err(|error| error.to_string())?;
     remaining_commit_time(request.deadline_epoch_ms)?;
     result
+}
+
+struct MemberUpload {
+    reservation: String,
+    // Actual provider response and actual allocation lifetime remain distinct.
+    // A START without this response is never retry authority.
+    returned: Option<LanceScalarIndexMemberPutResult>,
+    released: Option<Arc<AtomicBool>>,
+}
+
+fn require_current_owner(owner: Option<&crate::canonical::pangrova::protocol::v2::ExecutionOwnerIdentity>,
+    epoch: u64, deadline: u64) -> Result<()> {
+    let owner = owner.ok_or("Missing current original scalar owner")?;
+    if owner.owner_id.is_empty() || owner.owner_incarnation.is_empty() || owner.fencing_token == 0 || epoch == 0 {
+        return Err("Missing current original scalar owner fence".into());
+    }
+    remaining_commit_time(deadline)?;
+    Ok(())
+}
+
+pub(crate) fn decode_member_put(bytes: &[u8]) -> Result<LanceScalarIndexMemberPutRequest> {
+    if bytes.is_empty() || bytes.len() > 2 * MAX_PREPARE_BYTES {
+        return Err("Scalar member exceeds its original typed request bound".into());
+    }
+    let request = LanceScalarIndexMemberPutRequest::decode(bytes).map_err(|error| error.to_string())?;
+    if request.encode_to_vec() != bytes {
+        return Err("Scalar member request differs from its original canonical wire".into());
+    }
+    Ok(request)
+}
+pub(crate) fn decode_retire(bytes: &[u8]) -> Result<LanceScalarIndexRetireRequest> {
+    if bytes.is_empty() || bytes.len() > 4 * MAX_PREPARE_BYTES {
+        return Err("Scalar retirement exceeds its original typed request bound".into());
+    }
+    let request = LanceScalarIndexRetireRequest::decode(bytes).map_err(|error| error.to_string())?;
+    if request.encode_to_vec() != bytes {
+        return Err("Scalar retirement differs from its original canonical wire".into());
+    }
+    Ok(request)
+}
+
+impl PreparedScalarStage {
+    fn require_member(&self, request: &LanceScalarIndexMemberPutRequest) -> Result<usize> {
+        require_current_owner(request.execution_owner.as_ref(), request.control_epoch, request.deadline_epoch_ms)?;
+        let ordinal = request.ordinal as usize;
+        let member = self.response.index_members.get(ordinal).ok_or("Unknown original scalar member ordinal")?;
+        if request.original.as_ref() != Some(&self.original)
+            || digest32(request.prepare_response_sha256.as_ref())? != self.response_sha256
+            || request.member.as_ref() != Some(member)
+            || canonical_uuid(&request.reservation_id).is_err()
+        {
+            return Err("Scalar member differs from its original durable START and closed stage".into());
+        }
+        Ok(ordinal)
+    }
+
+    /// Actual same-task member transfer after the original V192 owner
+    /// durably starts the exact slot. The host is responsible for that
+    /// original START authorization; this private implementation refuses
+    /// different bytes or repeated physical creation even on an uncertain response.
+    pub(crate) fn put_member(&mut self, storage: &StorageContext,
+        request: &LanceScalarIndexMemberPutRequest, payload: Option<OwnedPayload>)
+        -> Result<LanceScalarIndexMemberPutResult> {
+        let ordinal = self.require_member(request)?;
+        if let Some(acknowledged) = request.acknowledged_revision.as_ref() {
+            if payload.is_some() {
+                return Err("Original scalar acknowledgement reopen cannot allocate a new provider payload".into());
+            }
+            let prior = self.uploads[ordinal].as_ref()
+                .ok_or("Original scalar member stage is absent; no physical retry or acknowledgement inferred")?;
+            let mut actual = prior.returned.clone().ok_or("Original scalar member PUT acknowledgement is unconfirmed")?;
+            if prior.reservation != request.reservation_id || actual.revision.as_ref() != Some(acknowledged) {
+                return Err("Scalar acknowledgement reopen differs from its original durable provider version".into());
+            }
+            actual.sdk_joined = prior.released.as_ref().is_some_and(|released| released.load(Ordering::Acquire));
+            return Ok(actual);
+        }
+        if self.uploads[ordinal].is_some() {
+            return Err("Original scalar member has already STARTED and cannot re-enter physical creation".into());
+        }
+        let mut payload = payload.ok_or("Original scalar first START lacks its actual Native payload allocation")?;
+        let source = self.original.accepted_source.as_ref().ok_or("Missing original scalar source")?;
+        let catalog = self.original.catalog.as_ref().ok_or("Missing original scalar catalog")?;
+        storage.require_binding(catalog, &source.tenant_id)?;
+        storage.require_uri(&source.dataset_uri, Some(&source.tenant_id))?;
+        storage.require_source_revision_scope(&source.dataset_uri, &source.exact_revision_scope_sha256)?;
+        let output = self.stage.outputs().get(ordinal).ok_or("Original closed scalar output is absent")?;
+        if payload.as_ref().len() as u64 != output.size() {
+            return Err("Scalar member requires its actual original Native payload allocation".into());
+        }
+        // This process-local START is recorded before invoking the actual
+        // provider. The persisted V192 START already belongs to the same slot.
+        self.uploads[ordinal] = Some(MemberUpload {
+            reservation: request.reservation_id.clone(), returned: None, released: None,
+        });
+        let runtime = crate::modern_read_ffi::runtime()?;
+        runtime.block_on(async {
+            let mut offset = 0usize;
+            let mut chunks = output.chunks().await.map_err(|error| error.to_string())?;
+            while let Some(chunk) = chunks.try_next().await.map_err(|error| error.to_string())? {
+                let end = offset.checked_add(chunk.len()).filter(|end| *end <= payload.as_ref().len())
+                    .ok_or("Scalar stage payload extent overflow")?;
+                payload.as_mut_slice()[offset..end].copy_from_slice(&chunk);
+                offset = end;
+            }
+            if offset != payload.as_ref().len() { return Err("Original scalar member is incomplete".to_owned()); }
+            Ok(())
+        })?;
+        remaining_commit_time(request.deadline_epoch_ms)?;
+        let uri = format!("{}/{}", source.dataset_uri, output.relative);
+        storage.require_uri(&uri, Some(&source.tenant_id))?;
+        let root = exact_managed_root(source)?;
+        let relative = object_store::path::Path::parse(&output.relative).map_err(|error| error.to_string())?;
+        // The same scoped shared S3 session already backs retained managed
+        // historical reads. Its provider transport performs one conditional create
+        // with the original actual allocation and content SHA; no Artifact authority.
+        let key = object_store::path::Path::from_iter(root.parts().chain(relative.parts()));
+        let (result, released) = storage.scoped_s3_session()?.put_versioned_tracked(&uri, &output.sha256, payload)?;
+        let state = self.uploads[ordinal].as_mut().expect("original member start recorded");
+        state.released = Some(released.clone());
+        let version = String::from_utf8(result?).map_err(|_| "Original S3 version is not UTF-8")?;
+        let receipt = LanceScalarIndexMemberPutResult {
+            proposal_fingerprint: self.original.proposal_fingerprint.clone(),
+            prepare_response_sha256: Some(checksum(self.response_sha256)),
+            reservation_id: request.reservation_id.clone(), ordinal: request.ordinal,
+            revision: Some(ExactObjectRevisionRef {
+                provider: Provider::S3 as i32, scope_sha256: source.exact_revision_scope_sha256.clone(),
+                object_key: key.as_ref().to_owned(), version_id: version, size_bytes: Some(output.size()),
+            }),
+            content_sha256: Some(checksum(output.sha256)),
+            sdk_joined: released.load(Ordering::Acquire),
+        };
+        // A returned provider version survives even a late or not-yet-drained
+        // command; the durable owner decides acknowledgement and later verification.
+        state.returned = Some(receipt.clone());
+        Ok(receipt)
+    }
+
+    /// Validate the exact durable returned/observed proof before a real local
+    /// stage may retire. This is not a persistence authority. Worker host must
+    /// have authenticated this original current durable V320 retirement.
+    pub(crate) fn require_retirement(&self, request: &LanceScalarIndexRetireRequest)
+        -> Result<LanceScalarIndexRetireResult> {
+        require_current_owner(request.execution_owner.as_ref(), request.control_epoch, request.deadline_epoch_ms)?;
+        let observation = request.observation.as_ref().ok_or("Retirement lacks original independent observation")?;
+        let observed = request.observed.as_ref().ok_or("Retirement lacks actual original observation result")?;
+        let scope = require_observe_scope(observation)?;
+        let observed_sha = digest32(request.observation_response_sha256.as_ref())?;
+        if scope.original != &self.original
+            || digest32(observation.prepare_response_sha256.as_ref())? != self.response_sha256
+            || observed_sha != <[u8; 32]>::from(Sha256::digest(observed.encode_to_vec()))
+            || digest32(observed.observe_request_sha256.as_ref())? != <[u8; 32]>::from(Sha256::digest(observation.encode_to_vec()))
+            || digest32(observed.prepare_response_sha256.as_ref())? != self.response_sha256
+            || observed.proposal_fingerprint != self.original.proposal_fingerprint
+            || observed.index_uuid != self.original.index_uuid || observed.transaction_uuid != self.original.transaction_uuid
+            || observed.stable_field_id != self.original.stable_field_id || observed.field_name != self.original.field_name
+            || observed.index_name != self.original.index_name || observed.kind != self.original.kind
+            || observed.indexed_rows != self.response.indexed_rows || !observed.complete_coverage || !observed.sdk_joined
+            || digest32(observed.manifest_sha256.as_ref())? != self.stage.frozen.candidate_manifest_sha256
+            || digest32(observed.transaction_sha256.as_ref())? != self.stage.frozen.transaction_sha256
+            || scope.expected_manifest_sha256 != self.stage.frozen.candidate_manifest_sha256
+            || scope.expected_transaction_sha256 != self.stage.frozen.transaction_sha256
+            || digest32(observed.complete_membership_sha256.as_ref())? != scope.complete_membership_sha256
+            || observed.original_data_members != self.original.exact_receipts.as_ref().unwrap().objects
+            || observed.index_members != observation.index_members
+            || observed.index_members.len() != self.uploads.len()
+        {
+            return Err("Scalar retirement differs from the original completed exact observation".into());
+        }
+        for (ordinal, (upload, observed_member)) in self.uploads.iter().zip(&observed.index_members).enumerate() {
+            let actual = upload.as_ref().and_then(|state| state.returned.as_ref())
+                .ok_or("Original scalar member lacks its actual authoritative provider response")?;
+            let fact = &self.response.index_members[ordinal];
+            if !upload.as_ref().and_then(|state| state.released.as_ref())
+                .is_some_and(|released| released.load(Ordering::Acquire))
+                || actual.revision != observed_member.revision || actual.content_sha256 != observed_member.content_sha256
+                || fact.relative_path != observed_member.relative_path
+            {
+                return Err("Original scalar member transfer is unjoined or differs from its immutable observation".into());
+            }
+        }
+        Ok(LanceScalarIndexRetireResult {
+            proposal_fingerprint: self.original.proposal_fingerprint.clone(),
+            prepare_response_sha256: Some(checksum(self.response_sha256)),
+            observation_response_sha256: Some(checksum(observed_sha)),
+            // Only the separate actual stage retire call may emit true.
+            sdk_retired: false,
+        })
+    }
+
+    /// Normal process-local retirement or shutdown. No durable provider
+    /// object is deleted. On an ambiguous provider result, only local stage
+    /// resources may be drained and no publication/retry claim is made.
+    pub(crate) fn retire_local(&mut self) -> Result<()> {
+        if self.uploads.iter().flatten().any(|state| state.released.as_ref()
+            .is_some_and(|released| !released.load(Ordering::Acquire))) {
+            return Err("Original scalar provider still retains its actual Native allocation".into());
+        }
+        self.stage.retire().map_err(|error| error.to_string())
+    }
 }
