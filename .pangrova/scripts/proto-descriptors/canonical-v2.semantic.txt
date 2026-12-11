@@ -3542,6 +3542,19 @@ file {
     field { name: "warehouse_uri" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "warehouseUri" }
     field { name: "s3" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.S3ExecutionSettings" json_name: "s3" }
     field { name: "oss" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.OssExecutionSettings" json_name: "oss" }
+    field { name: "ordinary_oss_write_policy" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.OrdinaryOssWritePolicy" json_name: "ordinaryOssWritePolicy" }
+  }
+  message_type {
+    name: "OrdinaryOssWritePolicy"
+    field { name: "server_side_encryption" number: 1 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.OrdinaryOssWritePolicy.ServerSideEncryption" json_name: "serverSideEncryption" }
+    field { name: "kms_key_id" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "kmsKeyId" }
+    field { name: "scope_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "scopeSha256" }
+    enum_type {
+      name: "ServerSideEncryption"
+      value { name: "UNSPECIFIED" number: 0 }
+      value { name: "AES256" number: 1 }
+      value { name: "KMS" number: 2 }
+    }
   }
   message_type {
     name: "S3ExecutionSettings"
