@@ -253,10 +253,17 @@ void PlanExecutionDriver::drainWriteOutput(const std::shared_ptr<Execution>& exe
         config_.tenant_id, execution->writeOutputType, pool,
         write_producer_outcome_, dataset_writer_);
   } else {
-    drainOutputToWriter(output_queue_, config_.write_config, config_.task_id,
+    auto digest = drainOutputToWriter(output_queue_, config_.write_config, config_.task_id,
         execution->writeOutputType,
         pool, write_producer_outcome_);
+    std::lock_guard<std::mutex> lock(runner_mutex_);
+    write_output_metadata_digest_ = std::move(digest);
   }
+}
+
+std::optional<std::string> PlanExecutionDriver::writeOutputMetadataDigest() const {
+  std::lock_guard<std::mutex> lock(runner_mutex_);
+  return write_output_metadata_digest_;
 }
 
 bool PlanExecutionDriver::dispatchExecution(

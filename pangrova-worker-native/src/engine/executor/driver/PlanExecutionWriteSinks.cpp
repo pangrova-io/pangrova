@@ -7,6 +7,7 @@
 #include <limits>
 #include <stdexcept>
 #include <unordered_set>
+#include <openssl/evp.h>
 #include <arrow/c/bridge.h>
 #include <folly/ScopeGuard.h>
 #include <arrow/record_batch.h>
@@ -229,10 +230,24 @@ class JavaWriteSession {
                      << " total_bytes=" << bytes_;
     if (handle_ < 0) begin(*output_type_);
     PANGROVA_LOG_INFO << "drain_output_commit task_id=" << task_id_;
-    executor_.commitWrite(handle_);
+    auto result = executor_.commitWrite(handle_);
     committed_ = true;
+    // The exact SDK output manifest bytes returned by the closed sink are also
+    // retained by the Java task's existing result channel. Observe them in the
+    // Native producer before its successful terminal report, never regenerate them.
+    if (!result.commitMetadata.empty()) {
+      std::array<unsigned char, 32> digest{};
+      unsigned int length = 0;
+      if (EVP_Digest(result.commitMetadata.data(), result.commitMetadata.size(), digest.data(),
+                     &length, EVP_sha256(), nullptr) != 1 || length != digest.size()) {
+        throw std::runtime_error("Closed Native write metadata digest failed");
+      }
+      metadata_digest_.emplace(reinterpret_cast<const char*>(digest.data()), digest.size());
+    }
     PANGROVA_LOG_INFO << "drain_output_commit_done task_id=" << task_id_;
   }
+
+  const std::optional<std::string>& metadataDigest() const { return metadata_digest_; }
 
   void abort() {
     if (handle_ < 0 || committed_) return;
@@ -294,11 +309,12 @@ class JavaWriteSession {
   int64_t rows_{0}, bytes_{0};
   int batches_{0};
   bool committed_{false};
+  std::optional<std::string> metadata_digest_;
 };
 
 }  // namespace
 
-void drainOutputToWriter(
+std::optional<std::string> drainOutputToWriter(
     OutputQueue* output_queue,
     const WriteConfigInfo& write_config,
     const std::string& task_id,
@@ -338,6 +354,7 @@ void drainOutputToWriter(
     }
   }
   if (operationFailure) std::rethrow_exception(operationFailure);
+  return finalized ? session.metadataDigest() : std::nullopt;
 }
 
 void drainOutputToOrdinaryLance(OutputQueue* queue, const TaskExecutorConfig& task,

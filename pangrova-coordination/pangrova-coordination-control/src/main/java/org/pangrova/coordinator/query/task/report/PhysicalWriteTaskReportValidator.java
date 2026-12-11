@@ -17,6 +17,15 @@ final class PhysicalWriteTaskReportValidator {
             return;
         }
         var request = expected.taskRequest();
+        if (request.getTaskKind() == org.pangrova.protocol.v2.TaskKind.TASK_KIND_WRITE
+                && status.hasOutputManifestChecksum()) {
+            var result = report.writeResult();
+            if (result == null || !result.commitFragments().isEmpty()) {
+                throw new IllegalArgumentException("Native SDK write report has no single closed output manifest");
+            }
+            org.pangrova.protocol.write.NativeWriteMetadataReceipts.require(
+                    request, status, result.commitMetadata());
+        }
         var output = request.getExecutionOptions().getWrite().getOutputBinding();
         if (output.hasLance() && output.getLance().hasOriginalInputTask()) {
             if (report.writeResult() == null) {

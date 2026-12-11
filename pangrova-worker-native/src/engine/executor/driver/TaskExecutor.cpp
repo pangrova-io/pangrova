@@ -475,6 +475,10 @@ observability::NativeMetricsCollector& TaskExecutor::metricsCollector() {
   return metrics_collector_;
 }
 
+std::optional<std::string> TaskExecutor::writeOutputMetadataDigest() const {
+  return execution_driver_ ? execution_driver_->writeOutputMetadataDigest() : std::nullopt;
+}
+
 std::optional<protocol::v2::NativeObjectReadStats> TaskExecutor::objectReadStats() const {
   return execution_driver_ ? execution_driver_->objectReadStats() : std::nullopt;
 }

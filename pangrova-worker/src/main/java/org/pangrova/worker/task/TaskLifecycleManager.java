@@ -217,6 +217,8 @@ final class TaskLifecycleManager {
             if (info.isWriteTask() && !info.isWorkerExecuted() && receipt != null
                     && receipt.report().getState() == org.pangrova.protocol.v2.TaskState.TASK_STATE_FINISHED
                     && state != TaskState.CANCELLING && state != TaskState.CANCELLED && state != TaskState.FAILED) {
+                org.pangrova.protocol.write.NativeWriteMetadataReceipts.requireIfPresent(
+                        info.request().taskRequest(), receipt.report(), fragment);
                 info.setCommitMetadata(fragment);
             }
         });

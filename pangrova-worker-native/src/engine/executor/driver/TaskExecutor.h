@@ -309,6 +309,7 @@ class TaskExecutor {
   std::optional<protocol::v2::NativeTaskStats> collectTaskStats() const;
   bool hasFinalTaskStats() const;
   std::optional<protocol::v2::NativeObjectReadStats> objectReadStats() const;
+  std::optional<std::string> writeOutputMetadataDigest() const;
 
   // Access the active VeloxTaskRunner (may be null if not yet started).
   // Used by StatusSerializer to collect Velox TaskStats.

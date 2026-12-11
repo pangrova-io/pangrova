@@ -25,7 +25,8 @@ struct PhysicalWriterOwner {
   std::shared_ptr<lance::LancePhysicalBatchWriter>& writer;
 };
 
-void drainOutputToWriter(OutputQueue* queue, const WriteConfigInfo& config,
+// On the existing Java SDK sink route, returns the exact closed output metadata SHA-256.
+std::optional<std::string> drainOutputToWriter(OutputQueue* queue, const WriteConfigInfo& config,
     const std::string& taskId, const facebook::velox::RowTypePtr& outputType,
     std::shared_ptr<facebook::velox::memory::MemoryPool> pool,
     const WriteProducerOutcomeRef& outcome);
