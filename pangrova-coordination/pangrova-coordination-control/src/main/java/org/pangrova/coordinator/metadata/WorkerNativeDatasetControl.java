@@ -10,6 +10,9 @@ import org.pangrova.protocol.source.SourceWinnerChecksums;
 import org.pangrova.protocol.catalog.SourcePreparationReceipt;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort;
 import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec;
+import org.pangrova.protocol.catalog.NativeScalarIndexReadCodec;
+import org.pangrova.protocol.v2.DataSplit;
+import org.pangrova.protocol.v2.FileFormat;
 import org.pangrova.protocol.catalog.NativeDatasetMutationCodec;
 import org.pangrova.protocol.catalog.NativeRetainedManifestScan;
 import org.pangrova.protocol.catalog.NativeLanceBlobCodec;
@@ -589,6 +592,68 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 throw new NativeDatasetControlRpcException("Native Blob read response is unconfirmed", malformed);
             }
         }
+    }
+
+    @Override
+    public Optional<DataSplit> planScalarRead(ConnectorSession session, ScalarReadRequest original) {
+        var query = session.getQueryAuthority().orElseThrow();
+        try (var ignored = query.enterOperation()) {
+            var snapshot = original.snapshot();
+            var held = sourceCatalog.validateRetainedSnapshot(original.key(),
+                    SourceRetentionIdentity.from(snapshot), original.pin());
+            var sourceId = original.originalSplits().get(0).getSourceId();
+            var equality = NativeScalarIndexReadCodec.inspectOriginalPredicate(original.originalPlan(), sourceId);
+            if (!equality.equals(Optional.of(original.equality()))
+                    || !completeScalarCohort(original, held, sourceId)) {
+                return Optional.empty(); // Unsupported shape: no provider read has started.
+            }
+            var target = original.worker();
+            var current = dependencies.workers().get().stream().filter(candidate ->
+                    candidate.workerId().equals(target.workerId()) && candidate.healthState() == HealthState.ACTIVE
+                            && candidate.workerExecutionIdentity() != null
+                            && candidate.workerExecutionIdentity().toProto().equals(target.identity())
+                            && candidate.capabilityInventory().equals(target.inventory()))
+                    .findFirst().orElseThrow(NativeDatasetWorkerUnavailableException::new);
+            return Optional.of(planPrivateScalarRead(session, original.key(), original.pin(), snapshot,
+                    new ScalarReadPlan(sourceId, original.fieldId(), original.equality().projection(),
+                            original.equality().value(), original.originalPlan(), original.limits()), current));
+        }
+    }
+
+    /** The first exact scalar cohort replaces only all original whole physical partitions of one retained root. */
+    private boolean completeScalarCohort(ScalarReadRequest original, SourceSnapshot held, String sourceId) {
+        var expected = org.pangrova.protocol.source.SourceSnapshotCodec.encode(original.snapshot(), catalogBinding());
+        var partitions = new java.util.HashSet<Long>();
+        long rows = 0;
+        for (var split : original.originalSplits()) {
+            if (!wholeScalarSplit(split, expected, sourceId) || !ordinaryScalarDetail(split.getFileDetail())) {
+                return false;
+            }
+            var partition = split.getFileDetail().getScanPartition();
+            if (!partition.getAcceptedSnapshot().equals(expected) || partition.hasExactReadReceipts()
+                    || !partitions.add(partition.getPartitionId()) || partition.getPhysicalRows() < 0
+                    || partition.getPhysicalRows() > held.table().rows() - rows
+                    || (partition.hasVisibleRows() && partition.getVisibleRows() != partition.getPhysicalRows())) {
+                return false;
+            }
+            rows += partition.getPhysicalRows();
+        }
+        return rows == held.table().rows() && rows <= NativeScalarIndexReadCodec.MAX_ROWS;
+    }
+
+    private boolean wholeScalarSplit(DataSplit split, org.pangrova.protocol.v2.AcceptedSourceSnapshotRef expected,
+            String sourceId) {
+        return sourceId.equals(split.getSourceId()) && split.hasCatalog()
+                && catalogBinding().equals(split.getCatalog()) && split.hasFileDetail()
+                && split.getStartOffset() == 0 && split.getLength() == 0 && split.getPartitionValuesCount() == 0
+                && split.getOpaqueLocation().equals(expected.getDatasetUri())
+                && split.getSourceSnapshot().equals(Long.toString(expected.getVersion()));
+    }
+
+    private static boolean ordinaryScalarDetail(org.pangrova.protocol.v2.FileSplitDetail file) {
+        return file.getFileFormat() == FileFormat.FILE_FORMAT_LANCE && file.hasScanPartition()
+                && !file.hasLanceScalarIndex() && !file.hasSchemaEvolution() && !file.hasSchemaDescriptorRef()
+                && file.getIndexEvalHintsCount() == 0 && file.getRequiredSubfieldsCount() == 0;
     }
 
     /** Exact private selection; the original physical predicate remains in the actual query. */

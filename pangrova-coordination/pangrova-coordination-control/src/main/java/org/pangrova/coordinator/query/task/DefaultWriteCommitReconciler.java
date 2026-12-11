@@ -61,8 +61,15 @@ public final class DefaultWriteCommitReconciler implements WriteCommitReconciler
 
     private final CatalogResolver catalogResolver;
     private final WriteCommitJournal journal;
+    private final Optional<org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime> originalSdkWrites;
 
     public DefaultWriteCommitReconciler(WriteCommitJournal journal, CatalogResolver catalogResolver) {
+        this(journal, catalogResolver, Optional.empty());
+    }
+
+    public DefaultWriteCommitReconciler(WriteCommitJournal journal, CatalogResolver catalogResolver,
+            Optional<org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime> originalSdkWrites) {
+        this.originalSdkWrites = java.util.Objects.requireNonNull(originalSdkWrites);
         this.journal = checkNotNull(journal, "journal must not be null");
         this.catalogResolver = checkNotNull(catalogResolver, "catalogResolver must not be null");
     }
@@ -75,6 +82,7 @@ public final class DefaultWriteCommitReconciler implements WriteCommitReconciler
         SchemaTableName table = parseTable(entry.tableName());
         if (table == null || catalog == null) return false;
         var handle = decodeExactHandle(entry, table, catalog);
+        if (handle.requiresOriginalSdkPublication()) return false;
         var session = new RecoveryConnectorSession(entry.catalogName(), table.schema(), entry.tenantId(),
                 entry.principal());
         return catalog.getMetadata(session) instanceof DistributedWriteStagingCleanup reclaim
@@ -120,6 +128,13 @@ public final class DefaultWriteCommitReconciler implements WriteCommitReconciler
                 return WriteRecoveryOutcome.QUARANTINED;
             }
             handle = decodeExactHandle(entry, table, catalog);
+            if (handle.requiresOriginalSdkPublication()) {
+                if (entry.copyFile() != null || entry.cdcSource() != null) return WriteRecoveryOutcome.QUARANTINED;
+                var runtime = originalSdkWrites.filter(value -> value.qualifies(catalog.getDescriptor(),
+                        entry.tenantId()));
+                return runtime.isEmpty() ? WriteRecoveryOutcome.DEFERRED
+                        : runtime.orElseThrow().recover(catalog.getDescriptor(), handle, entry, claimedToken);
+            }
             if (recorded.isPresent()) {
                 confirmRecordedCopyPublication(metadata, session, handle, entry, recorded.orElseThrow());
                 return WriteRecoveryOutcome.COMMITTED;
@@ -150,7 +165,7 @@ public final class DefaultWriteCommitReconciler implements WriteCommitReconciler
                     + "reason=connector_cannot_decode", entry.queryId(), table);
             return WriteRecoveryOutcome.QUARANTINED;
         } catch (RuntimeException e) {
-            if (handle != null && mayConfirmOrdinaryAbort(entry, e)) {
+            if (handle != null && !handle.requiresOriginalSdkPublication() && mayConfirmOrdinaryAbort(entry, e)) {
                 return confirmAbort(metadata, session, handle, entry, claimedToken);
             }
             LOG.error("event=write_commit_reconcile queryId={} table={} outcome=QUARANTINED "

@@ -153,6 +153,14 @@ final class QueryExecutionBootstrap {
         this.auditEmitter = auditEmitter;
     }
 
+    private java.util.Optional<org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime> originalSdkWrites =
+            java.util.Optional.empty();
+
+    void setOriginalSdkWrites(
+            java.util.Optional<org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime> runtime) {
+        originalSdkWrites = java.util.Objects.requireNonNull(runtime);
+    }
+
     QueryDispatcher buildQueryDispatcher(
             WorkerManager wm, CoordinatorTaskTracker tt, SqlCompiler compilerTemplate,
             TaskScheduler taskScheduler, IndexAwareSplitFetcher indexedReads,
@@ -246,7 +254,7 @@ final class QueryExecutionBootstrap {
         }
         var dispatcher = buildStatementDispatcher(
                 scopedCompiler, tt, deps, queryDispatcherRef, this.resultService);
-        var qd = new QueryDispatcher(deps, dispatcher, tracingProvider, writeAuthoritySupplier);
+        var qd = new QueryDispatcher(deps, dispatcher, tracingProvider, writeAuthoritySupplier, originalSdkWrites);
         if (writeCommitTracker != null) {
             qd.setWriteCommitTracker(writeCommitTracker);
         }
@@ -437,7 +445,8 @@ final class QueryExecutionBootstrap {
         var tasks = new java.util.HashMap<Class<? extends org.pangrova.parser.api.ast.Statement>,
                 MetadataTask<?>>();
         // DDL
-        var createTableTask = new org.pangrova.coordinator.query.execution.dispatch.task.CreateTableTask(ddlExecutor);
+        var createTableTask = new org.pangrova.coordinator.query.execution.dispatch.task.CreateTableTask(
+                ddlExecutor, originalSdkWrites);
         var dropTableTask = new org.pangrova.coordinator.query.execution.dispatch.task.DropTableTask(ddlExecutor);
         var alterTableTask = new org.pangrova.coordinator.query.execution.dispatch.task.AlterTableTask(ddlExecutor);
         var createSchemaTask = new CreateSchemaTask(ddlExecutor);

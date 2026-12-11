@@ -4,8 +4,14 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Function;
 
+import org.pangrova.connector.api.index.SnapshotPinOwner;
+import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
+import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort;
+import org.pangrova.protocol.catalog.NativeScalarIndexReadCodec.OriginalEquality;
+import org.pangrova.query.api.session.QuerySession;
 
 /**
  * Late-bound authority for Native exact read-receipt planning. The coordinator
@@ -14,6 +20,42 @@ import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort;
  */
 public final class NativeReadReceiptPorts {
     private volatile Function<CatalogDescriptor, Optional<NativeDatasetReadReceiptPort>> resolver;
+    private volatile ScalarQualificationResolver scalarQualification;
+
+    /** Actual private host proof, not a credential or a new retained snapshot lease. */
+    public record ScalarQualification(ConnectorQueryAuthority owner, SourceRetentionIdentity publication,
+            SnapshotPinOwner originalPin, int fieldId, NativeDatasetReadReceiptPort.ScalarReadTarget worker) {
+        public ScalarQualification {
+            Objects.requireNonNull(owner);
+            Objects.requireNonNull(publication);
+            Objects.requireNonNull(originalPin);
+            Objects.requireNonNull(worker);
+            if (fieldId < 0) throw new IllegalArgumentException("Missing original scalar field ID");
+        }
+    }
+
+    @FunctionalInterface
+    public interface ScalarQualificationResolver {
+        Optional<ScalarQualification> resolve(QuerySession query, AcceptedSourceSnapshot snapshot,
+                OriginalEquality predicate);
+    }
+
+    /** Explicit independently qualified host only. Normal application bootstrap never installs this resolver. */
+    public synchronized void bindPrivateScalarQualification(ScalarQualificationResolver authority) {
+        if (scalarQualification != null) throw new IllegalStateException("Scalar qualification already installed");
+        scalarQualification = Objects.requireNonNull(authority);
+    }
+
+    boolean hasScalarQualification() { return scalarQualification != null; }
+
+    Optional<ScalarQualification> scalarQualification(QuerySession query, AcceptedSourceSnapshot snapshot,
+            OriginalEquality equality) {
+        var current = scalarQualification;
+        if (current == null || query.queryAuthority().isEmpty()) return Optional.empty();
+        var result = current.resolve(query, snapshot, equality);
+        return result.filter(proof -> proof.owner() == query.queryAuthority().orElseThrow()
+                && !proof.owner().isClosed() && proof.publication().equals(SourceRetentionIdentity.from(snapshot)));
+    }
 
     public void bind(Function<CatalogDescriptor, Optional<NativeDatasetReadReceiptPort>> authority) {
         this.resolver = Objects.requireNonNull(authority, "authority must not be null");

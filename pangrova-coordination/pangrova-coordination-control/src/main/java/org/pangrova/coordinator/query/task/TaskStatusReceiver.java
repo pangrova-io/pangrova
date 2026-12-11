@@ -65,6 +65,10 @@ public final class TaskStatusReceiver {
      * from a stale Coordinator process and stamp replayable write intents.
      * Optional — when unset (single-node / no HA), commits are never fenced.
      */
+    public void setOriginalSdkWrites(org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime runtime) {
+        writes.setOriginalSdkWrites(runtime);
+    }
+
     public void setWriteCommitFencer(WriteCommitFencer fencer) {
         writes.setFencer(fencer);
     }

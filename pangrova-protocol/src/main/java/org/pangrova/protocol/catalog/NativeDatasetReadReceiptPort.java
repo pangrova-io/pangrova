@@ -1,12 +1,17 @@
 package org.pangrova.protocol.catalog;
 
 import org.pangrova.common.crypto.Sha256Digests;
+import io.substrait.proto.Plan;
+import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.Required;
 import org.pangrova.protocol.catalog.SourceExactClosureAuthority.SelectedMembers;
 import org.pangrova.protocol.v2.ScanPartitionDetail;
+import org.pangrova.protocol.v2.CapabilityInventory;
+import org.pangrova.protocol.v2.WorkerExecutionIdentity;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.source.DataSplitProtoCodec;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
@@ -16,6 +21,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 
 /**
  * Private catalog-side hydration of format-selected Lance partition requirements.
@@ -167,6 +173,46 @@ public interface NativeDatasetReadReceiptPort {
             throw new IllegalArgumentException("Selected receipts differ from the final physical scan");
         }
         return split.toBuilder().setFileDetail(split.getFileDetail().toBuilder().setScanPartition(selected)).build();
+    }
+
+    /** The private qualification is fixed to one real current Worker incarnation and inventory. */
+    record ScalarReadTarget(String workerId, WorkerExecutionIdentity identity, CapabilityInventory inventory) {
+        public ScalarReadTarget {
+            if (workerId == null || workerId.isBlank()) throw new IllegalArgumentException("Missing scalar Worker");
+            Objects.requireNonNull(identity);
+            Objects.requireNonNull(inventory);
+            if (identity.getAdmissionDomainId().isBlank() || identity.getIncarnationId().isBlank()
+                    || !org.pangrova.protocol.descriptor.CanonicalProtocolIdentity.current()
+                            .equals(inventory.getProtocol())) {
+                throw new IllegalArgumentException("Original scalar Worker identity/protocol differs");
+            }
+        }
+    }
+
+    /** The actual previously acquired hold and whole ordinary scan, not a new source selector. */
+    record ScalarReadRequest(SourceTableKey key, SnapshotPinOwner pin, AcceptedSourceSnapshot snapshot,
+            List<DataSplit> originalSplits, Plan originalPlan, int fieldId,
+            NativeScalarIndexReadCodec.OriginalEquality equality, ReadPlanningLimits limits,
+            ScalarReadTarget worker) {
+        public ScalarReadRequest {
+            Objects.requireNonNull(key);
+            Objects.requireNonNull(pin);
+            Objects.requireNonNull(snapshot);
+            Objects.requireNonNull(originalPlan);
+            Objects.requireNonNull(equality);
+            Objects.requireNonNull(limits);
+            Objects.requireNonNull(worker);
+            originalSplits = List.copyOf(originalSplits);
+            if (originalSplits.isEmpty() || originalSplits.size() > NativeScalarIndexReadCodec.MAX_SELECTED_OBJECTS
+                    || fieldId < 0) {
+                throw new IllegalArgumentException("Original scalar scan lacks its bound source or field");
+            }
+        }
+    }
+
+    /** Optional private optimization only. An absent independent qualified implementation keeps the full scan. */
+    default Optional<DataSplit> planScalarRead(ConnectorSession session, ScalarReadRequest original) {
+        return Optional.empty();
     }
 
     Hydrated hydrateReadReceipts(ConnectorSession session, AcceptedSourceSnapshot snapshot,

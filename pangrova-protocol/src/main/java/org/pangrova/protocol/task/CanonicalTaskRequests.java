@@ -32,6 +32,13 @@ public final class CanonicalTaskRequests {
 
     private CanonicalTaskRequests() {}
 
+    /** Private whole-source selections rely on the independently qualified original Worker.
+     * Generic task cloning must not substitute another process without the original stage planner. */
+    public static boolean requiresOriginalWorkerPlacement(TaskRequest task) {
+        return task.getSplitsList().stream().anyMatch(split -> split.hasFileDetail()
+                && split.getFileDetail().hasLanceScalarIndex());
+    }
+
     /** Validates Native adapter observations in the signed accounting domain. */
     public static boolean nativeObjectReadsWithinUsage(org.pangrova.protocol.v2.TaskReport status) {
         if (!status.hasNativeObjectReads()) return true;

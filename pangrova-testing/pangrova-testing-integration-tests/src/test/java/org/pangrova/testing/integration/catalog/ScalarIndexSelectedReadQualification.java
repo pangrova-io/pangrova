@@ -1,17 +1,6 @@
 package org.pangrova.testing.integration.catalog;
 
-import io.substrait.proto.Expression;
-import io.substrait.proto.FilterRel;
-import io.substrait.proto.FunctionArgument;
-import io.substrait.proto.NamedStruct;
 import io.substrait.proto.Plan;
-import io.substrait.proto.PlanRel;
-import io.substrait.proto.ReadRel;
-import io.substrait.proto.Rel;
-import io.substrait.proto.RelRoot;
-import io.substrait.proto.Type;
-import io.substrait.proto.SimpleExtensionDeclaration;
-import io.substrait.proto.SimpleExtensionURN;
 import org.apache.arrow.flight.FlightClient;
 import org.apache.arrow.flight.Location;
 import org.apache.arrow.flight.Ticket;
@@ -32,12 +21,11 @@ import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAncho
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
-import org.pangrova.protocol.function.declaration.FunctionBindingDeclarations;
-import org.pangrova.protocol.substrait.SubstraitProtocolVersion;
-import org.pangrova.protocol.substrait.SubstraitRelationLayout;
 import org.pangrova.protocol.v2.DataSplit;
+import org.pangrova.query.api.session.QuerySession;
+import org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory;
+import org.pangrova.protocol.substrait.SubstraitPlanCodec;
 import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
-import org.pangrova.protocol.v2.FunctionKind;
 import org.pangrova.protocol.v2.SecurityContext;
 import org.pangrova.protocol.v2.StageResourceGrant;
 import org.pangrova.protocol.v2.TaskAttemptId;
@@ -99,7 +87,8 @@ final class ScalarIndexSelectedReadQualification {
         var dependencies = new WorkerNativeDatasetControl.Dependencies(discovery::getActiveWorkers,
                 () -> { throw new IllegalStateException("Read does not own a write journal"); }, () -> fence, () -> 1L);
         runtime.executor().setScalarReadQualification(new NativeScalarReadTaskQualification(tasks));
-        var session = query.session("lake", "db");
+        var session = new QuerySession(owner.executionId(), Map.of("user", "alice"), null, "tenant",
+                java.util.Optional.of(query.authority()), new OtelExecutionTraceContextFactory().capture());
         // Duplicate key across two accepted generations and a legitimate empty equality result.
         for (long value : List.of(17L, 999_999L)) {
             var plan = queryPlan(value);
@@ -109,6 +98,8 @@ final class ScalarIndexSelectedReadQualification {
             assertThat(split.getFileDetail().getLanceScalarIndex().getAcceptedSnapshot().getVersion())
                     .isEqualTo(accepted.reference().version());
             var request = request(runtime, owner, split, plan);
+            assertThat(org.pangrova.protocol.task.CanonicalTaskRequests.requiresOriginalWorkerPlacement(request))
+                    .isTrue();
             var expected = rows.stream().map(Integer::longValue).filter(row -> row == value).toList();
             assertThat(read(runtime, tasks, request)).containsExactlyElementsOf(expected);
         }
@@ -173,29 +164,24 @@ final class ScalarIndexSelectedReadQualification {
         return result;
     }
 
-    private static Plan queryPlan(long value) {
-        var i64 = Type.newBuilder().setI64(Type.I64.newBuilder()
-                .setNullability(Type.Nullability.NULLABILITY_NULLABLE)).build();
-        var bool = Type.newBuilder().setBool(Type.Boolean.newBuilder()
-                .setNullability(Type.Nullability.NULLABILITY_NULLABLE)).build();
-        var schema = NamedStruct.newBuilder().addNames("id").setStruct(Type.Struct.newBuilder()
-                .setNullability(Type.Nullability.NULLABILITY_REQUIRED).addTypes(i64));
-        var read = Rel.newBuilder().setRead(ReadRel.newBuilder().setBaseSchema(schema)
-                .setNamedTable(ReadRel.NamedTable.newBuilder().addAllNames(List.of("lake", "db", "docs"))));
-        var condition = Expression.newBuilder().setScalarFunction(Expression.ScalarFunction.newBuilder()
-                .setFunctionReference(1).setOutputType(bool)
-                .addArguments(FunctionArgument.newBuilder().setValue(SubstraitRelationLayout.rootFieldReference(0)))
-                .addArguments(FunctionArgument.newBuilder().setValue(Expression.newBuilder()
-                        .setLiteral(Expression.Literal.newBuilder().setI64(value)))));
-        var filtered = Rel.newBuilder().setFilter(FilterRel.newBuilder().setInput(read).setCondition(condition));
-        String namespace = FunctionBindingDeclarations.canonicalUrn(FunctionKind.FUNCTION_KIND_SCALAR,
-                "comparison", "equal");
-        return Plan.newBuilder().setVersion(SubstraitProtocolVersion.build())
-                .addExtensionUrns(SimpleExtensionURN.newBuilder().setExtensionUrnAnchor(1).setUrn(namespace))
-                .addExtensions(SimpleExtensionDeclaration.newBuilder().setExtensionFunction(
-                        SimpleExtensionDeclaration.ExtensionFunction.newBuilder().setExtensionUrnReference(1)
-                                .setFunctionAnchor(1).setName("equal:i64_i64")))
-                .addRelations(PlanRel.newBuilder().setRoot(RelRoot.newBuilder().setInput(filtered).addNames("id")))
-                .build();
+    private static Plan queryPlan(long value) throws Exception {
+        var root = org.apache.calcite.jdbc.CalciteSchema.createRootSchema(false);
+        root.plus().add("lake", new org.apache.calcite.schema.impl.AbstractSchema())
+                .add("db", new org.apache.calcite.schema.impl.AbstractSchema())
+                .add("docs", new org.apache.calcite.schema.impl.AbstractTable() {
+                    @Override public org.apache.calcite.rel.type.RelDataType getRowType(
+                            org.apache.calcite.rel.type.RelDataTypeFactory factory) {
+                        var type = factory.createTypeWithNullability(
+                                factory.createSqlType(org.apache.calcite.sql.type.SqlTypeName.BIGINT), true);
+                        return factory.builder().add("id", type).build();
+                    }
+                });
+        var planner = new org.pangrova.planner.analysis.PangrovaPlanner(root, List.of("lake", "db"));
+        var compiler = new org.pangrova.planner.analysis.SqlCompiler(planner,
+                new org.pangrova.planner.substrait.SubstraitConverter(),
+                new org.pangrova.planner.substrait.SubstraitPlanSerializer());
+        var planned = planner.plan("SELECT id FROM lake.db.docs WHERE id = CAST(" + value + " AS BIGINT)")
+                .toPlannedQuery();
+        return SubstraitPlanCodec.parse(planned.serializeValidated(compiler));
     }
 }

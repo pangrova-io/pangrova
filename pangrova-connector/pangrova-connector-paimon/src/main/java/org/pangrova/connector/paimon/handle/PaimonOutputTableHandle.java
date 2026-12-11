@@ -142,6 +142,11 @@ public record PaimonOutputTableHandle(
     }
 
     @Override
+    public boolean requiresOriginalSdkPublication() {
+        return authoritativeAppend().isPresent();
+    }
+
+    @Override
     public String writeMode() {
         return overwritePartition().isEmpty() ? mode() : "OVERWRITE_PARTITIONED";
     }

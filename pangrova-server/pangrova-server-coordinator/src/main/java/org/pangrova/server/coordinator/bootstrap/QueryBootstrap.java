@@ -130,6 +130,14 @@ final class QueryBootstrap {
     private org.pangrova.coordinator.materialization.MaterializationMaintenance
             materializationMaintenance;
     private QueryDispatcher queryDispatcher;
+    private java.util.Optional<org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime> originalSdkWrites =
+            java.util.Optional.empty();
+
+    void setOriginalSdkWrites(
+            java.util.Optional<org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime> runtime) {
+        originalSdkWrites = java.util.Objects.requireNonNull(runtime);
+    }
+
     private org.pangrova.persistence.query.api.state.QueryStateJournal stateJournal;
     private SqlSessionStore sqlSessions;
     private CoordinatorSpeculativeTaskRegistry speculativeTaskRegistry;
@@ -507,6 +515,7 @@ final class QueryBootstrap {
                 featureViewService, materializationFactory.createTrainingDataset(catalog), embeddingModelRegistry,
                 durableRecovery::resolveShuffleOwner, metadataDataSource, auditEmitter, modelAuthority, sqlSessions);
         queryExecutionBootstrap.setNativeReadReceiptPorts(nativeReadReceiptPorts);
+        queryExecutionBootstrap.setOriginalSdkWrites(originalSdkWrites);
         if (stageImports != null) queryExecutionBootstrap.setStageImportWrites(stageImports.writeAdmission());
         queryDispatcher = queryExecutionBootstrap.buildQueryDispatcher(workerManager, taskTracker,
                 compiler, taskScheduler, indexedReads, resolveCircuitBreaker(),
@@ -860,9 +869,10 @@ final class QueryBootstrap {
         writeCommitJournal = WriteCommitComponentFactory.createJournal(metadataDataSource);
         writeCommitRecoveryService = WriteCommitComponentFactory.createRecoveryService(
                 writeCommitJournal, catalog,
-                WriteCommitComponentFactory.createQuarantineStore(metadataDataSource));
+                WriteCommitComponentFactory.createQuarantineStore(metadataDataSource), originalSdkWrites);
         TaskStatusReceiver receiver = createTaskStatusReceiver(
                 catalog, engine, writeCommitJournal);
+        originalSdkWrites.ifPresent(receiver::setOriginalSdkWrites);
         if (moduleBootstrap != null && moduleBootstrap.getWriteQualityGate() != null) {
             receiver.setWriteQualityGate(moduleBootstrap.getWriteQualityGate());
         }

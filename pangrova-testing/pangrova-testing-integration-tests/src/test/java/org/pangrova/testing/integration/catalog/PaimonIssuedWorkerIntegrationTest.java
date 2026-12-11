@@ -544,13 +544,22 @@ public class PaimonIssuedWorkerIntegrationTest {
                 serving, "", Set.of("tenant"));
         new PostgresCatalogDeploymentRepository(db).saveCatalogDescriptor(descriptor);
         var deployment = new SourceCatalogDeployment("lake", descriptor.incarnationId(), 1);
-        var catalog = discover(db).open(deployment);
+        var authority = discover(db);
+        var catalog = authority.open(deployment);
         PaimonInitialRegistrationFixture.grantCreate(db);
-        var created = PaimonInitialRegistrationFixture.create(db, catalog, "tenant",
-                "CREATE TABLE lake.db.docs (id BIGINT, PRIMARY KEY (id) NOT ENFORCED) WITH "
-                        + "('file.format'='parquet','manifest.merge-min-count'='1000','bucket'='2')");
-        var table = created.root().tableUuid();
         var drafts = Files.createDirectory(scratch.resolve("primary-drafts"));
+        var binding = org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory.from(descriptor);
+        var originalRole = new org.pangrova.server.coordinator.bootstrap.PaimonOriginalSdkWriteDeployment(
+                (actual, tenant) -> binding.equals(actual) && "tenant".equals(tenant), drafts);
+        var original = originalRole.open(authority, db);
+        String sql = "CREATE TABLE lake.db.docs (id BIGINT, PRIMARY KEY (id) NOT ENFORCED) WITH "
+                + "('file.format'='parquet','manifest.merge-min-count'='1000','bucket'='2')";
+        try (var statement = new PaimonInitialRegistrationFixture(db, "tenant", sql, true)) {
+            assertThat(original.qualifies(descriptor, "tenant")).isTrue();
+            original.create(descriptor, statement.context());
+        }
+        var table = new JdbcPaimonServingCatalog(db, deployment)
+                .initial(new SourceTableKey("tenant", new SchemaTableName("db", "docs"))).orElseThrow().root().tableUuid();
         var publications = new ArrayList<PaimonRetainedPublication>();
         var owners = new ArrayList<ExecutionAnchor>();
         var pins = new ArrayList<SnapshotPinOwner>();
@@ -562,7 +571,8 @@ public class PaimonIssuedWorkerIntegrationTest {
                 var plan = servingAppend(db, descriptor, catalog, table);
                 var owner = owner(db);
                 owners.add(owner);
-                var issuer = new Issuer(db, journal, catalog, false);
+                var issuer = new Issuer(db, journal, catalog, false, (anchor, planned, handle, output) ->
+                        original.prepare(anchor, "tenant", descriptor, handle, output));
                 var issued = issuer.issue(plan, owner, 0);
                 var fixed = (OriginalSdkWriteAdmission.PaimonFixed) issued.accepted();
                 assertThat(fixed.allocation().requiresExclusiveWriter()).isTrue();
@@ -582,7 +592,13 @@ public class PaimonIssuedWorkerIntegrationTest {
                         : b.primaryKeyEffect().priorMaxSequence() >= 0);
                 finish(journal, owner, issued, "FINISHED");
                 record(db, plan, owner, List.of(wire));
-                var published = catalog.appendIssued(owner, table, drafts);
+                var intent = new JdbcWriteCommitJournal(db).getEntry(owner.executionId()).orElseThrow();
+                var committed = original.commit(owner, descriptor, issued.handle(), intent);
+                assertThat(committed.rowsWritten()).isEqualTo(16L);
+                assertThat(committed.affectedRows()).isNull();
+                assertThat(original.recover(descriptor, issued.handle(), intent, owner.fencingToken()))
+                        .isEqualTo(org.pangrova.coordinator.enums.WriteRecoveryOutcome.COMMITTED);
+                var published = catalog.replay(owner, table);
                 assertThat(published.snapshot()).isEqualTo(round + 1L);
                 publications.add(published);
                 catalog = discover(db).open(deployment);
@@ -856,7 +872,18 @@ public class PaimonIssuedWorkerIntegrationTest {
         }).hasMessageContaining("physical drain");
     }
 
-    private record Issuer(DataSource db, JdbcQueryStateJournal journal, Catalog catalog, boolean dispatch) {
+    @FunctionalInterface
+    private interface OriginalPlan {
+        org.pangrova.execution.authority.OriginalSdkWritePlan apply(ExecutionAnchor owner, Planned plan,
+                PaimonOutputTableHandle handle, WriteOutputBinding output);
+    }
+
+    private record Issuer(DataSource db, JdbcQueryStateJournal journal, Catalog catalog, boolean dispatch,
+            OriginalPlan originalPlan) {
+        Issuer(DataSource db, JdbcQueryStateJournal journal, Catalog catalog, boolean dispatch) {
+            this(db, journal, catalog, dispatch, (owner, plan, handle, output) -> catalog.dispatchPlan(owner, plan));
+        }
+
         private static final org.pangrova.protocol.execution.identity.WorkerExecutionIdentity IDENTITY =
                 new org.pangrova.protocol.execution.identity.WorkerExecutionIdentity(
                         "00000000-0000-0000-0000-000000000001", "00000000-0000-0000-0000-000000000002");
@@ -886,7 +913,8 @@ public class PaimonIssuedWorkerIntegrationTest {
                     .setWorkerExecutionIdentity(identity.toProto())).build();
             String task = request.getAttempt().getTaskId();
             // Independent projection/SDK regression, with no invented capability inventory.
-            var dispatchPlan = catalog.dispatchPlan(owner, plan);
+            var dispatchPlan = originalPlan.apply(owner, plan, handle,
+                    request.getExecutionOptions().getWrite().getOutputBinding());
             var write = request.getExecutionOptions().getWrite();
             var config = new org.pangrova.protocol.rest.config.WriteConfig(write.getTargetTable(),
                     write.getWriteMode(), java.util.List.of(), "parquet", 0,
@@ -986,7 +1014,9 @@ public class PaimonIssuedWorkerIntegrationTest {
                     });
             var candidates = seeds.stream().map(seed -> new StagePartitionDispatcher.Candidate(
                     SubmitTaskRequest.from(seed.request()), worker)).toList();
-            var selected = catalog.dispatchPlan(owner, plan);
+            var first = seeds.get(0);
+            var selected = originalPlan.apply(owner, plan, first.handle(),
+                    first.request().getExecutionOptions().getWrite().getOutputBinding());
             var dispatched = dispatcher.dispatchSdkWriteCohort(candidates, bound -> {
                 var admission = (OriginalSdkWriteAdmission.PaimonAppend) selected.allocate(bound.taskRequest());
                 assertThat(originals.put(admission.original().taskId(), admission)).isNull();

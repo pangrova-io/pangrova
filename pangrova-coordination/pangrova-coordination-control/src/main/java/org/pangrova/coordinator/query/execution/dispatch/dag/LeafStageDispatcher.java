@@ -96,7 +96,8 @@ final class LeafStageDispatcher {
             org.pangrova.protocol.rest.config.WriteConfig writeConfig,
             boolean distributedRetrieval,
             long planEpoch, DurableStageRuntime durable, List<Integer> buildKeyOrdinals,
-            Optional<SynchronousInsertStage> synchronousInsert) {
+            Optional<SynchronousInsertStage> synchronousInsert,
+            Optional<org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.ScalarReadTarget> scalarReadWorker) {
         org.pangrova.query.api.session.QuerySession session() {
             return execution.requireLiveSession();
         }
@@ -234,12 +235,14 @@ final class LeafStageDispatcher {
         var bindings = input.boundPlan().operatorBindings();
         for (int partition = 0; partition < prepared.taskCount(); partition++) {
             long work = prepared.partitionWork().get(partition);
-            var worker = input.synchronousInsert().isPresent()
-                    ? prepared.placement().selectMatching(input.session().tenantId(),
-                            input.synchronousInsert().orElseThrow()::supportsWorker)
-                    : prepared.placement().selectCohortWorker(input.session().tenantId(),
-                            work > 0 ? prepared.partitionFilePaths().get(partition) : List.of(),
-                            bindings, work, windowWork, assigned);
+            var worker = input.scalarReadWorker().isPresent()
+                    ? selectScalarWorker(input, prepared)
+                    : input.synchronousInsert().isPresent()
+                            ? prepared.placement().selectMatching(input.session().tenantId(),
+                                    input.synchronousInsert().orElseThrow()::supportsWorker)
+                            : prepared.placement().selectCohortWorker(input.session().tenantId(),
+                                    work > 0 ? prepared.partitionFilePaths().get(partition) : List.of(),
+                                    bindings, work, windowWork, assigned);
             selected.add(worker);
             assigned.merge(worker.workerExecutionIdentity(), 1, Integer::sum);
             if (work > 0) {
@@ -280,6 +283,7 @@ final class LeafStageDispatcher {
         if (input.synchronousInsert().isPresent() && taskCount != 1) {
             throw new IllegalStateException("Synchronous generated INSERT requires one qualified original writer");
         }
+        requireOriginalScalarPlacement(input, taskCount, shuffleConfig);
         var assigned = hasArtifactBindings
                 ? partitionArtifactSplits(artifactGroups, taskCount)
                 : StageSplitPartitions.partitionSplits(splits, taskCount,
@@ -297,6 +301,21 @@ final class LeafStageDispatcher {
                 ExchangeSourceBuilder.prepare(plan, input.dag(), input.dispatched()),
                 input.workerSelector().bindStagePlacement(input.session().tenantId()),
                 shuffleConfig, partitionedSplits, partitionFilePaths, work, hasArtifactBindings, taskCount);
+    }
+
+    private static void requireOriginalScalarPlacement(LeafDispatch input, int taskCount,
+            org.pangrova.protocol.rest.config.ShuffleConfig shuffleConfig) {
+        var splits = input.splitsWithPaths();
+        var plan = input.plan();
+        boolean scalarRead = splits.stream().anyMatch(split -> split.data().hasFileDetail()
+                && split.data().getFileDetail().hasLanceScalarIndex());
+        if (scalarRead != input.scalarReadWorker().isPresent()
+                || (scalarRead && (splits.size() != 1 || taskCount != 1 || shuffleConfig != null
+                        || input.writeConfig() != null || input.distributedRetrieval()
+                        || input.synchronousInsert().isPresent() || !plan.exchangeSources().isEmpty()
+                        || !input.boundPlan().operatorBindings().isEmpty() || !input.buildKeyOrdinals().isEmpty()))) {
+            throw new IllegalStateException("Private scalar lookup lost its one exact original Worker/task");
+        }
     }
 
     private int taskCount(
@@ -412,6 +431,7 @@ final class LeafStageDispatcher {
 
     private WorkerInfo selectWorker(LeafDispatch input, PreparedDispatch prepared, int partition, long work,
             Map<WorkerExecutionIdentity, Double> windowWork) {
+        if (input.scalarReadWorker().isPresent()) return selectScalarWorker(input, prepared);
         String tenantId = input.session().tenantId();
         var bindings = input.boundPlan().operatorBindings();
         if (work > 0) {
@@ -419,6 +439,13 @@ final class LeafStageDispatcher {
                     tenantId, prepared.partitionFilePaths().get(partition), bindings, work, windowWork);
         }
         return prepared.placement().selectForBindings(tenantId, List.of(), bindings);
+    }
+
+    private static WorkerInfo selectScalarWorker(LeafDispatch input, PreparedDispatch prepared) {
+        var target = input.scalarReadWorker().orElseThrow();
+        // Recheck the independently qualified actual process at the normal placement/issuance boundary.
+        return prepared.placement().selectMatching(input.session().tenantId(),
+                candidate -> NativePartitionReadPlanner.matches(target, candidate));
     }
 
     private static int stageParallelism(LeafDispatch input) {

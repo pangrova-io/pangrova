@@ -14,6 +14,7 @@ import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.scheduler.api.enums.HealthState;
 import org.pangrova.scheduler.api.placement.PlacementWorker;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
+import org.pangrova.protocol.task.CanonicalTaskRequests;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -225,6 +226,12 @@ public class SpeculativeTaskLauncher {
             return false;
         }
 
+        if (CanonicalTaskRequests.requiresOriginalWorkerPlacement(originalRequest.taskRequest())) {
+            LOG.info("event=speculative_dispatch_skip originalTaskId={} reason=original_worker_required",
+                    originalTaskId);
+            return false;
+        }
+
         PlacementWorker targetWorker = selectAlternateWorker(excludeWorkerId);
         if (targetWorker == null) {
             LOG.warn("event=speculative_dispatch_skip originalTaskId={} speculativeId={}"
@@ -318,8 +325,7 @@ public class SpeculativeTaskLauncher {
             return null;
         }
         var task = original.taskRequest();
-        if (task.getTaskKind() != org.pangrova.protocol.v2.TaskKind.TASK_KIND_READ
-                || task.getExchangeInputsCount() != 0 || task.getExecutionOptions().hasShuffle()) {
+        if (!canRelocateRead(task)) {
             LOG.info("event=task_retry_skip taskId={} reason=attempt_rebinding_unavailable", taskId);
             return null;
         }
@@ -354,6 +360,12 @@ public class SpeculativeTaskLauncher {
         LOG.info("event=task_retry_dispatched taskId={} retryId={} targetWorker={} queryId={}",
                 taskId, retryId, target.workerId(), queryId);
         return retryId;
+    }
+
+    private static boolean canRelocateRead(org.pangrova.protocol.v2.TaskRequest task) {
+        return task.getTaskKind() == org.pangrova.protocol.v2.TaskKind.TASK_KIND_READ
+                && task.getExchangeInputsCount() == 0 && !task.getExecutionOptions().hasShuffle()
+                && !CanonicalTaskRequests.requiresOriginalWorkerPlacement(task);
     }
 
     /**

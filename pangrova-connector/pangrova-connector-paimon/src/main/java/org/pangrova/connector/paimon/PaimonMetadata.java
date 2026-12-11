@@ -244,15 +244,8 @@ public class PaimonMetadata implements CompactionMaintenanceProvider, ConnectorM
             if (!(table instanceof FileStoreTable fileStore)) {
                 return OptionalLong.empty();
             }
-            long[] matches = fileStore.tagManager().tags().entrySet().stream()
-                    .filter(entry -> entry.getValue().contains(refName))
-                    .mapToLong(entry -> entry.getKey().id())
-                    .limit(2)
-                    .toArray();
-            if (matches.length > 1) {
-                throw new IllegalStateException("Paimon tag resolves to multiple snapshots: " + refName);
-            }
-            return matches.length == 0 ? OptionalLong.empty() : OptionalLong.of(matches[0]);
+            var tag = fileStore.tagManager().get(refName);
+            return tag.isPresent() ? OptionalLong.of(tag.orElseThrow().id()) : OptionalLong.empty();
         } catch (Catalog.TableNotExistException missing) {
             return OptionalLong.empty();
         }

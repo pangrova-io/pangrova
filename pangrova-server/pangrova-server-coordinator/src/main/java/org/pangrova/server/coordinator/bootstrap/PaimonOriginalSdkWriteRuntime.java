@@ -1,0 +1,117 @@
+package org.pangrova.server.coordinator.bootstrap;
+
+import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.write.CommittedWrite;
+import org.pangrova.coordinator.enums.WriteRecoveryOutcome;
+import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
+import org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.execution.authority.OriginalSdkWritePlan;
+import org.pangrova.metadata.api.catalog.CatalogDescriptor;
+import org.pangrova.metadata.api.enums.CatalogState;
+import org.pangrova.metadata.api.enums.CatalogDeploymentUse;
+import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
+import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
+import org.pangrova.protocol.catalog.PaimonFixedIssuedOutputs;
+import org.pangrova.protocol.catalog.PaimonFixedWorkerWriteReceipt;
+import org.pangrova.protocol.v2.WriteOutputBinding;
+import org.pangrova.query.dispatch.StatementExecutionContext;
+
+import java.util.Objects;
+import java.util.UUID;
+
+/** Format-specific host integration; never imports the private format SDK or owns new catalog state. */
+final class PaimonOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
+    private final PaimonOriginalSdkWriteDeployment deployment;
+    private final PaimonAuthoritativeCatalogFactory catalogs;
+    private final JdbcExecutionAnchorStore owners;
+
+    PaimonOriginalSdkWriteRuntime(PaimonOriginalSdkWriteDeployment deployment,
+            PaimonAuthoritativeCatalogFactory catalogs, JdbcExecutionAnchorStore owners) {
+        this.deployment = Objects.requireNonNull(deployment);
+        this.catalogs = Objects.requireNonNull(catalogs);
+        this.owners = Objects.requireNonNull(owners);
+    }
+
+    @Override public boolean qualifies(CatalogDescriptor catalog, String tenant) {
+        return tenant != null && !tenant.isBlank() && "paimon".equals(catalog.provider())
+                && catalog.state() == CatalogState.ACTIVE && catalog.deploymentUse() == CatalogDeploymentUse.SERVING
+                && "pangrova".equals(catalog.properties().get("metastore"))
+                && (catalog.allowedTenants().isEmpty() || catalog.allowedTenants().contains(tenant))
+                && deployment.qualification().test(CatalogExecutionBindingFactory.from(catalog), tenant);
+    }
+
+    @Override public OriginalSdkWritePlan prepare(ExecutionAnchor owner, String tenant, CatalogDescriptor descriptor,
+            ConnectorOutputTableHandle handle, WriteOutputBinding output) {
+        var catalog = catalog(descriptor, tenant);
+        var planned = catalog.bindAppend(tenant, table(handle), output);
+        return catalog.dispatchPlan(owner, planned);
+    }
+
+    @Override public void create(CatalogDescriptor descriptor, StatementExecutionContext context) {
+        catalog(descriptor, context.session().tenantId()).create(context);
+    }
+
+    @Override public CommittedWrite commit(ExecutionAnchor owner, CatalogDescriptor descriptor,
+            ConnectorOutputTableHandle handle, WriteCommitEntry intent) {
+        if (!sameOwner(owner, intent) || !"INSERT".equals(intent.writeMode()) || intent.copyFile() != null
+                || intent.cdcSource() != null || !descriptor.name().equals(intent.catalogName())) {
+            throw new IllegalStateException("Original Paimon publication differs from its admitted write owner");
+        }
+        try {
+            catalog(descriptor, intent.tenantId()).appendIssued(owner, table(handle), deployment.drafts());
+        } catch (RuntimeException failure) {
+            throw failure;
+        } catch (Exception failure) {
+            throw new IllegalStateException("Original Paimon SDK publication is unconfirmed", failure);
+        }
+        return committedEvidence(intent);
+    }
+
+    @Override public WriteRecoveryOutcome recover(CatalogDescriptor descriptor, ConnectorOutputTableHandle handle,
+            WriteCommitEntry intent, long claimedToken) {
+        var owner = owners.current(intent.queryId()).orElse(null);
+        // A claimed newer epoch is not a grant to synthesize the earlier original Worker closure.
+        if (owner == null || claimedToken != owner.fencingToken() || !sameOwner(owner, intent)) {
+            return WriteRecoveryOutcome.DEFERRED;
+        }
+        commit(owner, descriptor, handle, intent);
+        return WriteRecoveryOutcome.COMMITTED;
+    }
+
+    private PaimonAuthoritativeCatalogFactory.Catalog catalog(CatalogDescriptor descriptor, String tenant) {
+        if (!qualifies(descriptor, tenant)) {
+            throw new IllegalStateException("Original Paimon SDK deployment is no longer qualified");
+        }
+        return catalogs.open(new SourceCatalogDeployment(descriptor.name(), descriptor.incarnationId(),
+                descriptor.revision()));
+    }
+
+    private static UUID table(ConnectorOutputTableHandle handle) {
+        if (!handle.requiresOriginalSdkPublication() || !"INSERT".equals(handle.writeMode())) {
+            throw new IllegalArgumentException("Expected the exact original SDK INSERT handle");
+        }
+        var identity = handle.tableIdentity().filter(value -> "PAIMON".equals(value.format())).orElseThrow();
+        return UUID.fromString(identity.formatTableUuid());
+    }
+
+    private static boolean sameOwner(ExecutionAnchor owner, WriteCommitEntry intent) {
+        return owner.executionId().equals(intent.queryId()) && owner.ownerId().equals(intent.ownerId())
+                && owner.ownerIncarnation().equals(intent.ownerIncarnation())
+                && owner.fencingToken() == intent.executionFencingToken();
+    }
+
+    private static CommittedWrite committedEvidence(WriteCommitEntry intent) {
+        // Only the exclusive primary-key receipt contains independently reopened physical row evidence.
+        // Neither input row count nor new-group logical count proves the number of changed table keys.
+        if (intent.fragments().size() != 1) return CommittedWrite.unproven();
+        byte[] wire = intent.fragments().get(0);
+        if (!PaimonFixedWorkerWriteReceipt.isEnvelope(wire)) return CommittedWrite.unproven();
+        var receipt = PaimonFixedWorkerWriteReceipt.decode(wire);
+        if (receipt.mode() != PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_INSERT) return CommittedWrite.unproven();
+        long physical = receipt.results().stream().mapToLong(bucket -> bucket.primaryKeyEffect().physicalRows())
+                .reduce(0L, Math::addExact);
+        return new CommittedWrite(physical, null);
+    }
+}

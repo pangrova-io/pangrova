@@ -36,6 +36,11 @@ public interface ConnectorOutputTableHandle {
         return "UNKNOWN";
     }
 
+    /** This original allocation may be published only by its qualified host SDK runtime. */
+    default boolean requiresOriginalSdkPublication() {
+        return false;
+    }
+
     /** Whether CDC row changes must be applied together in one ordered source range. */
     default boolean requiresSingleCdcRange() {
         return false;

@@ -74,6 +74,10 @@ class PaimonOrdinaryTagsSystemTableTest {
             assertThat(day.getTagCreateTime()).isNotNull();
             assertThat(week.getTagCreateTime()).isNotNull();
             var metadata = new PaimonMetadata(reopened, "tags", new PaimonSplitRegistry());
+            assertThat(metadata.resolveRefSnapshotId(SESSION, NAME, "TAG", "permanent")).hasValue(selected);
+            assertThat(metadata.resolveRefSnapshotId(SESSION, NAME, "TAG", "retained-day")).hasValue(selected);
+            assertThat(metadata.resolveRefSnapshotId(SESSION, NAME, "TAG", "retained-week")).hasValue(selected);
+            assertThat(metadata.resolveRefSnapshotId(SESSION, NAME, "TAG", "missing")).isEmpty();
             var system = metadata.getSystemTable(SESSION, metadata.getTableHandle(SESSION, NAME), "tags")
                     .orElseThrow();
             assertThat(system.columns()).isEqualTo(COLUMNS);

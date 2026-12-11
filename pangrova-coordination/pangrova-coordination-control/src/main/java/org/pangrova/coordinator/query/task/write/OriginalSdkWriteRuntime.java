@@ -1,0 +1,34 @@
+package org.pangrova.coordinator.query.task.write;
+
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
+import org.pangrova.connector.api.write.CommittedWrite;
+import org.pangrova.coordinator.enums.WriteRecoveryOutcome;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.execution.authority.OriginalSdkWritePlan;
+import org.pangrova.metadata.api.catalog.CatalogDescriptor;
+import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
+import org.pangrova.protocol.v2.WriteOutputBinding;
+import org.pangrova.query.dispatch.StatementExecutionContext;
+
+/** The explicitly qualified host of an original SDK allocation, not a second SQL or storage authority. */
+@Internal
+public interface OriginalSdkWriteRuntime {
+    /** Deployment qualification alone never authorizes an INSERT or CREATE. */
+    boolean qualifies(CatalogDescriptor catalog, String tenant);
+
+    /** After the ordinary SQL admission and exact handle, bind the existing original task contract. */
+    OriginalSdkWritePlan prepare(ExecutionAnchor owner, String tenant, CatalogDescriptor catalog,
+            ConnectorOutputTableHandle handle, WriteOutputBinding output);
+
+    /** Publish only the original durable task receipts under the live fenced owner. */
+    CommittedWrite commit(ExecutionAnchor owner, CatalogDescriptor catalog, ConnectorOutputTableHandle handle,
+            WriteCommitEntry intent);
+
+    /** No new recovery ownership is inferred from a durable write fragment. */
+    WriteRecoveryOutcome recover(CatalogDescriptor catalog, ConnectorOutputTableHandle handle,
+            WriteCommitEntry intent, long claimedToken);
+
+    /** Atomically enroll a new table through the original, already admitted statement owner. */
+    void create(CatalogDescriptor catalog, StatementExecutionContext context);
+}

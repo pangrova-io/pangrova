@@ -122,6 +122,18 @@ public final class DdlExecutor {
     /** Creates a table using the resolved catalog and session. */
     public List<TypedRow> executeCreateTable(
             CreateTableStatement stmt, QuerySession context) {
+        return executeCreateTable(stmt, context, null, java.util.Optional.empty());
+    }
+
+    public List<TypedRow> executeCreateTable(CreateTableStatement stmt,
+            org.pangrova.query.dispatch.StatementExecutionContext statement,
+            java.util.Optional<org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime> originalSdkWrites) {
+        return executeCreateTable(stmt, statement.session(), statement, originalSdkWrites);
+    }
+
+    private List<TypedRow> executeCreateTable(CreateTableStatement stmt, QuerySession context,
+            org.pangrova.query.dispatch.StatementExecutionContext statement,
+            java.util.Optional<org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime> originalSdkWrites) {
         QualifiedTableName ref = SessionTableNames.resolveTableRef(stmt.tableName().parts(), context);
         ConnectorSession session = SessionContextConverter.toConnectorSession(context, ref.catalog(), ref.schema());
         var catalogHandle = catalogRegistry.getCatalog(ref.catalog());
@@ -146,8 +158,17 @@ public final class DdlExecutor {
                             new org.pangrova.security.api.identity.UserIdentity(user.principal(), user.groups(),
                                     attributes, user.authenticatedAt()), session, metadata);
                 });
-        metadata.createTable(session, declaration);
-        registerCreatedTable(descriptor, metadata, session, ref, context);
+        var original = originalSdkWrites.filter(runtime -> runtime.qualifies(descriptor, context.tenantId()));
+        if (original.isPresent()) {
+            if (statement == null || !GeneratedColumnMetadataCodec.decode(declaration.properties())
+                    .getDefinitionsList().isEmpty()) {
+                throw new IllegalStateException("Original SDK CREATE requires its foreground ordinary declaration");
+            }
+            original.orElseThrow().create(descriptor, statement);
+        } else {
+            metadata.createTable(session, declaration);
+            registerCreatedTable(descriptor, metadata, session, ref, context);
+        }
         invalidateSchemaCache();
         LOG.info("event=table_created table={}", ref);
         return List.of();

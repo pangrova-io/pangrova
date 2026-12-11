@@ -76,6 +76,32 @@ class NativePartitionReadPlannerTest {
         assertThat(observed).containsExactlyInAnyOrder("lake.raw.a", "warehouse.raw.b");
     }
 
+    @Test
+    void actualOrdinaryCalciteFilterSelectsItsTypedI64PredicateWithoutRewritingThePlan() throws Exception {
+        var root = org.apache.calcite.jdbc.CalciteSchema.createRootSchema(false);
+        root.plus().add("lake", new org.apache.calcite.schema.impl.AbstractSchema())
+                .add("raw", new org.apache.calcite.schema.impl.AbstractSchema()).add("a", table("score"));
+        var planner = new org.pangrova.planner.analysis.PangrovaPlanner(root, java.util.List.of("lake", "raw"));
+        var compiler = new org.pangrova.planner.analysis.SqlCompiler(planner,
+                new org.pangrova.planner.substrait.SubstraitConverter(),
+                new org.pangrova.planner.substrait.SubstraitPlanSerializer());
+        var plan = planner.plan("SELECT id, score FROM lake.raw.a WHERE id = CAST(17 AS BIGINT)")
+                .toPlannedQuery();
+        var bound = org.pangrova.protocol.substrait.SubstraitPlanCodec.parse(plan.serializeValidated(compiler));
+        var selected = org.pangrova.protocol.catalog.NativeScalarIndexReadCodec
+                .inspectOriginalPredicate(bound, "lake.raw.a").orElseThrow();
+        assertThat(selected.fieldName()).isEqualTo("id");
+        assertThat(selected.projection()).containsExactly("id", "score");
+        assertThat(selected.value()).isEqualTo(17);
+        var exact = org.pangrova.coordinator.worker.TestWorkerInfoBuilder.active("qualified", "localhost", 8080, 8081);
+        var target = new org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.ScalarReadTarget(
+                exact.workerId(), exact.workerExecutionIdentity().toProto(), exact.capabilityInventory());
+        assertThat(NativePartitionReadPlanner.matches(target, exact)).isTrue();
+        var repeated = org.pangrova.coordinator.worker.TestWorkerInfoBuilder.active("qualified", "localhost", 8080,
+                8081, exact.workerExecutionIdentity());
+        assertThat(NativePartitionReadPlanner.matches(target, repeated)).isTrue();
+    }
+
     private static org.apache.calcite.schema.impl.AbstractTable table(String dataColumn) {
         return new org.apache.calcite.schema.impl.AbstractTable() {
             @Override

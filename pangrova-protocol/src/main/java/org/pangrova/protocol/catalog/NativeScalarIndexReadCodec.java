@@ -37,7 +37,10 @@ public final class NativeScalarIndexReadCodec {
     public static final int MAX_SELECTED_OBJECTS = SourceExactClosureAuthority.MAX_SELECTED_MEMBERS - 1;
     private static final int MAX_UPPER_RELATIONS = 32;
     private static final int MAX_FIELD_NAME_LENGTH = 8192;
-    private static final String EQUAL = "equal:i64_i64";
+    // The ordinary Calcite compiler declares the canonical base equality
+    // name; the independently typed operands below establish the i64 signature.
+    private static final String EQUAL = "equal:";
+    private static final String TYPED_EQUAL = "equal:i64_i64";
     private static final String COMPARISON = FunctionBindingDeclarations.canonicalUrn(
             FunctionKind.FUNCTION_KIND_SCALAR, "comparison", "equal");
 
@@ -164,9 +167,35 @@ public final class NativeScalarIndexReadCodec {
                 source(selection.getAcceptedSnapshot(), catalog), Optional.empty());
     }
 
+    /** Original bound predicate and projection, with no storage or Worker authorization. */
+    public record OriginalEquality(String fieldName, List<String> projection, long value) {
+        public OriginalEquality {
+            projection = List.copyOf(projection);
+        }
+    }
+
+    /** Detect only the precisely supported plan before requesting any optional storage selection. */
+    public static Optional<OriginalEquality> inspectOriginalPredicate(Plan original, String sourceId) {
+        try {
+            return Optional.of(originalEquality(original, sourceId));
+        } catch (IllegalArgumentException unsupported) {
+            return Optional.empty();
+        }
+    }
+
     /** The same original protected equality and scan projection remain in the actual Velox plan. */
     public static void requireOriginalPredicate(Plan original, String sourceId,
             LanceScalarIndexReadSelection selection) {
+        var equality = originalEquality(original, sourceId);
+        if (!sourceId.startsWith(selection.getAcceptedSnapshot().getCatalog().getCatalogName() + ".")
+                || !equality.fieldName().equals(selection.getFieldName())
+                || !equality.projection().equals(selection.getExactReadReceipts().getPhysicalProjectionList())
+                || equality.value() != selection.getEqualsI64()) {
+            throw invalid("Scalar lookup does not match the original typed predicate");
+        }
+    }
+
+    private static OriginalEquality originalEquality(Plan original, String sourceId) {
         SubstraitProtocolVersion.validate(original);
         if (original.getRelationsCount() != 1 || !original.getRelations(0).hasRoot()) {
             throw invalid("Scalar read requires one original ordinary query root");
@@ -188,35 +217,44 @@ public final class NativeScalarIndexReadCodec {
             throw invalid("Scalar equality must directly govern its one original read occurrence");
         }
         var read = relation.getFilter().getInput().getRead();
-        int ordinal = originalField(read, sourceId, selection);
-        requireEquality(original, relation.getFilter().getCondition(), ordinal, selection.getEqualsI64());
+        var fields = originalFields(read, sourceId);
+        var function = requireEquality(original, relation.getFilter().getCondition());
+        var left = function.getArguments(0).getValue();
+        var right = function.getArguments(1).getValue();
+        for (int ordinal = 0; ordinal < fields.size(); ordinal++) {
+            var field = SubstraitRelationLayout.rootFieldReference(ordinal);
+            var literal = field.equals(left) ? right : field.equals(right) ? left : null;
+            if (literal != null && literal.hasLiteral() && literal.getLiteral().hasI64()
+                    && literal.equals(Expression.newBuilder().setLiteral(
+                            Expression.Literal.newBuilder().setI64(literal.getLiteral().getI64())).build())) {
+                return new OriginalEquality(fields.get(ordinal), fields, literal.getLiteral().getI64());
+            }
+        }
+        throw invalid("Scalar filter does not match one original field and typed i64 literal");
     }
 
-    private static int originalField(io.substrait.proto.ReadRel read, String sourceId,
-            LanceScalarIndexReadSelection selection) {
+    private static List<String> originalFields(io.substrait.proto.ReadRel read, String sourceId) {
         var names = read.getNamedTable().getNamesList();
         if (!read.hasNamedTable() || names.size() != 3 || !String.join(".", names).equals(sourceId)
-                || !names.get(0).equals(selection.getAcceptedSnapshot().getCatalog().getCatalogName())
-                || !read.hasBaseSchema() || read.getCommon().hasEmit() || read.hasProjection()) {
-            throw invalid("Scalar predicate differs from its original named physical source");
+                || !read.hasBaseSchema() || read.getCommon().hasEmit() || read.hasProjection()
+                || read.hasFilter() || read.hasBestEffortFilter()) {
+            throw invalid("Scalar predicate differs from its original unmodified named physical source");
         }
         var fields = SubstraitRelationLayout.topLevelNames(read.getBaseSchema());
-        if (!fields.equals(selection.getExactReadReceipts().getPhysicalProjectionList())
-                || read.getBaseSchema().getStruct().getTypesCount() != fields.size()
+        NativeDatasetReadPlanCodec.requireProjection(fields);
+        if (read.getBaseSchema().getStruct().getTypesCount() != fields.size()
                 || read.getBaseSchema().getStruct().getTypesList().stream().anyMatch(type -> !type.hasI64())) {
             throw invalid("Scalar read differs from its original fixed-width base schema");
         }
-        int ordinal = fields.indexOf(selection.getFieldName());
-        if (ordinal < 0) throw invalid("Scalar field is absent from its original query");
-        return ordinal;
+        return fields;
     }
 
-    private static void requireEquality(Plan plan, Expression condition, int ordinal, long value) {
+    private static Expression.ScalarFunction requireEquality(Plan plan, Expression condition) {
         if (!condition.hasScalarFunction()) throw invalid("Scalar filter requires one typed equality");
         var function = condition.getScalarFunction();
         var declarations = plan.getExtensionsList().stream().filter(entry -> entry.hasExtensionFunction()
                 && entry.getExtensionFunction().getFunctionAnchor() == function.getFunctionReference()).toList();
-        if (declarations.size() != 1 || !EQUAL.equals(declarations.get(0).getExtensionFunction().getName())
+        if (declarations.size() != 1 || !isCanonicalEquality(declarations.get(0).getExtensionFunction().getName())
                 || function.getArgumentsCount() != 2 || !function.getOutputType().hasBool()
                 || function.getArgumentsList().stream().anyMatch(arg -> !arg.hasValue())) {
             throw invalid("Scalar filter is not the original canonical i64 equality");
@@ -227,13 +265,11 @@ public final class NativeScalarIndexReadCodec {
         if (namespaces.size() != 1 || !COMPARISON.equals(namespaces.get(0).getUrn())) {
             throw invalid("Scalar filter is not the original core comparison function");
         }
-        var field = SubstraitRelationLayout.rootFieldReference(ordinal);
-        var literal = Expression.newBuilder().setLiteral(Expression.Literal.newBuilder().setI64(value)).build();
-        var left = function.getArguments(0).getValue();
-        var right = function.getArguments(1).getValue();
-        if (!(left.equals(field) && right.equals(literal)) && !(left.equals(literal) && right.equals(field))) {
-            throw invalid("Scalar lookup does not match the original typed predicate");
-        }
+        return function;
+    }
+
+    private static boolean isCanonicalEquality(String name) {
+        return EQUAL.equals(name) || TYPED_EQUAL.equals(name);
     }
 
     /** Private whole-snapshot split identity includes the full typed selection, not a fabricated partition ID. */

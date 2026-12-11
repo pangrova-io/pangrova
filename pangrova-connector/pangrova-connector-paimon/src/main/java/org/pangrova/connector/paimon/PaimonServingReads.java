@@ -228,6 +228,10 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
                 compactionProviders));
     }
 
+    @Override public boolean supportsOriginalSdkInsert(ConnectorSession session, ConnectorTableHandle table) {
+        return table instanceof InitialHandle || table instanceof Handle handle && !handle.timeTravel();
+    }
+
     /** Planning allocates names only. The host must still admit the writer and issue its exact journal. */
     @Override public ConnectorOutputTableHandle beginInsert(ConnectorSession session, ConnectorTableHandle table) {
         if (table instanceof InitialHandle initial) {

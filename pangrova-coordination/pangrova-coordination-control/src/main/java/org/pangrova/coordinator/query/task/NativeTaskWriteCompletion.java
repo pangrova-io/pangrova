@@ -38,11 +38,17 @@ final class NativeTaskWriteCompletion {
     private final WriteCommitJournal writeCommitJournal;
     private volatile WriteCommitFencer writeCommitFencer;
     private volatile WriteQualityGate writeQualityGate;
+    private volatile org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime originalSdkWrites;
 
     NativeTaskWriteCompletion(TaskStatusReceiverContext deps) {
         catalogRegistry = deps.catalogRegistry();
         writeCommitTracker = deps.writeCommitTracker();
         writeCommitJournal = deps.writeCommitJournal();
+    }
+
+    void setOriginalSdkWrites(org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime runtime) {
+        if (originalSdkWrites != null) throw new IllegalStateException("Original SDK runtime is already installed");
+        originalSdkWrites = java.util.Objects.requireNonNull(runtime);
     }
 
     void setFencer(WriteCommitFencer fencer) { writeCommitFencer = fencer; }
@@ -151,7 +157,7 @@ final class NativeTaskWriteCompletion {
             return WriteCommitOutcome.fenced();
         }
 
-        var catalogCommit = commitCatalog(writeState, intent);
+        var catalogCommit = commitCatalog(writeState, intent, anchor);
         CopyFilePublication copyPublication = catalogCommit.copyFile();
 
         if (copyPublication != null) {
@@ -240,7 +246,7 @@ final class NativeTaskWriteCompletion {
     }
 
     private CatalogCommit commitCatalog(NativeWriteCommitTracker.WriteCommitState writeState,
-            WriteCommitEntry intent) {
+            WriteCommitEntry intent, ExecutionAnchor owner) {
         CatalogHandle catalogHandle = catalogRegistry.getCatalog(writeState.catalogName());
         if (!(catalogHandle instanceof ConnectorCatalogHandle connectorCatalog)) {
             throw new IllegalStateException(
@@ -249,6 +255,14 @@ final class NativeTaskWriteCompletion {
         var boundHandle = DefaultWriteCommitReconciler.decodeExactHandle(
                 intent, writeState.outputHandle().targetTable().orElseThrow(),
                 connectorCatalog);
+        if (boundHandle.requiresOriginalSdkPublication()) {
+            var runtime = originalSdkWrites;
+            if (owner == null || runtime == null || intent.copyFile() != null || intent.cdcSource() != null
+                    || !runtime.qualifies(catalogHandle.getDescriptor(), intent.tenantId())) {
+                throw new IllegalStateException("Original SDK publication lacks its qualified durable owner");
+            }
+            return new CatalogCommit(runtime.commit(owner, catalogHandle.getDescriptor(), boundHandle, intent), null);
+        }
         ConnectorMetadata metadata = catalogHandle.getMetadata(writeState.session());
         boolean required = DynamicTableRewriter.isInternalExecution(writeState.session())
                 && writeCommitJournal.requiresPublication(intent);

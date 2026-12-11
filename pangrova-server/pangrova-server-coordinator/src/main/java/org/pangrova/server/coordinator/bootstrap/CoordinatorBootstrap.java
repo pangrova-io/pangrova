@@ -58,6 +58,7 @@ public final class CoordinatorBootstrap {
     private final CoordinatorBootstrapConfig config;
     private final Path admissionStateDirectory;
     private final CoordinatorCompactionDeployment compactionDeployment;
+    private final PaimonOriginalSdkWriteDeployment originalSdkWriteDeployment;
     private final CurrentModelAuthority modelAuthority = new JdbcCurrentModelAuthority();
     private final PostgresGenerationStores artifactStores = new PostgresGenerationStores(modelAuthority,
             CoordinatorTableWriteAuthority.create());
@@ -110,6 +111,12 @@ public final class CoordinatorBootstrap {
     /** Embedding with an explicitly qualified stage transport and real Worker placement policy. */
     public CoordinatorBootstrap(CoordinatorBootstrapConfig config, Path admissionStateDirectory,
             CoordinatorCompactionDeployment compactionDeployment) {
+        this(config, admissionStateDirectory, compactionDeployment, null);
+    }
+
+    /** Trusted query host with an independent, explicitly qualified original SDK deployment role. */
+    public CoordinatorBootstrap(CoordinatorBootstrapConfig config, Path admissionStateDirectory,
+            CoordinatorCompactionDeployment compactionDeployment, PaimonOriginalSdkWriteDeployment ordinaryWrites) {
         this.config = checkNotNull(config, "config must not be null");
         if (admissionStateDirectory != null && admissionStateDirectory.toString().isBlank()) {
             throw new IllegalArgumentException("Coordinator admission state directory must not be blank");
@@ -119,6 +126,10 @@ public final class CoordinatorBootstrap {
         }
         this.admissionStateDirectory = admissionStateDirectory;
         this.compactionDeployment = compactionDeployment;
+        this.originalSdkWriteDeployment = ordinaryWrites;
+        if (ordinaryWrites != null && !config.role().isQuery()) {
+            throw new IllegalArgumentException("Original SDK writes require the Coordinator query owner");
+        }
     }
 
     /** Starts configured subsystems and rolls back all owned resources if any phase fails. */
@@ -244,12 +255,21 @@ public final class CoordinatorBootstrap {
 
     private QueryBootstrap buildQueryBootstrap() {
         var paimonSourceAuthority = paimonCatalogFactory.map(PaimonAuthoritativeCatalogFactory::datasetSourceAuthority);
-        return new QueryBootstrap(config,
+        var result = new QueryBootstrap(config,
                 observability.tracingProvider(), observability.metricsProvider(),
                 security.accessControl(),
                 metadataBootstrap, moduleBootstrap, metadataDataSource, streamingBootstrap,
                 ha.haService(),
                 secretResolver, dataCatalog.stores(), modelAuthority, paimonSourceAuthority);
+        if (originalSdkWriteDeployment != null) {
+            config.requireAuthenticatedTenancy();
+            if (metadataDataSource == null || ha.haService() == null || paimonCatalogFactory.isEmpty()) {
+                throw new IllegalStateException("Original SDK writes require their durable original host");
+            }
+            result.setOriginalSdkWrites(java.util.Optional.of(originalSdkWriteDeployment.open(
+                    paimonCatalogFactory.orElseThrow(), metadataDataSource)));
+        }
+        return result;
     }
 
     private HttpBootstrap buildHttpBootstrap() {

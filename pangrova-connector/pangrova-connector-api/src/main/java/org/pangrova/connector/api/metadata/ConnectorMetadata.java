@@ -467,6 +467,11 @@ public interface ConnectorMetadata
         return false;
     }
 
+    /** A separate original-SDK INSERT route requires explicit host deployment qualification. */
+    default boolean supportsOriginalSdkInsert(ConnectorSession session, ConnectorTableHandle table) {
+        return false;
+    }
+
     /**
      * True if this selected table is a candidate for the independent Worker route.
      * The exact deployment must still qualify the table, resources and original publication owner.

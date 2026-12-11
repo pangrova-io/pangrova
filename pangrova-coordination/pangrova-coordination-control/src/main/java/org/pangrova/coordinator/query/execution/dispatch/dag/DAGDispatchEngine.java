@@ -557,6 +557,13 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
         return context == null ? java.util.Optional.empty() : context.materializationScan();
     }
 
+    private static boolean scalarRootEligible(boolean outputStage, boolean readOnly, QueryExecutionScope context,
+            StageNode plan, boolean noDynamicFilter, boolean noRetrievalHints) {
+        return outputStage && readOnly && isLiveRelationalRead(context) && plan.exchangeSources().isEmpty()
+                && noDynamicFilter && noRetrievalHints && materializationScan(context).isEmpty()
+                && plan.stagePlan().mode() == org.pangrova.planner.enums.StagePlanMode.LIVE_QUERY;
+    }
+
     private PreparedStage prepareStage(Stage stage, DAGExecutionState state, int generation,
             QueryStageObservations observations) {
         if (state.durable() != null) {
@@ -564,7 +571,8 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
             return new PreparedStage(stage.plan(), new LeafStageDispatcher.LeafDispatch(
                     state.execution(), stage.plan(), null, List.of(), null,
                     state.dag(), state.dispatched(), null, false,
-                    state.durable().control().planEpoch(stage.stageId()), state.durable(), List.of(), Optional.empty()),
+                    state.durable().control().planEpoch(stage.stageId()), state.durable(), List.of(), Optional.empty(),
+                    Optional.empty()),
                     durablePlan);
         }
         StageNode plan = stage.plan();
@@ -618,9 +626,14 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
                 SynchronousInsertStage.capture(proof, state.queryId(), compiled, boundPlan));
         // Exact Native receipts are planned once per stage scheduling, against the
         // final bound plan, and never inside the bounded split-enumeration budget.
-        List<QuerySplit> plannedSplits = writeConfig == null
-                ? nativeReadPlanner.plan(state.session(), boundPlan, splits)
-                : splits;
+        var buildFilter = state.filterForBuild(stage.stageId());
+        var scalar = scalarRootEligible(outputStage, writeConfig == null, queryContext, plan,
+                probeFilter == null && buildFilter == null, compiled.retrievalTopKHints().isEmpty())
+                ? nativeReadPlanner.tryScalar(state.session(), boundPlan, splits, state.workerSelector())
+                : Optional.<NativePartitionReadPlanner.ScalarPlan>empty();
+        List<QuerySplit> plannedSplits = scalar.map(NativePartitionReadPlanner.ScalarPlan::splits)
+                .orElseGet(() -> writeConfig == null ? nativeReadPlanner.plan(state.session(), boundPlan, splits)
+                        : splits);
         if (plannedSplits != splits) {
             // Receipt planning rewrites the wire split, so the canonical admission runs again
             // against exactly what the task will carry.
@@ -628,7 +641,6 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
                     () -> plannedSplits.stream().map(QuerySplit::data).iterator(),
                     state.queryId(), plan.stageId());
         }
-        var buildFilter = state.filterForBuild(stage.stageId());
         // The lineage owner joins these revisions to the captured logical sources; the wire split
         // is the only authority for what this stage actually reads.
         for (QuerySplit split : plannedSplits) {
@@ -641,7 +653,8 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
                 state.dag(), state.dispatched(), writeConfig,
                 !compiled.retrievalTopKHints().isEmpty(),
                 planEpoch, null,
-                buildFilter == null ? List.of() : buildFilter.buildOrdinals(), synchronousStage);
+                buildFilter == null ? List.of() : buildFilter.buildOrdinals(), synchronousStage,
+                scalar.map(NativePartitionReadPlanner.ScalarPlan::target));
         return new PreparedStage(plan, dispatch, null);
     }
 

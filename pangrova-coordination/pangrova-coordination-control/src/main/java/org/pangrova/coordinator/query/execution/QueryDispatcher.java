@@ -94,6 +94,13 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
                            StatementDispatcher preBuiltDispatcher,
                            TracingProvider tracingProvider,
                            WriteAuthorityResolver writeAuthorityResolver) {
+        this(deps, preBuiltDispatcher, tracingProvider, writeAuthorityResolver, java.util.Optional.empty());
+    }
+
+    /** Explicit original-SDK deployment is independent of the ordinary connector write path. */
+    public QueryDispatcher(QueryDispatcherContext deps, StatementDispatcher preBuiltDispatcher,
+            TracingProvider tracingProvider, WriteAuthorityResolver writeAuthorityResolver,
+            java.util.Optional<org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime> originalSdkWrites) {
         checkNotNull(deps, "deps must not be null");
 
         this.lineageCapture = new QueryLineageCapture();
@@ -117,7 +124,7 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
                         deps.workerManager(), deps.taskTracker(),
                         deps.catalogRegistry(),
                         deps.indexAwareSplitFetcher(),
-                        dagDispatchTimeoutMs), writeAuthorityResolver);
+                        dagDispatchTimeoutMs), writeAuthorityResolver, originalSdkWrites);
 
         this.pipelineExecutor = new QueryPipelineExecutor(
                 securityApplier, preBuiltDispatcher,
