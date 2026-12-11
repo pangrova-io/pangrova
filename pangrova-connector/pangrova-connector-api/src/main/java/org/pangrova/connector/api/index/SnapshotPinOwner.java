@@ -65,6 +65,31 @@ public record SnapshotPinOwner(String indexId, int generation, String attemptId)
         return fromId(org.pangrova.common.connector.SnapshotPinTags.generatedValueOwnerId(identityDigest));
     }
 
+    /** Recognizes only the independently typed generated-value generation namespace. */
+    public boolean isGeneratedValueGeneration() {
+        String prefix = org.pangrova.common.connector.SnapshotPinTags.GENERATED_VALUE_OWNER_PREFIX;
+        if (!indexId.startsWith(prefix)) return false;
+        String digest = indexId.substring(prefix.length());
+        return org.pangrova.common.crypto.Sha256Digests.isSha256Hex(digest)
+                && equals(forGeneratedValueGeneration(digest));
+    }
+
+    /** Exact generated-value owner, never a Dataset or index owner alias. */
+    public SnapshotPinOwner requireGeneratedValueGeneration() {
+        if (!isGeneratedValueGeneration()) {
+            throw new IllegalArgumentException("Expected a generated-value generation snapshot owner");
+        }
+        return this;
+    }
+
+    /** Existing non-index retained source accepts its two explicitly supported independent owners. */
+    public SnapshotPinOwner requireRetainedSourceOwner() {
+        if (indexId.startsWith(org.pangrova.common.connector.SnapshotPinTags.GENERATED_VALUE_OWNER_PREFIX)) {
+            return requireGeneratedValueGeneration();
+        }
+        return requireTrainingDataset();
+    }
+
     /** Original retained media input is held by its actual write execution until joined publication. */
     public static SnapshotPinOwner forOriginalRetainedMedia(String executionId) {
         if (executionId == null || executionId.isBlank()) {

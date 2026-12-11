@@ -93,10 +93,10 @@ final class IcebergAcceptedReads {
     }
 
     /** Uses the original SDK schema and exact publication, then asks the host to record or validate the owner. */
-    boolean retainDataset(ConnectorSession session, SchemaTableName name, long snapshot,
+    boolean retainSnapshotOwner(ConnectorSession session, SchemaTableName name, long snapshot,
             TableIdentity expected, SnapshotPinOwner pin, boolean validate) {
         if (session == null || authority.isEmpty()) return false;
-        pin.requireTrainingDataset();
+        pin.requireRetainedSourceOwner();
         var selected = lookup(session, name, OptionalLong.of(snapshot));
         if (selected.isEmpty()) return false;
         var publication = selected.orElseThrow();
@@ -107,7 +107,7 @@ final class IcebergAcceptedReads {
                     table.snapshot(snapshot)).tableIdentity();
             if (!expected.equals(actual)) {
                 throw new IllegalStateException(
-                        "Dataset snapshot schema differs from the original Iceberg publication");
+                        "Retained source schema differs from the original Iceberg publication");
             }
             return null;
         });
@@ -117,10 +117,10 @@ final class IcebergAcceptedReads {
         return true;
     }
 
-    Optional<Boolean> retireDataset(ConnectorSession session, SchemaTableName name, long snapshot,
+    Optional<Boolean> retireSnapshotOwner(ConnectorSession session, SchemaTableName name, long snapshot,
             TableIdentity table, SnapshotPinOwner pin, boolean uncertain) {
         if (session == null || authority.isEmpty()) return Optional.empty();
-        pin.requireTrainingDataset();
+        pin.requireRetainedSourceOwner();
         var owner = authority.orElseThrow();
         return owner.retireIcebergRetainedOwner(sessionKey(session, owner, name), snapshot, table, pin, uncertain);
     }

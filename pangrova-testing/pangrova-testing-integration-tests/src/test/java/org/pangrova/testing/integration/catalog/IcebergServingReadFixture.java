@@ -373,7 +373,14 @@ final class IcebergServingReadFixture {
                 .isTrue();
         assertThat(pins.revokeUnconfirmedRetainedSnapshot("lake", "db", "docs", token, second, identity))
                 .isTrue();
-        // The two callers share historical membership but have distinct terminal owner records.
+        // The independent generated-value owner can use the ordinary retained SPI on this
+        // already accepted publication. The old Dataset still requires its own qualification.
+        var generated = SnapshotPinOwner.forGeneratedValueGeneration("4".repeat(64));
+        ordinary.pinRetainedSnapshot("lake", "db", "docs", token, generated, identity);
+        ordinary.validateRetainedSnapshot("lake", "db", "docs", token, generated, identity);
+        ordinary.unpinRetainedSnapshot("lake", "db", "docs", token, generated, identity);
+        ordinary.unpinRetainedSnapshot("lake", "db", "docs", token, generated, identity);
+        // The callers share historical membership but have distinct terminal owner records.
         assertThatThrownBy(() -> pins.pinRetainedSnapshot("lake", "db", "docs", token, first, identity))
                 .hasMessageContaining("terminally revoked");
         // A possibly lost historical ordinary SDK acquisition is not declared released merely by
@@ -386,14 +393,15 @@ final class IcebergServingReadFixture {
                 .hasMessageContaining("terminally revoked");
         try (var connection = db.getConnection(); var owners = connection.prepareStatement("""
                 SELECT fingerprint,acquired,revoked_at IS NOT NULL FROM iceberg_retained_publication_owners
-                WHERE tenant_id=? AND owner_id IN (?,?,?) ORDER BY owner_id
+                WHERE tenant_id=? AND owner_id IN (?,?,?,?) ORDER BY owner_id
                 """)) {
             owners.setString(1, session.getProperties().get("tenant_id"));
             owners.setString(2, first.id());
             owners.setString(3, second.id());
             owners.setString(4, uncertain.id());
+            owners.setString(5, generated.id());
             try (var rows = owners.executeQuery()) {
-                for (boolean acquired : List.of(true, true, false)) {
+                for (boolean acquired : List.of(true, true, true, false)) {
                     assertThat(rows.next()).isTrue();
                     assertThat(rows.getString(1)).isEqualTo(fingerprint);
                     assertThat(rows.getBoolean(2)).isEqualTo(acquired);
@@ -402,7 +410,7 @@ final class IcebergServingReadFixture {
                 assertThat(rows.next()).isFalse();
             }
         } catch (java.sql.SQLException failure) {
-            throw new AssertionError("Cannot verify original Iceberg Dataset owner records", failure);
+            throw new AssertionError("Cannot verify original Iceberg retained source owner records", failure);
         }
     }
 
@@ -441,7 +449,11 @@ final class IcebergServingReadFixture {
         var identity = metadata.getTableIdentity(session, handle).orElseThrow();
         datasetPins.pinRetainedSnapshot("lake", name.schema(), name.table(), snapshot, datasetOwner, identity);
         datasetPins.validateRetainedSnapshot("lake", name.schema(), name.table(), snapshot, datasetOwner, identity);
+        var generatedOwner = SnapshotPinOwner.forGeneratedValueGeneration("b".repeat(64));
+        datasetPins.pinRetainedSnapshot("lake", name.schema(), name.table(), snapshot, generatedOwner, identity);
         datasetPins.unpinRetainedSnapshot("lake", name.schema(), name.table(), snapshot, datasetOwner, identity);
+        datasetPins.validateRetainedSnapshot("lake", name.schema(), name.table(), snapshot, generatedOwner, identity);
+        datasetPins.unpinRetainedSnapshot("lake", name.schema(), name.table(), snapshot, generatedOwner, identity);
         var source = new SourceRef("iceberg", "lake", name.schema(), name.table());
         assertThat(materializations.capabilities(source).snapshotPin()).isTrue();
         var tenant = session.getProperties().get("tenant_id");
