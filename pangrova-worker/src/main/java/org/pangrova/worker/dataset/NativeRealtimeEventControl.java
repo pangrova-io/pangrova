@@ -45,7 +45,7 @@ public final class NativeRealtimeEventControl implements AutoCloseable {
     }
 
     private final String workerId;
-    private final TaskManager tasks;
+    private final NativeDatasetTaskAuthority taskAuthority;
     private final WorkerCatalogRuntime catalogs;
     private final AllocationListener allocation;
     private final OriginalProof authority;
@@ -56,7 +56,7 @@ public final class NativeRealtimeEventControl implements AutoCloseable {
             AllocationListener allocation, OriginalProof authority) {
         if (workerId == null || workerId.isBlank()) throw new IllegalArgumentException("Worker identity required");
         this.workerId = workerId;
-        this.tasks = Objects.requireNonNull(tasks);
+        this.taskAuthority = new NativeDatasetTaskAuthority(tasks);
         this.catalogs = Objects.requireNonNull(catalogs);
         this.allocation = Objects.requireNonNull(allocation);
         this.authority = Objects.requireNonNull(authority);
@@ -140,8 +140,8 @@ public final class NativeRealtimeEventControl implements AutoCloseable {
     private void requireInitializationFence(String executionId, org.pangrova.protocol.v2.ExecutionOwnerIdentity owner,
             long epoch, String worker, WorkerExecutionIdentity identity, long deadline) {
         requireTarget(worker, identity, deadline);
-        tasks.verifyControlEpochForAdmission(epoch);
-        tasks.verifyExecutionOwnerForControl(executionId, owner);
+        taskAuthority.verifyControlEpochForAdmission(epoch);
+        taskAuthority.verifyExecutionOwnerForControl(executionId, owner);
     }
 
     private byte[] observe(RuntimeCommand command, LanceRealtimeEventStoreObserveRequest request)
@@ -256,15 +256,15 @@ public final class NativeRealtimeEventControl implements AutoCloseable {
 
     private void requireTarget(String target, WorkerExecutionIdentity identity, long deadlineEpochMs) {
         if (deadlineEpochMs <= System.currentTimeMillis()) throw new ControlDeadlineExceededException();
-        if (!workerId.equals(target) || !tasks.workerExecutionIdentity().toProto().equals(identity)) {
+        if (!workerId.equals(target) || !taskAuthority.workerExecutionIdentity().toProto().equals(identity)) {
             throw new IllegalArgumentException("Original event command targets a different registered Worker");
         }
     }
 
     private void requireFence(LanceRealtimeEventPublishRequest request) {
         requireTarget(request.getTargetWorkerId(), request.getTargetWorker(), request.getDeadlineEpochMs());
-        tasks.verifyControlEpochForAdmission(request.getControlEpoch());
-        tasks.verifyExecutionOwnerForControl(request.getExecutionId(), request.getCurrentOwner());
+        taskAuthority.verifyControlEpochForAdmission(request.getControlEpoch());
+        taskAuthority.verifyExecutionOwnerForControl(request.getExecutionId(), request.getCurrentOwner());
     }
 
     private static byte[] callNative(RuntimeCommand command, CatalogControlLease lease) {

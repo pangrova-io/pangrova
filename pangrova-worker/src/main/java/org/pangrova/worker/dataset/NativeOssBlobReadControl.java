@@ -23,7 +23,7 @@ import java.util.Objects;
 /** Explicit original accepted-source read role; normal Worker bootstrap never installs it by default. */
 public final class NativeOssBlobReadControl {
     private final String workerId;
-    private final TaskManager tasks;
+    private final NativeDatasetTaskAuthority taskAuthority;
 
     /** The Worker supplies its actual registered identity, not request-declared registration. */
     public NativeOssBlobReadControl(String workerId, TaskManager tasks,
@@ -36,7 +36,7 @@ public final class NativeOssBlobReadControl {
             throw new IllegalStateException("Original OSS retained read requires its actual Native inventory");
         }
         this.workerId = Objects.requireNonNull(workerId);
-        this.tasks = Objects.requireNonNull(tasks);
+        this.taskAuthority = new NativeDatasetTaskAuthority(tasks);
         if (workerId.isBlank()) throw new IllegalArgumentException("Original OSS read requires Worker registration");
     }
 
@@ -133,12 +133,12 @@ public final class NativeOssBlobReadControl {
     private void requireCurrent(LanceOssBlobReadTarget target, String execution, ExecutionOwnerIdentity owner,
             long epoch, long deadline) {
         if (!workerId.equals(target.getWorkerId())
-                || !tasks.workerExecutionIdentity().toProto().equals(target.getWorker())
+                || !taskAuthority.workerExecutionIdentity().toProto().equals(target.getWorker())
                 || System.currentTimeMillis() >= deadline) {
             throw new IllegalArgumentException("Original OSS Blob differs from current registered read owner");
         }
-        tasks.verifyControlEpochForAdmission(epoch);
-        tasks.verifyExecutionOwnerForControl(execution, owner);
+        taskAuthority.verifyControlEpochForAdmission(epoch);
+        taskAuthority.verifyExecutionOwnerForControl(execution, owner);
     }
 
     private static byte[] execute(Message request, AcceptedSourceSnapshotRef accepted, SecurityContext security,

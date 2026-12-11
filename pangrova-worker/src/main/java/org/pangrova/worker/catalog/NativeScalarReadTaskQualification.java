@@ -15,17 +15,16 @@ import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.worker.jni.NativeCapabilityLoader;
 import org.pangrova.worker.task.TaskManager;
 
-import java.util.Objects;
 import java.util.Optional;
 
 /** Independent private qualification of one original scalar READ, before the existing Native creation. */
 @Internal
 public final class NativeScalarReadTaskQualification {
-    private final TaskManager tasks;
+    private final NativeReadTaskChecks taskChecks;
 
     /** The private host uses the actual running Worker and its loaded Native inventory. */
     public NativeScalarReadTaskQualification(TaskManager tasks) {
-        this.tasks = Objects.requireNonNull(tasks);
+        this.taskChecks = new NativeReadTaskChecks(tasks);
         var actual = NativeCapabilityLoader.loadInventory().inventory();
         if (!CanonicalProtocolIdentity.current().equals(actual.getProtocol())) {
             throw new IllegalStateException("Scalar read requires the actual matching Native inventory");
@@ -79,7 +78,7 @@ public final class NativeScalarReadTaskQualification {
                 || original.getDeadlineEpochMs() <= System.currentTimeMillis()
                 || original.getResourceGrant().getNativeMemoryBytes() <= 0
                 || original.getResourceGrant().getObjectStoreReadBytes() <= 0
-                || !tasks.workerExecutionIdentity().toProto()
+                || !taskChecks.workerExecutionIdentity().toProto()
                         .equals(original.getAttempt().getWorkerExecutionIdentity())
                 || !containsScalar(original)) {
             throw new IllegalArgumentException("Scalar read requires one original qualified ordinary READ task");
@@ -102,8 +101,7 @@ public final class NativeScalarReadTaskQualification {
 
     private void requireCurrent(TaskRequest request) {
         var attempt = request.getAttempt();
-        tasks.verifyControlEpochForAdmission(attempt.getControlEpoch());
-        tasks.verifyExecutionOwnerForControl(attempt.getQueryOrJobId(), attempt.getExecutionOwner());
+        taskChecks.verifyCurrentOwner(attempt);
         if (request.getDeadlineEpochMs() <= System.currentTimeMillis()) {
             throw new IllegalStateException("Original scalar query deadline expired");
         }

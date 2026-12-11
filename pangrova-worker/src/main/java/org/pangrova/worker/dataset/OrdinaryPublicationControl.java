@@ -19,6 +19,7 @@ import org.pangrova.worker.memory.AllocationListener;
 import java.net.URI;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 /** Worker-owned private metadata computation; only the original Coordinator may write or publish the result. */
@@ -31,7 +32,11 @@ public final class OrdinaryPublicationControl implements AutoCloseable {
         public Confirmed {
             Objects.requireNonNull(invocation);
             Objects.requireNonNull(publication);
-            Objects.requireNonNull(wire);
+            wire = Objects.requireNonNull(wire).toBuilder().build();
+        }
+        /** Returns the original immutable wire facts without exposing the retained message object. */
+        @Override public OriginalOrdinaryPublicationProof wire() {
+            return wire.toBuilder().build();
         }
     }
 
@@ -50,7 +55,7 @@ public final class OrdinaryPublicationControl implements AutoCloseable {
     }
 
     private final String workerId;
-    private final WorkerExecutionIdentity workerIdentity;
+    private final Predicate<WorkerExecutionIdentity> admittedWorker;
     private final Supplier<URI> registeredEndpoint;
     private final Transport transport;
     private final NativePreparation nativePreparation;
@@ -62,7 +67,7 @@ public final class OrdinaryPublicationControl implements AutoCloseable {
             Supplier<URI> registeredEndpoint, Transport transport, NativePreparation nativePreparation,
             AllocationListener memory) {
         this.workerId = Objects.requireNonNull(workerId);
-        this.workerIdentity = Objects.requireNonNull(workerIdentity);
+        this.admittedWorker = Objects.requireNonNull(workerIdentity)::equals;
         this.registeredEndpoint = Objects.requireNonNull(registeredEndpoint);
         this.transport = Objects.requireNonNull(transport);
         this.nativePreparation = Objects.requireNonNull(nativePreparation);
@@ -88,16 +93,17 @@ public final class OrdinaryPublicationControl implements AutoCloseable {
             Runnable requireFence) {
         requireFence.run();
         if (!unconfirmed.isEmpty()) throw new IllegalStateException("Original Native preparation drain is unconfirmed");
-        if (!request.hasOrdinaryTargetWorker() || !workerIdentity.equals(request.getOrdinaryTargetWorker())
+        if (!request.hasOrdinaryTargetWorker() || !admittedWorker.test(request.getOrdinaryTargetWorker())
                 || !workerId.equals(request.getOrdinaryTargetWorkerId()) || workerId.isBlank()) {
             throw new IllegalArgumentException("Original preparation did not select this registered Worker process");
         }
         var confirmed = transport.reopen(request);
+        var wire = confirmed.wire();
         var originalOutput = request.getOutputBinding().getLance().getOrdinaryFile();
-        if (confirmed.publication().baseManifest().isPresent() != confirmed.wire().hasBaseManifest()
-                || originalOutput.hasBaseManifest() != confirmed.wire().hasBaseManifest()
+        if (confirmed.publication().baseManifest().isPresent() != wire.hasBaseManifest()
+                || originalOutput.hasBaseManifest() != wire.hasBaseManifest()
                 || (originalOutput.hasBaseManifest()
-                        && !originalOutput.getBaseManifest().equals(confirmed.wire().getBaseManifest()))) {
+                        && !originalOutput.getBaseManifest().equals(wire.getBaseManifest()))) {
             throw new IllegalArgumentException("Original Coordinator proof differs from the admitted base receipt");
         }
         requireFence.run();
@@ -111,7 +117,7 @@ public final class OrdinaryPublicationControl implements AutoCloseable {
             requireFence.run();
             var local = lease.storageBinding();
             joined = false;
-            var candidate = nativePreparation.prepareOrdinaryInitialCandidate(request, confirmed.wire(), local);
+            var candidate = nativePreparation.prepareOrdinaryInitialCandidate(request, wire, local);
             joined = true;
             if (OrdinaryPublicationWire.requireCandidate(candidate).getRows() != confirmed.publication().rows()) {
                 throw new IllegalStateException("SDK output differs from original bounded publication");

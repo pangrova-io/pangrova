@@ -32,7 +32,7 @@ import java.util.Optional;
 public final class NativeOfficialIndexReadControl implements AutoCloseable {
     private static final long DECODED_BYTES = 64L * 1024 * 1024;
     private final String workerId;
-    private final TaskManager tasks;
+    private final NativeDatasetTaskAuthority taskAuthority;
     private final WorkerCatalogRuntime catalogs;
     private final AllocationListener allocation;
     private final Predicate<LanceOfficialIndexSpec> profile;
@@ -50,7 +50,7 @@ public final class NativeOfficialIndexReadControl implements AutoCloseable {
             AllocationListener allocation, Predicate<LanceOfficialIndexSpec> profile) {
         if (workerId == null || workerId.isBlank()) throw new IllegalArgumentException("Actual Worker ID required");
         this.workerId = workerId;
-        this.tasks = Objects.requireNonNull(tasks);
+        this.taskAuthority = new NativeDatasetTaskAuthority(tasks);
         this.catalogs = Objects.requireNonNull(catalogs);
         this.allocation = Objects.requireNonNull(allocation);
         this.profile = Objects.requireNonNull(profile);
@@ -141,7 +141,7 @@ public final class NativeOfficialIndexReadControl implements AutoCloseable {
         var source = NativeOfficialIndexReadCodec.requirePlan(plan, request.getCatalog());
         if (!request.getUnknownFields().asMap().isEmpty() || !request.hasTargetWorker()
                 || !workerId.equals(request.getTargetWorkerId())
-                || !tasks.workerExecutionIdentity().toProto().equals(request.getTargetWorker())
+                || !taskAuthority.workerExecutionIdentity().toProto().equals(request.getTargetWorker())
                 || !request.getSecurity().getTenantId().equals(source.tenant())
                 || request.getSecurity().getPrincipal().isBlank()) {
             throw new IllegalArgumentException(
@@ -154,8 +154,8 @@ public final class NativeOfficialIndexReadControl implements AutoCloseable {
         if (request.getPlan().getDeadlineEpochMs() <= System.currentTimeMillis()) {
             throw new ControlDeadlineExceededException();
         }
-        tasks.verifyControlEpochForAdmission(request.getControlEpoch());
-        tasks.verifyExecutionOwnerForControl(request.getExecutionId(), request.getExecutionOwner());
+        taskAuthority.verifyControlEpochForAdmission(request.getControlEpoch());
+        taskAuthority.verifyExecutionOwnerForControl(request.getExecutionId(), request.getExecutionOwner());
     }
 
     @Override

@@ -18,6 +18,7 @@ import org.pangrova.worker.task.report.RemoteTaskStatusReporter;
 import java.net.URI;
 import java.util.HexFormat;
 import java.util.Objects;
+import java.util.function.Supplier;
 
 /**
  * One Native original Task admission's metadata-only callback owner. It holds
@@ -33,11 +34,22 @@ public final class NativeOrdinaryFileCallbacks {
     private final String transactionPrefix;
     private final String scope;
     private final StorageType provider;
-    private final RemoteTaskStatusReporter reporter;
+    private final RemoteTaskStatusReporter.OrdinaryFileTransport reporter;
 
     /** Retain only the supplied original task, qualified scope and existing reporter. */
     public NativeOrdinaryFileCallbacks(ValidatedTaskSubmission admission, ByteString localScope,
             RemoteTaskStatusReporter reporter) {
+        this(admission, localScope, () -> Objects.requireNonNull(reporter).ordinaryFileTransport());
+    }
+
+    /** Constructs a Native callback using just the original custody transport. */
+    public static NativeOrdinaryFileCallbacks forTransport(ValidatedTaskSubmission admission, ByteString localScope,
+            RemoteTaskStatusReporter.OrdinaryFileTransport reporter) {
+        return new NativeOrdinaryFileCallbacks(admission, localScope, () -> reporter);
+    }
+
+    private NativeOrdinaryFileCallbacks(ValidatedTaskSubmission admission, ByteString localScope,
+            Supplier<RemoteTaskStatusReporter.OrdinaryFileTransport> reporter) {
         original = Objects.requireNonNull(admission).submission().taskRequest();
         var bound = LanceOrdinaryFilePlan.require(original);
         if (localScope.size() != SHA256_BYTES || (bound.hasBaseManifest()
@@ -56,7 +68,7 @@ public final class NativeOrdinaryFileCallbacks {
         transactionPrefix = URI.create(LanceOrdinaryFilePlan.inventory(original).ordinaryTransaction().prefix())
                 .getRawPath().substring(1);
         scope = digest(localScope.toByteArray());
-        this.reporter = Objects.requireNonNull(reporter);
+        this.reporter = Objects.requireNonNull(reporter.get());
     }
 
     /** No retained task identifier, object key or security context is accepted from the Native callback. */
@@ -180,6 +192,15 @@ public final class NativeOrdinaryFileCallbacks {
     /** Process-local typed projection of the durable, correlated HTTP reply. */
     @Internal
     public record StartReceipt(Phase phase, ByteString exactRevision) {
+        public StartReceipt {
+            exactRevision = ByteString.copyFrom(exactRevision.asReadOnlyByteBuffer());
+        }
+
+        /** Returns a detached view of the same original retained revision. */
+        @Override public ByteString exactRevision() {
+            return ByteString.copyFrom(exactRevision.asReadOnlyByteBuffer());
+        }
+
         public String phaseName() { return phase.name(); }
         public byte[] revisionBytes() { return exactRevision.toByteArray(); }
     }

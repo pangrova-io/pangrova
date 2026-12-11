@@ -21,13 +21,13 @@ import java.util.Optional;
 /** Enriches an original registered Paimon READ only after its independent same-version role checks. */
 @Internal
 public final class NativePaimonOssLogicalReadQualification {
-    private final TaskManager tasks;
+    private final NativeReadTaskChecks taskChecks;
     private final PaimonOssLogicalReadQualification qualification;
 
     /** Installs only the exact signed release matching the registered Native process. */
     public NativePaimonOssLogicalReadQualification(TaskManager tasks,
             PaimonOssLogicalReadQualification qualification, CapabilityInventory registered) {
-        this.tasks = Objects.requireNonNull(tasks);
+        this.taskChecks = new NativeReadTaskChecks(tasks);
         this.qualification = Objects.requireNonNull(qualification);
         var installed = NativeCapabilityLoader.loadInventory().inventory();
         if (!installed.equals(registered)) {
@@ -41,7 +41,7 @@ public final class NativePaimonOssLogicalReadQualification {
         CanonicalTaskRequests.validateForAdmission(original);
         var source = PaimonOssLogicalReadQualification.requireTask(original);
         requireCurrent(original);
-        if (catalogs == null || !qualification.supports(source, tasks.workerExecutionIdentity())) {
+        if (catalogs == null || !qualification.supports(source, taskChecks.workerExecutionIdentity())) {
             throw new IllegalStateException("The Worker is not independently qualified for this Paimon OSS root");
         }
         try (var lease = catalogs.leaseControl(source.catalog(), original.getSecurity(), Optional.empty())) {
@@ -77,11 +77,10 @@ public final class NativePaimonOssLogicalReadQualification {
 
     private void requireCurrent(TaskRequest original) {
         var attempt = original.getAttempt();
-        if (!tasks.workerExecutionIdentity().toProto().equals(attempt.getWorkerExecutionIdentity())
+        if (!taskChecks.workerExecutionIdentity().toProto().equals(attempt.getWorkerExecutionIdentity())
                 || original.getDeadlineEpochMs() <= System.currentTimeMillis()) {
             throw new IllegalStateException("Original Paimon OSS logical read no longer belongs to this Worker");
         }
-        tasks.verifyControlEpochForAdmission(attempt.getControlEpoch());
-        tasks.verifyExecutionOwnerForControl(attempt.getQueryOrJobId(), attempt.getExecutionOwner());
+        taskChecks.verifyCurrentOwner(attempt);
     }
 }

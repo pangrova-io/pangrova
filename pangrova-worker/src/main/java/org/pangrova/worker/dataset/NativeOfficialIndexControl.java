@@ -49,7 +49,7 @@ public final class NativeOfficialIndexControl implements AutoCloseable {
     }
 
     private final String workerId;
-    private final TaskManager tasks;
+    private final NativeDatasetTaskAuthority taskAuthority;
     private final WorkerCatalogRuntime catalogs;
     private final AllocationListener allocation;
     private final OriginalProof authority;
@@ -76,7 +76,7 @@ public final class NativeOfficialIndexControl implements AutoCloseable {
             Predicate<LanceOfficialIndexSpec> observeProfile) {
         if (workerId == null || workerId.isBlank()) throw new IllegalArgumentException("Worker identity required");
         this.workerId = workerId;
-        this.tasks = Objects.requireNonNull(tasks);
+        this.taskAuthority = new NativeDatasetTaskAuthority(tasks);
         this.catalogs = Objects.requireNonNull(catalogs);
         this.allocation = Objects.requireNonNull(allocation);
         this.authority = Objects.requireNonNull(authority);
@@ -295,7 +295,7 @@ public final class NativeOfficialIndexControl implements AutoCloseable {
     private void requireOriginal(RuntimeCommand command, LanceOfficialIndexPrepareRequest original,
             String target, org.pangrova.protocol.v2.WorkerExecutionIdentity identity,
             org.pangrova.protocol.v2.ExecutionOwnerIdentity owner, long epoch, long deadline) {
-        if (!workerId.equals(target) || !tasks.workerExecutionIdentity().toProto().equals(identity)
+        if (!workerId.equals(target) || !taskAuthority.workerExecutionIdentity().toProto().equals(identity)
                 || !original.hasSpec()
                 || original.getSpec().getRowDomainValue() != 1
                 || (!original.getSpec().hasVector() && !original.getSpec().hasText())
@@ -323,8 +323,8 @@ public final class NativeOfficialIndexControl implements AutoCloseable {
     private void requireFence(String execution, org.pangrova.protocol.v2.ExecutionOwnerIdentity owner,
             long epoch, long deadline) {
         if (deadline <= System.currentTimeMillis()) throw new ControlDeadlineExceededException();
-        tasks.verifyControlEpochForAdmission(epoch);
-        tasks.verifyExecutionOwnerForControl(execution, owner);
+        taskAuthority.verifyControlEpochForAdmission(epoch);
+        taskAuthority.verifyExecutionOwnerForControl(execution, owner);
     }
 
     private static byte[] call(RuntimeCommand command, CatalogControlLease lease) {

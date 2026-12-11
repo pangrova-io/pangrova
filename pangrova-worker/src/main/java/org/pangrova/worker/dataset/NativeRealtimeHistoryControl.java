@@ -49,7 +49,7 @@ public final class NativeRealtimeHistoryControl implements AutoCloseable {
     private static final int HASH_WINDOW = 64 * 1024;
 
     private final String workerId;
-    private final TaskManager tasks;
+    private final NativeDatasetTaskAuthority taskAuthority;
     private final WorkerCatalogRuntime catalogs;
     private final AllocationListener allocation;
     private final ObjectStoreAccessorFactory readStores;
@@ -85,7 +85,7 @@ public final class NativeRealtimeHistoryControl implements AutoCloseable {
             Predicate<AcceptedSourceSnapshot> qualified) {
         if (workerId == null || workerId.isBlank()) throw new IllegalArgumentException("Actual Worker ID required");
         this.workerId = workerId;
-        this.tasks = Objects.requireNonNull(tasks);
+        this.taskAuthority = new NativeDatasetTaskAuthority(tasks);
         this.catalogs = Objects.requireNonNull(catalogs);
         this.allocation = Objects.requireNonNull(allocation);
         this.readStores = Objects.requireNonNull(readStores);
@@ -302,14 +302,14 @@ public final class NativeRealtimeHistoryControl implements AutoCloseable {
 
     private void requireCurrent(LanceRealtimeHistoryObserveRequest original) {
         if (!workerId.equals(original.getTargetWorkerId())
-                || !tasks.workerExecutionIdentity().toProto().equals(original.getTargetWorker())) {
+                || !taskAuthority.workerExecutionIdentity().toProto().equals(original.getTargetWorker())) {
             throw new IllegalArgumentException("Retained event observation differs from the actual registered Worker");
         }
         if (original.getDeadlineEpochMs() <= System.currentTimeMillis()) {
             throw new ControlDeadlineExceededException();
         }
-        tasks.verifyControlEpochForAdmission(original.getControlEpoch());
-        tasks.verifyExecutionOwnerForControl(original.getExecutionId(), original.getExecutionOwner());
+        taskAuthority.verifyControlEpochForAdmission(original.getControlEpoch());
+        taskAuthority.verifyExecutionOwnerForControl(original.getExecutionId(), original.getExecutionOwner());
     }
 
     private static final class ReadState {

@@ -25,7 +25,7 @@ import org.pangrova.protocol.v2.LanceOfficialIndexSpec;
 /** Independent private qualification of one original official ranked READ, before the existing Native creation. */
 @Internal
 public final class NativeOfficialReadTaskQualification {
-    private final TaskManager tasks;
+    private final NativeReadTaskChecks taskChecks;
     private final Predicate<LanceOfficialIndexSpec> profile;
 
     /** Installs the original independent selected-read release role of this registered Worker. */
@@ -36,7 +36,7 @@ public final class NativeOfficialReadTaskQualification {
 
     /** The private host uses the actual running Worker and its loaded Native inventory. */
     public NativeOfficialReadTaskQualification(TaskManager tasks, Predicate<LanceOfficialIndexSpec> profile) {
-        this.tasks = Objects.requireNonNull(tasks);
+        this.taskChecks = new NativeReadTaskChecks(tasks);
         this.profile = Objects.requireNonNull(profile);
         var actual = NativeCapabilityLoader.loadInventory().inventory();
         if (!CanonicalProtocolIdentity.current().equals(actual.getProtocol())) {
@@ -105,7 +105,7 @@ public final class NativeOfficialReadTaskQualification {
                 || original.getDeadlineEpochMs() <= System.currentTimeMillis()
                 || original.getResourceGrant().getNativeMemoryBytes() <= 0
                 || original.getResourceGrant().getObjectStoreReadBytes() <= 0
-                || !tasks.workerExecutionIdentity().toProto()
+                || !taskChecks.workerExecutionIdentity().toProto()
                         .equals(original.getAttempt().getWorkerExecutionIdentity())
                 || !containsOfficial(original)) {
             throw new IllegalArgumentException(
@@ -134,8 +134,7 @@ public final class NativeOfficialReadTaskQualification {
 
     private void requireCurrent(TaskRequest request) {
         var attempt = request.getAttempt();
-        tasks.verifyControlEpochForAdmission(attempt.getControlEpoch());
-        tasks.verifyExecutionOwnerForControl(attempt.getQueryOrJobId(), attempt.getExecutionOwner());
+        taskChecks.verifyCurrentOwner(attempt);
         if (request.getDeadlineEpochMs() <= System.currentTimeMillis()) {
             throw new IllegalStateException("Original official ranked query deadline expired");
         }

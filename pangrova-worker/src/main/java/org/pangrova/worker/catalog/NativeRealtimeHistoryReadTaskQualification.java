@@ -33,12 +33,12 @@ public final class NativeRealtimeHistoryReadTaskQualification {
         ByteString requireOriginalRead(TaskRequest task, LanceRealtimeHistoryReadSelection selection);
     }
 
-    private final TaskManager tasks;
+    private final NativeReadTaskChecks taskChecks;
     private final OriginalReadOwner owner;
 
     /** Installs the actual existing read owner for the independently qualified release. */
     public NativeRealtimeHistoryReadTaskQualification(TaskManager tasks, OriginalReadOwner owner) {
-        this.tasks = Objects.requireNonNull(tasks);
+        this.taskChecks = new NativeReadTaskChecks(tasks);
         this.owner = Objects.requireNonNull(owner);
         if (!CanonicalProtocolIdentity.current().equals(NativeCapabilityLoader.loadInventory().inventory()
                 .getProtocol())) {
@@ -99,7 +99,7 @@ public final class NativeRealtimeHistoryReadTaskQualification {
                 || original.getExecutionOptions().hasWrite()
                 || original.getResourceGrant().getNativeMemoryBytes() <= 0
                 || original.getResourceGrant().getObjectStoreReadBytes() <= 0
-                || !tasks.workerExecutionIdentity().toProto().equals(original.getAttempt()
+                || !taskChecks.workerExecutionIdentity().toProto().equals(original.getAttempt()
                         .getWorkerExecutionIdentity()) || !containsHistory(original)) {
             throw new IllegalArgumentException("Retained event history requires its one original admitted READ task");
         }
@@ -133,8 +133,7 @@ public final class NativeRealtimeHistoryReadTaskQualification {
 
     private void requireCurrent(TaskRequest request) {
         var attempt = request.getAttempt();
-        tasks.verifyControlEpochForAdmission(attempt.getControlEpoch());
-        tasks.verifyExecutionOwnerForControl(attempt.getQueryOrJobId(), attempt.getExecutionOwner());
+        taskChecks.verifyCurrentOwner(attempt);
         if (request.getDeadlineEpochMs() <= System.currentTimeMillis()) {
             throw new IllegalStateException("Original retained event READ deadline expired");
         }

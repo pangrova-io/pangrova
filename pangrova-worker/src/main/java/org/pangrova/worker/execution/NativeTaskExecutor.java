@@ -14,6 +14,7 @@ import org.pangrova.common.concurrency.ThreadSafe;
 
 import org.pangrova.worker.jni.NativeRuntime;
 import org.pangrova.worker.jni.NativeMultipartCallbacks;
+import org.pangrova.worker.task.report.RemoteTaskStatusReporter;
 import org.pangrova.generation.api.execution.GenerationMultipartControl;
 import org.pangrova.worker.exception.NativeRuntimeException;
 import org.pangrova.worker.exception.NativeOperationRetiredException;
@@ -101,7 +102,7 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
     private volatile boolean closed = false;
     private volatile org.pangrova.worker.catalog.WorkerCatalogRuntime catalogRuntime;
     private volatile org.pangrova.worker.copy.CopyStageLeases copyInputs;
-    private volatile org.pangrova.worker.task.report.RemoteTaskStatusReporter ordinaryFileReporter;
+    private volatile RemoteTaskStatusReporter.OrdinaryFileTransport ordinaryFileReporter;
 
     /** Resolves the Native owner for COPY-specific operations outside normal task routing. */
     public static Optional<NativeTaskExecutor> ownerOf(TaskExecutor executor) {
@@ -135,11 +136,11 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
 
     /** Install the Worker deployment's existing, qualified ordinary-file task receipt transport. */
     @org.pangrova.common.api.annotation.Internal
-    public void setOrdinaryFileReporter(org.pangrova.worker.task.report.RemoteTaskStatusReporter reporter) {
+    public void setOrdinaryFileReporter(RemoteTaskStatusReporter reporter) {
         if (!creationOwners.isEmpty()) {
             throw new IllegalStateException("Cannot replace custody transport with Native owners");
         }
-        ordinaryFileReporter = java.util.Objects.requireNonNull(reporter);
+        ordinaryFileReporter = java.util.Objects.requireNonNull(reporter).ordinaryFileTransport();
     }
 
     /** Creates an executor for the Native Worker-local data plane. */
@@ -229,7 +230,8 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
             byte[] localBytes = local.toByteArray();
             var lance = request.getExecutionOptions().getWrite().getOutputBinding().getLance();
             if (lance.hasOrdinaryFile()) {
-                if (multipartCallbacks != null || ordinaryFileReporter == null) {
+                var fileReporter = ordinaryFileReporter;
+                if (multipartCallbacks != null || fileReporter == null) {
                     throw new IllegalStateException("Original ordinary file control is unavailable");
                 }
                 var storage = local.getWorkerLocalStorageBindingsList().stream()
@@ -238,9 +240,9 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
                         .reduce((first, second) -> {
                             throw new IllegalStateException("Ambiguous original ordinary file storage policy");
                         }).orElseThrow(() -> new IllegalStateException("Original ordinary file lease is unavailable"));
-                var callbacks = new org.pangrova.worker.jni.NativeOrdinaryFileCallbacks(
+                var callbacks = org.pangrova.worker.jni.NativeOrdinaryFileCallbacks.forTransport(
                         admission, org.pangrova.worker.catalog.WorkerStorageRevisionScope.ordinaryScope(
-                                lance.getDatasetUri(), storage), ordinaryFileReporter);
+                                lance.getDatasetUri(), storage), fileReporter);
                 owner.enteredNative = true;
                 owner.handle = NativeRuntime.nativeCreateTaskExecutorWithOrdinaryFileControl(
                         localBytes, trace.getTraceId(), trace.getSpanId(), callbacks);

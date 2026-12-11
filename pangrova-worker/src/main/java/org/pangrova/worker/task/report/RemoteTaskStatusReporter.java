@@ -22,6 +22,7 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
+import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.client.constants.ApiVersion;
 import org.pangrova.common.concurrency.BackoffStrategy;
 import org.pangrova.common.concurrency.GuardedBy;
@@ -55,7 +56,8 @@ import org.slf4j.LoggerFactory;
  * <p>HTTP 409 means the Coordinator has not registered this Worker. A terminal report remains
  * undelivered and is retried while registration can recover.</p>
  */
-public class RemoteTaskStatusReporter implements TaskStatusReporter, AutoCloseable {
+@Internal
+public final class RemoteTaskStatusReporter implements TaskStatusReporter, AutoCloseable {
 
     private static final Logger LOG = LoggerFactory.getLogger(RemoteTaskStatusReporter.class);
 
@@ -85,6 +87,31 @@ public class RemoteTaskStatusReporter implements TaskStatusReporter, AutoCloseab
     private volatile FileTransport fileTransport;
 
     private record FileTransport(String origin, org.pangrova.transport.http.client.ManagedHttpClient client) {}
+
+    /** The ordinary Native file callback does not own task reporting, routing, or client shutdown. */
+    @Internal
+    public interface OrdinaryFileTransport {
+        TaskFileCustodyReply exchangeFile(TaskFileCustodyWire file, TaskFileCustodyRequest request,
+                long deadlineEpochMs);
+
+        TaskFileCustodyReply retainFileAcknowledgement(TaskFileCustodyWire file, TaskFileCustodyRequest request);
+    }
+
+    /** Borrows the live scoped custody transport without exposing the reporter's other operations. */
+    @Internal
+    public OrdinaryFileTransport ordinaryFileTransport() {
+        return new OrdinaryFileTransport() {
+            @Override public TaskFileCustodyReply exchangeFile(TaskFileCustodyWire file, TaskFileCustodyRequest request,
+                    long deadlineEpochMs) {
+                return RemoteTaskStatusReporter.this.exchangeFile(file, request, deadlineEpochMs);
+            }
+
+            @Override public TaskFileCustodyReply retainFileAcknowledgement(TaskFileCustodyWire file,
+                    TaskFileCustodyRequest request) {
+                return RemoteTaskStatusReporter.this.retainFileAcknowledgement(file, request);
+            }
+        };
+    }
 
     /** Separates the scoped mTLS client from ordinary reports, including across Coordinator failover. */
     public synchronized void installFileTransport(String origin, javax.net.ssl.SSLContext tls) {
