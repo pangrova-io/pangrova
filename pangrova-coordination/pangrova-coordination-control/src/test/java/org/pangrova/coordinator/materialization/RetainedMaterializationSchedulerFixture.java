@@ -257,8 +257,12 @@ final class RetainedMaterializationSchedulerFixture {
                 == org.pangrova.materialization.api.enums.RefreshKind.INCREMENTAL_PARTITION_REPLACE
                 || request.attempt().refreshKind()
                         == org.pangrova.materialization.api.enums.RefreshKind.INCREMENTAL_APPEND_ONLY) {
-            return MaterializationRetainedAdmission.select(request, fixture.actor(), fixture.registry(), authority)
-                    .orElseThrow();
+            var actor = fixture.actor();
+            var requester = new org.pangrova.query.api.session.QuerySession(actor.queryId(), actor.sessionProperties(),
+                    actor.userIdentity(), actor.tenantId(), actor.queryAuthority(), actor.traceContext());
+            assertThat(requester.internalMaterializationExecution()).isFalse();
+            return MaterializationRetainedAdmission.selectForCtas(request, requester.queryId(), requester,
+                    fixture.registry(), authority).orElseThrow();
         }
         // Public CTAS selection still rejects the affected-key kind even with all genuine SDK holds.
         assertThatThrownBy(() -> MaterializationRetainedAdmission.selectFull(

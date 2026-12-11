@@ -83,8 +83,8 @@ public final class NativeCtasExecutionEngine implements ExecutionEngine {
         // Revalidate durable attempts as well as newly planned definitions before any Native dispatch.
         request.attempt().sourceVector().snapshots().forEach(MaterializationSourceReadAdmission::requireSource);
         String catalog = request.attempt().candidateTable().catalog();
-        var qualified = MaterializationRetainedAdmission.select(
-                request, context.session(), catalogs, admissionAuthority);
+        var qualified = MaterializationRetainedAdmission.selectForCtas(
+                request, context.queryId(), context.session(), catalogs, admissionAuthority);
         if (qualified.isEmpty()) {
             request.attempt().sourceVector().snapshots()
                     .forEach(MaterializationSourceReadAdmission::requireNumericCtas);

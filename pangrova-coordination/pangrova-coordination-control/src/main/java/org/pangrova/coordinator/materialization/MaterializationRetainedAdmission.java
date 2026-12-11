@@ -95,15 +95,47 @@ final class MaterializationRetainedAdmission implements MaterializationInsertAdm
         requireCurrent();
     }
 
-    /** Only an already enrolled interval can enter the protected CTAS route; ordinary planning is unchanged. */
-    static Optional<MaterializationRetainedAdmission> select(ExecutionRequest request, QuerySession requester,
-            CatalogRegistry catalogs, RuntimeAuthority runtime) {
+    /**
+     * Enters the existing internal CTAS session only after the original attempt, its three durable holds,
+     * its requesting definer and the live query owner have been positively confirmed. No grant is issued here.
+     */
+    static Optional<MaterializationRetainedAdmission> selectForCtas(ExecutionRequest request, String queryId,
+            QuerySession requester, CatalogRegistry catalogs, RuntimeAuthority runtime) {
+        var requested = request.retainedRead();
         var kind = request.attempt().refreshKind();
-        if (request.retainedRead().isPresent() && (kind == RefreshKind.INCREMENTAL_APPEND_ONLY
-                || kind == RefreshKind.INCREMENTAL_PARTITION_REPLACE)) {
-            return Optional.of(qualifyInterval(request, requester, catalogs, runtime));
+        if (requested.isEmpty() || (kind != RefreshKind.INCREMENTAL_PARTITION_REPLACE
+                && kind != RefreshKind.INCREMENTAL_APPEND_ONLY)) {
+            return selectFull(request, requester, catalogs, runtime);
         }
-        return selectFull(request, requester, catalogs, runtime);
+        var attempt = request.attempt();
+        requireDefiner(request, requester);
+        if (runtime == null || !queryId.equals(attempt.fence().executionAnchor())
+                || !queryId.equals(requester.queryId())
+                || !attempt.object().tenant().value().equals(requester.tenantId())
+                || !requester.userIdentity().groups().equals(request.definition().definerGroups())
+                || !requester.sourceSnapshots().isEmpty() || !requester.sourceIncrementalRanges().isEmpty()
+                || requester.snapshotReadFence().isPresent() || requester.stageImportWrite().isPresent()
+                || requester.sqlSessionAdmission().isPresent()) {
+            throw MaterializationException.fenceRejected("Interval requester differs from its original query");
+        }
+        var query = requester.queryAuthority().filter(value -> value.queryId().equals(queryId)).orElseThrow(() ->
+                MaterializationException.fenceRejected("Original query owner is absent"));
+        var recorded = runtime.holds().find(attempt.id()).filter(value ->
+                requested.orElseThrow().equals(value.reservation()) && value.states().values().stream()
+                        .allMatch(state -> state == RetainedReadHoldState.HELD)).orElseThrow(() ->
+                MaterializationException.fenceRejected("Original interval holds are not confirmed"));
+        var anchor = runtime.currentAnchor().apply(queryId);
+        var owner = recorded.reservation().scope().owner();
+        if (!queryId.equals(anchor.executionId()) || !owner.ownerId().equals(anchor.ownerId())
+                || !owner.incarnation().equals(anchor.ownerIncarnation())
+                || owner.fencingToken() != anchor.fencingToken()
+                || !runtime.durablyCurrent().test(queryId, anchor.fencingToken())) {
+            throw MaterializationException.fenceRejected("Original interval execution owner changed");
+        }
+        try (var permit = query.enterOperation()) {
+            return Optional.of(qualifyInterval(request, requester.withInternalMaterializationExecution(),
+                    catalogs, runtime, recorded.reservation()));
+        }
     }
 
     /** Legacy numeric tokens use the existing route; an exact token never silently falls back. */
@@ -188,28 +220,14 @@ final class MaterializationRetainedAdmission implements MaterializationInsertAdm
                 provider, Optional.of(base), Optional.empty());
     }
 
-    /** Validate the durable role set before resolving its original producing generation. */
+    /** Resolves the producing generation only inside the confirmed operation. */
     private static MaterializationRetainedAdmission qualifyInterval(ExecutionRequest request, QuerySession requester,
-            CatalogRegistry catalogs, RuntimeAuthority runtime) {
-        var kind = request.attempt().refreshKind();
-        if (runtime == null || (kind != RefreshKind.INCREMENTAL_PARTITION_REPLACE
-                && kind != RefreshKind.INCREMENTAL_APPEND_ONLY)
-                || request.retainedRead().isEmpty() || !requester.internalMaterializationExecution()
-                || requester.queryAuthority().isEmpty() || requester.snapshotReadFence().isPresent()) {
-            throw MaterializationException.capabilityUnavailable(
-                    "Connector interval admission requires its original enrolled retained execution");
+            CatalogRegistry catalogs, RuntimeAuthority runtime, MaterializationRetainedReadHolds reservation) {
+        if (!requester.internalMaterializationExecution() || requester.queryAuthority().isEmpty()
+                || requester.snapshotReadFence().isPresent()
+                || reservation.scope().kind() != request.attempt().refreshKind()) {
+            throw MaterializationException.fenceRejected("Interval requires its confirmed internal execution");
         }
-        requireDefiner(request, requester);
-        var original = runtime.holds().find(request.attempt().id()).orElseThrow(() ->
-                MaterializationException.capabilityUnavailable("Connector interval retained read set is absent"));
-        if (request.retainedRead().filter(original.reservation()::equals).isEmpty()
-                || original.reservation().scope().kind() != kind
-                || original.states().values().stream().anyMatch(state ->
-                        state != RetainedReadHoldState.HELD)) {
-            throw MaterializationException.capabilityUnavailable(
-                    "Connector interval retained read set is not fully held");
-        }
-        var reservation = original.reservation();
         var target = reservation.selection(RetainedReadRole.TARGET).expectedPin(reservation.scope());
         var provider = catalogs.getCatalog(target.source().catalog())
                 .getMaterializationSourceProvider().orElseThrow();
