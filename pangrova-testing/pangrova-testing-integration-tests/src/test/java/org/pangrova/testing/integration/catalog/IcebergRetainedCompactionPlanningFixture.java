@@ -49,8 +49,6 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicReference;
-import java.io.UncheckedIOException;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -102,22 +100,12 @@ final class IcebergRetainedCompactionPlanningFixture {
         var pages = new JdbcCompactionPageAuthority(db);
         CompactionPlan plan;
         var original = source.request();
-        var result = new AtomicReference<IcebergCompactionFinalizationArtifact.Result>();
-        var publisher = finalArtifact.<WorkerCompactionPlanningLease.PublicationInvoker>map(artifact ->
-                (inputPlan, settlements, requireOwned) -> {
-                    try {
-                        var input = new IcebergCompactionAdmission.PublicationInput(source.original(), original,
-                                inputPlan);
-                        var terminal = artifact.publish(context.host(), input, settlements, requireOwned);
-                        result.set(terminal);
-                        return terminal.publication();
-                    } catch (java.io.IOException failure) {
-                        throw new UncheckedIOException(failure);
-                    }
-                });
-        try (var planner = WorkerCompactionPlanningLease.open(
-                        inventory.acquireService(source.declaration().provider(), IcebergCompactionPlanningFormat.class)
-                                .orElseThrow(), original, counted, resolved, publisher, checkpoints::incrementAndGet)) {
+        try (var planner = finalArtifact.isPresent()
+                ? finalArtifact.orElseThrow().recordedPlanner(source.declaration(), context.host())
+                        .open(original, checkpoints::incrementAndGet)
+                : WorkerCompactionPlanningLease.open(inventory.acquireService(source.declaration().provider(),
+                        IcebergCompactionPlanningFormat.class).orElseThrow(), original, counted, resolved,
+                        checkpoints::incrementAndGet)) {
             plan = planner.plan(original.run(), original.table(), original.budget(), checkpoints::incrementAndGet);
             assertThat(plan.table()).isEqualTo(original.table());
             assertThat(plan.source().token()).isEqualTo(original.run().versionBefore());
@@ -150,9 +138,11 @@ final class IcebergRetainedCompactionPlanningFixture {
             }
             assertThat(files).isEqualTo(expectedFiles - expectedFiles % GROUP_FILES);
             String metadata = retained.plan().scope().tableRoot() + "/metadata/";
-            assertThat(lookups).contains(retained.metadataUri()).doesNotHaveDuplicates()
-                    .allMatch(uri -> uri.startsWith(metadata));
-            assertThat(lookups.size()).isEqualTo(retained.members().size() - expectedFiles);
+            if (finalArtifact.isEmpty()) {
+                assertThat(lookups).contains(retained.metadataUri()).doesNotHaveDuplicates()
+                        .allMatch(uri -> uri.startsWith(metadata));
+                assertThat(lookups.size()).isEqualTo(retained.members().size() - expectedFiles);
+            }
             var requests = wire.wire().requests();
             assertThat(requests.subList(start, requests.size()).stream()
                     .filter(r -> "GET".equals(r.method()) || "HEAD".equals(r.method())))
@@ -160,11 +150,17 @@ final class IcebergRetainedCompactionPlanningFixture {
                         assertThat(r.path()).contains("/warehouse/db/docs/metadata/");
                         assertThat(r.query()).startsWith("versionId=original-version");
                     });
+            var metadataReads = requests.subList(start, requests.size()).stream()
+                    .filter(r -> "GET".equals(r.method()) || "HEAD".equals(r.method()))
+                    .map(r -> r.path().substring(r.path().indexOf("/warehouse/db/docs/metadata/")))
+                    .collect(java.util.stream.Collectors.toSet());
+            assertThat(metadataReads).containsExactlyInAnyOrderElementsOf(retained.members().keySet().stream()
+                    .filter(uri -> uri.startsWith(metadata)).map(uri -> java.net.URI.create(uri).getPath()).toList());
             if (expectedFiles == GROUP_FILES) {
                 var completed = IcebergRetainedCompactionWorkerFixture.verify(db, first, retained, wire, context,
                         prepared.page(CompactionPlanPage.Cursor.start(plan)), resolved, nativeRuntime,
                         finalArtifact.map(artifact -> new IcebergRetainedCompactionWorkerFixture.FinalizationCall(
-                                artifact, planner, result)));
+                                artifact, planner)));
                 if (finalSpool.isPresent()) {
                     try (var drafts = java.nio.file.Files.list(finalSpool.orElseThrow())) {
                         assertThat(drafts).isEmpty();

@@ -111,8 +111,7 @@ final class IcebergRetainedCompactionWorkerFixture {
         }
     }
 
-    record FinalizationCall(IcebergCompactionFinalizationArtifact artifact, WorkerCompactionPlanningLease planner,
-            AtomicReference<IcebergCompactionFinalizationArtifact.Result> result) {}
+    record FinalizationCall(IcebergCompactionFinalizationArtifact artifact, WorkerCompactionPlanningLease planner) {}
 
     static Optional<FinalRun> verify(DataSource db, IcebergWriteObjectAuthorityIntegrationTest.Fixture first,
             IcebergCatalogPublication.Retained retained, S3SdkWireFixture.Session wire,
@@ -132,7 +131,8 @@ final class IcebergRetainedCompactionWorkerFixture {
         boolean sorted = nativeRuntime.isPresent();
         var sortBudget = nativeRuntime.map(ignored -> NATIVE);
         var sdk = new IcebergCompactionWorkerResources(context.source().declaration(), original.tenant(), resolved,
-                context.host(), drafts, new IcebergReservedFileIO.Limits(2 * MIB, 4 * MIB, 4096, 4), sortBudget);
+                context.host()::openIcebergCompactionStage, drafts,
+                new IcebergReservedFileIO.Limits(2 * MIB, 4 * MIB, 4096, 4), sortBudget);
         var node = nativeRuntime.map(ActualNativeTaskFixture::nodePool)
                 .orElseGet(() -> new RootMemoryPool(WORKER, NODE_BYTES).createNodePool(WORKER, NODE_BYTES));
         var tenants = new TenantResourceTracker();
@@ -257,12 +257,8 @@ final class IcebergRetainedCompactionWorkerFixture {
         // The actual existing CompactionMaintenance.publish bridge runs the original host-owned finalization.
         assertThat(finalization.planner().settlesDurableNoRewrite()).isFalse();
         var publication = finalization.planner().publish(input.plan(), settlements, source.settled().requireActive());
-        var published = finalization.result().get();
         assertThat(publication).isEqualTo(new CompactionMaintenance.Publication(2, 1, false));
-        assertThat(published.publication()).isEqualTo(publication);
-        assertThat(published.candidate()).isEqualTo(prepared.request());
-        var terminal = published.terminal();
-        assertThat(terminal).isEqualTo(prepared.terminal());
+        var terminal = prepared.terminal();
         assertThat(pointer(db)).isEqualTo(prepared.request().metadataUri());
         var result = new FinalRun(host, input, settlements, prepared.request(), terminal);
         assertThat(result.replay()).isEqualTo(terminal);

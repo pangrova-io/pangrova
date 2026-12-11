@@ -25,21 +25,21 @@ public final class IcebergCompactionWorkerResources implements CompactionWorkerR
     private final SourceCatalogDeclaration declaration;
     private final String tenant;
     private final Map<String, String> resolved;
-    private final IcebergCompactionAdmission.Provider authority;
+    private final IcebergCompactionAdmission.WorkerAccess stageAccess;
     private final Path drafts;
     private final IcebergReservedFileIO.Limits limits;
     private final Optional<NativeSortBudget> nativeSort;
 
     /** The already qualified host supplies the same original catalog and bounded stage resources. */
     public IcebergCompactionWorkerResources(SourceCatalogDeclaration declaration, String tenant,
-            Map<String, String> resolved, IcebergCompactionAdmission.Provider authority, Path drafts,
+            Map<String, String> resolved, IcebergCompactionAdmission.WorkerAccess stageAccess, Path drafts,
             IcebergReservedFileIO.Limits limits) {
-        this(declaration, tenant, resolved, authority, drafts, limits, Optional.empty());
+        this(declaration, tenant, resolved, stageAccess, drafts, limits, Optional.empty());
     }
 
     /** Explicit same-host Native sorter; the original default remains SDK-only ordinary compaction. */
     public IcebergCompactionWorkerResources(SourceCatalogDeclaration declaration, String tenant,
-            Map<String, String> resolved, IcebergCompactionAdmission.Provider authority, Path drafts,
+            Map<String, String> resolved, IcebergCompactionAdmission.WorkerAccess stageAccess, Path drafts,
             IcebergReservedFileIO.Limits limits, Optional<NativeSortBudget> nativeSort) {
         this.nativeSort = Objects.requireNonNull(nativeSort);
         if (nativeSort.isPresent() && limits.spoolBytes() > nativeSort.orElseThrow().sdkSpoolBytes()) {
@@ -48,7 +48,7 @@ public final class IcebergCompactionWorkerResources implements CompactionWorkerR
         this.declaration = Objects.requireNonNull(declaration);
         this.tenant = Objects.requireNonNull(tenant);
         this.resolved = Map.copyOf(resolved);
-        this.authority = Objects.requireNonNull(authority);
+        this.stageAccess = Objects.requireNonNull(stageAccess);
         this.drafts = Objects.requireNonNull(drafts);
         this.limits = Objects.requireNonNull(limits);
         if (!"iceberg".equals(declaration.provider()) || tenant.isBlank()
@@ -100,7 +100,7 @@ public final class IcebergCompactionWorkerResources implements CompactionWorkerR
         Runnable active = () -> requireActive(request, stopped);
         active.run();
         var original = CompactionStageRequest.admitted(request);
-        var source = authority.openIcebergCompactionStage(original);
+        var source = stageAccess.openIssuedStage(original);
         long available = request.getResourceGrant().getObjectStoreReadBytes() - work.attempt().group().inputBytes()
                 - work.attempt().plan().budget().maxOutputBytesPerGroup();
         if (!declaration.equals(source.declaration()) || source.metadata().bytes() > available) {

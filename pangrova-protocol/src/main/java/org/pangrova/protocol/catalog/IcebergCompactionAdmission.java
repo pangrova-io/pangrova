@@ -314,6 +314,12 @@ public record IcebergCompactionAdmission(String principal, ConnectorMaintenanceR
         MaintenanceStageObjectAuthority.Settled require(long pageOrdinal, CompactionStage.Receipt receipt);
     }
 
+    /** Only the original issued stage can open Worker resources; planning and publication remain host-owned. */
+    @FunctionalInterface
+    public interface WorkerAccess {
+        StageSource openIssuedStage(CompactionStageRequest original);
+    }
+
     /** The catalog host's maintenance input port; never substitutes a provider or logical owner. */
     public interface Provider {
         /** Read-only preview; an empty result means the table is not enrolled in the retained cohort. */

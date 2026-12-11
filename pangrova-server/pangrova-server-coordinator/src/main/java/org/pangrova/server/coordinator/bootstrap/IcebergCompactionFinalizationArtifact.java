@@ -3,13 +3,17 @@ package org.pangrova.server.coordinator.bootstrap;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
+import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
 import org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease;
+import org.pangrova.coordinator.query.statement.WorkerCompactionPlanningLease;
+import org.pangrova.coordinator.query.statement.WorkerCompactionRunHost;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CatalogWriteObjectReservation;
 import org.pangrova.protocol.catalog.IcebergCatalogPublication;
 import org.pangrova.protocol.catalog.IcebergCompactionAdmission;
 import org.pangrova.protocol.catalog.IcebergCompactionFinalizationFormat;
+import org.pangrova.protocol.catalog.IcebergCompactionPlanningFormat;
 import org.pangrova.protocol.catalog.IcebergCompactionTerminalEvidence;
 
 import java.io.IOException;
@@ -17,6 +21,7 @@ import java.io.UncheckedIOException;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 
 /** Private exact format composition; used only by the original settled host, not a deployment qualification. */
@@ -32,6 +37,43 @@ public final class IcebergCompactionFinalizationArtifact
         this.inventory = Objects.requireNonNull(inventory);
         this.resolvedCatalog = Map.copyOf(resolvedCatalog);
         this.resources = Objects.requireNonNull(resources);
+    }
+
+    /** Private policy hook for one previously qualified catalog, using the same original parent through publication. */
+    public WorkerCompactionRunHost.RecordedPlanner recordedPlanner(SourceCatalogDeclaration declaration,
+            IcebergCompactionAdmission.Provider authority) {
+        Objects.requireNonNull(declaration);
+        Objects.requireNonNull(authority);
+        return (request, requireOwned) -> {
+            requireOwned.run();
+            if (!request.matchesDeployment(declaration) || (!declaration.allowedTenants().isEmpty()
+                    && !declaration.allowedTenants().contains(request.tenant()))) {
+                throw new IllegalArgumentException("Iceberg planning requires the original qualified deployment");
+            }
+            resources.requireWithin(request.budget());
+            var recorded = authority.admitIcebergCompactionReference(request.key(), request.principal(), request.run())
+                    .orElseThrow(() -> new IllegalStateException("Original retained Iceberg parent is unavailable"));
+            var source = authority.openIcebergCompactionPlanning(recorded, request);
+            if (!recorded.equals(source.original()) || !declaration.equals(source.declaration())
+                    || !request.equals(source.request())) {
+                throw new IllegalStateException("Iceberg planning source differs from the original admission");
+            }
+            var host = ConnectorServiceLease.captureHostContext();
+            var bound = new IcebergCompactionAdmission.PlanningSource(recorded, declaration, request,
+                    host.callback(source.requireActive()), uri -> host.call(() -> source.members().require(uri)));
+            WorkerCompactionPlanningLease.PublicationInvoker publishOriginal = (plan, settlements, checkpoint) -> {
+                var input = new IcebergCompactionAdmission.PublicationInput(recorded, request, plan);
+                try {
+                    return publish(authority, input, settlements, checkpoint).publication();
+                } catch (IOException failure) {
+                    throw new UncheckedIOException(failure);
+                }
+            };
+            var service = inventory.acquireService(declaration.provider(), IcebergCompactionPlanningFormat.class)
+                    .orElseThrow(() -> new IllegalStateException("Original Iceberg planner is not installed"));
+            return WorkerCompactionPlanningLease.open(service, request, bound, resolvedCatalog,
+                    Optional.of(publishOriginal), requireOwned);
+        };
     }
 
     /** Actual original fully verified source, through the artifact-owned official SDK and exact bound authority. */
