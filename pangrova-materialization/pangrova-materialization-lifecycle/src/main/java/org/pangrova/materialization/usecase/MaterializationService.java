@@ -257,9 +257,10 @@ public final class MaterializationService {
     public MaterializationOutcome setRefreshMode(SetRefreshMode command) {
         MaterializationObject header = ports.repository().findObject(command.object())
                 .orElseThrow(() -> MaterializationException.notFound(command.object().canonicalName()));
+        // The SQL/API contract defines an empty incremental strategy as automatic selection,
+        // not an instruction to keep the old pin. The durable intent below freezes this request.
         Optional<StrategyId> strategy = command.mode() == RefreshMode.INCREMENTAL
-                ? command.strategy().or(() -> header.incrementalStrategy())
-                : Optional.empty();
+                ? command.strategy() : Optional.empty();
         AttemptCommandIntent.ModeChange intent = new AttemptCommandIntent.ModeChange(
                 command.mode(), command.strategy(), strategy);
         Optional<MaterializationCommandReceipt> receipt = ports.repository().findMaterializationCommand(
