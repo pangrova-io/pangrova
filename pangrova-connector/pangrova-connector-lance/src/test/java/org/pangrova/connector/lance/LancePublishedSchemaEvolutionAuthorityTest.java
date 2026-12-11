@@ -6,10 +6,17 @@ import org.apache.arrow.memory.RootAllocator;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
+import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.Constraint;
+import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
+import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
+import org.pangrova.connector.api.metadata.NativeDatasetScanPage;
+import org.pangrova.connector.api.metadata.NativeWritePreparation;
 import org.pangrova.connector.api.metadata.DynamicFilter;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.connector.api.metadata.SourceSchemaEvolutionIntent;
+import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.connector.api.metadata.SplitPlanningBudget;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
@@ -17,6 +24,8 @@ import org.pangrova.connector.api.enums.FileColumnStorageMode;
 import org.pangrova.connector.api.metadata.table.FileColumnDeclaration;
 import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.pangrova.connector.api.metadata.table.TableVersionToken;
+import org.pangrova.connector.api.query.ConnectorQueryAuthority;
+import org.pangrova.connector.api.query.ConnectorQueryOperation;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.transaction.ConnectorTransactionHandle;
 import org.pangrova.connector.lance.LanceHistoricalReadTestData.SdkPair;
@@ -33,6 +42,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.OptionalLong;
 import java.util.concurrent.atomic.AtomicInteger;
 import javax.sql.DataSource;
 
@@ -98,6 +108,7 @@ class LancePublishedSchemaEvolutionAuthorityTest {
         assertThat(same.change()).isEqualTo(addition);
         assertThat(same.target().payload()).containsExactly(intent.target().payload());
         assertThat(same.target().schemaSha256()).containsExactly(intent.target().schemaSha256());
+        verifyRecoveredNullableDispatch(warehouse, reopenedStore, current, same);
         assertThat(fixture.catalog().load(intent.base().table().key()).orElseThrow().version()).isOne();
         try (var connection = source.getConnection(); var query = connection.prepareStatement("""
                 SELECT field_id,field_arrow_schema,field_allocation_id FROM managed_source_mutation_intents
@@ -111,6 +122,77 @@ class LancePublishedSchemaEvolutionAuthorityTest {
                 assertThat(row.getString(3)).isEqualTo(intent.fieldAllocationId());
                 assertThat(row.next()).isFalse();
             }
+        }
+    }
+
+    /** The real SDK target and durable recovered field proposal cross the existing private port unchanged. */
+    private static void verifyRecoveredNullableDispatch(Path warehouse, LanceCatalogStore store,
+            LanceCatalogStore.Snapshot current, SourceSchemaEvolutionIntent recovered) {
+        var query = new AdmittedFixtureSession();
+        var scope = digest("fixture-original-authorization".getBytes(StandardCharsets.UTF_8));
+        var dispatched = new AtomicInteger();
+        var control = new NativeDatasetControlPlane() {
+            @Override public byte[] schemaFingerprint(ConnectorSession session,
+                    List<ConnectorTableMetadata.Column> columns) {
+                throw new AssertionError("Recovered proposal must not observe another schema");
+            }
+
+            @Override public NativeDatasetScanPage scanPartitions(ConnectorSession session,
+                    AcceptedSourceSnapshot snapshot, OptionalLong after, int pageSize, SplitPlanningBudget budget) {
+                throw new AssertionError("Recovered proposal must not enumerate partitions");
+            }
+
+            @Override public void cleanupSourceObjects(ConnectorSession session,
+                    SourcePublicationReservation reservation) {
+                throw new AssertionError("Recovered proposal must not use ordinary write cleanup");
+            }
+
+            @Override public NativeWritePreparation prepareWrite(ConnectorSession session,
+                    ConnectorOutputTableHandle output, List<byte[]> fragments, DistributedWriteCommitContext context,
+                    SourcePublicationReservation reservation) {
+                throw new AssertionError("Recovered proposal must not use ordinary write preparation");
+            }
+
+            @Override public SourceSnapshot publishSchemaEvolution(ConnectorSession session,
+                    SourceSchemaEvolutionIntent actual, byte[] originalAuthorizationScope) {
+                assertThat(session).isSameAs(query);
+                assertThat(query.operations).hasValue(1);
+                assertThat(actual.executionId()).isEqualTo(EXECUTION);
+                assertThat(actual.change()).isEqualTo(recovered.change());
+                assertThat(actual.fieldAllocationId()).isEqualTo(recovered.fieldAllocationId());
+                assertThat(actual.target().payload()).containsExactly(recovered.target().payload());
+                assertThat(actual.target().schemaSha256()).containsExactly(recovered.target().schemaSha256());
+                assertThat(actual.base().reference().manifestSha256())
+                        .containsExactly(recovered.base().reference().manifestSha256());
+                assertThat(originalAuthorizationScope).containsExactly(scope);
+                dispatched.incrementAndGet();
+                // This connector-port fixture returns an actual accepted base as a sentinel.
+                // The existing Coordinator performs the independent Native publication; no new target is accepted here.
+                return recovered.base();
+            }
+        };
+        var metadata = new LanceMetadata(CATALOG, warehouse.toString(), () -> store, Optional.of(control));
+        var result = metadata.publishQualifiedSchemaChange(query, current.table(), recovered.change(), scope);
+        assertThat(result).isSameAs(recovered.base());
+        assertThat(dispatched).hasValue(1);
+        query.requireDrained();
+    }
+
+    private static final class AdmittedFixtureSession implements ConnectorSession, ConnectorQueryAuthority {
+        private final AtomicInteger operations = new AtomicInteger();
+
+        @Override public String getUser() { return "fixture"; }
+        @Override public Optional<String> getCatalog() { return Optional.of(CATALOG); }
+        @Override public Optional<String> getSchema() { return Optional.of(TABLE.schema()); }
+        @Override public Map<String, String> getProperties() { return Map.of("tenant_id", TENANT); }
+        @Override public Optional<ConnectorQueryAuthority> getQueryAuthority() { return Optional.of(this); }
+        @Override public String queryId() { return EXECUTION; }
+        @Override public boolean isClosed() { return false; }
+        @Override public void requireDrained() { assertThat(operations).hasValue(0); }
+
+        @Override public ConnectorQueryOperation enterOperation() {
+            assertThat(operations.incrementAndGet()).isOne();
+            return () -> assertThat(operations.decrementAndGet()).isZero();
         }
     }
 

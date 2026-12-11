@@ -372,10 +372,11 @@ public final class LanceMetadata implements ConnectorMetadata {
     SourceSnapshot publishQualifiedSchemaChange(ConnectorSession session, ConnectorTableHandle table,
             SourceSchemaEvolutionIntent.Change change, byte[] originalAuthorizationScope) {
         var selected = requireTable(session, table);
-        var accepted = store.get().loadSnapshot(selected);
-        var control = nativeControl();
         var owner = session.getQueryAuthority().orElseThrow();
         try (var ignored = owner.enterOperation()) {
+            var catalogStore = store.get();
+            var accepted = catalogStore.loadSnapshot(selected);
+            var control = nativeControl();
             SourceSchemaEvolutionIntent intent;
             if (change instanceof SourceSchemaEvolutionIntent.RenameColumn rename) {
                 var next = LanceSchemaEvolutionPlan.rename(accepted.table(), rename.sourceName(), rename.targetName());
@@ -387,6 +388,13 @@ public final class LanceMetadata implements ConnectorMetadata {
                 var schema = control.schemaFingerprint(session, next.columns().stream().map(LanceColumn::metadata)
                         .toList());
                 intent = LanceSchemaEvolutionPlan.dropIntent(owner.queryId(), accepted, drop, schema);
+            } else if (change instanceof SourceSchemaEvolutionIntent.AddNullableColumn addition) {
+                // Only the existing durable proposal can bind an addition's field identity and schema.
+                intent = catalogStore.reopenSchemaEvolutionIntent(owner.queryId(), accepted).orElseThrow(() ->
+                        new IllegalStateException("Published nullable addition requires its original proposal"));
+                if (!addition.equals(intent.change())) {
+                    throw new IllegalArgumentException("Nullable addition differs from its original durable proposal");
+                }
             } else {
                 throw new IllegalArgumentException("Unsupported exact published schema operation");
             }
