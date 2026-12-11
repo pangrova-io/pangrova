@@ -482,6 +482,8 @@ public final class MaterializationService {
         PlannedDefinition planned = ports.planner().plan(new PlanningRequest(
                 command.object(), header.kind(), header.refreshMode(), command.definitionSql(), header.definer(),
                 current.definerGroups(), nextRevision, command.sessionProperties()));
+        resolutionPolicy.requireConfiguration(header.refreshMode(), header.incrementalStrategy(),
+                planned.supportedRefreshKinds());
         Instant now = ports.clock().now();
         DefinitionRevision definition = new DefinitionRevision(
                 command.object(), nextRevision, command.definitionSql(), planned.binding(),

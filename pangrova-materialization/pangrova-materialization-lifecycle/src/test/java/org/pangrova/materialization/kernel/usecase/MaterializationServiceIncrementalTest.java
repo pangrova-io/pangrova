@@ -274,6 +274,30 @@ class MaterializationServiceIncrementalTest {
     }
 
     @Test
+    void redefineRejectsAFullOnlyDefinitionBeforeReplacingThePinnedIncrementalRevision() {
+        planner.kinds = Set.of(RefreshKind.FULL, RefreshKind.INCREMENTAL_APPEND_ONLY);
+        var service = service();
+        var original = service.create(command(RefreshMode.INCREMENTAL,
+                Optional.of(StrategyId.APPEND_ONLY), "create-pinned-append"));
+        var redefine = new RedefineMaterialization(OBJECT, MaterializationTestFixtures.REQUESTER,
+                "SELECT COUNT(*) FROM orders", Map.of(), new CommandId("redefine-full-only"));
+        planner.kinds = Set.of(RefreshKind.FULL);
+
+        assertThatThrownBy(() -> service.redefine(redefine))
+                .isInstanceOfSatisfying(MaterializationException.class, error -> {
+                    assertThat(error.getErrorCode())
+                            .isEqualTo(PangrovaErrorCode.MATERIALIZATION_INCREMENTAL_UNSUPPORTED);
+                    assertThat(error).hasMessageContaining("does not support configured strategy APPEND_ONLY");
+                });
+
+        assertThat(repository.findObject(OBJECT)).contains(original.object());
+        assertThat(repository.findPublishedGeneration(OBJECT)).contains(original.generation());
+        assertThat(repository.findDefinition(OBJECT, 2)).isEmpty();
+        assertThat(repository.findCommand(OBJECT.tenant(), redefine.commandId())).isEmpty();
+        assertThat(execution.requests).hasSize(1);
+    }
+
+    @Test
     void redefinitionBootstrapsAFullGenerationBeforeIncrementalResumes() {
         planner.kinds = Set.of(RefreshKind.FULL, RefreshKind.INCREMENTAL_APPEND_ONLY);
         service().create(command(RefreshMode.INCREMENTAL,
@@ -285,6 +309,7 @@ class MaterializationServiceIncrementalTest {
                 "SELECT id, name FROM orders WHERE id > 10", Map.of(),
                 new CommandId("redefine-1")));
 
+        assertThat(repository.findPublishedGeneration(OBJECT)).contains(base);
         planner.vector = MaterializationTestFixtures.vector(Map.of(ORDERS,
                 MaterializationTestFixtures.snapshot(ORDERS, "snap-3")), 3);
         MaterializationOutcome refreshed = service().refresh(new RefreshMaterialization(
@@ -301,6 +326,18 @@ class MaterializationServiceIncrementalTest {
             assertThat(plan.changeSets()).isEmpty();
         });
         assertThat(pins.changeSets()).isEmpty();
+
+        planner.vector = MaterializationTestFixtures.vector(Map.of(ORDERS,
+                MaterializationTestFixtures.snapshot(ORDERS, "snap-4")), 4);
+        var incremental = service().refresh(new RefreshMaterialization(
+                OBJECT, MaterializationTestFixtures.REQUESTER, TriggerKind.MANUAL,
+                new CommandId("refresh-2"), Optional.empty()));
+        assertThat(incremental.generation().refreshKind()).isEqualTo(RefreshKind.INCREMENTAL_APPEND_ONLY);
+        assertThat(incremental.generation().baseGeneration()).contains(refreshed.generation().id());
+        assertThat(pins.changeSets()).singleElement().satisfies(change -> {
+            assertThat(change.fromSnapshot().snapshotToken()).isEqualTo("snap-3");
+            assertThat(change.toSnapshot().snapshotToken()).isEqualTo("snap-4");
+        });
     }
 
     @Test
