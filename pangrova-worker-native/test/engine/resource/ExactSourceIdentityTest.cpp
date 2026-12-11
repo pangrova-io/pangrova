@@ -242,7 +242,8 @@ TEST(ExactSourceIdentityTest, RetainedPaimonMowBindsBothOriginalExactFileVersion
       "resources" / "paimon" / "exact-mow-contract.tsv";
   std::ifstream fixture(path);
   ASSERT_TRUE(fixture.good());
-  size_t count = 0;
+  size_t s3Count = 0;
+  size_t ossCount = 0;
   for (std::string line; std::getline(fixture, line);) {
     std::array<std::string, 7> fields;
     std::istringstream row(line);
@@ -255,18 +256,21 @@ TEST(ExactSourceIdentityTest, RetainedPaimonMowBindsBothOriginalExactFileVersion
     ObjectStoreExecutionBinding binding;
     ASSERT_TRUE(source.ParseFromString(unhex(fields[5])));
     ASSERT_TRUE(binding.ParseFromString(unhex(fields[6])));
-    ASSERT_EQ(fields[1], "S3");
+    ASSERT_TRUE(fields[1] == "S3" || fields[1] == "OSS");
     ASSERT_EQ(source.source_snapshot(), fields[2]);
     auto data = split::requireExactSourceIdentity(source);
+    const bool oss = fields[1] == "OSS";
+    EXPECT_EQ(data.provider, oss ? ExactObjectRevisionRef::PROVIDER_OSS : ExactObjectRevisionRef::PROVIDER_S3);
     EXPECT_EQ(data.read_name, fields[3]);
     EXPECT_EQ(data.provider_version, "data-v5");
     EXPECT_EQ(data.size, 200);
     EXPECT_EQ(split::requireExactSourceStorageRoute(data, binding, "fixture").bucket, "bucket");
     const auto& scan = source.file_detail().physical_file_scan();
-    if (fields[0] == "MOW_WITH_DV") {
+    if (fields[0] == "MOW_WITH_DV" || fields[0] == "OSS_MOW_WITH_DV") {
       ASSERT_EQ(fields[4], "2");
       ASSERT_TRUE(scan.has_deletion_vector());
       auto vector = split::requirePaimonExactDeletionVectorIdentity(source);
+      EXPECT_EQ(vector.provider, data.provider);
       EXPECT_EQ(vector.uri, scan.deletion_vector().opaque_location());
       EXPECT_EQ(vector.provider_version, "vector-v5");
       EXPECT_EQ(vector.size, 64);
@@ -275,13 +279,15 @@ TEST(ExactSourceIdentityTest, RetainedPaimonMowBindsBothOriginalExactFileVersion
       EXPECT_EQ(vector.table_root, data.table_root);
       EXPECT_EQ(split::requireExactSourceStorageRoute(vector, binding, "fixture").bucket, "bucket");
     } else {
-      ASSERT_EQ(fields[0], "MOW_WITHOUT_DV");
+      ASSERT_TRUE(fields[0] == "MOW_WITHOUT_DV" || fields[0] == "OSS_MOW_WITHOUT_DV");
       EXPECT_EQ(fields[4], "1");
       EXPECT_FALSE(scan.has_deletion_vector());
     }
-    ++count;
+    if (oss) ++ossCount;
+    else ++s3Count;
   }
-  EXPECT_EQ(count, 2);
+  EXPECT_EQ(s3Count, 2);
+  EXPECT_EQ(ossCount, 2);
 }
 
 TEST(ExactSourceIdentityTest, RangePlanningBoundsEachBackendCallWithoutOverflow) {
