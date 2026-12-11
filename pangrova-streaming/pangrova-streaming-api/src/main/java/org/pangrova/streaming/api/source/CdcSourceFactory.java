@@ -10,7 +10,7 @@ import java.util.Map;
  * A partially failed open releases all acquired resources before throwing. */
 @Experimental
 public interface CdcSourceFactory {
-    int API_VERSION = 2;
+    int API_VERSION = 3;
 
     /** Lowercase SQL identifier, unique among source factories on the Coordinator. */
     String identifier();
@@ -19,6 +19,13 @@ public interface CdcSourceFactory {
 
     /** Rejects invalid settings before the stream definition is persisted. */
     void validate(Map<String, String> properties);
+
+    /**
+     * Verifies that the provider settings name the one logical source in the admitted task.
+     * The registry first validates the settings. This check opens no reader and must not
+     * acknowledge offsets; configuration field names and their semantics belong to the provider.
+     */
+    void validateTaskSource(String admittedSource, Map<String, String> properties);
 
     /** Source observation uses the standard bounded delivery window. */
     default CdcSourceReader open(String checkpointId, Map<String, String> properties) {

@@ -26,7 +26,7 @@ class CdcWorkerRuntimeBootstrapTest {
         ClassLoader loader = getClass().getClassLoader();
         var sources = CdcSourceRegistry.discover(loader);
         // Validation is local and does not open a Kafka reader or connect to a broker.
-        sources.validate("kafka", CdcWorkerRuntimeBootstrap.sourceProperties(
+        sources.validateTaskSource("kafka", "orders", CdcWorkerRuntimeBootstrap.sourceProperties(
                 request("orders"), "localhost:9092", Map.of()));
 
         var formats = CdcRecordConverterRegistry.discover(loader);

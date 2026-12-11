@@ -21,9 +21,16 @@ import org.pangrova.streaming.api.cdc.CdcRecordConverter;
 import org.pangrova.streaming.api.cdc.CdcRow;
 import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
 import org.pangrova.streaming.api.enums.CdcOperation;
+import org.pangrova.streaming.api.source.CdcBufferBudget;
+import org.pangrova.streaming.api.source.CdcSourceFactory;
 import org.pangrova.streaming.api.source.CdcSourceReader;
 import org.pangrova.streaming.api.source.SourceRecord;
 import org.pangrova.streaming.cdc.CdcRangeBatchWriter;
+import org.pangrova.streaming.cdc.CdcRecordConverterRegistry;
+import org.pangrova.streaming.coordinator.CdcSourceRegistry;
+import org.pangrova.worker.catalog.CatalogResourceResolver;
+import org.pangrova.worker.connector.session.TaskConnectorSession;
+import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -58,6 +65,50 @@ class CdcWorkerTaskBackendTest {
                     java.util.Optional.of(Instant.EPOCH), 0, Map.of())));
         }
     };
+
+    @Test
+    void configuredWorkerRoutesAdmittedChannelAndGrantToItsSourceFactory() throws Exception {
+        var request = request();
+        var actions = new ArrayList<String>();
+        var reader = reader();
+        var source = new CdcSourceFactory() {
+            @Override public String identifier() { return "fixture"; }
+            @Override public int apiVersion() { return API_VERSION; }
+            @Override public void validate(Map<String, String> properties) {
+                assertThat(properties).containsOnlyKeys("channel");
+            }
+            @Override public void validateTaskSource(String admitted, Map<String, String> properties) {
+                assertThat(admitted).isEqualTo(properties.get("channel"));
+                actions.add("scope:" + admitted);
+            }
+            @Override public CdcSourceReader open(String checkpointId, Map<String, String> properties,
+                    CdcBufferBudget budget) {
+                assertThat(checkpointId).isEqualTo("stream-1:task-1:epoch-1");
+                assertThat(budget).isEqualTo(CdcBufferBudget.forJvmHeap(request.getResourceGrant().getJvmHeapBytes()));
+                actions.add("open");
+                return reader;
+            }
+        };
+        var catalog = new CatalogResourceResolver() {
+            @Override public void bindTask(String taskId, TaskRequest actual) {
+                assertThat(actual).isSameAs(request);
+                actions.add("bind:" + taskId);
+            }
+            @Override public CatalogResources resolve(String id) {
+                return new CatalogResources((tx, session, handle) -> {
+                    throw new AssertionError("Opening a source must not write a page");
+                }, TaskConnectorSession.from(request.getSecurity(), request.getAttempt(), "catalog", Map.of()),
+                        new ConnectorOutputTableHandle() {}, List.of("value"));
+            }
+            @Override public void releaseTask(String taskId) { actions.add("release:" + taskId); }
+        };
+        var provider = new ConfiguredCdcWorkerTaskResourcesProvider(new CdcSourceRegistry(List.of(source)),
+                new CdcRecordConverterRegistry(List.of(CONVERTER)), catalog, ignored -> Map.of("channel", "orders"));
+        try (var resources = provider.open(request)) {
+            assertThat(resources.sourceReader()).isSameAs(reader);
+        }
+        assertThat(actions).containsExactly("scope:orders", "bind:task-1", "open", "release:task-1");
+    }
 
     @Test
     void executesExactRangesAndReturnsTheCanonicalWorkerReceipt() throws Exception {

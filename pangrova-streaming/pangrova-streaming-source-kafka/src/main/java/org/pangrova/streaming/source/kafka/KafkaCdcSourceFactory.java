@@ -42,6 +42,13 @@ public final class KafkaCdcSourceFactory implements CdcSourceFactory {
         }
     }
 
+    @Override
+    public void validateTaskSource(String admittedSource, Map<String, String> properties) {
+        if (!require(properties, "topic").equals(admittedSource)) {
+            throw new IllegalArgumentException("Kafka CDC task properties must name its admitted topic");
+        }
+    }
+
     /** Snapshot admission and records consumed by a Worker must both exclude aborted transactions. */
     static String requiredIsolation(Map<String, String> properties) {
         if (properties != null && !READ_COMMITTED.equals(

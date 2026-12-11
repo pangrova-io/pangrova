@@ -49,12 +49,7 @@ public final class ConfiguredCdcWorkerTaskResourcesProvider
         String topic = requireSingleTopic(binding);
         Map<String, String> properties = Map.copyOf(
                 Objects.requireNonNull(sourceProperties.apply(request), "source properties"));
-        if (!topic.equals(properties.get("topic"))
-                || !"false".equalsIgnoreCase(
-                        properties.getOrDefault("enable.auto.commit", "false"))) {
-            throw new IllegalArgumentException(
-                    "Worker CDC source properties must bind the admitted topic and disable auto-commit");
-        }
+        sources.validateTaskSource(binding.getSourceProvider(), topic, properties);
         CdcSourceReader reader = null;
         BoundCdcPageSinkWriter writer = null;
         boolean bound = false;

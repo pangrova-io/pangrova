@@ -49,6 +49,7 @@ class KafkaCdcSourceReaderTest {
         var factory = new KafkaCdcSourceFactory();
         var required = Map.of("bootstrap.servers", "localhost:9092", "topic", TOPIC);
         factory.validate(required);
+        factory.validateTaskSource(TOPIC, required);
         assertThat(KafkaCdcSourceReader.consumerProperties("local", "group", required))
                 .containsEntry(ConsumerConfig.ISOLATION_LEVEL_CONFIG, "read_committed");
 

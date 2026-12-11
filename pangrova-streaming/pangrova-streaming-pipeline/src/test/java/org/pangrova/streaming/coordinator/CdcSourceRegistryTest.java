@@ -21,6 +21,7 @@ class CdcSourceRegistryTest {
         assertThatThrownBy(() -> registry.validate("unknown", Map.of()))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("unknown");
         registry.validate("feed", Map.of("channel", "orders"));
+        registry.validateTaskSource("feed", "orders", Map.of("channel", "orders"));
         assertThatThrownBy(() -> registry.validate("feed", Map.of("topic", "orders")))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("channel");
     }
@@ -30,6 +31,13 @@ class CdcSourceRegistryTest {
         public void validate(Map<String, String> properties) {
             if (!properties.containsKey("channel")) {
                 throw new IllegalArgumentException("channel is required");
+            }
+        }
+
+        @Override
+        public void validateTaskSource(String admittedSource, Map<String, String> properties) {
+            if (!admittedSource.equals(properties.get("channel"))) {
+                throw new IllegalArgumentException("Task does not name its admitted channel");
             }
         }
 

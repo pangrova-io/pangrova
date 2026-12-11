@@ -38,6 +38,16 @@ public final class CdcSourceRegistry {
         require(id).validate(properties);
     }
 
+    /** Checks the resolved task's logical source before the Worker binds resources or opens a client. */
+    public void validateTaskSource(String providerId, String admittedSource, Map<String, String> properties) {
+        if (admittedSource == null || admittedSource.isBlank()) {
+            throw new IllegalArgumentException("Worker CDC task requires its admitted source");
+        }
+        var provider = require(providerId);
+        provider.validate(properties);
+        provider.validateTaskSource(admittedSource, properties);
+    }
+
     /** Validates the stream source properties and opens a reader at its checkpoint. */
     public CdcSourceReader open(StreamState state) {
         return open(state.sourceProvider(), state.checkpointId(), state.sourceProperties());
