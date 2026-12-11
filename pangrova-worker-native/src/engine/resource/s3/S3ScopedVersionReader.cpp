@@ -133,12 +133,17 @@ std::unique_ptr<ScopedObjectVersionReader> openScopedS3RetainedReader(
   return std::make_unique<S3ScopedObjectVersionReader>(std::move(reader));
 }
 
+std::unique_ptr<ScopedObjectVersionReader> openScopedS3VersionReader(
+    const PangrovaFsS3Storage* storage, const std::string& uri, const std::string& version, uint64_t size) {
+  SourceReaderHandle reader(pangrova_fs_artifact_version_reader_open(storage, uri.c_str(), version.c_str(), size),
+      pangrova_fs_version_reader_close);
+  if (!reader) throw std::runtime_error("Exact version differs from its scoped Native authority");
+  return std::make_unique<S3ScopedObjectVersionReader>(std::move(reader));
+}
+
 std::unique_ptr<ScopedObjectVersionReader> openScopedS3ArtifactReader(
     const PangrovaFsS3Storage* storage, const ArtifactObjectRevision& original) {
-  SourceReaderHandle reader(pangrova_fs_artifact_version_reader_open(storage,
-      original.uri().c_str(), original.version().c_str(), original.size()), pangrova_fs_version_reader_close);
-  if (!reader) throw std::runtime_error("Exact artifact differs from its scoped Native authority");
-  return std::make_unique<S3ScopedObjectVersionReader>(std::move(reader));
+  return openScopedS3VersionReader(storage, original.uri(), original.version(), original.size());
 }
 
 }  // namespace pangrova::resource

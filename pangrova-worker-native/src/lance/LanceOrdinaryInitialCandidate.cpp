@@ -1,11 +1,10 @@
 #include "engine/resource/OrdinaryInitialCandidate.h"
 
-#ifdef PANGROVA_LINK_OSS_READER
 #include "engine/resource/ExactObjectRoute.h"
 #include "engine/resource/OrdinaryFileAllocation.h"
 #include "engine/resource/FileContentIdentity.h"
 #include "engine/resource/StorageReadLease.h"
-#include "engine/resource/oss/OssProviderSession.h"
+#include "engine/resource/OrdinaryFileProviderSession.h"
 #include "lance/LanceOriginalReadOwners.h"
 #include "lance/LanceOrdinaryAcceptedManifest.h"
 #include "pangrova/protocol/v2/runtime.pb.h"
@@ -14,18 +13,15 @@
 #include <limits>
 #include <unordered_map>
 #include <unordered_set>
-#endif
 
 #include <stdexcept>
 
 namespace pangrova::resource {
-#ifdef PANGROVA_LINK_OSS_READER
 namespace {
 namespace pb = protocol::v2;
 constexpr uint64_t kMaxMetadataBytes = 8 * 1024 * 1024;
 constexpr uint64_t kMaxOriginalFileBytes = 64 * 1024 * 1024;
 constexpr size_t kMaxWinners = 256;
-constexpr auto provider = pb::ExactObjectRevisionRef::PROVIDER_OSS;
 
 std::string digest(std::string_view bytes) {
   FileContentDigest value;
@@ -49,24 +45,19 @@ struct CandidateBuffer {
   ~CandidateBuffer() { if (value.data) lance_ffi_buffer_free(value); }
 };
 }  // namespace
-#endif
 
 OrdinaryInitialCandidate prepareOrdinaryInitialCandidate(const std::string& originalRequest,
     const std::string& localStorage, std::span<const OrdinaryInitialInput> inputs, uint64_t timestampMs, uint64_t expectedTotalRows) {
-#ifndef PANGROVA_LINK_OSS_READER
-  throw std::logic_error("Original ordinary publication requires the linked OSS provider owner");
-#else
   pb::PrepareDistributedWriteRequest request;
   pb::ObjectStoreExecutionBinding storage;
   require(!originalRequest.empty() && originalRequest.size() <= 2 * 1024 * 1024 &&
       request.ParseFromString(originalRequest) && request.has_ordinary_target_worker() &&
       !request.ordinary_target_worker_id().empty() && !request.invocation_id().empty() &&
       request.has_reservation() && request.has_output_binding() && request.output_binding().has_lance() &&
-      storage.ParseFromString(localStorage) && storage.has_ordinary_oss_write_policy() &&
+      storage.ParseFromString(localStorage) &&
       inputs.size() > 0 && inputs.size() <= kMaxWinners &&
       request.fragments_size() == static_cast<int>(inputs.size()) && timestampMs != 0);
   const auto& binding = request.output_binding().lance();
-  const auto& policy = storage.ordinary_oss_write_policy();
   const auto& reservation = request.reservation();
   const auto& root = binding.dataset_uri();
   const auto& scope = reservation.exact_revision_scope_sha256();
@@ -82,7 +73,7 @@ OrdinaryInitialCandidate prepareOrdinaryInitialCandidate(const std::string& orig
           binding.ordinary_file().base_manifest().revision().scope_sha256() == scope)) &&
       binding.has_catalog() && binding.catalog().SerializeAsString() == storage.catalog().SerializeAsString() &&
       !tenant.empty() && storage.tenant_id() == tenant && reservation.tenant_id() == tenant &&
-      scope.size() == 32 && scope == policy.scope_sha256() &&
+      scope.size() == 32 &&
       binding.schema_fence_sha256().algorithm() == pb::Checksum::ALGORITHM_SHA256 &&
       binding.schema_fence_sha256().digest().size() == 32 &&
       reservation.manifest_relative_path() == "_pangrova/prepared/" + request.commit_fingerprint() + ".manifest");
@@ -176,12 +167,8 @@ OrdinaryInitialCandidate prepareOrdinaryInitialCandidate(const std::string& orig
   }
 
   const auto firstUri = root + "/" + receipts.front().relative_path();
-  const auto originalCatalog = binding.catalog().SerializeAsString();
-  const auto route = requireOrdinaryOssWriteRoute({provider, firstUri, receipts.front().revision().object_key(),
-      scope, originalCatalog, root, ExactObjectRouteProfile::ManagedSource}, storage, tenant);
-  const auto algorithm = policy.server_side_encryption() == pb::OrdinaryOssWritePolicy::AES256 ? "AES256" : "KMS";
-  const OssEncryptionPolicy encryption(algorithm, policy.kms_key_id());
-  const auto session = std::make_shared<const OssProviderSession>(route, storage);
+  const auto session = std::make_shared<const OrdinaryFileProviderSession>(storage, binding.catalog(), root,
+      scope, tenant, firstUri);
   const auto budget = std::make_shared<TaskObjectReadBudget>(readBytes);
   const auto lease = std::make_shared<StorageReadLease>(budget, StorageReadLease::Deadline::max(),
       1, kExactReadRangeBytes);
@@ -193,10 +180,8 @@ OrdinaryInitialCandidate prepareOrdinaryInitialCandidate(const std::string& orig
   try {
     lance::LanceOriginalReadOwners owners(binding.catalog(), root, scope, members, storage, tenant,
         lease, request.deadline_epoch_ms(), StorageReadLease::Deadline::max(),
-        [session, root, encryption](const pb::LanceReadObjectReceipt& receipt) {
-          const auto& revision = receipt.revision();
-          return session->openVersion(root + "/" + receipt.relative_path(), revision.version_id(),
-              revision.size_bytes(), encryption);
+        [session, root](const pb::LanceReadObjectReceipt& receipt) {
+          return session->openVersion(root + "/" + receipt.relative_path(), receipt.revision());
         });
     auto slots = owners.slots();
     std::string baseManifest, baseReference;
@@ -229,7 +214,6 @@ OrdinaryInitialCandidate prepareOrdinaryInitialCandidate(const std::string& orig
       manifest.value.len <= kMaxMetadataBytes - transaction.value.len);
   return {{reinterpret_cast<const char*>(transaction.value.data), transaction.value.len},
       {reinterpret_cast<const char*>(manifest.value.data), manifest.value.len}, actualRows};
-#endif
 }
 
 }  // namespace pangrova::resource

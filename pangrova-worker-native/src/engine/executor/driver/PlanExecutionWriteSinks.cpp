@@ -374,7 +374,6 @@ void drainOutputToOrdinaryLance(OutputQueue* queue, const TaskExecutorConfig& ta
   const auto& output = *task.write_config.lance_output;
   pb::ObjectStoreExecutionBinding storage;
   if (!output.ordinary_file || !storage.ParseFromString(output.storage_binding)
-      || !storage.has_ordinary_oss_write_policy()
       || output.write_column_names.size() != outputType->size() || stageOwner) {
     throw std::invalid_argument("Original ordinary allocated writer is unavailable");
   }

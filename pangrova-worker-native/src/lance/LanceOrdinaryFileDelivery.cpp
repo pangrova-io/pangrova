@@ -1,16 +1,16 @@
 #include "lance/LanceOrdinaryFileDelivery.h"
 #include "lance/LanceOrdinaryFileStage.h"
 
-#ifdef PANGROVA_LINK_OSS_READER
 #include "engine/resource/ExactObjectRoute.h"
+#include "engine/resource/OrdinaryFileProviderSession.h"
 #include "engine/resource/OrdinaryFileAllocation.h"
 #include "engine/resource/RetainedPoolBuffer.h"
 #include "engine/resource/ScopedTaskReadDeadline.h"
 #include "engine/resource/TaskObjectReadBudget.h"
-#include "engine/resource/oss/OssProviderSession.h"
+#ifdef PANGROVA_LINK_OSS_READER
 #include "engine/resource/oss/OssVersionedPutBody.h"
-#include "velox/common/memory/MemoryPool.h"
 #endif
+#include "velox/common/memory/MemoryPool.h"
 
 #include <algorithm>
 #include <sstream>
@@ -19,10 +19,10 @@
 namespace pangrova::lance {
 namespace pb = protocol::v2;
 
-#ifdef PANGROVA_LINK_OSS_READER
 namespace {
 using namespace resource;
-constexpr auto provider = pb::ExactObjectRevisionRef::PROVIDER_OSS;
+constexpr uint64_t kMaximumFileBytes = 64ULL * 1024 * 1024;
+constexpr size_t kVerificationWindowBytes = 64 * 1024;
 
 std::string hexDigest(const std::string& digest) {
   constexpr char hex[] = "0123456789abcdef";
@@ -38,24 +38,31 @@ std::string hexDigest(const std::string& digest) {
 // elapsed budget and per-window accounting remain shared with the task.
 pb::ExactObjectRevisionRef deliverOriginalObject(
     OrdinaryFileCustody::Role role, uint32_t ordinal, std::istream& source, const FileContentIdentity& content,
-    const std::string& uri, const std::string& root, const pb::CatalogExecutionBinding& catalog,
-    const pb::ObjectStoreExecutionBinding& storage, const std::string& tenant,
-    const OssEncryptionPolicy& encryption, const std::shared_ptr<const OssProviderSession>& session,
+    const std::string& uri, const OrdinaryFileProviderSession& session,
     resource::OrdinaryFileCustody& receipts, const std::shared_ptr<facebook::velox::memory::MemoryPool>& pool,
     const std::shared_ptr<TaskObjectReadBudget>& readBudget,
     const std::shared_ptr<const ScopedTaskReadDeadline>& deadline,
     const std::function<void()>& requireCurrent) {
-  const auto& policy = storage.ordinary_oss_write_policy();
-  const auto [bucket, key] = requireExactObjectLocation(provider, uri, false);
-  if (bucket != session->bucket()) throw std::invalid_argument("Original output bucket differs");
-  (void)requireOrdinaryOssWriteRoute({provider, uri, key, policy.scope_sha256(), catalog.SerializeAsString(),
-      root, ExactObjectRouteProfile::ManagedSource}, storage, tenant);
-
-  // Validate the original opened source before requesting START.
-  auto body = withRetainedPoolScratch(pool, OssVersionedPutBody::kWindowBytes,
-      [&](std::span<char> scratch) {
-        return std::make_unique<OssVersionedPutBody>(source, content, scratch, requireCurrent);
-      });
+  const auto provider = session.provider();
+  const auto key = session.requireKey(uri);
+  const auto& scope = session.scope();
+  // Validate the original opened local body before recording the one actual START.
+  std::unique_ptr<S3ExactObjectSession::Buffer> s3Body;
+#ifdef PANGROVA_LINK_OSS_READER
+  std::unique_ptr<OssVersionedPutBody> ossBody;
+#endif
+  if (provider == pb::ExactObjectRevisionRef::PROVIDER_S3) {
+    s3Body = S3ExactObjectSession::prepare(source, content, pool, requireCurrent);
+  } else {
+#ifdef PANGROVA_LINK_OSS_READER
+    ossBody = withRetainedPoolScratch(pool, OssVersionedPutBody::kWindowBytes,
+        [&](std::span<char> scratch) {
+          return std::make_unique<OssVersionedPutBody>(source, content, scratch, requireCurrent);
+        });
+#else
+    throw std::logic_error("Original OSS ordinary file requires its linked provider");
+#endif
+  }
   requireCurrent();
   const auto start = receipts.start(role, ordinal, content);
   auto revision = start.revision;
@@ -63,15 +70,29 @@ pb::ExactObjectRevisionRef deliverOriginalObject(
     case OrdinaryFileCustody::Phase::PutOnce:
       requireCurrent();
       revision.set_provider(provider);
-      revision.set_scope_sha256(policy.scope_sha256());
+      revision.set_scope_sha256(scope);
       revision.set_object_key(key.data(), key.size());
       revision.set_size_bytes(content.size);
-      revision.set_version_id(session->putVersioned(uri, *body, encryption));
-      if (!body->complete() || !validExactObjectRevisionEnvelope(revision)) {
-        throw std::runtime_error("No complete original provider acknowledgement");
+      if (provider == pb::ExactObjectRevisionRef::PROVIDER_S3) {
+        auto outcome = session.s3().putOnce(uri, content, std::move(s3Body));
+        revision.set_version_id(outcome.version);
+        if (!validExactObjectRevisionEnvelope(revision)) {
+          throw std::runtime_error("No complete original S3 provider acknowledgement");
+        }
+        // Preserve the actual version even if the SDK body owner has not yet joined.
+        receipts.acknowledge(role, ordinal, content, revision);
+        if (!outcome.joined) throw std::runtime_error("Original S3 provider body drain is unconfirmed");
+      } else {
+#ifdef PANGROVA_LINK_OSS_READER
+        revision.set_version_id(session.oss().putVersioned(uri, *ossBody, session.encryption()));
+        if (!ossBody->complete() || !validExactObjectRevisionEnvelope(revision)) {
+          throw std::runtime_error("No complete original OSS provider acknowledgement");
+        }
+        receipts.acknowledge(role, ordinal, content, revision);
+#else
+        throw std::logic_error("Original OSS ordinary file requires its linked provider");
+#endif
       }
-      // Persist actual provider version before independent readback.
-      receipts.acknowledge(role, ordinal, content, revision);
       break;
     case OrdinaryFileCustody::Phase::Acknowledged:
     case OrdinaryFileCustody::Phase::Verified:
@@ -81,13 +102,16 @@ pb::ExactObjectRevisionRef deliverOriginalObject(
       throw std::runtime_error("Original ordinary file has started without a durable version");
   }
   if (!validExactObjectRevisionEnvelope(revision) || revision.provider() != provider
-      || revision.scope_sha256() != policy.scope_sha256() || revision.object_key() != key
+      || revision.scope_sha256() != scope || revision.object_key() != key
       || revision.size_bytes() != content.size) {
     throw std::runtime_error("Retained receipt differs from the original ordinary file");
   }
-  body.reset();
+  s3Body.reset();
+#ifdef PANGROVA_LINK_OSS_READER
+  ossBody.reset();
+#endif
   requireCurrent();
-  auto reader = session->openVersion(uri, revision.version_id(), content.size, encryption);
+  auto reader = session.openVersion(uri, revision);
   const auto callContext = [&](TaskObjectReadBudget::Attempt& attempt) {
     requireCurrent();
     ScopedRangeReadContext context;
@@ -105,7 +129,7 @@ pb::ExactObjectRevisionRef deliverOriginalObject(
     }
   }
   FileContentDigest digest;
-  withRetainedPoolScratch(pool, OssVersionedPutBody::kWindowBytes, [&](std::span<char> scratch) {
+  withRetainedPoolScratch(pool, kVerificationWindowBytes, [&](std::span<char> scratch) {
     for (uint64_t offset = 0; offset < content.size;) {
       const auto count = std::min<uint64_t>(content.size - offset, scratch.size());
       auto attempt = readBudget->begin(count);
@@ -125,7 +149,6 @@ pb::ExactObjectRevisionRef deliverOriginalObject(
   return revision;
 }
 }  // namespace
-#endif
 
 pb::LanceWriteFragment deliverOriginalOrdinaryWrite(
     LanceOrdinaryFileStage& stage, const std::string& serializedOriginalBinding,
@@ -133,9 +156,6 @@ pb::LanceWriteFragment deliverOriginalOrdinaryWrite(
     resource::OrdinaryFileCustody& receipts, const std::shared_ptr<facebook::velox::memory::MemoryPool>& pool,
     const std::shared_ptr<resource::TaskObjectReadBudget>& readBudget, uint64_t inputBytes,
     uint64_t writeBytes, uint64_t deadlineEpochMs, const std::function<void()>& checkpoint) {
-#ifndef PANGROVA_LINK_OSS_READER
-  throw std::logic_error("Original ordinary OSS delivery requires the linked provider owner");
-#else
   using namespace resource;
   pb::LanceWriteBinding original;
   if (!stage.matchesOriginalBinding(serializedOriginalBinding)
@@ -143,7 +163,7 @@ pb::LanceWriteFragment deliverOriginalOrdinaryWrite(
     throw std::invalid_argument("Delivery differs from the original closed SDK stage");
   }
   const auto& file = original.ordinary_file();
-  const auto& policy = storage.ordinary_oss_write_policy();
+  const auto scope = originalOrdinaryFileScope(original, storage, tenant);
   if (!pool || !readBudget || !checkpoint || !original.has_ordinary_file()
       || !file.has_task_attempt() || !(
           (original.operation() == pb::LANCE_WRITE_OPERATION_CREATE && original.expected_read_version() == 0 &&
@@ -151,10 +171,10 @@ pb::LanceWriteFragment deliverOriginalOrdinaryWrite(
           (original.operation() == pb::LANCE_WRITE_OPERATION_APPEND && original.expected_read_version() > 0 &&
               original.has_base_snapshot() && file.has_base_manifest() &&
               original.base_snapshot().version() == original.expected_read_version() &&
-              file.base_manifest().revision().scope_sha256() == policy.scope_sha256()))
-      || !storage.has_ordinary_oss_write_policy() || file.maximum_file_bytes() > writeBytes
+              file.base_manifest().revision().scope_sha256() == scope))
+      || file.maximum_file_bytes() > writeBytes
       || file.maximum_transaction_bytes() > writeBytes - file.maximum_file_bytes()
-      || file.maximum_file_bytes() > OssVersionedPutBody::kMaximumBytes
+      || file.maximum_file_bytes() > kMaximumFileBytes
       || !file.maximum_file_bytes() || !file.maximum_transaction_bytes()
       || file.maximum_transaction_bytes() > 1024 * 1024
       || original.has_original_input_allocation() || original.has_original_input_task() || !original.has_catalog()) {
@@ -166,11 +186,6 @@ pb::LanceWriteFragment deliverOriginalOrdinaryWrite(
   if (file.maximum_file_bytes() > (writeBytes - file.maximum_transaction_bytes()) / dataUris.size()) {
     throw std::invalid_argument("Original complete roster exceeds the admitted write grant");
   }
-  auto [bucket, key] = requireExactObjectLocation(provider, file.data_uri(), false);
-  (void)bucket;
-  const auto route = requireOrdinaryOssWriteRoute({provider, file.data_uri(), key,
-      policy.scope_sha256(), original.catalog().SerializeAsString(), original.dataset_uri(),
-      ExactObjectRouteProfile::ManagedSource}, storage, tenant);
   const auto deadline = readBudget->exactReadDeadline(deadlineEpochMs);
   if (!deadline) throw std::runtime_error("Original ordinary task deadline is unavailable");
   const auto requireCurrent = [&] {
@@ -187,12 +202,10 @@ pb::LanceWriteFragment deliverOriginalOrdinaryWrite(
       (empty && inputBytes != 0)) {
     throw std::runtime_error("Original ordinary SDK rows differ from its completed physical extent");
   }
-  const auto algorithm = policy.server_side_encryption() == pb::OrdinaryOssWritePolicy::AES256 ? "AES256" : "KMS";
-  const OssEncryptionPolicy encryption(algorithm, policy.kms_key_id());
-  std::shared_ptr<const OssProviderSession> session;
+  const OrdinaryFileProviderSession session(storage, original.catalog(), original.dataset_uri(),
+      scope, tenant, file.data_uri());
   std::vector<LanceOrdinaryFileStage::VerifiedData> verified;
   verified.reserve(facts.file_count);
-  if (!empty) session = std::make_shared<OssProviderSession>(route, storage);
   uint64_t rows = 0, bytes = 0, receiptBytes = 0;
   for (uint32_t ordinal = 0; ordinal < facts.file_count; ++ordinal) {
     requireCurrent();
@@ -204,8 +217,7 @@ pb::LanceWriteFragment deliverOriginalOrdinaryWrite(
     const FileContentIdentity content{
         {reinterpret_cast<const char*>(fileFacts.sha256), sizeof(fileFacts.sha256)}, fileFacts.bytes};
     const auto data = deliverOriginalObject(OrdinaryFileCustody::Role::Data, ordinal, stage.stream(ordinal), content,
-        dataUris[ordinal], original.dataset_uri(), original.catalog(), storage, tenant,
-        encryption, session, receipts, pool, readBudget, deadline, requireCurrent);
+        dataUris[ordinal], session, receipts, pool, readBudget, deadline, requireCurrent);
     auto revision = data.SerializeAsString();
     const auto receiptSize = revision.size() + content.sha256.size();
     if (receiptSize > file.maximum_transaction_bytes() - receiptBytes) {
@@ -226,18 +238,10 @@ pb::LanceWriteFragment deliverOriginalOrdinaryWrite(
   const auto metadata = transactionDigest.finish();
   const auto relative = original.transaction_staging_prefix() + "/transaction-" + hexDigest(metadata.sha256) + ".pb";
   const auto uri = original.dataset_uri() + "/" + relative;
-  if (empty) {
-    const auto [txnBucket, txnKey] = requireExactObjectLocation(provider, uri, false);
-    (void)txnBucket;
-    const auto txnRoute = requireOrdinaryOssWriteRoute({provider, uri, txnKey, policy.scope_sha256(),
-        original.catalog().SerializeAsString(), original.dataset_uri(), ExactObjectRouteProfile::ManagedSource}, storage, tenant);
-    session = std::make_shared<OssProviderSession>(txnRoute, storage);
-  }
   std::istringstream sidecar(std::move(transaction));
   const auto role = empty ? OrdinaryFileCustody::Role::EmptyTransaction : OrdinaryFileCustody::Role::Transaction;
   const auto version = deliverOriginalObject(role, 0, sidecar, metadata,
-      uri, original.dataset_uri(), original.catalog(), storage, tenant,
-      encryption, session, receipts, pool, readBudget, deadline, requireCurrent);
+      uri, session, receipts, pool, readBudget, deadline, requireCurrent);
 
   pb::LanceWriteFragment fragment;
   fragment.set_contract_version(2);
@@ -261,6 +265,5 @@ pb::LanceWriteFragment deliverOriginalOrdinaryWrite(
   *reference->mutable_exact_revision() = version;
   if (fragment.ByteSizeLong() > 64 * 1024) throw std::runtime_error("Ordinary write fragment exceeds limit");
   return fragment;
-#endif
 }
 }  // namespace pangrova::lance

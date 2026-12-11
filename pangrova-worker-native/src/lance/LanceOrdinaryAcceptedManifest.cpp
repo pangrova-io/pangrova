@@ -2,7 +2,6 @@
 
 #include <stdexcept>
 
-#ifdef PANGROVA_LINK_OSS_READER
 #include <algorithm>
 #include <span>
 #include <string_view>
@@ -10,11 +9,9 @@
 #include "engine/resource/ExactObjectRoute.h"
 #include "engine/resource/FileContentIdentity.h"
 #include "engine/resource/ScopedVersionReadLease.h"
-#include "engine/resource/oss/OssProviderSession.h"
-#endif
+#include "engine/resource/OrdinaryFileProviderSession.h"
 
 namespace pangrova::lance {
-#ifdef PANGROVA_LINK_OSS_READER
 namespace {
 namespace pb = protocol::v2;
 constexpr uint64_t kMaximumManifestBytes = 8 * 1024 * 1024;
@@ -38,24 +35,25 @@ void require(bool valid) {
   if (!valid) throw std::invalid_argument("Invalid original accepted ordinary Lance manifest");
 }
 
-resource::ExactObjectRoute requireManifest(const pb::AcceptedSourceSnapshotRef& accepted,
+void requireManifest(const pb::AcceptedSourceSnapshotRef& accepted,
     const pb::LanceReadObjectReceipt& manifest, const pb::ObjectStoreExecutionBinding& storage,
     const std::string& tenant) {
   const auto& catalog = accepted.catalog();
   const auto& root = accepted.dataset_uri();
   const auto& receipt = manifest.revision();
   const auto& scope = accepted.exact_revision_scope_sha256();
-  // Only an exact accepted receipt from the ordinary OSS owner; the governing
+  const auto provider = resource::ordinaryFileProvider(storage);
+  // Only an exact accepted receipt from the ordinary file owner; the governing
   // original operation validates the allowed base version. Generic read and maintenance
   // qualification are independent, unchanged contracts.
   require(known(accepted) && known(catalog) && known(manifest) && accepted.has_catalog() &&
-      storage.has_catalog() && storage.has_ordinary_oss_write_policy() &&
+      storage.has_catalog() &&
       catalog.SerializeAsString() == storage.catalog().SerializeAsString() &&
       catalog.connector_provider() == "lance" && catalog.catalog_revision() > 0 &&
       accepted.accepted_origin_catalog_revision() == catalog.catalog_revision() &&
       !accepted.table_id().empty() && accepted.table_generation() > 0 &&
       accepted.tenant_id() == tenant && !tenant.empty() && storage.tenant_id() == tenant &&
-      accepted.version() > 0 && accepted.naming_scheme() == "V2" && root.starts_with("oss://") &&
+      accepted.version() > 0 && accepted.naming_scheme() == "V2" &&
       hexDigest(accepted.membership_id()) &&
       accepted.manifest_relative_path() == "_pangrova/prepared/" + accepted.membership_id() + ".manifest" &&
       manifest.relative_path() == accepted.manifest_relative_path() &&
@@ -64,17 +62,16 @@ resource::ExactObjectRoute requireManifest(const pb::AcceptedSourceSnapshotRef& 
       manifest.has_content_sha256() && digest(manifest.content_sha256()) &&
       manifest.content_sha256().digest() == accepted.manifest_sha256().digest() &&
       manifest.has_revision() && resource::validExactObjectRevisionEnvelope(receipt) &&
-      receipt.provider() == pb::ExactObjectRevisionRef::PROVIDER_OSS &&
+      receipt.provider() == provider &&
       accepted.size_bytes() > 0 && accepted.size_bytes() <= kMaximumManifestBytes &&
       receipt.size_bytes() == accepted.size_bytes() && scope.size() == 32 &&
-      receipt.scope_sha256() == scope && storage.ordinary_oss_write_policy().scope_sha256() == scope);
+      receipt.scope_sha256() == scope);
   const auto originalCatalog = catalog.SerializeAsString();
   const auto uri = root + "/" + manifest.relative_path();
-  return resource::requireOrdinaryOssWriteRoute({receipt.provider(), uri, receipt.object_key(),
+  (void)resource::requireOrdinaryFileRoute({receipt.provider(), uri, receipt.object_key(),
       scope, originalCatalog, root, resource::ExactObjectRouteProfile::ManagedSource}, storage, tenant);
 }
 }  // namespace
-#endif
 
 std::string readOrdinaryAcceptedManifest(const protocol::v2::AcceptedSourceSnapshotRef& accepted,
     const protocol::v2::LanceReadObjectReceipt& manifest,
@@ -82,18 +79,12 @@ std::string readOrdinaryAcceptedManifest(const protocol::v2::AcceptedSourceSnaps
     const std::string& originalTenant,
     const std::shared_ptr<resource::TaskObjectReadBudget>& originalBudget,
     uint64_t deadlineEpochMs) {
-#ifndef PANGROVA_LINK_OSS_READER
-  throw std::logic_error("Original accepted OSS manifest requires the linked provider owner");
-#else
   using namespace resource;
   require(originalBudget && deadlineEpochMs != 0);
-  const auto route = requireManifest(accepted, manifest, originalLocalStorage, originalTenant);
-  const auto& policy = originalLocalStorage.ordinary_oss_write_policy();
-  const auto algorithm = policy.server_side_encryption() == pb::OrdinaryOssWritePolicy::AES256
-      ? "AES256" : "KMS";
-  const OssEncryptionPolicy encryption(algorithm, policy.kms_key_id());
-  const auto session = std::make_shared<const OssProviderSession>(route, originalLocalStorage);
+  requireManifest(accepted, manifest, originalLocalStorage, originalTenant);
   const auto uri = accepted.dataset_uri() + "/" + manifest.relative_path();
+  const auto session = std::make_shared<const OrdinaryFileProviderSession>(originalLocalStorage,
+      accepted.catalog(), accepted.dataset_uri(), accepted.exact_revision_scope_sha256(), originalTenant, uri);
   const auto expiry = StorageReadLease::Deadline::max();
   // A separate bounded read lease over the original task budget, never its previous write lease.
   auto lease = std::make_shared<StorageReadLease>(originalBudget, expiry, 1, kExactReadRangeBytes);
@@ -101,7 +92,7 @@ std::string readOrdinaryAcceptedManifest(const protocol::v2::AcceptedSourceSnaps
   try {
     auto reader = ScopedVersionReadLease::openRetained(manifest.revision(), lease, deadlineEpochMs,
         expiry, [&](const auto& revision) {
-          return session->openVersion(uri, revision.version_id(), revision.size_bytes(), encryption);
+          return session->openVersion(uri, revision);
         });
     const auto observed = reader.statExact(expiry);
     require(observed.version == manifest.revision().version_id() && observed.size == accepted.size_bytes());
@@ -126,7 +117,6 @@ std::string readOrdinaryAcceptedManifest(const protocol::v2::AcceptedSourceSnaps
   }
   lease->revokeAndDrain();
   return bytes;
-#endif
 }
 
 }  // namespace pangrova::lance

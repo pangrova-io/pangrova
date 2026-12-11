@@ -203,7 +203,7 @@ void projectArtifactOriginalRevision(const ArtifactStorageAuthority& authority,
   }
 }
 
-static ExactObjectRoute requireExactObjectRouteImpl(const ExactObjectRouteIdentity& source,
+static std::pair<ExactObjectRoute, std::string> resolveExactObjectRoute(const ExactObjectRouteIdentity& source,
     const ObjectStoreExecutionBinding& storage, const std::string& tenant,
     std::string_view encryption, std::string_view kmsKey) {
   if ((source.profile == ExactObjectRouteProfile::OrdinarySource) != source.root_uri.empty()) {
@@ -272,7 +272,13 @@ static ExactObjectRoute requireExactObjectRouteImpl(const ExactObjectRouteIdenti
       encryption, kmsKey}) {
     frame(framed, field);
   }
-  const auto expected = digest(framed);
+  return {std::move(route), digest(framed)};
+}
+
+static ExactObjectRoute requireExactObjectRouteImpl(const ExactObjectRouteIdentity& source,
+    const ObjectStoreExecutionBinding& storage, const std::string& tenant,
+    std::string_view encryption, std::string_view kmsKey) {
+  auto [route, expected] = resolveExactObjectRoute(source, storage, tenant, encryption, kmsKey);
   if (source.scope_sha256.size() != expected.size()
       || CRYPTO_memcmp(source.scope_sha256.data(), expected.data(), expected.size()) != 0) {
     throw std::invalid_argument("Exact source original scope differs from actual storage authority");
@@ -315,6 +321,62 @@ ExactObjectRoute requireOrdinaryOssWriteRoute(const ExactObjectRouteIdentity& so
       throw std::invalid_argument("Missing original OSS encryption policy");
   }
   return requireExactObjectRouteImpl(source, storage, tenant, encryption, policy.kms_key_id());
+}
+
+protocol::v2::ExactObjectRevisionRef::Provider ordinaryFileProviderFromRoot(std::string_view root) {
+  const auto provider = root.starts_with("s3://") ? ExactObjectRevisionRef::PROVIDER_S3
+      : root.starts_with("oss://") ? ExactObjectRevisionRef::PROVIDER_OSS : ExactObjectRevisionRef::PROVIDER_UNSPECIFIED;
+  if (provider == ExactObjectRevisionRef::PROVIDER_UNSPECIFIED) {
+    throw std::invalid_argument("Ordinary file root requires its original remote provider");
+  }
+  (void)requireExactObjectLocation(provider, root, true);
+  return provider;
+}
+
+protocol::v2::ExactObjectRevisionRef::Provider ordinaryFileProvider(const ObjectStoreExecutionBinding& storage) {
+  if (storage.has_s3() && !storage.has_oss() && !storage.has_ordinary_oss_write_policy()) {
+    return ExactObjectRevisionRef::PROVIDER_S3;
+  }
+  if (storage.has_oss() && !storage.has_s3() && storage.has_ordinary_oss_write_policy()) {
+    return ExactObjectRevisionRef::PROVIDER_OSS;
+  }
+  throw std::invalid_argument("Ordinary file requires its admitted exact provider");
+}
+
+std::string originalOrdinaryFileScope(const protocol::v2::LanceWriteBinding& original,
+    const ObjectStoreExecutionBinding& storage, const std::string& tenant) {
+  if (!original.has_ordinary_file() || !original.ordinary_file().has_task_attempt() ||
+      original.ordinary_file().data_uri().empty() || !original.has_catalog() ||
+      original.catalog().connector_provider() != "lance") {
+    throw std::invalid_argument("Ordinary scope requires the original admitted file allocation");
+  }
+  const auto provider = ordinaryFileProvider(storage);
+  const auto& uri = original.ordinary_file().data_uri();
+  const auto [bucket, key] = requireExactObjectLocation(provider, uri, false);
+  (void)bucket;
+  const auto catalog = original.catalog().SerializeAsString();
+  const auto& root = original.dataset_uri();
+  if (provider == ExactObjectRevisionRef::PROVIDER_OSS) {
+    const auto& scope = storage.ordinary_oss_write_policy().scope_sha256();
+    (void)requireOrdinaryOssWriteRoute({provider, uri, key, scope, catalog, root,
+        ExactObjectRouteProfile::ManagedSource}, storage, tenant);
+    return scope;
+  }
+  auto [route, scope] = resolveExactObjectRoute({provider, uri, key, {}, catalog, root,
+      ExactObjectRouteProfile::ManagedSource}, storage, tenant, {}, {});
+  (void)route;
+  return scope;
+}
+
+ExactObjectRoute requireOrdinaryFileRoute(const ExactObjectRouteIdentity& original,
+    const ObjectStoreExecutionBinding& storage, const std::string& tenant) {
+  if (original.provider != ordinaryFileProvider(storage) ||
+      original.profile != ExactObjectRouteProfile::ManagedSource) {
+    throw std::invalid_argument("Ordinary file differs from its admitted managed source provider");
+  }
+  return original.provider == ExactObjectRevisionRef::PROVIDER_OSS
+      ? requireOrdinaryOssWriteRoute(original, storage, tenant)
+      : requireExactObjectRoute(original, storage, tenant);
 }
 
 ExactObjectRoute requireQualifiedOssArtifactRoute(const ArtifactStorageAuthority& authority,

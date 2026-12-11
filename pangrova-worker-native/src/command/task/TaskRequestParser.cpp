@@ -1936,6 +1936,7 @@ executor::WriteConfigInfo parseWriteOptions(
   }
   if (lance.has_ordinary_file()) {
     const auto& file = lance.ordinary_file();
+    const auto provider = pangrova::resource::ordinaryFileProviderFromRoot(lance.dataset_uri());
     const auto name = "attempt-" + hex(sha256(serialized_attempt.data(), serialized_attempt.size()));
     const bool ordinaryAppend = lance.operation() == proto::LANCE_WRITE_OPERATION_APPEND &&
         lance.has_base_snapshot() && file.has_base_manifest() &&
@@ -1943,13 +1944,12 @@ executor::WriteConfigInfo parseWriteOptions(
         file.base_manifest().content_sha256().SerializeAsString() ==
             lance.base_snapshot().manifest_sha256().SerializeAsString() &&
         file.base_manifest().has_revision() &&
-        file.base_manifest().revision().provider() == proto::ExactObjectRevisionRef::PROVIDER_OSS &&
+        file.base_manifest().revision().provider() == provider &&
         file.base_manifest().revision().scope_sha256() == lance.base_snapshot().exact_revision_scope_sha256() &&
         file.base_manifest().revision().has_size_bytes() &&
         file.base_manifest().revision().size_bytes() == lance.base_snapshot().size_bytes() &&
         file.base_manifest().revision().size_bytes() > 0 && file.base_manifest().revision().size_bytes() <= 8 * 1024 * 1024;
-    if (originalInput || !(create ? !file.has_base_manifest() : ordinaryAppend) ||
-        !lance.dataset_uri().starts_with("oss://")
+    if (originalInput || !(create ? !file.has_base_manifest() : ordinaryAppend)
         || !file.has_task_attempt() || file.task_attempt().SerializeAsString() != serialized_attempt
         || !file.maximum_file_bytes() || file.maximum_file_bytes() > 64ULL * 1024 * 1024
         || !file.maximum_transaction_bytes() || file.maximum_transaction_bytes() > 1024 * 1024
@@ -2299,16 +2299,25 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request) {
           // same existing task grant as the encoder.
           const auto metadataMemory = 2 * file.maximum_transaction_bytes() + 64 * 1024;
           proto::ObjectStoreExecutionBinding storage;
+          if (!storage.ParseFromString(output.storage_binding)) {
+            throw std::invalid_argument("Ordinary initial output lacks its admitted local route");
+          }
+          const auto provider = pangrova::resource::ordinaryFileProvider(storage);
+          const auto scope = pangrova::resource::originalOrdinaryFileScope(binding, storage, request.security().tenant_id());
+          const auto deliveryMemory = provider == proto::ExactObjectRevisionRef::PROVIDER_S3
+              ? file.maximum_file_bytes() + metadataMemory : metadataMemory;
+          if (file.has_base_manifest() && file.base_manifest().revision().scope_sha256() != scope) {
+            throw std::invalid_argument("Ordinary APPEND base differs from its original local scope");
+          }
           if (request.task_kind() != proto::TASK_KIND_WRITE ||
               config.resource_limit.max_spill_bytes <= 0 || config.resource_limit.max_memory_bytes <= 0 ||
               config.resource_limit.max_object_store_read_bytes <= 0 ||
               config.resource_limit.max_object_store_write_bytes <= 0 ||
               static_cast<uint64_t>(config.resource_limit.max_spill_bytes) < stageBytes ||
               static_cast<uint64_t>(config.resource_limit.max_memory_bytes) <
-                  std::max(file.writer_cache_bytes(), metadataMemory) ||
+                  std::max(file.writer_cache_bytes(), deliveryMemory) ||
               static_cast<uint64_t>(config.resource_limit.max_object_store_read_bytes) < readBytes ||
-              static_cast<uint64_t>(config.resource_limit.max_object_store_write_bytes) < total ||
-              !storage.ParseFromString(output.storage_binding) || !storage.has_ordinary_oss_write_policy()) {
+              static_cast<uint64_t>(config.resource_limit.max_object_store_write_bytes) < total) {
             throw std::invalid_argument("Ordinary initial output lacks its original Worker-local write grant");
           }
         }

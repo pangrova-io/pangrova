@@ -155,6 +155,21 @@ TEST(ExactObjectRouteTest, PreservesTheSharedManagedRootScopeForBothProviders) {
     EXPECT_EQ(route.region, region);
     EXPECT_TRUE(route.pathStyle());
     EXPECT_TRUE(route.tls);
+    if (s3) {
+      // The private original writer derives exactly the same established
+      // Java managed-source scope for its admitted DATA allocation.
+      pangrova::protocol::v2::LanceWriteBinding original;
+      original.set_dataset_uri(root);
+      *original.mutable_catalog() = storage.catalog();
+      original.mutable_ordinary_file()->mutable_task_attempt();
+      original.mutable_ordinary_file()->set_data_uri(uri);
+      EXPECT_EQ(ordinaryFileProviderFromRoot(root), provider);
+      EXPECT_EQ(originalOrdinaryFileScope(original, storage, "tenant"), scope);
+      const auto ordinary = requireOrdinaryFileRoute({provider, uri, "warehouse/table.lance/data/member.lance",
+          scope, catalog, root, ExactObjectRouteProfile::ManagedSource}, storage, "tenant");
+      EXPECT_EQ(ordinary.endpoint, route.endpoint);
+      EXPECT_EQ(ordinary.region, route.region);
+    }
   }
 }
 

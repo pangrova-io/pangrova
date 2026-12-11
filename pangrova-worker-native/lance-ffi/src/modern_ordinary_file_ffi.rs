@@ -212,6 +212,22 @@ impl LanceCOrdinaryFileStage {
     }
 }
 
+// Original ordinary stages accept only the exact normalized S3 or OSS dataset provider.
+pub(crate) fn ordinary_provider(uri: &str) -> Result<Provider> {
+    let url = url::Url::parse(uri).map_err(|_| "Invalid original ordinary Dataset root")?;
+    let provider = match url.scheme() {
+        "s3" => Provider::S3,
+        "oss" => Provider::Oss,
+        _ => return Err("Original ordinary Dataset requires its exact remote provider".into()),
+    };
+    if url.host_str().is_none() || url.port().is_some() || !url.username().is_empty()
+        || url.password().is_some() || url.query().is_some() || url.fragment().is_some()
+        || uri.ends_with('/') || url.path().trim_start_matches('/').is_empty() {
+        return Err("Invalid original ordinary Dataset root".into());
+    }
+    Ok(provider)
+}
+
 #[no_mangle]
 pub(crate) unsafe extern "C" fn lance_ffi_ordinary_file_open(
     options: *const LanceCOrdinaryFileOptions,
@@ -231,6 +247,7 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_file_open(
         }).map_err(|error| error.to_string())?;
         let attempt = parse_task_attempt(options.task_attempt, options.task_attempt_len)?;
         let file = binding.ordinary_file.as_ref().ok_or("Missing original ordinary file allocation")?;
+        let provider = ordinary_provider(&binding.dataset_uri)?;
         let create = binding.operation == LanceWriteOperation::Create as i32;
         let append = binding.operation == LanceWriteOperation::Append as i32;
         if !(create && binding.expected_read_version == 0 && binding.base_snapshot.is_none()
@@ -241,7 +258,6 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_file_open(
             || binding.original_input_allocation.is_some() || binding.original_input_task.is_some()
             || binding.catalog.is_none() || binding.write_id.is_empty() || binding.generation.is_empty()
             || file.task_attempt.as_ref() != Some(&attempt)
-            || !binding.dataset_uri.starts_with("oss://")
         {
             return Err("Only original ordinary CREATE/APPEND Dataset staging is admitted here".into());
         }
@@ -279,7 +295,11 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_file_open(
         let memory = (options.base_manifest_len as u64).checked_mul(2)
             .and_then(|base_bytes| file.writer_cache_bytes.checked_add(base_bytes))
             .ok_or("Ordinary file local decode memory overflow")?;
-        if stage_bytes > options.spill_bytes || memory > options.native_memory_bytes
+        let delivery_memory = if provider == Provider::S3 {
+            file.maximum_file_bytes.checked_add(2 * file.maximum_transaction_bytes + 64 * 1024)
+                .ok_or("Ordinary S3 delivery memory extent overflow")?
+        } else { 0 };
+        if stage_bytes > options.spill_bytes || memory.max(delivery_memory) > options.native_memory_bytes
             || read > options.object_read_bytes || total > options.object_write_bytes
         {
             return Err("Original ordinary file exceeds its actual task grant".into());
@@ -439,7 +459,9 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_file_prepare_transaction(
             }).map_err(|_| "Invalid original ordinary file receipt")?;
             let actual_uri = stage.data_uris.get(ordinal).ok_or("Unknown original data ordinal")?;
             let uri = url::Url::parse(actual_uri).map_err(|_| "Invalid original ordinary data URI")?;
-            if revision.provider != Provider::Oss as i32 || revision.scope_sha256.len() != 32
+            if revision.provider != ordinary_provider(&stage.binding.dataset_uri)? as i32
+                || ordinary_provider(actual_uri)? != ordinary_provider(&stage.binding.dataset_uri)?
+                || revision.scope_sha256.len() != 32
                 || revision.object_key != uri.path().trim_start_matches('/')
                 || revision.size_bytes != Some(sealed.facts.bytes) || sealed.facts.rows == 0 || sealed.facts.bytes == 0
                 || !crate::source_version_ffi::valid_version(&revision.version_id) {

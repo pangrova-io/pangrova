@@ -66,21 +66,21 @@ class LanceOriginalReadOwners final {
     using namespace protocol::v2;
     if (!originalLease || !originalFactory || !originalDeadlineEpochMs || members.empty() ||
         members.size() > 512 || scope.size() != 32 ||
-        !storage.has_ordinary_oss_write_policy() || storage.ordinary_oss_write_policy().scope_sha256() != scope ||
         storage.tenant_id() != originalTenant || catalog.SerializeAsString() != storage.catalog().SerializeAsString() ||
         std::any_of(members.begin(), members.end(), [](auto* receipt) { return !receipt; })) {
       throw std::invalid_argument("Original initial publication requires its exact joined receipt cohort");
     }
+    const auto provider = resource::ordinaryFileProvider(storage);
     const auto originalCatalog = catalog.SerializeAsString();
     initialize(members, originalLease, originalDeadlineEpochMs, until, std::move(originalFactory),
         [&](const LanceReadObjectReceipt& receipt) {
           const auto& revision = receipt.revision();
-          if (!receipt.has_revision() || revision.provider() != ExactObjectRevisionRef::PROVIDER_OSS ||
+          if (!receipt.has_revision() || revision.provider() != provider ||
               revision.scope_sha256() != scope || !resource::validExactObjectRevisionEnvelope(revision)) {
-            throw std::invalid_argument("Original ordinary receipt differs from its exact OSS write scope");
+            throw std::invalid_argument("Original ordinary receipt differs from its exact managed write scope");
           }
           const auto uri = root + "/" + receipt.relative_path();
-          (void)resource::requireOrdinaryOssWriteRoute({revision.provider(), uri, revision.object_key(),
+          (void)resource::requireOrdinaryFileRoute({revision.provider(), uri, revision.object_key(),
               scope, originalCatalog, root, resource::ExactObjectRouteProfile::ManagedSource}, storage, originalTenant);
         });
   }

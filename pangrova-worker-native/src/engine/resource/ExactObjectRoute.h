@@ -77,6 +77,16 @@ ExactObjectRoute requireExactObjectRoute(const ExactObjectRouteIdentity& origina
 ExactObjectRoute requireOrdinaryOssWriteRoute(const ExactObjectRouteIdentity& original,
     const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& tenant);
 
+// Only a locally admitted ordinary file writer derives its original S3 scope
+// from the same canonical route as custody; OSS retains its explicit SSE policy.
+protocol::v2::ExactObjectRevisionRef::Provider ordinaryFileProviderFromRoot(std::string_view root);
+protocol::v2::ExactObjectRevisionRef::Provider ordinaryFileProvider(
+    const protocol::v2::ObjectStoreExecutionBinding& storage);
+std::string originalOrdinaryFileScope(const protocol::v2::LanceWriteBinding& original,
+    const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& tenant);
+ExactObjectRoute requireOrdinaryFileRoute(const ExactObjectRouteIdentity& original,
+    const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& tenant);
+
 // Verify the explicit OSS generation scope against the actual resolved storage
 // before opening a provider or accepting a cached original object. URI must
 // name a real child of the frozen generation root.

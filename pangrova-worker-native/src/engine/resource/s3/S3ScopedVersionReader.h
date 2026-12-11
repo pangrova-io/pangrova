@@ -29,6 +29,10 @@ std::unique_ptr<ScopedObjectVersionReader> openScopedS3RetainedReader(
 
 // The artifact route already has its exact scoped provider receipt. It
 // shares the same direct bounded reader without inventing a source split.
+// Bottom-level exact S3 transport. Its caller must independently validate the original managed or artifact scope.
+std::unique_ptr<ScopedObjectVersionReader> openScopedS3VersionReader(
+    const PangrovaFsS3Storage* storage, const std::string& uri, const std::string& version, uint64_t size);
+
 std::unique_ptr<ScopedObjectVersionReader> openScopedS3ArtifactReader(
     const PangrovaFsS3Storage* storage, const ArtifactObjectRevision& original);
 

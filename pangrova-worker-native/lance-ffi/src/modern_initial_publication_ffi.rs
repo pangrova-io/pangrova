@@ -43,7 +43,7 @@ struct OriginalObject {
     digest: [u8; 32],
 }
 
-unsafe fn decode_receipt(root: &object_store::path::Path, scope: &[u8],
+unsafe fn decode_receipt(root: &object_store::path::Path, scope: &[u8], provider: Provider,
         bytes: *const u8, len: usize) -> Result<OriginalObject> {
     if bytes.is_null() || len == 0 || len > MAX_WIRE { return Err("Missing bounded original receipt".into()); }
     let wire = unsafe { std::slice::from_raw_parts(bytes, len) };
@@ -62,10 +62,10 @@ unsafe fn decode_receipt(root: &object_store::path::Path, scope: &[u8],
     let path = object_store::path::Path::from_iter(root.parts().chain(relative.parts()));
     let revision = receipt.revision.as_ref().ok_or("Missing original immutable object revision")?;
     let size = revision.size_bytes.ok_or("Missing original immutable byte extent")?;
-    if revision.provider != Provider::Oss as i32 || revision.scope_sha256 != scope
+    if revision.provider != provider as i32 || revision.scope_sha256 != scope
         || revision.object_key != path.as_ref() || size == 0
         || !crate::source_version_ffi::valid_version(&revision.version_id) {
-        return Err("Original ordinary receipt differs from its exact OSS route".into());
+        return Err("Original ordinary receipt differs from its exact managed source route".into());
     }
     Ok(OriginalObject { path, version: revision.version_id.clone(), size,
         digest: exact_digest32(receipt.content_sha256.as_ref())? })
@@ -106,12 +106,8 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_initial_prepare(
         }
         remaining_commit_time(deadline)?;
         let uri = unsafe { CStr::from_ptr(dataset_uri) }.to_str().map_err(|error| error.to_string())?;
+        let provider = crate::modern_ordinary_file_ffi::ordinary_provider(uri)?;
         let url = url::Url::parse(uri).map_err(|error| error.to_string())?;
-        if url.scheme() != "oss" || url.host_str().is_none() || url.port().is_some()
-                || !url.username().is_empty() || url.password().is_some() || url.query().is_some()
-                || url.fragment().is_some() || uri.ends_with('/') {
-            return Err("Expected original OSS Dataset root".into());
-        }
         let root = object_store::path::Path::parse(url.path().trim_start_matches('/'))
             .map_err(|error| error.to_string())?;
         if root.as_ref().is_empty() { return Err("Missing original Dataset root key".into()); }
@@ -165,7 +161,7 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_initial_prepare(
             for receipt in original_data {
                 wire_bytes = wire_bytes.checked_add(receipt.len).ok_or("Ordinary DATA descriptor overflow")?;
                 if wire_bytes > MAX_WIRE { return Err("Original ordinary descriptor exceeds its bound".into()); }
-                let receipt = unsafe { decode_receipt(&root, scope, receipt.bytes, receipt.len) }?;
+                let receipt = unsafe { decode_receipt(&root, scope, provider, receipt.bytes, receipt.len) }?;
                 if !keys.insert(receipt.path.clone()) {
                     return Err("Original ordinary receipt cohort repeats a physical object".into());
                 }
@@ -173,7 +169,7 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_initial_prepare(
             }
             wire_bytes = wire_bytes.checked_add(input.transaction_len).ok_or("Ordinary transaction descriptor overflow")?;
             if wire_bytes > MAX_WIRE { return Err("Original ordinary descriptor exceeds its bound".into()); }
-            let transaction = unsafe { decode_receipt(&root, scope, input.transaction, input.transaction_len) }?;
+            let transaction = unsafe { decode_receipt(&root, scope, provider, input.transaction, input.transaction_len) }?;
             if !keys.insert(transaction.path.clone()) {
                 return Err("Original ordinary receipt cohort repeats a physical object".into());
             }
