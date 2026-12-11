@@ -579,23 +579,44 @@ Terminal query records preserve the query-owned submitting principal and resolve
 tenant for both success and failure. Anonymous rejection is explicitly attributed
 to `anonymous`, without inventing a tenant. The record persistence branch receives
 the same immutable attribution as the security event branch; it must not drop
-identity when the event backend is absent. This does not yet close the resource
-audit integration gap: terminal resource records currently lack actual stage/task
-and Native usage aggregation, and zero placeholders are not measured usage.
+identity when the event backend is absent.
 
-The unused asynchronous JdbcAuditStore (retired) implementation has been removed: no production
-constructor, factory or service registration selected it. Its private queue tests were
-removed with it; the active audit-service and shared-cache tests remain. The historical
-`query_audit_records` migration is preserved byte-for-byte, but this table is not the
-current resource-audit persistence path. The separately implemented
-`org.pangrova.persistence.query.postgresql.event.JdbcQueryEventListener` is registered by the
-Coordinator assembly whenever a metadata database exists, so every terminal query event is
-written to `query_events` with its SQL text and only the counters the Coordinator proves:
-CPU time, delivered rows and processed bytes stay NULL unless measured, and a write query
-reports the rows its connector commit published. The listener has PostgreSQL and end-to-end
-coverage. Its callback logs and swallows SQL failures, so it cannot serve as a durable
-resource-usage audit ledger or replace the query journal, committed lineage facts, or
-publication authority.
+A terminal `QueryAuditRecord` carries only quantities the Coordinator can prove, and
+an absent counter is reported as absent rather than as zero: `stageCount` is the
+Coordinator's own registered stage count, `outputRows` exists only when a connector
+commit proved it, and the `native`-prefixed counters are measured over the Native
+attempt telemetry this Coordinator retained for the query. Telemetry retention is
+bounded in time and capacity, so those three values describe the reports kept rather
+than a whole-query claim. Quantities with no provable source are not modelled at all:
+pipeline-wide row and byte totals cannot be derived by summing per-operator counters,
+because one operator's output feeds the next, and peak memory is not summable across
+operators that coexist in one pipeline.
+
+The audit dispatcher joins the retained attempt telemetry into the frozen record at
+terminal publication, and the same join feeds the terminal query event through
+`QueryStatistics.coordinatorFacts`, so the durable ledger and the event bus always
+observe one provenance rather than two independently assembled views.
+
+`query_audit_records` is the durable audit ledger: `QueryBootstrap` selects
+`JdbcQueryAuditStore` whenever a metadata database exists (otherwise the bounded
+in-memory store, which is log-only and loses entries at its cap and on restart), and
+`LineageResource` reads the same table. V7 originally declared every resource counter
+`NOT NULL DEFAULT 0`, so storage could not represent "never measured"; V339 drops the
+columns with no provable source, drops the zero defaults and adds the `native_*`
+columns. Migration bytes stay immutable, so the change is forward-only and carries no
+data migration.
+
+The same provenance reaches the client: `/v1/query/profile/{queryId}/json` returns a
+`totals` object whose Native counters are `null` when unmeasured, and
+`QueryProfileSnapshot` preserves those nulls instead of coercing them to zero.
+
+`org.pangrova.persistence.query.postgresql.event.JdbcQueryEventListener` is a separate
+history sink, registered by the Coordinator assembly whenever a metadata database
+exists, so every terminal query event is written to `query_events` with its SQL text
+and only the counters the Coordinator proves. The listener has PostgreSQL and
+end-to-end coverage. Its callback logs and swallows SQL failures, so it cannot serve
+as a durable resource-usage audit ledger or replace the query journal, committed
+lineage facts, or publication authority.
 
 Metric getters intentionally expose the same registered live instrument, JVM collectors
 retain live management beans, and no-op instruments are stateless shared singletons.
@@ -870,9 +891,9 @@ Pangrova has two complementary audit subsystems:
 | Aspect | Security Audit ([12 §6](./security.md)) | Resource Audit (§4.5) |
 |--------|---------------------------------------------|----------------------|
 | Scope | Who did what (authentication, authorization, DDL, data access) | How much was consumed (CPU, memory, I/O, shuffle) |
-| Storage | `audit_logs` table | Structured log and bounded process-local cache |
-| Key fields | principal, clientIp, sql, success, accessedObjects | cpuTimeMs, peakMemoryBytes, spilledBytes, inputRows |
-| Owner | Security audit service / Persistence JDBC | Query audit service / Persistence Memory |
+| Storage | `audit_logs` table | `query_audit_records` when a metadata database exists, otherwise structured log and bounded process-local cache |
+| Key fields | principal, clientIp, sql, success, accessedObjects | stageCount, nativeAttemptCount, nativeCpuTimeMs, nativeSpilledBytes, outputRows, wallTimeMs |
+| Owner | Security audit service / Persistence JDBC | Query audit service / Persistence query backends |
 
 The active security events and resource records use distinct contracts. Query identifiers
 allow correlation, but the process-local resource cache is not a durable SQL join source.

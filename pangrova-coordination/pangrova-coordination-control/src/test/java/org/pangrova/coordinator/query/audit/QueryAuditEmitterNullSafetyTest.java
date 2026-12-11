@@ -26,10 +26,10 @@ class QueryAuditEmitterNullSafetyTest {
         assertThatCode(() -> emitter.emitQuerySubmitted("q-1", "SELECT 1", session))
                 .doesNotThrowAnyException();
         assertThatCode(() -> emitter.emitQueryTerminal(QueryState.FINISHED,
-                QueryAuditRecord.wallTimeOnly("q-1", "anonymous", null, null, 100, Instant.now(), true), null))
+                QueryAuditRecord.terminal("q-1", "anonymous", null, null, 0, null, 100, Instant.now(), true), null))
                 .doesNotThrowAnyException();
         assertThatCode(() -> emitter.emitQueryTerminal(QueryState.FAILED,
-                QueryAuditRecord.wallTimeOnly("q-1", "anonymous", null, null, 50, Instant.now(), false), "error"))
+                QueryAuditRecord.terminal("q-1", "anonymous", null, null, 0, null, 50, Instant.now(), false), "error"))
                 .doesNotThrowAnyException();
         assertThatCode(() -> emitter.emitTableAccessed("q-1", "cat", "sch", "tbl", session))
                 .doesNotThrowAnyException();
@@ -42,7 +42,7 @@ class QueryAuditEmitterNullSafetyTest {
         assertThatCode(() -> emitter.emitQuerySubmitted("q-2", "SELECT 2", null))
                 .doesNotThrowAnyException();
         assertThatCode(() -> emitter.emitQueryTerminal(QueryState.FINISHED,
-                QueryAuditRecord.wallTimeOnly("q-2", "anonymous", null, null, 200, Instant.now(), true), null))
+                QueryAuditRecord.terminal("q-2", "anonymous", null, null, 0, null, 200, Instant.now(), true), null))
                 .doesNotThrowAnyException();
     }
 

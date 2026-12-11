@@ -402,7 +402,7 @@ final class QueryBootstrap {
         CoordinatorPreflightChecks.validateJdbcConnection(metadataDataSource);
         var runtimeFactory = new QueryRuntimeFactory(new QueryRuntimeFactory.Dependencies(
                 config, tracingProvider, metricsProvider, moduleBootstrap, metadataDataSource,
-                queryAuditServices.auditService()));
+                queryAuditServices.auditService(), queryAuditServices.operatorStatsRegistry()));
         WorkerRegistry workerRegistry = runtimeFactory.createWorkerRegistry();
         workerManager = new WorkerManager(
                 config.workerSuspectThresholdMs(), config.workerDeadThresholdMs(), workerRegistry,

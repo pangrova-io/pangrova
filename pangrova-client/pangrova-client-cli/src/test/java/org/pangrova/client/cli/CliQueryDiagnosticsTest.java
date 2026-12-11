@@ -71,8 +71,9 @@ class CliQueryDiagnosticsTest {
                     var json = JsonMapperFactory.create().readTree(observed.stdout());
                     assertThat(json).isEqualTo(JsonMapperFactory.create().readTree(
                             JsonMapperFactory.writer().writeValueAsString(expected)));
-                    assertThat(json.path("timing").path("inputRows").longValue()).isEqualTo(LARGE);
-                    assertThat(json.path("memory").path("shuffleReadBytes").longValue()).isEqualTo(Long.MAX_VALUE);
+                    assertThat(json.path("totals").path("wallTimeMs").longValue()).isEqualTo(LARGE);
+                    assertThat(json.path("totals").path("nativeCpuTimeMs").longValue())
+                            .isEqualTo(Long.MAX_VALUE);
                     assertThat(json.has("sql")).isFalse();
                     assertThat(observed.stdout()).doesNotContain(SQL, TOKEN);
                 }
@@ -147,9 +148,8 @@ class CliQueryDiagnosticsTest {
         result.put("attempts", List.of(Map.of("taskId", "attempt-1", "reportSequence", LARGE,
                 "operators", List.of(Map.of("operatorType", "Scan", "inputRows", LARGE)),
                 "nativeObjectReads", Map.of("returnedBytes", LARGE))));
-        result.put("timing", Map.of("totalWallMs", 1000L, "totalCpuMs", 100L, "inputRows", LARGE, "outputRows", 0L));
-        result.put("memory", Map.of("peakMemoryBytes", 100L, "spilledBytes", 0L, "inputBytes", LARGE,
-                "outputBytes", 0L, "shuffleReadBytes", Long.MAX_VALUE, "shuffleWriteBytes", 0L));
+        result.put("totals", Map.of("wallTimeMs", LARGE, "nativeCpuTimeMs", Long.MAX_VALUE,
+                "nativeSpilledBytes", 0L, "outputRows", 0L));
         result.put("telemetryAvailable", true);
         result.put("executionGraph", Map.of("stages", List.of(Map.of("stageId", 1, "plannedParallelism", 2)),
                 "exchanges", List.of(), "transitions", List.of(), "selectedAttempts", List.of(),

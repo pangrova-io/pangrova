@@ -12,9 +12,10 @@ import org.pangrova.common.api.annotation.Experimental;
  * terminal publication are both Coordinator-owned instants.</p>
  *
  * @param wallTimeMillis end-to-end wall time from admission to terminal state
- * @param cpuTimeMillis  aggregate CPU time across stages, or null when the engine did not measure it
- * @param totalRows      rows the query delivered, or null while delivery is not counted here
- * @param totalBytes     bytes the query processed, or null while processing is not counted here
+ * @param cpuTimeMillis  CPU time summed over the Native attempt reports the Coordinator retained, or null
+ *                       when it retained none for this query
+ * @param totalRows      rows a connector commit published, or null when no commit counted them
+ * @param totalBytes     bytes the query processed; no provable query-level source exists, so it is null
  */
 @Experimental
 public record QueryStatistics(
@@ -34,13 +35,16 @@ public record QueryStatistics(
     }
 
     /**
-     * Builds the statistics a Coordinator can prove for a query whose commit published counted rows.
+     * Builds the statistics a Coordinator can prove at terminal publication: its own wall time, the CPU of
+     * the Native attempt reports it retained, and the rows a connector commit published.
      *
      * @param wallTimeMillis end-to-end wall time
-     * @param committedRows rows the connector commit published, or null when the commit cannot count them
-     * @return statistics whose CPU and byte counters are absent
+     * @param nativeCpuTimeMillis CPU time over retained Native attempt reports, or null when none were retained
+     * @param committedRows rows the connector commit published, or null when no commit counted them
+     * @return statistics whose byte counter is absent
      */
-    public static QueryStatistics wallTimeAndCommittedRows(long wallTimeMillis, Long committedRows) {
-        return new QueryStatistics(wallTimeMillis, null, committedRows, null);
+    public static QueryStatistics coordinatorFacts(long wallTimeMillis, Long nativeCpuTimeMillis,
+            Long committedRows) {
+        return new QueryStatistics(wallTimeMillis, nativeCpuTimeMillis, committedRows, null);
     }
 }

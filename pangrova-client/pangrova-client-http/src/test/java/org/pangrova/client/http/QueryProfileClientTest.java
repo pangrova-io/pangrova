@@ -81,8 +81,10 @@ class QueryProfileClientTest {
                     assertThat(observed.source()).isEqualTo(source);
                     assertThat(observed.success()).isTrue();
                     assertThat(observed.telemetryAvailable()).isTrue();
-                    assertThat(observed.timing().inputRows()).isEqualTo(LARGE);
-                    assertThat(observed.memory().shuffleReadBytes()).isEqualTo(Long.MAX_VALUE);
+                    assertThat(observed.totals().wallTimeMs()).isEqualTo(LARGE);
+                    assertThat(observed.totals().nativeCpuTimeMs()).isEqualTo(Long.MAX_VALUE);
+                    assertThat(observed.totals().nativeSpilledBytes()).isEqualTo(LARGE);
+                    assertThat(observed.totals().outputRows()).isEqualTo(20L);
                     assertThat(observed.taskAttempts()).hasSize(1);
                     assertThat(observed.taskAttempts().get(0)).containsEntry("planEpoch", LARGE);
                     assertThat(observed.document().get("attempts")).isSameAs(observed.taskAttempts());
@@ -118,6 +120,12 @@ class QueryProfileClientTest {
         payload.put("executionGraph", null);
         payload.put("telemetryAvailable", false);
         payload.put("success", false);
+        var unmeasured = new LinkedHashMap<String, Object>();
+        unmeasured.put("wallTimeMs", 1001L);
+        unmeasured.put("nativeCpuTimeMs", null);
+        unmeasured.put("nativeSpilledBytes", null);
+        unmeasured.put("outputRows", null);
+        payload.put("totals", unmeasured);
         var server = server(exchange -> sendJson(exchange, 200, payload));
         try (var rest = rest(server)) {
             var observed = rest.queryDiagnostics().profile(ID, QueryProfileSource.DURABLE_HISTORY);
@@ -125,6 +133,11 @@ class QueryProfileClientTest {
             assertThat(observed.success()).isFalse();
             assertThat(observed.taskAttempts()).isEmpty();
             assertThat(observed.document()).containsEntry("executionGraph", null).containsEntry("sql", null);
+            assertThat(observed.totals().wallTimeMs()).isEqualTo(1001L);
+            assertThat(observed.totals().nativeCpuTimeMs()).isNull();
+            assertThat(observed.totals().nativeSpilledBytes()).isNull();
+            assertThat(observed.totals().outputRows()).isNull();
+            assertThat(observed.document().get("totals")).isEqualTo(unmeasured);
         } finally {
             server.stop(0);
         }
@@ -144,7 +157,9 @@ class QueryProfileClientTest {
                 value -> value.put("telemetryAvailable", false),
                 value -> value.put("attempts", List.of(42)),
                 value -> value.remove("executionGraph"),
-                value -> value.put("timing", Map.of("totalWallMs", 1, "totalCpuMs", 1, "inputRows", 1.5, "outputRows", 1)),
+                value -> value.put("totals", Map.of("wallTimeMs", 1, "nativeCpuTimeMs", 1.5,
+                        "nativeSpilledBytes", 1, "outputRows", 1)),
+                value -> value.remove("totals"),
                 value -> value.put("attempts", List.of(Map.of("counter", BigInteger.valueOf(Long.MAX_VALUE).add(BigInteger.ONE)))),
                 value -> value.put("sql", List.of("not text")));
         var malformed = new ArrayList<String>();
@@ -303,9 +318,8 @@ class QueryProfileClientTest {
         payload.put("sql", "SELECT id FROM fixture");
         payload.put("success", true);
         payload.put("attempts", List.of(attempt()));
-        payload.put("timing", Map.of("totalWallMs", 1001, "totalCpuMs", 100, "inputRows", LARGE, "outputRows", 20));
-        payload.put("memory", Map.of("peakMemoryBytes", 1024, "spilledBytes", 0, "inputBytes", 80,
-                "outputBytes", 40, "shuffleReadBytes", Long.MAX_VALUE, "shuffleWriteBytes", 64));
+        payload.put("totals", Map.of("wallTimeMs", LARGE, "nativeCpuTimeMs", Long.MAX_VALUE,
+                "nativeSpilledBytes", LARGE, "outputRows", 20));
         payload.put("telemetryAvailable", true);
         payload.put("executionGraph", Map.of("stages", List.of(Map.of("stageId", 1, "taskType", "SCAN",
                 "plannedParallelism", 1)), "exchanges", List.of(), "transitions", List.of(), "selectedAttempts", List.of(),

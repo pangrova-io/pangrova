@@ -3,6 +3,7 @@ import org.pangrova.query.runtime.QueryManager;
 import org.pangrova.query.runtime.QueryManagerContext;
 
 import org.pangrova.query.lifecycle.QueryStateMachine;
+import org.pangrova.query.profiling.OperatorStatsSource;
 
 import org.pangrova.coordinator.testinfra.QueryManagerTestContexts;
 
@@ -169,6 +170,34 @@ class QueryManagerAuditTest {
         assertThat(captured.get(1).principal()).isEqualTo("anonymous");
         assertThat(captured.get(1).eventType()).isEqualTo(AuditEventType.QUERY_FAILED);
         assertThat(captured.get(1).success()).isFalse();
+    }
+
+    @Test
+    void terminalAuditRecordCarriesTheNativeTelemetryRetainedForTheQuery() throws Exception {
+        var captured = new CopyOnWriteArrayList<AuditEvent>();
+        emitter = new AuditEventEmitter(new CapturingAuditEventWriter(captured));
+        var store = new InMemoryQueryAuditStore();
+        QueryDispatcher orchestrator = buildOrchestrator();
+        var metric = new OperatorStatsSource.Metric("Scan", "n-1", 1, 1, 8, 8, 1_000, 1_000, 64, 12,
+                0, 0, 0, 0, 0);
+        var attempt = new OperatorStatsSource.Attempt(0, 0, 1, 0, "task-1", "worker-1", "FINISHED",
+                1, 40, 25, 0, List.of(metric), null, null);
+        var audit = QueryManagerCollaborators.audit(emitter, new QueryAuditService(store), null,
+                orchestrator, null, false, ignored -> List.of(attempt));
+        var qm = new QueryManager(new QueryManagerContext(orchestrator, TestObservability.TRACING, null, null,
+                QueryManagerCollaborators.admission(null, null), audit,
+                QueryManagerCollaborators.journal(new InMemoryQueryStateJournal(), audit), null,
+                new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory()));
+
+        assertThatThrownBy(() -> qm.submitQuery("q-audit-native", "SELECT 1 + 2",
+                session("q-audit-native"))).isInstanceOf(NoAvailableWorkerException.class);
+        awaitEvents(captured, 2, 5);
+
+        var stored = store.findById("q-audit-native", "fixture-subject").orElseThrow();
+        assertThat(stored.nativeAttemptCount()).isEqualTo(1L);
+        assertThat(stored.nativeCpuTimeMs()).isEqualTo(25L);
+        assertThat(stored.nativeSpilledBytes()).isEqualTo(12L);
+        assertThat(stored.outputRows()).isNull();
     }
 
     private QueryManager buildAuditQueryManager(List<AuditEvent> captured) {

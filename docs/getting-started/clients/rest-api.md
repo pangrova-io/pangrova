@@ -79,7 +79,7 @@ import org.pangrova.client.http.enums.QueryProfileSource;
 try (var client = PangrovaRestClient.builder().coordinatorHost("localhost").build()) {
     var profile = client.queryDiagnostics().profile(
             queryId, QueryProfileSource.DURABLE_HISTORY);
-    System.out.println(profile.timing().totalWallMs());
+    System.out.println(profile.totals().wallTimeMs());
     System.out.println(profile.taskAttempts().size());
 }
 ```

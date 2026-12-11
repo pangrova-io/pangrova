@@ -1,8 +1,11 @@
 package org.pangrova.coordinator.query;
 
 import org.pangrova.governance.api.enums.LineageEventType;
+import org.pangrova.query.api.audit.QueryAuditRecord;
 import org.pangrova.query.lifecycle.QueryStateMachine;
+import org.pangrova.query.profiling.OperatorStatsSource;
 
+import java.util.List;
 import java.util.Optional;
 
 import org.pangrova.query.audit.QueryAuditEmitter;
@@ -30,14 +33,16 @@ final class QueryAuditDispatcher implements org.pangrova.query.lifecycle.QueryAu
     private final boolean lineageEnabled;
     private final LineageEventEmitter lineageEmitter;
     private final boolean journalCommitsLineage;
+    private final OperatorStatsSource operatorStats;
 
     QueryAuditDispatcher(QueryAuditEmitter auditEmitter, LineageEventEmitter lineageEmitter,
-            QueryDispatcher queryDispatcher) {
-        this(auditEmitter, lineageEmitter, queryDispatcher, QueryEventDispatcher.of(), false);
+            QueryDispatcher queryDispatcher, OperatorStatsSource operatorStats) {
+        this(auditEmitter, lineageEmitter, queryDispatcher, QueryEventDispatcher.of(), false, operatorStats);
     }
 
     QueryAuditDispatcher(QueryAuditEmitter auditEmitter, LineageEventEmitter lineageEmitter,
-            QueryDispatcher queryDispatcher, QueryEventDispatcher events, boolean journalCommitsLineage) {
+            QueryDispatcher queryDispatcher, QueryEventDispatcher events, boolean journalCommitsLineage,
+            OperatorStatsSource operatorStats) {
         this.auditEmitter = auditEmitter;
         this.queryDispatcher = queryDispatcher;
         QueryEventDispatcher parent = events == null ? QueryEventDispatcher.of() : events;
@@ -45,6 +50,29 @@ final class QueryAuditDispatcher implements org.pangrova.query.lifecycle.QueryAu
         this.lineageEmitter = lineageEmitter;
         this.journalCommitsLineage = journalCommitsLineage && lineageEnabled && lineageEmitter.isDurable();
         this.events = parent;
+        this.operatorStats = operatorStats;
+    }
+
+    /**
+     * The one terminal audit record both the durable ledger and the event bus observe: the Coordinator's own
+     * frozen facts joined with the Native attempt reports this process still retains.
+     */
+    private QueryAuditRecord freezeAudit(String queryId, QueryStateMachine state) {
+        var frozen = state.freezeTerminalAudit(queryId);
+        List<OperatorStatsSource.Attempt> attempts = operatorStats == null
+                ? List.of() : operatorStats.attemptStats(queryId);
+        if (attempts.isEmpty()) {
+            return frozen;
+        }
+        long cpuTimeMs = 0;
+        long spilledBytes = 0;
+        for (var attempt : attempts) {
+            cpuTimeMs = Math.addExact(cpuTimeMs, attempt.cpuTimeMs());
+            for (var operator : attempt.operators()) {
+                spilledBytes = Math.addExact(spilledBytes, operator.spillBytes());
+            }
+        }
+        return frozen.withNativeTelemetry(attempts.size(), cpuTimeMs, spilledBytes);
     }
 
     @Override
@@ -73,26 +101,29 @@ final class QueryAuditDispatcher implements org.pangrova.query.lifecycle.QueryAu
 
     @Override
     public void emitAuditCompleted(String queryId, QueryStateMachine state) {
-        emitTerminal(queryId, state, QueryState.FINISHED, Optional.empty());
+        var audit = freezeAudit(queryId, state);
+        emitTerminal(queryId, state, QueryState.FINISHED, Optional.empty(), audit);
         if (auditEmitter != null) {
-            auditEmitter.emitQueryTerminal(QueryState.FINISHED, state.freezeTerminalAudit(queryId), null);
+            auditEmitter.emitQueryTerminal(QueryState.FINISHED, audit, null);
         }
     }
 
     @Override
     public void emitAuditFailed(String queryId, QueryStateMachine state, QueryFailure error) {
         String message = error == null ? "unknown" : error.message();
-        emitTerminal(queryId, state, QueryState.FAILED, Optional.of(message));
+        var audit = freezeAudit(queryId, state);
+        emitTerminal(queryId, state, QueryState.FAILED, Optional.of(message), audit);
         if (auditEmitter != null) {
-            auditEmitter.emitQueryTerminal(QueryState.FAILED, state.freezeTerminalAudit(queryId), message);
+            auditEmitter.emitQueryTerminal(QueryState.FAILED, audit, message);
         }
     }
 
     @Override
     public void emitAuditCancelled(String queryId, QueryStateMachine state) {
-        emitTerminal(queryId, state, QueryState.CANCELLED, Optional.empty());
+        var audit = freezeAudit(queryId, state);
+        emitTerminal(queryId, state, QueryState.CANCELLED, Optional.empty(), audit);
         if (auditEmitter != null) {
-            auditEmitter.emitQueryTerminal(QueryState.CANCELLED, state.freezeTerminalAudit(queryId), null);
+            auditEmitter.emitQueryTerminal(QueryState.CANCELLED, audit, null);
         }
     }
 
@@ -140,7 +171,7 @@ final class QueryAuditDispatcher implements org.pangrova.query.lifecycle.QueryAu
     }
 
     private void emitTerminal(String queryId, QueryStateMachine state, QueryState finalState,
-            Optional<String> error) {
+            Optional<String> error, org.pangrova.query.api.audit.QueryAuditRecord audit) {
         QueryLineageFact fact = terminalFact(queryId, state, state.getState());
         QueryLineageMetadata lineage = terminalLineage(queryId, state);
         // Cleanup already published both facts for unjournaled work. The durable journal publishes owned facts.
@@ -152,14 +183,14 @@ final class QueryAuditDispatcher implements org.pangrova.query.lifecycle.QueryAu
             }
         }
         queryDispatcher.releaseLineage(queryId);
-        // The commit is the only place a row count is proven, so a write query reports its published rows and
-        // every other query reports absence rather than a zero the engine never measured.
-        var committed = state.committedWrite();
+        // One frozen record is the single provenance for both the ledger and the event bus: a commit-proven row
+        // count and Native-measured CPU appear only when they exist, and an unmeasured quantity stays absent.
         events.fireQueryCompleted(new QueryCompletedEvent(queryId, state.getSql(), state.getAuditPrincipal(),
                 finalState,
                 state.getCreatedAt().toEpochMilli(), fact == null ? System.currentTimeMillis() : fact.timestampMs(),
-                QueryStatistics.wallTimeAndCommittedRows(state.getDurationMs(),
-                        committed == null ? null : committed.rowsWritten()), error, lineage));
+                QueryStatistics.coordinatorFacts(state.getDurationMs(), audit.nativeCpuTimeMs(),
+                        audit.outputRows()),
+                error, lineage));
     }
 
     public static QueryAuditEmitter createAuditEmitter(AuditEventEmitter emitter,

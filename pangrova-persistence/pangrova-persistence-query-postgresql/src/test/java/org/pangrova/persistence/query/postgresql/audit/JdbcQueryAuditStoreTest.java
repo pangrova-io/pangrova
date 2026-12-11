@@ -25,10 +25,8 @@ import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 class JdbcQueryAuditStoreTest extends ContainerTestBase {
 
     private static QueryAuditRecord record(String queryId, Instant completedAt) {
-        return new QueryAuditRecord(
-                queryId, "user-1", "SELECT 1", "tenant-1", 2, 5,
-                10L, 20L, 30L, 40L, 50L, 60L, 70L, 80L, 90L, 100L,
-                completedAt, true);
+        return new QueryAuditRecord(queryId, "user-1", "SELECT 1", "tenant-1", 2, 5L, 10L, 20L,
+                30L, 40L, completedAt, true);
     }
 
     @Test
@@ -48,19 +46,31 @@ class JdbcQueryAuditStoreTest extends ContainerTestBase {
         assertThat(actual.sql()).isEqualTo("SELECT 1");
         assertThat(actual.tenantId()).isEqualTo("tenant-1");
         assertThat(actual.stageCount()).isEqualTo(2);
-        assertThat(actual.taskCount()).isEqualTo(5);
-        assertThat(actual.cpuTimeMs()).isEqualTo(10L);
-        assertThat(actual.wallTimeMs()).isEqualTo(20L);
-        assertThat(actual.peakMemoryBytes()).isEqualTo(30L);
-        assertThat(actual.spilledBytes()).isEqualTo(40L);
-        assertThat(actual.inputRows()).isEqualTo(50L);
-        assertThat(actual.outputRows()).isEqualTo(60L);
-        assertThat(actual.inputBytes()).isEqualTo(70L);
-        assertThat(actual.outputBytes()).isEqualTo(80L);
-        assertThat(actual.shuffleReadBytes()).isEqualTo(90L);
-        assertThat(actual.shuffleWriteBytes()).isEqualTo(100L);
+        assertThat(actual.nativeAttemptCount()).isEqualTo(5L);
+        assertThat(actual.nativeCpuTimeMs()).isEqualTo(10L);
+        assertThat(actual.nativeSpilledBytes()).isEqualTo(20L);
+        assertThat(actual.outputRows()).isEqualTo(30L);
+        assertThat(actual.wallTimeMs()).isEqualTo(40L);
         assertThat(actual.completedAt()).isEqualTo(completedAt);
         assertThat(actual.success()).isTrue();
+    }
+
+    @Test
+    void unmeasuredCountersRoundTripAsSqlNullNotZero() throws Exception {
+        DataSource source = MigratedPostgres.create();
+        var store = new JdbcQueryAuditStore(source);
+        var unmeasured = new QueryAuditRecord("q-unmeasured", "user-1", "SELECT 1", "tenant-1",
+                0, null, null, null, null, 17L, Instant.now().truncatedTo(ChronoUnit.MILLIS), true);
+
+        store.save(unmeasured);
+
+        var loaded = store.findById("q-unmeasured", "user-1").orElseThrow();
+        assertThat(loaded.nativeAttemptCount()).isNull();
+        assertThat(loaded.nativeCpuTimeMs()).isNull();
+        assertThat(loaded.nativeSpilledBytes()).isNull();
+        assertThat(loaded.outputRows()).isNull();
+        assertThat(loaded.wallTimeMs()).isEqualTo(17L);
+        assertThat(loaded).isEqualTo(unmeasured);
     }
 
     @Test
@@ -92,26 +102,25 @@ class JdbcQueryAuditStoreTest extends ContainerTestBase {
         byte[] payload = new byte[128 * 1024];
         new Random(71).nextBytes(payload);
         String sql = "SELECT 1 /* " + Base64.getEncoder().encodeToString(payload) + " */";
-        var record = QueryAuditRecord.wallTimeOnly("q-retry-large", "user-1", sql, "tenant-1", 1, now, true);
+        var record = QueryAuditRecord.terminal("q-retry-large", "user-1", sql, "tenant-1", 0, null, 1, now, true);
         store.save(record);
         long initialToast = toastBytes(source);
         assertThat(initialToast).isGreaterThan(0);
         for (int replay = 1; replay <= 8; replay++) {
             var next = new QueryAuditRecord(record.queryId(), record.userId(), sql, record.tenantId(),
-                    replay, replay + 1, replay + 2L, replay + 3L, replay + 4L, replay + 5L,
-                    replay + 6L, replay + 7L, replay + 8L, replay + 9L, replay + 10L, replay + 11L,
-                    now.plusSeconds(replay), replay % 2 == 0);
+                    replay, (long) replay + 1, (long) replay + 2, (long) replay + 3,
+                    (long) replay + 4, (long) replay + 5, now.plusSeconds(replay), replay % 2 == 0);
             store.save(next);
             assertThat(reader.findById(record.queryId(), record.userId())).contains(next);
         }
         assertThat(toastBytes(source)).isEqualTo(initialToast);
 
-        var changed = QueryAuditRecord.wallTimeOnly(record.queryId(), record.userId(),
-                sql + " SELECT 'é'", record.tenantId(), 20, now.plusSeconds(9), false);
+        var changed = QueryAuditRecord.terminal(record.queryId(), record.userId(),
+                sql + " SELECT 'é'", record.tenantId(), 0, null, 20, now.plusSeconds(9), false);
         store.save(changed);
         assertThat(reader.findById(changed.queryId(), changed.userId())).contains(changed);
-        var unknown = QueryAuditRecord.wallTimeOnly(record.queryId(), record.userId(), null,
-                record.tenantId(), 21, now.plusSeconds(10), true);
+        var unknown = QueryAuditRecord.terminal(record.queryId(), record.userId(), null,
+                record.tenantId(), 0, null, 21, now.plusSeconds(10), true);
         store.save(unknown);
         assertThat(reader.findById(unknown.queryId(), unknown.userId())).contains(unknown);
         store.save(changed);

@@ -365,7 +365,11 @@ public class QueryStateMachine {
         }
         if (terminalAudit == null) {
             Instant completedAt = Instant.now();
-            terminalAudit = QueryAuditRecord.wallTimeOnly(queryId, auditPrincipal, sql, tenantId,
+            var committed = committedWrite();
+            // The stage registry is the Coordinator's own count, and a connector commit is the only place
+            // an output row count is proven; every other quantity waits for retained Native attempt telemetry.
+            terminalAudit = QueryAuditRecord.terminal(queryId, auditPrincipal, sql, tenantId,
+                    stageStates.size(), committed == null ? null : committed.rowsWritten(),
                     java.time.Duration.between(createdAt, completedAt).toMillis(), completedAt,
                     status.state() == QueryState.FINISHED);
         }

@@ -69,26 +69,21 @@ class InMemoryQueryAuditStoreTest {
     void saveLogsResourceMetrics() {
         var store = new InMemoryQueryAuditStore();
         var record = new QueryAuditRecord(
-                "q-300", "user-1", "SELECT *", "t-1",
-                3, 6,
-                500L, 1000L, 4096L, 128L,
-                10000L, 5000L, 8192L, 2048L,
-                0L, 0L,
-                Instant.now(), true);
+                "q-300", "user-1", "SELECT *", "t-1", 3, 6L, 500L, 128L, 5000L,
+                1000L, Instant.now(), true);
 
         store.save(record);
 
         String msg = appender.list.get(0).getFormattedMessage();
-        assertThat(msg).contains("cpu=500ms");
+        assertThat(msg).contains("native_cpu=500ms");
         assertThat(msg).contains("wall=1000ms");
-        assertThat(msg).contains("peak_memory=4096");
-        assertThat(msg).contains("spilled=128");
-        assertThat(msg).contains("input_rows=10000");
+        assertThat(msg).contains("native_spilled=128");
+        assertThat(msg).contains("native_attempts=6");
         assertThat(msg).contains("output_rows=5000");
     }
 
     @Test
-    void saveLogsStageAndTaskCount() {
+    void saveLogsStageAndRetainedNativeAttemptCount() {
         var store = new InMemoryQueryAuditStore();
         var record = buildRecord("q-400", "user-2", "SELECT 1", "t-2", true);
 
@@ -96,7 +91,7 @@ class InMemoryQueryAuditStoreTest {
 
         String msg = appender.list.get(0).getFormattedMessage();
         assertThat(msg).contains("stages=2");
-        assertThat(msg).contains("tasks=4");
+        assertThat(msg).contains("native_attempts=4");
     }
 
     @Test
@@ -148,12 +143,7 @@ class InMemoryQueryAuditStoreTest {
     private static QueryAuditRecord buildRecord(String queryId, String userId,
                                                   String sql, String tenantId,
                                                   boolean success) {
-        return new QueryAuditRecord(
-                queryId, userId, sql, tenantId,
-                2, 4,
-                100L, 200L, 1024L, 0L,
-                500L, 100L, 2048L, 512L,
-                0L, 0L,
-                Instant.now(), success);
+        return new QueryAuditRecord(queryId, userId, sql, tenantId, 2, 4L, 100L, 0L, 100L,
+                200L, Instant.now(), success);
     }
 }

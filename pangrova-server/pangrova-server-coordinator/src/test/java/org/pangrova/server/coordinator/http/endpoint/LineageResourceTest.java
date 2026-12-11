@@ -207,8 +207,8 @@ class LineageResourceTest {
         private final java.util.Map<String, QueryAuditRecord> records = new java.util.HashMap<>();
 
         void record(String queryId, String principal, String tenantId) {
-            records.put(principal + '\0' + queryId, QueryAuditRecord.wallTimeOnly(
-                    queryId, principal, "SELECT 1", tenantId, 0, Instant.EPOCH, true));
+            records.put(principal + '\0' + queryId, QueryAuditRecord.terminal(queryId, principal,
+                    "SELECT 1", tenantId, 0, null, 0, Instant.EPOCH, true));
         }
 
         @Override

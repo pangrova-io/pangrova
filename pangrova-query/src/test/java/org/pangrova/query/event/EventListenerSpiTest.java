@@ -76,7 +76,7 @@ class EventListenerSpiTest {
 
     @Test
     void committedRowsAreCarriedWithoutClaimingCpuOrBytes() {
-        QueryStatistics stats = QueryStatistics.wallTimeAndCommittedRows(90L, 12L);
+        QueryStatistics stats = QueryStatistics.coordinatorFacts(90L, 8L, 12L);
 
         assertThat(stats.totalRows()).isEqualTo(12L);
         assertThat(stats.cpuTimeMillis()).isNull();

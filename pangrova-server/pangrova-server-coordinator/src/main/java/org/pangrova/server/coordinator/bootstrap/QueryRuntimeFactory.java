@@ -19,6 +19,7 @@ import org.pangrova.persistence.coordination.postgresql.admission.JdbcClusterCon
 import org.pangrova.scheduler.admission.TenantQuotaAdmissionController;
 import org.pangrova.persistence.coordination.postgresql.membership.JdbcWorkerRegistry;
 import org.pangrova.query.audit.QueryAuditService;
+import org.pangrova.query.profiling.OperatorStatsSource;
 import org.pangrova.security.audit.AuditEventEmitter;
 import org.pangrova.server.coordinator.enums.AuditWriterConfig;
 import org.pangrova.server.coordinator.assembly.security.audit.AuditWriterFactory;
@@ -133,7 +134,8 @@ final class QueryRuntimeFactory {
             var audit = org.pangrova.coordinator.query.QueryManagerCollaborators.audit(
                     auditEmitter, dependencies.queryAuditService(),
                     dependencies.moduleBootstrap().getLineageEmitter(),
-                    queryDispatcher, queryEvents, stateJournal.commitsLineageFacts());
+                    queryDispatcher, queryEvents, stateJournal.commitsLineageFacts(),
+                    dependencies.operatorStats());
             QueryManagerContext context = new QueryManagerContext(
                     queryDispatcher, dependencies.tracingProvider(), dependencies.metricsProvider(),
                     org.pangrova.coordinator.query.QueryManagerCollaborators.tenant(
@@ -179,7 +181,8 @@ final class QueryRuntimeFactory {
             MetricsProvider metricsProvider,
             ModuleIntegrationBootstrap moduleBootstrap,
             DataSource metadataDataSource,
-            QueryAuditService queryAuditService) {
+            QueryAuditService queryAuditService,
+            OperatorStatsSource operatorStats) {
     }
 
     record QueryManagerResult(

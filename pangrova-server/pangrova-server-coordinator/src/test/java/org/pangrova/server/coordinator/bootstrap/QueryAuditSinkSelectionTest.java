@@ -46,9 +46,11 @@ class QueryAuditSinkSelectionTest extends ContainerTestBase {
     }
 
     private static String emitAndVerifyLog(DataSource source) {
+        var auditServices = new QueryAuditServices(new InMemoryQueryAuditStore());
         var wiring = new QueryRuntimeFactory(new QueryRuntimeFactory.Dependencies(
                 CoordinatorBootstrapConfig.withDefaults("audit-test", 0), new NoOpTracingProvider(),
-                null, new ModuleIntegrationBootstrap(), source, new QueryAuditServices(new InMemoryQueryAuditStore()).auditService()));
+                null, new ModuleIntegrationBootstrap(), source, auditServices.auditService(),
+                auditServices.operatorStatsRegistry()));
         var emitter = wiring.createAuditEmitter();
         String id = UUID.randomUUID().toString();
         var logger = (Logger) LoggerFactory.getLogger("pangrova.audit");

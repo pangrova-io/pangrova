@@ -57,7 +57,7 @@ class QueryAuditServicesTest {
     }
 
     private static QueryAuditRecord record(String queryId) {
-        return new QueryAuditRecord(queryId, "user", "SELECT 1", "tenant", 1, 1,
-                1, 1, 1, 0, 1, 1, 1, 1, 0, 0, Instant.parse("2026-01-01T00:00:00Z"), true);
+        return new QueryAuditRecord(queryId, "user", "SELECT 1", "tenant", 1, 1L, 1L, 0L, 1L,
+                1L, Instant.parse("2026-01-01T00:00:00Z"), true);
     }
 }

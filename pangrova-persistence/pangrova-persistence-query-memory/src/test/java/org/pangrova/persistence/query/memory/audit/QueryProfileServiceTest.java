@@ -17,8 +17,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * Tests QueryProfileService: wires InMemoryQueryAuditStore.findById into profile lookup
- * and verifies structured JSON output with measured attempts, timing, and memory.
+ * Tests QueryProfileService: wires InMemoryQueryAuditStore.findById into profile lookup and
+ * verifies that the profile exposes only counters the Coordinator can prove.
  */
 class QueryProfileServiceTest {
 
@@ -34,7 +34,7 @@ class QueryProfileServiceTest {
         var profile = service.getVisibleProfile("q", "alice", owner, false).orElseThrow();
         assertThat(profile.sql()).isEqualTo("SELECT 1");
         assertThat(profile.success()).isFalse();
-        assertThat(profile.timing().totalWallMs()).isEqualTo(record.wallTimeMs());
+        assertThat(profile.totals().wallTimeMs()).isEqualTo(record.wallTimeMs());
         assertThat(service.getVisibleProfile("q", "bob", owner, false)).isEmpty();
         assertThat(service.getVisibleProfile("q", "alice", owner, true)).isEmpty();
 
@@ -47,14 +47,12 @@ class QueryProfileServiceTest {
     @Test
     void profileCopiesInputCollectionsAndExposesOnlyImmutableLists() {
         var operators = new ArrayList<OperatorStatsSource.Metric>();
-        var metric = new OperatorStatsSource.Metric("Scan", "node", 1, 1, 4, 4, 500, 700, 4, 0, 0, 0, 0, 0, 0);
+        var metric = metric("Scan", "node", 0, 0);
         operators.add(metric);
-        var attempt = new OperatorStatsSource.Attempt(0, 1, 1, 0, "task", "worker",
-                "FINISHED", 5, 1, 1, 0, operators, null, null);
+        var attempt = attempt("task", 1, operators);
         var attempts = new ArrayList<>(List.of(attempt));
-        var profile = new QueryProfileService.QueryProfile("q", "SELECT 1", true,
-                attempts, new QueryProfileService.TimingBreakdown(1, 1, 1, 1),
-                new QueryProfileService.MemoryUsage(1, 0, 1, 1, 0, 0), true, null);
+        var profile = new QueryProfileService.QueryProfile("q", "SELECT 1", true, attempts,
+                new QueryProfileService.ProfileTotals(1, 1L, 1L, 1L), true, null);
         operators.clear();
         attempts.clear();
 
@@ -80,14 +78,7 @@ class QueryProfileServiceTest {
         var auditService = new QueryAuditService(store);
         var service = new QueryProfileService(auditService);
 
-        var record = new QueryAuditRecord(
-                "q-profile-1", "user-1", "SELECT * FROM orders", "tenant-1",
-                2, 4,
-                500L, 1000L, 4096L, 128L,
-                10000L, 5000L, 8192L, 2048L,
-                1024L, 512L,
-                Instant.now(), true);
-        auditService.persist(record);
+        auditService.persist(record("q-profile-1", "SELECT * FROM orders", 2, 5_000L, null, null, null, null));
 
         Optional<QueryProfileService.QueryProfile> result = service.getProfile("q-profile-1", "user-1");
 
@@ -99,26 +90,21 @@ class QueryProfileServiceTest {
     }
 
     @Test
-    void reportsTheAbsenceOfRetainedAttemptTelemetry() {
+    void unretainedTelemetryLeavesNativeCountersUnmeasuredRatherThanZero() {
         var store = new InMemoryQueryAuditStore();
         var auditService = new QueryAuditService(store);
         var service = new QueryProfileService(auditService);
 
-        var record = new QueryAuditRecord(
-                "q-tree-1", "user-1", "SELECT 1", "t-1",
-                2, 4,
-                200L, 400L, 2048L, 0L,
-                1000L, 500L, 4096L, 1024L,
-                0L, 0L,
-                Instant.now(), true);
-        auditService.persist(record);
+        auditService.persist(record("q-tree-1", "SELECT 1", 2, 400L, null, null, null, null));
 
         var profile = service.getProfile("q-tree-1", "user-1").orElseThrow();
 
         assertThat(profile.telemetryAvailable()).isFalse();
         assertThat(profile.attempts()).isEmpty();
-        assertThat(profile.timing().totalWallMs()).isEqualTo(400L);
-        assertThat(profile.timing().totalCpuMs()).isEqualTo(200L);
+        assertThat(profile.totals().wallTimeMs()).isEqualTo(400L);
+        assertThat(profile.totals().nativeCpuTimeMs()).isNull();
+        assertThat(profile.totals().nativeSpilledBytes()).isNull();
+        assertThat(profile.totals().outputRows()).isNull();
     }
 
     @Test
@@ -133,14 +119,7 @@ class QueryProfileServiceTest {
                 new OperatorStatsSource.ObjectReads(160, 128, 2, 1, 1, 4, 1, 144), null);
         var service = new QueryProfileService(auditService, queryId -> List.of(attempt));
 
-        var record = new QueryAuditRecord(
-                "q-telemetry-1", "user-1", "SELECT 1", "t-1",
-                1, 1,
-                100L, 300L, 4096L, 0L,
-                100L, 50L, 200L, 100L,
-                0L, 0L,
-                Instant.now(), true);
-        auditService.persist(record);
+        auditService.persist(record("q-telemetry-1", "SELECT 1", 1, 300L, 1L, 2L, 1L, 1L));
 
         var profile = service.getProfile("q-telemetry-1", "user-1").orElseThrow();
         assertThat(profile.telemetryAvailable()).isTrue();
@@ -150,52 +129,58 @@ class QueryProfileServiceTest {
     }
 
     @Test
-    void profileContainsTimingBreakdown() {
+    void nativeTotalsTravelWithTheRecordAndPairWithRetainedAttemptDetail() {
         var store = new InMemoryQueryAuditStore();
         var auditService = new QueryAuditService(store);
-        var service = new QueryProfileService(auditService);
+        var first = attempt("task-a", 100, List.of(metric("Scan", "n-1", 40, 7),
+                metric("Filter", "n-2", 0, 5)));
+        var second = attempt("task-b", 250, List.of(metric("Agg", "n-3", 60, 0)));
+        var service = new QueryProfileService(auditService, queryId -> List.of(first, second));
+        var frozen = record("q-native-1", "SELECT 1", 3, 900L, null, null, null, 42L);
 
-        var record = new QueryAuditRecord(
-                "q-timing-1", "user-1", "SELECT 1", "t-1",
-                1, 2,
-                300L, 500L, 1024L, 0L,
-                2000L, 1000L, 4096L, 2048L,
-                0L, 0L,
-                Instant.now(), true);
-        auditService.persist(record);
+        auditService.persist(frozen.withNativeTelemetry(2, 350, 12));
 
-        var profile = service.getProfile("q-timing-1", "user-1").orElseThrow();
-        var timing = profile.timing();
+        var profile = service.getProfile("q-native-1", "user-1").orElseThrow();
 
-        assertThat(timing.totalWallMs()).isEqualTo(500L);
-        assertThat(timing.totalCpuMs()).isEqualTo(300L);
-        assertThat(timing.inputRows()).isEqualTo(2000L);
-        assertThat(timing.outputRows()).isEqualTo(1000L);
+        assertThat(profile.totals().nativeCpuTimeMs()).isEqualTo(350L);
+        assertThat(profile.totals().nativeSpilledBytes()).isEqualTo(12L);
+        assertThat(profile.totals().outputRows()).isEqualTo(42L);
+        assertThat(profile.totals().wallTimeMs()).isEqualTo(900L);
+        assertThat(profile.attempts()).containsExactly(first, second);
     }
 
     @Test
-    void profileContainsMemoryUsage() {
-        var store = new InMemoryQueryAuditStore();
-        var auditService = new QueryAuditService(store);
-        var service = new QueryProfileService(auditService);
+    void nativeTelemetryKeepsTheCoordinatorProvenIdentityAndFacts() {
+        var frozen = record("q-native-2", "SELECT 1", 1, 100L, null, null, null, 11L);
 
-        var record = new QueryAuditRecord(
-                "q-mem-1", "user-1", "SELECT 1", "t-1",
-                1, 1,
-                100L, 200L, 8192L, 256L,
-                5000L, 2500L, 16384L, 8192L,
-                4096L, 2048L,
-                Instant.now(), true);
-        auditService.persist(record);
+        var enriched = frozen.withNativeTelemetry(3, 7, 9);
 
-        var profile = service.getProfile("q-mem-1", "user-1").orElseThrow();
-        var memory = profile.memory();
+        assertThat(enriched.nativeAttemptCount()).isEqualTo(3L);
+        assertThat(enriched.nativeCpuTimeMs()).isEqualTo(7L);
+        assertThat(enriched.nativeSpilledBytes()).isEqualTo(9L);
+        assertThat(enriched.queryId()).isEqualTo(frozen.queryId());
+        assertThat(enriched.stageCount()).isEqualTo(frozen.stageCount());
+        assertThat(enriched.outputRows()).isEqualTo(11L);
+        assertThat(enriched.wallTimeMs()).isEqualTo(frozen.wallTimeMs());
+    }
 
-        assertThat(memory.peakMemoryBytes()).isEqualTo(8192L);
-        assertThat(memory.spilledBytes()).isEqualTo(256L);
-        assertThat(memory.inputBytes()).isEqualTo(16384L);
-        assertThat(memory.outputBytes()).isEqualTo(8192L);
-        assertThat(memory.shuffleReadBytes()).isEqualTo(4096L);
-        assertThat(memory.shuffleWriteBytes()).isEqualTo(2048L);
+    // -- Helpers --
+
+    private static QueryAuditRecord record(String queryId, String sql, int stages, long wallMs,
+            Long nativeAttempts, Long nativeCpuMs, Long nativeSpillBytes, Long outputRows) {
+        return new QueryAuditRecord(queryId, "user-1", sql, "tenant-1", stages, nativeAttempts,
+                nativeCpuMs, nativeSpillBytes, outputRows, wallMs, Instant.now(), true);
+    }
+
+    private static OperatorStatsSource.Attempt attempt(String taskId, long cpuMs,
+            List<OperatorStatsSource.Metric> operators) {
+        return new OperatorStatsSource.Attempt(0, 1, 1, 0, taskId, "worker", "FINISHED",
+                5, 1, cpuMs, 0, operators, null, null);
+    }
+
+    private static OperatorStatsSource.Metric metric(String type, String nodeId, long cpuNanos,
+            long spillBytes) {
+        return new OperatorStatsSource.Metric(type, nodeId, 1, 1, 4, 4, cpuNanos, 700, 4, spillBytes,
+                0, 0, 0, 0, 0);
     }
 }
