@@ -42,8 +42,8 @@ class SelectedLanceTaskFactory final {
   std::unique_ptr<LanceSelectedPartitionReader> open(const SelectedLanceReadUnit& unit,
       const std::shared_ptr<resource::TaskObjectReadBudget>& originalBudget) const {
     if (originalBudget != budget_ || !unit.storage || !unit.retainedFactory ||
-        !unit.partition.has_accepted_snapshot() || !unit.partition.has_exact_read_receipts() ||
-        unit.partition.accepted_snapshot().tenant_id() != tenant_ || unit.storage->tenant_id() != tenant_) {
+        !unit.hasOriginalReceipts() ||
+        unit.accepted().tenant_id() != tenant_ || unit.storage->tenant_id() != tenant_) {
       throw std::invalid_argument("Selected Lance source differs from its original task read unit");
     }
     std::shared_ptr<Slot> charge;
@@ -55,8 +55,10 @@ class SelectedLanceTaskFactory final {
       charge = std::make_shared<Slot>(slots_);
       task = task_;
     }
-    return std::make_unique<LanceSelectedPartitionReader>(std::move(task), unit.partition, *unit.storage,
-        tenant_, unit.retainedFactory, std::move(charge));
+    return std::visit([&](const auto& selection) {
+      return std::make_unique<LanceSelectedPartitionReader>(std::move(task), selection, *unit.storage,
+          tenant_, unit.retainedFactory, std::move(charge));
+    }, unit.selection);
   }
 
   // Called only after the real Velox Task/driver deletion barrier. The outer

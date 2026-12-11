@@ -994,6 +994,11 @@ void PangrovaVeloxDataSource::openLanceReader(
     physicalNames.push_back(sourceName);
     physicalTypes.push_back(sourceType);
   }
+  const bool scalarSelection = selectedTask && split.selected_lance && split.selected_lance->isScalar();
+  if (scalarSelection && (physicalNames.empty() || retrieval_candidates_ ||
+      output_type_->containsChild(kPhysicalRowPositionColumnName))) {
+    throw std::invalid_argument("Original scalar read cannot synthesize a physical-position projection");
+  }
   if (!split.physical_lance_file &&
       (output_type_->containsChild(kPhysicalRowPositionColumnName) || retrieval_candidates_ ||
           (selectedTask && physicalNames.empty()))) {
@@ -1009,16 +1014,14 @@ void PangrovaVeloxDataSource::openLanceReader(
       // Consume only the original process-local occurrence and exact frozen
       // projection. Never delegate it to the ordinary file/path reader.
       const auto& unit = *split.selected_lance;
-      const auto& accepted = unit.partition.accepted_snapshot();
+      const auto& accepted = unit.accepted();
       protocol::v2::FileSplitDetail original;
       if (!unit.storage || split.start_offset != 0 || split.length != 0 || split.table_name.empty() ||
           accepted.dataset_uri() != filePath || accepted.version() != version ||
-          split.data_object_id != accepted.table_id() + ":" + std::to_string(version) + ":" +
-              std::to_string(unit.partition.partition_id()) ||
+          split.data_object_id != unit.dataObjectId() ||
           unit.storage->SerializeAsString() != split.storage_binding ||
-          !original.ParseFromString(split.lance_read_unit) || !original.has_scan_partition() ||
-          original.scan_partition().SerializeAsString() != unit.partition.SerializeAsString()) {
-        throw std::invalid_argument("Selected partition differs from the original frozen scan occurrence");
+          !original.ParseFromString(split.lance_read_unit) || !unit.matches(original)) {
+        throw std::invalid_argument("Selected Lance read differs from the original frozen scan occurrence");
       }
       lance_reader_ = std::make_unique<pangrova::lance::LanceBatchReader>(
           pool_, physicalType, selectedTask->open(unit, read_budget_));

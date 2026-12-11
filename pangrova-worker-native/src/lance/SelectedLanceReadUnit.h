@@ -4,36 +4,107 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <variant>
 
+#include "engine/resource/FileContentIdentity.h"
+#include "engine/resource/s3/S3ScopedVersionReader.h"
 #include "lance/LanceSelectedReadOwners.h"
 #include "lance/LanceStorageContext.h"
-#include "engine/resource/s3/S3ScopedVersionReader.h"
 
 namespace pangrova::lance {
 
-// Process-local qualified original read only. TaskRequestParser deliberately
-// cannot construct this value from a network FileDetail. The existing
-// separately qualified source/materialization admission still owns creation.
+// Process-local qualified original read only. A wire FileSplitDetail cannot
+// create its owner. Original partition and private scalar selections share
+// the same admitted task lease; neither variant grants a source capability.
 struct SelectedLanceReadUnit final {
-  const protocol::v2::ScanPartitionDetail partition;
+  using Partition = protocol::v2::ScanPartitionDetail;
+  using Scalar = protocol::v2::LanceScalarIndexReadSelection;
+  using Selection = std::variant<Partition, Scalar>;
+
+  const Selection selection;
   const std::shared_ptr<const protocol::v2::ObjectStoreExecutionBinding> storage;
   const LanceSelectedReadOwners::Factory retainedFactory;
+
+  bool isScalar() const noexcept { return std::holds_alternative<Scalar>(selection); }
+  bool hasOriginalReceipts() const {
+    return std::visit([](const auto& value) {
+      return value.has_accepted_snapshot() && value.has_exact_read_receipts();
+    }, selection);
+  }
+  const protocol::v2::AcceptedSourceSnapshotRef& accepted() const {
+    return std::visit([](const auto& value) -> const protocol::v2::AcceptedSourceSnapshotRef& {
+      return value.accepted_snapshot();
+    }, selection);
+  }
+  const protocol::v2::LancePartitionReadReceipts& receipts() const {
+    return std::visit([](const auto& value) -> const protocol::v2::LancePartitionReadReceipts& {
+      return value.exact_read_receipts();
+    }, selection);
+  }
+
+  // True scalar identities are whole-snapshot typed selections, never
+  // invented partition numbers. This map-free canonical protobuf uses the
+  // same original wire bytes as NativeScalarIndexReadCodec.dataObjectId.
+  std::string dataObjectId() const {
+    const auto prefix = accepted().table_id() + ":" + std::to_string(accepted().version()) + ":";
+    if (const auto* partition = std::get_if<Partition>(&selection)) {
+      return prefix + std::to_string(partition->partition_id());
+    }
+    const auto& scalar = std::get<Scalar>(selection);
+    resource::FileContentDigest digest;
+    digest.append(scalar.SerializeAsString());
+    const auto bytes = digest.finish().sha256;
+    constexpr char digits[] = "0123456789abcdef";
+    std::string hex;
+    hex.reserve(bytes.size() * 2);
+    for (unsigned char value : bytes) {
+      hex.push_back(digits[value >> 4]);
+      hex.push_back(digits[value & 0x0f]);
+    }
+    return prefix + "scalar:" + hex;
+  }
+
+  bool matches(const protocol::v2::FileSplitDetail& original) const {
+    if (const auto* partition = std::get_if<Partition>(&selection)) {
+      return original.has_scan_partition() &&
+          original.scan_partition().SerializeAsString() == partition->SerializeAsString();
+    }
+    return original.has_lance_scalar_index() &&
+        original.lance_scalar_index().SerializeAsString() == std::get<Scalar>(selection).SerializeAsString();
+  }
 
   // From the already resolved immutable Worker-local original storage
   // authority; no lookup, credentials refresh, or alternate source route.
   static std::shared_ptr<const SelectedLanceReadUnit> fromOriginalS3(
-      protocol::v2::ScanPartitionDetail partition,
-      std::shared_ptr<const protocol::v2::ObjectStoreExecutionBinding> storage,
+      Partition partition, std::shared_ptr<const protocol::v2::ObjectStoreExecutionBinding> storage,
       std::shared_ptr<const LanceStorageContext> authority) {
-    if (!storage || !authority || !storage->has_s3() || !partition.has_accepted_snapshot()) {
+    return fromRetainedS3(std::move(partition), std::move(storage), std::move(authority));
+  }
+
+  // Only future independently qualified ordinary scalar admission may call
+  // this owner factory. It is not obtainable through the generic parser.
+  static std::shared_ptr<const SelectedLanceReadUnit> fromOriginalS3Scalar(
+      Scalar scalar, std::shared_ptr<const protocol::v2::ObjectStoreExecutionBinding> storage,
+      std::shared_ptr<const LanceStorageContext> authority) {
+    return fromRetainedS3(std::move(scalar), std::move(storage), std::move(authority));
+  }
+
+ private:
+  static std::shared_ptr<const SelectedLanceReadUnit> fromRetainedS3(
+      Selection selection, std::shared_ptr<const protocol::v2::ObjectStoreExecutionBinding> storage,
+      std::shared_ptr<const LanceStorageContext> authority) {
+    if (!storage || !authority || !storage->has_s3() || !std::visit([](const auto& value) {
+          return value.has_accepted_snapshot() && value.has_exact_read_receipts();
+        }, selection)) {
       throw std::invalid_argument("Selected source requires its original resolved Worker-local S3 authority");
     }
-    auto factory = [storage, authority, accepted = partition.accepted_snapshot()](const auto& original) {
+    auto accepted = std::visit([](const auto& value) { return value.accepted_snapshot(); }, selection);
+    auto factory = [storage, authority, accepted = std::move(accepted)](const auto& original) {
       return resource::openScopedS3RetainedReader(authority->get(), accepted, original,
           *storage, storage->tenant_id());
     };
     return std::make_shared<const SelectedLanceReadUnit>(
-        SelectedLanceReadUnit{std::move(partition), std::move(storage), std::move(factory)});
+        SelectedLanceReadUnit{std::move(selection), std::move(storage), std::move(factory)});
   }
 };
 

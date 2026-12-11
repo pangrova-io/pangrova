@@ -38,6 +38,44 @@ using namespace std::chrono_literals;
 // Genuine SDK-written bytes from the current local PostgreSQL-managed test
 // publication, with an explicit in-memory test transport. This is not a new
 // S3 catalog acceptance or a production capability assertion.
+TEST(SelectedLanceOriginalWireTest, DistinguishesOriginalPartitionAndScalarOccurrence) {
+  ScanPartitionDetail partition;
+  auto* accepted = partition.mutable_accepted_snapshot();
+  accepted->set_table_id("original-table");
+  accepted->set_version(7);
+  partition.set_partition_id(2);
+  partition.mutable_exact_read_receipts()->add_physical_projection("key");
+  auto unit = SelectedLanceReadUnit{partition, nullptr, {}};
+  FileSplitDetail original;
+  *original.mutable_scan_partition() = partition;
+  EXPECT_TRUE(unit.hasOriginalReceipts());
+  EXPECT_FALSE(unit.isScalar());
+  EXPECT_EQ(unit.dataObjectId(), "original-table:7:2");
+  EXPECT_TRUE(unit.matches(original));
+
+  LanceScalarIndexReadSelection scalar;
+  *scalar.mutable_accepted_snapshot() = *accepted;
+  scalar.set_field_id(9);
+  scalar.set_field_name("key");
+  scalar.set_equals_i64(-42);
+  scalar.set_physical_rows(514);
+  scalar.set_segment_uuid(std::string(16, 's'));
+  scalar.mutable_exact_read_receipts()->add_physical_projection("key");
+  auto scalarUnit = SelectedLanceReadUnit{scalar, nullptr, {}};
+  *original.mutable_lance_scalar_index() = scalar;
+  EXPECT_TRUE(scalarUnit.isScalar());
+  EXPECT_TRUE(scalarUnit.hasOriginalReceipts());
+  EXPECT_TRUE(scalarUnit.matches(original));
+  EXPECT_EQ(scalarUnit.accepted().SerializeAsString(), accepted->SerializeAsString());
+  EXPECT_EQ(scalarUnit.receipts().physical_projection(0), "key");
+  const auto id = scalarUnit.dataObjectId();
+  EXPECT_EQ(id.size(), std::string("original-table:7:scalar:").size() + 64);
+  EXPECT_EQ(id.find("original-table:7:scalar:"), 0);
+  EXPECT_NE(id, unit.dataObjectId());
+  scalar.set_equals_i64(0);
+  EXPECT_NE((SelectedLanceReadUnit{scalar, nullptr, {}}).dataObjectId(), id);
+}
+
 struct FixtureMember {
   LanceReadObjectReceipt receipt;
   std::shared_ptr<const std::string> bytes;
