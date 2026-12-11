@@ -229,6 +229,26 @@ public final class PaimonAuthoritativeCatalogFactory {
         return new Catalog(deployment);
     }
 
+    /** The original TaskRequest carries its immutable parent, never a name-based current selection. */
+    OriginalSdkWriteAdmission.PaimonAppend reopenWorkerAdmission(org.pangrova.protocol.v2.TaskRequest request) {
+        var binding = request.getExecutionOptions().getWrite().getOutputBinding().getConnector().getCatalog();
+        var deployment = new SourceCatalogDeployment(binding.getCatalogName(), binding.getCatalogIncarnationId(),
+                binding.getCatalogRevision());
+        var descriptor = current(deployment);
+        requireStorageDescriptor(descriptor);
+        var tenant = request.getSecurity().getTenantId();
+        if (descriptor.deploymentUse() != CatalogDeploymentUse.SERVING
+                || !"pangrova".equals(descriptor.properties().get("metastore"))
+                || tenant.isBlank() || (!descriptor.allowedTenants().isEmpty()
+                        && !descriptor.allowedTenants().contains(tenant))
+                || !CatalogExecutionBindingFactory.from(descriptor).equals(binding)) {
+            throw new IllegalArgumentException("Original Paimon task catalog differs from its serving deployment");
+        }
+        var declaration = new SourceCatalogDeclaration(deployment, descriptor.provider(), descriptor.properties(),
+                descriptor.allowedTenants(), descriptor.storageContract());
+        return format.reopenWorkerAdmission(request, declaration);
+    }
+
     /** Worker control borrows the exact serving catalog authority; no publication port is exported. */
     org.pangrova.protocol.catalog.PaimonCompactionAuthority.WorkerAccess stageAccess(
             SourceCatalogDeployment deployment) {

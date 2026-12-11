@@ -2,6 +2,7 @@ package org.pangrova.protocol.catalog;
 
 import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;
+import org.pangrova.common.cdc.CdcEventIdentity;
 import org.pangrova.common.cdc.CdcSourceIncarnation;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
@@ -39,7 +40,7 @@ class RealtimeEventStageReceiptsTest {
     static final String ROOT = "s3://bucket/db/events";
     static final String SCOPE = Sha256Digests.sha256Hex("original-scope");
     static final CdcSourceIncarnation SOURCE = new CdcSourceIncarnation("fixture", "source-incarnation");
-    static final UUID SHARD = UUID.fromString("00112233-4455-8677-8899-aabbccddeeff");
+    static final UUID SHARD = CdcEventIdentity.shardId(SOURCE, "orders", 0);
 
     @Test
     void completeDecodedEnvelopeCountsMatchTwoOriginalIntervalsAndOrderedPhysicalFragments() {

@@ -1,6 +1,8 @@
 package org.pangrova.protocol.catalog;
 
 import com.google.protobuf.ByteString;
+import org.pangrova.common.cdc.CdcEventIdentity;
+import org.pangrova.common.cdc.CdcSourceIncarnation;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.execution.api.ownership.PhysicalWriteIssuance;
@@ -79,7 +81,8 @@ public final class RealtimeEventStageReceipts {
             return;
         }
         var hex = HexFormat.of();
-        if (receipt.getRows() <= 0 || receipt.getShardId().size() != 16 || receipt.getContentSha256().size() != 32
+        if (receipt.getRows() <= 0 || !canonicalShard(receipt).equals(receipt.getShardId())
+                || receipt.getContentSha256().size() != 32
                 || receipt.getFirstOffset() < 0 || receipt.getLastOffsetExclusive() <= receipt.getFirstOffset()
                 || !receipt.getRelativePath().equals(RealtimeEventTaskContract.fragmentPath(allocation,
                         hex.formatHex(receipt.getCanonicalRequestSha256().toByteArray()),
@@ -90,6 +93,14 @@ public final class RealtimeEventStageReceipts {
                         && range.getEndOffset() >= receipt.getLastOffsetExclusive())) {
             throw new IllegalArgumentException("Event receipt differs from its exact original source interval");
         }
+    }
+
+    /** Independently derives the same logical shard at the immutable receipt boundary. */
+    private static ByteString canonicalShard(RealtimeEventStageReceipt receipt) {
+        var source = new CdcSourceIncarnation(receipt.getSourceProvider(), receipt.getSourceIncarnation());
+        var shard = CdcEventIdentity.shardId(source, receipt.getTopic(), receipt.getPartition());
+        return ByteString.copyFrom(ByteBuffer.allocate(16).putLong(shard.getMostSignificantBits())
+                .putLong(shard.getLeastSignificantBits()).array());
     }
 
     /** Attaches only the already observed immutable original provider version. */
@@ -119,7 +130,7 @@ public final class RealtimeEventStageReceipts {
         private Fragment(RealtimeEventStageReceipt wire) {
             if (wire.getEmpty() || wire.hasOriginalRevision() || !wire.getUnknownFields().asMap().isEmpty()
                     || wire.getContentSha256().size() != 32 || wire.getCanonicalRequestSha256().size() != 32
-                    || wire.getShardId().size() != 16) {
+                    || !canonicalShard(wire).equals(wire.getShardId())) {
                 throw new IllegalArgumentException("Event slot requires its original compact stage template");
             }
             this.wire = wire;
@@ -215,7 +226,8 @@ public final class RealtimeEventStageReceipts {
                 var report = org.pangrova.protocol.v2.TaskReport.parseFrom(compactReceipt);
                 if (!seal.getAttempt().equals(wire.getAttempt())
                         || !seal.getCanonicalRequestChecksum().getDigest().equals(wire.getCanonicalRequestSha256())
-                        || !Sha256Digests.sha256Hex(wire.getAttempt().toByteArray()).equals(attemptSha256)
+                        || !Sha256Digests.equalSha256(
+                                Sha256Digests.sha256Hex(wire.getAttempt().toByteArray()), attemptSha256)
                         || report.getState() != org.pangrova.protocol.v2.TaskState.TASK_STATE_FINISHED
                         || report.getReportOrigin()
                             != org.pangrova.protocol.v2.TaskReportOrigin.TASK_REPORT_ORIGIN_WORKER_EXECUTED

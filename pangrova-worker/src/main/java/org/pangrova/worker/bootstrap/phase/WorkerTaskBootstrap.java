@@ -71,6 +71,9 @@ public final class WorkerTaskBootstrap {
         injectShuffleHmacKey(refs);
         RemoteTaskStatusReporter reporter = createStatusReporter(config, observability);
         refs.retainStatusReporter(reporter);
+        if (refs.catalogResourceResolver() instanceof org.pangrova.worker.catalog.WorkerCatalogRuntime catalogs) {
+            catalogs.installOriginalPaimonRead(reporter.paimonOriginalReadAccess());
+        }
         if (config.transportSecurityConfig().fileCustodyTlsPort() != 0) {
             if (ordinaryFileOwner == null) throw new IllegalStateException("No Native original-file catalog owner");
             ordinaryFileOwner.setOrdinaryFileReporter(reporter);

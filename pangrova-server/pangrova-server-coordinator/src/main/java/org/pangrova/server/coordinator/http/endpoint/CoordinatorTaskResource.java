@@ -52,10 +52,17 @@ public final class CoordinatorTaskResource {
      * to its registered execution identity. Shared tokens or request-supplied identities are insufficient.
      */
     public record FileCustody(Function<X509Certificate, Optional<WorkerExecutionIdentity>> verifiedPeers,
-            OrdinaryFileCustodyExchange exchange) {
+            OrdinaryFileCustodyExchange exchange,
+            Optional<org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange> paimonReads) {
+        public FileCustody(Function<X509Certificate, Optional<WorkerExecutionIdentity>> verifiedPeers,
+                OrdinaryFileCustodyExchange exchange) {
+            this(verifiedPeers, exchange, Optional.empty());
+        }
+
         public FileCustody {
             Objects.requireNonNull(verifiedPeers);
             Objects.requireNonNull(exchange);
+            Objects.requireNonNull(paimonReads);
         }
 
         /** Require both a trusted deployment certificate binding and the same live registered process. */
@@ -63,7 +70,37 @@ public final class CoordinatorTaskResource {
                 org.pangrova.coordination.api.membership.WorkerRegistrationIdentity> enrollment,
                 org.pangrova.persistence.coordination.api.membership.WorkerRegistry registry,
                 java.time.Duration maxHeartbeatAge, OrdinaryFileCustodyExchange exchange) {
-            return new FileCustody(new RegisteredWorkerCertificates(enrollment, registry, maxHeartbeatAge), exchange);
+            return registered(enrollment, registry, maxHeartbeatAge, exchange, Optional.empty());
+        }
+
+        public static FileCustody registered(java.util.Map<String,
+                org.pangrova.coordination.api.membership.WorkerRegistrationIdentity> enrollment,
+                org.pangrova.persistence.coordination.api.membership.WorkerRegistry registry,
+                java.time.Duration maxHeartbeatAge, OrdinaryFileCustodyExchange exchange,
+                Optional<org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange> paimonReads) {
+            return new FileCustody(new RegisteredWorkerCertificates(enrollment, registry, maxHeartbeatAge),
+                    exchange, paimonReads);
+        }
+
+        /** No request field is used to choose the Worker registration or source authority. */
+        public org.pangrova.protocol.http.PaimonOriginalReadReply readPaimon(X509Certificate peer, InputStream body)
+                throws IOException {
+            if (!(verifiedPeers instanceof RegisteredWorkerCertificates registered)) {
+                throw new jakarta.ws.rs.ForbiddenException();
+            }
+            var identity = registered.registration(Objects.requireNonNull(peer))
+                    .orElseThrow(jakarta.ws.rs.ForbiddenException::new);
+            var reads = paimonReads.orElseThrow(() -> new IllegalStateException("No original Paimon read role"));
+            int maximum = org.pangrova.protocol.rest.task.PaimonOriginalReadWire.MAX_REQUEST_BYTES;
+            var payload = body.readNBytes(maximum + 1);
+            if (payload.length > maximum) {
+                throw new jakarta.ws.rs.WebApplicationException(Response.Status.REQUEST_ENTITY_TOO_LARGE);
+            }
+            var request = org.pangrova.protocol.http.PaimonOriginalReadRequest.parseFrom(payload);
+            if (!java.security.MessageDigest.isEqual(payload, request.toByteArray())) {
+                throw new IllegalArgumentException("Original Paimon read requires canonical request bytes");
+            }
+            return reads.apply(identity, request);
         }
 
         /** The caller supplies the actual leaf from its authenticated TLS connection. */
@@ -168,6 +205,29 @@ public final class CoordinatorTaskResource {
         }
         try {
             var reply = deployment.receive(chain[0], body);
+            return Response.ok(reply.toByteArray(), TaskStatusWire.MEDIA_TYPE).build();
+        } catch (InvalidProtocolBufferException | IllegalArgumentException malformed) {
+            return Response.status(Response.Status.BAD_REQUEST).build();
+        } catch (IllegalStateException unavailable) {
+            return Response.status(Response.Status.CONFLICT).build();
+        }
+    }
+
+    /** Independent format role, same private mTLS endpoint and admitted original task ownership. */
+    @POST
+    @Path("/paimon-original-read")
+    public Response originalPaimonRead(InputStream body, @Context ContainerRequestContext context,
+            @Context HttpServletRequest transport) throws IOException {
+        AuthenticationFilter.requireInternalServiceIdentity(context);
+        if (custody.isEmpty() || custody.orElseThrow().paimonReads().isEmpty()) {
+            return Response.status(Response.Status.SERVICE_UNAVAILABLE).build();
+        }
+        if (!transport.isSecure() || !(transport.getAttribute("jakarta.servlet.request.X509Certificate")
+                instanceof X509Certificate[] chain) || chain.length == 0) {
+            return Response.status(Response.Status.FORBIDDEN).build();
+        }
+        try {
+            var reply = custody.orElseThrow().readPaimon(chain[0], body);
             return Response.ok(reply.toByteArray(), TaskStatusWire.MEDIA_TYPE).build();
         } catch (InvalidProtocolBufferException | IllegalArgumentException malformed) {
             return Response.status(Response.Status.BAD_REQUEST).build();

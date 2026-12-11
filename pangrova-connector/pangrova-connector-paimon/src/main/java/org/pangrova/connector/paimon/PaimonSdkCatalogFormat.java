@@ -298,12 +298,18 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
                 && PaimonWriteLifecycle.boundHandle(output).authoritativeAppend().isPresent();
     }
 
+    @Override public OriginalSdkWriteAdmission.PaimonAppend reopenWorkerAdmission(
+            org.pangrova.protocol.v2.TaskRequest request, SourceCatalogDeclaration declaration) {
+        var handle = PaimonWriteLifecycle.boundHandle(request.getExecutionOptions().getWrite().getOutputBinding());
+        return allocateWorker(request, declaration, handle.authoritativeAppend().orElseThrow());
+    }
+
     @Override public WorkerAppendResources workerAppendResources(org.pangrova.protocol.v2.TaskRequest request,
             SourceCatalogDeclaration declaration, Map<String, String> resolvedCatalog,
             ConnectorSession session,
             PaimonTaskReadAccess authority, Path drafts, long spoolLimit) {
         var handle = PaimonWriteLifecycle.boundHandle(request.getExecutionOptions().getWrite().getOutputBinding());
-        var admission = allocateWorker(request, declaration, handle.authoritativeAppend().orElseThrow());
+        var admission = reopenWorkerAdmission(request, declaration);
         admission.requireOriginal(authority);
         var location = PaimonObjectStoreCatalog.retainedRoute(resolvedCatalog, admission.selection().root().scope()
                 .tableRoot());

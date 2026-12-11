@@ -417,6 +417,17 @@ public class RemoteTaskStatusReporter implements TaskStatusReporter, AutoCloseab
         });
     }
 
+    /** Separate read-only Paimon port on the established registered private task transport. */
+    public java.util.Optional<org.pangrova.protocol.catalog.PaimonTaskReadAccess> paimonOriginalReadAccess() {
+        var file = fileTransport;
+        if (progressClosed || file == null || internalAuthSecret == null || internalAuthSecret.isBlank()) {
+            return java.util.Optional.empty();
+        }
+        return java.util.Optional.of(new PaimonOriginalReadClient(file.client().httpClient(),
+                () -> !progressClosed && fileTransport == file,
+                (path, body) -> postRequest(file.origin() + path, body)));
+    }
+
     /** Independent event proof uses the same enrolled real Worker certificate, not the scalar authority. */
     public java.util.Optional<org.pangrova.worker.dataset.NativeRealtimeEventControl.OriginalProof>
             realtimeEventProof() {

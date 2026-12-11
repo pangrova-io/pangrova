@@ -32,6 +32,13 @@ final class OrdinaryFileCustodyTestTransport implements AutoCloseable {
 
     OrdinaryFileCustodyTestTransport(TestTlsAuthority ca, WorkerRegistry registry,
             WorkerRegistrationIdentity assignment, OrdinaryFileCustodyExchange exchange) throws Exception {
+        this(ca, registry, assignment, exchange, java.util.Optional.empty());
+    }
+
+    OrdinaryFileCustodyTestTransport(TestTlsAuthority ca, WorkerRegistry registry,
+            WorkerRegistrationIdentity assignment, OrdinaryFileCustodyExchange exchange,
+            java.util.Optional<org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange> paimonReads)
+            throws Exception {
         var coordinator = ca.issue("custody-coordinator", "localhost", false);
         var client = ca.issue("custody-worker", "localhost", false);
         clientIdentity = client;
@@ -44,7 +51,7 @@ final class OrdinaryFileCustodyTestTransport implements AutoCloseable {
         }
         var receiver = CoordinatorTaskResource.FileCustody.registered(
                 Map.of(Sha256Digests.sha256Hex(expected.getEncoded()), assignment), registry,
-                Duration.ofMinutes(5), exchange);
+                Duration.ofMinutes(5), exchange, paimonReads);
         server = HttpsServer.create(new InetSocketAddress("localhost", 0), 8);
         server.setHttpsConfigurator(new HttpsConfigurator(coordinatorTls) {
             @Override public void configure(HttpsParameters parameters) {
@@ -75,6 +82,10 @@ final class OrdinaryFileCustodyTestTransport implements AutoCloseable {
         server.createContext("/v1/task/scalar-index/proof", message -> publication(message,
                 (peer, body) -> org.pangrova.protocol.v2.RuntimeCommand.parseFrom(
                         receiver.proveScalarIndex(peer, body))));
+        if (paimonReads.isPresent()) {
+            server.createContext("/v1/task/paimon-original-read", message ->
+                    publication(message, receiver::readPaimon));
+        }
         origin = "https://localhost:" + server.getAddress().getPort();
         worker = new RemoteTaskStatusReporter(origin, new NoOpTracingProvider(), new NoOpMetricsProvider(),
                 "fixture-task-service", workerTls);

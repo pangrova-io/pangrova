@@ -1,6 +1,7 @@
 package org.pangrova.connector.api.data;
 
 import org.pangrova.common.api.annotation.Experimental;
+import org.pangrova.common.cdc.CdcEventIdentity;
 import org.pangrova.common.cdc.CdcSourceIncarnation;
 import org.pangrova.common.crypto.Sha256Digests;
 
@@ -42,6 +43,9 @@ public interface RealtimeCdcEventStage extends AutoCloseable {
             if (topic == null || topic.isBlank() || partition < 0 || firstOffset < 0
                     || lastOffsetExclusive <= firstOffset || rows <= 0 || ipc == null || ipc.length == 0) {
                 throw new IllegalArgumentException("Realtime staging requires a complete source event fragment");
+            }
+            if (!shardId.equals(CdcEventIdentity.shardId(source, topic, partition))) {
+                throw new IllegalArgumentException("Realtime fragment differs from its observed source partition");
             }
             this.topic = topic;
             this.partition = partition;

@@ -42,7 +42,8 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
 
     private final WorkerCatalogRegistry catalogs;
     private final ConnectorPluginInventory plugins;
-    private final Optional<PaimonIssuedTaskRuntime> issuedPaimon;
+    private volatile Optional<PaimonIssuedTaskRuntime> issuedPaimon;
+    private final Optional<ConfiguredPaimonRole> configuredPaimon;
     private final boolean trainingArtifactQualification;
     private final boolean ordinaryFileTransport;
     private volatile RealtimeStageFactory realtimeStageFactory;
@@ -54,7 +55,9 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
             CatalogDeploymentClient deployments,
             ConnectorPluginInventory plugins,
             SecretResolver secrets, Optional<PaimonIssuedTaskRuntime> issuedPaimon,
-            boolean trainingArtifactQualification, boolean ordinaryFileTransport) {
+            boolean trainingArtifactQualification, boolean ordinaryFileTransport,
+            Optional<ConfiguredPaimonRole> configuredPaimon) {
+        this.configuredPaimon = java.util.Objects.requireNonNull(configuredPaimon);
         this.plugins = plugins;
         this.issuedPaimon = issuedPaimon;
         this.trainingArtifactQualification = trainingArtifactQualification;
@@ -79,6 +82,39 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
             ClassLoader classLoader, Optional<Path> pluginDirectory, boolean ordinaryFileTransport) {
         return open(coordinatorUrl, internalAuthSecret, classLoader, pluginDirectory,
                 plugins -> Optional.empty(), false, ordinaryFileTransport);
+    }
+
+    /** Explicit independent plugin role; no role is inferred from ordinary file transport. */
+    @Internal
+    public record OriginalPaimonRole(Path drafts, long spoolLimit) {
+        public OriginalPaimonRole {
+            if (drafts == null || !drafts.isAbsolute() || spoolLimit <= 0) {
+                throw new IllegalArgumentException("Expected owned original Paimon draft bounds");
+            }
+        }
+    }
+
+    private record ConfiguredPaimonRole(ClassLoader host, OriginalPaimonRole role) {}
+
+    /** Only this explicit independent deployment expects the existing registered mTLS task read owner. */
+    @Internal
+    public static WorkerCatalogRuntime discoverQualifiedPaimon(String coordinatorUrl, String internalAuthSecret,
+            ClassLoader classLoader, Path pluginDirectory, OriginalPaimonRole role) {
+        return open(coordinatorUrl, internalAuthSecret, classLoader, Optional.of(pluginDirectory),
+                plugins -> Optional.empty(), false, true, Optional.of(new ConfiguredPaimonRole(classLoader, role)));
+    }
+
+    /** The established reporter lends its task-scoped read port before any native task can bind. */
+    @Internal
+    public synchronized void installOriginalPaimonRead(Optional<PaimonTaskReadAccess> authority) {
+        if (configuredPaimon.isEmpty()) return;
+        if (issuedPaimon.isPresent() || !taskBindings.isEmpty()) {
+            throw new IllegalStateException("Original Paimon role must be installed before task admission");
+        }
+        var configured = configuredPaimon.orElseThrow();
+        var access = authority.orElseThrow(() -> new IllegalStateException("No registered original Paimon transport"));
+        issuedPaimon = Optional.of(PaimonIssuedTaskRuntime.qualifyScoped(plugins, configured.host(), access,
+                configured.role().drafts(), configured.role().spoolLimit()));
     }
 
     /** Explicitly trusted in-process qualification only; ordinary Worker bootstrap never installs this authority. */
@@ -116,6 +152,15 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
             ClassLoader classLoader, Optional<Path> pluginDirectory,
             Function<ConnectorPluginInventory, Optional<PaimonIssuedTaskRuntime>> issuedPaimon,
             boolean trainingArtifactQualification, boolean ordinaryFileTransport) {
+        return open(coordinatorUrl, internalAuthSecret, classLoader, pluginDirectory, issuedPaimon,
+                trainingArtifactQualification, ordinaryFileTransport, Optional.empty());
+    }
+
+    private static WorkerCatalogRuntime open(String coordinatorUrl, String internalAuthSecret,
+            ClassLoader classLoader, Optional<Path> pluginDirectory,
+            Function<ConnectorPluginInventory, Optional<PaimonIssuedTaskRuntime>> issuedPaimon,
+            boolean trainingArtifactQualification, boolean ordinaryFileTransport,
+            Optional<ConfiguredPaimonRole> configuredPaimon) {
         var client = new CatalogDeploymentClient(coordinatorUrl, internalAuthSecret);
         var secrets = SecretResolverRegistry.discover(classLoader);
         var plugins = ConnectorPluginInventory.open(classLoader, ConnectorRole.WORKER, pluginDirectory);
@@ -123,7 +168,7 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
         try {
             issued = issuedPaimon.apply(plugins);
             return new WorkerCatalogRuntime(client, plugins, secrets, issued, trainingArtifactQualification,
-                    ordinaryFileTransport);
+                    ordinaryFileTransport, configuredPaimon);
         } catch (RuntimeException | Error failure) {
             var admitted = issued;
             org.pangrova.common.lifecycle.ResourceCloser.closeAll(failure,
@@ -163,6 +208,9 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
     @Override
     public void bindTask(String taskId, TaskRequest request) {
         requireTaskIdentity(taskId, request);
+        if (configuredPaimon.isPresent() && issuedPaimon.isEmpty()) {
+            throw new IllegalStateException("Original Paimon role is not initialized for task admission");
+        }
         boolean cdc = request.getTaskKind() == TaskKind.TASK_KIND_CDC_INGEST;
         WriteOutputBinding output = cdc
                 ? request.getCdcIngest().getWrite()
@@ -201,6 +249,9 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
             SerializedConnectorOutputHandle serialized = WorkerWriteOutputs.outputHandle(output);
             var codec = runtime.connector().getOutputHandleCodec();
             ConnectorOutputTableHandle outputHandle = decodeHandle(codec, serialized);
+            if (outputHandle.requiresOriginalSdkPublication()) {
+                throw new IllegalStateException("Original SDK publication requires its installed Worker role");
+            }
             if (!codec
                     .writeColumnNames(outputHandle)
                     .equals(requireWriteColumns(serialized))) {

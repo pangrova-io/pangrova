@@ -1,5 +1,6 @@
 package org.pangrova.worker.bootstrap;
 
+import org.pangrova.worker.catalog.WorkerCatalogRuntime;
 import org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig;
 import org.pangrova.worker.bootstrap.ownership.WorkerComponentRefs;
 
@@ -48,15 +49,34 @@ public final class WorkerBootstrap {
 
     /** Installs the production Worker-local connector plugin runtime. */
     public void installProductionCatalogRuntime() {
+        installProductionCatalogRuntime(java.util.Optional.empty());
+    }
+
+    /** Explicit independent Paimon role for the same registered private task channel. */
+    public void installQualifiedPaimonCatalogRuntime(
+            WorkerCatalogRuntime.OriginalPaimonRole role) {
+        installProductionCatalogRuntime(java.util.Optional.of(role));
+    }
+
+    private void installProductionCatalogRuntime(java.util.Optional<
+            WorkerCatalogRuntime.OriginalPaimonRole> role) {
         lifecycle.beginConfiguration();
         try {
             requireUninstalledCatalog();
-            refs.setCatalogResourceResolver(
-                    org.pangrova.worker.catalog.WorkerCatalogRuntime.discover(
-                            config.coordinatorUrl(),
-                            config.internalAuthSecret(),
-                            Thread.currentThread().getContextClassLoader(), config.pluginDirectory(),
-                            config.transportSecurityConfig().fileCustodyTlsPort() != 0));
+            var loader = Thread.currentThread().getContextClassLoader();
+            boolean tls = config.transportSecurityConfig().fileCustodyTlsPort() != 0;
+            if (role.isPresent()) {
+                if (!tls || config.pluginDirectory().isEmpty()) {
+                    throw new IllegalStateException(
+                            "Original Paimon role requires registered mTLS and private plugins");
+                }
+                refs.setCatalogResourceResolver(WorkerCatalogRuntime.discoverQualifiedPaimon(
+                        config.coordinatorUrl(), config.internalAuthSecret(), loader,
+                        config.pluginDirectory().orElseThrow(), role.orElseThrow()));
+            } else {
+                refs.setCatalogResourceResolver(WorkerCatalogRuntime.discover(
+                        config.coordinatorUrl(), config.internalAuthSecret(), loader, config.pluginDirectory(), tls));
+            }
         } finally {
             lifecycle.configured();
         }

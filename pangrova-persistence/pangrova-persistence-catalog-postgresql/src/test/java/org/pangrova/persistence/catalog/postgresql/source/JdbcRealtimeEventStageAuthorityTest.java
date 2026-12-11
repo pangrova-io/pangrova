@@ -4,6 +4,7 @@ import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
+import org.pangrova.common.cdc.CdcEventIdentity;
 import org.pangrova.common.cdc.CdcSourceIncarnation;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
@@ -93,7 +94,7 @@ class JdbcRealtimeEventStageAuthorityTest {
             var source = new CdcSourceIncarnation("fixture", "actual-source-incarnation");
             var payloads = List.of("original staged batch one".getBytes(java.nio.charset.StandardCharsets.UTF_8),
                     "original staged batch two".getBytes(java.nio.charset.StandardCharsets.UTF_8));
-            var shard = UUID.fromString("00112233-4455-8677-8899-aabbccddeeff");
+            var shard = CdcEventIdentity.shardId(source, "orders", 0);
             var revisions = new java.util.ArrayList<ExactObjectRevision>();
             var fragments = new java.util.ArrayList<byte[]>();
             for (int ordinal = 0; ordinal < payloads.size(); ordinal++) {

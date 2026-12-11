@@ -210,3 +210,39 @@ message FilePutPermission {
   string object_key = 2;
 }
 message FileStartedWithoutReceipt {}
+
+// A separate format-owned read-only operation on the existing registered task channel.
+// The request identifies the original task and canonical seal, never a catalog, URI or read grant.
+message PaimonOriginalReadRequest {
+  string task_id = 1;
+  bytes original_seal_sha256 = 2;
+  oneof operation {
+    PaimonOriginalReadMarker active = 3;
+    PaimonOriginalReadMarker parent = 4;
+    PaimonOriginalReadPage members = 5;
+  }
+}
+message PaimonOriginalReadMarker {}
+message PaimonOriginalReadPage {
+  uint64 start = 1;
+  uint32 limit = 2;
+}
+message PaimonOriginalReadMember {
+  string namespace_id = 1;
+  string uri = 2;
+  string immutable_version = 3;
+  uint64 byte_length = 4;
+  bytes content_sha256 = 5;
+}
+message PaimonOriginalReadMembers {
+  repeated PaimonOriginalReadMember members = 1;
+}
+message PaimonOriginalReadReply {
+  bytes request_sha256 = 1;
+  oneof result {
+    bool active = 2;
+    // Existing bounded PaimonAcceptedRequest domain encoding, not a new provider/token.
+    bytes parent = 3;
+    PaimonOriginalReadMembers members = 4;
+  }
+}

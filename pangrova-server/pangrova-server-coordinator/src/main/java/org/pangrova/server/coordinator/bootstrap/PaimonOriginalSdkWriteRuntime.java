@@ -26,12 +26,15 @@ final class PaimonOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
     private final PaimonOriginalSdkWriteDeployment deployment;
     private final PaimonAuthoritativeCatalogFactory catalogs;
     private final JdbcExecutionAnchorStore owners;
+    private final org.pangrova.protocol.catalog.PaimonTaskReadAccess reads;
 
     PaimonOriginalSdkWriteRuntime(PaimonOriginalSdkWriteDeployment deployment,
-            PaimonAuthoritativeCatalogFactory catalogs, JdbcExecutionAnchorStore owners) {
+            PaimonAuthoritativeCatalogFactory catalogs, JdbcExecutionAnchorStore owners,
+            org.pangrova.protocol.catalog.PaimonTaskReadAccess reads) {
         this.deployment = Objects.requireNonNull(deployment);
         this.catalogs = Objects.requireNonNull(catalogs);
         this.owners = Objects.requireNonNull(owners);
+        this.reads = Objects.requireNonNull(reads);
     }
 
     @Override public boolean qualifies(CatalogDescriptor catalog, String tenant) {
@@ -47,6 +50,27 @@ final class PaimonOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
         var catalog = catalog(descriptor, tenant);
         var planned = catalog.bindAppend(tenant, table(handle), output);
         return catalog.dispatchPlan(owner, planned);
+    }
+
+    boolean owns(PaimonOriginalSdkWriteDeployment role) { return deployment == role; }
+
+    org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange readExchange(
+            java.util.function.Function<String, org.pangrova.protocol.rest.task.SubmitTaskRequest> tasks,
+            java.util.function.Function<String, String> workers) {
+        return new org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange(
+                tasks, workers, this::reopenTask, reads);
+    }
+
+    org.pangrova.protocol.catalog.OriginalSdkWriteAdmission.PaimonAppend reopenTask(
+            org.pangrova.protocol.v2.TaskRequest task) {
+        var output = task.getExecutionOptions().getWrite().getOutputBinding();
+        var binding = output.getConnector().getCatalog();
+        String tenant = task.getSecurity().getTenantId();
+        if (!output.hasConnector() || tenant.isBlank() || !"paimon".equals(binding.getConnectorProvider())
+                || !deployment.qualification().test(binding, tenant)) {
+            throw new IllegalArgumentException("Original Paimon task lacks its explicit read role");
+        }
+        return catalogs.reopenWorkerAdmission(task);
     }
 
     @Override public void create(CatalogDescriptor descriptor, StatementExecutionContext context) {

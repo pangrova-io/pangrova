@@ -42,6 +42,16 @@ public final class EmbeddedCoordinator implements AutoCloseable {
         return start(config, PangrovaCoordinatorMain.qualifiedBootstrap(configuration, config, deployment));
     }
 
+    /** Trusted embedding supplies its already verified role object, not an implicit data-source setting. */
+    @org.pangrova.common.api.annotation.Internal
+    public static EmbeddedCoordinator startQualifiedPaimonWrites(PangrovaConfiguration configuration,
+            org.pangrova.server.coordinator.bootstrap.PaimonOriginalSdkWriteDeployment role) {
+        validator().validate(configuration);
+        var config = PangrovaCoordinatorMain.buildBootstrapConfig(configuration);
+        return start(config, PangrovaCoordinatorMain.configuredBootstrap(configuration, config,
+                java.util.Optional.of(role)));
+    }
+
     /** Starts a coordinator from an already-built bootstrap configuration. */
     public static EmbeddedCoordinator start(CoordinatorBootstrapConfig config) {
         return start(config, new CoordinatorBootstrap(config));

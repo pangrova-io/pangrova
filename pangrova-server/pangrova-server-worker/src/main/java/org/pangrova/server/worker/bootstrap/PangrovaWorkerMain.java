@@ -37,9 +37,7 @@ public final class PangrovaWorkerMain {
             validateProductionConfig(config);
             WorkerBootstrap bootstrap = new WorkerBootstrap(config, new LoggingAuditEventWriter());
             try {
-                bootstrap.installProductionCatalogRuntime();
-                WorkerCompactionRuntimeBootstrap.install(pangrovaConfig, bootstrap);
-                CdcWorkerRuntimeBootstrap.install(pangrovaConfig, bootstrap);
+                installConfiguredRoles(pangrovaConfig, bootstrap, java.util.Optional.empty());
                 Runtime.getRuntime().addShutdownHook(new Thread(bootstrap::shutdownForProcessExit, "worker-shutdown"));
                 bootstrap.start();
             } catch (RuntimeException | Error failure) {
@@ -57,6 +55,16 @@ public final class PangrovaWorkerMain {
             LOG.error("event=worker_startup_failed error={}", e.getMessage(), e);
             System.exit(1);
         }
+    }
+
+    /** The standard role composition also accepts an independently verified Paimon Worker role. */
+    @org.pangrova.common.api.annotation.Internal
+    public static void installConfiguredRoles(PangrovaConfiguration configuration, WorkerBootstrap bootstrap,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalPaimonRole> originalPaimon) {
+        if (originalPaimon.isPresent()) bootstrap.installQualifiedPaimonCatalogRuntime(originalPaimon.orElseThrow());
+        else bootstrap.installProductionCatalogRuntime();
+        WorkerCompactionRuntimeBootstrap.install(configuration, bootstrap);
+        CdcWorkerRuntimeBootstrap.install(configuration, bootstrap);
     }
 
     static void validateProductionConfig(WorkerBootstrapConfig config) {

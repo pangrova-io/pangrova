@@ -231,7 +231,8 @@ public final class CoordinatorHttpServer {
                             || "/v1/task/ordinary-publication/proof".equals(http.getRequestURI())
                             || "/v1/task/ordinary-publication/complete".equals(http.getRequestURI())
                             || "/v1/task/scalar-index/proof".equals(http.getRequestURI())
-                            || "/v1/task/realtime-event/proof".equals(http.getRequestURI()));
+                            || "/v1/task/realtime-event/proof".equals(http.getRequestURI())
+                            || "/v1/task/paimon-original-read".equals(http.getRequestURI()));
                 if ((privatePort != receipt) || (privatePort && (!request.isSecure()
                         || !"POST".equals(((jakarta.servlet.http.HttpServletRequest) request).getMethod())))) {
                     ((jakarta.servlet.http.HttpServletResponse) response)

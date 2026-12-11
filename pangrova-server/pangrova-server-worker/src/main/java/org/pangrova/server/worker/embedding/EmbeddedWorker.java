@@ -1,9 +1,7 @@
 package org.pangrova.server.worker.embedding;
 
 import org.pangrova.config.ConfigValidator;
-import org.pangrova.server.worker.bootstrap.CdcWorkerRuntimeBootstrap;
 import org.pangrova.server.worker.bootstrap.WorkerConfiguration;
-import org.pangrova.server.worker.bootstrap.WorkerCompactionRuntimeBootstrap;
 import org.pangrova.config.PangrovaConfiguration;
 import org.pangrova.config.constants.WorkerOptions;
 import org.pangrova.worker.bootstrap.WorkerBootstrap;
@@ -34,13 +32,24 @@ public final class EmbeddedWorker implements AutoCloseable {
      * listening on {@code coordinatorHttpPort} when no explicit URL is configured.
      */
     public static EmbeddedWorker start(PangrovaConfiguration configuration, int coordinatorHttpPort) {
+        return start(configuration, coordinatorHttpPort, java.util.Optional.empty());
+    }
+
+    /** Existing startup flow, with the separately verified Paimon role supplied only by its trusted host. */
+    @org.pangrova.common.api.annotation.Internal
+    public static EmbeddedWorker startQualifiedPaimonWrites(PangrovaConfiguration configuration,
+            int coordinatorHttpPort, org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalPaimonRole role) {
+        return start(configuration, coordinatorHttpPort, java.util.Optional.of(role));
+    }
+
+    private static EmbeddedWorker start(PangrovaConfiguration configuration, int coordinatorHttpPort,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalPaimonRole> originalPaimon) {
         validator().validate(configuration);
         WorkerBootstrapConfig config = buildConfig(configuration, coordinatorHttpPort);
         WorkerBootstrap bootstrap = new WorkerBootstrap(config, new LoggingAuditEventWriter());
         try {
-            bootstrap.installProductionCatalogRuntime();
-            WorkerCompactionRuntimeBootstrap.install(configuration, bootstrap);
-            CdcWorkerRuntimeBootstrap.install(configuration, bootstrap);
+            org.pangrova.server.worker.bootstrap.PangrovaWorkerMain.installConfiguredRoles(
+                    configuration, bootstrap, originalPaimon);
             bootstrap.start();
         } catch (RuntimeException | Error failure) {
             org.pangrova.common.lifecycle.ResourceCloser.closeAll(failure, bootstrap::shutdown);

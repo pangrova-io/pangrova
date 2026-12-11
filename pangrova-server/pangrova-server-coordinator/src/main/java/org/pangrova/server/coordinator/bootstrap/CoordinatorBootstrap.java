@@ -59,6 +59,7 @@ public final class CoordinatorBootstrap {
     private final Path admissionStateDirectory;
     private final CoordinatorCompactionDeployment compactionDeployment;
     private final PaimonOriginalSdkWriteDeployment originalSdkWriteDeployment;
+    private PaimonOriginalSdkWriteRuntime originalPaimonRuntime;
     private final CurrentModelAuthority modelAuthority = new JdbcCurrentModelAuthority();
     private final PostgresGenerationStores artifactStores = new PostgresGenerationStores(modelAuthority,
             CoordinatorTableWriteAuthority.create());
@@ -263,11 +264,13 @@ public final class CoordinatorBootstrap {
                 secretResolver, dataCatalog.stores(), modelAuthority, paimonSourceAuthority);
         if (originalSdkWriteDeployment != null) {
             config.requireAuthenticatedTenancy();
-            if (metadataDataSource == null || ha.haService() == null || paimonCatalogFactory.isEmpty()) {
+            if (metadataDataSource == null || ha.haService() == null || paimonCatalogFactory.isEmpty()
+                    || config.transport().fileCustodyPeerRoster().isEmpty()) {
                 throw new IllegalStateException("Original SDK writes require their durable original host");
             }
-            result.setOriginalSdkWrites(java.util.Optional.of(originalSdkWriteDeployment.open(
-                    paimonCatalogFactory.orElseThrow(), metadataDataSource)));
+            originalPaimonRuntime = originalSdkWriteDeployment.openRuntime(
+                    paimonCatalogFactory.orElseThrow(), metadataDataSource);
+            result.setOriginalSdkWrites(java.util.Optional.of(originalPaimonRuntime));
         }
         return result;
     }
@@ -711,6 +714,14 @@ public final class CoordinatorBootstrap {
                         metadataDataSource)::retain, events,
                         config.realtimeEventIoBudget().enabled()
                                 ? nativeDatasetControl::requireRealtimeEventProof : null);
+    }
+
+    java.util.Optional<org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange>
+            originalPaimonReadExchange() {
+        if (originalPaimonRuntime == null) return java.util.Optional.empty();
+        var tracker = query.taskTracker();
+        return java.util.Optional.of(originalSdkWriteDeployment.readExchange(originalPaimonRuntime,
+                tracker::getTaskRequest, tracker::getWorkerForTask));
     }
 
     DataSource metadataDataSource() { return metadataDataSource; }

@@ -67,10 +67,17 @@ public final class PangrovaCoordinatorMain {
     @org.pangrova.common.api.annotation.Internal
     public static CoordinatorBootstrap configuredBootstrap(PangrovaConfiguration configuration,
             CoordinatorBootstrapConfig config) {
+        return configuredBootstrap(configuration, config, java.util.Optional.empty());
+    }
+
+    /** Existing startup composition accepts a separately verified original SDK role; absence is unchanged. */
+    @org.pangrova.common.api.annotation.Internal
+    public static CoordinatorBootstrap configuredBootstrap(PangrovaConfiguration configuration,
+            CoordinatorBootstrapConfig config, java.util.Optional<PaimonOriginalSdkWriteDeployment> ordinaryWrites) {
         var deployment = CoordinatorCompactionDeployments.prepare(configuration, config);
         return new CoordinatorBootstrap(config,
                 Path.of(configuration.getString(CoordinatorOptions.ADMISSION_STATE_DIRECTORY)),
-                deployment.orElse(null));
+                deployment.orElse(null), ordinaryWrites.orElse(null));
     }
 
     /** Explicit trusted embedding is exclusive of a configured named deployment. */

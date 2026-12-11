@@ -119,7 +119,8 @@ final class HttpBootstrap {
                         return OrdinaryFileDeployment.load(path, config.transport().shuffleTls(),
                                 new org.pangrova.persistence.coordination.postgresql.membership.JdbcWorkerRegistry(
                                         coordinatorBootstrap.metadataDataSource()), config.workerHealth(),
-                                coordinatorBootstrap.ordinaryFileExchange());
+                                coordinatorBootstrap.ordinaryFileExchange(),
+                                coordinatorBootstrap.originalPaimonReadExchange());
                     }));
             httpServer.bind();
             return httpServer.getPort();

@@ -560,13 +560,27 @@ public class PaimonIssuedWorkerIntegrationTest {
         }
         var table = new JdbcPaimonServingCatalog(db, deployment)
                 .initial(new SourceTableKey("tenant", new SchemaTableName("db", "docs"))).orElseThrow().root().tableUuid();
+        var registry = new org.pangrova.persistence.coordination.postgresql.membership.JdbcWorkerRegistry(db);
+        var worker = registerOriginalReaderWorker(registry);
+        var task = new java.util.concurrent.atomic.AtomicReference<TaskRequest>();
+        var reads = originalRole.readExchange(original, id -> {
+            var selected = task.get();
+            return selected != null && selected.getAttempt().getTaskId().equals(id)
+                    ? SubmitTaskRequest.from(selected) : null;
+        }, id -> WORKER);
+        var uninstalledLance = new org.pangrova.coordinator.query.task.write.OrdinaryFileCustodyExchange(
+                id -> null, new org.pangrova.coordinator.query.task.write.NativeWriteCommitTracker(), ignored -> {
+                    throw new AssertionError("Original Paimon task cannot borrow another format authority");
+                });
         var publications = new ArrayList<PaimonRetainedPublication>();
         var owners = new ArrayList<ExecutionAnchor>();
         var pins = new ArrayList<SnapshotPinOwner>();
         try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 100, 16,
                 Math.toIntExact(Duration.ofDays(1).toHours()), 1024));
-                var endpoint = new OriginalCatalogEndpoint(db)) {
-            var retained = new JdbcPaimonRetainedPublications(db);
+                var endpoint = new OriginalCatalogEndpoint(db);
+                var ca = new TestTlsAuthority(scratch);
+                var control = new OrdinaryFileCustodyTestTransport(ca, registry, worker, uninstalledLance,
+                        Optional.of(reads))) {
             for (int round = 0; round < 2; round++) {
                 var plan = servingAppend(db, descriptor, catalog, table);
                 var owner = owner(db);
@@ -574,12 +588,13 @@ public class PaimonIssuedWorkerIntegrationTest {
                 var issuer = new Issuer(db, journal, catalog, false, (anchor, planned, handle, output) ->
                         original.prepare(anchor, "tenant", descriptor, handle, output));
                 var issued = issuer.issue(plan, owner, 0);
+                task.set(issued.request());
                 var fixed = (OriginalSdkWriteAdmission.PaimonFixed) issued.accepted();
                 assertThat(fixed.allocation().requiresExclusiveWriter()).isTrue();
                 long start = round * 8L;
                 Long[] rows = java.util.stream.LongStream.range(start, start + 16L).boxed().toArray(Long[]::new);
                 byte[] wire;
-                try (var runtime = endpoint.runtime(retained, drafts)) {
+                try (var runtime = endpoint.runtime(control.reporter().paimonOriginalReadAccess().orElseThrow(), drafts)) {
                     wire = IssuedSdkWorkerTestDriver.produceBatches(issued.request(), issued.handle(), runtime, () -> {},
                             rows, rows);
                 }
@@ -623,6 +638,18 @@ public class PaimonIssuedWorkerIntegrationTest {
         try (var remaining = Files.list(drafts)) {
             assertThat(remaining).isEmpty();
         }
+    }
+
+    private static org.pangrova.coordination.api.membership.WorkerRegistrationIdentity registerOriginalReaderWorker(
+            org.pangrova.persistence.coordination.postgresql.membership.JdbcWorkerRegistry registry) {
+        var worker = new org.pangrova.coordination.api.membership.WorkerRegistrationIdentity(WORKER,
+                Issuer.IDENTITY.admissionDomainId(), Issuer.IDENTITY.incarnationId());
+        long now = System.currentTimeMillis();
+        registry.register(new org.pangrova.coordination.api.membership.WorkerSnapshot(WORKER, "localhost",
+                8081, 8082, 2, null, List.of(), "NONE", 0, 0, 1024L * 1024 * 1024,
+                now, now, 8083, null, java.util.Base64.getEncoder().encodeToString(ActualNativeCatalogue.bytes()),
+                worker.admissionDomainId(), worker.incarnationId()));
+        return worker;
     }
 
     private record FixedPublished(PaimonRetainedPublication publication, SourceCatalogDeclaration declaration) {}
@@ -1158,7 +1185,7 @@ public class PaimonIssuedWorkerIntegrationTest {
                     INTERNAL_AUTH, getClass().getClassLoader());
         }
 
-        WorkerCatalogRuntime runtime(JdbcPaimonRetainedPublications retained, Path drafts) {
+        WorkerCatalogRuntime runtime(org.pangrova.protocol.catalog.PaimonTaskReadAccess retained, Path drafts) {
             return WorkerCatalogRuntime.discoverIssuedPaimon(
                     "http://127.0.0.1:" + EmbeddedHttpServerFactory.getPort(server), INTERNAL_AUTH,
                     getClass().getClassLoader(), retained, drafts, 16L * 1024 * 1024);

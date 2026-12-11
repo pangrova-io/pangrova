@@ -106,6 +106,12 @@ public interface PaimonCatalogFormat extends CompactionCatalogFormat<PaimonCompa
         }
     }
 
+    /** Reconstruct a retained original task from its canonical output handle; no current head selection. */
+    default OriginalSdkWriteAdmission.PaimonAppend reopenWorkerAdmission(org.pangrova.protocol.v2.TaskRequest request,
+            SourceCatalogDeclaration declaration) {
+        throw new UnsupportedOperationException("Original Paimon task reopening is unavailable");
+    }
+
     WorkerAppendResources workerAppendResources(org.pangrova.protocol.v2.TaskRequest request,
             SourceCatalogDeclaration declaration, Map<String, String> resolvedCatalog,
             ConnectorSession session, PaimonTaskReadAccess authority,
