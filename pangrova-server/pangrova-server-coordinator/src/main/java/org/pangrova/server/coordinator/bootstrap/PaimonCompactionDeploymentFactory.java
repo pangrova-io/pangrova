@@ -30,13 +30,42 @@ public final class PaimonCompactionDeploymentFactory implements CoordinatorCompa
                     return StaticCompactionTransport.start(manifest.listener(), manifest.workers(), credentials,
                             List.of(new CompactionStageControlTransport.Endpoint<>(PaimonStageExchange.PATH,
                                     PaimonStageMessages.Call.class, operations::execute)));
-                }, policy.qualifiedSubset(manifest.preparedRecoveryCatalogs()).map(scope -> scope::test));
+                }, recoveryPolicy(policy, manifest));
+    }
+
+    private static java.util.Optional<CoordinatorCompactionDeployment.PreparedRecoveryPolicy> recoveryPolicy(
+            StaticCompactionAdmission admission, Manifest manifest) {
+        var sealed = admission.qualifiedSubset(manifest.preparedRecoveryCatalogs());
+        var preparation = admission.qualifiedSubset(manifest.metadataPreparationRecoveryCatalogs());
+        if (!manifest.preparedRecoveryCatalogs().containsAll(manifest.metadataPreparationRecoveryCatalogs())) {
+            throw new IllegalArgumentException("Metadata recovery requires the exact qualified sealed catalog scope");
+        }
+        return sealed.map(scope -> new CoordinatorCompactionDeployment.PreparedRecoveryPolicy() {
+            @Override public boolean qualifies(org.pangrova.protocol.v2.CatalogExecutionBinding catalog,
+                    String tenant) {
+                return scope.test(catalog, tenant);
+            }
+
+            @Override public boolean qualifiesMetadataPreparation(
+                    org.pangrova.protocol.v2.CatalogExecutionBinding catalog, String tenant) {
+                return scope.test(catalog, tenant)
+                        && preparation.filter(value -> value.test(catalog, tenant)).isPresent();
+            }
+        });
     }
 
     record Manifest(int version, StaticCompactionTransport.Listener listener, StaticCompactionTransport.Run run,
             List<StaticCompactionAdmission.CatalogScope> catalogs,
             List<StaticCompactionAdmission.PeerResources> workers,
-            List<StaticCompactionAdmission.CatalogScope> preparedRecoveryCatalogs) {
+            List<StaticCompactionAdmission.CatalogScope> preparedRecoveryCatalogs,
+            List<StaticCompactionAdmission.CatalogScope> metadataPreparationRecoveryCatalogs) {
+        Manifest(int version, StaticCompactionTransport.Listener listener, StaticCompactionTransport.Run run,
+                List<StaticCompactionAdmission.CatalogScope> catalogs,
+                List<StaticCompactionAdmission.PeerResources> workers,
+                List<StaticCompactionAdmission.CatalogScope> preparedRecoveryCatalogs) {
+            this(version, listener, run, catalogs, workers, preparedRecoveryCatalogs, List.of());
+        }
+
         Manifest {
             java.util.Objects.requireNonNull(listener);
             java.util.Objects.requireNonNull(run);
@@ -44,6 +73,8 @@ public final class PaimonCompactionDeploymentFactory implements CoordinatorCompa
             workers = List.copyOf(workers);
             preparedRecoveryCatalogs = preparedRecoveryCatalogs == null
                     ? List.of() : List.copyOf(preparedRecoveryCatalogs);
+            metadataPreparationRecoveryCatalogs = metadataPreparationRecoveryCatalogs == null
+                    ? List.of() : List.copyOf(metadataPreparationRecoveryCatalogs);
             if (version != 1 || catalogs.size() > StaticCompactionTransport.MAX_PEERS
                     || workers.size() > StaticCompactionTransport.MAX_PEERS) {
                 throw new IllegalArgumentException("Invalid qualified compaction manifest version or deployment bound");

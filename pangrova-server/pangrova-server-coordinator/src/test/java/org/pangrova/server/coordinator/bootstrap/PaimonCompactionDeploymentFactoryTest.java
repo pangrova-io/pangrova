@@ -137,6 +137,18 @@ class PaimonCompactionDeploymentFactoryTest {
         var nextRevision = first.binding(ConnectorFormat.PAIMON).toBuilder().setCatalogRevision(first.revision() + 1).build();
         assertThat(granted.qualifies(nextRevision, first.tenant())).isFalse();
 
+        // A previously qualified sealed CAS does not confer metadata-writing authority.
+        assertThat(granted.qualifiesMetadataPreparation(first.binding(ConnectorFormat.PAIMON), first.tenant()))
+                .isFalse();
+        document.set("metadataPreparationRecoveryCatalogs", mapper.valueToTree(List.of(first)));
+        mapper.writeValue(file.toFile(), document);
+        var metadataRecovery = CoordinatorCompactionDeployments.prepare(config, bootstrap).orElseThrow()
+                .preparedRecovery().orElseThrow();
+        assertThat(metadataRecovery.qualifies(first.binding(ConnectorFormat.PAIMON), first.tenant())).isTrue();
+        assertThat(metadataRecovery.qualifiesMetadataPreparation(
+                first.binding(ConnectorFormat.PAIMON), first.tenant())).isTrue();
+
+        document.remove("metadataPreparationRecoveryCatalogs");
         document.remove("preparedRecoveryCatalogs");
         mapper.writeValue(file.toFile(), document);
         assertThat(CoordinatorCompactionDeployments.prepare(config, bootstrap).orElseThrow()

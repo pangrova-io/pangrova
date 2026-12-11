@@ -9,6 +9,7 @@ import org.apache.paimon.schema.SchemaValidation;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.utils.JsonSerdeUtil;
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.session.ConnectorSession;
@@ -39,6 +40,7 @@ import org.pangrova.protocol.catalog.PaimonTaskReadAccess;
 import org.pangrova.protocol.catalog.PaimonStagedObject;
 import org.pangrova.types.value.TypedRow;
 
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.Iterator;
@@ -67,6 +69,37 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
         var parent = PaimonOriginalAppendParent.from(head, source.root(), source.root().schemaFingerprint(),
                 java.util.Optional.of(admitted.source()));
         PaimonPreparedCompactionCommit.requireProposal(plan, parent.snapshotUuid(), proposal);
+    }
+
+    @Override
+    public PaimonRetainedPublication prepareRecoveredCompaction(CompactionPlan plan,
+            PaimonCompactionAuthority.OriginalSource source, PaimonCompactionAuthority.Preparation preparation,
+            Map<String, String> resolvedCatalog, Runnable checkpoint) throws Exception {
+        var recorded = source.recorded();
+        if (!recorded.equals(preparation.completed().recorded()) || !plan.run().equals(recorded.admission().run())
+                || plan.budget().maxInputBytesPerGroup() == Long.MAX_VALUE
+                || plan.budget().maxWorkingSetBytesPerGroup() == Long.MAX_VALUE
+                || plan.budget().maxOutputBytesPerGroup() > PaimonWriteStage.MAX_SPOOL_BYTES) {
+            throw new IllegalArgumentException("Paimon recovery requires the finite original compaction admission");
+        }
+        var scope = recorded.admission().publication().root().scope();
+        var location = PaimonObjectStoreCatalog.retainedRoute(resolvedCatalog, scope.tableRoot());
+        PaimonCatalogAppendSession.requireRetainedRoute(scope, location);
+        var groupBudget = new PaimonCompactionGroupBudget(PaimonManifestClosure.Budget.MAX_OBJECTS,
+                plan.budget().maxInputBytesPerGroup(), PaimonManifestClosure.Budget.MAX_OBJECTS,
+                plan.budget().maxOutputBytesPerGroup());
+        var drafts = Path.of(resolvedCatalog.getOrDefault("temp-dir", PaimonConnectorFactory.defaultTempDir()))
+                .toAbsolutePath().normalize();
+        Files.createDirectories(drafts);
+        var local = Files.createTempDirectory(drafts, "paimon-compact-recovery-");
+        try (var opening = new PaimonRetainedCompactionPlanning.Opening()) {
+            var session = opening.open(source, location, () -> ObjectStoreProviders.openExplicit(location.profile()),
+                    groupBudget, PaimonManifestClosure.Budget.maximum(), checkpoint);
+            return session.publish(plan, preparation, local, PaimonSharedObjectFileIO.MAX_METADATA_BYTES,
+                    PaimonWriteStage.MAX_SPOOL_BYTES, checkpoint);
+        } finally {
+            Files.deleteIfExists(local);
+        }
     }
 
     @Override

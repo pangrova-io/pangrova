@@ -27,10 +27,17 @@ final class JdbcPaimonCompletedStages implements PaimonCompactionAuthority.Compl
     private final PaimonCompactionAuthority.Recorded recorded;
     private final PaimonStagedObject.Plan plan;
     private final UUID run;
+    private final org.pangrova.protocol.catalog.PaimonHostCompactionAuthority.PublicationRecoveryGrant recovery;
 
     JdbcPaimonCompletedStages(JdbcPaimonCompactionAuthority authority, PaimonCompactionAuthority.Recorded recorded) {
+        this(authority, recorded, null);
+    }
+
+    JdbcPaimonCompletedStages(JdbcPaimonCompactionAuthority authority, PaimonCompactionAuthority.Recorded recorded,
+            org.pangrova.protocol.catalog.PaimonHostCompactionAuthority.PublicationRecoveryGrant recovery) {
         this.authority = authority;
         this.recorded = recorded;
+        this.recovery = recovery;
         var owner = recorded.admission();
         var source = owner.publication();
         plan = new PaimonStagedObject.Plan(source.root(), source.revision(), source.snapshot(), owner.fingerprint());
@@ -99,13 +106,18 @@ final class JdbcPaimonCompletedStages implements PaimonCompactionAuthority.Compl
 
     @Override public PaimonCompactionAuthority.Recorded recorded() { return recorded; }
 
-    @Override public void requireActive() { authority.currentTransaction(recorded, c -> null); }
+    @Override public void requireActive() { transaction(c -> null); }
+
+    private <T> T transaction(JdbcPaimonCompactionAuthority.StageOperation<T> operation) {
+        return recovery == null ? authority.currentTransaction(recorded, operation)
+                : authority.recoveryPreparationTransaction(recorded, recovery, operation);
+    }
 
     @Override public PaimonCompactionAuthority.CompletedPage page(CompactionPlanPage expected) {
         if (expected.groups().isEmpty() || !expected.cursor().plan().run().equals(recorded.admission().run())) {
             throw new IllegalArgumentException("Expected a nonempty original Paimon compaction page");
         }
-        return authority.currentTransaction(recorded, c -> {
+        return transaction(c -> {
             var attempts = new ArrayList<CompactionStage.Attempt>();
             var receipts = new ArrayList<CompactionStage.Receipt>();
             try (var select = c.prepareStatement("""
@@ -152,35 +164,10 @@ final class JdbcPaimonCompletedStages implements PaimonCompactionAuthority.Compl
                 || !attempt.identity().equals(receipt.identity())) {
             throw mismatch();
         }
-        return authority.currentTransaction(recorded, c -> {
-            String digest;
-            int count;
-            try (var select = c.prepareStatement("""
-                    SELECT i.canonical_request,s.receipt_reference,s.output_inventory_sha256,s.output_file_count,
-                        s.output_bytes,s.output_object_count,s.output_membership_sha256
-                    FROM compaction_group_worker_issuances i
-                    JOIN compaction_group_attempts g USING(run_id,page_ordinal,group_ordinal)
-                      JOIN compaction_pages p USING(run_id,page_ordinal)
-                      JOIN paimon_compaction_stage_executions s ON s.issuance_event=i.issuance_event_id
-                    WHERE i.issuance_event_id=? AND i.run_id=? AND s.fingerprint=? AND s.sealed_at IS NOT NULL
-                      AND i.drained_at IS NOT NULL AND g.settled_at IS NOT NULL AND p.settled_at IS NOT NULL
-                      AND i.issuance_event_id=g.attempt_id
-                      AND (s.receipt_reference,s.output_inventory_sha256,s.output_file_count,s.output_bytes)
-                          =(g.receipt_reference,g.output_inventory_sha256::text,g.output_file_count,g.output_bytes)
-                    """)) {
-                select.setObject(1, attempt.attemptId());
-                select.setObject(2, run);
-                select.setString(3, plan.fingerprint());
-                try (var rows = select.executeQuery()) {
-                    if (!rows.next() || !work(rows).attempt().equals(attempt)
-                            || !receipt(rows, attempt).equals(receipt)) {
-                        throw mismatch();
-                    }
-                    digest = rows.getString("output_membership_sha256");
-                    count = rows.getInt("output_object_count");
-                    if (count < 0 || count > PaimonRetainedPublication.MAX_SDK_INVENTORY_OBJECTS) throw mismatch();
-                }
-            }
+        return transaction(c -> {
+            var inventory = originalInventory(c, attempt, receipt);
+            String digest = inventory.digest();
+            int count = inventory.count();
             var result = new ArrayList<PaimonCompactionAuthority.CompletedObject>(count);
             var members = new ArrayList<CatalogObjectMembership.Receipt>(count);
             long bytes = 0;
@@ -221,6 +208,41 @@ final class JdbcPaimonCompletedStages implements PaimonCompactionAuthority.Compl
             }
             return List.copyOf(result);
         });
+    }
+
+    private record OriginalInventory(String digest, int count) {}
+
+    private OriginalInventory originalInventory(Connection c, CompactionStage.Attempt attempt,
+            CompactionStage.Receipt receipt) throws SQLException {
+        String digest;
+        int count;
+        try (var select = c.prepareStatement("""
+                SELECT i.canonical_request,s.receipt_reference,s.output_inventory_sha256,s.output_file_count,
+                    s.output_bytes,s.output_object_count,s.output_membership_sha256
+                FROM compaction_group_worker_issuances i
+                JOIN compaction_group_attempts g USING(run_id,page_ordinal,group_ordinal)
+                  JOIN compaction_pages p USING(run_id,page_ordinal)
+                  JOIN paimon_compaction_stage_executions s ON s.issuance_event=i.issuance_event_id
+                WHERE i.issuance_event_id=? AND i.run_id=? AND s.fingerprint=? AND s.sealed_at IS NOT NULL
+                  AND i.drained_at IS NOT NULL AND g.settled_at IS NOT NULL AND p.settled_at IS NOT NULL
+                  AND i.issuance_event_id=g.attempt_id
+                  AND (s.receipt_reference,s.output_inventory_sha256,s.output_file_count,s.output_bytes)
+                      =(g.receipt_reference,g.output_inventory_sha256::text,g.output_file_count,g.output_bytes)
+                """)) {
+            select.setObject(1, attempt.attemptId());
+            select.setObject(2, run);
+            select.setString(3, plan.fingerprint());
+            try (var rows = select.executeQuery()) {
+                if (!rows.next() || !work(rows).attempt().equals(attempt)
+                        || !receipt(rows, attempt).equals(receipt)) {
+                    throw mismatch();
+                }
+                digest = rows.getString("output_membership_sha256");
+                count = rows.getInt("output_object_count");
+                if (count < 0 || count > PaimonRetainedPublication.MAX_SDK_INVENTORY_OBJECTS) throw mismatch();
+            }
+        }
+        return new OriginalInventory(digest, count);
     }
 
     private static boolean samePage(CompactionPlanPage expected, ResultSet rows) throws SQLException {

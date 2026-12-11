@@ -1,7 +1,9 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
+import org.pangrova.connector.api.compaction.codec.CompactionPlanPageCodec;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
@@ -18,6 +20,8 @@ import javax.sql.DataSource;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.List;
+import java.util.Map;
+import java.util.function.Supplier;
 import java.util.Objects;
 import java.util.OptionalLong;
 import java.util.Optional;
@@ -113,15 +117,130 @@ public final class JdbcPaimonCompactionAuthority implements PaimonHostCompaction
     }
 
     @Override
-    public Optional<PaimonRetainedPublication> recoverPreparedPublication(SourceTableKey key, String principal,
-            ConnectorMaintenanceRun original, PublicationRecoveryGrant grant, PaimonCatalogFormat format) {
-        Objects.requireNonNull(grant);
+    public Optional<PaimonRetainedPublication> recoverUnstartedPublication(SourceTableKey key, String principal,
+            ConnectorMaintenanceRun original, PublicationRecoveryGrant grant, CompactionPlan.Budget budget,
+            PaimonCatalogFormat format, Supplier<Map<String, String>> resolvedCatalog, Runnable checkpoint) {
+        requireRecoveryGrant(original, grant);
         Objects.requireNonNull(format);
+        Objects.requireNonNull(resolvedCatalog);
+        Objects.requireNonNull(checkpoint);
+        var selected = selection.read(key.tenant(), (c, declaration) ->
+                recoveryPlan(c, declaration, key, principal, original, grant, budget));
+        if (selected.isEmpty()) return Optional.empty();
+        var candidate = selected.orElseThrow();
+        var recorded = candidate.recorded();
+        var preparation = new JdbcPaimonCompactionPreparation(this,
+                new JdbcPaimonCompletedStages(this, recorded, grant), format, grant);
+        var source = recoverySource(recorded, grant);
+        try {
+            checkpoint.run();
+            source.requireActive();
+            var result = format.prepareRecoveredCompaction(candidate.plan(), source, preparation,
+                    Map.copyOf(resolvedCatalog.get()), checkpoint);
+            if (published(recorded).filter(result::equals).isEmpty()) {
+                throw new IllegalStateException("Recovered Paimon SDK result has no exact accepted publication");
+            }
+            return Optional.of(result);
+        } catch (RuntimeException | Error failure) {
+            throw failure;
+        } catch (Exception failure) {
+            throw new IllegalStateException("Original Paimon metadata recovery did not return a complete decision",
+                    failure);
+        }
+    }
+
+    private Optional<RecoveryPlan> recoveryPlan(Connection c, SourceCatalogDeclaration declaration,
+            SourceTableKey key, String principal, ConnectorMaintenanceRun original, PublicationRecoveryGrant grant,
+            CompactionPlan.Budget budget) throws SQLException {
+        try (var check = c.prepareStatement("""
+                SELECT NOT EXISTS(SELECT 1 FROM paimon_compaction_preparation_starts s
+                        WHERE s.fingerprint=a.fingerprint)
+                    AND NOT EXISTS(SELECT 1 FROM paimon_reserved_append_objects o
+                        WHERE o.fingerprint=a.fingerprint AND o.compaction_preparation)
+                    AND NOT EXISTS(SELECT 1 FROM paimon_catalog_preparations p WHERE p.fingerprint=a.fingerprint)
+                    AND NOT EXISTS(SELECT 1 FROM paimon_catalog_membership_seals s WHERE s.fingerprint=a.fingerprint)
+                    AND NOT EXISTS(SELECT 1 FROM paimon_catalog_publications p WHERE p.fingerprint=a.fingerprint)
+                    AND paimon_compaction_physical_completion(a)
+                FROM paimon_compaction_admissions a WHERE a.run_id=?
+                """)) {
+            check.setObject(1, original.runId());
+            try (var rows = check.executeQuery()) {
+                if (!rows.next() || !rows.getBoolean(1)) return Optional.empty();
+            }
+        }
+        var recorded = JdbcPaimonCompactionAdmissions.reopen(c,
+                observeRetainedOriginal(c, declaration, key, principal, original));
+        JdbcPaimonCompactionRecoveryFence.requirePreparation(c, recorded, grant);
+        JdbcPaimonCompletedStages.requireCompleted(c, recorded);
+        try (var select = c.prepareStatement("""
+                SELECT page_content::text FROM compaction_pages WHERE run_id=? AND page_ordinal=0
+                    AND settled_at IS NOT NULL
+                """)) {
+            select.setObject(1, original.runId());
+            try (var rows = select.executeQuery()) {
+                if (!rows.next()) throw new IllegalStateException("Missing original settled Paimon plan");
+                var page = CompactionPlanPageCodec.fromJson(rows.getString(1));
+                var plan = page.cursor().plan();
+                if (!plan.run().equals(original) || !plan.budget().equals(budget) || page.groups().isEmpty()
+                        || !page.cursor().equals(CompactionPlanPage.Cursor.start(plan))) {
+                    throw new IllegalStateException("Paimon recovery plan differs from its original admitted work");
+                }
+                return Optional.of(new RecoveryPlan(recorded, plan));
+            }
+        }
+    }
+
+    private record RecoveryPlan(Recorded recorded, CompactionPlan plan) {}
+
+    private OriginalSource recoverySource(Recorded recorded, PublicationRecoveryGrant grant) {
+        return new OriginalSource() {
+            @Override public Recorded recorded() { return recorded; }
+
+            @Override public void requireActive() {
+                recoveryPreparationTransaction(recorded, grant, c -> null);
+            }
+
+            @Override public List<CatalogObjectMembership.Receipt> originalMembers(long start, int limit) {
+                var publication = recorded.admission().publication();
+                if (start < 0 || start > publication.memberCount() || limit < 1
+                        || limit > MAX_ORIGINAL_MEMBERS_PER_PAGE) {
+                    throw new IllegalArgumentException("Invalid original Paimon recovery membership page");
+                }
+                return recoveryPreparationTransaction(recorded, grant,
+                        c -> JdbcPaimonAcceptedRequests.members(c, publication, start, limit));
+            }
+        };
+    }
+
+    /** Only the privately assembled original preparation owns this separate metadata transaction. */
+    <T> T recoveryPreparationTransaction(Recorded recorded, PublicationRecoveryGrant grant,
+            StageOperation<T> operation) {
+        var owner = recorded.admission();
+        return selection.read(owner.key().tenant(), (c, declaration) -> {
+            var reopened = JdbcPaimonCompactionAdmissions.reopen(c, observeRetainedOriginal(c, declaration,
+                    owner.key(), owner.principal(), owner.run()));
+            if (!reopened.equals(recorded)) {
+                throw new IllegalStateException("Paimon metadata recovery differs from its exact original admission");
+            }
+            JdbcPaimonCompactionRecoveryFence.requirePreparation(c, recorded, grant);
+            return operation.run(c);
+        });
+    }
+
+    private static void requireRecoveryGrant(ConnectorMaintenanceRun original, PublicationRecoveryGrant grant) {
+        Objects.requireNonNull(grant);
         if (!grant.execution().executionId().equals(original.runId().toString())
                 || grant.maintenanceEpoch() <= original.epoch()
                 || grant.maintenanceHolder().equals(original.holder())) {
             throw new IllegalArgumentException("Paimon recovery requires the original run and a newer lease");
         }
+    }
+
+    @Override
+    public Optional<PaimonRetainedPublication> recoverPreparedPublication(SourceTableKey key, String principal,
+            ConnectorMaintenanceRun original, PublicationRecoveryGrant grant, PaimonCatalogFormat format) {
+        requireRecoveryGrant(original, grant);
+        Objects.requireNonNull(format);
         // Reading the immutable candidate does not grant any stage, reservation, or publication right.
         var observed = selection.read(key.tenant(), (c, declaration) ->
                 recoverCandidate(c, declaration, key, principal, original, format));

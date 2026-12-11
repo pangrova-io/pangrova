@@ -52,6 +52,57 @@ public final class JdbcPaimonCompactionRecoveryRetirement {
         }
     }
 
+    /** Advisory discovery only; no preparation or retirement right is inferred. */
+    public boolean hasPreparationStart(UUID runId) {
+        try (var c = connections.open(); var select = c.prepareStatement("""
+                SELECT EXISTS(SELECT 1 FROM paimon_compaction_admissions a
+                    JOIN paimon_compaction_preparation_starts s ON s.fingerprint=a.fingerprint
+                    WHERE a.run_id=?)
+                """)) {
+            select.setObject(1, runId);
+            try (var rows = select.executeQuery()) {
+                if (!rows.next()) throw new SQLException("Missing compaction preparation start observation");
+                return rows.getBoolean(1);
+            }
+        } catch (SQLException failure) {
+            throw new IllegalStateException("Cannot observe original Paimon preparation start", failure);
+        }
+    }
+
+    /** Observes the complete original physical chain with an untouched metadata phase. */
+    public boolean hasCompletedUnstartedPreparation(UUID runId) {
+        try (var c = connections.open(); var select = c.prepareStatement("""
+                SELECT EXISTS(SELECT 1 FROM paimon_compaction_admissions a
+                    WHERE a.run_id=? AND paimon_compaction_physical_completion(a)
+                      AND NOT EXISTS(SELECT 1 FROM paimon_compaction_preparation_starts s
+                          WHERE s.fingerprint=a.fingerprint)
+                      AND NOT EXISTS(SELECT 1 FROM paimon_reserved_append_objects o
+                          WHERE o.fingerprint=a.fingerprint AND o.compaction_preparation)
+                      AND NOT EXISTS(SELECT 1 FROM paimon_catalog_preparations p
+                          WHERE p.fingerprint=a.fingerprint)
+                      AND NOT EXISTS(SELECT 1 FROM paimon_catalog_membership_seals s
+                          WHERE s.fingerprint=a.fingerprint)
+                      AND NOT EXISTS(SELECT 1 FROM paimon_catalog_publications p
+                          WHERE p.fingerprint=a.fingerprint))
+                """)) {
+            select.setObject(1, runId);
+            try (var rows = select.executeQuery()) {
+                if (!rows.next()) throw new SQLException("Missing Paimon metadata preparation recovery observation");
+                return rows.getBoolean(1);
+            }
+        } catch (SQLException failure) {
+            throw new IllegalStateException("Cannot observe untouched original Paimon metadata phase", failure);
+        }
+    }
+
+    /** A prepared start alone never permits another metadata submission. */
+    public boolean confirmAbandonedPreparation(ExecutionAnchor claim, String holder, long epoch) {
+        if (holder == null || holder.isBlank() || epoch <= 0) {
+            throw new IllegalArgumentException("Expected an exact successor maintenance lease");
+        }
+        return confirm(claim, "SELECT confirm_abandoned_paimon_compaction_preparation(?,?,?,?,?,?)", holder, epoch);
+    }
+
     public boolean confirm(ExecutionAnchor claim) {
         return confirm(claim, "SELECT confirm_paimon_compaction_recovery_drained(?,?,?,?)");
     }
@@ -62,6 +113,10 @@ public final class JdbcPaimonCompactionRecoveryRetirement {
     }
 
     private boolean confirm(ExecutionAnchor claim, String decision) {
+        return confirm(claim, decision, null, 0);
+    }
+
+    private boolean confirm(ExecutionAnchor claim, String decision, String holder, long epoch) {
         UUID runId;
         try {
             runId = UUID.fromString(claim.executionId());
@@ -74,7 +129,7 @@ public final class JdbcPaimonCompactionRecoveryRetirement {
             c.setAutoCommit(false);
             try {
                 JdbcExecutionIdentityLock.lock(c, claim.executionId());
-                boolean confirmed = readDecision(c, runId, claim, decision);
+                boolean confirmed = readDecision(c, runId, claim, decision, holder, epoch);
                 c.commit();
                 return confirmed;
             } catch (SQLException | RuntimeException failure) {
@@ -86,13 +141,17 @@ public final class JdbcPaimonCompactionRecoveryRetirement {
         }
     }
 
-    private static boolean readDecision(Connection connection, UUID runId, ExecutionAnchor claim, String decision)
-            throws SQLException {
+    private static boolean readDecision(Connection connection, UUID runId, ExecutionAnchor claim, String decision,
+            String holder, long epoch) throws SQLException {
         try (var statement = connection.prepareStatement(decision)) {
             statement.setObject(1, runId);
             statement.setString(2, claim.ownerId());
             statement.setString(3, claim.ownerIncarnation());
             statement.setLong(4, claim.fencingToken());
+            if (holder != null) {
+                statement.setString(5, holder);
+                statement.setLong(6, epoch);
+            }
             try (var rows = statement.executeQuery()) {
                 if (!rows.next()) throw new SQLException("Missing compaction recovery retirement decision");
                 return rows.getBoolean(1);

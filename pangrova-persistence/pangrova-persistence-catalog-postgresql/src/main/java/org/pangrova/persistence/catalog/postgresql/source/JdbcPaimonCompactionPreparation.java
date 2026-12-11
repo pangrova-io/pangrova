@@ -24,11 +24,19 @@ final class JdbcPaimonCompactionPreparation implements PaimonCompactionAuthority
     private final PaimonCompactionAuthority.CompletedStages completed;
     private final PaimonCatalogFormat format;
     private final PaimonStagedObject.Plan plan;
+    private final PaimonHostCompactionAuthority.PublicationRecoveryGrant recovery;
 
     JdbcPaimonCompactionPreparation(JdbcPaimonCompactionAuthority authority,
             PaimonCompactionAuthority.CompletedStages completed, PaimonCatalogFormat format) {
+        this(authority, completed, format, null);
+    }
+
+    JdbcPaimonCompactionPreparation(JdbcPaimonCompactionAuthority authority,
+            PaimonCompactionAuthority.CompletedStages completed, PaimonCatalogFormat format,
+            PaimonHostCompactionAuthority.PublicationRecoveryGrant recovery) {
         this.authority = authority;
         this.completed = completed;
+        this.recovery = recovery;
         this.format = format;
         var original = completed.recorded().admission();
         var source = original.publication();
@@ -38,7 +46,8 @@ final class JdbcPaimonCompactionPreparation implements PaimonCompactionAuthority
     @Override public PaimonCompactionAuthority.CompletedStages completed() { return completed; }
 
     private <T> T transaction(JdbcPaimonCompactionAuthority.StageOperation<T> operation) {
-        return authority.currentTransaction(completed.recorded(), operation);
+        return recovery == null ? authority.currentTransaction(completed.recorded(), operation)
+                : authority.recoveryPreparationTransaction(completed.recorded(), recovery, operation);
     }
 
     @Override public Optional<PaimonCatalogProposal> restore() {
@@ -83,12 +92,25 @@ final class JdbcPaimonCompactionPreparation implements PaimonCompactionAuthority
     }
 
     private UUID insertStart(Connection c, UUID receipt) throws SQLException {
-        try (var insert = c.prepareStatement("""
+        String sql = recovery == null ? """
                 INSERT INTO paimon_compaction_preparation_starts(fingerprint,start_receipt_id) VALUES(?,?)
                 ON CONFLICT(fingerprint) DO NOTHING
-                """)) {
+                """ : """
+                INSERT INTO paimon_compaction_preparation_starts(fingerprint,start_receipt_id,
+                    recovery_owner,recovery_incarnation,recovery_fence,recovery_holder,recovery_epoch)
+                VALUES(?,?,?,?,?,?,?) ON CONFLICT(fingerprint) DO NOTHING
+                """;
+        try (var insert = c.prepareStatement(sql)) {
             insert.setString(1, plan.fingerprint());
             insert.setObject(2, receipt);
+            if (recovery != null) {
+                var execution = recovery.execution();
+                insert.setString(3, execution.ownerId());
+                insert.setString(4, execution.ownerIncarnation());
+                insert.setLong(5, execution.fencingToken());
+                insert.setString(6, recovery.maintenanceHolder());
+                insert.setLong(7, recovery.maintenanceEpoch());
+            }
             if (insert.executeUpdate() != 1) {
                 throw new IllegalStateException("Original Paimon preparation already started");
             }
@@ -242,7 +264,8 @@ final class JdbcPaimonCompactionPreparation implements PaimonCompactionAuthority
         var already = confirmedPublication(original, proposal);
         if (already.isPresent()) return already.orElseThrow();
         return JdbcPaimonCommitAcknowledgement.confirm(
-                () -> transaction(c -> publishRetained(c, proposal, Map.of())),
+                () -> transaction(c -> recovery == null ? publishRetained(c, proposal, Map.of())
+                        : publishRecovered(c, proposal, recovery)),
                 () -> confirmedPublication(original, proposal));
     }
 
@@ -259,7 +282,7 @@ final class JdbcPaimonCompactionPreparation implements PaimonCompactionAuthority
     }
 
     private PaimonRetainedPublication publishRetained(Connection c, PaimonCatalogProposal proposal,
-            Map<String, String> recovery) throws SQLException {
+            Map<String, String> recoveryDetails) throws SQLException {
         var original = completed.recorded();
         if (restore(c).filter(proposal::equals).isEmpty()) throw mismatch();
         JdbcPaimonCompletedStages.requireCompleted(c, original);
@@ -279,7 +302,7 @@ final class JdbcPaimonCompactionPreparation implements PaimonCompactionAuthority
                 """)) {
             update.setString(1, PaimonCompactionAuthority.version(accepted).token());
             var details = new LinkedHashMap<>(metrics.details());
-            details.putAll(recovery);
+            details.putAll(recoveryDetails);
             update.setString(2, org.pangrova.common.json.CanonicalJsonMapper
                     .writeValueAsStringUnchecked(details));
             update.setObject(3, original.admission().run().runId());

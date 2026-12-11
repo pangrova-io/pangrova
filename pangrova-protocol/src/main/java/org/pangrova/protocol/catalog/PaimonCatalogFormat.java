@@ -2,6 +2,7 @@ package org.pangrova.protocol.catalog;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.data.ConnectorPageSinkProvider;
@@ -51,6 +52,16 @@ public interface PaimonCatalogFormat extends CompactionCatalogFormat<PaimonCompa
     /** The installed format validates the exact typed original SDK compact request before catalog publication. */
     default void verifyCompactionProposal(PaimonCompactionAuthority.Recorded recorded, PaimonCatalogProposal proposal) {
         throw new UnsupportedOperationException("Paimon compact proposal is not supported by this format");
+    }
+
+    /**
+     * Reconstruct the original SDK metadata proposal; only the host-issued
+     * exact original source and one-shot preparation port may perform work.
+     */
+    default PaimonRetainedPublication prepareRecoveredCompaction(CompactionPlan plan,
+            PaimonCompactionAuthority.OriginalSource source, PaimonCompactionAuthority.Preparation preparation,
+            Map<String, String> resolvedCatalog, Runnable checkpoint) throws Exception {
+        throw new UnsupportedOperationException("Paimon metadata-only compaction recovery is unavailable");
     }
 
     /** Exact stage resources for a host-resolved catalog deployment. Does not grant dispatch or publication. */

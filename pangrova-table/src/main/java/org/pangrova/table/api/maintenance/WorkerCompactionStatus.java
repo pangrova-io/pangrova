@@ -40,6 +40,7 @@ public record WorkerCompactionStatus(TableMaintenanceRun run, Optional<Observati
     public Optional<String> recoveryDisposition() {
         return Optional.ofNullable(run.details().get("compaction_recovery"))
                 .filter(disposition -> "RETIRED_BEFORE_FIRST_PAGE".equals(disposition)
-                        || "RETIRED_BEFORE_FIRST_WORKER".equals(disposition));
+                        || "RETIRED_BEFORE_FIRST_WORKER".equals(disposition)
+                        || "RETIRED_BEFORE_METADATA_SUBMISSION".equals(disposition));
     }
 }

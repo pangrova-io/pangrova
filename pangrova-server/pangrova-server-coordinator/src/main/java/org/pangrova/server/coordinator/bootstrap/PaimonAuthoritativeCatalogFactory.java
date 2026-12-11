@@ -248,6 +248,31 @@ public final class PaimonAuthoritativeCatalogFactory {
             org.pangrova.table.api.ownership.TableControlRecord table,
             org.pangrova.table.api.maintenance.TableMaintenanceRun run,
             CoordinatorCompactionDeployment.PreparedRecoveryPolicy qualification) {
+        return recoveryTarget(table, run, qualification, false).map(target ->
+                (claim, lease, checkpoint) -> target.authority().recoverPreparedPublication(target.key(), run.actor(),
+                        target.original(), recoveryGrant(claim, lease), format).isPresent());
+    }
+
+    Optional<PreparedRecovery> metadataPreparationRecovery(
+            org.pangrova.table.api.ownership.TableControlRecord table,
+            org.pangrova.table.api.maintenance.TableMaintenanceRun run,
+            CoordinatorCompactionDeployment.PreparedRecoveryPolicy qualification) {
+        return recoveryTarget(table, run, qualification, true).map(target ->
+                (claim, lease, checkpoint) -> target.authority().recoverUnstartedPublication(target.key(), run.actor(),
+                        target.original(), recoveryGrant(claim, lease), target.admitted().budget(), format,
+                        () -> resolved(target.descriptor(), target.key().tenant()), checkpoint).isPresent());
+    }
+
+    private record RecoveryTarget(org.pangrova.connector.api.metadata.SourceTableKey key,
+            org.pangrova.connector.api.metadata.ConnectorMaintenanceRun original,
+            org.pangrova.coordinator.query.statement.WorkerCompactionRunAdmission admitted,
+            CatalogDescriptor descriptor,
+            org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonCompactionAuthority authority) {}
+
+    private Optional<RecoveryTarget> recoveryTarget(
+            org.pangrova.table.api.ownership.TableControlRecord table,
+            org.pangrova.table.api.maintenance.TableMaintenanceRun run,
+            CoordinatorCompactionDeployment.PreparedRecoveryPolicy qualification, boolean metadataPreparation) {
         if (!"PAIMON".equals(table.format()) || table.catalogIncarnationId() == null
                 || table.catalogRevision() == null || !table.tableId().equals(run.tableId())) {
             return Optional.empty();
@@ -258,8 +283,12 @@ public final class PaimonAuthoritativeCatalogFactory {
         var binding = org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory.from(descriptor);
         String tenant = run.details().get("maintenance_tenant");
         if (tenant == null || tenant.isBlank() || !qualification.qualifies(binding, tenant)
-                || !org.pangrova.coordinator.query.statement.WorkerCompactionRunAdmission.reopen(run).catalogSha256()
-                    .equals(org.pangrova.common.crypto.Sha256Digests.sha256Hex(binding.toByteArray()))) {
+                || (metadataPreparation && !qualification.qualifiesMetadataPreparation(binding, tenant))) {
+            return Optional.empty();
+        }
+        var admitted = org.pangrova.coordinator.query.statement.WorkerCompactionRunAdmission.reopen(run);
+        if (!org.pangrova.common.crypto.Sha256Digests.equalSha256(admitted.catalogSha256(),
+                    org.pangrova.common.crypto.Sha256Digests.sha256Hex(binding.toByteArray()))) {
             return Optional.empty();
         }
         var key = new org.pangrova.connector.api.metadata.SourceTableKey(tenant,
@@ -269,15 +298,20 @@ public final class PaimonAuthoritativeCatalogFactory {
                 run.versionBefore());
         var authority = new org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonCompactionAuthority(
                 data, deployment);
-        return Optional.of((claim, lease) -> authority.recoverPreparedPublication(key, run.actor(), original,
-                new org.pangrova.protocol.catalog.PaimonHostCompactionAuthority.PublicationRecoveryGrant(
-                        claim, lease.holderId(), lease.epoch()), format).isPresent());
+        return Optional.of(new RecoveryTarget(key, original, admitted, descriptor, authority));
+    }
+
+    private static org.pangrova.protocol.catalog.PaimonHostCompactionAuthority.PublicationRecoveryGrant recoveryGrant(
+            org.pangrova.execution.api.ownership.ExecutionAnchor claim,
+            org.pangrova.coordination.api.lease.LeaseEntry lease) {
+        return new org.pangrova.protocol.catalog.PaimonHostCompactionAuthority.PublicationRecoveryGrant(
+                claim, lease.holderId(), lease.epoch());
     }
 
     @FunctionalInterface
     interface PreparedRecovery {
         boolean publish(org.pangrova.execution.api.ownership.ExecutionAnchor claim,
-                org.pangrova.coordination.api.lease.LeaseEntry successor);
+                org.pangrova.coordination.api.lease.LeaseEntry successor, Runnable checkpoint);
     }
 
     private static void requireStorageDescriptor(CatalogDescriptor descriptor) {

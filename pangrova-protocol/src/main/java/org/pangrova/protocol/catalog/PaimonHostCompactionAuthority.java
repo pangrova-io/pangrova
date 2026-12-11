@@ -1,12 +1,15 @@
 package org.pangrova.protocol.catalog;
 
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.protocol.v2.TaskRequest;
 
+import java.util.Map;
 import java.util.Objects;
+import java.util.function.Supplier;
 import java.util.Optional;
 
 /**
@@ -35,6 +38,17 @@ public interface PaimonHostCompactionAuthority extends PaimonCompactionAuthority
                 throw new IllegalArgumentException("Paimon publication recovery requires an exact successor lease");
             }
         }
+    }
+
+    /**
+     * Enter an untouched original metadata preparation once after the original
+     * physical stages and coordinator are drained. No Worker may be reissued
+     * and the exact retained source/budget is not rebased.
+     */
+    default Optional<PaimonRetainedPublication> recoverUnstartedPublication(SourceTableKey key, String principal,
+            ConnectorMaintenanceRun original, PublicationRecoveryGrant grant, CompactionPlan.Budget budget,
+            PaimonCatalogFormat format, Supplier<Map<String, String>> resolvedCatalog, Runnable checkpoint) {
+        throw new UnsupportedOperationException("Paimon untouched preparation recovery is unavailable");
     }
 
     /**

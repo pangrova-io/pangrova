@@ -32,6 +32,27 @@ final class JdbcPaimonCompactionRecoveryFence {
         }
     }
 
+    static void requirePreparation(Connection c, Recorded original, PublicationRecoveryGrant grant)
+            throws SQLException {
+        var execution = grant.execution();
+        var publication = original.admission().publication();
+        if (c.getAutoCommit() || !execution.executionId().equals(original.admission().run().runId().toString())) {
+            throw new IllegalArgumentException("Paimon recovery preparation requires its original execution");
+        }
+        try (var statement = c.prepareStatement(
+                "SELECT require_live_paimon_compaction_metadata_recovery(?,?,?,?,?,?,?,?)")) {
+            statement.setString(1, original.admission().fingerprint());
+            statement.setString(2, execution.ownerId());
+            statement.setString(3, execution.ownerIncarnation());
+            statement.setLong(4, execution.fencingToken());
+            statement.setString(5, grant.maintenanceHolder());
+            statement.setLong(6, grant.maintenanceEpoch());
+            statement.setObject(7, publication.revision());
+            statement.setLong(8, publication.snapshot());
+            statement.execute();
+        }
+    }
+
     /** Private receipt appended to, never replacing, the original maintenance admission. */
     static Map<String, String> details(Recorded original, PublicationRecoveryGrant grant) {
         var execution = grant.execution();

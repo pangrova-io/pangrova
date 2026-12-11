@@ -51,6 +51,12 @@ public record CoordinatorCompactionDeployment(WorkerCompactionRunHost.Policy pol
     @FunctionalInterface
     public interface PreparedRecoveryPolicy {
         boolean qualifies(org.pangrova.protocol.v2.CatalogExecutionBinding catalog, String tenant);
+
+        /** Independent same-release proof for actual metadata-only re-preparation, never implied by sealed CAS. */
+        default boolean qualifiesMetadataPreparation(org.pangrova.protocol.v2.CatalogExecutionBinding catalog,
+                String tenant) {
+            return false;
+        }
     }
 
     /**
