@@ -1,8 +1,41 @@
 package org.pangrova.protocol.catalog;
 
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
+
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 
 /** Explicit installed format role for the original admitted Iceberg metadata source only. */
 @Internal
 public interface IcebergCompactionPlanningFormat
-        extends RecordedCompactionPlanningFactory<IcebergCompactionAdmission.PlanningSource> {}
+        extends RecordedCompactionPlanningFactory<IcebergCompactionAdmission.PlanningSource> {
+    /** Immutable metadata only. No stage session, object grant, callbacks or caller-selected paths cross this role. */
+    record StageHeader(IcebergCompactionAdmission.RecordedReference original, SourceCatalogDeclaration declaration,
+            CompactionStageRequest request, CatalogObjectMembership.Receipt metadata) {
+        public StageHeader {
+            Objects.requireNonNull(original);
+            Objects.requireNonNull(metadata);
+            request.requireDeployment(declaration);
+            var admission = original.admission();
+            var parent = admission.parent();
+            if (!parent.metadataUri().equals(metadata.uri())
+                    || !parent.plan().scope().namespaceId().equals(metadata.namespaceId())
+                    || !parent.plan().deployment().equals(declaration.deployment())
+                    || !parent.plan().tenant().equals(request.key().tenant())
+                    || !admission.principal().equals(request.principal())
+                    || !admission.run().equals(request.attempt().plan().run())) {
+                throw new IllegalArgumentException("Original Iceberg group requires its accepted parent and task");
+            }
+        }
+
+        public static StageHeader of(IcebergCompactionAdmission.StageSource source) {
+            return new StageHeader(source.original(), source.declaration(), source.request(), source.metadata());
+        }
+    }
+
+    /** Independently recover the ordinary group's exact SDK inputs on the trusted metadata host. */
+    List<CatalogObjectMembership.Required> ordinaryStageInputs(StageHeader original, Map<String, String> resolved,
+            int windowBytes, int readStreams, Runnable requireOwned);
+}

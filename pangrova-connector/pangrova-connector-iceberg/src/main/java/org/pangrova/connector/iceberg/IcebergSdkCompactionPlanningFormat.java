@@ -2,10 +2,12 @@ package org.pangrova.connector.iceberg;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.filesystem.api.object.ObjectStoreProviders;
+import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CompactionPlanningRequest;
 import org.pangrova.protocol.catalog.IcebergCompactionAdmission;
 import org.pangrova.protocol.catalog.IcebergCompactionPlanningFormat;
 
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
@@ -32,5 +34,14 @@ public final class IcebergSdkCompactionPlanningFormat implements IcebergCompacti
                 });
         return IcebergRetainedCompactionPlanning.openConfigured(original,
                 () -> ObjectStoreProviders.openExplicit(profile));
+    }
+
+    @Override
+    public List<CatalogObjectMembership.Required> ordinaryStageInputs(StageHeader original,
+            Map<String, String> resolved, int windowBytes, int readStreams, Runnable requireOwned) {
+        var scope = original.original().admission().parent().plan().scope();
+        var profile = IcebergReservedWritePlan.resolvedCompactionProfile(original.declaration(), scope, resolved);
+        return IcebergRetainedCompactionStage.readGroup(original, () -> ObjectStoreProviders.openExplicit(profile),
+                windowBytes, readStreams, false, requireOwned).members();
     }
 }

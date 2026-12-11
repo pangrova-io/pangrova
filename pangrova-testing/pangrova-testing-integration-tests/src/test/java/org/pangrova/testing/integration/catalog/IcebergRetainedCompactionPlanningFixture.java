@@ -32,6 +32,7 @@ import org.pangrova.testing.nativefixture.ActualNativeTaskFixture;
 import org.pangrova.protocol.catalog.IcebergCompactionPlanningFormat;
 import org.pangrova.protocol.catalog.IcebergCompactionFinalizationFormat;
 import org.pangrova.server.coordinator.bootstrap.IcebergCompactionFinalizationArtifact;
+import org.pangrova.server.coordinator.bootstrap.IcebergOriginalStageGroups;
 import org.pangrova.protocol.catalog.CompactionPlanningRequest;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.SecurityContext;
@@ -160,7 +161,7 @@ final class IcebergRetainedCompactionPlanningFixture {
                 var completed = IcebergRetainedCompactionWorkerFixture.verify(db, first, retained, wire, context,
                         prepared.page(CompactionPlanPage.Cursor.start(plan)), resolved, nativeRuntime,
                         finalArtifact.map(artifact -> new IcebergRetainedCompactionWorkerFixture.FinalizationCall(
-                                artifact, planner)));
+                                artifact, planner, new IcebergOriginalStageGroups(inventory, resolved, 4096, 4))));
                 if (finalSpool.isPresent()) {
                     try (var drafts = java.nio.file.Files.list(finalSpool.orElseThrow())) {
                         assertThat(drafts).isEmpty();

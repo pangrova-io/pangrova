@@ -15,6 +15,7 @@ import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.connector.iceberg.IcebergCompactionWorkerResources;
 import org.pangrova.connector.iceberg.IcebergReservedFileIO;
 import org.pangrova.server.coordinator.bootstrap.IcebergCompactionFinalizationArtifact;
+import org.pangrova.server.coordinator.bootstrap.IcebergOriginalStageGroups;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog;
 import org.pangrova.protocol.catalog.IcebergCompactionTerminalEvidence;
 import org.pangrova.connector.iceberg.IcebergReservedWritePlan;
@@ -111,7 +112,8 @@ final class IcebergRetainedCompactionWorkerFixture {
         }
     }
 
-    record FinalizationCall(IcebergCompactionFinalizationArtifact artifact, WorkerCompactionPlanningLease planner) {}
+    record FinalizationCall(IcebergCompactionFinalizationArtifact artifact, WorkerCompactionPlanningLease planner,
+            IcebergOriginalStageGroups stageInputs) {}
 
     static Optional<FinalRun> verify(DataSource db, IcebergWriteObjectAuthorityIntegrationTest.Fixture first,
             IcebergCatalogPublication.Retained retained, S3SdkWireFixture.Session wire,
@@ -130,9 +132,9 @@ final class IcebergRetainedCompactionWorkerFixture {
         Path drafts = Files.createDirectory(directory.resolve("drafts"));
         boolean sorted = nativeRuntime.isPresent();
         var sortBudget = nativeRuntime.map(ignored -> NATIVE);
+        var stages = originalStages(context, sorted, finalArtifact);
         var sdk = new IcebergCompactionWorkerResources(context.source().declaration(), original.tenant(), resolved,
-                context.host()::openIcebergCompactionStage, drafts,
-                new IcebergReservedFileIO.Limits(2 * MIB, 4 * MIB, 4096, 4), sortBudget);
+                stages, drafts, new IcebergReservedFileIO.Limits(2 * MIB, 4 * MIB, 4096, 4), sortBudget);
         var node = nativeRuntime.map(ActualNativeTaskFixture::nodePool)
                 .orElseGet(() -> new RootMemoryPool(WORKER, NODE_BYTES).createNodePool(WORKER, NODE_BYTES));
         var tenants = new TenantResourceTracker();
@@ -222,6 +224,25 @@ final class IcebergRetainedCompactionWorkerFixture {
         assertThat(arbitrator.getUsedMemory()).isEqualTo(beforeShared);
         assertThat(tenants.getMemoryUsage(original.tenant())).isZero();
         return published;
+    }
+
+    private static IcebergCompactionAdmission.WorkerAccess originalStages(
+            IcebergRetainedCompactionPlanningFixture.PlanningContext context, boolean sorted,
+            Optional<FinalizationCall> finalArtifact) {
+        IcebergCompactionAdmission.WorkerAccess stages = context.host()::openIcebergCompactionStage;
+        if (!sorted && finalArtifact.isPresent()) {
+            stages = task -> {
+                var source = context.host().openIcebergCompactionStage(task);
+                return new IcebergCompactionAdmission.StageSource(source.original(), source.declaration(),
+                        source.request(), source.metadata(), source.requireActive(), workerSelection -> {
+                            var opened = finalArtifact.orElseThrow().stageInputs().open(source);
+                            assertThat(opened.members().keySet()).containsAll(workerSelection.stream()
+                                    .map(CatalogObjectMembership.Required::uri).toList());
+                            return opened;
+                        });
+            };
+        }
+        return stages;
     }
 
     private static FinalRun publish(DataSource db, IcebergCatalogPublication.Retained retained,

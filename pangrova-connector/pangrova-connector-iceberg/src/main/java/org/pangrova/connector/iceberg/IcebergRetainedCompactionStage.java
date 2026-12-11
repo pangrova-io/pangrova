@@ -7,7 +7,9 @@ import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.connector.iceberg.write.IcebergCompactionMaintenance;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
+import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.IcebergCompactionAdmission;
+import org.pangrova.protocol.catalog.IcebergCompactionPlanningFormat;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
 import org.pangrova.protocol.maintenance.CompactionWorkerResources.NativeSortResources;
 import org.pangrova.protocol.v2.TaskRequest;
@@ -15,6 +17,7 @@ import org.pangrova.protocol.v2.TaskRequest;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Objects;
 import java.util.function.Supplier;
 
@@ -62,37 +65,20 @@ final class IcebergRetainedCompactionStage implements AutoCloseable {
         }
         requireActive.run();
         source.requireActive().run();
-        var original = source.original().admission();
-        var scope = original.parent().plan().scope();
+        var original = IcebergCompactionPlanningFormat.StageHeader.of(source);
+        var scope = original.original().admission().parent().plan().scope();
         var location = IcebergReservedWritePlan.location(source.declaration(), scope.tableRoot());
-        var attempt = source.request().attempt();
-        TableMetadata metadata;
-        IcebergCompactionAdmission.StageObjects access;
-        // Only the original accepted metadata point is opened. The normal SDK's exact group codec supplies the
-        // subsequent object membership request; the host independently binds those receipts to the V249 issuance.
-        try (var header = IcebergRetainedFileIO.openPlanning(scope.tableRoot(), location, stores.get(), uri -> {
-            if (!source.metadata().uri().equals(uri)) {
-                throw new IllegalArgumentException("Iceberg stage metadata is outside the original accepted header");
-            }
-            return source.metadata();
-        }, limits.windowBytes(), limits.readStreams())) {
-            metadata = IcebergCompactionParent.readHeader(original, attempt.plan().table(), header);
-            var selected = new BaseTable(new StaticTableOperations(metadata, header), original.parent().plan()
-                    .qualifiedTable());
-            if (selected.sortOrder().isSorted() != sortedStage) {
-                throw new UnsupportedOperationException("Iceberg stage differs from its original execution owner");
-            }
-            var planning = IcebergCompactionMaintenance.configuredRetainedPlanning(selected);
-            var required = planning.verifiedInputMembers(attempt);
+        var group = readGroup(original, stores, limits.windowBytes(), limits.readStreams(), sortedStage, () -> {
             requireActive.run();
             source.requireActive().run();
-            access = source.groups().open(required);
-        }
+        });
+        var access = source.groups().open(group.members());
         var io = IcebergReservedFileIO.openCompactionStage(request, access.objects(), scope, location, stores.get(),
                 spool, limits, access.members());
         try {
             return new IcebergRetainedCompactionStage(request, source, io,
-                    new BaseTable(new StaticTableOperations(metadata, io), original.parent().plan().qualifiedTable()),
+                    new BaseTable(new StaticTableOperations(group.metadata(), io), original.original().admission()
+                            .parent().plan().qualifiedTable()),
                     sortedStage, () -> {
                         requireActive.run();
                         source.requireActive().run();
@@ -104,6 +90,36 @@ final class IcebergRetainedCompactionStage implements AutoCloseable {
     }
 
     /** The SDK joins its ordinary data writer before independently verified physical objects are reserved/submitted. */
+    /** The exact format-owned group is derived from original task bytes, never selected by a remote peer. */
+    record VerifiedGroup(TableMetadata metadata, List<CatalogObjectMembership.Required> members) {}
+
+    static VerifiedGroup readGroup(IcebergCompactionPlanningFormat.StageHeader source,
+            Supplier<ObjectStoreAccessorProvider> stores, int windowBytes, int readStreams, boolean sorted,
+            Runnable requireActive) {
+        requireActive.run();
+        var original = source.original().admission();
+        var scope = original.parent().plan().scope();
+        var location = IcebergReservedWritePlan.location(source.declaration(), scope.tableRoot());
+        var attempt = source.request().attempt();
+        try (var header = IcebergRetainedFileIO.openPlanning(scope.tableRoot(), location, stores.get(), uri -> {
+            if (!source.metadata().uri().equals(uri)) {
+                throw new IllegalArgumentException("Iceberg stage metadata is outside the original accepted header");
+            }
+            return source.metadata();
+        }, windowBytes, readStreams)) {
+            var metadata = IcebergCompactionParent.readHeader(original, attempt.plan().table(), header);
+            var selected = new BaseTable(new StaticTableOperations(metadata, header),
+                    original.parent().plan().qualifiedTable());
+            if (selected.sortOrder().isSorted() != sorted) {
+                throw new UnsupportedOperationException("Iceberg stage differs from its original execution owner");
+            }
+            var planning = IcebergCompactionMaintenance.configuredRetainedPlanning(selected);
+            var members = planning.verifiedInputMembers(attempt);
+            requireActive.run();
+            return new VerifiedGroup(metadata, members);
+        }
+    }
+
     CompactionStage.Receipt execute(Runnable requireActive) {
         if (sorted != null) throw new IllegalStateException("Iceberg sorted stage requires Native resources");
         return execute(requireActive, null);
