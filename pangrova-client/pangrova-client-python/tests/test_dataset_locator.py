@@ -12,7 +12,8 @@ from pangrova._dataset_locator import (
     LocatorCheckpoint, POSITION, verify_locator_page, consume_locator_page,
     discover_physical_member, discover_physical_members, read_and_confirm_physical_page,
 )
-from pangrova.dataset import DatasetSourceVersion, SnapshotDatasetManifest
+from pangrova.dataset import DatasetPhysicalRead, DatasetSourceVersion, SnapshotDatasetManifest
+from pangrova.dataset_physical import read_physical_dataset_page
 from test_dataset_client import FixtureRest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -47,6 +48,25 @@ class _Flight(flight.FlightServerBase):
         if ticket.ticket != b"admitted":
             raise ValueError("unexpected read ticket")
         return flight.RecordBatchStream(pa.Table.from_batches(self.batches, schema=self.schema))
+
+
+class _LargePhysicalFlight(flight.FlightServerBase):
+    def __init__(self, tls, schema, positions, size):
+        super().__init__(location="grpc+tls://127.0.0.1:0", tls_certificates=[tls])
+        self.schema = schema
+        self.positions = positions
+        self.size = size
+
+    def do_get(self, context, ticket):
+        if ticket.ticket != b"admitted":
+            raise ValueError("unexpected read ticket")
+        def batches():
+            for position in self.positions:
+                yield pa.record_batch([
+                    pa.array([position], pa.int64()),
+                    pa.array([bytes([position % 251]) * self.size], pa.binary()),
+                ], schema=self.schema)
+        return flight.GeneratorStream(self.schema, batches())
 
 
 class _Query:
@@ -423,6 +443,94 @@ class LocatorPageTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "not committed"):
                     consume_locator_page(client, receipt, manifest, INITIAL, SCHEMA, 3, 4096, rejected_commit)
                 self.assertEqual(LocatorCheckpoint.from_token(persisted.read_text()), INITIAL)
+        finally:
+            rest.close()
+            server.shutdown()
+            thread.join(5)
+
+    def test_public_physical_page_streams_large_draft_before_confirmed_eof_and_close(self):
+        for stop_early in (False, True):
+            with self.subTest(stop_early=stop_early), TemporaryDirectory() as directory:
+                self._verify_public_draft(Path(directory), stop_early)
+
+    def _verify_public_draft(self, directory, stop_early):
+        tls = Path(__file__).resolve().parents[3] / (
+            "pangrova-testing/pangrova-testing-integration-tests/src/test/resources/shuffle-fixture/tls")
+        cert, key = tls / "localhost-cert.pem", tls / "localhost-key.pem"
+        schema = pa.schema([pa.field("payload", pa.binary(), metadata={b"unit": b"bytes"})],
+                           metadata={b"dataset": b"multimodal"})
+        wire = pa.schema([pa.field(POSITION, pa.int64(), nullable=False), *schema], metadata=schema.metadata)
+        positions, size = [2, 5, 9, 12, 16], 8 * 1024 * 1024
+        server = _LargePhysicalFlight((cert.read_bytes(), key.read_bytes()), wire, positions, size)
+        thread = Thread(target=server.serve, daemon=True)
+        thread.start()
+        rest = FixtureRest(server, tls=(str(cert), str(key)))
+        try:
+            manifest = SnapshotDatasetManifest("lake", "training", "samples", 7, "a" * 64,
+                                               "c" * 64, ("payload",), rest.retention,
+                                               (DatasetSourceVersion("lake.raw.samples", "ICEBERG", "1"),
+                                                DatasetSourceVersion("media.raw.frames", "LANCE", "7")),
+                                               DatasetPhysicalRead("source-occurrence-locator-v1",
+                                                                   INITIAL.plan_sha256, 64))
+            rest.physical_pages = [{"read": {
+                "manifestSha256": manifest.manifest_sha256, "readId": "fixture-snapshot",
+                "admissionDeadlineEpochMs": rest.read_expiry,
+                "resultEndpoint": {"host": "localhost", "port": server.port,
+                                   "ticket": "admitted", "protocol": "grpc+tls"}},
+                "scope": {"catalog": manifest.catalog, "schema": manifest.schema, "name": manifest.name,
+                          "version": manifest.version, "schemaSha256": manifest.schema_sha256,
+                          "columns": list(schema.names), "checkpointToken": INITIAL.to_token(),
+                          "maxRows": 8}}]
+            test = self
+            checkpoint = directory / "checkpoint"
+            checkpoint.write_text(INITIAL.to_token())
+            path = directory / "uncommitted.arrow"
+            batch_refs = []
+            observed = []
+            with open(path, "wb") as output, pa.ipc.new_stream(output, schema) as writer:
+                class Draft:
+                    def schema(self, observed_schema):
+                        test.assertTrue(observed_schema.equals(schema, check_metadata=True))
+
+                    def append(self, batch):
+                        # The SDK must not keep the previous page batches alive.
+                        test.assertTrue(all(reference() is None for reference in batch_refs))
+                        batch_refs.append(ref(batch))
+                        test.assertFalse(any(event[0] == "GET" and
+                                            event[1].startswith("/v1/query/fixture-snapshot/state")
+                                            for event in rest.events))
+                        test.assertNotIn(("DELETE", "/v1/training-datasets/reads/fixture-snapshot"), rest.events)
+                        observed.append(batch.num_rows)
+                        writer.write_batch(batch)
+                        if stop_early and len(observed) == 2:
+                            raise RuntimeError("caller abandoned draft")
+
+                with rest.client("ordinary-token") as client:
+                    if stop_early:
+                        with self.assertRaisesRegex(RuntimeError, "caller abandoned"):
+                            read_physical_dataset_page(client, manifest, INITIAL, schema, Draft(),
+                                                       max_rows=8, max_bytes=64 * 1024 * 1024, timeout=30)
+                    else:
+                        result = read_physical_dataset_page(client, manifest, INITIAL, schema, Draft(),
+                                                            max_rows=8, max_bytes=64 * 1024 * 1024, timeout=30)
+                        self.assertEqual(result.row_count, len(positions))
+                        self.assertEqual(result.checkpoint,
+                                         LocatorCheckpoint(INITIAL.plan_sha256, INITIAL.member_id, positions[-1], True))
+                        self.assertTrue(any(event[0] == "GET" and
+                                            event[1].startswith("/v1/query/fixture-snapshot/state")
+                                            for event in rest.events))
+                        self.assertFalse(output.closed)
+                        self.assertEqual(checkpoint.read_text(), INITIAL.to_token())
+                self.assertEqual(rest.events.count(("DELETE", "/v1/training-datasets/reads/fixture-snapshot")), 1)
+                self.assertEqual(checkpoint.read_text(), INITIAL.to_token())
+            if not stop_early:
+                self.assertGreater(path.stat().st_size, 40 * 1024 * 1024)
+                with pa.ipc.open_stream(path) as reader:
+                    self.assertTrue(reader.schema.equals(schema, check_metadata=True))
+                    for position, batch in zip(positions, reader):
+                        self.assertEqual(sha256(batch.column(0)[0].as_py()).hexdigest(),
+                                         sha256(bytes([position % 251]) * size).hexdigest())
+                self.assertEqual(observed, [1] * len(positions))
         finally:
             rest.close()
             server.shutdown()

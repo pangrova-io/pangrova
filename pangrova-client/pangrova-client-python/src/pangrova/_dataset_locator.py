@@ -9,10 +9,12 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from re import fullmatch
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeVar
 
 from .dataset import DatasetReadError, SnapshotDatasetManifest, _check_expiry, _epoch_ms
-from .dataset_client import _component, _open_dataset_query_stream, _version_path
+from .dataset_client import (
+    _component, _dataset_deadline, _open_dataset_query_stream, _remaining_timeout, _version_path,
+)
 from .errors import ProtocolError
 from .models import integer, object_value, text
 
@@ -62,6 +64,14 @@ class LocatorCheckpoint:
 
 
 @dataclass(frozen=True, slots=True)
+class LocatorPageCandidate:
+    """Verified candidate only; the caller must publish its draft and checkpoint together."""
+
+    checkpoint: LocatorCheckpoint
+    row_count: int
+
+
+@dataclass(frozen=True, slots=True)
 class VerifiedLocatorPage:
     """The application must commit its work before persisting the returned candidate checkpoint."""
 
@@ -83,6 +93,18 @@ def verify_locator_page(
     a QueryBatchStream whose endpoint is already bound to that execution's exact source revision.
     It must never be applied to arbitrary SQL or inferred from an unnamed dense row offset.
     """
+    batches: list[RecordBatch] = []
+    verified = _verify_locator_page(stream, checkpoint, expected_schema, max_rows, max_bytes, read_id=read_id,
+                                    declare_schema=lambda _: None, append=batches.append)
+    return VerifiedLocatorPage(tuple(batches), verified.checkpoint)
+
+
+def _verify_locator_page(
+    stream: QueryBatchStream, checkpoint: LocatorCheckpoint, expected_schema: Schema,
+    max_rows: int, max_bytes: int, *, read_id: str,
+    declare_schema: Callable[[Schema], None], append: Callable[[RecordBatch], None],
+) -> LocatorPageCandidate:
+    """Stream each bounded verified batch to an uncommitted draft, never advance application state."""
     # The caller should not open an already exhausted member. Every validation
     # failure nevertheless closes a stream already handed to this owned reader.
     with stream:
@@ -102,10 +124,10 @@ def verify_locator_page(
         rows = 0
         bytes_seen = 0
         previous = checkpoint.confirmed_position
-        batches: list[RecordBatch] = []
         # QueryBatchStream already bounds each Flight message and confirms successful terminal EOF.
         if stream.schema is None or not stream.schema.equals(wire_schema, check_metadata=True):
             raise DatasetReadError("Locator stream differs from its admitted schema")
+        declare_schema(expected_schema)
         for batch in stream:
             if not batch.schema.equals(wire_schema, check_metadata=True) or batch.num_rows <= 0:
                 raise DatasetReadError("Locator batch does not match its exact nonempty schema")
@@ -117,14 +139,16 @@ def verify_locator_page(
                 if type(position) is not int or position < 0 or position <= previous:
                     raise DatasetReadError("Locator sequence is null, duplicated or not strictly advancing")
                 previous = position
-            # Strip locator before external application processing. No row is delivered before whole-page validation.
-            batches.append(batch.select(range(1, batch.num_columns)))
+            # The caller may stream into its own uncommitted output. Individual
+            # batches are validated first; only the final candidate follows whole-page EOF and close.
+            append(batch.select(range(1, batch.num_columns)))
+            del batch
         terminal = stream.terminal_status
         if terminal is None or terminal.state != "FINISHED" or terminal.query_id != read_id:
             raise DatasetReadError("Locator page lacks confirmed successful terminal EOF")
     # A full page may still have a successor. Only a short (possibly empty) successful page proves exhaustion.
     candidate = LocatorCheckpoint(checkpoint.plan_sha256, checkpoint.member_id, previous, rows < max_rows)
-    return VerifiedLocatorPage(tuple(batches), candidate)
+    return LocatorPageCandidate(candidate, rows)
 
 
 def _output_projection(manifest: SnapshotDatasetManifest, schema: Schema) -> tuple[str, ...]:
@@ -152,12 +176,30 @@ def consume_locator_page(
     A failed callback cannot advance the returned position. Never retry or persist a
     candidate automatically: application transaction recovery controls replay.
     """
+    page = _consume_locator_receipt(
+        client, receipt, manifest, checkpoint, expected_schema, max_rows, deadline=None,
+        read_page=lambda stream, read_id: verify_locator_page(
+            stream, checkpoint, expected_schema, max_rows, max_bytes, read_id=read_id))
+    # The existing bounded tuple consumer keeps its original atomic application callback.
+    commit(page.batches, page.candidate)
+    return page.candidate
+
+
+_Page = TypeVar("_Page")
+
+
+def _consume_locator_receipt(
+    client: Client, receipt: dict, manifest: SnapshotDatasetManifest,
+    checkpoint: LocatorCheckpoint, expected_schema: Schema, max_rows: int,
+    *, deadline: float | None, read_page: Callable[[QueryBatchStream, str], _Page],
+) -> _Page:
     response = object_value(receipt, "physical Dataset page receipt")
     opened = object_value(response.get("read"), "physical Dataset read receipt")
     read_id = text(opened.get("readId"), "physical Dataset read ID")
     close_path = "/v1/training-datasets/reads/" + _component(read_id)
     primary = None
     try:
+        _remaining_timeout(deadline)
         scope = object_value(response.get("scope"), "physical Dataset page scope")
         expected = {
             "catalog": manifest.catalog, "schema": manifest.schema, "name": manifest.name,
@@ -177,10 +219,9 @@ def consume_locator_page(
             raise ProtocolError("Invalid physical Dataset read deadline") from exc
         if expires > manifest.retention_until:
             raise ProtocolError("Physical Dataset read exceeds immutable retention")
-        # No extra caller deadline: the shared read remains bounded by query_timeout and admission expiry.
         with _open_dataset_query_stream(client, read_id, opened.get("resultEndpoint"), expires,
-                                        operation_deadline=None) as stream:
-            page = verify_locator_page(stream, checkpoint, expected_schema, max_rows, max_bytes, read_id=read_id)
+                                        operation_deadline=deadline) as stream:
+            page = read_page(stream, read_id)
     except BaseException as exc:
         primary = exc
         raise
@@ -191,10 +232,9 @@ def consume_locator_page(
             if primary is None or isinstance(primary, GeneratorExit):
                 raise
             raise primary from cleanup
-    # The query owner has acknowledged close intent; this is still not a GC drain
-    # proof. The application owns its independent checkpoint transaction.
-    commit(page.batches, page.candidate)
-    return page.candidate
+    _remaining_timeout(deadline)
+    # The query owner acknowledged close intent, not an application commit or GC drain proof.
+    return page
 
 
 def _qualification_path(manifest: SnapshotDatasetManifest) -> str:
@@ -326,6 +366,31 @@ def read_and_confirm_physical_page(
     commit: Callable[[tuple[RecordBatch, ...], LocatorCheckpoint], None], *, public: bool = False,
 ) -> LocatorCheckpoint:
     """Private route to the actual Native page owner; no retry or implicit checkpoint advancement."""
+    receipt = _request_locator_page(client, manifest, checkpoint, expected_schema, max_rows, max_bytes,
+                                    public=public, deadline=None)
+    return consume_locator_page(client, receipt, manifest, checkpoint, expected_schema, max_rows, max_bytes, commit)
+
+
+def read_physical_page_to_draft(
+    client: Client, manifest: SnapshotDatasetManifest, checkpoint: LocatorCheckpoint,
+    expected_schema: Schema, max_rows: int, max_bytes: int, *,
+    declare_schema: Callable[[Schema], None], append: Callable[[RecordBatch], None],
+    timeout: float | None = None,
+) -> LocatorPageCandidate:
+    deadline = _dataset_deadline(timeout)
+    receipt = _request_locator_page(client, manifest, checkpoint, expected_schema, max_rows, max_bytes,
+                                    public=True, deadline=deadline)
+    return _consume_locator_receipt(
+        client, receipt, manifest, checkpoint, expected_schema, max_rows, deadline=deadline,
+        read_page=lambda stream, read_id: _verify_locator_page(
+            stream, checkpoint, expected_schema, max_rows, max_bytes, read_id=read_id,
+            declare_schema=declare_schema, append=append))
+
+
+def _request_locator_page(
+    client: Client, manifest: SnapshotDatasetManifest, checkpoint: LocatorCheckpoint,
+    expected_schema: Schema, max_rows: int, max_bytes: int, *, public: bool, deadline: float | None,
+) -> dict:
     _check_expiry(manifest.retention_until)
     if checkpoint.exhausted:
         raise DatasetReadError("Physical Dataset checkpoint member is exhausted")
@@ -340,8 +405,12 @@ def read_and_confirm_physical_page(
     path = _public_path(manifest, checkpoint.plan_sha256) if public else _qualification_path(manifest)
     if public and max_rows > manifest.physical_read.max_page_rows:
         raise ValueError("Locator page exceeds the qualified Dataset budget")
-    _, receipt = client._request_json("POST", path + "/physical-page", body=body)
-    return consume_locator_page(client, receipt, manifest, checkpoint, expected_schema, max_rows, max_bytes, commit)
+    if deadline is None:
+        _, receipt = client._request_json("POST", path + "/physical-page", body=body)
+    else:
+        _, receipt = client._request_json("POST", path + "/physical-page", body=body,
+                                          timeout=_remaining_timeout(deadline))
+    return receipt
 
 
 def iter_physical_member_pages(

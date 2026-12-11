@@ -6,21 +6,56 @@ their Arrow payload transaction, and checkpoint persistence; every page is separ
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 from .dataset import SnapshotDatasetManifest
 from ._dataset_locator import (
     LocatorCheckpoint as PhysicalDatasetCheckpoint,
     LocatorMetadataCursor as PhysicalDatasetMetadataCursor,
     LocatorMemberPage as PhysicalDatasetMemberPage,
+    LocatorPageCandidate as PhysicalDatasetPageCandidate,
     _public_path,
     iter_physical_member_pages,
     consume_physical_member,
+    read_physical_page_to_draft,
 )
 
 if TYPE_CHECKING:
     from pyarrow import RecordBatch, Schema
     from .client import Client
+
+
+class PhysicalDatasetPageDraft(Protocol):
+    """Application-owned, uncommitted draft with synchronous bounded batch writes."""
+
+    def schema(self, schema: Schema) -> None:
+        ...
+
+    def append(self, batch: RecordBatch) -> None:
+        ...
+
+
+def read_physical_dataset_page(
+    client: Client, manifest: SnapshotDatasetManifest, start: PhysicalDatasetCheckpoint,
+    schema: Schema, draft: PhysicalDatasetPageDraft, *, max_rows: int, max_bytes: int,
+    timeout: float | None = None,
+) -> PhysicalDatasetPageCandidate:
+    """Stream one admitted physical page into a caller-owned draft, retaining no page-sized tuple.
+
+    The draft may write Arrow IPC or any application-owned transaction. It is not published or
+    closed by this function. A successful return proves exact Flight EOF, FINISHED and accepted
+    read-close intent; atomically publish the draft and candidate checkpoint yourself. If any
+    stage fails, discard the draft and resume from your previously committed checkpoint.
+    The draft must synchronously consume each batch or own any additional buffering.
+    """
+    if not isinstance(start, PhysicalDatasetCheckpoint):
+        raise ValueError("Expected an application-confirmed physical Dataset checkpoint")
+    if not callable(getattr(draft, "schema", None)) or not callable(getattr(draft, "append", None)):
+        raise ValueError("A caller-owned physical Dataset page draft is required")
+    _public_path(manifest, start.plan_sha256)
+    return read_physical_page_to_draft(
+        client, manifest, start, schema, max_rows, max_bytes,
+        declare_schema=draft.schema, append=draft.append, timeout=timeout)
 
 
 def iter_physical_dataset_members(

@@ -77,6 +77,7 @@ class FixtureRest:
         self.qualification_members = []
         self.qualification_member_pages = []
         self.qualification_pages = []
+        self.physical_pages = []
         self.plan_echo_changes = {}
         now = datetime.now(timezone.utc)
         self.retention = int((now + timedelta(minutes=10)).timestamp() * 1000)
@@ -160,6 +161,10 @@ class FixtureRest:
                     return
                 if self.path.endswith("/qualification/physical-page") and owner.qualification_pages:
                     self._send(200, owner.qualification_pages.pop(0))
+                    return
+                if (self.path.endswith("/physical-page") and "/qualification/" not in self.path
+                        and owner.physical_pages):
+                    self._send(200, owner.physical_pages.pop(0))
                     return
                 if self.path.endswith("/open-snapshot"):
                     owner.opened += 1
