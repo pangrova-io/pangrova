@@ -26,14 +26,15 @@ public record DatasetPhysicalMemberPage(String planSha256, List<DatasetPhysicalC
         }
         String previous = "";
         for (var member : members) {
-            if (!planSha256.equals(member.planSha256()) || member.confirmedPosition() != -1 || member.exhausted()
+            if (!Sha256Digests.equalSha256(planSha256, member.planSha256())
+                    || member.confirmedPosition() != -1 || member.exhausted()
                     || member.memberId().compareTo(previous) <= 0) {
                 throw new IllegalArgumentException("Physical Dataset member starts must advance in the same plan");
             }
             previous = member.memberId();
         }
-        if (next.isPresent() && (members.isEmpty() || !planSha256.equals(next.orElseThrow().planSha256())
-                || !previous.equals(next.orElseThrow().lastMemberId()))) {
+        if (next.isPresent() && (members.isEmpty() || !Sha256Digests.equalSha256(planSha256, next.orElseThrow().planSha256())
+                || !Sha256Digests.equalSha256(previous, next.orElseThrow().lastMemberId()))) {
             throw new IllegalArgumentException("Physical Dataset continuation differs from this immutable page");
         }
     }
