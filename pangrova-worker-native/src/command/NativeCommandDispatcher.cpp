@@ -468,8 +468,9 @@ void handleGetMetrics(const proto::RuntimeCommand& /*cmd*/,
     cache_metrics->set_demotions(stats.numEvict);
     cache_metrics->set_evictions(stats.numEvict);
     cache_metrics->set_ram_used_bytes(stats.tinySize + stats.largeSize);
+    // Velox exposes current resident payload separately from lifetime IO.
     cache_metrics->set_ssd_used_bytes(
-        stats.ssdStats ? stats.ssdStats->bytesWritten : 0);
+        stats.ssdStats ? stats.ssdStats->bytesCached : 0);
     const auto total = stats.numHit + stats.numNew;
     cache_metrics->set_prefetch_hit_rate(
         total > 0
