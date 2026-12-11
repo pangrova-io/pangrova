@@ -6,6 +6,7 @@ import org.pangrova.connector.api.commit.CdcSourceCommitIdentity.OffsetRange;
 import org.pangrova.connector.api.metadata.RealtimeCdcOutputHandle;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.execution.api.ownership.PhysicalWriteIssuance;
+import org.pangrova.persistence.jdbc.api.JdbcConnectionSource;
 import org.pangrova.persistence.jdbc.operation.JdbcExecutionIdentityLock;
 import org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority;
 import org.pangrova.persistence.workflow.api.security.TableControlWriteAuthority;
@@ -34,20 +35,20 @@ import java.util.stream.Collectors;
 
 /** Retains original immutable stage and terminal Native facts under the same existing publication owner. */
 public final class JdbcRealtimeEventPublicationAuthority implements RealtimeEventPublicationAuthority {
-    private final DataSource dataSource;
+    private final JdbcConnectionSource connections;
     private final CurrentModelAuthority models;
     private final TableControlWriteAuthority authority;
 
     public JdbcRealtimeEventPublicationAuthority(DataSource dataSource, CurrentModelAuthority models,
             TableControlWriteAuthority authority) {
-        this.dataSource = Objects.requireNonNull(dataSource);
+        this.connections = Objects.requireNonNull(dataSource)::getConnection;
         this.models = Objects.requireNonNull(models);
         this.authority = Objects.requireNonNull(authority);
     }
 
     @Override
     public void requireObservation(Observation original) {
-        try (var c = dataSource.getConnection()) {
+        try (var c = connections.open()) {
             c.setAutoCommit(false);
             try {
                 AuthorizationTransactionGate.lockPublication(c);
@@ -118,7 +119,7 @@ public final class JdbcRealtimeEventPublicationAuthority implements RealtimeEven
     }
 
     private <T> T withVerifiedCohort(Claim claim, CohortAction<T> action) {
-        try (var connection = dataSource.getConnection()) {
+        try (var connection = connections.open()) {
             connection.setAutoCommit(false);
             try {
                 AuthorizationTransactionGate.lockPublication(connection);

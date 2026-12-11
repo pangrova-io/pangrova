@@ -14,6 +14,7 @@ import org.pangrova.protocol.catalog.RealtimeEventPublicationAuthority.TerminalR
 import org.pangrova.protocol.catalog.RealtimeEventStageReceipts;
 
 import java.net.URI;
+import java.security.MessageDigest;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -171,7 +172,6 @@ final class JdbcRetainedRealtimeEventStages {
     }
 
     private static Stage stage(ResultSet row, Selection selection, String execution) throws SQLException {
-        var base = selection.base();
         var extent = read(row.getString("realtime_event_slot"), Extent.class);
         var terminal = read(row.getString("realtime_event_terminal"), TerminalReceipt.class);
         var issued = read(row.getString("physical_write_allocation"), PhysicalWriteIssuance.class);
@@ -235,9 +235,11 @@ final class JdbcRetainedRealtimeEventStages {
     private static void requireExtent(Selection selection, TerminalReceipt terminal, Extent extent,
             PhysicalWriteIssuance.RealtimeEventExtent issued) {
         var base = selection.base();
-        String shard = CdcEventIdentity.shardId(selection.source(), extent.topic(), extent.partition())
-                .toString().replace("-", "");
-        if (!extent.shardId().equals(shard) || !terminal.shardId().equals(shard)
+        var hex = HexFormat.of();
+        byte[] shard = hex.parseHex(CdcEventIdentity.shardId(selection.source(), extent.topic(), extent.partition())
+                .toString().replace("-", ""));
+        if (!MessageDigest.isEqual(hex.parseHex(extent.shardId()), shard)
+                || !MessageDigest.isEqual(hex.parseHex(terminal.shardId()), shard)
                 || terminal.matchedRows() != extent.rows() || issued == null
                 || !issued.stream().equals(selection.stream()) || !issued.checkpointId().equals(selection.checkpoint())
                 || !issued.sourceProvider().equals(selection.source().provider())

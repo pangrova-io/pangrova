@@ -161,7 +161,7 @@ public final class JdbcIcebergInitialAuthority {
             return execute(c -> {
                 var exact = onlySlot(c, original);
                 if (exact.state() != CatalogWriteObjectState.RESERVED || !exact.slot().uri().equals(uri)
-                        || exact.slot().bytes() != bytes || !exact.slot().sha256().equals(sha256)) {
+                        || exact.slot().bytes() != bytes || !Sha256Digests.equalSha256(exact.slot().sha256(), sha256)) {
                     throw new IllegalStateException("Original CREATE cannot submit another metadata object");
                 }
                 return exact.slot();
