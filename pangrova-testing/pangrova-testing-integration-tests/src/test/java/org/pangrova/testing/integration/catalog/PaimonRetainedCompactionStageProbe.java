@@ -13,6 +13,7 @@ import org.pangrova.coordinator.query.statement.CompactionPageExecution;
 import org.pangrova.coordinator.query.statement.CompactionPlanPreparation;
 import org.pangrova.server.coordinator.bootstrap.PaimonPreparedRecoveryProcess;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonCompactionAuthority;
 import org.pangrova.persistence.coordination.postgresql.lease.JdbcDistributedLease;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
@@ -103,6 +104,8 @@ final class PaimonRetainedCompactionStageProbe {
             return stores.get();
         });
         try {
+            var stageAuthority = worker == null
+                    ? new JdbcPaimonCompactionAuthority(acknowledgement.source(), root.deployment()) : authority;
             var session = new org.pangrova.worker.connector.session.TaskConnectorSession(root.tenant(), admitted.principal(),
                     Set.of(), org.pangrova.protocol.v2.TaskAttemptId.newBuilder().setTaskId("compact-coordinator")
                             .setQueryOrJobId(admitted.run().runId().toString()).build(), root.deployment().catalog(), Map.of());
@@ -123,11 +126,12 @@ final class PaimonRetainedCompactionStageProbe {
             prepareOriginalPrefix(db, planner, plan, coordinatorOpens);
             while (true) {
                 var page = issuePreparedPage(db, planner, plan, cursor, coordinatorOpens);
-                staged.add(stagePage(db, authority, recorded, planner, page, stores, drafts, worker, issuer));
+                staged.add(stagePage(db, stageAuthority, recorded, planner, page, stores, drafts, worker, issuer));
                 assertThat(authority.published(recorded)).isEmpty();
                 if (page.next().isEmpty()) break;
                 cursor = page.next().orElseThrow();
             }
+            if (worker == null) acknowledgement.requireStageSealReplyLost(staged.size());
             requireAllPreparedPagesConsumed(db, plan);
             var completed = authority.completedStages(recorded);
             long expectedInput = 0;

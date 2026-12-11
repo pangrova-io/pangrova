@@ -7,11 +7,14 @@ import java.lang.reflect.Proxy;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** Real commits execute before their local acknowledgement is lost; no catalog or SDK result is synthesized. */
 final class PaimonCommitAcknowledgementFixture {
+    private final AtomicBoolean sealReplyLost = new AtomicBoolean();
+    private final AtomicInteger sealUpdates = new AtomicInteger();
     private final AtomicBoolean startReplyLost = new AtomicBoolean();
     private final AtomicBoolean retainReplyLost = new AtomicBoolean();
     private final AtomicBoolean publishReplyLost = new AtomicBoolean();
@@ -29,6 +32,11 @@ final class PaimonCommitAcknowledgementFixture {
     }
 
     DataSource source() { return source; }
+
+    void requireStageSealReplyLost(int expectedStages) {
+        assertThat(sealReplyLost).isTrue();
+        assertThat(sealUpdates).hasValue(expectedStages);
+    }
 
     void requireAllRepliesLost() {
         assertThat(startReplyLost).isTrue();
@@ -48,7 +56,11 @@ final class PaimonCommitAcknowledgementFixture {
         return (Connection) Proxy.newProxyInstance(Connection.class.getClassLoader(),
                 new Class<?>[]{Connection.class}, (proxy, method, arguments) -> {
                     if (method.getName().equals("prepareStatement") && arguments[0] instanceof String sql) {
-                        if (sql.contains("INSERT INTO paimon_compaction_preparation_starts(")) {
+                        if (sql.contains("UPDATE paimon_compaction_stage_executions")
+                                && sql.contains("SET sealed_at=clock_timestamp()")) {
+                            sealUpdates.incrementAndGet();
+                            phase.set(sealReplyLost);
+                        } else if (sql.contains("INSERT INTO paimon_compaction_preparation_starts(")) {
                             phase.set(startReplyLost);
                         } else if (sql.contains("INSERT INTO paimon_catalog_preparations(")) {
                             phase.set(retainReplyLost);

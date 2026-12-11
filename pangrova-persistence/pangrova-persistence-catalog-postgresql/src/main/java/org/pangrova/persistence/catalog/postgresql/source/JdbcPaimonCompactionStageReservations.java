@@ -16,8 +16,10 @@ import java.sql.ResultSet;
 import java.util.HexFormat;
 import java.util.Iterator;
 import java.util.NoSuchElementException;
+import java.util.Optional;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /** One existing physical Worker issuance, with V183 reservation transitions and V256 output agreement. */
 final class JdbcPaimonCompactionStageReservations implements PaimonCompactionAuthority.StageReservations {
@@ -205,53 +207,85 @@ final class JdbcPaimonCompactionStageReservations implements PaimonCompactionAut
                         Sha256Digests.sha256Hex(receipt.receiptReference()))) {
             throw new IllegalArgumentException("Paimon SDK stage receipt differs from its admitted output");
         }
-        var scope = plan.root().scope();
-        transaction(c -> {
-            // Serialize seal against all V183 mutations on the same physical execution.
-            try (var lock = c.prepareStatement("""
-                    SELECT 1 FROM paimon_compaction_stage_executions
-                    WHERE issuance_event=? AND fingerprint=? AND sealed_at IS NULL FOR UPDATE
-                    """)) {
-                lock.setObject(1, event());
-                lock.setString(2, plan.fingerprint());
-                try (var rows = lock.executeQuery()) {
-                    if (!rows.next()) throw new IllegalStateException("Paimon original stage is absent or sealed");
-                }
-            }
-            PaimonStageOutputCommitment actual;
-            try (var select = c.prepareStatement("""
-                    SELECT uri,object_version,bytes,sha256,state,storage_scope
-                    FROM paimon_reserved_append_objects WHERE compaction_issuance_event=?
-                    ORDER BY convert_to(uri,'UTF8')
-                    """)) {
-                select.setObject(1, event());
-                select.setFetchSize(256);
-                try (var rows = select.executeQuery()) {
-                    actual = PaimonStageOutputCommitment.retained(scope, new VerifiedRows(rows));
-                }
-            }
-            if (!actual.equals(outputs)) {
-                throw new IllegalStateException("Paimon selected outputs differ from original verified reservations");
-            }
-            try (var update = c.prepareStatement("""
-                    UPDATE paimon_compaction_stage_executions
-                    SET sealed_at=clock_timestamp(),output_inventory_sha256=?,output_membership_sha256=?,
-                        receipt_reference=?,output_object_count=?,output_file_count=?,output_bytes=?
-                    WHERE issuance_event=? AND fingerprint=? AND sealed_at IS NULL
-                    """)) {
-                update.setString(1, receipt.outputInventorySha256());
-                update.setString(2, actual.membershipSha256());
-                update.setString(3, receipt.receiptReference());
-                update.setInt(4, actual.objectCount());
-                update.setInt(5, receipt.outputFiles());
-                update.setLong(6, receipt.outputBytes());
-                update.setObject(7, event());
-                update.setString(8, plan.fingerprint());
-                if (update.executeUpdate() != 1) throw new IllegalStateException("Paimon original stage seal was lost");
-            }
-            return null;
-        });
+        var updated = new AtomicBoolean();
+        JdbcPaimonCommitAcknowledgement.confirm(() -> transaction(c -> {
+            retainOutputSeal(c, receipt, outputs);
+            updated.set(true);
+            return Boolean.TRUE;
+        }), () -> updated.get() ? transaction(c -> observeOutputSeal(c, receipt, outputs)) : Optional.empty());
     }
+
+    private void retainOutputSeal(Connection c, CompactionStage.Receipt receipt, PaimonStageOutputCommitment outputs)
+            throws SQLException {
+        var scope = plan.root().scope();
+        // Serialize seal against all V183 mutations on the same physical execution.
+        try (var lock = c.prepareStatement("""
+                SELECT 1 FROM paimon_compaction_stage_executions
+                WHERE issuance_event=? AND fingerprint=? AND sealed_at IS NULL FOR UPDATE
+                """)) {
+            lock.setObject(1, event());
+            lock.setString(2, plan.fingerprint());
+            try (var rows = lock.executeQuery()) {
+                if (!rows.next()) throw new IllegalStateException("Paimon original stage is absent or sealed");
+            }
+        }
+        PaimonStageOutputCommitment actual;
+        try (var select = c.prepareStatement("""
+                SELECT uri,object_version,bytes,sha256,state,storage_scope
+                FROM paimon_reserved_append_objects WHERE compaction_issuance_event=?
+                ORDER BY convert_to(uri,'UTF8')
+                """)) {
+            select.setObject(1, event());
+            select.setFetchSize(256);
+            try (var rows = select.executeQuery()) {
+                actual = PaimonStageOutputCommitment.retained(scope, new VerifiedRows(rows));
+            }
+        }
+        if (!actual.equals(outputs)) {
+            throw new IllegalStateException("Paimon selected outputs differ from original verified reservations");
+        }
+        try (var update = c.prepareStatement("""
+                UPDATE paimon_compaction_stage_executions
+                SET sealed_at=clock_timestamp(),output_inventory_sha256=?,output_membership_sha256=?,
+                    receipt_reference=?,output_object_count=?,output_file_count=?,output_bytes=?
+                WHERE issuance_event=? AND fingerprint=? AND sealed_at IS NULL
+                """)) {
+            update.setString(1, receipt.outputInventorySha256());
+            update.setString(2, actual.membershipSha256());
+            update.setString(3, receipt.receiptReference());
+            update.setInt(4, actual.objectCount());
+            update.setInt(5, receipt.outputFiles());
+            update.setLong(6, receipt.outputBytes());
+            update.setObject(7, event());
+            update.setString(8, plan.fingerprint());
+            if (update.executeUpdate() != 1) throw new IllegalStateException("Paimon original stage seal was lost");
+        }
+    }
+
+    /** The same live issuance may confirm its exact V256 seal without writing again. */
+    private Optional<Boolean> observeOutputSeal(Connection c, CompactionStage.Receipt receipt,
+            PaimonStageOutputCommitment outputs) throws SQLException {
+        // V256 makes both this first seal and its verified reservations immutable.
+        try (var select = c.prepareStatement("""
+                SELECT 1 FROM paimon_compaction_stage_executions
+                WHERE issuance_event=? AND fingerprint=? AND sealed_at IS NOT NULL
+                    AND receipt_reference=? AND output_inventory_sha256=? AND output_membership_sha256=?
+                    AND output_object_count=? AND output_file_count=? AND output_bytes=?
+                """)) {
+            select.setObject(1, event());
+            select.setString(2, plan.fingerprint());
+            select.setString(3, receipt.receiptReference());
+            select.setString(4, receipt.outputInventorySha256());
+            select.setString(5, outputs.membershipSha256());
+            select.setInt(6, outputs.objectCount());
+            select.setInt(7, receipt.outputFiles());
+            select.setLong(8, outputs.bytes());
+            try (var rows = select.executeQuery()) {
+                return rows.next() ? Optional.of(Boolean.TRUE) : Optional.empty();
+            }
+        }
+    }
+
     private static final class VerifiedRows implements Iterator<CatalogObjectMembership.Receipt> {
         private final ResultSet rows;
         private boolean loaded;
