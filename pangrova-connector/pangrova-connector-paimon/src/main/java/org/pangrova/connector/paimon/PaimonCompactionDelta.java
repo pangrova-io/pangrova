@@ -2,6 +2,11 @@ package org.pangrova.connector.paimon;
 
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.sink.CommitMessageImpl;
+
+import java.io.IOException;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -87,6 +92,126 @@ final class PaimonCompactionDelta {
         produced.sort(ORDER);
         checkpoint.run();
         return new Delta(removed, produced, rewrittenRows, inputBytes, outputBytes);
+    }
+
+    /**
+     * Fixed-key successor structure, independent of the Worker execution proof.
+     * Physical counts may decrease when superseded rows disappear. Every new
+     * or removed SDK descriptor must belong to one settled complete bucket;
+     * unchanged files preserve their key bounds, sequences, levels and objects.
+     * Delta.rows is the rewritten physical input count, not logical rows.
+     */
+    static Delta inspectFixedPrimaryKey(FileStoreTable table, Snapshot originalSnapshot,
+            PaimonManifestClosure.FixedPrimaryKeySelection original, Snapshot candidateSnapshot,
+            PaimonManifestClosure.FixedPrimaryKeySelection candidate,
+            Iterable<PaimonCompactionStageMessage.Verified> stages, Runnable checkpoint) throws IOException {
+        checkpoint.run();
+        requireSuccessor(originalSnapshot, candidateSnapshot);
+        original.requireOriginal(table, originalSnapshot);
+        candidate.requireOriginal(table, candidateSnapshot);
+        if (!PaimonFixedPrimaryKeyCompaction.supports(table)) {
+            throw new IOException("Fixed primary-key candidate lacks its original SDK cohort");
+        }
+        var changes = fixedChanges(table, original, candidate, checkpoint);
+        var effects = new ArrayList<PaimonCompactionStageMessage.FileEffect>();
+        for (var stage : stages) {
+            checkpoint.run();
+            if (!(stage.message() instanceof CommitMessageImpl message)
+                    || effects.size() >= PaimonManifestClosure.Budget.MAX_OBJECTS) {
+                throw new IOException("Fixed primary-key successor exceeds the original SDK effects bound");
+            }
+            var inspected = PaimonFixedPrimaryKeyCompaction.inspectEffects(table, originalSnapshot,
+                    message.partition(), message.bucket(), original, message, checkpoint);
+            matchFixedMetadata(table, message, changes.removedMetadata(), inspected.before(), checkpoint);
+            matchFixedMetadata(table, message, changes.producedMetadata(), inspected.after(), checkpoint);
+            effects.add(stage.effect());
+        }
+        if (!changes.removedMetadata().isEmpty() || !changes.producedMetadata().isEmpty()) {
+            throw new IOException("Fixed primary-key successor differs from its settled SDK descriptors");
+        }
+        reconcileStages(changes.removed(), changes.produced(), effects, checkpoint);
+        requireFixedAccounting(originalSnapshot, original, candidateSnapshot, candidate, changes);
+        changes.removed().sort(ORDER);
+        changes.produced().sort(ORDER);
+        checkpoint.run();
+        return new Delta(changes.removed(), changes.produced(), sumRows(changes.removed()),
+                sumBytes(changes.removed()), sumBytes(changes.produced()));
+    }
+
+    private record FixedChanges(List<PaimonManifestClosure.DataFile> removed,
+            List<PaimonManifestClosure.DataFile> produced, Map<String, String> removedMetadata,
+            Map<String, String> producedMetadata) {}
+
+    private static FixedChanges fixedChanges(FileStoreTable table,
+            PaimonManifestClosure.FixedPrimaryKeySelection original,
+            PaimonManifestClosure.FixedPrimaryKeySelection candidate, Runnable checkpoint) throws IOException {
+        var removed = new ArrayList<PaimonManifestClosure.DataFile>();
+        var produced = new ArrayList<PaimonManifestClosure.DataFile>();
+        var oldMetadata = new HashMap<String, String>();
+        var newMetadata = new HashMap<String, String>();
+        for (var file : original.physical().dataFiles().values()) {
+            checkpoint.run();
+            var current = candidate.physical().dataFiles().get(file.uri());
+            String descriptor = fixedDescriptor(table, original, file);
+            if (current == null) {
+                removed.add(file);
+                oldMetadata.put(file.uri(), descriptor);
+            } else if (!file.equals(current) || !descriptor.equals(fixedDescriptor(table, candidate, current))) {
+                throw new IOException("Fixed primary-key compact changed an unchanged SDK descriptor");
+            }
+        }
+        for (var file : candidate.physical().dataFiles().values()) {
+            checkpoint.run();
+            if (!original.physical().dataFiles().containsKey(file.uri())) {
+                produced.add(file);
+                newMetadata.put(file.uri(), fixedDescriptor(table, candidate, file));
+            }
+        }
+        if (removed.isEmpty() || produced.isEmpty()) {
+            throw new IOException("Fixed primary-key successor needs an exact nonempty rewrite");
+        }
+        return new FixedChanges(removed, produced, oldMetadata, newMetadata);
+    }
+
+    private static String fixedDescriptor(FileStoreTable table,
+            PaimonManifestClosure.FixedPrimaryKeySelection selection, PaimonManifestClosure.DataFile file)
+            throws IOException {
+        return PaimonFixedPrimaryKeyCompaction.descriptor(table, file.partition(), file.bucket(), file.totalBuckets(),
+                selection.sdkFiles().get(file.uri()));
+    }
+
+    private static void matchFixedMetadata(FileStoreTable table, CommitMessageImpl message,
+            Map<String, String> expected, List<DataFileMeta> actual, Runnable checkpoint) throws IOException {
+        var layout = table.store().pathFactory().createDataFilePathFactory(message.partition(), message.bucket());
+        for (var file : actual) {
+            checkpoint.run();
+            String path = layout.toPath(file).toString();
+            String descriptor = PaimonFixedPrimaryKeyCompaction.descriptor(table, message.partition(),
+                    message.bucket(), message.totalBuckets(), file);
+            if (!expected.remove(path, descriptor)) {
+                throw new IOException("Fixed primary-key candidate differs from its exact settled SDK metadata");
+            }
+        }
+    }
+
+    private static void requireFixedAccounting(Snapshot originalSnapshot,
+            PaimonManifestClosure.FixedPrimaryKeySelection original, Snapshot candidateSnapshot,
+            PaimonManifestClosure.FixedPrimaryKeySelection candidate, FixedChanges changes) throws IOException {
+        long oldRows = sumRows(original.physical().dataFiles().values());
+        long newRows = sumRows(candidate.physical().dataFiles().values());
+        long effect = Math.subtractExact(sumRows(changes.produced()), sumRows(changes.removed()));
+        if (oldRows != originalSnapshot.totalRecordCount() || newRows != candidateSnapshot.totalRecordCount()
+                || Math.subtractExact(newRows, oldRows) != effect || candidateSnapshot.deltaRecordCount() != effect) {
+            throw new IOException("Fixed primary-key physical record counters differ from the official SDK delta");
+        }
+    }
+
+    private static long sumRows(java.util.Collection<PaimonManifestClosure.DataFile> files) {
+        return files.stream().mapToLong(PaimonManifestClosure.DataFile::rows).reduce(0, Math::addExact);
+    }
+
+    private static long sumBytes(java.util.Collection<PaimonManifestClosure.DataFile> files) {
+        return files.stream().mapToLong(PaimonManifestClosure.DataFile::bytes).reduce(0, Math::addExact);
     }
 
     private static void requireSuccessor(Snapshot originalSnapshot, Snapshot candidateSnapshot) {

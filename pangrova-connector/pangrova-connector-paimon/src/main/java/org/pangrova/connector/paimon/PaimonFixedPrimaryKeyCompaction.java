@@ -52,12 +52,14 @@ final class PaimonFixedPrimaryKeyCompaction {
 
     record LogicalRows(long count, String digest) {}
 
-    record Verified(LogicalRows rows, List<DataFileMeta> before, List<DataFileMeta> after) {
-        Verified {
+    record Effects(List<DataFileMeta> before, List<DataFileMeta> after) {
+        Effects {
             before = List.copyOf(before);
             after = List.copyOf(after);
         }
     }
+
+    record Verified(LogicalRows rows, Effects effects) {}
 
     /** The exact SDK descriptor retains key bounds, sequence interval, level and immutable file identity. */
     static String descriptor(FileStoreTable table, BinaryRow partition, int bucket, int totalBuckets,
@@ -107,12 +109,30 @@ final class PaimonFixedPrimaryKeyCompaction {
     static Verified verify(FileStoreTable table, Snapshot parent, BinaryRow partition, int bucket,
             PaimonManifestClosure.FixedPrimaryKeySelection selected, CommitMessage message,
             IOManager io, long maxRowBytes, Runnable checkpoint) throws IOException {
+        if (maxRowBytes <= 0) throw new IOException("Fixed primary-key logical proof needs an explicit row bound");
+        var effects = inspectEffects(table, parent, partition, bucket, selected, message, checkpoint);
+        long maxRows = 0;
+        for (var file : effects.before()) maxRows = Math.addExact(maxRows, file.rowCount());
+        var oldRows = logical(table, parent.id(), partition, bucket, effects.before(), io,
+                maxRows, maxRowBytes, checkpoint);
+        var newRows = logical(table, parent.id(), partition, bucket, effects.after(), io,
+                maxRows, maxRowBytes, checkpoint);
+        if (!oldRows.equals(newRows)) {
+            throw new IOException("Fixed primary-key SDK compact changed the original logical rows");
+        }
+        checkpoint.run();
+        return new Verified(oldRows, effects);
+    }
+
+    /** Independent structural effect proof; does not read row data or establish a Worker execution. */
+    static Effects inspectEffects(FileStoreTable table, Snapshot parent, BinaryRow partition, int bucket,
+            PaimonManifestClosure.FixedPrimaryKeySelection selected, CommitMessage message, Runnable checkpoint)
+            throws IOException {
         selected.requireOriginal(table, parent);
         var expected = selected.completeBucket(bucket);
         if (!supports(table) || parent.schemaId() != table.schema().id() || parent.version() != 3
                 || partition.getFieldCount() != 0 || bucket < 0 || bucket >= table.coreOptions().bucket()
-                || expected.size() < 2 || expected.size() > PaimonCompactionStageMessage.MAX_FILES
-                || maxRowBytes <= 0) {
+                || expected.size() < 2 || expected.size() > PaimonCompactionStageMessage.MAX_FILES) {
             throw new IOException("Fixed primary-key compaction requires its bounded original complete bucket");
         }
         checkpoint.run();
@@ -128,18 +148,9 @@ final class PaimonFixedPrimaryKeyCompaction {
         if (!java.util.Collections.disjoint(oldObjects, newObjects)) {
             throw new IOException("Fixed primary-key reused or promoted files are not qualified for new output");
         }
-        // Validate the new physical descriptors, independently of the logical read.
         descriptors(table, partition, bucket, totalBuckets, effects.compactAfter(), checkpoint);
-        long maxRows = 0;
-        for (var file : expected) maxRows = Math.addExact(maxRows, file.rowCount());
-        var oldRows = logical(table, parent.id(), partition, bucket, expected, io, maxRows, maxRowBytes, checkpoint);
-        var newRows = logical(table, parent.id(), partition, bucket, effects.compactAfter(),
-                io, maxRows, maxRowBytes, checkpoint);
-        if (!oldRows.equals(newRows)) {
-            throw new IOException("Fixed primary-key SDK compact changed the original logical rows");
-        }
         checkpoint.run();
-        return new Verified(oldRows, effects.compactBefore(), effects.compactAfter());
+        return new Effects(effects.compactBefore(), effects.compactAfter());
     }
 
     private static CommitMessageImpl requireMessage(Snapshot parent, BinaryRow partition, int bucket, int total,

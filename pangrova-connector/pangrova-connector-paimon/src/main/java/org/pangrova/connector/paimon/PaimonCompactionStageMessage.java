@@ -75,19 +75,39 @@ final class PaimonCompactionStageMessage {
             IOManager spill, long maxRowBytes, Runnable checkpoint) throws IOException {
         var verified = PaimonFixedPrimaryKeyCompaction.verify(table, parent, BinaryRow.EMPTY_ROW, bucket,
                 selected, message, spill, maxRowBytes, checkpoint);
+        var effect = fixedPrimaryKeyEffect(table, bucket, verified.effects(), checkpoint);
+        byte[] wire = PaimonCommitMessageCodec.encode(message);
+        return new Encoded(wire, Sha256Digests.sha256Hex(wire), effect.removed(), effect.produced());
+    }
+
+    /** Original receipt message structure only; the executed stage and exact output receipts remain separate. */
+    static Verified decodeFixedPrimaryKey(FileStoreTable table, Snapshot parent,
+            PaimonManifestClosure.FixedPrimaryKeySelection selected, int bucket, byte[] wire, Runnable checkpoint)
+            throws IOException {
+        var message = PaimonCommitMessageCodec.decode(wire);
+        var inspected = PaimonFixedPrimaryKeyCompaction.inspectEffects(
+                table, parent, BinaryRow.EMPTY_ROW, bucket, selected, message, checkpoint);
+        if (!Arrays.equals(wire, PaimonCommitMessageCodec.encode(message))) {
+            throw new IOException("Fixed primary-key compact message differs from its canonical SDK wire");
+        }
+        return new Verified(message, wire.length, Sha256Digests.sha256Hex(wire),
+                fixedPrimaryKeyEffect(table, bucket, inspected, checkpoint));
+    }
+
+    private static FileEffect fixedPrimaryKeyEffect(FileStoreTable table, int bucket,
+            PaimonFixedPrimaryKeyCompaction.Effects inspected, Runnable checkpoint) {
         int total = table.coreOptions().bucket();
         var removed = new ArrayList<PaimonManifestClosure.DataFile>();
         var produced = new ArrayList<PaimonManifestClosure.DataFile>();
-        for (var file : verified.before()) {
+        for (var file : inspected.before()) {
             checkpoint.run();
             removed.add(PaimonCompactionMaintenance.buildDataFile(table, BinaryRow.EMPTY_ROW, bucket, total, file));
         }
-        for (var file : verified.after()) {
+        for (var file : inspected.after()) {
             checkpoint.run();
             produced.add(PaimonCompactionMaintenance.buildDataFile(table, BinaryRow.EMPTY_ROW, bucket, total, file));
         }
-        byte[] wire = PaimonCommitMessageCodec.encode(message);
-        return new Encoded(wire, Sha256Digests.sha256Hex(wire), removed, produced);
+        return new FileEffect(removed, produced);
     }
 
     /** Revalidates the original Worker receipt and returns the same verified SDK message to its owner. */

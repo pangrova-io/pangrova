@@ -79,8 +79,14 @@ class PaimonFixedPrimaryKeyCompactionTest {
                 assertThat(result.output().physicalObjects()).isPositive();
             }
             // The original stage has joined its owned SDK executor before the separate publication.
+            var originalAgain = PaimonManifestClosure.inspectFixedPrimaryKeySelection(
+                    table, parent, table.fileIO(), budget, () -> {});
+            var settled = PaimonCompactionStageMessage.decodeFixedPrimaryKey(
+                    table, parent, originalAgain, 0, result.message().wire(), () -> {});
+            assertThat(settled.digest()).isEqualTo(result.message().digest());
+            assertThat(settled.effect()).isEqualTo(result.message().effect());
             try (var commit = table.newCommit(user)) {
-                commit.commit(List.of(PaimonCommitMessageCodec.decode(result.message().wire())));
+                commit.commit(List.of(settled.message()));
             }
             catalog.invalidateTable(TABLE);
             var current = (FileStoreTable) catalog.getTable(TABLE);
@@ -88,6 +94,11 @@ class PaimonFixedPrimaryKeyCompactionTest {
             var snapshot = current.latestSnapshot().orElseThrow();
             var currentSelection = PaimonManifestClosure.inspectFixedPrimaryKeySelection(
                     current, snapshot, current.fileIO(), budget, () -> {});
+            var delta = PaimonCompactionDelta.inspectFixedPrimaryKey(current, parent, selected,
+                    snapshot, currentSelection, List.of(settled), () -> {});
+            assertThat(delta.removed()).hasSize(decoded.files().size());
+            assertThat(delta.produced()).hasSize(result.message().produced().size());
+            assertThat(snapshot.totalRecordCount()).isLessThan(parent.totalRecordCount());
             var live = new ArrayList<String>();
             var currentEntries = current.store().newScan().withSnapshot(snapshot).readFileIterator();
             while (currentEntries.hasNext()) live.add(currentEntries.next().file().fileName());
