@@ -325,6 +325,34 @@ class DynamicTableMaterializationE2ETest extends SqlE2ETestBase {
     }
 
     @Test
+    void manualRefreshUsesTheDefinitionSchemaForUnqualifiedSources() {
+        String suffix = Long.toHexString(System.nanoTime());
+        String otherSchema = "refresh_caller_" + suffix;
+        String table = "dt_scoped_source_" + suffix;
+        String source = CATALOG + "." + SCHEMA + "." + table;
+        String other = CATALOG + "." + otherSchema + "." + table;
+        String logical = CATALOG + "." + SCHEMA + ".dt_scoped_rollup_" + suffix;
+        sqlRunner.executeDdl("CREATE SCHEMA " + CATALOG + "." + otherSchema);
+        sqlRunner.executeDdl("CREATE TABLE " + source + " (id BIGINT)");
+        sqlRunner.executeDdl("CREATE TABLE " + other + " (id BIGINT)");
+        sqlRunner.execute("INSERT INTO " + source + " VALUES (17)");
+        sqlRunner.execute("INSERT INTO " + other + " VALUES (900)");
+        executeWithBoundSession("CREATE DYNAMIC TABLE " + logical
+                + " REFRESH_MODE = SNAPSHOT AS SELECT id FROM " + table,
+                java.util.Map.of("catalog", CATALOG, "schema", SCHEMA));
+        assertThat(sqlRunner.execute("SELECT id FROM " + logical))
+                .extracting(row -> row.getLong("id")).containsExactly(17L);
+
+        sqlRunner.execute("INSERT INTO " + source + " VALUES (23)");
+        var refresh = java.util.Map.of("catalog", CATALOG, "schema", otherSchema);
+        assertThat(executeWithBoundSession("SELECT id FROM " + table, refresh))
+                .extracting(row -> row.getLong("id")).containsExactly(900L);
+        executeWithBoundSession("ALTER DYNAMIC TABLE " + logical + " REFRESH", refresh);
+        assertThat(sqlRunner.execute("SELECT id FROM " + logical + " ORDER BY id"))
+                .extracting(row -> row.getLong("id")).containsExactly(17L, 23L);
+    }
+
+    @Test
     void incrementalAndFullRefreshesAgreeOnTheSameSource() throws Exception {
         String suffix = Long.toHexString(System.nanoTime());
         String sourceTable = "dt_oracle_source_" + suffix;

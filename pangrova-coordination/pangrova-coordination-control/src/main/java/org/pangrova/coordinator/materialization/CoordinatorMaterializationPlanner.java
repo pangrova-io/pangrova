@@ -102,7 +102,7 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
     @Override
     public PlannedDefinition plan(PlanningRequest request) {
         ConnectorSession connectorSession = SessionContextConverter.toConnectorSession(
-                planningSession(request.sessionProperties()));
+                withDefinitionProperties(session, request.sessionProperties()));
         PlannedQuery planned = compiler.forSession(connectorSession)
                 .compileDefinitionQuery(request.definitionSql());
         OutputSchema schema = outputSchema(planned);
@@ -313,9 +313,10 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
         return true;
     }
 
-    private QuerySession planningSession(Map<String, String> requestProperties) {
+    /** Resolves SQL defaults consistently while preserving the original typed query and read authorities. */
+    static QuerySession withDefinitionProperties(QuerySession session, Map<String, String> definitionProperties) {
         Map<String, String> properties = new java.util.HashMap<>(session.sessionProperties());
-        properties.putAll(requestProperties);
+        properties.putAll(definitionProperties);
         return session.withSessionProperties(properties);
     }
 

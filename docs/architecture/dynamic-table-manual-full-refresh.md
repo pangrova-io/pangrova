@@ -100,7 +100,9 @@ DROP DYNAMIC TABLE iceberg.sales.orders_rollup CASCADE;
 
 - The definition revision, its captured session defaults, and the definer
   identity are immutable; a later refresh re-plans the stored definition under
-  the same authority.
+  the same authority. The candidate schema and Native INSERT use those same
+  defaults. An unqualified source resolves in the definition schema, not the
+  caller's current schema when they issue `ALTER ... REFRESH`.
 - An attempt belongs to one query execution. A retry with the same command
   identity reconciles the reserved attempt instead of launching native work
   again, and a settled attempt returns its original commit evidence.

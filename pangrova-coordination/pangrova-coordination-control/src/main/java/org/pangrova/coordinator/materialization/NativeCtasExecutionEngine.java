@@ -1,6 +1,7 @@
 package org.pangrova.coordinator.materialization;
 
 import org.pangrova.query.api.enums.QueryState;
+import org.pangrova.query.api.session.QuerySession;
 
 import java.time.Instant;
 import java.util.LinkedHashMap;
@@ -131,16 +132,16 @@ public final class NativeCtasExecutionEngine implements ExecutionEngine {
      * session properties can never reach these maps: the converter strips both
      * selector prefixes before binding.</p>
      */
-    private StatementExecutionContext scopedContext(ExecutionRequest request,
+    StatementExecutionContext scopedContext(ExecutionRequest request,
             java.util.Optional<MaterializationRetainedAdmission> qualified) {
         Map<SourceRef, ChangeSetPlan> changeSets = request.plan()
                 .map(RefreshPlan::changeSets).orElse(Map.of());
         requireQualifiedSelection(changeSets);
         UserIdentity definer = new UserIdentity(request.definition().definer().name(),
                 request.definition().definerGroups(), Map.of(), Instant.now());
-        org.pangrova.query.api.session.QuerySession session =
-                context.session().withUserIdentity(definer)
-                        .withInternalMaterializationExecution();
+        QuerySession session = CoordinatorMaterializationPlanner.withDefinitionProperties(
+                context.session().withUserIdentity(definer).withInternalMaterializationExecution(),
+                request.definition().sessionProperties());
         if (qualified.isPresent()) {
             return new StatementExecutionContext(context.stateMachine(), context.queryId(),
                     qualified.orElseThrow().bindReadSession(session));
