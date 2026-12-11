@@ -181,5 +181,11 @@ final class PaimonRetainedMowMaintenance {
                 budget.maxInputObjects(), budget.maxInputBytes(), active);
     }
 
+    /** Release only this retained session's plan cache, not the shared FileIO or stage owner. */
+    void releasePlan() {
+        groups = null;
+        plan = null;
+    }
+
     PaimonManifestClosure.MowSelection original() { return original; }
 }
