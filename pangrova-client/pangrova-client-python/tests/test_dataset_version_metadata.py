@@ -4,11 +4,13 @@ from dataclasses import FrozenInstanceError, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 from pangrova import Client, ProtocolError, RequestError
-from pangrova.dataset import DatasetRangeExpired, DatasetSourceVersion
+from pangrova.dataset import DatasetRangeExpired, DatasetRangeRequest, DatasetSourceVersion
 from pangrova.dataset_client import (
-    get_dataset_version_status, get_materialized_dataset_manifest, get_snapshot_dataset_manifest,
+    DatasetPage,
+    get_dataset_version_status, get_materialized_dataset_manifest, get_snapshot_dataset_manifest, next_dataset_page,
 )
 from test_client import CoordinatorFixture, coordinator
 
@@ -104,6 +106,51 @@ class DatasetVersionMetadataTest(unittest.TestCase):
                 retired = get_dataset_version_status(client, "lake", "training", "samples", 7)
                 self.assertEqual(retired.state, "RETIRED")
                 self.assertEqual(retired.source_versions, status.source_versions)
+
+    def test_public_page_deadline_also_bounds_exact_local_page_conversion(self):
+        start = 9007199254740993
+        stop = start + 5
+        expires = datetime.now(timezone.utc) + timedelta(minutes=5)
+        payload = _version()
+        payload.update(state="PUBLISHED", generation="generation", manifestSha256="b" * 64,
+                       splitRowCounts={"all": stop}, orderVersion="artifact-manifest-order-v1",
+                       epoch=0, jobId="job", readStrategy="MATERIALIZED", readCapability="MATERIALIZED_RANGE",
+                       retentionUntilEpochMs=int(expires.timestamp() * 1000))
+        fixture = CoordinatorFixture()
+
+        def respond(method, path, body):
+            if method == "GET":
+                self.assertEqual(path, "/v1/training-datasets/lake/training/samples/versions/7")
+                return 200, payload
+            self.assertEqual((method, path), ("POST", "/v1/training-datasets/next-page"))
+            self.assertEqual((body.get("start"), body.get("stop")), (start, stop))
+            return 200, {"range": body, "pageStop": start + 2, "fullObjectBytes": 4096, "objectCount": 1}
+
+        fixture.override = respond
+        now = 10.0
+        converted = []
+
+        def finish_page(*args):
+            nonlocal now
+            page = DatasetPage(*args)
+            converted.append(page)
+            # Advance only at the actual constructor boundary; the HTTP and exact wire validation succeed.
+            now += 2.0
+            return page
+
+        with coordinator(fixture, (self.cert, self.key)) as url:
+            with Client(url, token="metadata-fixture-token", ca_file=self.cert) as client:
+                manifest = get_materialized_dataset_manifest(client, "lake", "training", "samples", 7)
+                request = DatasetRangeRequest(manifest, start, stop, ("id",))
+                with patch("pangrova.dataset_client.monotonic", lambda: now), patch(
+                        "pangrova.dataset_client.DatasetPage", side_effect=finish_page):
+                    with self.assertRaisesRegex(TimeoutError, "Dataset operation deadline exceeded"):
+                        next_dataset_page(client, request, timeout=1.0)
+                    unbounded = next_dataset_page(client, request)
+        expected = DatasetPage(replace(request, stop=start + 2), 4096, 1)
+        self.assertEqual(converted, [expected, expected])
+        self.assertEqual(unbounded, expected)
+        self.assertEqual([request[0] for request in fixture.requests], ["GET", "POST", "POST"])
 
     def test_public_materialized_vector_keeps_the_same_immutable_range_lineage(self):
         payload = _version()

@@ -345,7 +345,9 @@ def _next_dataset_page(client: Client, request: DatasetRangeRequest, deadline: f
     if not 0 < full_bytes <= _MAX_PAGE_BYTES or not 0 < object_count <= _MAX_PAGE_OBJECTS:
         raise ProtocolError("Dataset page exceeds the immutable storage metadata bounds")
     _check_expiry(request.manifest.retention_until)
-    return DatasetPage(replace(request, stop=page_stop), full_bytes, object_count)
+    page = DatasetPage(replace(request, stop=page_stop), full_bytes, object_count)
+    _remaining_timeout(deadline)
+    return page
 
 
 def iter_dataset_pages(client_factory: Callable[[], Client],
