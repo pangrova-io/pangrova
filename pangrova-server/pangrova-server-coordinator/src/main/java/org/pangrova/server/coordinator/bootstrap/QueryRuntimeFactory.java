@@ -44,12 +44,12 @@ final class QueryRuntimeFactory {
         this.dependencies = dependencies;
         // Query history is durable only with a metadata database. Without one the bus keeps zero listeners, so
         // the audit dispatcher skips event construction rather than buffering records nobody will read.
-        this.queryEvents = org.pangrova.query.event.QueryEventDispatcher.of(
+        java.util.List<org.pangrova.query.api.event.QueryEventListener> historySinks =
                 dependencies.metadataDataSource() == null
-                        ? java.util.List.<org.pangrova.query.api.event.QueryEventListener>of()
-                        : java.util.List.of(
-                                new org.pangrova.persistence.query.postgresql.event.JdbcQueryEventListener(
-                                        dependencies.metadataDataSource())));
+                        ? java.util.List.of()
+                        : java.util.List.of(new org.pangrova.persistence.query.postgresql.event
+                                .JdbcQueryEventListener(dependencies.metadataDataSource()));
+        this.queryEvents = new org.pangrova.query.event.QueryEventDispatcher(historySinks);
         if (dependencies.metadataDataSource() != null) {
             LOG.info("event=query_event_store_selected type=JDBC");
         } else {
