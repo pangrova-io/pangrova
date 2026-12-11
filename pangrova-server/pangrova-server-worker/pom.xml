@@ -68,6 +68,7 @@
                             <classifier>process-fixtures</classifier>
                             <includes>
                                 <include>org/pangrova/server/worker/bootstrap/OssMaterializedQualificationWorkerMain*.class</include>
+                                <include>org/pangrova/server/worker/bootstrap/OssRetainedMediaQualificationWorkerMain.class</include>
                             </includes>
                             <archive>
                                 <manifestEntries>
