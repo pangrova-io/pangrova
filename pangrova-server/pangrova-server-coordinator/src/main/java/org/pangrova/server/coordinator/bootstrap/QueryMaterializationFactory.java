@@ -15,6 +15,7 @@ import org.pangrova.coordinator.ai.embedding.GeneratedValueMaterializationCoordi
 import org.pangrova.coordinator.ai.embedding.SynchronousGeneratedWritePolicy;
 import org.pangrova.coordinator.generation.SnapshotGenerationSplitPlanner;
 import org.pangrova.coordinator.feature.DurableFeatureExportService;
+import org.pangrova.coordinator.feature.DatasetPhysicalServingPolicy;
 import org.pangrova.coordinator.feature.FeatureViewStatementService;
 import org.pangrova.coordinator.feature.FeatureSourceCompiler;
 import org.pangrova.coordinator.feature.TrainingDatasetStatementService;
@@ -107,6 +108,9 @@ final class QueryMaterializationFactory {
                 || dependencies.dataCatalogStores() == null || dependencies.accessControl() == null
                 || dependencies.moduleBootstrap() == null
                 || dependencies.moduleBootstrap().getIndexingBootstrap() == null) {
+            if (dependencies.releasePolicies().datasetPhysicalServing().isPresent()) {
+                throw new IllegalStateException("Qualified Dataset releases require the durable owner");
+            }
             return null;
         }
         var database = dependencies.metadataDataSource();
@@ -115,6 +119,8 @@ final class QueryMaterializationFactory {
                 new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence());
         var storage = new TrainingDatasetStatementService.ExportStorage(dependencies.config().baseIndexPath(),
                 new JdbcStorageProfileRegistry(database),
+                dependencies.releasePolicies().datasetPhysicalServing()
+                        .orElseGet(DatasetPhysicalServingPolicy::unavailable),
                 dependencies.config().trainingDatasetSourceReadBytesPerTask());
         return compiler -> new TrainingDatasetStatementService(dependencies.dataCatalogStores().features(),
                 lifecycle, dependencies.artifactBuildStore(), dependencies.accessControl(), compiler,
@@ -144,9 +150,13 @@ final class QueryMaterializationFactory {
             CurrentModelAuthority modelAuthority,
             org.pangrova.security.api.secret.SecretResolver secretResolver,
             java.util.Optional<TrainingDatasetStatementService.PaimonSourceAuthority> paimonSourceAuthority,
-            java.util.Optional<SynchronousGeneratedWritePolicy> synchronousGeneratedWrites) {
+            CoordinatorQueryReleasePolicies releasePolicies) {
         Dependencies {
-            java.util.Objects.requireNonNull(synchronousGeneratedWrites, "synchronousGeneratedWrites");
+            java.util.Objects.requireNonNull(releasePolicies, "releasePolicies");
+        }
+
+        java.util.Optional<SynchronousGeneratedWritePolicy> synchronousGeneratedWrites() {
+            return releasePolicies.synchronousGeneratedWrites();
         }
     }
 }

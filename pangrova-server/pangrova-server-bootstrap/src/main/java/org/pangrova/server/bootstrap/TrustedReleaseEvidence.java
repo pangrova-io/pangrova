@@ -29,11 +29,19 @@ public final class TrustedReleaseEvidence {
     private static final int SHA256_HEX_LENGTH = 64;
     private static final int MESSAGE_LIMIT = 256;
     private static final int MAX_FORMATS = 3;
+    private static final int MAX_DATASET_COHORTS = 7;
 
     private TrustedReleaseEvidence() {}
 
     /** Independently signed role; each additional role must have its own typed installation contract. */
-    public enum Role { SYNCHRONOUS_GENERATED_WRITE }
+    public enum Role {
+        SYNCHRONOUS_GENERATED_WRITE,
+        DATASET_PHYSICAL_VECTOR,
+        DATASET_TERMINAL_EXPORT,
+        DATASET_COMPUTE_EXPORT,
+        DATASET_PUBLIC_MATERIALIZED,
+        REALTIME_HISTORY_READ
+    }
 
     /** Release identity observed by the deployment owner, and included in independent acceptance. */
     public record Release(String sourceCommit, String releaseTag, String classifier,
@@ -79,7 +87,13 @@ public final class TrustedReleaseEvidence {
             }
             requireDigest(acceptanceSha256);
             cohorts = Set.copyOf(cohorts);
-            if (cohorts.isEmpty() || cohorts.size() > MAX_FORMATS || cohorts.stream().anyMatch(
+            int maximum = switch (role) {
+                case SYNCHRONOUS_GENERATED_WRITE -> MAX_FORMATS;
+                case DATASET_PHYSICAL_VECTOR, DATASET_TERMINAL_EXPORT, DATASET_COMPUTE_EXPORT,
+                        DATASET_PUBLIC_MATERIALIZED -> MAX_DATASET_COHORTS;
+                case REALTIME_HISTORY_READ -> 1;
+            };
+            if (cohorts.isEmpty() || cohorts.size() > maximum || cohorts.stream().anyMatch(
                     cohort -> !validToken(cohort))) {
                 throw new IllegalArgumentException("Expected explicit independent accepted cohort");
             }

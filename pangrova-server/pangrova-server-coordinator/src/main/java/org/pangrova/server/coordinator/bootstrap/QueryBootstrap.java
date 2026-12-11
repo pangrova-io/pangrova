@@ -93,8 +93,7 @@ final class QueryBootstrap {
     private final org.pangrova.persistence.ai.postgresql.controlplane.DataCatalogStores dataCatalogStores;
     private final CurrentModelAuthority modelAuthority;
     private final java.util.Optional<PaimonSourceAuthority> paimonSourceAuthority;
-    private final java.util.Optional<org.pangrova.coordinator.ai.embedding.SynchronousGeneratedWritePolicy>
-            synchronousGeneratedWrites;
+    private final CoordinatorQueryReleasePolicies releasePolicies;
     private final PostgresGenerationStores artifactStores;
 
     private WorkerManager workerManager;
@@ -355,7 +354,7 @@ final class QueryBootstrap {
                    java.util.Optional<PaimonSourceAuthority> paimonSourceAuthority) {
         this(config, tracingProvider, metricsProvider, accessControl, metadataBootstrap, moduleBootstrap,
                 metadataDataSource, streamingBootstrap, coordinationService, secretResolver, dataCatalogStores,
-                modelAuthority, paimonSourceAuthority, java.util.Optional.empty());
+                modelAuthority, paimonSourceAuthority, CoordinatorQueryReleasePolicies.unavailable());
     }
 
     // Original immutable startup owner; no late enrollment through SQL or Worker traffic.
@@ -369,8 +368,7 @@ final class QueryBootstrap {
                    org.pangrova.persistence.ai.postgresql.controlplane.DataCatalogStores dataCatalogStores,
                    CurrentModelAuthority modelAuthority,
                    java.util.Optional<PaimonSourceAuthority> paimonSourceAuthority,
-                   java.util.Optional<org.pangrova.coordinator.ai.embedding.SynchronousGeneratedWritePolicy>
-                           synchronousGeneratedWrites) {
+                   CoordinatorQueryReleasePolicies releasePolicies) {
         this.config = config;
         this.tracingProvider = tracingProvider;
         this.metricsProvider = metricsProvider;
@@ -392,8 +390,7 @@ final class QueryBootstrap {
         this.dataCatalogStores = dataCatalogStores;
         this.modelAuthority = java.util.Objects.requireNonNull(modelAuthority, "modelAuthority");
         this.paimonSourceAuthority = java.util.Objects.requireNonNull(paimonSourceAuthority, "paimonSourceAuthority");
-        this.synchronousGeneratedWrites = java.util.Objects.requireNonNull(synchronousGeneratedWrites,
-                "synchronousGeneratedWrites");
+        this.releasePolicies = java.util.Objects.requireNonNull(releasePolicies, "releasePolicies");
         artifactStores = new PostgresGenerationStores(modelAuthority, CoordinatorTableWriteAuthority.create());
     }
 
@@ -519,7 +516,7 @@ final class QueryBootstrap {
                         config, moduleBootstrap, metadataDataSource, artifactBuildStore,
                         workerManager, taskScheduler, cacheAffinityAssigner,
                         dataCatalogStores, accessControl, embeddingModelRegistry, modelAuthority, secretResolver,
-                        paimonSourceAuthority, synchronousGeneratedWrites));
+                        paimonSourceAuthority, releasePolicies));
         generatedValueMaterialization = materializationFactory.createGeneratedValue(catalog);
         var generatedValueReads = materializationFactory.createGeneratedValueReads();
         var publishedReads = artifactBuildStore == null ? null

@@ -94,11 +94,24 @@ public final class PangrovaCoordinatorMain {
             CoordinatorBootstrapConfig config, java.util.Optional<PaimonOriginalSdkWriteDeployment> ordinaryWrites,
             java.util.Optional<IcebergOriginalSdkWriteDeployment> icebergWrites,
             java.util.Optional<TrustedReleaseEvidence.VerifiedRole> synchronousAcceptance) {
-        var synchronous = synchronousAcceptance.map(PangrovaCoordinatorMain::synchronousPolicy);
+        return configuredBootstrap(configuration, config, ordinaryWrites, icebergWrites,
+                synchronousAcceptance, TrustedDatasetRelease.unavailable());
+    }
+
+    /** Independent SYNC and each independent Dataset release slot enter the original query owner. */
+    @org.pangrova.common.api.annotation.Internal
+    public static CoordinatorBootstrap configuredBootstrap(PangrovaConfiguration configuration,
+            CoordinatorBootstrapConfig config, java.util.Optional<PaimonOriginalSdkWriteDeployment> ordinaryWrites,
+            java.util.Optional<IcebergOriginalSdkWriteDeployment> icebergWrites,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> synchronousAcceptance,
+            TrustedDatasetRelease datasetAcceptance) {
+        var roles = new CoordinatorQueryReleasePolicies(
+                synchronousAcceptance.map(PangrovaCoordinatorMain::synchronousPolicy),
+                datasetAcceptance.policy(synchronousAcceptance));
         var deployment = CoordinatorCompactionDeployments.prepare(configuration, config);
         return new CoordinatorBootstrap(config,
                 Path.of(configuration.getString(CoordinatorOptions.ADMISSION_STATE_DIRECTORY)),
-                deployment.orElse(null), ordinaryWrites.orElse(null), icebergWrites.orElse(null), synchronous);
+                deployment.orElse(null), ordinaryWrites.orElse(null), icebergWrites.orElse(null), roles);
     }
 
     static SynchronousGeneratedWritePolicy synchronousPolicy(TrustedReleaseEvidence.VerifiedRole verified) {

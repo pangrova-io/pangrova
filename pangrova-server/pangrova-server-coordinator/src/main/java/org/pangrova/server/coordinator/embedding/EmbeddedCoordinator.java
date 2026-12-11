@@ -4,6 +4,7 @@ import org.pangrova.config.ConfigValidator;
 import org.pangrova.config.PangrovaConfiguration;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
 import org.pangrova.server.coordinator.bootstrap.CoordinatorBootstrap;
+import org.pangrova.server.coordinator.bootstrap.TrustedDatasetRelease;
 import org.pangrova.server.coordinator.bootstrap.CoordinatorBootstrapConfig;
 import org.pangrova.server.coordinator.bootstrap.PangrovaCoordinatorMain;
 import org.pangrova.server.coordinator.bootstrap.PaimonOriginalSdkWriteDeployment;
@@ -66,10 +67,19 @@ public final class EmbeddedCoordinator implements AutoCloseable {
     public static EmbeddedCoordinator startQualifiedRelease(PangrovaConfiguration configuration,
             Optional<PaimonOriginalSdkWriteDeployment> paimon, Optional<IcebergOriginalSdkWriteDeployment> iceberg,
             Optional<TrustedReleaseEvidence.VerifiedRole> synchronousAcceptance) {
+        return startQualifiedRelease(configuration, paimon, iceberg, synchronousAcceptance,
+                TrustedDatasetRelease.unavailable());
+    }
+
+    /** The trusted deployment supplies the separately verified Dataset roles, not an ordinary setting. */
+    @org.pangrova.common.api.annotation.Internal
+    public static EmbeddedCoordinator startQualifiedRelease(PangrovaConfiguration configuration,
+            Optional<PaimonOriginalSdkWriteDeployment> paimon, Optional<IcebergOriginalSdkWriteDeployment> iceberg,
+            Optional<TrustedReleaseEvidence.VerifiedRole> synchronousAcceptance, TrustedDatasetRelease datasets) {
         validator().validate(configuration);
         var config = PangrovaCoordinatorMain.buildBootstrapConfig(configuration);
         return start(config, PangrovaCoordinatorMain.configuredBootstrap(configuration, config, paimon, iceberg,
-                synchronousAcceptance));
+                synchronousAcceptance, datasets));
     }
 
     /** Starts a coordinator from an already-built bootstrap configuration. */

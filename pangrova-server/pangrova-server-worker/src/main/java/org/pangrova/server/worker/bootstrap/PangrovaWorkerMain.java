@@ -6,6 +6,8 @@ import org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig;
 import org.pangrova.config.PangrovaConfiguration;
 import org.pangrova.config.constants.WorkerOptions;
 import org.pangrova.server.bootstrap.ServerConfigurationLoader;
+import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
+import org.pangrova.worker.dataset.NativeRealtimeHistoryControl;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -69,6 +71,16 @@ public final class PangrovaWorkerMain {
     public static void installConfiguredRoles(PangrovaConfiguration configuration, WorkerBootstrap bootstrap,
             java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalPaimonRole> originalPaimon,
             java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalIcebergRole> originalIceberg) {
+        installConfiguredRoles(configuration, bootstrap, originalPaimon, originalIceberg, java.util.Optional.empty());
+    }
+
+    /** The independently accepted read-only history role uses the original registered Worker owner. */
+    @org.pangrova.common.api.annotation.Internal
+    public static void installConfiguredRoles(PangrovaConfiguration configuration, WorkerBootstrap bootstrap,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalPaimonRole> originalPaimon,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalIcebergRole> originalIceberg,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> realtimeHistoryAcceptance) {
+        var realtimeHistory = realtimeHistoryAcceptance.map(PangrovaWorkerMain::realtimeHistoryQualification);
         if (originalPaimon.isPresent() || originalIceberg.isPresent()) {
             bootstrap.installQualifiedOriginalSdkCatalogRuntime(originalPaimon, originalIceberg);
         } else {
@@ -76,6 +88,19 @@ public final class PangrovaWorkerMain {
         }
         WorkerCompactionRuntimeBootstrap.install(configuration, bootstrap);
         CdcWorkerRuntimeBootstrap.install(configuration, bootstrap);
+        realtimeHistory.ifPresent(bootstrap::installQualifiedRealtimeHistoryRead);
+    }
+
+    static NativeRealtimeHistoryControl.Qualification realtimeHistoryQualification(
+            TrustedReleaseEvidence.VerifiedRole verified) {
+        var acceptance = verified.acceptance();
+        if (acceptance.role() != TrustedReleaseEvidence.Role.REALTIME_HISTORY_READ
+                || !acceptance.cohorts().equals(java.util.Set.of("S3"))) {
+            throw new IllegalArgumentException("Expected independent original S3 history-read acceptance");
+        }
+        // The existing Worker owner checks the actual advertised inventory before it can admit work.
+        return new NativeRealtimeHistoryControl.Qualification(
+                acceptance.acceptanceSha256(), verified.observedArtifacts().inventorySha256());
     }
 
     static void validateProductionConfig(WorkerBootstrapConfig config) {

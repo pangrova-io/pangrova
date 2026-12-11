@@ -2,6 +2,7 @@ package org.pangrova.server.worker.embedding;
 
 import org.pangrova.config.ConfigValidator;
 import org.pangrova.server.worker.bootstrap.WorkerConfiguration;
+import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
 import org.pangrova.config.PangrovaConfiguration;
 import org.pangrova.config.constants.WorkerOptions;
 import org.pangrova.worker.bootstrap.WorkerBootstrap;
@@ -54,12 +55,22 @@ public final class EmbeddedWorker implements AutoCloseable {
     private static EmbeddedWorker start(PangrovaConfiguration configuration, int coordinatorHttpPort,
             java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalPaimonRole> originalPaimon,
             java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalIcebergRole> originalIceberg) {
+        return startQualifiedRelease(configuration, coordinatorHttpPort, originalPaimon, originalIceberg,
+                java.util.Optional.empty());
+    }
+
+    /** Explicit, already verified read-only event-history evidence; no ordinary startup enrollment. */
+    @org.pangrova.common.api.annotation.Internal
+    public static EmbeddedWorker startQualifiedRelease(PangrovaConfiguration configuration, int coordinatorHttpPort,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalPaimonRole> originalPaimon,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalIcebergRole> originalIceberg,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> realtimeHistoryAcceptance) {
         validator().validate(configuration);
         WorkerBootstrapConfig config = buildConfig(configuration, coordinatorHttpPort);
         WorkerBootstrap bootstrap = new WorkerBootstrap(config, new LoggingAuditEventWriter());
         try {
             org.pangrova.server.worker.bootstrap.PangrovaWorkerMain.installConfiguredRoles(
-                    configuration, bootstrap, originalPaimon, originalIceberg);
+                    configuration, bootstrap, originalPaimon, originalIceberg, realtimeHistoryAcceptance);
             bootstrap.start();
         } catch (RuntimeException | Error failure) {
             org.pangrova.common.lifecycle.ResourceCloser.closeAll(failure, bootstrap::shutdown);
