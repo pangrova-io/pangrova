@@ -1079,17 +1079,32 @@ def verify_co_resident_catalogs(project, library):
     verify_isolated_catalogs(project, library, [(PAIMON_MODULE, "paimon"), (ICEBERG_MODULE, "iceberg")])
 
 
+def verify_installed_connector_runtime(role, provider, plugin, closure):
+    """The extracted role must contain exactly the independently resolved private runtime."""
+    expected = {artifact.name: artifact for artifact in closure}
+    if not plugin.is_dir():
+        raise ValueError(f"Missing installed {provider} plugin runtime in {role}")
+    installed = {artifact.name: artifact for artifact in plugin.iterdir() if artifact.suffix == ".jar"}
+    missing, extra = sorted(expected.keys() - installed.keys()), sorted(installed.keys() - expected.keys())
+    if missing or extra:
+        raise ValueError(f"Installed {provider} runtime inventory differs in {role}: missing={missing}, extra={extra}")
+    for name, artifact in expected.items():
+        staged = installed[name]
+        if not staged.is_file() or not filecmp.cmp(artifact, staged, shallow=False):
+            raise ValueError(f"Installed {provider} runtime artifact differs in {role}: {name}")
+
+
 def verify_installed_isolated_roles(project, library, selected):
     """Replay the same positive SDK probes from an already installed or extracted role layout."""
     modules = {"iceberg": ICEBERG_MODULE, "paimon": PAIMON_MODULE, "lance": LANCE_MODULE}
     catalog_names = tuple(name for name in selected if name != "lance")
     properties = ET.parse(project / "pom.xml").getroot().find("{*}properties") if catalog_names else None
-    applications = {}
+    runtimes = {}
     sdk_owners = {}
     for name in selected:
         closure = connector_runtime_closure(project, modules[name], name.capitalize())
         version = properties.findtext(f"{{*}}{name}.version") if name in catalog_names else None
-        applications[name] = (closure[0], version)
+        runtimes[name] = (closure, version)
         if name in catalog_names:
             if name == "paimon":
                 require_thin_paimon_sdk(closure, version)
@@ -1103,8 +1118,11 @@ def verify_installed_isolated_roles(project, library, selected):
             names = (role_dir / "classpath.list").read_text().splitlines()
             root = role_dir / "plugins"
             artifacts = {}
-            for name, (application, _) in applications.items():
-                installed = root / name / application.name
+            for name, (closure, _) in runtimes.items():
+                application = closure[0]
+                plugin = root / name
+                installed = plugin / application.name
+                verify_installed_connector_runtime(role, name, plugin, closure)
                 if application.name in names or not filecmp.cmp(application, installed, shallow=False):
                     raise ValueError(f"Installed {name} provider differs from the selected {role} layout")
                 artifacts[name] = installed
@@ -1118,7 +1136,7 @@ def verify_installed_isolated_roles(project, library, selected):
             if catalog_names:
                 arguments = [str(warehouse), str(role == "coordinator").lower(), str(len(catalog_names))]
                 for name in catalog_names:
-                    arguments.extend([name, str(artifacts[name]), applications[name][1]])
+                    arguments.extend([name, str(artifacts[name]), runtimes[name][1]])
                 probe_isolated_connector(role_dir, names, root, "ReleaseIsolatedCatalogProbe",
                                          ISOLATED_CATALOG_PROBE, (*arguments, *CONNECTOR_ROLES[role]))
             if "lance" in artifacts:

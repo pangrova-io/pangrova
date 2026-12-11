@@ -387,6 +387,52 @@ class RuntimeClasspathTest(unittest.TestCase):
                         self.assertEqual(result.stdout.strip().split(":"), [
                             str(role_dir / name) for name in expected_hosts[role]])
 
+    def test_extracted_role_replay_checks_complete_private_runtime(self):
+        import shutil
+        spec = importlib.util.spec_from_file_location("stage", ROOT / "deploy/docker/stage-role-classpaths.py")
+        stage = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(stage)
+        private = self.home / "arrow-private.jar"
+        private.write_bytes(b"independently resolved Arrow dependency")
+        shared = self.home / "protobuf-private.jar"
+        shared.write_bytes(b"independently resolved protobuf dependency")
+        application = self.package(stage.LANCE_MODULE, "pangrova-connector-lance", [private, shared])
+        application.write_bytes(b"actual staged provider bytes")
+        library = self.home / "lib"
+        for role in stage.CONNECTOR_ROLES:
+            role_dir = library / role
+            role_dir.mkdir(parents=True)
+            (role_dir / "classpath.list").write_text("host.jar\n")
+            (role_dir / "host.jar").write_bytes(b"host")
+            stage.stage_connector_plugin(role_dir / "plugins", [application, private, shared], "lance")
+        relocated = self.home / "extracted role" / "lib"
+        shutil.copytree(library, relocated)
+        extracted = relocated / "coordinator" / "plugins" / "lance"
+        with patch.object(stage, "probe_isolated_lance") as probe:
+            stage.verify_installed_isolated_roles(self.home, relocated, ("lance",))
+            self.assertEqual(probe.call_count, len(stage.CONNECTOR_ROLES))
+            probe.reset_mock()
+
+            # Ordinary incomplete, stale or extra distribution members must not qualify.
+            (extracted / private.name).unlink()
+            with self.assertRaisesRegex(ValueError, "runtime inventory differs in coordinator"):
+                stage.verify_installed_isolated_roles(self.home, relocated, ("lance",))
+            probe.assert_not_called()
+            shutil.copyfile(private, extracted / private.name)
+            (extracted / shared.name).write_bytes(b"another ordinary dependency revision")
+            with self.assertRaisesRegex(ValueError, "runtime artifact differs in coordinator"):
+                stage.verify_installed_isolated_roles(self.home, relocated, ("lance",))
+            probe.assert_not_called()
+            shutil.copyfile(shared, extracted / shared.name)
+            extra = extracted / "unselected.jar"
+            extra.write_bytes(b"unrelated packaged dependency")
+            with self.assertRaisesRegex(ValueError, "runtime inventory differs in coordinator"):
+                stage.verify_installed_isolated_roles(self.home, relocated, ("lance",))
+            probe.assert_not_called()
+            extra.unlink()
+            stage.verify_installed_isolated_roles(self.home, relocated, ("lance",))
+            self.assertEqual(probe.call_count, len(stage.CONNECTOR_ROLES))
+
     def test_selected_catalog_and_lance_install_replays_final_co_resident_roles(self):
         spec = importlib.util.spec_from_file_location("stage", ROOT / "deploy/docker/stage-role-classpaths.py")
         stage = importlib.util.module_from_spec(spec)
