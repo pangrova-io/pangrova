@@ -3787,6 +3787,7 @@ artifacts:
       - org.pangrova.planner.statistics
       - org.pangrova.planner.substrait
       - org.pangrova.planner.throttle
+      - org.pangrova.planner.type
       - org.pangrova.planner.validation
     providers:
       {}
