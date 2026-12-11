@@ -49,6 +49,52 @@ public class ReleaseProbe {
 '''
 
 
+ROLE_CONFIGURATION_PROBE = '''import java.nio.file.Path;
+import java.util.List;
+import java.util.Locale;
+import java.util.Optional;
+import org.pangrova.config.PangrovaConfiguration;
+import org.pangrova.config.YamlConfigLoader;
+import org.pangrova.config.constants.ConnectorOptions;
+import org.pangrova.connector.api.enums.ConnectorRole;
+import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
+public class ReleaseRoleConfigurationProbe {
+    public static void main(String[] args) throws Exception {
+        String role = args[0];
+        Path home = Path.of(System.getenv("PANGROVA_HOME")).toRealPath();
+        Path expected = home.resolve("lib").resolve(role).resolve("plugins");
+        var config = PangrovaConfiguration.fromYamlWithEnvOverride(
+                YamlConfigLoader.load(Path.of(args[1])));
+        var selected = ConnectorOptions.pluginDirectory(config);
+        if (!selected.equals(Optional.of(expected))) {
+            throw new IllegalStateException("Packaged role configuration did not select " + expected);
+        }
+        var loader = Thread.currentThread().getContextClassLoader();
+        var processRoles = role.equals("standalone") ? List.of(ConnectorRole.COORDINATOR, ConnectorRole.WORKER)
+                : List.of(ConnectorRole.valueOf(role.toUpperCase(Locale.ROOT)));
+        for (var processRole : processRoles) {
+            try (var inventory = ConnectorPluginInventory.open(loader, processRole, selected)) {
+                for (int index = 2; index < args.length; index++) {
+                    String connector = args[index];
+                    var factory = inventory.registry().require(connector);
+                    if (!factory.getName().equals(connector)
+                            || !factory.storageContract().provider().equals(connector)) {
+                        throw new IllegalStateException("Role configuration selected the wrong connector: " + connector);
+                    }
+                    System.out.println("Packaged private role configuration verified: "
+                            + role + " " + processRole + " " + connector);
+                }
+            }
+            if (Thread.currentThread().getContextClassLoader() != loader) {
+                throw new IllegalStateException("Connector inventory did not restore the caller context");
+            }
+            System.out.println("Packaged private role configuration closed: " + role + " " + processRole);
+        }
+    }
+}
+'''
+
+
 def fail(message):
     raise ValueError(message)
 
@@ -208,7 +254,33 @@ def files_manifest(distribution):
     return "".join(lines)
 
 
-def verify_runtime(distribution):
+def verify_isolated_role_configuration(distribution, connectors, java, work, env):
+    # Resolve the actual packaged YAML and ordered launcher classpath together
+    # before reopening the original SDK probes. These fixture-only settings
+    # satisfy the trusted default templates; no server or external connection starts.
+    distribution = distribution.resolve()
+    role_env = {**env, "PANGROVA_HOME": str(distribution),
+                "PANGROVA_CONF_DIR": str(distribution / "etc"),
+                "PANGROVA_INTERNAL_AUTH_SECRET": "release-role-config-fixture-only",
+                "PANGROVA_DB_HOST": "localhost", "PANGROVA_DB_USERNAME": "release_fixture",
+                "PANGROVA_DB_PASSWORD": "release_fixture",
+                "PANGROVA_ADVERTISED_HOST": "localhost", "PANGROVA_COORDINATOR_URL": "http://localhost:8080"}
+    probe = Path(work) / "ReleaseRoleConfigurationProbe.java"
+    probe.write_text(ROLE_CONFIGURATION_PROBE)
+    helper = check_file(distribution / "bin/pangrova-classpath.sh")
+    for role in ROLE_MAINS:
+        classpath = subprocess.check_output(
+            ["bash", "-c", 'source "$1"; pangrova_runtime_classpath "$2"', "release-role-config", str(helper), role],
+            cwd=work, env=role_env, text=True, timeout=120).rstrip("\n")
+        expected = os.pathsep.join(map(str, read_role_classpath(distribution, role)))
+        if classpath != expected:
+            fail(f"Packaged launcher classpath differs from the verified {role} inventory")
+        config = check_file(distribution / "etc" / f"{role}.yml")
+        subprocess.run([java, "-cp", classpath, str(probe), role, str(config), *connectors],
+                       check=True, cwd=work, env=role_env, timeout=120)
+
+
+def verify_runtime(distribution, isolated_connectors=()):
     """Verify actual packaged classes and Native loading, not a database startup."""
     env = dict(os.environ)
     for key in ("CLASSPATH", "PANGROVA_HOME", "PANGROVA_CONF_DIR", "PANGROVA_LOG_DIR",
@@ -237,6 +309,8 @@ def verify_runtime(distribution):
             subprocess.run(["bash", str(distribution / "bin" / f"pangrova-{role}.sh"), "--help"],
                            check=True, cwd=work, env=env, timeout=120,
                            stdout=subprocess.DEVNULL)
+        if isolated_connectors:
+            verify_isolated_role_configuration(distribution, isolated_connectors, java, work, env)
 
 
 def create_archive(distribution, archive, epoch):
@@ -272,12 +346,13 @@ def verify_archive(archive, root_name, metadata, run_probes=True, project=None):
             fail("Release archive content differs from the staged digest manifest")
         validate_distribution(distribution, metadata["bundle"]["name"], metadata["bundle"]["sha256"])
         if run_probes:
-            verify_runtime(distribution)
             selected = metadata.get("isolatedConnectors", [])
             if selected:
                 require_isolated_connector_roles(distribution)
                 if project is None:
                     fail("Isolated connector candidate replay requires its same-source project")
+            verify_runtime(distribution, selected)
+            if selected:
                 subprocess.run(role_replay_command(project, distribution / "lib", selected), check=True)
 
 

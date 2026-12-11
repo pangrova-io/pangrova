@@ -273,6 +273,28 @@ class ReleaseDistributionTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "content differs"):
             release.verify_archive(invalid, distribution.name, metadata, run_probes=False)
 
+    def test_extracted_private_candidate_verifies_runtime_configuration_and_replays_installed_roles(self):
+        distribution, bundle_name, bundle_sha = self.distribution_fixture()
+        for role in release.ROLE_MAINS:
+            (distribution / "lib" / role / "plugins").mkdir()
+        selected = release.ISOLATABLE_CONNECTORS
+        release.configure_isolated_connector_roles(distribution, selected)
+        metadata = {"bundle": {"name": bundle_name, "sha256": bundle_sha},
+                    "isolatedConnectors": list(selected)}
+        (distribution / "release-provenance.json").write_text(json.dumps(metadata))
+        (distribution / "SHA256SUMS").write_text(release.files_manifest(distribution))
+        archive = self.root / "private.tar.gz"
+        release.create_archive(distribution, archive, 123)
+        # Synthetic archive fixture: assert orchestration and extracted inputs.
+        # The original compiled packaging fixture and actual private SDK role
+        # qualification independently exercise the Java entry points.
+        project = self.root / "project"
+        with patch.object(release, "verify_runtime") as runtime, patch.object(release.subprocess, "run") as replay:
+            release.verify_archive(archive, distribution.name, metadata, project=project)
+        extracted, observed = runtime.call_args.args
+        self.assertEqual(list(selected), observed)
+        replay.assert_called_once_with(release.role_replay_command(project, extracted / "lib", selected), check=True)
+
     def test_exact_role_classpath_and_classifier_are_mandatory(self):
         distribution, bundle_name, bundle_sha = self.distribution_fixture()
         release.validate_distribution(distribution, bundle_name, bundle_sha)
