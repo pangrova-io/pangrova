@@ -2,6 +2,7 @@ package org.pangrova.connector.api.metadata;
 
 import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
+import org.pangrova.connector.api.commit.WriteAuthorizationReceipt;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.write.CommittedWrite;
@@ -15,7 +16,8 @@ public interface RealtimeCdcWriteMetadata {
     boolean supportsRealtimeCdcEvents(ConnectorSession session, ConnectorTableHandle table);
 
     /** Allocates one original immutable event staging scope without publishing any event. */
-    RealtimeCdcOutputHandle beginRealtimeCdcEvents(ConnectorSession session, ConnectorTableHandle table);
+    RealtimeCdcOutputHandle beginRealtimeCdcEvents(ConnectorSession session, ConnectorTableHandle table,
+            WriteAuthorizationReceipt authorization);
 
     /**
      * Reopens and publishes the original staged events through the format's durable

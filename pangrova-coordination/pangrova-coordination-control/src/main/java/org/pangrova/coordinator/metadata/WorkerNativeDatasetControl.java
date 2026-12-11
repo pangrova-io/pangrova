@@ -116,7 +116,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /** Catalog-owner metadata control implemented by authenticated Native Worker RPC. */
-public final class WorkerNativeDatasetControl implements NativeDatasetControlPlane, NativeDatasetReadReceiptPort {
+public final class WorkerNativeDatasetControl implements NativeDatasetControlPlane, NativeDatasetReadReceiptPort,
+        org.pangrova.connector.api.metadata.RealtimeCdcPublicationControl {
     private static final Logger LOG = LoggerFactory.getLogger(WorkerNativeDatasetControl.class);
 
     /** Late-bound process services, unavailable until query ownership and discovery have started. */
@@ -218,6 +219,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     private final Optional<SourceRowDeletionAuthority> rowMutationAuthority;
     private final Optional<ManagedSourceMutationStorage> mutationStorage;
     private final Optional<OrdinaryPublicationStorage> ordinaryStorage;
+    private final Optional<WorkerRealtimeEventPublisher> realtimeEvents;
 
     /** Pins the unresolved catalog deployment; the Worker resolves credentials locally. */
     public WorkerNativeDatasetControl(CatalogDescriptor catalog, Dependencies dependencies,
@@ -236,10 +238,28 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 Optional.of(new OrdinaryPublicationStorage(secrets)));
     }
 
+    /** Original realtime role is installed only by its independent same-version release owner. */
+    public WorkerNativeDatasetControl(CatalogDescriptor catalog, Dependencies dependencies,
+            NativeDatasetControlClient client, ManagedSourceCatalog sourceCatalog,
+            org.pangrova.security.api.secret.SecretResolver secrets,
+            Optional<WorkerRealtimeEventPublisher> realtimeEvents) {
+        this(catalog, dependencies, client, sourceCatalog, Optional.of(new ManagedSourceMutationStorage(secrets)),
+                Optional.of(new OrdinaryPublicationStorage(secrets)), realtimeEvents);
+    }
+
     private WorkerNativeDatasetControl(CatalogDescriptor catalog, Dependencies dependencies,
             NativeDatasetControlClient client, ManagedSourceCatalog sourceCatalog,
             Optional<ManagedSourceMutationStorage> mutationStorage,
             Optional<OrdinaryPublicationStorage> ordinaryStorage) {
+        this(catalog, dependencies, client, sourceCatalog, mutationStorage, ordinaryStorage, Optional.empty());
+    }
+
+    private WorkerNativeDatasetControl(CatalogDescriptor catalog, Dependencies dependencies,
+            NativeDatasetControlClient client, ManagedSourceCatalog sourceCatalog,
+            Optional<ManagedSourceMutationStorage> mutationStorage,
+            Optional<OrdinaryPublicationStorage> ordinaryStorage,
+            Optional<WorkerRealtimeEventPublisher> realtimeEvents) {
+        this.realtimeEvents = Objects.requireNonNull(realtimeEvents);
         this.catalog = Objects.requireNonNull(catalog);
         this.dependencies = Objects.requireNonNull(dependencies);
         this.sourceCatalog = Objects.requireNonNull(sourceCatalog);
@@ -253,6 +273,28 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         this.mutationStorage = Objects.requireNonNull(mutationStorage);
         this.ordinaryStorage = Objects.requireNonNull(ordinaryStorage);
         this.client = Objects.requireNonNull(client);
+    }
+
+    @Override
+    public boolean realtimeEventsQualified() {
+        return realtimeEvents.filter(WorkerRealtimeEventPublisher::qualified).isPresent();
+    }
+
+    @Override
+    public String observeRealtimeEventStore(ConnectorSession session, AcceptedSourceSnapshot accepted,
+            org.pangrova.connector.api.commit.WriteAuthorizationReceipt authorization) {
+        return realtimeEvents.filter(WorkerRealtimeEventPublisher::qualified)
+                .orElseThrow(() -> new UnsupportedOperationException("Realtime event release is not qualified"))
+                .observe(catalogBinding(), security(session), accepted, authorization);
+    }
+
+    @Override
+    public org.pangrova.connector.api.write.CommittedWrite publishRealtimeEvents(ConnectorSession session,
+            org.pangrova.connector.api.metadata.RealtimeCdcEventAllocation allocation,
+            List<byte[]> fragments, DistributedWriteCommitContext context) {
+        return realtimeEvents.filter(WorkerRealtimeEventPublisher::qualified)
+                .orElseThrow(() -> new UnsupportedOperationException("Realtime event release is not qualified"))
+                .publish(catalogBinding(), security(session), allocation, fragments, context);
     }
 
     @Override

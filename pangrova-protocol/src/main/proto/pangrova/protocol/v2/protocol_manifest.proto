@@ -11,6 +11,7 @@ import public "pangrova/protocol/v2/execution_binding.proto";
 import public "pangrova/protocol/v2/index.proto";
 import public "pangrova/protocol/v2/lance_index.proto";
 import public "pangrova/protocol/v2/lance_realtime.proto";
+import public "pangrova/protocol/v2/lance_realtime_control.proto";
 import public "pangrova/protocol/v2/model.proto";
 import public "pangrova/protocol/v2/plan_extension.proto";
 import public "pangrova/protocol/v2/remote_shuffle.proto";

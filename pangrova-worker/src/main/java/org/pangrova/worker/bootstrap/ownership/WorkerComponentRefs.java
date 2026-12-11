@@ -56,6 +56,8 @@ public final class WorkerComponentRefs {
     private WorkerTaskOwnership taskOwnership;
     private Runnable closeStatusReporter;
     private java.util.Optional<OrdinaryPublicationControl.Transport> publicationTransport = java.util.Optional.empty();
+    private java.util.Optional<org.pangrova.worker.dataset.NativeRealtimeEventControl.OriginalProof> eventProof =
+            java.util.Optional.empty();
     private WorkerHttpServer httpServer;
     private HeartbeatSender heartbeatSender;
     private ScheduledExecutorService heartbeatExecutor;
@@ -121,16 +123,23 @@ public final class WorkerComponentRefs {
     public void retainStatusReporter(RemoteTaskStatusReporter reporter) {
         closeStatusReporter = reporter::close;
         publicationTransport = reporter.ordinaryPublicationTransport();
+        eventProof = reporter.realtimeEventProof();
     }
 
     public java.util.Optional<OrdinaryPublicationControl.Transport> ordinaryPublicationTransport() {
         return publicationTransport;
     }
 
+    public java.util.Optional<org.pangrova.worker.dataset.NativeRealtimeEventControl.OriginalProof>
+            realtimeEventProof() {
+        return eventProof;
+    }
+
     /** Stops both original status reporting and its private publication transport. */
     public void closeStatusReporter() {
         if (closeStatusReporter == null) return;
         publicationTransport = java.util.Optional.empty();
+        eventProof = java.util.Optional.empty();
         closeStatusReporter.run();
         closeStatusReporter = null;
     }

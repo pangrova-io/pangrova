@@ -112,6 +112,47 @@ public final class RealtimeEventTaskContract {
     }
 
 
+    /** Reconstructs only the actual original journal output, independently of the current publisher process. */
+    public static PublicationOutput publication(RealtimeEventPublicationAuthority.Claim claim, String target) {
+        var context = claim.context();
+        try {
+            var serialized = org.pangrova.protocol.v2.WriteOutputBinding.parseFrom(context.writeOutputBinding());
+            if (!serialized.hasConnector() || !java.util.Arrays.equals(
+                    serialized.toByteArray(), context.writeOutputBinding())) {
+                throw new IllegalArgumentException("Realtime journal has no exact canonical connector output");
+            }
+            var connector = serialized.getConnector();
+            var output = encode(claim.allocation(), connector.getCatalog(), target,
+                    context.cdcSource().sourceEpoch(), context.authorizationReceipt().authorizationScope());
+            var hex = HexFormat.of();
+            return new PublicationOutput(output,
+                    hex.formatHex(connector.getOutputHandle().getPayloadChecksum().getDigest().toByteArray()),
+                    hex.formatHex(ProtocolChecksums.sha256(output.toByteArray()).getDigest().toByteArray()));
+        } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
+            throw new IllegalArgumentException("Malformed original realtime journal output", malformed);
+        }
+    }
+
+    public static final class PublicationOutput {
+        private final RealtimeEventOutputAllocation wire;
+        private final String outputHandleSha256;
+        private final String allocationSha256;
+
+        private PublicationOutput(RealtimeEventOutputAllocation wire, String outputHandleSha256,
+                String allocationSha256) {
+            this.wire = wire;
+            this.outputHandleSha256 = outputHandleSha256;
+            this.allocationSha256 = allocationSha256;
+        }
+
+        public RealtimeEventOutputAllocation wire() { return wire; }
+        public String outputHandleSha256() { return outputHandleSha256; }
+        public String allocationSha256() { return allocationSha256; }
+        public String authorizationSha256() {
+            return HexFormat.of().formatHex(wire.getAuthorizationScopeSha256().toByteArray());
+        }
+    }
+
     /** The original authoritative task is decoded at the protocol edge, not by the persistence driver. */
     public static Issued issued(TaskRequest original, WorkerExecutionIdentity worker,
             CatalogObjectMembership.Scope scope) {

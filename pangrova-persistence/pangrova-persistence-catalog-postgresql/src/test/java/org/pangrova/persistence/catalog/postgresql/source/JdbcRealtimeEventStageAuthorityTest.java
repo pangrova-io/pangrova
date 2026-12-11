@@ -95,6 +95,7 @@ class JdbcRealtimeEventStageAuthorityTest {
                     "original staged batch two".getBytes(java.nio.charset.StandardCharsets.UTF_8));
             var shard = UUID.fromString("00112233-4455-8677-8899-aabbccddeeff");
             var revisions = new java.util.ArrayList<ExactObjectRevision>();
+            var fragments = new java.util.ArrayList<byte[]>();
             for (int ordinal = 0; ordinal < payloads.size(); ordinal++) {
                 byte[] payload = payloads.get(ordinal);
                 long offset = 10 + ordinal * 3;
@@ -112,6 +113,7 @@ class JdbcRealtimeEventStageAuthorityTest {
                     revisions.add(verified.revision());
                     var receipt = RealtimeEventStageReceipts.completed(request, template, verified.revision());
                     assertThat(ObjectRevisionCodec.decode(receipt.getOriginalRevision())).isEqualTo(verified.revision());
+                    fragments.add(receipt.toByteArray());
                 }
                 try (var reopened = authority.open(RealtimeEventTaskContract.issued(request, peer, scope))) {
                     var slot = reopened.reserve(RealtimeEventStageReceipts.fragment(template), target.target());
@@ -137,7 +139,95 @@ class JdbcRealtimeEventStageAuthorityTest {
                 assertThat(rows.getLong(1)).isZero();
                 assertThat(rows.getLong(2)).isEqualTo(1);
             }
+            verifyOriginalPublication(db, base, request, fragments);
         }
+    }
+
+    /** Uses the original durable prepared cohort, exact journal and actual previously staged provider versions. */
+    private static void verifyOriginalPublication(DataSource db, AcceptedSourceSnapshot base,
+            TaskRequest request, List<byte[]> fragments) throws Exception {
+        var anchor = new JdbcExecutionAnchorStore(db).current(request.getAttempt().getQueryOrJobId()).orElseThrow();
+        var original = RealtimeEventTaskContract.requireTask(request);
+        var receipt = authorization();
+        var ranges = List.of(new org.pangrova.connector.api.commit.CdcSourceCommitIdentity.OffsetRange("orders", 0, 10, 11),
+                new org.pangrova.connector.api.commit.CdcSourceCommitIdentity.OffsetRange("orders", 0, 13, 14));
+        var observed = new org.pangrova.connector.api.commit.CdcCommitEventTimeEvidence("fixture",
+                ranges.stream().map(range -> new org.pangrova.connector.api.commit.CdcCommitEventTimeEvidence.RangeEvidence(
+                        range, 1, 0, 1, 1, java.util.Optional.empty(), java.util.Optional.empty())).toList());
+        var source = new org.pangrova.connector.api.commit.CdcSourceCommitIdentity("events", "event-checkpoint",
+                ranges, java.util.Optional.of(observed), java.util.Optional.empty(),
+                java.util.Optional.of(new CdcSourceIncarnation("fixture", "actual-source-incarnation")));
+        byte[] binding = request.getCdcIngest().getWrite().toByteArray();
+        var mode = org.pangrova.connector.api.metadata.RealtimeCdcOutputHandle.MODE;
+        var fingerprint = org.pangrova.persistence.query.api.commit.WriteCommitFingerprint.compute(
+                new org.pangrova.persistence.query.api.commit.WriteCommitFingerprint.Intent(anchor.executionId(),
+                        "tenant", "scope", "db.records", mode, base.version(), binding, "writer", receipt, null, source),
+                fragments);
+        var intent = new org.pangrova.persistence.query.api.commit.WriteCommitEntry(anchor.executionId(),
+                "scope", "db.records", org.pangrova.persistence.query.api.enums.WriteCommitState.PENDING,
+                System.currentTimeMillis(), fragments, mode, fingerprint, "tenant", "writer", receipt,
+                base.version(), binding, fingerprint, anchor.ownerId(), anchor.ownerIncarnation(),
+                anchor.fencingToken(), null, null, source);
+        var journal = new org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal(db);
+        assertThat(journal.recordIntent(intent)).isEqualTo(org.pangrova.persistence.query.api.enums.WriteCommitState.PENDING);
+        var joined = org.pangrova.protocol.v2.TaskReport.newBuilder().setAttempt(request.getAttempt())
+                .setState(org.pangrova.protocol.v2.TaskState.TASK_STATE_FINISHED)
+                .setReportOrigin(org.pangrova.protocol.v2.TaskReportOrigin.TASK_REPORT_ORIGIN_WORKER_EXECUTED)
+                .setExecutionDrainState(org.pangrova.protocol.v2.ExecutionDrainState.EXECUTION_DRAIN_STATE_WORKER_TASK_COMPLETED)
+                .build();
+        var compact = CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(joined);
+        var evidence = new org.pangrova.persistence.query.api.commit.CdcPreparedExecution.JoinedTask(
+                request.getAttempt().getTaskId(), Sha256Digests.sha256Hex(request.getAttempt().toByteArray()),
+                compact.toByteArray());
+        new org.pangrova.persistence.query.postgresql.transaction.JdbcCdcPreparedExecutionStore(db).record(
+                new org.pangrova.persistence.query.api.commit.CdcPreparedExecution(intent, List.of(evidence)));
+        var context = journal.realtimeEventPublicationContext(intent, anchor.fencingToken());
+        assertThat(context.tryBeginPublication()).isTrue();
+        var models = new org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority() {
+            @Override public List<org.pangrova.security.api.authorization.DeferredAuthorizationScope.ModelSnapshot>
+                    observe(java.sql.Connection c, String principal, java.util.Set<String> names) {
+                assertThat(names).isEmpty();
+                return List.of();
+            }
+
+            @Override public void requireCurrent(java.sql.Connection c, String principal,
+                    List<org.pangrova.security.api.authorization.DeferredAuthorizationScope.ModelSnapshot> models) {
+                assertThat(principal).isEqualTo("writer");
+                assertThat(models).isEmpty();
+            }
+        };
+        var authority = new JdbcRealtimeEventPublicationAuthority(db, models, (c, principal, scope) -> {
+            assertThat(c.getAutoCommit()).isFalse();
+            assertThat(principal).isEqualTo("writer");
+            assertThat(org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec.encodeWriteReceipt(scope))
+                    .isEqualTo(receipt);
+            return java.util.Set.of();
+        });
+        authority.requireObservation(new org.pangrova.protocol.catalog.RealtimeEventPublicationAuthority.Observation(
+                base, "writer", receipt));
+        var verified = authority.requireVerifiedStages(
+                new org.pangrova.protocol.catalog.RealtimeEventPublicationAuthority.Claim(anchor, original, context));
+        assertThat(verified).hasSize(2);
+        for (int ordinal = 0; ordinal < verified.size(); ordinal++) {
+            assertThat(verified.get(ordinal).stage().encoded()).containsExactly(fragments.get(ordinal));
+            assertThat(verified.get(ordinal).originalObjectReadBytes()).isEqualTo(128);
+        }
+        assertThat(journal.getEntry(anchor.executionId()).orElseThrow().state())
+                .isEqualTo(org.pangrova.persistence.query.api.enums.WriteCommitState.PENDING);
+    }
+
+    private static org.pangrova.connector.api.commit.WriteAuthorizationReceipt authorization() {
+        var declaration = new org.pangrova.connector.api.commit.WriteDeclarationSnapshot(
+                new org.pangrova.connector.api.metadata.table.QualifiedTableName("scope", "db", "records"),
+                "0".repeat(64), "1".repeat(64), false);
+        var permission = new org.pangrova.security.api.authorization.DeferredAuthorizationScope.TablePermission(
+                declaration.table(), java.util.Set.of(), org.pangrova.security.api.enums.Privilege.INSERT,
+                org.pangrova.security.api.enums.AuthorizedReadMode.NONE,
+                org.pangrova.security.api.authorization.DeferredAuthorizationScope.PolicySnapshot.empty());
+        var scope = new org.pangrova.security.api.authorization.DeferredAuthorizationScope(List.of(permission),
+                java.util.Optional.of(new org.pangrova.security.api.authorization.DeferredAuthorizationScope.DefinitionSnapshot(
+                        declaration, List.of())));
+        return org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec.encodeWriteReceipt(scope);
     }
 
     private static AcceptedSourceSnapshot seed(DataSource db, String endpoint) throws Exception {
@@ -229,7 +319,7 @@ class JdbcRealtimeEventStageAuthorityTest {
                 .setCommitIdentitySha256(ProtocolChecksums.sha256(new byte[]{2})).setTargetTableUuid(base.tableId())
                 .setBaseSnapshotId(base.version()).addAllowedOperations(CdcWriteOperation.CDC_WRITE_OPERATION_INSERT)
                 .setRealtimeOutput(RealtimeEventTaskContract.encode(allocation, catalog, "scope.db.records",
-                        "event-checkpoint", new byte[]{3}))
+                        "event-checkpoint", authorization().authorizationScope()))
                 .addRanges(CdcSourceRange.newBuilder().setTopic("orders").setPartition(0).setStartOffset(10).setEndOffset(11))
                 .addRanges(CdcSourceRange.newBuilder().setTopic("orders").setPartition(0).setStartOffset(13).setEndOffset(14));
         var attempt = TaskAttemptId.newBuilder().setQueryOrJobId(owner.executionId()).setTaskId("real-event-task")

@@ -1,0 +1,345 @@
+package org.pangrova.persistence.catalog.postgresql.source;
+
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.json.CanonicalJsonMapper;
+import org.pangrova.connector.api.commit.CdcSourceCommitIdentity.OffsetRange;
+import org.pangrova.connector.api.metadata.RealtimeCdcOutputHandle;
+import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.execution.api.ownership.PhysicalWriteIssuance;
+import org.pangrova.persistence.jdbc.operation.JdbcExecutionIdentityLock;
+import org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority;
+import org.pangrova.persistence.workflow.api.security.TableControlWriteAuthority;
+import org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate;
+import org.pangrova.persistence.query.api.commit.CdcPreparedExecution;
+import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
+import org.pangrova.persistence.query.api.enums.WriteCommitState;
+import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
+import org.pangrova.protocol.catalog.RealtimeEventPublicationAuthority;
+import org.pangrova.protocol.catalog.RealtimeEventStageReceipts;
+import org.pangrova.protocol.catalog.RealtimeEventStageReceipts.PublicationStage;
+import org.pangrova.protocol.catalog.RealtimeEventTaskContract;
+
+import javax.sql.DataSource;
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.HexFormat;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.stream.Collectors;
+
+/** Observes only original immutable stage and successful Worker facts under the same existing publication owner. */
+public final class JdbcRealtimeEventPublicationAuthority implements RealtimeEventPublicationAuthority {
+    private final DataSource dataSource;
+    private final CurrentModelAuthority models;
+    private final TableControlWriteAuthority authority;
+
+    public JdbcRealtimeEventPublicationAuthority(DataSource dataSource, CurrentModelAuthority models,
+            TableControlWriteAuthority authority) {
+        this.dataSource = Objects.requireNonNull(dataSource);
+        this.models = Objects.requireNonNull(models);
+        this.authority = Objects.requireNonNull(authority);
+    }
+
+    @Override
+    public void requireObservation(Observation original) {
+        try (var c = dataSource.getConnection()) {
+            c.setAutoCommit(false);
+            try {
+                AuthorizationTransactionGate.lockPublication(c);
+                var base = original.base();
+                var guard = new JdbcCatalogWriteGuard(base.deployment(), models, authority);
+                guard.requireCatalog(c, base.tenant());
+                var name = original.authorization().declaration().table();
+                String table = name.schema() + "." + name.table();
+                guard.requireRealtimeEventAuthority(c, original.principal(), base.tenant(),
+                        base.deployment().catalog(), table, original.authorization());
+                requireCurrentBase(c, base, table);
+                c.commit();
+            } catch (SQLException | RuntimeException | Error failure) {
+                try {
+                    c.rollback();
+                } catch (SQLException rollback) {
+                    failure.addSuppressed(rollback);
+                }
+                throw failure;
+            }
+        } catch (SQLException failure) {
+            throw new IllegalStateException("Original authorized event observation is unavailable", failure);
+        }
+    }
+
+    @Override
+    public List<VerifiedStage> requireVerifiedStages(Claim claim) {
+        try (var connection = dataSource.getConnection()) {
+            connection.setAutoCommit(false);
+            try {
+                AuthorizationTransactionGate.lockPublication(connection);
+                JdbcExecutionIdentityLock.lock(connection, claim.owner().executionId());
+                requireCurrent(connection, claim);
+                var intent = JdbcWriteCommitJournal.lockIntent(connection, claim.context().executionId());
+                requireIntent(claim, intent);
+                var base = claim.allocation().acceptedBase();
+                var guard = new JdbcCatalogWriteGuard(base.deployment(), models, authority);
+                guard.requireCatalog(connection, base.tenant());
+                guard.requireRealtimeEventAuthority(connection, intent.principal(), intent.tenantId(),
+                        intent.catalogName(), intent.tableName(), intent.authorizationReceipt());
+                requireCurrentBase(connection, base, intent.tableName());
+                var verified = requireCohort(connection, claim, intent);
+                connection.commit();
+                return verified;
+            } catch (SQLException | RuntimeException | Error failure) {
+                try {
+                    connection.rollback();
+                } catch (SQLException rollback) {
+                    failure.addSuppressed(rollback);
+                }
+                throw failure;
+            }
+        } catch (SQLException failure) {
+            throw new IllegalStateException("Original verified event publication cohort is unavailable", failure);
+        }
+    }
+
+    private static void requireCurrent(Connection c, Claim claim) throws SQLException {
+        try (var lock = c.prepareStatement("""
+                SELECT 1 FROM execution_anchor x JOIN write_commit_journal w ON w.query_id=x.execution_id
+                WHERE x.execution_id=? AND x.owner_id=? AND x.owner_incarnation=? AND x.fencing_token=?
+                    AND x.expires_at>clock_timestamp()
+                    AND w.state='PENDING' AND w.publication_started AND w.write_mode=?
+                    AND w.commit_fingerprint=? AND w.published_version IS NULL AND w.manifest_sha256 IS NULL
+                FOR SHARE OF x,w
+                """)) {
+            var owner = claim.owner();
+            lock.setString(1, owner.executionId());
+            lock.setString(2, owner.ownerId());
+            lock.setString(3, owner.ownerIncarnation());
+            lock.setLong(4, owner.fencingToken());
+            lock.setString(5, RealtimeCdcOutputHandle.MODE);
+            lock.setString(6, claim.context().commitFingerprint());
+            try (var row = lock.executeQuery()) {
+                if (!row.next()) throw new IllegalStateException("Original event publication owner is unavailable");
+            }
+        }
+    }
+
+    private static void requireCurrentBase(Connection c, AcceptedSourceSnapshot base, String table)
+            throws SQLException {
+        try (var read = c.prepareStatement("""
+                SELECT 1 FROM managed_source_heads WHERE catalog_name=? AND catalog_incarnation=?
+                    AND tenant_id=? AND schema_name||'.'||table_name=? AND table_id=? AND dataset_uri=?
+                    AND generation=? AND visible_version=? AND schema_sha256=? FOR SHARE
+                """)) {
+            read.setString(1, base.deployment().catalog());
+            read.setString(2, base.deployment().incarnation());
+            read.setString(3, base.tenant());
+            read.setString(4, table);
+            read.setString(5, base.tableId());
+            read.setString(6, base.datasetUri());
+            read.setLong(7, base.generation());
+            read.setLong(8, base.version());
+            read.setBytes(9, base.schemaSha256());
+            try (var row = read.executeQuery()) {
+                if (!row.next()) throw new IllegalStateException("Original event store base changed");
+            }
+        }
+        JdbcSourceNamespace.requireCurrent(c, base.deployment(), base.datasetUri());
+        if (JdbcSourceExactClosures.accepted(c, base).isEmpty()) {
+            throw new IllegalStateException("Realtime event publication lacks its accepted original exact closure");
+        }
+    }
+
+    private static void requireIntent(Claim claim, WriteCommitEntry intent) {
+        var context = claim.context();
+        if (intent.state() != WriteCommitState.PENDING || !RealtimeCdcOutputHandle.MODE.equals(intent.writeMode())
+                || !intent.queryId().equals(context.executionId())
+                || !intent.commitFingerprint().equals(context.commitFingerprint())
+                || !intent.tenantId().equals(context.tenantId()) || !intent.principal().equals(context.principal())
+                || !intent.authorizationReceipt().equals(context.authorizationReceipt())
+                || !Arrays.equals(intent.writeOutputBinding(), context.writeOutputBinding())
+                || intent.baseSnapshotId() != context.baseSnapshotId()
+                || !Objects.equals(intent.cdcSource(), context.cdcSource())
+                || intent.copyFile() != null || intent.publication() != null || intent.ownerId() == null
+                || claim.owner().fencingToken() < intent.executionFencingToken()
+                || claim.owner().fencingToken() == intent.executionFencingToken()
+                    && (!claim.owner().ownerId().equals(intent.ownerId())
+                        || !claim.owner().ownerIncarnation().equals(intent.ownerIncarnation()))
+                || !intent.catalogName().equals(claim.allocation().acceptedBase().deployment().catalog())
+                || intent.fragments().isEmpty()) {
+            throw new IllegalStateException("Realtime publication differs from its immutable original journal");
+        }
+    }
+
+    private record Prepared(byte[] seal, byte[] compact, String attemptSha, PhysicalWriteIssuance inventory) {}
+
+    private static Map<String, Prepared> prepared(Connection c, WriteCommitEntry intent) throws SQLException {
+        var result = new LinkedHashMap<String, Prepared>();
+        try (var read = c.prepareStatement("""
+                SELECT p.task_id,p.attempt_sha256,p.compact_receipt,i.admission_seal,i.physical_write_allocation
+                FROM cdc_prepared_worker_execution p JOIN physical_write_issuance_inventory i
+                  ON i.query_id=p.execution_id AND i.task_id=p.task_id AND i.coordinator_id=p.original_owner
+                  AND i.owner_incarnation=p.original_incarnation AND i.owner_fencing_token=p.original_token
+                WHERE p.execution_id=? AND p.commit_fingerprint=? AND p.original_owner=?
+                    AND p.original_incarnation=? AND p.original_token=?
+                ORDER BY p.task_id LIMIT ?
+                """)) {
+            read.setString(1, intent.queryId());
+            read.setString(2, intent.commitFingerprint());
+            read.setString(3, intent.ownerId());
+            read.setString(4, intent.ownerIncarnation());
+            read.setLong(5, intent.executionFencingToken());
+            read.setInt(6, CdcPreparedExecution.MAX_TASKS + 1);
+            try (var row = read.executeQuery()) {
+                while (row.next()) {
+                    var value = new Prepared(row.getBytes("admission_seal"), row.getBytes("compact_receipt"),
+                            row.getString("attempt_sha256"), inventory(row.getString("physical_write_allocation")));
+                    if (result.putIfAbsent(row.getString("task_id"), value) != null) {
+                        throw new IllegalStateException("Ambiguous original event task cohort");
+                    }
+                }
+            }
+        }
+        if (result.isEmpty() || result.size() > CdcPreparedExecution.MAX_TASKS) {
+            throw new IllegalStateException("Original joined event task cohort is incomplete");
+        }
+        return result;
+    }
+
+    private static PhysicalWriteIssuance inventory(String serialized) {
+        try {
+            return CanonicalJsonMapper.readValue(serialized, PhysicalWriteIssuance.class);
+        } catch (com.fasterxml.jackson.core.JsonProcessingException failure) {
+            throw new IllegalStateException("Invalid original event physical issuance", failure);
+        }
+    }
+
+    private static List<VerifiedStage> requireCohort(Connection c, Claim claim, WriteCommitEntry intent)
+            throws SQLException {
+        var tasks = prepared(c, intent);
+        var all = intent.fragments().stream().map(RealtimeEventStageReceipts::publication).toList();
+        var groups = all.stream().collect(Collectors.groupingBy(PublicationStage::taskId));
+        if (!groups.keySet().equals(tasks.keySet())
+                || all.stream().anyMatch(stage -> !stage.executionId().equals(intent.queryId()))) {
+            throw new IllegalStateException("Original event intent differs from its complete joined Worker cohort");
+        }
+        var target = intent.catalogName() + "." + intent.tableName();
+        var output = RealtimeEventTaskContract.publication(claim, target);
+        var ranges = new HashSet<OffsetRange>();
+        for (var task : tasks.entrySet()) {
+            var prepared = task.getValue();
+            var i = prepared.inventory();
+            requireAllocation(claim, target, output, i);
+            var extent = i.realtimeEventExtent();
+            for (var range : extent.ranges()) {
+                if (!ranges.add(new OffsetRange(range.topic(), range.partition(), range.start(), range.end()))) {
+                    throw new IllegalStateException("Original event cohort has duplicate source intervals");
+                }
+            }
+            var group = groups.get(task.getKey());
+            requireSlots(c, claim, prepared, group);
+        }
+        if (!ranges.equals(new HashSet<>(intent.cdcSource().ranges()))) {
+            throw new IllegalStateException("Original event cohort differs from the frozen complete source range");
+        }
+        RealtimeEventStageReceipts.requireCompletePublication(all,
+                intent.cdcSource().eventTimeEvidence().orElseThrow());
+        // Preserve the immutable original journal order, not database or arrival order.
+        var readBudgets = tasks.entrySet().stream().collect(Collectors.toMap(Map.Entry::getKey,
+                item -> item.getValue().inventory().realtimeEventExtent().maximumBytes()));
+        return all.stream().map(stage -> new VerifiedStage(stage, readBudgets.get(stage.taskId()))).toList();
+    }
+
+    private static void requireAllocation(Claim claim, String target,
+            RealtimeEventTaskContract.PublicationOutput output, PhysicalWriteIssuance i) {
+        var base = claim.allocation().acceptedBase();
+        var extent = i.realtimeEventExtent();
+        var context = claim.context();
+        var source = context.cdcSource();
+        var physical = source.physicalSource().orElseThrow();
+        if (extent == null || !i.tenantId().equals(context.tenantId()) || !i.targetTable().equals(target)
+                || !i.catalogName().equals(base.deployment().catalog())
+                || !i.catalogIncarnation().equals(base.deployment().incarnation())
+                || i.catalogRevision() != base.deployment().revision() || i.baseSnapshotId() != base.version()
+                || !i.writeId().equals(claim.allocation().writeId().toString())
+                || !i.outputHandleSha256().equals(output.outputHandleSha256())
+                || !i.allocationSha256().equals(output.allocationSha256())
+                || !extent.stream().equals(source.streamId()) || !extent.checkpointId().equals(source.sourceEpoch())
+                || !extent.sourceProvider().equals(physical.provider())
+                || !extent.sourceIncarnation().equals(physical.incarnation())
+                || !extent.acceptedMembership().equals(base.membershipId())
+                || !extent.acceptedManifestSha256().equals(HexFormat.of().formatHex(base.manifestSha256()))
+                || !extent.authorizationSha256().equals(output.authorizationSha256())
+                || !i.objectLocation().equals(base.datasetUri() + "/" + claim.allocation().stagingPrefix()
+                    + "/attempt-" + i.generation())) {
+            throw new IllegalStateException(
+                    "Original event physical issuance differs from the actual frozen allocation");
+        }
+    }
+
+    private static void requireSlots(Connection c, Claim claim, Prepared prepared, List<PublicationStage> group)
+            throws SQLException {
+        var actual = new LinkedHashMap<String, PublicationStage>();
+        long bytes = 0;
+        long budget = prepared.inventory().realtimeEventExtent().maximumBytes();
+        String root = claim.allocation().acceptedBase().datasetUri();
+        for (var stage : group) {
+            stage.requirePrepared(prepared.seal(), prepared.compact(), prepared.attemptSha(), prepared.inventory());
+            if (stage.empty()) {
+                if (group.size() != 1) throw new IllegalStateException("Empty event completion is not exclusive");
+                continue;
+            }
+            String uri = root + "/" + stage.original().relativePath();
+            if (!uri.equals(prepared.inventory().objectLocation() + "/fragment-"
+                    + stage.original().contentSha256() + ".arrow")
+                    || !stage.revision().scopeSha256().equals(
+                            claim.allocation().acceptedBase().exactRevisionScopeSha256())
+                    || actual.putIfAbsent(uri, stage) != null) {
+                throw new IllegalStateException("Original event stage differs from its admitted exact object");
+            }
+            bytes = Math.addExact(bytes, stage.revision().sizeBytes());
+        }
+        if (bytes > budget) throw new IllegalStateException("Retained event stage exceeds its original task grant");
+        String fingerprint = Sha256Digests.sha256Hex(prepared.seal());
+        try (var read = c.prepareStatement("""
+                SELECT s.* FROM write_commit_reserved_objects s JOIN iceberg_object_owners o
+                   ON o.fingerprint=s.fingerprint
+                WHERE s.fingerprint=? AND o.worker_realtime_event
+                """)) {
+            read.setString(1, fingerprint);
+            try (var rows = read.executeQuery()) {
+                while (rows.next()) {
+                    var stage = actual.remove(rows.getString("uri"));
+                    if (stage == null || !matchesSlot(rows, stage)) {
+                        throw new IllegalStateException("Original event slot is not an exact VERIFIED member");
+                    }
+                }
+            }
+        }
+        if (!actual.isEmpty()) throw new IllegalStateException("Original event intent lacks durable VERIFIED slots");
+    }
+
+    private static boolean matchesSlot(java.sql.ResultSet row, PublicationStage stage) throws SQLException {
+        var original = stage.original();
+        var revision = stage.revision();
+        return "VERIFIED".equals(row.getString("state"))
+                && revision.provider().name().equals(row.getString("provider"))
+                && revision.scopeSha256().equals(row.getString("storage_scope"))
+                && revision.objectKey().equals(row.getString("object_key"))
+                && revision.versionId().equals(row.getString("object_version"))
+                && revision.sizeBytes() == row.getLong("bytes")
+                && Arrays.equals(original.contentDigest(), row.getBytes("sha256"))
+                && sameMetadata(row.getString("realtime_event_slot"),
+                    JdbcRealtimeEventStageAuthority.fragmentMetadata(original));
+    }
+
+    private static boolean sameMetadata(String stored, String original) {
+        try {
+            return CanonicalJsonMapper.readTree(stored).equals(CanonicalJsonMapper.readTree(original));
+        } catch (com.fasterxml.jackson.core.JsonProcessingException malformed) {
+            throw new IllegalStateException("Invalid original retained event slot metadata", malformed);
+        }
+    }
+}

@@ -123,6 +123,9 @@ public final class CdcStreamExecution {
                 && "INSERT".equals(writePlan.outputHandle().writeMode());
         boolean events = writePlan.outputHandle()
                 instanceof org.pangrova.connector.api.metadata.RealtimeCdcOutputHandle;
+        if (events && preparedRecorder.isEmpty()) {
+            throw new IllegalStateException("Realtime event publication requires its original durable joined cohort");
+        }
         int window = (append || events) && !writePlan.outputHandle().requiresSingleCdcRange()
                 ? MAX_IN_FLIGHT_APPEND_TASKS : 1;
         List<CdcPreparedExecution.JoinedTask> joinedTasks = new ArrayList<>();

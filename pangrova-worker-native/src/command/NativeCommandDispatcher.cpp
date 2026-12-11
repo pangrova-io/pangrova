@@ -27,6 +27,7 @@
 #include "jni/JniEntryPoints.h"
 #include "lance/NativeDatasetControl.h"
 #include "lance/NativeScalarIndexControl.h"
+#include "lance/NativeRealtimeEventControl.h"
 #include "command/flight/FlightServerRegistry.h"
 #include "command/resource/NativeResourceDrainControl.h"
 #include "command/resource/NativeCreationControl.h"
@@ -1103,6 +1104,16 @@ std::vector<uint8_t> dispatchParsedCommand(const proto::RuntimeCommand& cmd,
         break;
       }
       resp = lance::NativeScalarIndexControl::execute(cmd, globalVeloxMemoryGovernor());
+      break;
+    case proto::RUNTIME_COMMAND_TYPE_REALTIME_EVENT_STORE_OBSERVE:
+    case proto::RUNTIME_COMMAND_TYPE_REALTIME_EVENT_PUBLISH:
+      if (executor_handle != 0) {
+        resp = errorResponse("Original realtime event control is not a generic task executor command");
+        break;
+      }
+      resp = cmd.command_type() == proto::RUNTIME_COMMAND_TYPE_REALTIME_EVENT_PUBLISH
+          ? NativeRealtimeEventControl::publish(cmd, globalVeloxMemoryGovernor())
+          : NativeRealtimeEventControl::observe(cmd);
       break;
     case proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_PLAN:
       resp = NativeDatasetControl::planBlob(cmd);

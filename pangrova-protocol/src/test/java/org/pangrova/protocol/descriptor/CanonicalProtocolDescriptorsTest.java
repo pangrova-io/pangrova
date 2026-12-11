@@ -44,6 +44,7 @@ class CanonicalProtocolDescriptorsTest {
             "pangrova/protocol/v2/index.proto",
             "pangrova/protocol/v2/lance_index.proto",
             "pangrova/protocol/v2/lance_realtime.proto",
+            "pangrova/protocol/v2/lance_realtime_control.proto",
             "pangrova/protocol/v2/model.proto",
             "pangrova/protocol/v2/plan_extension.proto",
             "pangrova/protocol/v2/protocol_manifest.proto",

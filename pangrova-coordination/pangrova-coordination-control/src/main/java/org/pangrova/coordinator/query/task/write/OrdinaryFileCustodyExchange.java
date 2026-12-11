@@ -49,6 +49,7 @@ public final class OrdinaryFileCustodyExchange {
     private final Completion completion;
     private final Function<LanceOrdinaryAcknowledgement, ExactObjectRevision> acknowledgementRetention;
     private final RealtimeEventCustodyExchange eventExchange;
+    private final RealtimeEventProof eventProof;
 
     @FunctionalInterface
     public interface Completion {
@@ -82,12 +83,34 @@ public final class OrdinaryFileCustodyExchange {
             Function<SourceCatalogDeployment, LanceOrdinaryFileAuthority> authorities, Completion completion,
             Function<LanceOrdinaryAcknowledgement, ExactObjectRevision> acknowledgementRetention,
             RealtimeEventCustodyExchange eventExchange) {
+        this(tasks, writes, authorities, completion, acknowledgementRetention, eventExchange, null);
+    }
+
+    /** The independently enrolled event proof shares only the existing registered transport. */
+    public OrdinaryFileCustodyExchange(Function<String, SubmitTaskRequest> tasks, NativeWriteCommitTracker writes,
+            Function<SourceCatalogDeployment, LanceOrdinaryFileAuthority> authorities, Completion completion,
+            Function<LanceOrdinaryAcknowledgement, ExactObjectRevision> acknowledgementRetention,
+            RealtimeEventCustodyExchange eventExchange, RealtimeEventProof eventProof) {
+        this.eventProof = eventProof;
         this.tasks = Objects.requireNonNull(tasks);
         this.writes = Objects.requireNonNull(writes);
         this.authorities = Objects.requireNonNull(authorities);
         this.completion = Objects.requireNonNull(completion);
         this.acknowledgementRetention = acknowledgementRetention;
         this.eventExchange = eventExchange;
+    }
+
+    @FunctionalInterface
+    public interface RealtimeEventProof {
+        RuntimeCommand require(String workerId, WorkerExecutionIdentity peer, RuntimeCommand command)
+                throws InvalidProtocolBufferException;
+    }
+
+    /** Only the independently qualified original event owner confirms the exact command. */
+    public RuntimeCommand proveRealtimeEvent(String workerId, WorkerExecutionIdentity peer, RuntimeCommand command)
+            throws InvalidProtocolBufferException {
+        if (eventProof == null) throw new IllegalStateException("Original realtime event proof is not enrolled");
+        return eventProof.require(workerId, peer, command);
     }
 
     /** The existing original source authority confirms, but never creates, this command. */

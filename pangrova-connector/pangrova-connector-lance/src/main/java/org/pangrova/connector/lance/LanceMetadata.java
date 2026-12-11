@@ -500,13 +500,14 @@ public final class LanceMetadata implements ConnectorMetadata,
 
     @Override
     public RealtimeCdcOutputHandle beginRealtimeCdcEvents(
-            ConnectorSession session, ConnectorTableHandle table) {
+            ConnectorSession session, ConnectorTableHandle table,
+            org.pangrova.connector.api.commit.WriteAuthorizationReceipt authorization) {
         var pinned = requireTable(session, table);
         if (!supportsRealtimeCdcEvents(session, pinned)) {
             throw new UnsupportedOperationException("Lance realtime event runtime is not qualified");
         }
         var accepted = store.get().loadSnapshot(pinned).reference();
-        var directory = realtimeControl().orElseThrow().observeRealtimeEventStore(session, accepted);
+        var directory = realtimeControl().orElseThrow().observeRealtimeEventStore(session, accepted, authorization);
         var allocation = new RealtimeCdcEventAllocation(
                 accepted, directory, UUID.randomUUID());
         return new LanceRealtimeCdcOutputHandle(pinned, allocation,

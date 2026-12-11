@@ -228,7 +228,11 @@ public final class WorkerHttpBootstrap {
                 refs.taskManager().workerExecutionIdentity().toProto(),
                 () -> registeredControlEndpoint(host, boundPort.getAsInt()),
                 transport.orElseThrow(), OrdinaryPublicationControl::nativeCandidate, memory);
-        return new NativeDatasetControlService(refs.taskManager(), catalogs, memory, ordinary);
+        var realtime = refs.realtimeEventProof().map(proof ->
+                new org.pangrova.worker.dataset.NativeRealtimeEventControl(config.workerId(), refs.taskManager(),
+                        catalogs, memory, proof)).orElse(null);
+        // A Worker cannot authorize a release: the actual original coordinator proof must be enrolled for every call.
+        return new NativeDatasetControlService(refs.taskManager(), catalogs, memory, ordinary, null, null, realtime);
     }
 
     /** Uses the actual started port and the same advertised host sent by the heartbeat registration. */

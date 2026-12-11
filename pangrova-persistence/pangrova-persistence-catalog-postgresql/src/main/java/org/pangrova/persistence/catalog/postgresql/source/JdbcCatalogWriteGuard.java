@@ -83,20 +83,37 @@ final class JdbcCatalogWriteGuard {
     }
 
     void requireWriteAuthority(Connection connection, WriteCommitEntry intent) throws SQLException {
-        var scope = requireCanonicalWriteReceipt(intent.authorizationReceipt());
-        JdbcTenantStore.requireDeferredTenant(connection, intent.principal(), intent.tenantId(), scope);
-        writeAuthority.requireCurrent(connection, intent.principal(), scope);
+        requireWriteAuthority(connection, intent.principal(), intent.tenantId(), intent.catalogName(),
+                intent.tableName(), intent.authorizationReceipt());
+    }
+
+    void requireWriteAuthority(Connection connection, String principal, String tenant, String catalog, String table,
+            org.pangrova.connector.api.commit.WriteAuthorizationReceipt receipt) throws SQLException {
+        var scope = requireCanonicalWriteReceipt(receipt);
+        JdbcTenantStore.requireDeferredTenant(connection, principal, tenant, scope);
+        writeAuthority.requireCurrent(connection, principal, scope);
         scope.definitionSnapshot().ifPresent(definition -> {
-            if (!definition.declaration().table().catalog().equals(intent.catalogName())
+            if (!definition.declaration().table().catalog().equals(catalog)
                 || !(definition.declaration().table().schema() + "." + definition.declaration().table().table())
-                .equals(intent.tableName())) {
+                .equals(table)) {
                 throw new SecurityException("Source write definition receipt targets another table");
             }
         });
         if (scope.definitionSnapshot().isPresent()) {
-            modelAuthority.requireCurrent(connection, intent.principal(),
-                scope.definitionSnapshot().orElseThrow().models());
+            modelAuthority.requireCurrent(connection, principal, scope.definitionSnapshot().orElseThrow().models());
         }
+    }
+
+    /** Original event-table output admits immutable INSERT rows only; the business CDC privileges remain separate. */
+    void requireRealtimeEventAuthority(Connection connection, String principal, String tenant, String catalog,
+            String table, org.pangrova.connector.api.commit.WriteAuthorizationReceipt receipt) throws SQLException {
+        var scope = requireCanonicalWriteReceipt(receipt);
+        if (receipt.declaration().hasGeneratedColumns() || scope.permissions().stream().noneMatch(permission ->
+                permission.privilege() == org.pangrova.security.api.enums.Privilege.INSERT
+                && permission.table().equals(receipt.declaration().table()))) {
+            throw new SecurityException("Realtime event output requires the original explicit INSERT authority");
+        }
+        requireWriteAuthority(connection, principal, tenant, catalog, table, receipt);
     }
 
     private static DeferredAuthorizationScope requireCanonicalWriteReceipt(

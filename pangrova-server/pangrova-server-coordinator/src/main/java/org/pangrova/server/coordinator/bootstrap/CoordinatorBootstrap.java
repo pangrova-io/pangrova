@@ -708,7 +708,9 @@ public final class CoordinatorBootstrap {
                     new org.pangrova.coordinator.metadata.OrdinaryPublicationStorage(secretResolver)
                             .transfer(catalog, owner, candidate);
                 }, new org.pangrova.persistence.catalog.postgresql.source.JdbcLanceOrdinaryAcknowledgements(
-                        metadataDataSource)::retain, events);
+                        metadataDataSource)::retain, events,
+                        config.realtimeEventIoBudget().enabled()
+                                ? nativeDatasetControl::requireRealtimeEventProof : null);
     }
 
     DataSource metadataDataSource() { return metadataDataSource; }

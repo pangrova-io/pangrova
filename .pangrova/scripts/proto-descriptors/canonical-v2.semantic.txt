@@ -3563,6 +3563,55 @@ file {
   syntax: "proto3"
 }
 file {
+  name: "pangrova/protocol/v2/lance_realtime_control.proto"
+  package: "pangrova.protocol.v2"
+  dependency: "pangrova/protocol/v2/common.proto"
+  dependency: "pangrova/protocol/v2/connector.proto"
+  dependency: "pangrova/protocol/v2/task.proto"
+  dependency: "pangrova/protocol/v2/lance_realtime.proto"
+  message_type {
+    name: "LanceRealtimeEventStoreObserveRequest"
+    field { name: "accepted_base" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.AcceptedSourceSnapshotRef" json_name: "acceptedBase" }
+    field { name: "security" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.SecurityContext" json_name: "security" }
+    field { name: "target_worker_id" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "targetWorkerId" }
+    field { name: "target_worker" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.WorkerExecutionIdentity" json_name: "targetWorker" }
+    field { name: "deadline_epoch_ms" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "deadlineEpochMs" }
+    field { name: "write_authorization_scope" number: 6 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "writeAuthorizationScope" }
+  }
+  message_type {
+    name: "LanceRealtimeEventStoreObserveResult"
+    field { name: "request_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "requestSha256" }
+    field { name: "event_store_incarnation" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "eventStoreIncarnation" }
+  }
+  message_type {
+    name: "LanceRealtimeEventPublishRequest"
+    field { name: "output" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.RealtimeEventOutputAllocation" json_name: "output" }
+    field { name: "stage" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.RealtimeEventStageReceipt" json_name: "stage" }
+    field { name: "security" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.SecurityContext" json_name: "security" }
+    field { name: "execution_id" number: 4 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "executionId" }
+    field { name: "commit_fingerprint" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "commitFingerprint" }
+    field { name: "current_owner" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExecutionOwnerIdentity" json_name: "currentOwner" }
+    field { name: "control_epoch" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "controlEpoch" }
+    field { name: "target_worker_id" number: 8 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "targetWorkerId" }
+    field { name: "target_worker" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.WorkerExecutionIdentity" json_name: "targetWorker" }
+    field { name: "deadline_epoch_ms" number: 10 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "deadlineEpochMs" }
+    field { name: "native_memory_bytes" number: 11 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "nativeMemoryBytes" }
+    field { name: "original_object_read_bytes" number: 12 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "originalObjectReadBytes" }
+  }
+  message_type {
+    name: "LanceRealtimeEventPublishResult"
+    field { name: "request_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "requestSha256" }
+    field { name: "fragment_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "fragmentSha256" }
+    field { name: "base_version" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "baseVersion" }
+    field { name: "shard_version" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "shardVersion" }
+    field { name: "writer_epoch" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "writerEpoch" }
+    field { name: "matched_rows" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "matchedRows" }
+    field { name: "inserted_rows" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "insertedRows" }
+  }
+  options { java_package: "org.pangrova.protocol.v2" java_multiple_files: true }
+  syntax: "proto3"
+}
+file {
   name: "pangrova/protocol/v2/model.proto"
   package: "pangrova.protocol.v2"
   dependency: "pangrova/protocol/v2/capability.proto"
@@ -4443,6 +4492,7 @@ file {
   dependency: "pangrova/protocol/v2/index.proto"
   dependency: "pangrova/protocol/v2/lance_index.proto"
   dependency: "pangrova/protocol/v2/lance_realtime.proto"
+  dependency: "pangrova/protocol/v2/lance_realtime_control.proto"
   dependency: "pangrova/protocol/v2/model.proto"
   dependency: "pangrova/protocol/v2/plan_extension.proto"
   dependency: "pangrova/protocol/v2/remote_shuffle.proto"
@@ -4484,6 +4534,7 @@ file {
   public_dependency: 14
   public_dependency: 15
   public_dependency: 16
+  public_dependency: 17
   syntax: "proto3"
 }
 file {
@@ -5376,6 +5427,8 @@ file {
     value { name: "RUNTIME_COMMAND_TYPE_OBSERVE_LANCE_SCALAR_INDEX" number: 41 }
     value { name: "RUNTIME_COMMAND_TYPE_PUT_LANCE_SCALAR_INDEX_MEMBER" number: 42 }
     value { name: "RUNTIME_COMMAND_TYPE_RETIRE_LANCE_SCALAR_INDEX" number: 43 }
+    value { name: "RUNTIME_COMMAND_TYPE_REALTIME_EVENT_STORE_OBSERVE" number: 44 }
+    value { name: "RUNTIME_COMMAND_TYPE_REALTIME_EVENT_PUBLISH" number: 45 }
     value { name: "RUNTIME_COMMAND_TYPE_DRAIN_LANCE_SCALAR_INDEX_LOCAL" number: 46 }
     value { name: "RUNTIME_COMMAND_TYPE_LANCE_SCALAR_INDEX_READ_PLAN" number: 47 }
   }

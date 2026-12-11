@@ -1,0 +1,202 @@
+package org.pangrova.worker.dataset;
+
+import com.google.protobuf.InvalidProtocolBufferException;
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.protocol.checksum.ProtocolChecksums;
+import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
+import org.pangrova.protocol.v2.AcceptedSourceSnapshotRef;
+import org.pangrova.protocol.v2.LanceRealtimeEventPublishRequest;
+import org.pangrova.protocol.v2.LanceRealtimeEventPublishResult;
+import org.pangrova.protocol.v2.LanceRealtimeEventStoreObserveRequest;
+import org.pangrova.protocol.v2.LanceRealtimeEventStoreObserveResult;
+import org.pangrova.protocol.v2.RuntimeCommand;
+import org.pangrova.protocol.v2.RuntimeCommandResponse;
+import org.pangrova.protocol.v2.SecurityContext;
+import org.pangrova.protocol.v2.WorkerExecutionIdentity;
+import org.pangrova.worker.catalog.CatalogControlLease;
+import org.pangrova.worker.catalog.WorkerCatalogRuntime;
+import org.pangrova.worker.catalog.WorkerStorageRevisionScope;
+import org.pangrova.worker.exception.ControlAdmissionRejectedException;
+import org.pangrova.worker.exception.ControlDeadlineExceededException;
+import org.pangrova.worker.jni.NativeRuntime;
+import org.pangrova.worker.memory.AllocationListener;
+import org.pangrova.worker.task.TaskManager;
+
+import java.util.Objects;
+import java.util.Optional;
+
+/** Separately enrolled synchronous official event control; not an ordinary Native dataset write. */
+@Internal
+public final class NativeRealtimeEventControl implements AutoCloseable {
+    private static final long MAX_FRAGMENT = 16L * 1024 * 1024;
+    private static final long MAX_MEMORY = 64L * 1024 * 1024;
+    private static final long MAX_READ_GRANT = 256L * 1024 * 1024;
+    private static final long OBSERVATION_MEMORY = 8L * 1024 * 1024;
+
+    /** Confirms the actual current original accepted source or pending event journal over the enrolled Worker port. */
+    @FunctionalInterface
+    public interface OriginalProof {
+        void requireOriginal(RuntimeCommand command, long deadlineEpochMs);
+    }
+
+    private final String workerId;
+    private final TaskManager tasks;
+    private final WorkerCatalogRuntime catalogs;
+    private final AllocationListener allocation;
+    private final OriginalProof authority;
+    private boolean closed;
+
+    /** Uses the installed original registered proof and shared Native allocation owner. */
+    public NativeRealtimeEventControl(String workerId, TaskManager tasks, WorkerCatalogRuntime catalogs,
+            AllocationListener allocation, OriginalProof authority) {
+        if (workerId == null || workerId.isBlank()) throw new IllegalArgumentException("Worker identity required");
+        this.workerId = workerId;
+        this.tasks = Objects.requireNonNull(tasks);
+        this.catalogs = Objects.requireNonNull(catalogs);
+        this.allocation = Objects.requireNonNull(allocation);
+        this.authority = Objects.requireNonNull(authority);
+    }
+
+    /** No envelope, original-proof, catalog lease or resource grant can be supplied by a generic external caller. */
+    synchronized byte[] execute(RuntimeCommand command, boolean publish) throws InvalidProtocolBufferException {
+        if (closed || !CanonicalProtocolIdentity.current().equals(command.getProtocol()) || command.hasAttempt()
+                || command.getWorkerLocalStorageBindingsCount() != 0
+                || !command.getUnknownFields().asMap().isEmpty()
+                || !command.getPayload().getUnknownFields().asMap().isEmpty()) {
+            throw new IllegalArgumentException("Original event command requires its canonical local-free envelope");
+        }
+        return publish ? publish(command, command.getPayload().unpack(LanceRealtimeEventPublishRequest.class))
+                : observe(command, command.getPayload().unpack(LanceRealtimeEventStoreObserveRequest.class));
+    }
+
+    private byte[] observe(RuntimeCommand command, LanceRealtimeEventStoreObserveRequest request)
+            throws InvalidProtocolBufferException {
+        requireTarget(request.getTargetWorkerId(), request.getTargetWorker(), request.getDeadlineEpochMs());
+        if (!request.getUnknownFields().asMap().isEmpty() || !request.hasAcceptedBase() || !request.hasSecurity()
+                || request.getWriteAuthorizationScope().isEmpty()) {
+            throw new IllegalArgumentException("Original event observation requires its exact accepted source");
+        }
+        var base = request.getAcceptedBase();
+        if (base.getSizeBytes() <= 0 || base.getSizeBytes() > OBSERVATION_MEMORY) {
+            throw new IllegalArgumentException("Original event store observation exceeds its bounded metadata grant");
+        }
+        authority.requireOriginal(command, request.getDeadlineEpochMs());
+        try (var lease = lease(base, request.getSecurity())) {
+            return callObserved(command, request, lease, OBSERVATION_MEMORY);
+        }
+    }
+
+    private byte[] callObserved(RuntimeCommand command, LanceRealtimeEventStoreObserveRequest request,
+            CatalogControlLease lease, long requested) throws InvalidProtocolBufferException {
+        long granted = allocation.reserve(requested);
+        try {
+            if (granted != requested) throw new ControlAdmissionRejectedException();
+            requireTarget(request.getTargetWorkerId(), request.getTargetWorker(), request.getDeadlineEpochMs());
+            byte[] response = callNative(command, lease);
+            var result = response(response).getPayload().unpack(LanceRealtimeEventStoreObserveResult.class);
+            if (!ProtocolChecksums.sha256(request.toByteArray()).getDigest().equals(result.getRequestSha256())
+                    || result.getEventStoreIncarnation().isBlank()
+                    || result.getEventStoreIncarnation().length() > 1024) {
+                throw new IllegalStateException("Official event observation returned a different original source");
+            }
+            requireTarget(request.getTargetWorkerId(), request.getTargetWorker(), request.getDeadlineEpochMs());
+            return response;
+        } finally {
+            if (granted > 0) allocation.unreserve(granted);
+        }
+    }
+
+    private byte[] publish(RuntimeCommand command, LanceRealtimeEventPublishRequest request)
+            throws InvalidProtocolBufferException {
+        requireFence(request);
+        var stage = request.getStage();
+        var revision = stage.getOriginalRevision();
+        long size = revision.getSizeBytes();
+        if (!request.getUnknownFields().asMap().isEmpty() || !request.hasOutput() || !request.hasStage()
+                || !request.hasCurrentOwner() || !request.hasSecurity() || stage.getEmpty()
+                || !stage.hasOriginalRevision()
+                || size <= 0 || size > MAX_FRAGMENT || request.getOriginalObjectReadBytes() < size
+                || request.getOriginalObjectReadBytes() > MAX_READ_GRANT
+                || request.getNativeMemoryBytes() < size || request.getNativeMemoryBytes() > MAX_MEMORY) {
+            throw new IllegalArgumentException("Original event publication requires its bounded VERIFIED fragment");
+        }
+        authority.requireOriginal(command, request.getDeadlineEpochMs());
+        requireFence(request);
+        var base = request.getOutput().getAcceptedBase();
+        try (var lease = lease(base, request.getSecurity())) {
+            lease.requireDatasetLocation(base.getDatasetUri() + "/" + stage.getRelativePath());
+            return callPublish(command, request, lease, Math.addExact(request.getNativeMemoryBytes(), size));
+        }
+    }
+
+    private byte[] callPublish(RuntimeCommand command, LanceRealtimeEventPublishRequest request,
+            CatalogControlLease lease, long requested) throws InvalidProtocolBufferException {
+        long granted = allocation.reserve(requested);
+        try {
+            if (granted != requested) throw new ControlAdmissionRejectedException();
+            requireFence(request);
+            byte[] response = callNative(command, lease);
+            var result = response(response).getPayload().unpack(LanceRealtimeEventPublishResult.class);
+            if (!ProtocolChecksums.sha256(request.toByteArray()).getDigest().equals(result.getRequestSha256())
+                    || !request.getStage().getContentSha256().equals(result.getFragmentSha256())
+                    || request.getOutput().getAcceptedBase().getVersion() != result.getBaseVersion()
+                    || request.getStage().getRows() != result.getMatchedRows()
+                    || result.getInsertedRows() > result.getMatchedRows() || result.getShardVersion() <= 0
+                    || result.getWriterEpoch() <= 0) {
+                throw new IllegalStateException("Official event publication did not prove the original complete stage");
+            }
+            requireFence(request);
+            return response;
+        } finally {
+            if (granted > 0) allocation.unreserve(granted);
+        }
+    }
+
+    private CatalogControlLease lease(AcceptedSourceSnapshotRef base, SecurityContext security) {
+        var lease = catalogs.leaseControl(base.getCatalog(), security, Optional.empty());
+        boolean accepted = false;
+        try {
+            lease.requireDatasetLocation(base.getDatasetUri());
+            WorkerStorageRevisionScope.requireSourceSnapshot(base, lease.storageBinding());
+            accepted = true;
+            return lease;
+        } finally {
+            if (!accepted) lease.close();
+        }
+    }
+
+    private void requireTarget(String target, WorkerExecutionIdentity identity, long deadlineEpochMs) {
+        if (deadlineEpochMs <= System.currentTimeMillis()) throw new ControlDeadlineExceededException();
+        if (!workerId.equals(target) || !tasks.workerExecutionIdentity().toProto().equals(identity)) {
+            throw new IllegalArgumentException("Original event command targets a different registered Worker");
+        }
+    }
+
+    private void requireFence(LanceRealtimeEventPublishRequest request) {
+        requireTarget(request.getTargetWorkerId(), request.getTargetWorker(), request.getDeadlineEpochMs());
+        tasks.verifyControlEpochForAdmission(request.getControlEpoch());
+        tasks.verifyExecutionOwnerForControl(request.getExecutionId(), request.getCurrentOwner());
+    }
+
+    private static byte[] callNative(RuntimeCommand command, CatalogControlLease lease) {
+        return NativeRuntime.nativeCommand(0, command.toBuilder()
+                .addWorkerLocalStorageBindings(lease.storageBinding()).build().toByteArray());
+    }
+
+    private static RuntimeCommandResponse response(byte[] bytes) throws InvalidProtocolBufferException {
+        if (bytes == null || bytes.length == 0 || bytes.length > NativeDatasetControlService.MAX_REQUEST_BYTES) {
+            throw new IllegalStateException("Original Native event response exceeds its control envelope");
+        }
+        var response = RuntimeCommandResponse.parseFrom(bytes);
+        if (!response.getSuccess() || !response.hasPayload() || response.hasError()
+                || !response.getUnknownFields().asMap().isEmpty()) {
+            // Retain the original PENDING journal. No offset can be acknowledged by this failure.
+            throw new IllegalStateException("Original Native event outcome remains unconfirmed");
+        }
+        return response;
+    }
+
+    @Override public synchronized void close() {
+        closed = true;
+    }
+}

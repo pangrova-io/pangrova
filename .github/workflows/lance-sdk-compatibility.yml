@@ -124,6 +124,7 @@ jobs:
           "$pinned" "$fixture/ordinary_sequence_sdk.py" "$work/official-sequence" | tee "$work/official-sequence.log"
           "$pinned" "$fixture/ordinary_managed_blob_sdk.py" "$work/official-media" | tee "$work/official-media.log"
           "$pinned" "$fixture/scalar_index_fixtures.py" "$work/official-scalar-index" | tee "$work/official-scalar-index.log"
+          "$pinned" "$fixture/official_search_fixtures.py" "$work/official-search" | tee "$work/official-search.log"
           src=pangrova-worker-native/src
           arrow_include="$("$pinned" -c 'import pyarrow; print(pyarrow.get_include())')"
           arrow_lib="$("$pinned" -c 'import pyarrow; print(pyarrow.get_library_dirs()[0])')"
@@ -333,6 +334,7 @@ jobs:
             ${{ runner.temp }}/lance-ordinary-dataset/official-sequence.log
             ${{ runner.temp }}/lance-ordinary-dataset/official-media.log
             ${{ runner.temp }}/lance-ordinary-dataset/official-scalar-index.log
+            ${{ runner.temp }}/lance-ordinary-dataset/official-search.log
             ${{ runner.temp }}/lance-ordinary-dataset/official-scalar-index-query.log
             ${{ runner.temp }}/lance-ordinary-dataset/official-stable-scalar-index.log
             ${{ runner.temp }}/lance-ordinary-dataset/official-scalar-stage.log

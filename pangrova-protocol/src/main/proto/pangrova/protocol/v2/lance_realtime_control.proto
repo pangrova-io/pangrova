@@ -1,0 +1,55 @@
+syntax = "proto3";
+package pangrova.protocol.v2;
+
+option java_package = "org.pangrova.protocol.v2";
+option java_multiple_files = true;
+
+import "pangrova/protocol/v2/common.proto";
+import "pangrova/protocol/v2/connector.proto";
+import "pangrova/protocol/v2/task.proto";
+import "pangrova/protocol/v2/lance_realtime.proto";
+
+// Private, independently enrolled official MemWAL observation. It observes the same immutable
+// accepted schema and actual directory; it cannot create an event table or an ordinary snapshot.
+message LanceRealtimeEventStoreObserveRequest {
+  AcceptedSourceSnapshotRef accepted_base = 1;
+  SecurityContext security = 2;
+  string target_worker_id = 3;
+  WorkerExecutionIdentity target_worker = 4;
+  uint64 deadline_epoch_ms = 5;
+  // Original write-authority admission, independently revalidated by the same catalog owner.
+  bytes write_authorization_scope = 6;
+}
+
+message LanceRealtimeEventStoreObserveResult {
+  bytes request_sha256 = 1;
+  string event_store_incarnation = 2;
+}
+
+// One already VERIFIED original staged event fragment. The current original pending journal
+// and joined source task roster authorize it independently before entering Native; no Arrow
+// bytes, provider credentials, or newly resolved object locators cross this control boundary.
+message LanceRealtimeEventPublishRequest {
+  RealtimeEventOutputAllocation output = 1;
+  RealtimeEventStageReceipt stage = 2;
+  SecurityContext security = 3;
+  string execution_id = 4;
+  bytes commit_fingerprint = 5;
+  ExecutionOwnerIdentity current_owner = 6;
+  uint64 control_epoch = 7;
+  string target_worker_id = 8;
+  WorkerExecutionIdentity target_worker = 9;
+  uint64 deadline_epoch_ms = 10;
+  uint64 native_memory_bytes = 11;
+  uint64 original_object_read_bytes = 12;
+}
+
+message LanceRealtimeEventPublishResult {
+  bytes request_sha256 = 1;
+  bytes fragment_sha256 = 2;
+  uint64 base_version = 3;
+  uint64 shard_version = 4;
+  uint64 writer_epoch = 5;
+  uint64 matched_rows = 6;
+  uint64 inserted_rows = 7;
+}

@@ -2,6 +2,7 @@ package org.pangrova.connector.api.metadata;
 
 import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
+import org.pangrova.connector.api.commit.WriteAuthorizationReceipt;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.write.CommittedWrite;
 
@@ -16,7 +17,8 @@ public interface RealtimeCdcPublicationControl {
     boolean realtimeEventsQualified();
 
     /** Independently observes the exact accepted manifest's actual official event-store incarnation and schema. */
-    String observeRealtimeEventStore(ConnectorSession session, AcceptedSourceSnapshot acceptedBase);
+    String observeRealtimeEventStore(ConnectorSession session, AcceptedSourceSnapshot acceptedBase,
+            WriteAuthorizationReceipt authorization);
 
     /**
      * Joins the exact current fenced journal claim, original staged object identities and independent

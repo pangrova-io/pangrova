@@ -114,7 +114,7 @@ public final class CdcWriteAuthority {
                 new WriteAuthorityRequest(table, session, writeMode, List.of(), required,
                         declaration, false), definitions, resolver);
         ConnectorOutputTableHandle outputHandle = realtime
-                ? eventMetadata.beginRealtimeCdcEvents(session, tableHandle)
+                ? eventMetadata.beginRealtimeCdcEvents(session, tableHandle, receipt)
                 : appendOnly ? metadata.beginInsert(session, tableHandle)
                         : metadata.beginCdcMerge(session, tableHandle);
         WriteOutputBinding binding = ConnectorWriteBindingFactory.create(

@@ -19,6 +19,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
     private final CurrentModelAuthority modelAuthority;
     private final org.pangrova.security.api.secret.SecretResolver secrets;
     private boolean closed;
+    private org.pangrova.coordinator.metadata.WorkerRealtimeEventPublisher realtimeEvents;
 
     NativeDatasetControlBootstrap(String secret, Supplier<QueryBootstrap> queries,
                                  Supplier<HighAvailabilityCoordinationService> coordination,
@@ -40,7 +41,33 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
             throw new IllegalStateException("Native metadata control bootstrap is closed");
         }
         return Optional.of(new WorkerNativeDatasetControl(
-                catalog, dependencies, client, sourceCatalog(catalog), secrets));
+                catalog, dependencies, client, sourceCatalog(catalog), secrets, Optional.ofNullable(realtimeEvents)));
+    }
+
+    /** The private release owner may enroll only an independently proved running artifact and Native cohort. */
+    synchronized void installRealtimeEventPublication(String runningArtifact,
+            org.pangrova.coordinator.metadata.WorkerRealtimeEventPublisher.Qualification proof) {
+        if (closed || realtimeEvents != null) {
+            throw new IllegalStateException("Original realtime event release cannot be replaced");
+        }
+        var authority = new org.pangrova.persistence.catalog.postgresql.source.JdbcRealtimeEventPublicationAuthority(
+                metadataDataSource, modelAuthority, CoordinatorTableWriteAuthority.create());
+        realtimeEvents = new org.pangrova.coordinator.metadata.WorkerRealtimeEventPublisher(
+                runningArtifact, proof, dependencies, client, authority);
+    }
+
+    /** No trusted release is enrolled by ordinary Native metadata startup. */
+    org.pangrova.protocol.v2.RuntimeCommand requireRealtimeEventProof(String workerId,
+            org.pangrova.protocol.execution.identity.WorkerExecutionIdentity peer,
+            org.pangrova.protocol.v2.RuntimeCommand command) throws com.google.protobuf.InvalidProtocolBufferException {
+        org.pangrova.coordinator.metadata.WorkerRealtimeEventPublisher role;
+        synchronized (this) {
+            if (closed || realtimeEvents == null) {
+                throw new IllegalStateException("Original realtime event release has not been enrolled");
+            }
+            role = realtimeEvents;
+        }
+        return role.requireProof(workerId, peer, command);
     }
 
     synchronized Optional<org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort> receiptPortForCatalog(

@@ -74,6 +74,7 @@ public final class NativeDatasetControlService implements AutoCloseable {
     private final OrdinaryPublicationControl ordinaryPublication;
     private final NativeScalarIndexControl scalarIndex;
     private final NativeScalarIndexReadControl scalarRead;
+    private final NativeRealtimeEventControl realtimeEvents;
 
     /** Creates the synchronous control service with the production catalog authority. */
     public NativeDatasetControlService(TaskManager tasks, WorkerCatalogRuntime catalogs) {
@@ -103,6 +104,15 @@ public final class NativeDatasetControlService implements AutoCloseable {
     public NativeDatasetControlService(TaskManager tasks, WorkerCatalogRuntime catalogs,
             AllocationListener nativeAllocationListener, OrdinaryPublicationControl ordinaryPublication,
             NativeScalarIndexControl scalarIndex, NativeScalarIndexReadControl scalarRead) {
+        this(tasks, catalogs, nativeAllocationListener, ordinaryPublication, scalarIndex, scalarRead, null);
+    }
+
+    /** Installs the original event owner only with its independently qualified private proof port. */
+    public NativeDatasetControlService(TaskManager tasks, WorkerCatalogRuntime catalogs,
+            AllocationListener nativeAllocationListener, OrdinaryPublicationControl ordinaryPublication,
+            NativeScalarIndexControl scalarIndex, NativeScalarIndexReadControl scalarRead,
+            NativeRealtimeEventControl realtimeEvents) {
+        this.realtimeEvents = realtimeEvents;
         this.scalarRead = scalarRead;
         this.scalarIndex = scalarIndex;
         this.ordinaryPublication = ordinaryPublication;
@@ -122,6 +132,12 @@ public final class NativeDatasetControlService implements AutoCloseable {
                         "Native dataset control body exceeds metadata limits");
             }
             RuntimeCommand command = parse(bytes);
+            if (command.getCommandType() == RuntimeCommandType.RUNTIME_COMMAND_TYPE_REALTIME_EVENT_STORE_OBSERVE
+                    || command.getCommandType() == RuntimeCommandType.RUNTIME_COMMAND_TYPE_REALTIME_EVENT_PUBLISH) {
+                if (realtimeEvents == null) throw new IllegalStateException("No qualified original event control");
+                return realtimeEvents.execute(command,
+                        command.getCommandType() == RuntimeCommandType.RUNTIME_COMMAND_TYPE_REALTIME_EVENT_PUBLISH);
+            }
             if (command.getCommandType() == RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_SCALAR_INDEX_READ_PLAN) {
                 if (scalarRead == null) throw new IllegalStateException("No qualified scalar retained read planner");
                 return scalarRead.plan(command);
@@ -884,19 +900,12 @@ public final class NativeDatasetControlService implements AutoCloseable {
     @Override
     public void close() {
         admission.close();
-        try {
-            if (scalarRead != null) scalarRead.close();
-        } finally {
-            try {
-                if (scalarIndex != null) scalarIndex.close();
-            } finally {
-                try {
-                    if (ordinaryPublication != null) ordinaryPublication.close();
-                } finally {
-                    blobStages.close();
-                }
-            }
-        }
+        org.pangrova.common.lifecycle.ResourceCloser.closeAll(null,
+                org.pangrova.common.lifecycle.ResourceCloser.present(realtimeEvents, NativeRealtimeEventControl::close),
+                org.pangrova.common.lifecycle.ResourceCloser.present(scalarRead, NativeScalarIndexReadControl::close),
+                org.pangrova.common.lifecycle.ResourceCloser.present(scalarIndex, NativeScalarIndexControl::close),
+                org.pangrova.common.lifecycle.ResourceCloser.present(ordinaryPublication,
+                        OrdinaryPublicationControl::close), blobStages::close);
     }
 
     private record Intent(

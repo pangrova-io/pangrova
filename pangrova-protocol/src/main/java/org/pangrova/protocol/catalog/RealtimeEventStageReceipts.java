@@ -2,6 +2,8 @@ package org.pangrova.protocol.catalog;
 
 import com.google.protobuf.ByteString;
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.execution.api.ownership.PhysicalWriteIssuance;
 import org.pangrova.connector.api.data.RealtimeCdcEventStage;
 import org.pangrova.connector.api.commit.CdcCommitEventTimeEvidence;
 import org.pangrova.connector.api.commit.CdcSourceCommitIdentity.OffsetRange;
@@ -159,6 +161,109 @@ public final class RealtimeEventStageReceipts {
         }
 
         @Override public int hashCode() { return wire.hashCode(); }
+    }
+
+    /** Immutable original publication metadata recovered only from the actual frozen journal fragments. */
+    public static PublicationStage publication(byte[] bytes) {
+        return new PublicationStage(decode(bytes));
+    }
+
+    public static final class PublicationStage {
+        private final RealtimeEventStageReceipt wire;
+        private final Fragment original;
+        private final ExactObjectRevision revision;
+
+        private PublicationStage(RealtimeEventStageReceipt wire) {
+            if (!wire.getUnknownFields().asMap().isEmpty() || !wire.hasAttempt()
+                    || wire.getCanonicalRequestSha256().size() != 32 || wire.getAllocationId().isBlank()
+                    || wire.getSourceProvider().isBlank() || wire.getSourceIncarnation().isBlank()) {
+                throw new IllegalArgumentException("Invalid original event publication stage");
+            }
+            if (wire.getEmpty()) {
+                var minimal = RealtimeEventStageReceipt.newBuilder().setAttempt(wire.getAttempt())
+                        .setCanonicalRequestSha256(wire.getCanonicalRequestSha256())
+                        .setAllocationId(wire.getAllocationId()).setSourceProvider(wire.getSourceProvider())
+                        .setSourceIncarnation(wire.getSourceIncarnation()).setEmpty(true).build();
+                if (!minimal.equals(wire)) throw new IllegalArgumentException("Invalid original empty event stage");
+                original = null;
+                revision = null;
+            } else {
+                original = fragment(wire.toBuilder().clearOriginalRevision().build());
+                if (!wire.hasOriginalRevision()) {
+                    throw new IllegalArgumentException("Original event stage lacks its provider version");
+                }
+                revision = ObjectRevisionCodec.decode(wire.getOriginalRevision());
+            }
+            this.wire = wire;
+        }
+
+        public boolean empty() { return wire.getEmpty(); }
+        public String executionId() { return wire.getAttempt().getQueryOrJobId(); }
+        public String taskId() { return wire.getAttempt().getTaskId(); }
+        public String sourceProvider() { return wire.getSourceProvider(); }
+        public String sourceIncarnation() { return wire.getSourceIncarnation(); }
+        public byte[] encoded() { return wire.toByteArray(); }
+        public RealtimeEventStageReceipt wire() { return wire; }
+        public Fragment original() { return java.util.Objects.requireNonNull(original, "Actual staged object"); }
+        public ExactObjectRevision revision() { return java.util.Objects.requireNonNull(revision, "Provider version"); }
+
+        /** The persisted prepared cohort must prove successful drain of the exact originally admitted Worker. */
+        public void requirePrepared(byte[] sealBytes, byte[] compactReceipt, String attemptSha256,
+                PhysicalWriteIssuance inventory) {
+            try {
+                var seal = org.pangrova.protocol.v2.TaskAdmissionSealRequest.parseFrom(sealBytes);
+                var report = org.pangrova.protocol.v2.TaskReport.parseFrom(compactReceipt);
+                if (!seal.getAttempt().equals(wire.getAttempt())
+                        || !seal.getCanonicalRequestChecksum().getDigest().equals(wire.getCanonicalRequestSha256())
+                        || !Sha256Digests.sha256Hex(wire.getAttempt().toByteArray()).equals(attemptSha256)
+                        || report.getState() != org.pangrova.protocol.v2.TaskState.TASK_STATE_FINISHED
+                        || report.getReportOrigin()
+                            != org.pangrova.protocol.v2.TaskReportOrigin.TASK_REPORT_ORIGIN_WORKER_EXECUTED
+                        || report.getExecutionDrainState()
+                            != org.pangrova.protocol.v2.ExecutionDrainState.EXECUTION_DRAIN_STATE_WORKER_TASK_COMPLETED
+                        || report.hasError() || !report.getAttempt().equals(wire.getAttempt())
+                        || !CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(report).equals(report)) {
+                    throw new IllegalArgumentException("Original successful event stage lacks its exact joined task");
+                }
+            } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
+                throw new IllegalArgumentException("Invalid original retained event task evidence", malformed);
+            }
+            var extent = inventory.realtimeEventExtent();
+            if (extent == null || !inventory.writeId().equals(wire.getAllocationId())
+                    || !inventory.generation().equals(
+                            HexFormat.of().formatHex(wire.getCanonicalRequestSha256().toByteArray()))
+                    || !extent.sourceProvider().equals(sourceProvider())
+                    || !extent.sourceIncarnation().equals(sourceIncarnation())) {
+                throw new IllegalArgumentException("Original event stage differs from its durable physical issuance");
+            }
+            if (!empty() && (revision.sizeBytes() <= 0 || revision.sizeBytes() > MAX_FRAGMENT_BYTES
+                    || revision.sizeBytes() > extent.maximumBytes()
+                    || !inventory.objectLocation().endsWith(
+                            "/_pangrova/realtime-staging/" + wire.getAllocationId()
+                                + "/attempt-" + inventory.generation())
+                    || !original.relativePath().endsWith("/fragment-" + original.contentSha256() + ".arrow")
+                    || extent.ranges().stream().noneMatch(interval -> interval.topic().equals(original.topic())
+                        && interval.partition() == original.partition() && interval.start() <= original.firstOffset()
+                        && interval.end() >= original.lastOffsetExclusive()))) {
+                throw new IllegalArgumentException("Original event stage differs from its durable admitted range");
+            }
+        }
+    }
+
+    /** Positive source envelope counts remain the sole row membership of the original publication. */
+    public static void requireCompletePublication(List<PublicationStage> stages, CdcCommitEventTimeEvidence observed) {
+        var byRange = new HashMap<OffsetRange, List<RealtimeEventStageReceipt>>();
+        for (var stage : stages) {
+            if (!stage.empty()) {
+                var wire = stage.wire();
+                var range = observed.ranges().stream().map(CdcCommitEventTimeEvidence.RangeEvidence::range)
+                        .filter(value -> contains(value, wire)).findFirst().orElseThrow();
+                byRange.computeIfAbsent(range, ignored -> new ArrayList<>()).add(wire);
+            }
+        }
+        for (var range : observed.ranges()) {
+            requireInterval(range, byRange.getOrDefault(range.range(), List.of()));
+        }
     }
 
     /**

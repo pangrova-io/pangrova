@@ -5,6 +5,7 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.execution.api.ownership.PhysicalWriteIssuance;
+import org.pangrova.persistence.jdbc.api.JdbcConnectionSource;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.RealtimeEventTaskContract.Issued;
 import org.pangrova.protocol.catalog.RealtimeEventStageReceipts.Fragment;
@@ -25,11 +26,11 @@ import java.util.UUID;
 
 /** Event fragment staging over the existing original Worker-owned physical slot ledger. */
 public final class JdbcRealtimeEventStageAuthority implements RealtimeEventStageAuthority {
-    private final DataSource dataSource;
+    private final JdbcConnectionSource connections;
 
     /** Uses the existing catalog database and original physical slot ledger. */
     public JdbcRealtimeEventStageAuthority(DataSource dataSource) {
-        this.dataSource = Objects.requireNonNull(dataSource);
+        this.connections = Objects.requireNonNull(dataSource)::getConnection;
     }
 
     @Override
@@ -129,7 +130,7 @@ public final class JdbcRealtimeEventStageAuthority implements RealtimeEventStage
         }
     }
 
-    private static String fragmentMetadata(Fragment receipt) {
+    static String fragmentMetadata(Fragment receipt) {
         return CanonicalJsonMapper.writeValueAsStringUnchecked(Map.of("topic", receipt.topic(),
                 "partition", receipt.partition(), "firstOffset", receipt.firstOffset(),
                 "lastOffsetExclusive", receipt.lastOffsetExclusive(), "rows", receipt.rows(),
@@ -407,7 +408,7 @@ public final class JdbcRealtimeEventStageAuthority implements RealtimeEventStage
                 var current = requireSlot(c, slot);
                 requireRevision(slot, revision);
                 if (!current.revision().filter(revision::equals).isPresent()
-                        || !observedSha256.equals(slot.original().contentSha256())) {
+                        || !Sha256Digests.equalSha256(observedSha256, slot.original().contentSha256())) {
                     throw new IllegalStateException("Independent event observation differs from its original ACK");
                 }
                 if (current.state() == CatalogWriteObjectState.ACKNOWLEDGED) {
@@ -448,7 +449,7 @@ public final class JdbcRealtimeEventStageAuthority implements RealtimeEventStage
     }
 
     private <T> T transaction(Operation<T> operation) {
-        try (var c = dataSource.getConnection()) {
+        try (var c = connections.open()) {
             c.setAutoCommit(false);
             try {
                 T result = operation.apply(c);
