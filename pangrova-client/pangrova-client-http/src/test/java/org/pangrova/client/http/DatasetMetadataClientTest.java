@@ -221,6 +221,9 @@ class DatasetMetadataClientTest {
             var pending = datasets.versionStatus(ID);
             assertThat(pending.state()).isEqualTo(DatasetVersionState.PUBLISHING);
             assertThat(pending.readStrategy()).isEqualTo(DatasetReadStrategy.MATERIALIZED);
+            assertThat(pending.sourceVersions()).extracting(SourceVersion::sourceId)
+                    .containsExactly("lake.raw.a", "lance.db.records");
+            assertThat(pending.physicalRead()).isNull();
             assertThat(pending.manifestSha256()).isNull();
             assertThat(pending.rowCount()).isNull();
             var published = materialized("PUBLISHED");
@@ -232,7 +235,9 @@ class DatasetMetadataClientTest {
             assertThat(datasets.versionStatus(ID).rowCount()).isZero();
             published.put("splitRowCounts", Map.of("all", 9_007_199_254_740_993L));
             reply.set(published);
-            assertThat(datasets.versionStatus(ID).rowCount()).isEqualTo(9_007_199_254_740_993L);
+            var exact = datasets.versionStatus(ID);
+            assertThat(exact.rowCount()).isEqualTo(9_007_199_254_740_993L);
+            assertThat(exact.sourceVersions()).isEqualTo(pending.sourceVersions());
             published.put("state", "RETIRED");
             reply.set(published);
             assertThat(datasets.versionStatus(ID).state()).isEqualTo(DatasetVersionState.RETIRED);
