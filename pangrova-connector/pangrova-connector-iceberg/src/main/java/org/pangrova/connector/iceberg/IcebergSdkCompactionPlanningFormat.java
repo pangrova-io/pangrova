@@ -15,10 +15,10 @@ import java.util.Objects;
 @Internal
 public final class IcebergSdkCompactionPlanningFormat implements IcebergCompactionPlanningFormat {
     @Override
-    public Lease open(CompactionPlanningRequest request, IcebergCompactionAdmission.PlanningSource source,
+    public Lease open(CompactionPlanningRequest request, PlanningInput input,
             Map<String, String> resolvedCatalog, Runnable requireOwned) {
         Objects.requireNonNull(requireOwned).run();
-        Objects.requireNonNull(source);
+        var source = Objects.requireNonNull(input).source();
         if (!source.request().equals(request) || !request.matchesDeployment(source.declaration())) {
             throw new IllegalArgumentException("Iceberg planning service requires the original admitted catalog");
         }
@@ -32,7 +32,7 @@ public final class IcebergSdkCompactionPlanningFormat implements IcebergCompacti
                     requireOwned.run();
                     return source.members().require(uri);
                 });
-        return IcebergRetainedCompactionPlanning.openConfigured(original,
+        return IcebergRetainedCompactionPlanning.openConfigured(original, input.windowBytes(), input.readStreams(),
                 () -> ObjectStoreProviders.openExplicit(profile));
     }
 

@@ -36,7 +36,7 @@ final class IcebergRetainedCompactionPlanning implements RecordedCompactionPlann
 
     /** Actual frozen parent SDK policy; the installed format service owns this exact provider lifetime. */
     static IcebergRetainedCompactionPlanning openConfigured(IcebergCompactionAdmission.PlanningSource source,
-            Supplier<ObjectStoreAccessorProvider> stores) {
+            int windowBytes, int readStreams, Supplier<ObjectStoreAccessorProvider> stores) {
         source.requireActive().run();
         var parent = source.original().admission().parent();
         var plan = parent.plan();
@@ -45,7 +45,7 @@ final class IcebergRetainedCompactionPlanning implements RecordedCompactionPlann
             throw new IllegalArgumentException("Iceberg planning differs from its original exact storage scope");
         }
         var io = IcebergRetainedFileIO.openPlanning(plan.scope().tableRoot(), location, stores.get(), source.members(),
-                IcebergExactInputFile.MAX_WINDOW_BYTES, 4);
+                windowBytes, readStreams);
         try {
             var metadata = IcebergCompactionParent.readHeader(source.original().admission(), source.table(), io);
             var table = new BaseTable(new StaticTableOperations(metadata, io), plan.qualifiedTable());

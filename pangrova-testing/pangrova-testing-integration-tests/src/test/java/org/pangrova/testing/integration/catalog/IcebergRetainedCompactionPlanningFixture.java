@@ -63,6 +63,8 @@ final class IcebergRetainedCompactionPlanningFixture {
     private static final long WORKING_BYTES = 2 * IO_BYTES;
     private static final int GROUP_FILES = 2;
     private static final int PAGE_GROUPS = 4;
+    private static final int METADATA_WINDOW = 4096;
+    private static final int METADATA_STREAMS = 4;
     private static final CompactionPlan.Budget BUDGET = new CompactionPlan.Budget(PAGE_GROUPS,
             512 * 1024, GROUP_FILES, IO_BYTES, WORKING_BYTES, GROUP_FILES, IO_BYTES);
 
@@ -93,7 +95,8 @@ final class IcebergRetainedCompactionPlanningFixture {
         resolved.put("native.storage.s3.access-key", "fixture");
         resolved.put("native.storage.s3.secret-key", "fixture");
         var finalArtifact = finalSpool.map(spool -> new IcebergCompactionFinalizationArtifact(inventory, resolved,
-                new IcebergCompactionFinalizationFormat.MetadataResources(spool, 2 * MIB, 4 * MIB, 4096, 4)));
+                new IcebergCompactionFinalizationFormat.MetadataResources(spool, 2 * MIB, 4 * MIB,
+                        METADATA_WINDOW, METADATA_STREAMS)));
         var context = planningSource(db, first, retained, finalArtifact);
         var source = context.source();
         var catalogs = finalSpool.map(spool -> qualifiedCatalogs(db, inventory, spool, context));
@@ -118,7 +121,9 @@ final class IcebergRetainedCompactionPlanningFixture {
                         BUDGET, Duration.ofMinutes(10), 1, 2, Duration.ofSeconds(2), Duration.ofMillis(5))))
                         .recordedPlanner(deploymentTarget).orElseThrow().open(original, checkpoints::incrementAndGet)
                 : WorkerCompactionPlanningLease.open(inventory.acquireService(source.declaration().provider(),
-                        IcebergCompactionPlanningFormat.class).orElseThrow(), original, counted, resolved,
+                        IcebergCompactionPlanningFormat.class).orElseThrow(), original,
+                        new IcebergCompactionPlanningFormat.PlanningInput(counted, METADATA_WINDOW, METADATA_STREAMS),
+                        resolved,
                         checkpoints::incrementAndGet)) {
             plan = planner.plan(original.run(), original.table(), original.budget(), checkpoints::incrementAndGet);
             assertThat(plan.table()).isEqualTo(original.table());
@@ -163,6 +168,9 @@ final class IcebergRetainedCompactionPlanningFixture {
                     .isNotEmpty().allSatisfy(r -> {
                         assertThat(r.path()).contains("/warehouse/db/docs/metadata/");
                         assertThat(r.query()).startsWith("versionId=original-version");
+                        if ("GET".equals(r.method())) {
+                            assertThat(r.rangeBytes()).isBetween(1L, (long) METADATA_WINDOW);
+                        }
                     });
             var metadataReads = requests.subList(start, requests.size()).stream()
                     .filter(r -> "GET".equals(r.method()) || "HEAD".equals(r.method()))
@@ -190,7 +198,8 @@ final class IcebergRetainedCompactionPlanningFixture {
             Path spool, PlanningContext context) {
         var request = context.source().request();
         var exact = new IcebergCompactionQualification(request.catalog(), request.tenant(),
-                new IcebergCompactionFinalizationFormat.MetadataResources(spool, 2 * MIB, 4 * MIB, 4096, 4));
+                new IcebergCompactionFinalizationFormat.MetadataResources(spool, 2 * MIB, 4 * MIB,
+                        METADATA_WINDOW, METADATA_STREAMS));
         var ownership = new PostgresTableControlWriteAuthority(new MetadataTableControlPolicyProjections());
         return new IcebergCompactionCatalogs(java.util.List.of(exact),
                 new PostgresCatalogDeploymentRepository(db)::getCatalogDescriptor, inventory,

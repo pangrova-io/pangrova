@@ -71,7 +71,9 @@ public final class IcebergCompactionFinalizationArtifact
             };
             var service = inventory.acquireService(declaration.provider(), IcebergCompactionPlanningFormat.class)
                     .orElseThrow(() -> new IllegalStateException("Original Iceberg planner is not installed"));
-            return WorkerCompactionPlanningLease.open(service, request, bound, resolvedCatalog,
+            var planning = new IcebergCompactionPlanningFormat.PlanningInput(bound,
+                    resources.windowBytes(), resources.readStreams());
+            return WorkerCompactionPlanningLease.open(service, request, planning, resolvedCatalog,
                     Optional.of(publishOriginal), requireOwned);
         };
     }

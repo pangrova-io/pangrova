@@ -10,7 +10,18 @@ import java.util.Objects;
 /** Explicit installed format role for the original admitted Iceberg metadata source only. */
 @Internal
 public interface IcebergCompactionPlanningFormat
-        extends RecordedCompactionPlanningFactory<IcebergCompactionAdmission.PlanningSource> {
+        extends RecordedCompactionPlanningFactory<IcebergCompactionPlanningFormat.PlanningInput> {
+    /** Read allowance from the original qualified coordinator, never an SDK-selected larger window. */
+    record PlanningInput(IcebergCompactionAdmission.PlanningSource source, int windowBytes, int readStreams) {
+        public PlanningInput {
+            Objects.requireNonNull(source);
+            if (windowBytes <= 0 || readStreams <= 0 || (long) windowBytes * readStreams
+                    > source.request().budget().maxWorkingSetBytesPerGroup()) {
+                throw new IllegalArgumentException("Iceberg planning ranges exceed the original admitted budget");
+            }
+        }
+    }
+
     /** Immutable metadata only. No stage session, object grant, callbacks or caller-selected paths cross this role. */
     record StageHeader(IcebergCompactionAdmission.RecordedReference original, SourceCatalogDeclaration declaration,
             CompactionStageRequest request, CatalogObjectMembership.Receipt metadata) {
