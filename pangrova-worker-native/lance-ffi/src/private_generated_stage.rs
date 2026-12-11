@@ -18,7 +18,7 @@ use object_store::{
 const MAX_STAGE_OBJECTS: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OutputKind { ManagedBlob, OrdinaryRewrite }
+enum OutputKind { ManagedBlob, OrdinaryRewrite, ScalarIndex(uuid::Uuid) }
 
 fn error(message: &'static str) -> object_store::Error {
     object_store::Error::Generic { store: "private generated SDK stage", source: std::io::Error::other(message).into() }
@@ -80,13 +80,23 @@ impl GeneratedStageStore {
         Self::new(parent, limit, object_limit, OutputKind::OrdinaryRewrite)
     }
 
+    pub(crate) fn new_scalar_index(parent: &FsPath, limit: u64, object_limit: usize, index: uuid::Uuid)
+        -> std::result::Result<Arc<Self>, String> {
+        if index.is_nil() { return Err("Scalar stage lacks its allocated index ID".into()); }
+        Self::new(parent, limit, object_limit, OutputKind::ScalarIndex(index))
+    }
+
     fn new(parent: &FsPath, limit: u64, object_limit: usize, kind: OutputKind) -> std::result::Result<Arc<Self>, String> {
         if !parent.is_absolute() || limit == 0 || object_limit == 0 || object_limit > MAX_STAGE_OBJECTS {
             return Err("Generated stage requires its admitted absolute spill directory and byte grant".into());
         }
         let parent = parent.canonicalize().map_err(|error| error.to_string())?;
         if !parent.is_dir() { return Err("Generated spill parent is not a directory".into()); }
-        let prefix = match kind { OutputKind::ManagedBlob => "managed-blob", OutputKind::OrdinaryRewrite => "ordinary-compact" };
+        let prefix = match kind {
+            OutputKind::ManagedBlob => "managed-blob",
+            OutputKind::OrdinaryRewrite => "ordinary-compact",
+            OutputKind::ScalarIndex(_) => "scalar-index",
+        };
         let directory = parent.join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)] {
@@ -120,6 +130,11 @@ impl GeneratedStageStore {
             OutputKind::ManagedBlob => relative.starts_with("data/") || relative.starts_with("_blobs/"),
             OutputKind::OrdinaryRewrite => relative.strip_prefix("data/")
                 .is_some_and(|name| !name.is_empty() && !name.contains('/') && name.ends_with(".lance")),
+            // The approved first official full BTree build has exactly its
+            // independently allocated segment namespace, not source DATA.
+            OutputKind::ScalarIndex(index) => relative
+                .strip_prefix(&format!("_indices/{}/", index.hyphenated()))
+                .is_some_and(|name| !name.is_empty() && !name.contains('/') && name.ends_with(".lance")),
         };
         if !allowed {
             return Err(error("SDK requested an unallocated generated output namespace"));
@@ -147,6 +162,14 @@ impl GeneratedStageStore {
     pub(crate) fn seal_rewrite(&self) -> Result<BTreeMap<Path, u64>> {
         if self.kind != OutputKind::OrdinaryRewrite || Arc::strong_count(&self.directory) != 1 {
             return Err(error("Ordinary rewrite has unjoined local output owners"));
+        }
+        self.seal()
+    }
+
+    /// Seal the separately allocated scalar stage only after every SDK owner joined.
+    pub(crate) fn seal_scalar_index(&self, index: uuid::Uuid) -> Result<BTreeMap<Path, u64>> {
+        if self.kind != OutputKind::ScalarIndex(index) || Arc::strong_count(&self.directory) != 1 {
+            return Err(error("Scalar index has unjoined local output owners"));
         }
         self.seal()
     }

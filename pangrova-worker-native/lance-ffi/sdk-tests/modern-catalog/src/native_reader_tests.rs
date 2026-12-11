@@ -2043,6 +2043,106 @@ fn exact_selected_sdk_scalar_count_consumes_real_index_receipts() {
     });
 }
 
+#[cfg(feature = "official-candidate")]
+#[test]
+fn official_scalar_stage_builds_uncommitted_and_reopens_exact_candidate() {
+    use crate::modern_read::scalar_index_build::ScalarBuildGrant;
+    use object_store::ObjectStoreExt;
+    runtime().block_on(async {
+        let fixtures_root = root("PANGROVA_LANCE_PARTITION_FIXTURE_ROOT").join("stable-btree");
+        let fixtures: Value = serde_json::from_slice(
+            &std::fs::read(fixtures_root.join("index-inventory-fixtures.json")).unwrap(),
+        ).unwrap();
+        let fixture = &fixtures[0];
+        let copied = IsolatedPartitionCopy::new(&fixtures_root, fixture);
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
+        let sdk_original = open(input(&copied.0, fixture, &store).await).await.unwrap();
+        assert!(sdk_original.manifest.uses_stable_row_ids());
+        assert!(sdk_original.manifest.index_section.is_none());
+        // Construct the independent test-only original managed publication
+        // before any admission, using actual official writer/field allocator
+        // and the already copied unindexed SDK data. This is not a provider
+        // receipt or a public production qualification.
+        let mut original = sdk_original.manifest.clone();
+        original.activate_non_reusable_field_ids();
+        original.writer_feature_flags |= lance_table::feature_flags::FLAG_NON_REUSABLE_FIELD_IDS;
+        let source_intent = "a".repeat(64);
+        original.tag = Some(source_intent.clone());
+        let source_root = sdk_original.objects.root(None).unwrap().clone();
+        let original_path = source_root.clone().join("_pangrova").join("prepared")
+            .join(format!("{source_intent}.manifest"));
+        let local_sdk = crate::storage_sdk::scoped_lance_store(store.clone());
+        lance_table::io::commit::write_manifest_file_to_path(&local_sdk, &mut original, None,
+            &original_path, None).await.unwrap();
+        let source_bytes = store.get(&original_path).await.unwrap().bytes().await.unwrap();
+        let original_sha = <[u8; 32]>::from(Sha256::digest(&source_bytes));
+        let schema_sha = legacy_digest(&sdk_original.schema()).unwrap();
+        let source_input = SnapshotReadInput {
+            membership: ReadMembership::CatalogV1 { id: source_intent, schema_sha256: schema_sha },
+            version: original.version, manifest_sha256: original_sha,
+            manifest: ExactObject::new(store.clone(),
+                observe(store.as_ref(), &original_path, None).await.unwrap(), 65_536).unwrap(),
+            dataset_root: source_root.clone(), bases: HashMap::new(),
+            objects: sdk_original.objects.receipts.clone(),
+        };
+        let source = open(source_input).await.unwrap();
+        let field = source.manifest.schema.fields.iter().find(|field| field.name == "key").unwrap().id;
+        let grant = ScalarBuildGrant {
+            rows: 514, field, field_name: "key".to_owned(), index_name: "original_btree".to_owned(),
+            index_uuid: uuid::Uuid::new_v4(), transaction_uuid: uuid::Uuid::new_v4(),
+            intent: "b".repeat(64), timestamp_nanos: source.manifest.timestamp_nanos + 1,
+            output_bytes: 64 * 1024 * 1024, output_objects: 256, metadata_bytes: 8 * 1024 * 1024,
+        };
+        let mut stage = source.prepare_scalar_index(&grant, &copied.0).await.unwrap();
+        assert_eq!(stage.rows, 514);
+        assert_eq!(stage.index.uuid, grant.index_uuid);
+        assert_eq!(stage.frozen.version, source.manifest.version + 1);
+        assert_eq!(stage.frozen.source_manifest_sha256, original_sha);
+        let mut candidates = source.objects.receipts.clone();
+        // Reopen the exact actual closed output in an independent local object
+        // owner, with no producer stage retained by the selected read session.
+        for file in stage.outputs() {
+            let mut chunks = file.chunks().await.unwrap();
+            let mut bytes = Vec::new();
+            while let Some(chunk) = chunks.try_next().await.unwrap() { bytes.extend_from_slice(&chunk); }
+            assert_eq!(bytes.len() as u64, file.size());
+            assert_eq!(<[u8; 32]>::from(Sha256::digest(&bytes)), file.sha256);
+            let target = Path::from_iter(source_root.parts().chain(Path::parse(&file.relative).unwrap().parts()));
+            store.put(&target, bytes.into()).await.unwrap();
+            let exact = ExactObject::new(store.clone(),
+                observe(store.as_ref(), &target, None).await.unwrap(), 65_536).unwrap();
+            assert!(candidates.insert((None, target), exact).is_none());
+        }
+        let candidate_sha = stage.frozen.candidate_manifest_sha256;
+        let candidate_version = stage.frozen.version;
+        let candidate_path = source_root.clone().join("_pangrova").join("prepared")
+            .join(format!("{}.manifest", grant.intent));
+        store.put(&candidate_path, stage.frozen.manifest_bytes.clone().into()).await.unwrap();
+        stage.retire().unwrap();
+        drop(stage);
+        let candidate = open(SnapshotReadInput {
+            membership: ReadMembership::CatalogV1 { id: grant.intent, schema_sha256: schema_sha },
+            version: candidate_version, manifest_sha256: candidate_sha,
+            manifest: ExactObject::new(store.clone(),
+                observe(store.as_ref(), &candidate_path, None).await.unwrap(), 65_536).unwrap(),
+            dataset_root: source_root, bases: HashMap::new(), objects: candidates,
+        }).await.unwrap();
+        let result = candidate.indexed_i64_addresses(candidate_sha, field, 42).await.unwrap();
+        let page = result.read_page(candidate_sha, 0, 16, &["key", "payload"]).await.unwrap();
+        let mut actual = (0..page.batch.num_rows()).map(|row| (
+            scalar(page.batch.column(0).as_ref(), row).as_i64().unwrap(),
+            scalar(page.batch.column(1).as_ref(), row).as_i64().unwrap(),
+        )).collect::<Vec<_>>();
+        actual.sort_unstable();
+        let mut expected = fixtures[1]["index_match_rows"].as_array().unwrap().iter()
+            .filter(|row| row["key"] == 42).map(|row| (42, row["payload"].as_i64().unwrap())).collect::<Vec<_>>();
+        expected.sort_unstable();
+        assert_eq!(actual, expected);
+        assert_eq!(source.manifest.index_section, None);
+        assert_eq!(source.manifest.version + 1, candidate.manifest.version);
+    });
+}
+
 #[cfg(feature = "managed-dataset-abi")]
 #[test]
 fn exact_selected_sdk_stable_scalar_preserves_original_identity() {

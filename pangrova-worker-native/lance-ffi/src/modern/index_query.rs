@@ -9,13 +9,13 @@ use lance::{dataset::{builder::DatasetBuilder, rowids::row_addrs_to_row_ids, Tak
 use lance_index::{metrics::NoOpMetricsCollector, scalar::{SargableQuery, SearchResult}, IndexType};
 use lance_file::reader::FileReaderOptions;
 
-const MAX_QUERY_ROWS: u64 = 4096;
-const MAX_QUERY_FRAGMENTS: usize = 64;
+pub(super) const MAX_QUERY_ROWS: u64 = 4096;
+pub(super) const MAX_QUERY_FRAGMENTS: usize = 64;
 const SDK_IO_BYTES: u64 = 4 * 1024 * 1024;
 // Keep both bounded SDK row-domain conversion and the independently validated
 // stable scope within the caller's decoded reservation. A current physical
 // address is not itself the stable ID, even for one immutable snapshot.
-const STABLE_IDENTITY_ROW_BYTES: usize = 256;
+pub(super) const STABLE_IDENTITY_ROW_BYTES: usize = 256;
 
 // Private row-address set is bound to exactly the selected immutable
 // generation. The bounded result may be paged without rediscovering or

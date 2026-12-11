@@ -224,6 +224,11 @@ jobs:
           grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/official-stable-scalar-index.log"
           PANGROVA_LANCE_PARTITION_FIXTURE_ROOT="$work/official-scalar-index" \
             cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
+              --features qualification modern_read::tests::official_scalar_stage_builds_uncommitted_and_reopens_exact_candidate \
+              -- --exact --test-threads=1 2>&1 | tee "$work/official-scalar-stage.log"
+          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/official-scalar-stage.log"
+          PANGROVA_LANCE_PARTITION_FIXTURE_ROOT="$work/official-scalar-index" \
+            cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
               --features qualification modern_selected_read_ffi::tests::actual_host_scalar_index_c_abi_projects_original_stable_rows \
               -- --exact --test-threads=1 2>&1 | tee "$work/official-stable-scalar-index-abi.log"
           grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/official-stable-scalar-index-abi.log"
@@ -325,6 +330,7 @@ jobs:
             ${{ runner.temp }}/lance-ordinary-dataset/official-scalar-index.log
             ${{ runner.temp }}/lance-ordinary-dataset/official-scalar-index-query.log
             ${{ runner.temp }}/lance-ordinary-dataset/official-stable-scalar-index.log
+            ${{ runner.temp }}/lance-ordinary-dataset/official-scalar-stage.log
             ${{ runner.temp }}/lance-ordinary-dataset/official-stable-scalar-index-abi.log
             ${{ runner.temp }}/lance-ordinary-dataset/ordinary-dataset-test.log
             ${{ runner.temp }}/lance-ordinary-dataset/shared-filesystem-range.log

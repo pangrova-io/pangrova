@@ -231,6 +231,9 @@ mod row_deletion_observe;
 #[cfg(feature = "managed-dataset-abi")]
 #[path = "modern/index_query.rs"]
 pub(crate) mod index_query;
+#[cfg(feature = "official-candidate")]
+#[path = "modern/scalar_index_build.rs"]
+pub(crate) mod scalar_index_build;
 
 /// Actual physical partition metadata from the immutable accepted manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
