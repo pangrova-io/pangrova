@@ -590,6 +590,7 @@ fn official_schema_rename_drop_and_historical_reads_via_c_abi() {
             security_token: String::new(),
         }), oss: None,
         ordinary_oss_write_policy: None,
+        qualified_lance_scalar_read: None,
     }.encode_to_vec();
     let storage = StorageContext::decode(&binding).unwrap();
     storage.require_source_revision_scope(&uri, &scope).unwrap();

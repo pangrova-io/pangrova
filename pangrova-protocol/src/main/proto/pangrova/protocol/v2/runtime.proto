@@ -124,6 +124,7 @@ enum RuntimeCommandType {
   RUNTIME_COMMAND_TYPE_RETIRE_LANCE_SCALAR_INDEX = 43;
   // JNI-only local shutdown; never admitted by the HTTP control service.
   RUNTIME_COMMAND_TYPE_DRAIN_LANCE_SCALAR_INDEX_LOCAL = 46;
+  RUNTIME_COMMAND_TYPE_LANCE_SCALAR_INDEX_READ_PLAN = 47;
 }
 
 // One explicit startup transition, before the Worker accepts any task. This
@@ -233,6 +234,20 @@ message DatasetPlanPartitionReadRequest {
   // Alternative to the ordinary projection: one root-local Blob field in this exact manifest.
   optional int32 blob_field_id = 7;
 }
+// Read-only metadata planning from the original retained query owner. The
+// private qualified Worker receives exactly one frozen manifest, no data,
+// writer stage, alternate query, credentials or publication authority.
+message LanceScalarIndexReadControlRequest {
+  CatalogExecutionBinding catalog = 1;
+  SecurityContext security = 2;
+  string execution_id = 3;
+  ExecutionOwnerIdentity execution_owner = 4;
+  uint64 control_epoch = 5;
+  LanceScalarIndexReadPlanRequest plan = 6;
+  string target_worker_id = 7;
+  WorkerExecutionIdentity target_worker = 8;
+}
+
 // Private manifest-only scalar metadata command body. The original Worker
 // read owner supplies one immutable manifest, never a discovered path or a
 // query result. A separately hydrated typed selection is consumed later.

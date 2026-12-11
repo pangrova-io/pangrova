@@ -442,7 +442,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             int fieldId) {
         var query = session.getQueryAuthority().orElseThrow();
         try (var ignored = query.enterOperation()) {
-            var context = blobOwner(session, key, pin, snapshot);
+            var context = retainedReadOwner(session, key, pin, snapshot);
             if (rowOffset < 0 || rowOffset >= partition.getPhysicalRows() || fieldId < 0) {
                 throw new IllegalArgumentException("Blob cell differs from its retained partition");
             }
@@ -566,7 +566,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         LanceBlobReadResult read(ConnectorSession session, long offset, int length) {
             var query = session.getQueryAuthority().orElseThrow();
             try (var ignored = query.enterOperation()) {
-                var context = blobOwner(session, key, pin, snapshot);
+                var context = retainedReadOwner(session, key, pin, snapshot);
                 if (isNull() || !query.queryId().equals(executionId) || !context.security().equals(originalPrincipal)) {
                     throw new IllegalArgumentException("Blob cell owner or value differs from original admission");
                 }
@@ -591,32 +591,87 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         }
     }
 
-    private record BlobOwner(SecurityContext security, ExecutionOwnerIdentity owner, WriteCommitFencer fencer,
+    /** Exact private selection; the original physical predicate remains in the actual query. */
+    record ScalarReadPlan(String sourceId, int fieldId, List<String> projection, long equality,
+            io.substrait.proto.Plan originalQuery, ReadPlanningLimits limits) {
+        ScalarReadPlan {
+            projection = List.copyOf(projection);
+        }
+    }
+
+    /** Private scalar lookup; never infer the qualified target from Blob or write capability. */
+    org.pangrova.protocol.v2.DataSplit planPrivateScalarRead(ConnectorSession session, SourceTableKey key,
+            SnapshotPinOwner pin, AcceptedSourceSnapshot snapshot, ScalarReadPlan original,
+            WorkerInfo qualifiedWorker) {
+        var query = session.getQueryAuthority().orElseThrow();
+        try (var ignored = query.enterOperation()) {
+            original.limits().requireCurrent();
+            var context = retainedReadOwner(session, key, pin, snapshot);
+            var worker = dependencies.workers().get().stream()
+                    .filter(candidate -> candidate.workerId().equals(qualifiedWorker.workerId())
+                            && candidate.healthState() == HealthState.ACTIVE
+                            && candidate.workerExecutionIdentity() != null
+                            && candidate.workerExecutionIdentity().equals(qualifiedWorker.workerExecutionIdentity())
+                            && candidate.admittedInventory().equals(qualifiedWorker.admittedInventory()))
+                    .findFirst().orElseThrow(NativeDatasetWorkerUnavailableException::new);
+            if (!org.pangrova.protocol.descriptor.CanonicalProtocolIdentity.current().equals(
+                    worker.capabilityInventory().getProtocol())) {
+                throw new IllegalStateException("Scalar read Worker protocol differs from this retained query");
+            }
+            long boundedDeadline = Math.min(context.deadline(), original.limits().deadlineEpochMs());
+            var bounded = new ReadPlanningLimits(boundedDeadline, original.limits().metadataBytes());
+            var authority = readReceiptAuthority.orElseThrow();
+            var plan = org.pangrova.protocol.catalog.NativeScalarIndexReadCodec.plan(
+                    snapshot, catalogBinding(), original.fieldId(), original.projection(), bounded, authority);
+            var request = org.pangrova.protocol.v2.LanceScalarIndexReadControlRequest.newBuilder()
+                    .setCatalog(catalogBinding()).setSecurity(context.security()).setExecutionId(query.queryId())
+                    .setExecutionOwner(context.owner()).setControlEpoch(context.epoch()).setPlan(plan)
+                    .setTargetWorkerId(worker.workerId()).setTargetWorker(worker.workerExecutionIdentity().toProto())
+                    .build();
+            requireOwner(context.fencer(), context.anchor(), query.queryId());
+            var response = client.call(workerEndpoint(worker), command(
+                    RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_SCALAR_INDEX_READ_PLAN, request), boundedDeadline);
+            var planned = response.getPayload().unpack(org.pangrova.protocol.v2.LanceScalarIndexReadPlanResult.class);
+            bounded.requireCurrent();
+            requireOwner(context.fencer(), context.anchor(), query.queryId());
+            var selected = org.pangrova.protocol.catalog.NativeScalarIndexReadCodec.bind(
+                    plan, planned, original.equality(), authority);
+            var split = org.pangrova.protocol.catalog.NativeScalarIndexReadCodec.split(
+                    original.sourceId(), selected, original.originalQuery());
+            requireOwner(context.fencer(), context.anchor(), query.queryId());
+            bounded.requireCurrent();
+            return split;
+        } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
+            throw new NativeDatasetControlRpcException("Original scalar read plan is unconfirmed", malformed);
+        }
+    }
+
+    private record RetainedReadOwner(SecurityContext security, ExecutionOwnerIdentity owner, WriteCommitFencer fencer,
             ExecutionAnchor anchor, long epoch, long deadline) {}
 
-    private BlobOwner blobOwner(ConnectorSession session, SourceTableKey key, SnapshotPinOwner pin,
+    private RetainedReadOwner retainedReadOwner(ConnectorSession session, SourceTableKey key, SnapshotPinOwner pin,
             AcceptedSourceSnapshot snapshot) {
         var security = security(session);
         var query = session.getQueryAuthority().orElseThrow();
         if (query.isClosed() || !security.getTenantId().equals(snapshot.tenant())
                 || !key.tenant().equals(snapshot.tenant())) {
-            throw new IllegalStateException("Blob owner differs from retained source");
+            throw new IllegalStateException("Query owner differs from retained source");
         }
         var identity = SourceRetentionIdentity.from(snapshot);
         var held = sourceCatalog.validateRetainedSnapshot(key, identity, pin);
         if (!org.pangrova.protocol.source.SourceSnapshotCodec.encode(held.reference(), catalogBinding())
                 .equals(org.pangrova.protocol.source.SourceSnapshotCodec.encode(snapshot, catalogBinding()))) {
-            throw new IllegalStateException("Blob snapshot differs from its actual durable hold");
+            throw new IllegalStateException("Snapshot differs from its actual durable hold");
         }
-        var fencer = Objects.requireNonNull(dependencies.fencer().get(), "Blob read requires durable ownership");
+        var fencer = Objects.requireNonNull(dependencies.fencer().get(), "Retained read requires durable ownership");
         var anchor = fencer.currentAnchor(query.queryId());
         requireOwner(fencer, anchor, query.queryId());
         long deadline = Math.min(deadline(), anchor.expiresAt().toEpochMilli());
         long epoch = dependencies.controlEpoch().getAsLong();
         if (epoch <= 0 || deadline <= System.currentTimeMillis()) {
-            throw new IllegalStateException("Blob execution ownership is no longer current");
+            throw new IllegalStateException("Retained read execution ownership is no longer current");
         }
-        return new BlobOwner(security, ExecutionOwnerIdentity.newBuilder().setOwnerId(anchor.ownerId())
+        return new RetainedReadOwner(security, ExecutionOwnerIdentity.newBuilder().setOwnerId(anchor.ownerId())
                 .setOwnerIncarnation(anchor.ownerIncarnation()).setFencingToken(anchor.fencingToken()).build(),
                 fencer, anchor, epoch, deadline);
     }

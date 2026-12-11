@@ -190,6 +190,8 @@ struct SplitConfig {
   // Only the independently qualified process-local original task assembler
   // can bind this value. The ordinary wire parser leaves it absent.
   std::shared_ptr<const lance::SelectedLanceReadUnit> selected_lance;
+  // Only the admitted JNI parser sets this after the original task and selection seal are both checked.
+  bool selected_scalar_qualified = false;
   std::shared_ptr<const std::vector<protocol::v2::IndexEvalHintDetail>> index_hints;
   std::shared_ptr<const protocol::v2::DeletionVectorReference> deletion_vector;
   bool physical_lance_file = false;

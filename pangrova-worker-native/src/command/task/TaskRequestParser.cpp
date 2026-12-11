@@ -758,7 +758,8 @@ void requireRetainedExportReadBudget(const proto::TaskRequest& request) {
   }
 }
 
-SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& request) {
+SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& request,
+    std::string_view originalAdmissionDigest) {
   // The new fixed-PK group is an ordinary logical READ, not a physical
   // row locator or a retained export/compute qualification.
   if ((pangrova::split::hasPaimonExactMembers(split)
@@ -1114,6 +1115,33 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
         throw std::runtime_error("Physical Lance file has invalid bytes or physical row bounds");
       }
       config.physical_lance_file = true;
+    } else if (detail.has_lance_scalar_index()) {
+      const auto& scalar = detail.lance_scalar_index();
+      const auto& accepted = scalar.accepted_snapshot();
+      if (originalAdmissionDigest.size() != 32 || request.task_kind() != proto::TASK_KIND_READ ||
+          request.splits_size() != 1 || request.operator_bindings_size() != 0 ||
+          request.exchange_inputs_size() != 0 || request.execution_options().has_write() ||
+          request.has_worker_local_copy_input() || split.length() != 0 ||
+          !scalar.has_accepted_snapshot() || !scalar.has_exact_read_receipts() ||
+          !accepted.has_catalog() || accepted.catalog().SerializeAsString() != split.catalog().SerializeAsString() ||
+          accepted.tenant_id() != request.security().tenant_id() ||
+          accepted.dataset_uri() != split.opaque_location() || accepted.version() == 0 ||
+          std::to_string(accepted.version()) != split.source_snapshot()) {
+        throw std::runtime_error("Private scalar scan requires its independently qualified original task");
+      }
+      const auto& local = pangrova::resource::requireWorkerLocalStorage(request.worker_local_storage_bindings(),
+          split.catalog(), request.security().tenant_id(), accepted.dataset_uri());
+      const auto& marker = local.qualified_lance_scalar_read();
+      const auto wire = scalar.SerializeAsString();
+      const auto scalarDigest = sha256(wire.data(), wire.size());
+      const auto expected = accepted.table_id() + ":" + std::to_string(accepted.version()) + ":scalar:" + hex(scalarDigest);
+      if (!local.has_s3() || local.has_oss() || !local.has_qualified_lance_scalar_read() ||
+          !marker.GetReflection()->GetUnknownFields(marker).empty() ||
+          !constantTimeEqual(marker.task_sha256(), std::string(originalAdmissionDigest)) ||
+          !constantTimeEqual(marker.selection_sha256(), scalarDigest) || split.data_object_id() != expected) {
+        throw std::runtime_error("Private scalar scan differs from its original admitted local qualification");
+      }
+      config.selected_scalar_qualified = true;
     } else if (!detail.has_scan_partition() || split.length() != 0
         || detail.scan_partition().manifest_sha256().algorithm() != proto::Checksum::ALGORITHM_SHA256
         || detail.scan_partition().manifest_sha256().digest().size() != 32
@@ -2148,7 +2176,8 @@ std::string serializeCallbackContext(const proto::TaskRequest& request) {
   return bytes;
 }
 
-executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request) {
+executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request,
+    std::string_view originalAdmissionDigest = {}) {
   validateWorkerCopyInput(request);
   const auto& attempt = request.attempt();
   if (request.task_kind() == proto::TASK_KIND_UNSPECIFIED) {
@@ -2196,7 +2225,7 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request) {
     if (!split_ids.emplace(split.split_id()).second) {
       throw std::runtime_error("TaskRequest contains duplicate DataSplit split_id");
     }
-    auto parsed = parseSplit(split, request);
+    auto parsed = parseSplit(split, request, originalAdmissionDigest);
     const auto& detail = split.file_detail();
     if (pangrova::split::requiresPaimonExactMorReader(split)) {
       const auto& tenant = request.security().tenant_id();
@@ -2242,7 +2271,9 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request) {
     if (parsed.file_format == split::FileFormatType::LANCE) {
       const auto partition_key = split.source_id() + '\0' + split.source_snapshot() + '\0' +
           split.opaque_location() + '\0' + (detail.has_scan_partition()
-          ? std::to_string(detail.scan_partition().partition_id()) : detail.physical_file_scan().SerializeAsString());
+          ? std::to_string(detail.scan_partition().partition_id())
+          : detail.has_lance_scalar_index() ? detail.lance_scalar_index().SerializeAsString()
+                                          : detail.physical_file_scan().SerializeAsString());
       if (!manifest_partitions.emplace(partition_key).second) {
         throw std::runtime_error("TaskRequest repeats an immutable read unit");
       }
@@ -2458,8 +2489,9 @@ protocol::v2::TaskRequest parseTaskRequest(const std::vector<uint8_t>& data) {
   return request;
 }
 
-executor::TaskExecutorConfig taskConfigFromRequest(const proto::TaskRequest& request) {
-  return parseFromProto(request);
+executor::TaskExecutorConfig taskConfigFromRequest(const proto::TaskRequest& request,
+    std::string_view originalAdmissionDigest) {
+  return parseFromProto(request, originalAdmissionDigest);
 }
 
 void validateCreationIdentity(const proto::ExecutorCreationRecoveryRequest& identity) {

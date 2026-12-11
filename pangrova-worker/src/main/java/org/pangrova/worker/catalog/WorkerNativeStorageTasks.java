@@ -27,6 +27,7 @@ public final class WorkerNativeStorageTasks {
 
     /** Authenticates every Native source/output deployment before enriching its local JNI payload. */
     public static TaskRequest prepare(TaskRequest request, WorkerCatalogRuntime catalogs) {
+        requireOrdinaryReaders(request);
         if (request.getWorkerLocalStorageBindingsCount() != 0 || request.hasWorkerLocalCopyInput()) {
             throw new SecurityException("Network TaskRequest must not contain Worker-local storage settings");
         }
@@ -60,6 +61,12 @@ public final class WorkerNativeStorageTasks {
             }
         }
         return local.build();
+    }
+
+    private static void requireOrdinaryReaders(TaskRequest request) {
+        if (NativeScalarReadTaskQualification.containsScalar(request)) {
+            throw new IllegalArgumentException("Scalar read requires its separately qualified original task owner");
+        }
     }
 
     private static LinkedHashMap<CatalogExecutionBinding, Optional<WriteOutputBinding>> bindings(

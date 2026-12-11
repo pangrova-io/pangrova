@@ -129,9 +129,11 @@ int64_t createTaskExecutor(JNIEnv* env, protocol::v2::TaskRequest request,
                           const std::string& trace_id = {}, const std::string& span_id = {},
                           jobject multipart_callbacks = nullptr, jobject ordinary_callbacks = nullptr) {
   auto& registry = HandleRegistry::instance();
-  const auto handle = registry.reserveCreation(creationIdentity(request));
+  const auto identity = creationIdentity(request);
+  const auto handle = registry.reserveCreation(identity);
   try {
-    auto config = taskConfigFromRequest(request);
+    auto config = taskConfigFromRequest(request,
+        identity.admission_seal().canonical_request_checksum().digest());
     executor::attachOriginalSelectedLanceReads(config);
     config.function_catalog = NativeEngineLifecycle::instance()
         .functionCatalogStartup()->requirePublished();

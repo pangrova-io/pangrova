@@ -250,6 +250,14 @@ message ObjectStoreExecutionBinding {
   OssExecutionSettings oss = 5;
   // Worker-local only. Present solely on the exact issued ordinary OSS CREATE.
   OrdinaryOssWritePolicy ordinary_oss_write_policy = 6;
+  // Worker-local evidence of the independently qualified original scalar READ.
+  // This binds the existing admission, not a new permission or stored state.
+  QualifiedLanceScalarRead qualified_lance_scalar_read = 7;
+}
+
+message QualifiedLanceScalarRead {
+  bytes task_sha256 = 1;
+  bytes selection_sha256 = 2;
 }
 
 // Projected from the immutable original Catalog revision, never a write grant.

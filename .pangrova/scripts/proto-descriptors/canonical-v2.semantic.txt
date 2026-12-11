@@ -3137,6 +3137,12 @@ file {
     field { name: "s3" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.S3ExecutionSettings" json_name: "s3" }
     field { name: "oss" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.OssExecutionSettings" json_name: "oss" }
     field { name: "ordinary_oss_write_policy" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.OrdinaryOssWritePolicy" json_name: "ordinaryOssWritePolicy" }
+    field { name: "qualified_lance_scalar_read" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.QualifiedLanceScalarRead" json_name: "qualifiedLanceScalarRead" }
+  }
+  message_type {
+    name: "QualifiedLanceScalarRead"
+    field { name: "task_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "taskSha256" }
+    field { name: "selection_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "selectionSha256" }
   }
   message_type {
     name: "OrdinaryOssWritePolicy"
@@ -4577,6 +4583,17 @@ file {
     oneof_decl { name: "_blob_field_id" }
   }
   message_type {
+    name: "LanceScalarIndexReadControlRequest"
+    field { name: "catalog" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CatalogExecutionBinding" json_name: "catalog" }
+    field { name: "security" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.SecurityContext" json_name: "security" }
+    field { name: "execution_id" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "executionId" }
+    field { name: "execution_owner" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExecutionOwnerIdentity" json_name: "executionOwner" }
+    field { name: "control_epoch" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "controlEpoch" }
+    field { name: "plan" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceScalarIndexReadPlanRequest" json_name: "plan" }
+    field { name: "target_worker_id" number: 7 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "targetWorkerId" }
+    field { name: "target_worker" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.WorkerExecutionIdentity" json_name: "targetWorker" }
+  }
+  message_type {
     name: "LanceScalarIndexReadPlanRequest"
     field { name: "accepted_snapshot" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.AcceptedSourceSnapshotRef" json_name: "acceptedSnapshot" }
     field { name: "manifest_only" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LancePartitionReadReceipts" json_name: "manifestOnly" }
@@ -5321,6 +5338,7 @@ file {
     value { name: "RUNTIME_COMMAND_TYPE_PUT_LANCE_SCALAR_INDEX_MEMBER" number: 42 }
     value { name: "RUNTIME_COMMAND_TYPE_RETIRE_LANCE_SCALAR_INDEX" number: 43 }
     value { name: "RUNTIME_COMMAND_TYPE_DRAIN_LANCE_SCALAR_INDEX_LOCAL" number: 46 }
+    value { name: "RUNTIME_COMMAND_TYPE_LANCE_SCALAR_INDEX_READ_PLAN" number: 47 }
   }
   enum_type {
     name: "ExecutorCreationState"

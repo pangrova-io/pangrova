@@ -73,6 +73,7 @@ public final class NativeDatasetControlService implements AutoCloseable {
     private final NativeLanceStageControl blobStages;
     private final OrdinaryPublicationControl ordinaryPublication;
     private final NativeScalarIndexControl scalarIndex;
+    private final NativeScalarIndexReadControl scalarRead;
 
     /** Creates the synchronous control service with the production catalog authority. */
     public NativeDatasetControlService(TaskManager tasks, WorkerCatalogRuntime catalogs) {
@@ -95,6 +96,14 @@ public final class NativeDatasetControlService implements AutoCloseable {
     public NativeDatasetControlService(TaskManager tasks, WorkerCatalogRuntime catalogs,
             AllocationListener nativeAllocationListener, OrdinaryPublicationControl ordinaryPublication,
             NativeScalarIndexControl scalarIndex) {
+        this(tasks, catalogs, nativeAllocationListener, ordinaryPublication, scalarIndex, null);
+    }
+
+    /** Installs only the separately qualified original scalar read planner, never by default. */
+    public NativeDatasetControlService(TaskManager tasks, WorkerCatalogRuntime catalogs,
+            AllocationListener nativeAllocationListener, OrdinaryPublicationControl ordinaryPublication,
+            NativeScalarIndexControl scalarIndex, NativeScalarIndexReadControl scalarRead) {
+        this.scalarRead = scalarRead;
         this.scalarIndex = scalarIndex;
         this.ordinaryPublication = ordinaryPublication;
         this.tasks = Objects.requireNonNull(tasks, "tasks");
@@ -113,6 +122,10 @@ public final class NativeDatasetControlService implements AutoCloseable {
                         "Native dataset control body exceeds metadata limits");
             }
             RuntimeCommand command = parse(bytes);
+            if (command.getCommandType() == RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_SCALAR_INDEX_READ_PLAN) {
+                if (scalarRead == null) throw new IllegalStateException("No qualified scalar retained read planner");
+                return scalarRead.plan(command);
+            }
             if (NativeScalarIndexControl.isCommand(command.getCommandType())) {
                 if (scalarIndex == null) throw new IllegalStateException("No qualified original scalar stage owner");
                 return scalarIndex.execute(command);
@@ -872,12 +885,16 @@ public final class NativeDatasetControlService implements AutoCloseable {
     public void close() {
         admission.close();
         try {
-            if (scalarIndex != null) scalarIndex.close();
+            if (scalarRead != null) scalarRead.close();
         } finally {
             try {
-                if (ordinaryPublication != null) ordinaryPublication.close();
+                if (scalarIndex != null) scalarIndex.close();
             } finally {
-                blobStages.close();
+                try {
+                    if (ordinaryPublication != null) ordinaryPublication.close();
+                } finally {
+                    blobStages.close();
+                }
             }
         }
     }

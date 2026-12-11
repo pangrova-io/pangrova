@@ -53,6 +53,16 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
     private final NativeCreationOwners creationOwners = new NativeCreationOwners();
     private final NativeOperationLifetime globalOperations = new NativeOperationLifetime();
 
+    private volatile org.pangrova.worker.catalog.NativeScalarReadTaskQualification scalarReadQualification;
+
+    /** Explicit private qualification only; ordinary bootstrap never installs this owner. */
+    @org.pangrova.common.api.annotation.Internal
+    public synchronized void setScalarReadQualification(
+            org.pangrova.worker.catalog.NativeScalarReadTaskQualification qualification) {
+        if (scalarReadQualification != null) throw new IllegalStateException("Original scalar read already qualified");
+        scalarReadQualification = java.util.Objects.requireNonNull(qualification);
+    }
+
     /** Serializes only in-memory admission with close; never held during JNI. */
     private final ReentrantReadWriteLock lifecycleLock = new ReentrantReadWriteLock();
 
@@ -144,8 +154,11 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
         }
         var owner = prepareCreation(request);
         try {
-            var local = org.pangrova.worker.catalog
-                    .WorkerNativeStorageTasks.prepare(request, catalogRuntime);
+            var local = org.pangrova.worker.catalog.NativeScalarReadTaskQualification.containsScalar(request)
+                    ? java.util.Optional.ofNullable(scalarReadQualification).orElseThrow(() ->
+                            new IllegalStateException("No qualified original scalar READ task owner"))
+                            .prepare(request, catalogRuntime)
+                    : org.pangrova.worker.catalog.WorkerNativeStorageTasks.prepare(request, catalogRuntime);
             if (hasCopyInput) {
                 owner.copyReadBudget = new org.pangrova.worker.copy.CopyTaskReadBudget(
                         request.getResourceGrant().getObjectStoreReadBytes());
